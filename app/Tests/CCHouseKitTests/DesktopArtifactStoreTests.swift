@@ -407,6 +407,47 @@ final class DesktopArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testResumeRemovalWhileListingIsLoading() async throws {
+        _ = NSApplication.shared
+        let paths = try makeStore().paths
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore())
+        defer { model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let bundle = ["app_version": "1.0", "base_disk_id": Self.base, "manifest_sha256": Self.manifestDigest]
+        let entry: [String: Any] = ["id": DesktopGuest.appID, "name": DesktopAppUX.name,
+                                    "state": "removing", "pending_accounts": [], "bundles": [bundle]]
+        let bytes = try JSONSerialization.data(withJSONObject: ["version": 1, "entries": [entry]])
+        try FileOps.writeAtomically(bytes, to: paths.appLibraryFile, mode: 0o600)
+        model.store.desktopCatalog.reload()
+        model.sheet = .extensions
+        let catalog = model.extensionsCatalog.applications
+        let (results, sender) = AsyncStream<DesktopAppIndex>.makeStream()
+        defer { sender.finish() }
+        catalog.load {
+            for await index in results { return index }
+            throw CancellationError()
+        }
+        XCTAssertEqual(catalog.listing, .loading)
+        XCTAssertEqual(catalog.visibleSpec?.rows.first?.action, .resumeRemoval)
+        catalog.remove()
+        XCTAssertTrue(catalog.removing)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while catalog.removing && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(catalog.removing)
+        XCTAssertNil(catalog.notice)
+        XCTAssertEqual(model.store.desktopCatalog.library?.entries.count, 0)
+        XCTAssertEqual(catalog.visibleSpec?.status, ExtensionsSheetSpec.loading)
+        let index = try DesktopAppIndex.verify(signed(serial: 1, apps: true), keys: [signer.publicKey], now: Self.now)
+        sender.yield(index)
+        let loaded = ContinuousClock.now + .seconds(2)
+        while catalog.listing == .loading && ContinuousClock.now < loaded { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(catalog.visibleSpec?.rows.first?.actionTitle, "安装")
+        let empty = try DesktopAppIndex.verify(signed(serial: 2), keys: [signer.publicKey], now: Self.now)
+        catalog.apply(index: empty, hostVersion: "0.1.27")
+        XCTAssertNil(catalog.visibleSpec)
+    }
+
+    @MainActor
     func testExtensionsListingAcceptsVariantMatchingLocalBase() throws {
         XCTAssertNil(try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false).block)
     }

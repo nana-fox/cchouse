@@ -353,6 +353,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published var desktopAppProjection = DesktopAppProjection()
     private var desktopMaintenance = false
 
+    var allowsDesktopControl: Bool { vmState == .running && !admissionClosed }
+
+    /// The handshake must also check channel and proxy idleness immediately before redial.
+    var allowsDesktopRedial: Bool {
+        allowsDesktopControl && lifecycleRefusal == nil && operation == nil && pluginEdit == nil &&
+            (shareFence.peer == nil || shareFence.settledRevision == shareFence.revision)
+    }
+
     var desktopNetworkReady: Bool {
         guard vmState == .running, !admissionClosed, !desktopMaintenance,
               activeBootNetworkOverride == nil, !pluginNetworkPaused else { return false }
@@ -474,7 +482,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func ensureGuestBuild() async throws -> String? {
         if let guestBuild { return guestBuild }
         guard guest.isConnected else { return nil }
+        let epoch = pingEpoch
         let body = try await guest.sendAsync(.ping, timeout: 8)
+        guard guest.isConnected, epoch == pingEpoch else { return nil }
         if let readyVM {
             confirmGuestPing(for: readyVM, body: body)
         } else {
@@ -847,6 +857,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         operation = nil
         plugins.permissionChanged()
         desktopApps.permissionChanged()
+        desktopApps.operationFinished()
     }
 
     func requireStopped(_ permit: OperationPermit) throws {

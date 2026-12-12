@@ -7,6 +7,402 @@ import XCTest
 
 @MainActor
 final class DesktopPackageRecoveryTests: XCTestCase {
+    private func eventually(timeout: Duration = .seconds(2), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(condition())
+    }
+
+    func testExitFailureClearsAfterDelayedStopAndAfterReboot() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), rt = f.runtime, guest = f.guest
+        let key = ObjectIdentifier(rt)
+        f.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+        let hello = try await guest.request("desktop_hello")
+        try await guest.reply(hello, ["events": ["desktop_state"]])
+        let initial = try await guest.request("desktop_status")
+        let first = DesktopGuest.newID()
+        try await guest.reply(initial, guest.snapshot(installed: true, window: first))
+        let policy = try await guest.request("desktop_policy")
+
+        func failExit(_ instance: String) async throws {
+            XCTAssertEqual(model.desktopRow(for: rt)?.spec.exit, .available)
+            model.exitDesktop(rt)
+            XCTAssertEqual(model.desktopRow(for: rt)?.spec.exit, .progress)
+            let query = try await guest.request("desktop_status")
+            try await guest.reply(query, guest.snapshot(installed: true, window: instance))
+            let exit = try await guest.request("desktop_exit")
+            XCTAssertEqual(exit["instance_id"]?.string, instance)
+            try await guest.reply(exit, ["ok": false, "code": "stop_unverified"])
+            try await eventually { model.desktopActions[key]?.failure == .stopUnverified }
+            XCTAssertEqual(model.desktopRow(for: rt)?.spec.open, .disabled)
+        }
+
+        try await failExit(first)
+        try await guest.state(policy, window: nil)
+        XCTAssertNil(rt.desktopApps.presentation.knownActiveVersion)
+        XCTAssertNil(model.desktopActions[key])
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.open, .current, model.desktopRow(for: rt)?.spec.text ?? "no row")
+        let second = DesktopGuest.newID()
+        try await guest.state(policy, window: second)
+        try await failExit(second)
+        f.channel.dropConnection()
+        XCTAssertNotNil(rt.desktopApps.presentation.knownActiveVersion)
+        XCTAssertFalse(rt.desktopApps.presentation.canExit)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.open, .disabled)
+        rt.teardown(error: nil)
+        XCTAssertNil(model.desktopActions[key])
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.open, .current, model.desktopRow(for: rt)?.spec.text ?? "no row")
+        let next = try Link(channel: f.channel, boot: f.boot)
+        defer { next.close() }
+        try f.restart()
+        f.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+        try await next.guest.handshake(installed: true, window: DesktopGuest.newID())
+        try await eventually { rt.desktopApps.presentation.canExit }
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.open, .current, model.desktopRow(for: rt)?.spec.text ?? "no row")
+    }
+
+    func testExitCannotRetargetReplacementDuringPreflight() async throws {
+        let fixture = try Fixture(installed: true)
+        defer { fixture.close() }
+        let original = DesktopGuest.newID(), replacement = DesktopGuest.newID()
+        let guest = fixture.guest, apps = fixture.runtime.desktopApps
+        try await fixture.serve { try await $0.handshake(installed: true, window: original) }.value
+        try await eventually { apps.presentation.canExit }
+        let target = try XCTUnwrap(apps.exitTarget)
+        let exit = Task { try await apps.exit(target) }
+        let query = try await guest.request("desktop_status")
+        try await guest.reply(query, guest.snapshot(installed: true, window: replacement))
+        try await eventually { fixture.runtime.desktopAppProjection.installed?.instance == replacement }
+        let operations = try await guest.drain()
+        XCTAssertFalse(operations.contains("desktop_exit"))
+        _ = try? await exit.value
+        XCTAssertTrue(apps.presentation.canExit)
+    }
+
+    func testExhaustionAllowsOnlyManualStatusRetry() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), guest = f.guest, rt = f.runtime
+        let capabilities = [DesktopGuest.controlCapability, DesktopGuest.appsCapability]
+        f.ping(capabilities: capabilities, build: nil)
+        let hello = try await guest.request("desktop_hello")
+        try await guest.reply(hello, ["events": []])
+        for _ in 0..<3 {
+            let status = try await guest.request("desktop_status", timeout: .seconds(7))
+            XCTAssertEqual(status["client_session_id"], hello["client_session_id"])
+            XCTAssertFalse(rt.desktopApps.presentation.hasControl)
+            // Leave all three status requests unanswered, including the final attempt.
+        }
+        try await eventually(timeout: .seconds(5)) { model.desktopRow(for: rt)?.spec.open == .reconnect }
+        f.ping(capabilities: capabilities, build: nil)
+        let traffic = try await guest.drain()
+        XCTAssertTrue(traffic.isEmpty)
+        model.requestDesktopOpen(rt)
+        let query = try await guest.request("desktop_status")
+        XCTAssertEqual(query["client_session_id"], hello["client_session_id"])
+        try await guest.reply(query, guest.snapshot(installed: true, window: DesktopGuest.newID()))
+        try await eventually { model.desktopRow(for: rt)?.spec.open == .current }
+        let operations = try await guest.drain()
+        XCTAssertTrue(operations.allSatisfy { $0 == "desktop_policy" })
+    }
+
+    func testLostHelloRedialsAfterSuccessfulPing() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let runtime = fixture.runtime
+        runtime.confirmGuestPing(for: try XCTUnwrap(runtime.readyVM), body: [
+            "guestd_boot_id": .string(fixture.boot), "capabilities": .array([.string(DesktopGuest.controlCapability)])
+        ])
+        let lost = try await fixture.guest.request("desktop_hello")
+        let requested = try XCTUnwrap(lost["events"]?.strings)
+        XCTAssertTrue(requested.contains(DesktopGuest.EventName.state.rawValue))
+        XCTAssertFalse(requested.contains(DesktopGuest.EventName.oauth.rawValue))
+        XCTAssertFalse(runtime.awaitingGuestStartup)
+        XCTAssertFalse(runtime.desktopApps.presentation.hasControl)
+        try await eventually(timeout: .seconds(5)) { !fixture.channel.isConnected }
+        let operations = try await fixture.guest.drain()
+        XCTAssertFalse(operations.contains("desktop_hello"))
+        let boot = DesktopGuest.newID()
+        let next = try Link(channel: fixture.channel, boot: boot)
+        defer { next.close() }
+        runtime.confirmGuestPing(for: try XCTUnwrap(runtime.readyVM), body: [
+            "guestd_boot_id": .string(boot), "capabilities": .array([.string(DesktopGuest.controlCapability)])
+        ])
+        let fresh = try await next.guest.request("desktop_hello")
+        XCTAssertEqual(fresh["guestd_boot_id"]?.string, boot)
+        XCTAssertNotEqual(fresh["client_session_id"], lost["client_session_id"])
+        try await fixture.guest.reply(lost, ["events": []])
+        XCTAssertFalse(runtime.desktopApps.presentation.hasControl)
+        try await next.guest.reply(fresh, ["events": []])
+        let query = try await next.guest.request("desktop_status")
+        XCTAssertEqual(query["client_session_id"], fresh["client_session_id"])
+        try await next.guest.reply(query, next.guest.snapshot())
+        try await eventually { runtime.desktopApps.presentation.hasControl }
+    }
+
+    func testLostHelloRetriesAfterShortControlRequest() async throws {
+        try await checkPendingRequest(outlastsBudget: false)
+    }
+
+    func testLostHelloLeavesLongControlRequestIntactUntilManualRetry() async throws {
+        try await checkPendingRequest(outlastsBudget: true)
+    }
+
+    private func checkPendingRequest(outlastsBudget: Bool) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let apps = f.runtime.desktopApps
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let lost = try await f.guest.request("desktop_hello")
+        var replies = 0
+        f.channel.send(.claudeStatus, timeout: 30) { result in
+            if case .failure(let error) = result { XCTFail("Interrupted unrelated request: \(error)") }
+            replies += 1
+        }
+        let other = try await f.guest.request("claude_status")
+        // Wait for the first redial decision, not just the hello timeout.
+        try await eventually(timeout: .seconds(5)) { apps.attempts == 2 || apps.handshakeFailed }
+        XCTAssertFalse(apps.handshakeFailed)
+        XCTAssertEqual(apps.attempts, 2)
+        XCTAssertFalse(apps.hasControl)
+        if outlastsBudget {
+            try await eventually(timeout: .seconds(3)) { apps.handshakeFailed }
+            XCTAssertEqual(apps.attempts, 3)
+        }
+        XCTAssertTrue(f.channel.isConnected)
+        XCTAssertTrue(f.channel.hasPendingRequests)
+        XCTAssertEqual(replies, 0)
+        let id = try XCTUnwrap(other["id"]?.string)
+        f.channel.handle(try JSONSerialization.data(withJSONObject: ["id": id, "ok": true]))
+        XCTAssertEqual(replies, 1)
+        XCTAssertFalse(f.channel.hasPendingRequests)
+        if outlastsBudget {
+            XCTAssertTrue(apps.handshakeFailed)
+            apps.retryHandshake()
+        }
+        try await eventually(timeout: .seconds(3)) { !f.channel.isConnected || apps.handshakeFailed }
+        XCTAssertFalse(apps.handshakeFailed)
+        guard !f.channel.isConnected else { return XCTFail("Expected a redial") }
+        let extra = try await f.guest.drain()
+        XCTAssertTrue(extra.isEmpty)
+        let next = try Link(channel: f.channel, boot: f.boot)
+        defer { next.close() }
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let fresh = try await next.guest.request("desktop_hello")
+        XCTAssertNotEqual(fresh["client_session_id"], lost["client_session_id"])
+        try await next.guest.reply(fresh, ["events": []])
+        let status = try await next.guest.request("desktop_status")
+        XCTAssertFalse(apps.hasControl)
+        try await next.guest.reply(status, next.guest.snapshot())
+        try await eventually { apps.hasControl }
+        XCTAssertEqual(replies, 1)
+    }
+
+    func testFirstStatusBatchAdvancesToReadySession() async throws {
+        try await checkStatusBatch(generation: 0, session: "starting")
+        try await checkStatusBatch(generation: 1, session: "keyring_unavailable")
+    }
+
+    private func checkStatusBatch(generation: Int, session: String) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let hello = try await f.guest.request("desktop_hello")
+        try await f.guest.reply(hello, ["events": ["desktop_state"], "session_generation": generation])
+        let status = try await f.guest.request("desktop_status")
+        var snapshot = f.guest.snapshot()
+        snapshot["device"] = "ready"
+        snapshot["resource"] = "ready"
+        snapshot["session"] = session
+        snapshot["guestd_boot_id"] = f.boot
+        snapshot["client_session_id"] = try XCTUnwrap(status["client_session_id"]?.string)
+        snapshot["session_generation"] = generation
+        var event = snapshot
+        event.removeValue(forKey: "focus")
+        event["event"] = "desktop_state"
+        event["session_generation"] = 1
+        event["session"] = "ready"
+        snapshot["id"] = try XCTUnwrap(status["id"]?.string)
+        snapshot["ok"] = true
+        XCTAssertFalse(f.runtime.desktopApps.hasControl)
+        XCTAssertNil(f.runtime.desktopAppProjection.guest)
+
+        // A single read dispatches both lines before the awaiting task can resume.
+        var splitter = LineSplitter()
+        var data = Data()
+        for frame in [snapshot, event] {
+            data.append(try JSONSerialization.data(withJSONObject: frame))
+            data.append(10)
+        }
+        for line in splitter.feed(data) { f.channel.handle(line) }
+        XCTAssertTrue(f.runtime.desktopApps.hasControl)
+        XCTAssertEqual(f.runtime.desktopAppProjection.guest?.session, .ready)
+        guard f.runtime.desktopAppProjection.guest?.session == .ready else { return }
+        _ = try await f.guest.request("ping")
+        let policy = try await f.guest.request("desktop_policy")
+        XCTAssertEqual(policy["session_generation"]?.uint64, 1)
+        XCTAssertEqual(f.runtime.desktopAppProjection.guest?.session, .ready)
+    }
+
+    func testUnsentHelloRetriesOnOriginalTransport() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        f.writer.afterPendingWrites { _ = unblock.wait(timeout: .now() + 8) }
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        try await eventually { f.channel.hasPendingRequests }
+        try await eventually(timeout: .seconds(4)) { !f.channel.hasPendingRequests }
+        XCTAssertTrue(f.channel.isConnected)
+        unblock.signal()
+        try await f.guest.handshake()
+        try await eventually { f.runtime.desktopApps.presentation.hasControl }
+    }
+
+    func testRedialBudgetSpansConnectionsAndManualRetryStartsFresh() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        var links: [Link] = []
+        defer { for link in links.reversed() { link.close() } }
+        for attempt in 1...3 {
+            let guest = links.last?.guest ?? f.guest
+            f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+            let frame = try await guest.request("desktop_hello")
+            try await guest.reply(frame, ["ok": false, "code": "stale_generation"])
+            if attempt < 3 {
+                try await eventually(timeout: .seconds(4)) { !f.channel.isConnected }
+                links.append(try Link(channel: f.channel, generation: attempt + 1, boot: f.boot))
+            }
+        }
+        try await eventually { f.runtime.desktopApps.handshakeFailed }
+        XCTAssertTrue(f.channel.isConnected)
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        XCTAssertTrue(f.runtime.desktopApps.handshakeFailed)
+        f.runtime.desktopApps.retryHandshake()
+        try await eventually { !f.channel.isConnected }
+        let next = try Link(channel: f.channel, generation: 4, boot: f.boot)
+        links.append(next)
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        try await next.guest.handshake()
+        try await eventually { f.runtime.desktopApps.presentation.hasControl }
+    }
+
+    func testSharedChannelNotRedialedDuringExportOrUnsettledShare() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let rt = f.runtime
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        var cancelled = false
+        rt.registerOperationCancel { cancelled = true }
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let frame = try await f.guest.request("desktop_hello")
+        try await f.guest.reply(frame, ["ok": false, "code": "stale_generation"])
+        try await eventually { rt.desktopApps.handshakeFailed }
+        rt.desktopApps.retryHandshake()
+        XCTAssertTrue(f.channel.isConnected)
+        XCTAssertFalse(cancelled)
+        XCTAssertEqual(rt.operation, permit)
+        rt.finishOperation(permit)
+        rt.shareFence.connected(.init(["guestd_boot_id": .string(f.boot), "capabilities": .array([.string("share_fence")])]))
+        XCTAssertFalse(rt.allowsDesktopRedial)
+        rt.desktopApps.retryHandshake()
+        try await eventually { rt.desktopApps.handshakeFailed }
+        XCTAssertTrue(f.channel.isConnected)
+    }
+
+    func testSuccessfulHandshakeDefersPendingJobUntilPermitReleased() async throws {
+        let f = try Fixture(pending: true)
+        defer { f.close() }
+        let rt = f.runtime, guest = f.guest
+        let pending = try XCTUnwrap(f.record().pending)
+        let permit = try XCTUnwrap(rt.beginOperation(.desktopApps))
+        try await f.serve { try await $0.handshake() }.value
+        try await eventually { rt.desktopApps.presentation.hasControl }
+        let traffic = try await guest.drain()
+        XCTAssertTrue(traffic.allSatisfy { $0 == "desktop_policy" })
+        XCTAssertEqual(rt.operation, permit)
+        rt.finishOperation(permit)
+        let query = try await guest.request("desktop_status")
+        XCTAssertEqual(query["job_id"]?.string, pending.jobID)
+        try await guest.reply(query, ["ok": false, "code": "invalid_request"])
+        try await guest.proveMissing(lease: pending.jobID)
+        let release = try await guest.request("desktop_release")
+        try await guest.reply(release, ["lease_id": pending.jobID])
+        try await eventually { rt.operation == nil }
+        XCTAssertNil(try f.record().pending)
+    }
+
+    func testLegacyAndCancelledHelloNeverGrantControl() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.ping(capabilities: [], build: nil)
+        XCTAssertTrue(f.runtime.desktopApps.presentation.legacy)
+        XCTAssertFalse(f.channel.hasPendingRequests)
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let hello = try await f.guest.request("desktop_hello")
+        f.runtime.closeAdmission()
+        try await f.guest.reply(hello, ["events": []])
+        let traffic = try await f.guest.drain()
+        XCTAssertTrue(traffic.isEmpty)
+        XCTAssertFalse(f.runtime.desktopApps.presentation.hasControl)
+        XCTAssertFalse(f.runtime.desktopApps.handshakeFailed)
+    }
+
+    func testLateExitReplyCannotReplaceNewInstanceAction() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), rt = f.runtime, guest = f.guest
+        f.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+        let hello = try await guest.request("desktop_hello")
+        try await guest.reply(hello, ["events": ["desktop_state"]])
+        let initial = try await guest.request("desktop_status")
+        let first = DesktopGuest.newID(), next = DesktopGuest.newID()
+        try await guest.reply(initial, guest.snapshot(installed: true, window: first))
+        let policy = try await guest.request("desktop_policy")
+        model.exitDesktop(rt)
+        let preflight = try await guest.request("desktop_status")
+        try await guest.reply(preflight, guest.snapshot(installed: true, window: first))
+        let oldExit = try await guest.request("desktop_exit")
+        try await guest.state(policy, window: next)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.exit, .available)
+        try await guest.state(policy, window: nil, stoppedInstance: first)
+        XCTAssertEqual(rt.desktopAppProjection.installed?.instance, next)
+        model.exitDesktop(rt)
+        let newQuery = try await guest.request("desktop_status")
+        try await guest.reply(oldExit, ["ok": false, "code": "stop_unverified"])
+        try await guest.reply(newQuery, guest.snapshot(installed: true, window: next))
+        let newExit = try await guest.request("desktop_exit")
+        XCTAssertEqual(newExit["instance_id"]?.string, next)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.exit, .progress)
+        try await guest.reply(newExit, ["ok": false, "code": "busy"])
+        try await eventually { model.desktopActions[ObjectIdentifier(rt)]?.failure == .exit }
+        try await guest.state(policy, window: nil, installed: false)
+        XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
+        XCTAssertNil(rt.desktopApps.presentation.knownActiveVersion)
+        XCTAssertNil(rt.desktopApps.presentation.installed)
+    }
+
+    func testFirstStatusTimeoutKeepsHelloContextWithoutGrantingControl() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let guest = fixture.guest, apps = fixture.runtime.desktopApps
+        fixture.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let hello = try await guest.request("desktop_hello")
+        try await guest.reply(hello, ["events": []])
+        let first = try await guest.request("desktop_status")
+        XCTAssertFalse(apps.presentation.hasControl)
+        let second = try await guest.request("desktop_status", timeout: .seconds(5))
+        XCTAssertEqual(second["client_session_id"], first["client_session_id"])
+        try await guest.reply(first, guest.snapshot(installed: true, window: DesktopGuest.newID()))
+        XCTAssertFalse(apps.presentation.hasControl)
+        XCTAssertNil(fixture.runtime.desktopAppProjection.guest)
+        try await guest.reply(second, guest.snapshot().merging(["session_generation": 2]) { _, v in v })
+        try await eventually { apps.presentation.hasControl }
+        XCTAssertNotNil(fixture.runtime.desktopAppProjection.guest)
+    }
+
     func testStableReconnectResendsLaunchPermissionWithoutCatalogRefresh() async throws {
         let fixture = try Fixture(installed: true, share: true, fixed: true)
         defer { fixture.close() }
@@ -96,7 +492,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         let row = try XCTUnwrap(applications.visibleSpec?.rows.first)
         XCTAssertEqual(row.actionTitle, "继续移除")
         XCTAssertTrue(row.actionEnabled)
-        XCTAssertTrue(row.detail.contains("退出 Claude Desktop"))
+        XCTAssertFalse(row.detail.contains("退出 Claude Desktop"))
         XCTAssertEqual(model.desktopRow(for: try XCTUnwrap(model.runtime(a.runtime.id)))?.spec.open, .disabled)
 
         // The settled account still exists on disk but has no runtime in the retry.
@@ -322,8 +718,30 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertTrue(retry.isEmpty, "\(retry)")
     }
 
+    private struct Link {
+        let fd: Int32
+        let peer: PluginSocket
+        let guest: Guest
+
+        @MainActor init(channel: GuestChannel, generation: Int = 2, boot: String) throws {
+            var fds: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw PluginSocket.Failure.io }
+            fd = fds[0]
+            peer = try PluginSocket(fds[1])
+            channel.adopt(writer: SerialFDWriter(fd: fd, generation: generation))
+            guest = Guest(peer: peer, channel: channel, boot: boot)
+        }
+
+        @MainActor func close() {
+            guest.channel.dropConnection()
+            Darwin.close(fd)
+            peer.close()
+        }
+    }
+
     @MainActor
-    private struct Fixture {
+    struct Fixture {
+        let model: AppModel?
         let ownsRoot: Bool
         let runtime: AccountRuntime
         let writer: SerialFDWriter
@@ -334,7 +752,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         let boot = DesktopGuest.newID()
 
         init(pending: Bool = false, installed: Bool = false, registration writeRegistration: Bool = true,
-             share: Bool = false, fixed: Bool = false, sharedStore: AccountStore? = nil, name: String = "fixture") throws {
+             share: Bool = false, fixed: Bool = false, withModel: Bool = false, sharedStore: AccountStore? = nil, name: String = "fixture") throws {
             ownsRoot = sharedStore == nil
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-job-\(UUID().uuidString.prefix(12))")
             let store = sharedStore ?? AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
@@ -343,7 +761,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             let proxy = AccountConfig.Proxy(mode: "single", proto: "socks5", endpointLabel: "Fixture",
                                             keychainRef: AccountConfig.keychainRef(for: id))
             let config = AccountConfig(id: id, displayName: "Fixture", macAddress: "02:00:00:00:00:01",
-                                       cpus: 2, memoryMiB: 6144, network: fixed ? .fixedNode : .offline,
+                                       cpus: 2, memoryMiB: 6144, network: fixed ? .fixedNode : (withModel ? .hostDirect : .offline),
                                        proxy: fixed ? proxy : nil, machineIdB64: "")
             let directory = store.paths.accountDir(id)
             let configOnDisk = try store.save(config)
@@ -358,8 +776,8 @@ final class DesktopPackageRecoveryTests: XCTestCase {
                 registration.apps = [.init(version: "1.0", digest: String(repeating: "a", count: 64))]
             }
             if writeRegistration { try registration.write(in: directory) }
-            let desktopShare = share ? try DesktopArtifactStore.prepareShare(in: store.paths) : nil
-            if fixed {
+            let desktopShare = share || withModel ? try DesktopArtifactStore.prepareShare(in: store.paths) : nil
+            if fixed || withModel {
                 let ledger: [String: Any] = ["version": 1, "serial": 1, "payload_sha256": String(repeating: "a", count: 64),
                                              "issued_at": "2026-01-01T00:00:00Z", "revoked": []]
                 try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: ledger),
@@ -369,15 +787,36 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw PluginSocket.Failure.io }
             fd = fds[0]
             writer = SerialFDWriter(fd: fd, generation: 1)
-            channel = GuestChannel(writer: writer)
+            if withModel {
+                _ = NSApplication.shared
+                let app = try AppModel(paths: store.paths, secrets: MemorySecretStore())
+                model = app
+                runtime = try XCTUnwrap(app.selected)
+                channel = runtime.guest
+                channel.adopt(writer: writer)
+            } else {
+                model = nil
+                channel = GuestChannel(writer: writer)
+                runtime = AccountRuntime(config: configOnDisk, store: store, guest: channel)
+            }
             peer = try PluginSocket(fds[1])
             guest = Guest(peer: peer, channel: channel, boot: boot)
-            runtime = AccountRuntime(config: configOnDisk, store: store, guest: channel)
             let vm = runtime.beginStartAttempt(mode: config.network, bootLabel: nil, completion: nil)
-            let metadata = fixed ? try DesktopAppMetadataShare(paths: store.paths, diskID: String(repeating: "b", count: 64)) : nil
+            let metadata = fixed || withModel ? try DesktopAppMetadataShare(paths: store.paths, diskID: String(repeating: "b", count: 64)) : nil
             runtime.desktopApps.beginVM(vm, disk: disk, registration: writeRegistration ? registration : nil,
                                         share: desktopShare, metadata: metadata, memoryMiB: 6144)
             runtime.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        }
+
+        func restart() throws {
+            let rt = runtime
+            let vm = rt.beginStartAttempt(mode: rt.mode, bootLabel: nil, completion: nil)
+            let registration = try record()
+            rt.desktopApps.beginVM(vm, disk: registration.disk, registration: registration,
+                                    share: try DesktopArtifactStore.prepareShare(in: rt.paths),
+                                    metadata: try DesktopAppMetadataShare(paths: rt.paths, diskID: String(repeating: "b", count: 64)),
+                                    memoryMiB: 6144)
+            rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
         }
 
         func record() throws -> DesktopAppRegistration {
@@ -415,6 +854,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         }
 
         func close() {
+            model?.shutdownControl()
             runtime.teardown(error: nil)
             Darwin.close(fd)
             peer.close()
@@ -422,7 +862,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         }
     }
 
-    private actor Guest {
+    actor Guest {
         let reader: PluginSocketReader
         let channel: GuestChannel
         let boot: String
@@ -431,6 +871,23 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             reader = PluginSocketReader(peer)
             self.channel = channel
             self.boot = boot
+        }
+
+        func state(_ policy: [String: SendableJSON], window: String?, stoppedInstance: String? = nil,
+                   installed: Bool = true) async throws {
+            var body = snapshot(installed: installed, window: window)
+            if let stoppedInstance, var entries = body["entries"] as? [[String: Any]] {
+                entries[0]["instance_id"] = stoppedInstance
+                body["entries"] = entries
+            }
+            body.removeValue(forKey: "focus")
+            for field in ["device", "session", "resource"] { body[field] = "ready" }
+            body["event"] = "desktop_state"
+            body["guestd_boot_id"] = boot
+            body["client_session_id"] = try XCTUnwrap(policy["client_session_id"]?.string)
+            body["session_generation"] = 1
+            body["policy_generation"] = try XCTUnwrap(policy["policy_generation"]?.uint64)
+            await channel.handle(try JSONSerialization.data(withJSONObject: body))
         }
 
         func handshake(installed: Bool = false, window: String? = nil) async throws {
@@ -508,8 +965,8 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             }
         }
 
-        func request(_ op: String) async throws -> [String: SendableJSON] {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        func request(_ op: String, timeout: Duration = .seconds(2)) async throws -> [String: SendableJSON] {
+            let deadline = ContinuousClock.now.advanced(by: timeout)
             while true {
                 let bytes = try reader.line(limit: DesktopGuest.maxFrame, by: deadline, exact: true)
                 let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])

@@ -39,7 +39,7 @@ final class PluginLoopbackProxyTests: XCTestCase {
         }
     }
 
-    private func fixture(holdDial: HeldDial? = nil,
+    private func fixture(holdDial: HeldDial? = nil, accountProxy: PluginLoopbackProxy? = nil,
                          _ upstream: @escaping @Sendable (PluginSocket, PluginSocketReader, String, [PluginHTTP.Header]) throws -> Void) throws -> Fixture {
         let manifest = try PluginManifest.decode(Data(#"""
         {
@@ -52,7 +52,7 @@ final class PluginLoopbackProxyTests: XCTestCase {
         let port = try PluginSocket.bindLoopback(port: 0)
         let credential = try PluginCredential(instance: UUID(), plugin: Self.id, port: port.port)
         port.socket.close()
-        let proxy = PluginLoopbackProxy { complete in
+        let connect: PluginLoopbackProxy.Connect = { complete in
             if let holdDial { holdDial.complete = complete; return }
             var fds: [Int32] = [-1, -1]
             guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { complete(nil); return }
@@ -78,6 +78,8 @@ final class PluginLoopbackProxyTests: XCTestCase {
                 }
             }
         }
+        let proxy = accountProxy ?? PluginLoopbackProxy(connect: connect)
+        accountProxy?.connectForTests = connect
         let gate = NetGate()
         gate.onRevocation { [weak proxy] in proxy?.setNetwork(nil) }
         XCTAssertTrue(proxy.updateListeners([Self.id: .init(credential: credential, policy: manifest.http)]).isEmpty)
@@ -190,6 +192,89 @@ final class PluginLoopbackProxyTests: XCTestCase {
             XCTAssertTrue(response.contains("content-length: 99\r\n"))
             XCTAssertTrue(response.hasSuffix("\r\n\r\n"))
         }.value
+    }
+
+    func testLostDesktopHelloPreservesSSEUntilStreamEnds() async throws {
+        let desktop = try DesktopPackageRecoveryTests.Fixture(fixed: true)
+        defer { desktop.close() }
+        let rt = desktop.runtime
+        desktop.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        _ = try await desktop.guest.request("desktop_hello")
+        let upstream = PublishedSocket()
+        let service = try fixture(accountProxy: rt.plugins.proxy) { socket, _, _, _ in
+            try socket.write(Self.sseHead)
+            upstream.set(socket)
+        }
+        defer { service.proxy.closeAll() }
+        let client = try service.client()
+        defer { client.close() }
+        try service.write(client, extra: "Connection: close\r\n")
+        let guest = try await Task.detached { try upstream.get() }.value
+        let reader = PluginSocketReader(client)
+        let deadline = ContinuousClock.now + .seconds(2)
+        _ = try reader.httpLine(limit: 128, by: deadline)
+        _ = try reader.headers(budget: 1024, by: deadline)
+        func verifyStream() throws {
+            XCTAssertTrue(desktop.channel.isConnected)
+            XCTAssertTrue(service.proxy.forwarding(Self.id))
+            let bytes = Data("data: more\n\n".utf8)
+            try guest.write(bytes)
+            let by = ContinuousClock.now + .seconds(1)
+            let size = try PluginHTTP.chunkSize(reader.httpLine(limit: 128, by: by))
+            XCTAssertEqual(try reader.readExactly(size, by: by), bytes)
+            _ = try reader.httpLine(limit: 128, by: by)
+        }
+        func awaitDecision() async throws {
+            let limit = ContinuousClock.now + .seconds(5)
+            while desktop.channel.isConnected && !rt.desktopApps.handshakeFailed && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        try verifyStream()
+        try await awaitDecision()
+        try verifyStream()
+        XCTAssertTrue(rt.desktopApps.handshakeFailed)
+        // An admitted stream still vetoes retry when a short control RPC overlaps it.
+        desktop.channel.send(.claudeStatus)
+        let other = try await desktop.guest.request("claude_status")
+        rt.desktopApps.retryHandshake()
+        try await awaitDecision()
+        XCTAssertTrue(rt.desktopApps.handshakeFailed)
+        XCTAssertEqual(rt.desktopApps.attempts, 0)
+        let id = try XCTUnwrap(other["id"]?.string)
+        desktop.channel.handle(try JSONSerialization.data(withJSONObject: ["id": id, "ok": true]))
+        try verifyStream()
+        guest.close()
+        _ = try Self.readAll(client)
+        rt.desktopApps.retryHandshake()
+        try await awaitDecision()
+        XCTAssertFalse(desktop.channel.isConnected)
+        XCTAssertFalse(service.proxy.forwarding(Self.id))
+    }
+
+    func testRealControlDisconnectStillClosesSSE() async throws {
+        let desktop = try DesktopPackageRecoveryTests.Fixture(fixed: true)
+        defer { desktop.close() }
+        let upstream = PublishedSocket()
+        let service = try fixture(accountProxy: desktop.runtime.plugins.proxy) { socket, _, _, _ in
+            try socket.write(Self.sseHead)
+            upstream.set(socket)
+        }
+        defer { service.proxy.closeAll() }
+        let client = try service.client()
+        defer { client.close() }
+        try service.write(client)
+        let guest = try await Task.detached { try upstream.get() }.value
+        let reader = PluginSocketReader(client)
+        let deadline = ContinuousClock.now + .seconds(2)
+        _ = try reader.httpLine(limit: 128, by: deadline)
+        _ = try reader.headers(budget: 1024, by: deadline)
+        XCTAssertFalse(service.proxy.withdrawGuestsIfIdle())
+        desktop.channel.dropConnection()
+        let by = ContinuousClock.now + .seconds(1)
+        XCTAssertFalse(service.proxy.forwarding(Self.id))
+        XCTAssertTrue(try client.receive(upTo: 512, by: by).isEmpty)
+        XCTAssertTrue(try guest.receive(upTo: 512, by: by).isEmpty)
     }
 
     func testAccountRevocationClosesBothSSEEndsAndKeepsOtherAccountStreaming() async throws {

@@ -15,11 +15,12 @@ final class DesktopExtensionsCatalog: ObservableObject {
     private var selection: DesktopArtifactStore.Selection?
     private var download: UUID?
     private var reloadAfterDownload = false
+    private var keepLoadingVisible = false
     private var catalog: DesktopAppCatalog { model.store.desktopCatalog }
 
     init(model: AppModel) { self.model = model }
 
-    func load() {
+    func load(refresh: (() async throws -> DesktopAppIndex)? = nil) {
         guard case .extensions? = model.sheet, loadTask == nil else { return }
         guard download == nil else { reloadAfterDownload = true; return }
         selection = nil
@@ -29,13 +30,14 @@ final class DesktopExtensionsCatalog: ObservableObject {
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let index = try await catalog.refresh()
+                let index = try await (refresh ?? catalog.refresh)()
                 guard !Task.isCancelled else { return }
                 apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
             } catch {
                 guard !Task.isCancelled else { return }
                 listing = .failed(DesktopAppUX.listingError(error))
             }
+            keepLoadingVisible = false
             loadTask = nil
         }
     }
@@ -60,6 +62,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         reloadAfterDownload = false
+        keepLoadingVisible = false
     }
 
     func retry() {
@@ -112,8 +115,13 @@ final class DesktopExtensionsCatalog: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             defer { removing = false }
-            do { try await catalog.remove(using: model.runtimes) }
-            catch { notice = .failure("移除失败：\(DesktopAppUX.actionError(error))") }
+            do {
+                try await catalog.remove(using: model.runtimes)
+                if case .extensions? = model.sheet, listing == .loading {
+                    keepLoadingVisible = true
+                    load() // Joins an in-flight listing, or starts one if none is left.
+                }
+            } catch { notice = .failure("移除失败：\(DesktopAppUX.actionError(error))") }
         }
     }
 
@@ -129,13 +137,18 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 if removing {
                     item.removal = .active
                 } else if entry.state == .removing {
-                    item.removal = entry.pendingAccounts == [] ? .pendingCleanup : .pendingAccounts
+                    let active = model.runtimes.contains { runtime in
+                        entry.pendingAccounts?.contains(runtime.id) != false && runtime.desktopApps.exitTarget != nil
+                    }
+                    item.removal = entry.pendingAccounts == [] ? .pendingCleanup :
+                        (active ? .pendingAccounts : .pendingUninstall)
                 }
                 return item
             }
         }
         let spec = Self.spec(listing: listing, library: library, progress: progress)
-        return spec.showsApplications(installing: progress != nil, notice: notice?.text) ? spec : nil
+        return spec.showsApplications(installing: progress != nil, notice: notice?.text,
+                                      afterRemoval: keepLoadingVisible) ? spec : nil
     }
 
     static func spec(listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]?,
