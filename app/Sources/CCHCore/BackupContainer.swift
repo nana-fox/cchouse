@@ -349,6 +349,18 @@ public enum BackupContainer {
 
     // MARK: - Seal (Export)
 
+    /// A producer's measurement of the compressed bytes, checked during encryption.
+    public struct ArchiveIntegrity: Sendable {
+        let size: UInt64
+        let sha256: String
+
+        public init?(size: UInt64, sha256: String) {
+            guard size > 0, BackupManifest.isLowercaseSHA256(sha256) else { return nil }
+            self.size = size
+            self.sha256 = sha256
+        }
+    }
+
     public static func seal(
         manifest initialManifest: BackupManifest,
         secret: ProxySecret?,
@@ -356,6 +368,8 @@ public enum BackupContainer {
         browserArchiveURL: URL?,
         passphrase rawPassphrase: String,
         to destinationURL: URL,
+        expectedClaude: ArchiveIntegrity? = nil,
+        expectedBrowser: ArchiveIntegrity? = nil,
         chunkSize: Int = defaultChunkSize,
         iterations: UInt32 = defaultIterations,
         limits: Limits = Limits(),
@@ -374,9 +388,9 @@ public enum BackupContainer {
         }
 
         // Open archive inputs once with O_NOFOLLOW and verify regular files before computing sizes/digests.
-        let claudeInput = try claudeArchiveURL.map { try openArchiveInput($0, label: "Claude") }
+        let claudeInput = try openArchiveInput(claudeArchiveURL, expected: expectedClaude, label: "Claude")
         defer { if let fd = claudeInput?.fd { close(fd) } }
-        let browserInput = try browserArchiveURL.map { try openArchiveInput($0, label: "浏览器") }
+        let browserInput = try openArchiveInput(browserArchiveURL, expected: expectedBrowser, label: "浏览器")
         defer { if let fd = browserInput?.fd { close(fd) } }
 
         var manifest = initialManifest
@@ -526,7 +540,7 @@ public enum BackupContainer {
                     try flushFullChunks()
                 }
                 let streamedDigest = segmentHasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard streamedDigest == expectedSHA256 else {
+                guard streamedDigest == expectedSHA256, try readOptionalByte(from: fd) == nil else {
                     throw Error.digestMismatch(tag == .claudeArchive ? "Claude" : "浏览器")
                 }
             }
@@ -721,8 +735,12 @@ public enum BackupContainer {
         let sha256: String
     }
 
-    private static func openArchiveInput(_ url: URL, label: String) throws -> ArchiveInput {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    private static func openArchiveInput(_ url: URL?, expected: ArchiveIntegrity?, label: String) throws -> ArchiveInput? {
+        guard let url else {
+            guard expected == nil else { throw Error.digestMismatch(label) }
+            return nil
+        }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw Error.ioError("无法打开\(label)归档：\(String(cString: strerror(errno)))")
         }
@@ -730,6 +748,15 @@ public enum BackupContainer {
         guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             close(fd)
             throw Error.invalidFormat("\(label)归档不是普通文件")
+        }
+        // The guest already supplied the digest for the manifest. Verify the very same
+        // descriptor in the TLV loop instead of reading the archive twice.
+        if let expected {
+            guard st.st_size == expected.size else {
+                close(fd)
+                throw Error.digestMismatch(label)
+            }
+            return ArchiveInput(fd: fd, size: expected.size, sha256: expected.sha256)
         }
         var hasher = SHA256()
         var total: UInt64 = 0
