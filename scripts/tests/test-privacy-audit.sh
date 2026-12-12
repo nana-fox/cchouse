@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -190,6 +191,33 @@ with tempfile.TemporaryDirectory() as directory:
     app = root / 'payload/cchouse.app'
     guest = app / 'Contents/Resources/guest'
     guest.mkdir(parents=True)
+    scheme = guest / 'cch-set-color-scheme'
+    shutil.copy(repo / 'guest-image/cchbin' / scheme.name, scheme)
+    scheme.chmod(0o755)
+    result = run('--bundle', app)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
+    original = scheme.read_bytes()
+    socket = b'/tmp/.X11-unix/X0'
+    statement, = [line for line in original.splitlines() if socket in line]
+    for replacement, expected in (
+        (statement.replace(socket, socket + b'1'), {'build-machine-path'}),
+        (statement + b' # /tmp/build/source', {'build-machine-path'}),
+        (statement + b'\t# changed', {'build-machine-path'}),
+        (statement + b' # ' + values[3].encode(), {'build-machine-path', 'credential'}),
+        (statement + b'\n# ' + values[0].encode(), {'personal-home-path'}),
+    ):
+        scheme.write_bytes(original.replace(statement, replacement))
+        result = run('--bundle', app)
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert {line.rsplit(': ', 1)[1] for line in result.stdout.splitlines()} == expected, result.stdout
+    scheme.write_bytes(original)
+    other = guest / 'other'
+    scheme.rename(other)
+    result = run('--bundle', app)
+    assert result.returncode == 1 and 'build-machine-path' in result.stdout, result
+    other.unlink()
+
     elf = guest / 'cch-guestd'
     build_paths = [values[0].encode(), b'/home/' + b'build-user/project',
                    b'/build/' + b'.cargo/registry/src/dependency/lib.rs',
@@ -207,5 +235,5 @@ with tempfile.TemporaryDirectory() as directory:
     result = subprocess.run([scan, '--bundle', app], env=dict(env, HOME=custom_home), capture_output=True, text=True)
     assert result.returncode == 1 and 'build-machine-path' in result.stdout, result
     assert custom_home not in result.stdout + result.stderr
-print('privacy-audit: URI placeholders, content-pinned fixture exceptions, git-visible worktree scope, history, and guest ELF passed')
+print('privacy-audit: URI placeholders, content-pinned fixture exceptions, git-visible worktree scope, history, guest X11 and ELF passed')
 PY

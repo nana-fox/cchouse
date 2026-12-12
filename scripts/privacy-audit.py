@@ -276,6 +276,19 @@ def plist_fields(value):
         yield value
 
 
+def bundle_string_hits(data, path, guest_resource):
+    for number, match in enumerate(EXECUTABLE_STRINGS.finditer(data), 1):
+        for category in categories(match[0], executable=True, guest_resource=guest_resource):
+            # This guest runtime socket is not a build path. Pin the entire source line,
+            # including both LF boundaries, since tabs and NULs also split executable strings.
+            if (category == "build-machine-path"
+                    and path == b"Contents/Resources/guest/cch-set-color-scheme"
+                    and data[match.start() - 1:match.end() + 1] ==
+                    b'\n        check(not os.environ.get("DISPLAY") or not Path("/tmp/.X11-unix/X0").exists())\n'):
+                continue
+            yield number, category
+
+
 def scan_bundle(root):
     if not root.is_dir() or root.is_symlink():
         raise ValueError("expected a regular bundle directory")
@@ -310,8 +323,7 @@ def scan_bundle(root):
                         # Scan literal host paths and credentials in executable strings. Embedded
                         # library contacts and service addresses are not bundle text resources.
                         with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                            strings = (match[0] for match in EXECUTABLE_STRINGS.finditer(data))
-                            failures += report(hits(strings, executable=True, guest_resource=guest_resource),
+                            failures += report(bundle_string_hits(data, path, guest_resource),
                                                path, "bundle strings:")
                     elif path == b"Contents/Resources/Packages.gz":
                         with gzip.GzipFile(fileobj=stream) as index:
