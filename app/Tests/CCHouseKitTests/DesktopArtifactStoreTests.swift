@@ -1,3 +1,4 @@
+import AppKit
 import CCHCore
 import CryptoKit
 import Darwin
@@ -105,6 +106,97 @@ final class DesktopArtifactStoreTests: XCTestCase {
     private func selection(_ store: DesktopArtifactStore) throws -> DesktopArtifactStore.Selection {
         try store.selection(index: store.accept(signed(serial: 1, apps: true)),
                             baseDiskID: Self.base, hostVersion: "0.1.21")
+    }
+
+    private func cachedStore() async throws -> (DesktopArtifactStore, DesktopArtifactStore.Selection) {
+        let store = try makeStore()
+        let selected = try selection(store)
+        Origin.set { request in
+            (200, [:], request.url?.pathExtension == "json" ? Self.manifest : Self.artifact)
+        }
+        try await store.cache(selected)
+        return (store, selected)
+    }
+
+    func testRemovalRetainsReferencedOrUnexpectedBundleContents() async throws {
+        let (store, selected) = try await cachedStore()
+        let id = try XCTUnwrap(AccountID("fixture"))
+        let account = store.paths.accountDir(id)
+        try FileManager.default.createDirectory(at: account, withIntermediateDirectories: true)
+        try Data(count: 4096).write(to: store.paths.disk(id))
+        var record = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: store.paths.disk(id)), neverAdmitted: false)
+        record.apps = [.init(version: selected.app.version, digest: Self.manifestDigest)]
+        try record.write(in: account)
+        let directory = store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest)
+        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        XCTAssertThrowsError(try store.finishRemoval()) { XCTAssertEqual($0 as? DesktopAppError, .busy) }
+        XCTAssertEqual(try store.beginRemoval(), [id])
+        XCTAssertThrowsError(try store.finishRemoval()) { XCTAssertEqual($0 as? DesktopAppError, .busy) }
+        try store.settledRemoval(id)
+        XCTAssertThrowsError(try store.finishRemoval()) { XCTAssertEqual($0 as? DesktopAppError, .busy) }
+        record.apps = []
+        try record.write(in: account)
+        XCTAssertEqual(chmod(directory.path, 0o755), 0)
+        XCTAssertThrowsError(try store.finishRemoval()) { XCTAssertEqual($0 as? DesktopAppError, .invalidArtifact) }
+        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        let unexpected = directory.appendingPathComponent("unexpected")
+        try Data([1]).write(to: unexpected)
+        XCTAssertThrowsError(try store.finishRemoval()) { XCTAssertEqual($0 as? DesktopAppError, .invalidArtifact) }
+        XCTAssertEqual(try Data(contentsOf: unexpected), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("manifest.json")), Self.manifest)
+        XCTAssertEqual(try store.library().entries.first?.state, .removing)
+    }
+
+    @MainActor
+    func testResumeRemovalAfterPartialUnlinkHonorsLeaseAndAllowsReinstall() async throws {
+        _ = NSApplication.shared
+        let (store, selected) = try await cachedStore()
+        let directory = store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest)
+        let manifest = directory.appendingPathComponent("manifest.json")
+        XCTAssertEqual(try store.beginRemoval(), [])
+        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        try FileManager.default.removeItem(at: directory.appendingPathComponent(Self.pkg + ".deb"))
+        try store.sweepOrphans()
+        let reader = open(directory.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertGreaterThanOrEqual(reader, 0)
+        defer { close(reader) }
+        XCTAssertEqual(flock(reader, LOCK_SH | LOCK_NB), 0)
+        XCTAssertThrowsError(try store.finishRemoval()) { XCTAssertEqual($0 as? DesktopAppError, .busy) }
+        XCTAssertEqual(try Data(contentsOf: manifest), Self.manifest)
+        XCTAssertEqual(try store.library().entries.first?.pendingAccounts, [])
+        XCTAssertEqual(flock(reader, LOCK_UN), 0)
+
+        do {
+            try await store.cache(selected)
+            XCTFail("Cannot reinstall during removal")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .busy) }
+        let disk = store.paths.root.appendingPathComponent("fixture.raw")
+        try Data(count: 4096).write(to: disk)
+        XCTAssertThrowsError(try store.admit(selected, previousDigest: nil, disk: disk) { _, _ in }) {
+            XCTAssertEqual($0 as? DesktopAppError, .busy)
+        }
+
+        let model = try AppModel(paths: store.paths, secrets: MemorySecretStore())
+        defer { model.shutdownControl() }
+        let applications = model.extensionsCatalog.applications
+        let row = try XCTUnwrap(applications.visibleSpec?.rows.first)
+        XCTAssertEqual(row.actionTitle, "继续移除")
+        XCTAssertTrue(row.actionEnabled)
+        XCTAssertFalse(row.detail.contains("退出"))
+        applications.remove()
+        XCTAssertEqual(applications.visibleSpec?.rows.first?.actionTitle, "正在移除…")
+        XCTAssertEqual(applications.visibleSpec?.rows.first?.actionEnabled, false)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while applications.removing, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(applications.removing)
+        XCTAssertNil(applications.notice)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertTrue(try store.library().entries.isEmpty)
+        try await store.cache(selected)
+        XCTAssertEqual(try store.library().entries.first?.state, .cached)
+        try store.admit(selected, previousDigest: nil, disk: disk) { lease, _ in
+            XCTAssertEqual(lease.manifest.baseDiskID, Self.base)
+        }
     }
 
     func testDesktopRequestIdleTimeout() async throws {
@@ -410,7 +502,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
 
     private func makeStore() throws -> DesktopArtifactStore {
         let paths = CCHPaths(root: FileManager.default.temporaryDirectory
-            .appendingPathComponent("cch-desktop-test-" + UUID().uuidString))
+            .appendingPathComponent("cch-app-\(UUID().uuidString.prefix(12))"))
         try DataLayout.prepare(paths.root)
         roots.append(paths.root)
         return .init(paths: paths, https: PluginHTTPS(testProtocol: Origin.self),

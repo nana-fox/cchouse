@@ -1,3 +1,4 @@
+import AppKit
 import CCHCore
 import Darwin
 import Foundation
@@ -6,6 +7,67 @@ import XCTest
 
 @MainActor
 final class DesktopPackageRecoveryTests: XCTestCase {
+    func testGlobalRemovalResumesOnlyBusyAccountAfterRestart() async throws {
+        _ = NSApplication.shared
+        let a = try Fixture(installed: true)
+        defer { a.close() }
+        let b = try Fixture(installed: true, sharedStore: a.runtime.store, name: "second")
+        defer { b.close() }
+        let paths = a.runtime.paths
+        let catalog = a.runtime.store.desktopCatalog
+        let digest = try XCTUnwrap(a.record().apps.first?.digest)
+        let bundle = ["app_version": "1.0", "base_disk_id": digest, "manifest_sha256": digest]
+        let entry: [String: Any] = ["id": DesktopGuest.appID, "name": DesktopAppUX.name,
+                                    "state": "cached", "bundles": [bundle]]
+        let bytes = try JSONSerialization.data(withJSONObject: ["version": 1, "entries": [entry]])
+        try FileOps.writeAtomically(bytes, to: paths.appLibraryFile, mode: 0o600)
+        catalog.reload()
+
+        let busy = a.serve { guest in
+            try await guest.handshake(installed: true)
+            let status = try await guest.request("desktop_status")
+            try await guest.reply(status, guest.snapshot(installed: true))
+            let freeze = try await guest.request("desktop_quiesce")
+            let lease = try XCTUnwrap(freeze["lease_id"]?.string)
+            try await guest.reply(freeze, ["quiescence": ["lease_id": lease, "purpose": "package", "state": "busy"]])
+            try await guest.release(lease)
+        }
+        let settled = b.serve { guest in
+            try await guest.handshake(installed: true)
+            try await guest.completeUninstall()
+        }
+        defer { busy.cancel(); settled.cancel() }
+        do {
+            try await catalog.remove(using: [a.runtime, b.runtime])
+            XCTFail("The first account is busy")
+        } catch { XCTAssertEqual(error as? DesktopGuest.Code, .busy) }
+        try await busy.value
+        try await settled.value
+        XCTAssertTrue(try b.record().apps.isEmpty)
+        let pending = try XCTUnwrap(catalog.artifacts.library().entries.first)
+        XCTAssertEqual(pending.state, .removing)
+        XCTAssertEqual(pending.pendingAccounts, [a.runtime.id])
+
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore())
+        defer { model.shutdownControl() }
+        let applications = model.extensionsCatalog.applications
+        let row = try XCTUnwrap(applications.visibleSpec?.rows.first)
+        XCTAssertEqual(row.actionTitle, "继续移除")
+        XCTAssertTrue(row.actionEnabled)
+        XCTAssertTrue(row.detail.contains("退出 Claude Desktop"))
+        XCTAssertEqual(model.desktopRow(for: try XCTUnwrap(model.runtime(a.runtime.id)))?.spec.open, .disabled)
+
+        // The settled account still exists on disk but has no runtime in the retry.
+        // Re-enumerating it would make the removal fail with busy.
+        let resumed = Task.detached { try await a.guest.completeUninstall() }
+        defer { resumed.cancel() }
+        try await model.store.desktopCatalog.remove(using: [a.runtime])
+        try await resumed.value
+        XCTAssertTrue(try a.record().apps.isEmpty)
+        XCTAssertTrue(try catalog.artifacts.library().entries.isEmpty)
+        XCTAssertNil(applications.visibleSpec)
+    }
+
     func testMissingJobClearsDurablePendingAndReleasesGuestLease() async throws {
         let fixture = try Fixture(pending: true)
         defer { fixture.close() }
@@ -220,7 +282,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
 
     @MainActor
     private struct Fixture {
-        let root: URL
+        let ownsRoot: Bool
         let runtime: AccountRuntime
         let writer: SerialFDWriter
         let channel: GuestChannel
@@ -230,11 +292,12 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         let boot = DesktopGuest.newID()
 
         init(pending: Bool = false, installed: Bool = false, registration writeRegistration: Bool = true,
-             share: Bool = false) throws {
-            root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-desktop-job-\(UUID())")
-            let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
+             share: Bool = false, sharedStore: AccountStore? = nil, name: String = "fixture") throws {
+            ownsRoot = sharedStore == nil
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-job-\(UUID().uuidString.prefix(12))")
+            let store = sharedStore ?? AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
             try store.prepareDirectories()
-            let id = try XCTUnwrap(AccountID("fixture"))
+            let id = try XCTUnwrap(AccountID(name))
             let config = AccountConfig(id: id, displayName: "Fixture", macAddress: "02:00:00:00:00:01",
                                        cpus: 2, memoryMiB: 6144, network: .offline, proxy: nil, machineIdB64: "")
             let directory = store.paths.accountDir(id)
@@ -303,7 +366,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             runtime.teardown(error: nil)
             Darwin.close(fd)
             peer.close()
-            try? FileManager.default.removeItem(at: root)
+            if ownsRoot { try? FileManager.default.removeItem(at: runtime.paths.root) }
         }
     }
 
@@ -328,12 +391,39 @@ final class DesktopPackageRecoveryTests: XCTestCase {
 
         func prepareUninstall() async throws -> String {
             try await handshake(installed: true)
+            return try await freezeForUninstall()
+        }
+
+        func freezeForUninstall() async throws -> String {
             let status = try await request("desktop_status")
             try await reply(status, snapshot(installed: true))
             let freeze = try await request("desktop_quiesce")
             let lease = try XCTUnwrap(freeze["lease_id"]?.string)
             try await reply(freeze, ["quiescence": clear(lease)])
             return lease
+        }
+
+        func completeUninstall() async throws {
+            let lease = try await freezeForUninstall()
+            let proof = try await request("desktop_status")
+            try await reply(proof, snapshot(installed: true, quiescence: clear(lease)))
+            let submit = try await request("desktop_package")
+            XCTAssertEqual(submit["kind"]?.string, "uninstall")
+            let job = ["job_id": lease, "app_id": DesktopGuest.appID, "kind": "uninstall", "state": "succeeded"]
+            try await reply(submit, ["job": job])
+            let query = try await request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, lease)
+            var result = snapshot()
+            result["job"] = job
+            try await reply(query, result)
+            try await release(lease)
+        }
+
+        func release(_ lease: String) async throws {
+            let freeze = try await request("desktop_quiesce")
+            try await reply(freeze, ["quiescence": clear(lease)])
+            let release = try await request("desktop_release")
+            try await reply(release, ["lease_id": lease])
         }
 
         func proveMissing(lease: String, installed: Bool = false, incomplete: Bool = false) async throws {

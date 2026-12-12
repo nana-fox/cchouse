@@ -222,7 +222,7 @@ final class ExtensionsCatalog: ObservableObject {
         library.map { library in
             library.plugins.map {
                 .init(id: $0.id, name: $0.name, version: $0.version, description: $0.description,
-                      local: $0.source == .local, removing: $0.state == .removing)
+                      local: $0.source == .local, removal: $0.state == .removing ? .active : nil)
             }
         }
     }
@@ -355,7 +355,10 @@ struct ExtensionsSheet: View {
                 let artifact = application ? nil : model.store.pluginLibrary?.plugins.first { $0.id == row.id }
                 ExtensionsSheetRow(row: row, artifact: artifact, install: {
                     if application { applications.install() } else { catalog.install(row.id) }
-                }, remove: { confirmation = .remove(row, application: application) }, update: {
+                }, remove: {
+                    if application && row.action == .resumeRemoval { applications.remove() }
+                    else { confirmation = .remove(row, application: application) }
+                }, update: {
                     if catalog.isRunning(row.id) { confirmation = .update(row) }
                     else { catalog.update(row.id) }
                 })
@@ -400,8 +403,8 @@ private struct ExtensionsSheetRow: View {
         switch row.action {
         case .install:
             Button("安装", action: install).buttonStyle(.cc)
-        case .remove:
-            Button("移除", action: remove).buttonStyle(.cc)
+        case .remove, .resumeRemoval:
+            Button(row.actionTitle, action: remove).buttonStyle(.cc)
         case .update:
             HStack(spacing: 8) {
                 if let title = row.secondaryActionTitle { Button(title, action: remove).buttonStyle(.ccLinkQuiet) }

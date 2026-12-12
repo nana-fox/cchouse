@@ -16,5 +16,7 @@
 | apps-listed | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-delisted | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-removing | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| apps-resume-accounts | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| apps-resume-cleanup | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-installing | 1 |  | 正在读取扩展列表… | 0 | 0 | Hello HTTP | — | 0 |
 | apps-notice | 1 |  | — | 0 | 0 | Hello HTTP | — | 0 |

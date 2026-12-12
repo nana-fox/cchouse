@@ -122,8 +122,14 @@ final class DesktopExtensionsCatalog: ObservableObject {
                     guard let left = DebianVersion($0.version), let right = DebianVersion($1.version) else { return false }
                     return left < right
                 }) else { return nil }
-                return .init(id: entry.id, name: entry.name, version: bundle.version, description: entry.description,
-                             local: false, removing: entry.state == .removing || removing)
+                var item = ExtensionsSheetSpec.InstalledItem(id: entry.id, name: entry.name, version: bundle.version,
+                                                             description: entry.description, local: false)
+                if removing {
+                    item.removal = .active
+                } else if entry.state == .removing {
+                    item.removal = entry.pendingAccounts == [] ? .pendingCleanup : .pendingAccounts
+                }
+                return item
             }
         }
         let spec = Self.spec(listing: listing, library: library, progress: progress)
