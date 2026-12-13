@@ -315,6 +315,17 @@ final class AccountPlugins {
         }
     }
 
+    /// A failed guest keeps its desired item. Remove just that item and await the stop proof.
+    /// Releasing the edit schedules reconciliation with the current, unchanged user intent.
+    func retry(_ id: String) async throws {
+        guard let runtime, let entry = eligible.first(where: { $0.id == id }),
+              projection(entry).phase == .failed, snapshot?.results[id]?.state == .failed,
+              snapshot?.results[id]?.code != "artifact_mismatch", !artifactFailures.contains(id),
+              let owner = runtime.beginPluginEdit(id) else { throw PluginControlError.busy }
+        defer { runtime.finishPluginEdit(owner) }
+        try await proveStopped(id, owner: owner, timeout: PluginManager.disableTimeout(vm: runtime.vmState))
+    }
+
     func proveStopped(_ plugin: String?, owner: AccountTxn.Permit, timeout: Duration) async throws {
         cancelUnsent()
         let deadline = ContinuousClock.now.advanced(by: timeout)
@@ -420,7 +431,9 @@ final class AccountPlugins {
         }
         lastPhase[entry.id] = phase
         return Projection(phase: phase, enabled: enabled, toggleAllowed: toggleAllowed, port: credentials[entry.id]?.hostPort,
-                          listening: proxy.listening(entry.id), failureCode: status?.code)
+                          listening: proxy.listening(entry.id),
+                          failureCode: artifactFailures.contains(entry.id) ? "artifact_mismatch"
+                              : (credentials[entry.id] == nil ? "missing_credential" : status?.code))
     }
 
     func copyToken(for entry: PluginLibrary.Entry, to pasteboard: NSPasteboard = .general) -> Bool {

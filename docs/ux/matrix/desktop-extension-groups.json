@@ -188,11 +188,61 @@
     "application" : [
 
     ],
-    "applicationRetry" : false,
-    "applicationStatus" : "应用库无法读取",
+    "applicationRetry" : true,
+    "applicationStatus" : "无法读取已安装的应用",
     "applicationStatusIsError" : true,
     "applicationVisible" : true,
     "id" : "apps-unreadable",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "",
+        "actionEnabled" : false,
+        "detail" : "暂无兼容版本",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-unsupported",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "",
+        "actionEnabled" : false,
+        "detail" : "需要更新 cchouse",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-outdated",
     "service" : [
       {
         "action" : "安装",
@@ -287,7 +337,7 @@
         "action" : "继续移除",
         "actionEnabled" : true,
         "badge" : "已下架",
-        "detail" : "移除未完成。请在相关账号中退出 Claude Desktop，再点「继续移除」。",
+        "detail" : "请先在「工作账号」中退出 Claude Desktop",
         "id" : "claude-desktop",
         "name" : "Claude Desktop"
       }
@@ -313,7 +363,7 @@
         "action" : "继续移除",
         "actionEnabled" : true,
         "badge" : "已下架",
-        "detail" : "移除未完成。点「继续移除」重试。",
+        "detail" : "移除未完成",
         "id" : "claude-desktop",
         "name" : "Claude Desktop"
       }
@@ -359,7 +409,7 @@
         "action" : "继续移除",
         "actionEnabled" : true,
         "badge" : "已下架",
-        "detail" : "移除未完成。点「继续移除」清理本机安装包。",
+        "detail" : "移除未完成",
         "id" : "claude-desktop",
         "name" : "Claude Desktop"
       }

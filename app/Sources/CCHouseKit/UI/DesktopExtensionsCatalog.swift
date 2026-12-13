@@ -52,8 +52,8 @@ final class DesktopExtensionsCatalog: ObservableObject {
         }.first
         listing = .loaded(index.apps.map { app in
             let block: ExtensionsSheetSpec.IndexItem.Block?
-            if !app.supports(hostVersion: hostVersion) { block = .updateRequired }
-            else { block = selection == nil ? .unsupported : nil }
+            if !app.supports(hostVersion: hostVersion) { block = .unsupported(ExtensionsSheetSpec.updateRequired) }
+            else { block = selection == nil ? .unsupported(DesktopAppUX.unsupported) : nil }
             return .init(id: app.id, name: app.name, version: app.version, description: app.description, block: block)
         })
     }
@@ -137,11 +137,11 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 if removing {
                     item.removal = .active
                 } else if entry.state == .removing {
-                    let active = model.runtimes.contains { runtime in
+                    let active = model.runtimes.filter { runtime in
                         entry.pendingAccounts?.contains(runtime.id) != false && runtime.desktopApps.exitTarget != nil
-                    }
+                    }.map(\.config.displayName)
                     item.removal = entry.pendingAccounts == [] ? .pendingCleanup :
-                        (active ? .pendingAccounts : .pendingUninstall)
+                        (active.isEmpty ? .pendingUninstall : .pendingAccounts(active))
                 }
                 return item
             }
@@ -154,7 +154,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     static func spec(listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]?,
                      progress: DesktopArtifactStore.DownloadProgress? = nil) -> ExtensionsSheetSpec {
         guard let library else {
-            return .init(status: "应用库无法读取", statusIsError: true, retry: false, libraryUnreadable: true, rows: [])
+            return .init(status: "无法读取已安装的应用", statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
         }
         let installing = progress.map {
             [DesktopGuest.appID: ExtensionsSheetSpec.progress(received: Int64($0.receivedBytes), total: Int64($0.totalBytes))]
