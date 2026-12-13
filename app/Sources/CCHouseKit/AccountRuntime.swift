@@ -158,17 +158,35 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Only the tail of this boot's console (truncated when the VM is built) is read.
     nonisolated static let consoleTailBytes = 64 * 1024
 
-    /// Root filesystem mount failure or ext4 damage, read after a startup timeout only.
-    /// Generic mount failures count only when they name the root filesystem.
-    nonisolated static func consoleShowsFilesystemDamage(_ log: URL, limit: Int = consoleTailBytes) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: log) else { return false }
+    /// At most `limit` bytes from the end, even while the guest keeps appending.
+    nonisolated static func consoleTail(_ log: URL, limit: Int = consoleTailBytes, afterSeek: () -> Void = {}) -> Data? {
+        guard limit > 0, let handle = try? FileHandle(forReadingFrom: log) else { return nil }
         defer { try? handle.close() }
         guard let end = try? handle.seekToEnd(), end > 0,
-              (try? handle.seek(toOffset: end - min(end, UInt64(max(limit, 0))))) != nil,
-              let tail = try? handle.readToEnd() else { return false }
+              (try? handle.seek(toOffset: end - min(end, UInt64(limit)))) != nil else { return nil }
+        afterSeek()
+        return try? handle.read(upToCount: limit)
+    }
+
+    /// Root filesystem mount failure or ext4 damage, read after a startup timeout only.
+    /// A log not written since `bootStarted` is left over from an earlier boot and is ignored.
+    /// Generic mount failures count only when they name the root filesystem.
+    nonisolated static func consoleShowsFilesystemDamage(_ log: URL, since bootStarted: Date?,
+                                                         limit: Int = consoleTailBytes) -> Bool {
+        guard let bootStarted,
+              let modified = (try? FileManager.default.attributesOfItem(atPath: log.path))?[.modificationDate] as? Date,
+              modified >= bootStarted, let tail = consoleTail(log, limit: limit) else { return false }
         return String(decoding: tail, as: UTF8.self).split(whereSeparator: \.isNewline).contains { line in
             line.contains("(initramfs)") || line.contains("EXT4-fs error") || line.contains("Structure needs cleaning")
-                || (line.contains("Failed to mount") && (line.contains("root file system") || line.contains("sysroot")))
+                || (line.contains("Failed to mount") && namesRootFilesystem(line))
+        }
+    }
+
+    private nonisolated static func namesRootFilesystem(_ line: Substring) -> Bool {
+        if line.contains("root file system") || line.contains("root filesystem") { return true }
+        return line.split(whereSeparator: \.isWhitespace).contains { word in
+            let token = word.drop { $0 == "(" }.reversed().drop { ".,:;)".contains($0) }.reversed()
+            return ["sysroot", "/sysroot", "sysroot.mount"].contains(String(token))
         }
     }
 
@@ -582,6 +600,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// The VZ completion publishes power state before the guest channel can answer.
     func didStartMachine(for instance: UUID,
                          timeout: GuestStartupTimeout = .ordinary,
+                         consoleSince: Date? = nil,
                          scheduleDeadline: (@escaping @MainActor () -> Void) -> Void = { fire in
                              DispatchQueue.main.asyncAfter(deadline: .now() + 30) { fire() }
                          }, connectGuest: () -> Void) {
@@ -596,7 +615,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             self.bootText = nil
             guard self.guestStartup == .waiting else { return }
             let console = self.paths.logsDir(self.id).appendingPathComponent("console.log")
-            let reason: GuestStartupTimeout = Self.consoleShowsFilesystemDamage(console) ? .filesystemDamaged : timeout
+            let reason: GuestStartupTimeout = Self.consoleShowsFilesystemDamage(console, since: consoleSince) ? .filesystemDamaged : timeout
             self.guestStartup = .timedOut(reason)
             self.flushStartWaiters(for: instance, .failure(reason))
         }
@@ -865,6 +884,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             defer {
                 if let desktopPermit, desktopPermit != owner { store.release(desktopPermit) }
             }
+            // VMFactory truncates console.log; an older modification time means it kept a previous boot's log.
+            let consoleSince = Date()
             let built = try VMFactory.make(.init(config: config, paths: paths, network: mode, gatewayFD: gw?.guestFD,
                                                  displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
@@ -902,7 +923,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 case .run:
                     guard let self else { return }
                     let timeout: GuestStartupTimeout = owner?.kind == .bind ? .boundFixedNode : .ordinary
-                    self.didStartMachine(for: readyVM, timeout: timeout) {
+                    self.didStartMachine(for: readyVM, timeout: timeout, consoleSince: consoleSince) {
                         if !desktopMaintenance { self.recheckMountedFolders() }
                         self.guest.attach(to: machine)
                         self.startTimers()
