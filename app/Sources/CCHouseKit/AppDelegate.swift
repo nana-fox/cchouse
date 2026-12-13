@@ -153,6 +153,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 self?.confirmShutdownForUpdate(runningCount: runningCount, completion: completion)
             },
             showNotice: { [weak model] message in model?.showToast(message, duration: 5) },
+            isAppActive: { NSApp.isActive },
             observeActivityChanges: { [weak model] handler in
                 model?.observeUpdateActivityChanges(handler) ?? AnyCancellable {}
             }
@@ -171,19 +172,68 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         updater.startIfEligible(host: host)
     }
 
-    private func confirmShutdownForUpdate(runningCount: Int, completion: @escaping (Bool) -> Void) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { completion(false); return }
-            self.activateUnlessBackground()
-            let alert = NSAlert()
-            alert.alertStyle = .informational
-            alert.messageText = AppUpdateRelaunchGate.shutdownConfirmationTitle()
-            alert.informativeText = AppUpdateRelaunchGate.shutdownConfirmationMessage(runningCount: runningCount)
-            alert.addButton(withTitle: "关闭并更新")
-            alert.addButton(withTitle: "稍后")
-            let response = alert.runModal()
-            completion(response == .alertFirstButtonReturn)
+    enum ShutdownConfirmationPresentation: Equatable {
+        case sheetModal(NSWindow)
+        case runLoopModal
+    }
+
+    static func shutdownConfirmationPresentation(for window: NSWindow?) -> ShutdownConfirmationPresentation {
+        if let window, window.isVisible, window.attachedSheet == nil {
+            return .sheetModal(window)
         }
+        return .runLoopModal
+    }
+
+    static func makeShutdownConfirmationAlert(runningCount: Int) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = AppUpdateRelaunchGate.shutdownConfirmationTitle()
+        alert.informativeText = AppUpdateRelaunchGate.shutdownConfirmationMessage(runningCount: runningCount)
+        alert.addButton(withTitle: "关闭并更新")
+        alert.addButton(withTitle: "稍后")
+        return alert
+    }
+
+    /// Presents the running-VM shutdown confirmation without ever calling `runModal()` on a
+    /// GCD main-queue block (which would starve `DispatchQueue.main` / `@MainActor` tasks,
+    /// `ControlServer`, and VM callbacks while accounts are live).
+    static func presentShutdownConfirmation(
+        runningCount: Int,
+        windowProvider: @escaping @MainActor () -> NSWindow?,
+        activate: @escaping @MainActor () -> Void,
+        scheduleOnRunLoop: (@escaping @MainActor () -> Void) -> Void = { block in
+            RunLoop.main.perform(inModes: [.default, .modalPanel]) {
+                MainActor.assumeIsolated(block)
+            }
+        },
+        beginSheet: @escaping @MainActor (NSAlert, NSWindow, @escaping (NSApplication.ModalResponse) -> Void) -> Void = { alert, window, done in
+            PanelPresenter.present(alert, over: window, completion: done)
+        },
+        runModal: @escaping @MainActor (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        scheduleOnRunLoop {
+            activate()
+            let alert = makeShutdownConfirmationAlert(runningCount: runningCount)
+            switch shutdownConfirmationPresentation(for: windowProvider()) {
+            case .sheetModal(let hostWindow):
+                beginSheet(alert, hostWindow) { response in
+                    completion(response == .alertFirstButtonReturn)
+                }
+            case .runLoopModal:
+                let response = runModal(alert)
+                completion(response == .alertFirstButtonReturn)
+            }
+        }
+    }
+
+    private func confirmShutdownForUpdate(runningCount: Int, completion: @escaping (Bool) -> Void) {
+        Self.presentShutdownConfirmation(
+            runningCount: runningCount,
+            windowProvider: { [weak self] in self?.window },
+            activate: { [weak self] in self?.activateUnlessBackground() },
+            completion: completion
+        )
     }
 
     private struct DevRootRefusal: Error, CustomStringConvertible { let description: String }

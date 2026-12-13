@@ -7,6 +7,8 @@ import Foundation
 public enum AppUpdateSuppression: String, Equatable, CaseIterable, Sendable {
     /// Local development bundle (`com.cchouse.app.dev`).
     case devBuild
+    /// Not running from the signed production `com.cchouse.app` `.app` bundle (e.g. `swift run`).
+    case nonProductionBundle
     /// Automated background execution (`CCH_BACKGROUND=1`).
     case backgroundMode
     /// Isolated data root (`CCHOUSE_HOME` set to a path other than the release default).
@@ -19,6 +21,7 @@ public enum AppUpdateSuppression: String, Equatable, CaseIterable, Sendable {
     public var notice: String {
         switch self {
         case .devBuild: return "开发版不检查更新"
+        case .nonProductionBundle: return "仅正式 cchouse.app 支持自动更新"
         case .backgroundMode: return "后台模式不检查更新"
         case .customDataRoot: return "独立数据目录不检查更新"
         case .uiPreview: return "预览模式不检查更新"
@@ -43,20 +46,25 @@ public enum AppUpdateAvailability: Equatable, Sendable {
     }
 }
 
-/// Pure evaluator for the 5 non-production / isolation conditions that suppress Sparkle startup.
+/// Pure evaluator for the non-production / isolation conditions that suppress Sparkle startup.
 public struct AppUpdateEnvironment: Equatable, Sendable {
+    public static let productionBundleID = "com.cchouse.app"
+
     public var devBuild: Bool
+    public var bundleIdentifier: String?
     public var environment: [String: String]
     public var defaultDataRoot: URL
     public var bundlePath: String
     public var isReadOnlyVolume: Bool
 
     public init(devBuild: Bool = DevBuild.current,
+                bundleIdentifier: String? = Bundle.main.bundleIdentifier,
                 environment: [String: String] = ProcessInfo.processInfo.environment,
                 defaultDataRoot: URL = CCHPaths.defaultRoot(),
                 bundlePath: String = Bundle.main.bundleURL.path,
                 isReadOnlyVolume: Bool? = nil) {
         self.devBuild = devBuild
+        self.bundleIdentifier = bundleIdentifier
         self.environment = environment
         self.defaultDataRoot = defaultDataRoot
         self.bundlePath = bundlePath
@@ -68,6 +76,8 @@ public struct AppUpdateEnvironment: Equatable, Sendable {
         var reasons: [AppUpdateSuppression] = []
         if devBuild {
             reasons.append(.devBuild)
+        } else if !Self.isProductionAppBundle(bundleIdentifier: bundleIdentifier, bundlePath: bundlePath) {
+            reasons.append(.nonProductionBundle)
         }
         if environment[AppDelegate.backgroundKey] == "1" {
             reasons.append(.backgroundMode)
@@ -82,6 +92,10 @@ public struct AppUpdateEnvironment: Equatable, Sendable {
             reasons.append(.readOnlyOrTranslocated)
         }
         return reasons
+    }
+
+    public static func isProductionAppBundle(bundleIdentifier: String?, bundlePath: String) -> Bool {
+        bundleIdentifier == productionBundleID && bundlePath.hasSuffix(".app")
     }
 
     public func availability() -> AppUpdateAvailability {
@@ -281,6 +295,7 @@ public final class AppUpdateRelaunchCoordinator {
     private let prepareForTerminationHandler: () -> Void
     private let confirmShutdownHandler: (_ runningCount: Int, _ completion: @escaping (Bool) -> Void) -> Void
     private let showNoticeHandler: (String) -> Void
+    private let isAppActive: () -> Bool
     private let observeActivityChanges: (@escaping () -> Void) -> AnyCancellable
     private var installHandler: (() -> Void)?
     private var activityCancellable: AnyCancellable?
@@ -290,11 +305,13 @@ public final class AppUpdateRelaunchCoordinator {
                 prepareForTermination: @escaping () -> Void,
                 confirmShutdown: @escaping (_ runningCount: Int, _ completion: @escaping (Bool) -> Void) -> Void,
                 showNotice: @escaping (String) -> Void,
+                isAppActive: @escaping () -> Bool = { true },
                 observeActivityChanges: @escaping (@escaping () -> Void) -> AnyCancellable = { _ in AnyCancellable {} }) {
         self.activitySnapshot = activitySnapshot
         self.prepareForTerminationHandler = prepareForTermination
         self.confirmShutdownHandler = confirmShutdown
         self.showNoticeHandler = showNotice
+        self.isAppActive = isAppActive
         self.observeActivityChanges = observeActivityChanges
     }
 
@@ -339,6 +356,12 @@ public final class AppUpdateRelaunchCoordinator {
             proceedWithRelaunch()
         case .confirmShutdown(let runningCount):
             stopObserving()
+            if !isAppActive() {
+                // App is in the background: never steal focus with a shutdown dialog.
+                // Surface a gentle reminder so the user can confirm when ready.
+                state = .postponedByUser(version: version)
+                return
+            }
             enterConfirmShutdown(version: version, runningCount: runningCount)
         }
     }

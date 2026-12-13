@@ -10,7 +10,7 @@ import Sparkle
 final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
     let availability: AppUpdateAvailability
 
-    private var controller: SPUStandardUpdaterController!
+    private var controller: SPUStandardUpdaterController?
     private var host: AppUpdaterHost?
     private var started = false
     private var scheduledReminderVersion: String?
@@ -22,26 +22,21 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     init(environment: AppUpdateEnvironment = AppUpdateEnvironment()) {
         self.availability = environment.availability()
         super.init()
-        self.controller = SPUStandardUpdaterController(
-            startingUpdater: false,
-            updaterDelegate: self,
-            userDriverDelegate: self
-        )
     }
 
     var canCheckForUpdates: Bool {
-        guard availability.isAvailable else { return false }
+        guard availability.isAvailable, let controller else { return false }
         if host?.relaunchCoordinator.hasPendingRelaunch == true { return true }
         return started && controller.updater.canCheckForUpdates
     }
 
     var automaticallyChecksForUpdates: Bool {
         get {
-            guard availability.isAvailable else { return false }
+            guard availability.isAvailable, let controller else { return false }
             return controller.updater.automaticallyChecksForUpdates
         }
         set {
-            guard availability.isAvailable else { return }
+            guard availability.isAvailable, let controller else { return }
             guard controller.updater.automaticallyChecksForUpdates != newValue else { return }
             controller.updater.automaticallyChecksForUpdates = newValue
             publishStateChange()
@@ -50,11 +45,11 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
 
     var automaticallyDownloadsUpdates: Bool {
         get {
-            guard availability.isAvailable else { return false }
+            guard availability.isAvailable, let controller else { return false }
             return controller.updater.automaticallyDownloadsUpdates
         }
         set {
-            guard availability.isAvailable else { return }
+            guard availability.isAvailable, let controller else { return }
             guard controller.updater.automaticallyDownloadsUpdates != newValue else { return }
             controller.updater.automaticallyDownloadsUpdates = newValue
             publishStateChange()
@@ -76,11 +71,17 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         host.relaunchCoordinator.onStateChange = { [weak self] in
             self?.publishStateChange()
         }
-        // 5-fold non-production / isolation gate: never call startUpdater(), touch UserDefaults,
-        // or perform any network activity when suppressed.
+        // Non-production / isolation gate: never instantiate SPUStandardUpdaterController,
+        // never call startUpdater(), never touch UserDefaults or network when suppressed.
         guard availability == .available, !started else { return }
+        let controller = SPUStandardUpdaterController(
+            startingUpdater: false,
+            updaterDelegate: self,
+            userDriverDelegate: self
+        )
+        self.controller = controller
         started = true
-        observeUpdater()
+        observeUpdater(controller.updater)
         controller.startUpdater()
         publishStateChange()
     }
@@ -93,7 +94,7 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         if host?.relaunchCoordinator.resumePendingRelaunchIfAny() == true {
             return
         }
-        guard started, controller.updater.canCheckForUpdates else { return }
+        guard started, let controller, controller.updater.canCheckForUpdates else { return }
         host?.activateIfAllowed()
         controller.checkForUpdates(nil)
     }
@@ -106,13 +107,12 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         if host?.relaunchCoordinator.resumePendingRelaunchIfAny() == true {
             return
         }
-        guard started else { return }
+        guard started, let controller else { return }
         host?.activateIfAllowed()
         controller.checkForUpdates(nil)
     }
 
-    private func observeUpdater() {
-        let updater = controller.updater
+    private func observeUpdater(_ updater: SPUUpdater) {
         observations = [
             updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in self?.publishStateChange() }

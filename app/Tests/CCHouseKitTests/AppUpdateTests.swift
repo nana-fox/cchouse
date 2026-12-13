@@ -59,12 +59,13 @@ final class AppUpdateTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
-    // MARK: - 5-fold non-production / isolation startup suppression gate (N1)
+    // MARK: - Non-production / isolation startup suppression gate (N1 + S2)
 
     func testProductionEnvironmentAllowsUpdaterStartup() {
         let defaultRoot = URL(fileURLWithPath: "/Users/example/Library/Application Support/cchouse", isDirectory: true)
         let env = AppUpdateEnvironment(
             devBuild: false,
+            bundleIdentifier: AppUpdateEnvironment.productionBundleID,
             environment: [:],
             defaultDataRoot: defaultRoot,
             bundlePath: "/Applications/cchouse.app",
@@ -75,12 +76,35 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertTrue(env.availability().isAvailable)
     }
 
+    func testNonProductionBundleWhitelistBlocksBareExecutablesAndForeignBundles() {
+        let defaultRoot = URL(fileURLWithPath: "/Users/example/Library/Application Support/cchouse", isDirectory: true)
+        let cases: [(String, String?, String)] = [
+            ("swift-run-bare", nil, "/tmp/build/arm64-apple-macosx/debug"),
+            ("bare-binary-with-id", AppUpdateEnvironment.productionBundleID, "/usr/local/bin/cchouse"),
+            ("foreign-app-id", "com.example.other", "/Applications/Other.app"),
+            ("empty-id", "", "/Applications/cchouse.app"),
+        ]
+        for (label, bundleID, path) in cases {
+            let env = AppUpdateEnvironment(
+                devBuild: false,
+                bundleIdentifier: bundleID,
+                environment: [:],
+                defaultDataRoot: defaultRoot,
+                bundlePath: path,
+                isReadOnlyVolume: false
+            )
+            XCTAssertEqual(env.suppressions(), [.nonProductionBundle], label)
+            XCTAssertEqual(env.availability(), .unavailable(.nonProductionBundle), label)
+        }
+    }
+
     func testFiveSuppressionGatesIndividuallyBlockStartup() {
         let defaultRoot = URL(fileURLWithPath: "/Users/example/Library/Application Support/cchouse", isDirectory: true)
 
         // 1. Dev build (com.cchouse.app.dev)
         let dev = AppUpdateEnvironment(
             devBuild: true,
+            bundleIdentifier: DevBuild.bundleID,
             environment: [:],
             defaultDataRoot: defaultRoot,
             bundlePath: "/Applications/cchouse-dev.app",
@@ -93,6 +117,7 @@ final class AppUpdateTests: XCTestCase {
         // 2. CCH_BACKGROUND=1 (even without CCHOUSE_HOME)
         let bg = AppUpdateEnvironment(
             devBuild: false,
+            bundleIdentifier: AppUpdateEnvironment.productionBundleID,
             environment: ["CCH_BACKGROUND": "1"],
             defaultDataRoot: defaultRoot,
             bundlePath: "/Applications/cchouse.app",
@@ -104,6 +129,7 @@ final class AppUpdateTests: XCTestCase {
         // 3. Non-default CCHOUSE_HOME
         let customHome = AppUpdateEnvironment(
             devBuild: false,
+            bundleIdentifier: AppUpdateEnvironment.productionBundleID,
             environment: ["CCHOUSE_HOME": "/tmp/cchouse-smoke"],
             defaultDataRoot: defaultRoot,
             bundlePath: "/Applications/cchouse.app",
@@ -115,6 +141,7 @@ final class AppUpdateTests: XCTestCase {
         // 4. UI preview mode (CCH_UI_PREVIEW=1)
         let preview = AppUpdateEnvironment(
             devBuild: false,
+            bundleIdentifier: AppUpdateEnvironment.productionBundleID,
             environment: ["CCH_UI_PREVIEW": "1"],
             defaultDataRoot: defaultRoot,
             bundlePath: "/Applications/cchouse.app",
@@ -126,6 +153,7 @@ final class AppUpdateTests: XCTestCase {
         // 5a. Read-only volume (e.g. running straight from a mounted DMG)
         let readOnly = AppUpdateEnvironment(
             devBuild: false,
+            bundleIdentifier: AppUpdateEnvironment.productionBundleID,
             environment: [:],
             defaultDataRoot: defaultRoot,
             bundlePath: "/Volumes/cchouse/cchouse.app",
@@ -137,6 +165,7 @@ final class AppUpdateTests: XCTestCase {
         // 5b. App Translocation path
         let translocated = AppUpdateEnvironment(
             devBuild: false,
+            bundleIdentifier: AppUpdateEnvironment.productionBundleID,
             environment: [:],
             defaultDataRoot: defaultRoot,
             bundlePath: "/private/var/folders/xx/yy/T/AppTranslocation/12345678-ABCD/d/cchouse.app",
@@ -151,6 +180,7 @@ final class AppUpdateTests: XCTestCase {
         for value in ["", defaultRoot.path, defaultRoot.path + "/"] {
             let env = AppUpdateEnvironment(
                 devBuild: false,
+                bundleIdentifier: AppUpdateEnvironment.productionBundleID,
                 environment: ["CCHOUSE_HOME": value],
                 defaultDataRoot: defaultRoot,
                 bundlePath: "/Applications/cchouse.app",
@@ -164,6 +194,7 @@ final class AppUpdateTests: XCTestCase {
     func testMultipleSuppressionsAllReportedInDeterministicOrder() {
         let env = AppUpdateEnvironment(
             devBuild: true,
+            bundleIdentifier: DevBuild.bundleID,
             environment: [
                 "CCH_BACKGROUND": "1",
                 "CCHOUSE_HOME": "/tmp/isolated",
@@ -500,6 +531,292 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()), .allowNow)
     }
 
+    @MainActor
+    func testAppModelActivitySnapshotCoversOperationsDesktopAppsPluginsAndRunningVMs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-upd-act-\(UUID().uuidString)")
+        try DataLayout.prepare(root)
+        let model = try AppModel(paths: CCHPaths(root: root))
+        defer {
+            model.shutdownControl()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let id = try XCTUnwrap(AccountID("cc01"))
+        try FileManager.default.createDirectory(at: model.store.paths.accountDir(id), withIntermediateDirectories: true)
+        let config = try model.store.save(AccountConfig(
+            id: id, displayName: "工作号", macAddress: "02:11:22:33:44:55",
+            cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+            createdAt: Date(), machineIdB64: "AAAA"
+        ))
+        let rt = model.added(config)
+        XCTAssertFalse(rt.isUpgrading)
+
+        // 1. Account operation
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        XCTAssertEqual(model.updateActivitySnapshot().accountOperation, "导出备份")
+        XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()),
+                       .deferUntilIdle(reason: "导出备份"))
+        rt.finishOperation(permit)
+
+        // 2. Plugin edit
+        let pluginPermit = try XCTUnwrap(rt.beginPluginEdit("demo-plugin"))
+        XCTAssertEqual(model.updateActivitySnapshot().pluginActivity, "配置扩展")
+        XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()),
+                       .deferUntilIdle(reason: "配置扩展"))
+        rt.finishPluginEdit(pluginPermit)
+
+        // 3. Desktop app install / upgrade vs non-blocking open
+        let key = ObjectIdentifier(rt)
+        model.desktopActions[key] = DesktopAppAction(work: .installing)
+        XCTAssertEqual(model.updateActivitySnapshot().desktopAppActivity, "安装桌面应用")
+        XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()),
+                       .deferUntilIdle(reason: "安装桌面应用"))
+
+        model.desktopActions[key] = DesktopAppAction(work: .upgrading)
+        XCTAssertEqual(model.updateActivitySnapshot().desktopAppActivity, "更新桌面应用")
+        XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()),
+                       .deferUntilIdle(reason: "更新桌面应用"))
+
+        model.desktopActions[key] = DesktopAppAction(work: .opening)
+        XCTAssertNil(model.updateActivitySnapshot().desktopAppActivity)
+        model.desktopActions[key] = nil
+
+        // 4. Running / starting account triggers shutdown confirmation
+        _ = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        defer { rt.teardown(error: nil) }
+        XCTAssertEqual(model.updateActivitySnapshot().runningAccountCount, 1)
+        XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()),
+                       .confirmShutdown(runningCount: 1))
+    }
+
+    @MainActor
+    func testCoordinatorWaitingForIdleDefersShutdownConfirmationToGentleReminderWhenInBackground() {
+        var snapshot = AppUpdateActivitySnapshot(baseSetupWorking: true, runningAccountCount: 2)
+        var appIsActive = false
+        var prepared = 0
+        var installed = 0
+        var confirmCalls: [(Int, (Bool) -> Void)] = []
+        let changeSubject = PassthroughSubject<Void, Never>()
+
+        let coordinator = AppUpdateRelaunchCoordinator(
+            activitySnapshot: { snapshot },
+            prepareForTermination: { prepared += 1 },
+            confirmShutdown: { count, cb in confirmCalls.append((count, cb)) },
+            showNotice: { _ in },
+            isAppActive: { appIsActive },
+            observeActivityChanges: { handler in changeSubject.sink { handler() } }
+        )
+
+        XCTAssertTrue(coordinator.shouldPostponeRelaunch(version: "0.1.32") { installed += 1 })
+        XCTAssertEqual(coordinator.state, .waitingForIdle(version: "0.1.32", reason: "准备运行环境"))
+
+        // Active work ends while App is in the background: must NOT steal focus with an alert.
+        snapshot.baseSetupWorking = false
+        changeSubject.send()
+        XCTAssertTrue(confirmCalls.isEmpty, "must not pop shutdown alert while app is inactive")
+        XCTAssertEqual(coordinator.state, .postponedByUser(version: "0.1.32"))
+        XCTAssertEqual(coordinator.postponedReminderVersion, "0.1.32")
+        XCTAssertEqual(installed, 0)
+
+        // User returns and clicks the gentle reminder: now show confirmation and proceed on accept.
+        appIsActive = true
+        XCTAssertTrue(coordinator.resumePendingRelaunchIfAny())
+        XCTAssertEqual(confirmCalls.count, 1)
+        XCTAssertEqual(confirmCalls[0].0, 2)
+        confirmCalls[0].1(true)
+        XCTAssertEqual(prepared, 1)
+        XCTAssertEqual(installed, 1)
+        XCTAssertEqual(coordinator.state, .idle)
+    }
+
+    @MainActor
+    func testCoordinatorCancelSessionClearsWaitingConfirmingAndPostponedStates() {
+        // 1. From waitingForIdle
+        var snapshot = AppUpdateActivitySnapshot(claudeCacheWorking: true, runningAccountCount: 0)
+        var installed = 0
+        let changeSubject = PassthroughSubject<Void, Never>()
+        let waitingCoordinator = AppUpdateRelaunchCoordinator(
+            activitySnapshot: { snapshot },
+            prepareForTermination: {},
+            confirmShutdown: { _, _ in XCTFail("should not confirm after cancelSession") },
+            showNotice: { _ in },
+            observeActivityChanges: { handler in changeSubject.sink { handler() } }
+        )
+        XCTAssertTrue(waitingCoordinator.shouldPostponeRelaunch(version: "0.1.32") { installed += 1 })
+        waitingCoordinator.cancelSession()
+        XCTAssertEqual(waitingCoordinator.state, .idle)
+        XCTAssertFalse(waitingCoordinator.hasPendingRelaunch)
+        XCTAssertNil(waitingCoordinator.deferredStatusMessage)
+        XCTAssertFalse(waitingCoordinator.resumePendingRelaunchIfAny())
+        snapshot.claudeCacheWorking = false
+        changeSubject.send()
+        XCTAssertEqual(installed, 0)
+
+        // 2. From confirmingShutdown (stale callback after cancelSession is ignored)
+        var confirmCallback: ((Bool) -> Void)?
+        let confirmingCoordinator = AppUpdateRelaunchCoordinator(
+            activitySnapshot: { AppUpdateActivitySnapshot(runningAccountCount: 1) },
+            prepareForTermination: { XCTFail("must not prepare after cancelSession") },
+            confirmShutdown: { _, cb in confirmCallback = cb },
+            showNotice: { _ in }
+        )
+        XCTAssertTrue(confirmingCoordinator.shouldPostponeRelaunch(version: "0.1.32") { installed += 1 })
+        confirmingCoordinator.cancelSession()
+        XCTAssertEqual(confirmingCoordinator.state, .idle)
+        confirmCallback?(true)
+        XCTAssertEqual(installed, 0)
+        XCTAssertEqual(confirmingCoordinator.state, .idle)
+
+        // 3. From postponedByUser
+        var postponedCallback: ((Bool) -> Void)?
+        let postponedCoordinator = AppUpdateRelaunchCoordinator(
+            activitySnapshot: { AppUpdateActivitySnapshot(runningAccountCount: 1) },
+            prepareForTermination: {},
+            confirmShutdown: { _, cb in postponedCallback = cb },
+            showNotice: { _ in }
+        )
+        XCTAssertTrue(postponedCoordinator.shouldPostponeRelaunch(version: "0.1.32") { installed += 1 })
+        postponedCallback?(false)
+        XCTAssertEqual(postponedCoordinator.postponedReminderVersion, "0.1.32")
+        postponedCoordinator.cancelSession()
+        XCTAssertEqual(postponedCoordinator.state, .idle)
+        XCTAssertNil(postponedCoordinator.postponedReminderVersion)
+        XCTAssertFalse(postponedCoordinator.hasPendingRelaunch)
+        XCTAssertFalse(postponedCoordinator.resumePendingRelaunchIfAny())
+    }
+
+    // MARK: - Non-blocking shutdown alert presentation (B1)
+
+    @MainActor
+    func testShutdownConfirmationUsesSheetModalWhenWindowVisibleWithoutSheet() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 220),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.orderBack(nil)
+        defer { window.close() }
+        XCTAssertTrue(window.isVisible)
+        XCTAssertNil(window.attachedSheet)
+
+        for (response, expected) in [(NSApplication.ModalResponse.alertFirstButtonReturn, true),
+                                     (NSApplication.ModalResponse.alertSecondButtonReturn, false)] {
+            var scheduledBlock: (@MainActor () -> Void)?
+            var activated = 0
+            var sheetCalls = 0
+            var modalCalls = 0
+            var result: Bool?
+
+            AppDelegate.presentShutdownConfirmation(
+                runningCount: 2,
+                windowProvider: { window },
+                activate: { activated += 1 },
+                scheduleOnRunLoop: { scheduledBlock = $0 },
+                beginSheet: { alert, host, done in
+                    sheetCalls += 1
+                    XCTAssertTrue(host === window)
+                    XCTAssertEqual(alert.informativeText, "将安全关闭 2 个账号环境后更新，请先保存工作。")
+                    done(response)
+                },
+                runModal: { _ in
+                    modalCalls += 1
+                    return .alertSecondButtonReturn
+                },
+                completion: { result = $0 }
+            )
+
+            XCTAssertNotNil(scheduledBlock, "must schedule asynchronously on RunLoop")
+            XCTAssertEqual(sheetCalls, 0)
+            scheduledBlock?()
+            XCTAssertEqual(activated, 1)
+            XCTAssertEqual(sheetCalls, 1)
+            XCTAssertEqual(modalCalls, 0, "must not call runModal when main window can host a non-blocking sheet")
+            XCTAssertEqual(result, expected)
+        }
+    }
+
+    @MainActor
+    func testShutdownConfirmationFallsBackToRunLoopModalWhenWindowMissingHiddenOrHasSheet() {
+        _ = NSApplication.shared
+        let hidden = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 220),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        hidden.isReleasedWhenClosed = false
+        defer { hidden.close() }
+
+        let withSheet = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 220),
+                                 styleMask: [.titled], backing: .buffered, defer: false)
+        let attached = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120),
+                                styleMask: [.titled], backing: .buffered, defer: false)
+        withSheet.isReleasedWhenClosed = false
+        attached.isReleasedWhenClosed = false
+        withSheet.orderBack(nil)
+        withSheet.beginSheet(attached)
+        defer {
+            AppDelegate.dismissAttachedSheets(on: withSheet)
+            attached.close()
+            withSheet.close()
+        }
+
+        let cases: [(String, NSWindow?)] = [
+            ("nil-window", nil),
+            ("hidden-window", hidden),
+            ("window-with-attached-sheet", withSheet),
+        ]
+        for (label, candidate) in cases {
+            var scheduledBlock: (@MainActor () -> Void)?
+            var sheetCalls = 0
+            var modalCalls = 0
+            var result: Bool?
+
+            AppDelegate.presentShutdownConfirmation(
+                runningCount: 1,
+                windowProvider: { candidate },
+                activate: {},
+                scheduleOnRunLoop: { scheduledBlock = $0 },
+                beginSheet: { _, _, _ in sheetCalls += 1 },
+                runModal: { _ in modalCalls += 1; return .alertFirstButtonReturn },
+                completion: { result = $0 }
+            )
+
+            scheduledBlock?()
+            XCTAssertEqual(sheetCalls, 0, label)
+            XCTAssertEqual(modalCalls, 1, label)
+            XCTAssertEqual(result, true, label)
+        }
+    }
+
+    @MainActor
+    func testRunLoopScheduledModalDoesNotStarveDispatchMainQueue() {
+        let completed = expectation(description: "runLoop modal finished without starving DispatchQueue.main")
+        var mainQueueDrainedInsideModal = false
+        var result: Bool?
+
+        AppDelegate.presentShutdownConfirmation(
+            runningCount: 1,
+            windowProvider: { nil },
+            activate: {},
+            runModal: { _ in
+                // Simulate a nested modal RunLoop while a GCD main-queue block is queued.
+                // If presentShutdownConfirmation had been inside DispatchQueue.main.async,
+                // this DispatchQueue.main.async canary would never drain before runModal returns.
+                DispatchQueue.main.async {
+                    mainQueueDrainedInsideModal = true
+                }
+                let deadline = Date().addingTimeInterval(0.25)
+                while !mainQueueDrainedInsideModal, Date() < deadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                }
+                return .alertSecondButtonReturn
+            },
+            completion: { confirmed in
+                result = confirmed
+                completed.fulfill()
+            }
+        )
+
+        wait(for: [completed], timeout: 2.0)
+        XCTAssertTrue(mainQueueDrainedInsideModal, "DispatchQueue.main must continue draining during modal presentation")
+        XCTAssertEqual(result, false)
+    }
+
     // MARK: - Preferences presentation & subtitles
 
     func testPreferencesUpdateSubtitlesAndControlEnablement() {
@@ -606,6 +923,27 @@ final class AppUpdateTests: XCTestCase {
         let executableUpdater = appRoot.appendingPathComponent("Sources/cchouse/SparkleUpdater.swift")
         let adapterSource = try String(contentsOf: executableUpdater, encoding: .utf8)
         XCTAssertTrue(adapterSource.contains("import Sparkle"))
+        XCTAssertTrue(adapterSource.contains("private var controller: SPUStandardUpdaterController?"))
         XCTAssertTrue(adapterSource.contains("startingUpdater: false"))
+        // Controller must only be instantiated inside startIfEligible after the availability gate passes (S4).
+        let initBody = try XCTUnwrap(adapterSource.components(separatedBy: "init(environment:").dropFirst().first?
+            .components(separatedBy: "var canCheckForUpdates").first)
+        XCTAssertFalse(initBody.contains("SPUStandardUpdaterController("),
+                       "SparkleUpdater.init must not instantiate SPUStandardUpdaterController before startIfEligible")
+        let startBody = try XCTUnwrap(adapterSource.components(separatedBy: "func startIfEligible").dropFirst().first?
+            .components(separatedBy: "func checkForUpdates").first)
+        let gateRange = try XCTUnwrap(startBody.range(of: "guard availability == .available"))
+        let controllerRange = try XCTUnwrap(startBody.range(of: "SPUStandardUpdaterController("))
+        XCTAssertLessThan(gateRange.lowerBound, controllerRange.lowerBound,
+                          "SPUStandardUpdaterController must only be created after passing availability gate")
+
+        // B1 regression guard: confirmShutdownForUpdate must never invoke runModal inside DispatchQueue.main.async.
+        let delegateSource = try String(contentsOf: appRoot.appendingPathComponent("Sources/CCHouseKit/AppDelegate.swift"),
+                                        encoding: .utf8)
+        let confirmSection = try XCTUnwrap(delegateSource.components(separatedBy: "static func presentShutdownConfirmation")
+            .dropFirst().first?
+            .components(separatedBy: "private struct DevRootRefusal").first)
+        XCTAssertFalse(confirmSection.contains("DispatchQueue.main.async"),
+                       "shutdown confirmation must use RunLoop.main.perform / beginSheetModal, never DispatchQueue.main.async")
     }
 }
