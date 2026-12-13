@@ -54,7 +54,7 @@ def run_pipeline(script, environment, reply):
 
 
 tools = r'''#!/usr/bin/env python3
-import hashlib, json, os, plistlib, shutil, sys
+import hashlib, json, os, plistlib, re, shutil, sys
 from pathlib import Path
 
 name = Path(sys.argv[0]).name
@@ -69,24 +69,27 @@ elif name == 'curl':
     with open(os.environ['TEST_EVENTS'], 'a') as log:
         log.write(url + '\n')
     dest = Path(args[args.index('--output') + 1])
-    if url.endswith('/releases/latest'):
-        dest.write_text(json.dumps({'tag_name': 'v0.1.1'}))
-    elif url.endswith('/SHA256SUMS'):
-        digest = hashlib.sha256(b'isolated dmg fixture').hexdigest()
-        if os.environ.get('TEST_BAD_HASH') == '1':
-            digest = '0' * 64
+    releases = 'https://github.com/nana-fox/cchouse/releases/'
+    digest = hashlib.sha256(b'isolated dmg fixture').hexdigest()
+    if os.environ.get('TEST_BAD_HASH') == '1':
+        digest = '0' * 64
+    if url == releases + 'latest/download/SHA256SUMS':
+        if os.environ.get('TEST_LATEST_FAIL') == '1':
+            sys.exit(22)
+        # HASH and UPPER expand to the fixture digest so cases can shape every other byte.
+        sums = os.environ.get('TEST_LATEST_SUMS', 'HASH  cchouse-v0.1.2-arm64.dmg\n' +
+                              'HASH  cchouse-base-v0.1.2-arm64.tar.zst\n')
+        dest.write_text(sums.replace('UPPER', digest.upper()).replace('HASH', digest))
+    elif url == releases + 'download/v0.1.1/SHA256SUMS':
         dest.write_text(f'{digest}  cchouse-v0.1.1-arm64.dmg\n' +
                         f'{digest}  cchouse-base-v0.1.1-arm64.tar.zst\n')
-    elif url.endswith('/cchouse-v0.1.1-arm64.dmg'):
+    elif re.fullmatch(re.escape(releases) + r'download/(v[0-9][0-9A-Za-z.-]*)/cchouse-\1-arm64\.dmg', url):
         dest.write_bytes(b'isolated dmg fixture')
     else:
         sys.exit(1)
 elif name == 'plutil':
     file = Path(args[-1])
-    if args[1] == 'tag_name':
-        print(json.loads(file.read_text())['tag_name'])
-    else:
-        print(plistlib.loads(file.read_bytes())['CFBundleIdentifier'])
+    print(plistlib.loads(file.read_bytes())['CFBundleIdentifier'])
 elif name == 'hdiutil':
     assert args[0] in ('attach', 'detach')
     with open(os.environ['TEST_EVENTS'], 'a') as log:
@@ -175,6 +178,8 @@ with tempfile.TemporaryDirectory() as directory:
 
     script = temp / 'install.sh'
     source = (root / 'install.sh').read_text()
+    # The unauthenticated releases API allows 60 requests per hour per IP; shared exits hit it.
+    assert 'api.github.com' not in source
     assert source.count('applications=/Applications\n') == 1
     # Redirect the system target so this test never reaches the host's /Applications.
     source = source.replace('applications=/Applications\n', 'applications="$TEST_APPLICATIONS"\n')
@@ -262,6 +267,7 @@ with tempfile.TemporaryDirectory() as directory:
             if lock is not None:
                 os.close(lock)
         events = log.read_text().splitlines()
+        assert not [event for event in events if 'api.github.com' in event], (case, events)
         if overrides.get('TEST_NO_CLT') == '1' or overrides.get('CCH_ALLOW_ADHOC') == '1':
             assert not (path / 'events.xcrun').exists(), (case, "unexpected xcrun")
         assert not list(path.glob('cchouse-install.*')), result.stderr
@@ -342,14 +348,52 @@ with tempfile.TemporaryDirectory() as directory:
     assert res.returncode == 0 and events[-1] == 'open', res.stderr
     assert len(res.sign_checks) == 2 and all(args[:3] == ['--verify', '--deep', '--strict'] for args in res.sign_checks)
 
-    res, home, system, events = run('latest', CCHOUSE_VERSION='')
+    releases = 'https://github.com/nana-fox/cchouse/releases/'
+    latest_sums = releases + 'latest/download/SHA256SUMS'
+    res, _, _, events = run('explicit version', CCHOUSE_VERSION='v0.1.1')
+    assert res.returncode == 0 and 'cchouse v0.1.1 已安装' in res.stdout, res.stderr
+    assert events[:2] == [releases + 'download/v0.1.1/SHA256SUMS',
+                          releases + 'download/v0.1.1/cchouse-v0.1.1-arm64.dmg'], events
+    # The version and checksum both come from one latest list, so a release published in between cannot mix them.
+    for case, version in (('latest', ''), ('literal latest', 'latest')):
+        res, home, system, events = run(case, CCHOUSE_VERSION=version)
+        assert res.returncode == 0 and 'cchouse v0.1.2 已安装' in res.stdout, res.stderr
+        assert events[:2] == [latest_sums, releases + 'download/v0.1.2/cchouse-v0.1.2-arm64.dmg'], events
+        assert sum(event.endswith('/SHA256SUMS') for event in events) == 1, events
+        assert events[-3:] == ['attach', 'detach', 'open']
+    for case, sums, version in (
+        ('latest binary-mode entry', 'UPPER *cchouse-v0.1.3-arm64.dmg\n', 'v0.1.3'),
+        ('latest prerelease entry', 'HASH  cchouse-v1.0.0-rc.1-arm64.dmg\nHASH  SHA256SUMS.sig\n', 'v1.0.0-rc.1'),
+    ):
+        res, _, _, events = run(case, CCHOUSE_VERSION='', TEST_LATEST_SUMS=sums)
+        assert res.returncode == 0 and f'cchouse {version} 已安装' in res.stdout, (case, res.stderr)
+        assert events[:2] == [latest_sums, f'{releases}download/{version}/cchouse-{version}-arm64.dmg'], events
+    res, _, system, events = run('latest bad hash', CCHOUSE_VERSION='', TEST_BAD_HASH='1')
+    assert res.returncode and 'SHA-256 不匹配' in res.stderr and 'attach' not in events, res.stderr
+    assert not list(system.iterdir())
+    res, _, system, events = run('latest unreachable', CCHOUSE_VERSION='', TEST_LATEST_FAIL='1')
+    assert res.returncode and 'SHA256SUMS' in res.stderr and events == [latest_sums], (res.stderr, events)
+    for case, sums in (
+        ('empty list', ''),
+        ('no dmg', 'HASH  cchouse-base-v0.1.2-arm64.tar.zst\n'),
+        ('two dmgs', 'HASH  cchouse-v0.1.2-arm64.dmg\nHASH  cchouse-v0.1.3-arm64.dmg\n'),
+        ('repeated dmg', 'HASH  cchouse-v0.1.2-arm64.dmg\nHASH  cchouse-v0.1.2-arm64.dmg\n'),
+        ('short hash', 'HASH  cchouse-v0.1.2-arm64.dmg\n'.replace('HASH', '0' * 63)),
+        ('non-hex hash', 'HASH  cchouse-v0.1.2-arm64.dmg\n'.replace('HASH', 'g' * 64)),
+        ('extra field', 'HASH  cchouse-v0.1.2-arm64.dmg trailing\n'),
+        ('two-part version', 'HASH  cchouse-v0.1-arm64.dmg\n'),
+        ('letter version', 'HASH  cchouse-vX.Y.Z-arm64.dmg\n'),
+        ('underscore version', 'HASH  cchouse-v0.1.2_x-arm64.dmg\n'),
+        ('path in version', 'HASH  cchouse-v0.1.2/../v0.1.3-arm64.dmg\n'),
+        ('valid beside malformed', 'HASH  cchouse-v0.1.2-arm64.dmg\nHASH  cchouse-v0.1-arm64.dmg\n'),
+    ):
+        res, home, system, events = run(f'latest {case}', CCHOUSE_VERSION='', TEST_LATEST_SUMS=sums)
+        assert res.returncode and '缺少唯一有效的 DMG' in res.stderr, (case, res.stderr)
+        assert events == [latest_sums], (case, events)
+        assert not list(system.iterdir()) and not (home / 'Applications').exists()
+
+    res, home, system, events = run('latest links', CCHOUSE_VERSION='')
     assert res.returncode == 0, res.stderr
-    assert events[:3] == [
-        'https://api.github.com/repos/nana-fox/cchouse/releases/latest',
-        'https://github.com/nana-fox/cchouse/releases/download/v0.1.1/SHA256SUMS',
-        'https://github.com/nana-fox/cchouse/releases/download/v0.1.1/cchouse-v0.1.1-arm64.dmg',
-    ]
-    assert events[-3:] == ['attach', 'detach', 'open']
     assert (home / '.local/bin/cch').resolve() == (system / 'cchouse.app/Contents/Resources/bin/cch').resolve(), res.stderr
     assert (home / '.local/bin/cch-claude').readlink() == system / 'cchouse.app/Contents/Resources/bin/cch'
     assert prompt not in res.stderr and res.stderr.splitlines()[-1].endswith(export)

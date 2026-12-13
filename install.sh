@@ -83,25 +83,42 @@ download() {
     --proto '=https' --proto-redir '=https' --output "$2" "$1"
 }
 
+sums="$work/SHA256SUMS"
+# Print "hash name" for the only DMG entry: the named one, or with no name any release DMG.
+dmg_checksum() {
+  awk -v wanted="$1" '
+    { name = $2; sub(/^\*/, "", name) }
+    (wanted == "" ? name ~ /^cchouse-v.*-arm64\.dmg$/ : name == wanted) {
+      if (NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/) bad = 1
+      if (name !~ /^cchouse-v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?-arm64\.dmg$/) bad = 1
+      entry = tolower($1) " " name; count++
+    }
+    END { if (bad || count != 1) exit 1; print entry }
+  ' "$sums"
+}
+invalid_sums='SHA256SUMS 中缺少唯一有效的 DMG 校验值。'
+entry=
 version=${CCHOUSE_VERSION:-latest}
 if [ "$version" = latest ]; then
-  download "https://api.github.com/repos/$repo/releases/latest" "$work/release.json" || die '无法查询 GitHub 最新正式版。'
-  version=$(plutil -extract tag_name raw -o - "$work/release.json") || die 'GitHub 最新版本信息无效。'
+  # The unauthenticated releases API is rate-limited per IP. The latest checksum list names the version,
+  # and its hash is used below so a release published in between cannot pair one version with another's DMG.
+  download "https://github.com/$repo/releases/latest/download/SHA256SUMS" "$sums" ||
+    die '无法下载最新正式版的 SHA256SUMS。'
+  entry=$(dmg_checksum '') || die "$invalid_sums"
+  version=${entry#* cchouse-}
+  version=${version%-arm64.dmg}
 fi
 case "$version" in v*) ;; *) version="v$version" ;; esac
 case "$version" in *[!A-Za-z0-9.-]*) die '发布版本格式无效。' ;; esac
 printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$' || die '发布版本格式无效。'
 release="https://github.com/$repo/releases/download/$version"
 name="cchouse-$version-arm64.dmg"
-download "$release/SHA256SUMS" "$work/SHA256SUMS" || die '无法下载 SHA256SUMS。'
-expected=$(awk -v wanted="$name" '
-  { name = $2; sub(/^\*/, "", name) }
-  name == wanted {
-    if (NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/) bad = 1
-    hash = tolower($1); count++
-  }
-  END { if (bad || count != 1) exit 1; print hash }
-' "$work/SHA256SUMS") || die 'SHA256SUMS 中缺少唯一有效的 DMG 校验值。'
+if [ -z "$entry" ]; then
+  download "$release/SHA256SUMS" "$sums" || die '无法下载 SHA256SUMS。'
+  entry=$(dmg_checksum "$name") || die "$invalid_sums"
+fi
+[ "${entry#* }" = "$name" ] || die "$invalid_sums"
+expected=${entry%% *}
 download "$release/$name" "$work/$name" || die '无法下载安装镜像。'
 digest=$(shasum -a 256 "$work/$name") || die '无法读取 DMG SHA-256。'
 [ "${digest%% *}" = "$expected" ] || die 'DMG SHA-256 不匹配，已取消安装。'
