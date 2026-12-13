@@ -220,13 +220,16 @@ elif tool == "codesign":
     elif args[0] == "-dv":
         is_release = os.environ.get("TEST_PUBLISH") == "1"
         if is_release:
-            print("CodeDirectory v=20500 size=512 flags=0x10000(runtime) hashes=10+2 location=embedded", file=sys.stderr)
+            if case == "bad-nested-no-runtime" and args[-1].endswith("/Sparkle"):
+                print("CodeDirectory v=20400 size=512 flags=0x0(none) hashes=10+2 location=embedded", file=sys.stderr)
+            else:
+                print("CodeDirectory v=20500 size=512 flags=0x10000(runtime) hashes=10+2 location=embedded", file=sys.stderr)
             if not (case == "bad-nested-timestamp" and args[-1].endswith("/Autoupdate")):
                 print("Timestamp=13 Dec 2026 at 2:44:05 PM", file=sys.stderr)
             team = "WRONGTEAM1" if (case == "bad-nested-team" and args[-1].endswith("/Updater")) else "LTLULSL8A2"
             print(f"TeamIdentifier={team}", file=sys.stderr)
         else:
-            print("CodeDirectory v=20500 size=512 flags=0x10002(adhoc,runtime) hashes=10+2 location=embedded", file=sys.stderr)
+            print("CodeDirectory v=20400 size=512 flags=0x2(adhoc) hashes=10+2 location=embedded", file=sys.stderr)
             print("Signature=adhoc", file=sys.stderr)
             print("TeamIdentifier=not set", file=sys.stderr)
     for arg in args:
@@ -731,6 +734,8 @@ echo "PASS packaged runtime smoke"
         assert result.returncode == 0, result
         assert "built-rust" in result.stdout and "reached-tests" in result.stdout
         assert not git_mutations(events) and all(e[0] not in ("gh", "xcrun", "spctl") for e in events), events
+        dry_signs = [e for e in events if e[:2] == ["codesign", "--force"]]
+        assert len(dry_signs) == 8 and all("--options" not in e and "runtime" not in e for e in dry_signs), dry_signs
         assert not any(state[k] for k in ("local", "remote", "draft", "public")), state
         dev = name.replace(".dmg", "-dev.dmg")
         assert (output / dev).read_bytes() == b"dmg"
@@ -791,6 +796,7 @@ echo "PASS packaged runtime smoke"
     }
     specific_refusals = {
         **evidence_refusals,
+        "bad-nested-no-runtime": "app signature gate: missing hardened runtime flag: Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle",
         "bad-nested-timestamp": "app signature gate: missing secure timestamp: Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate",
         "bad-nested-team": "app signature gate: unexpected TeamIdentifier (got 'WRONGTEAM1', expected 'LTLULSL8A2'): Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater",
         "bad-sparkle-archive": "Sparkle archive SHA-256 mismatch",
@@ -799,7 +805,7 @@ echo "PASS packaged runtime smoke"
     for case in ci_field_cases:
         assert_ci_field(case)
 
-    for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-timestamp", "bad-nested-team",
+    for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-no-runtime", "bad-nested-timestamp", "bad-nested-team",
                  "bad-sparkle-archive", "wrong-bundle-pub-key",
                  "no-ticket", "gatekeeper-fails",
                  "stale-commit", "wrong-bundle", "smoke-fails", "invalid-runtime", "missing-musl", *evidence_refusals):
@@ -831,6 +837,8 @@ echo "PASS packaged runtime smoke"
 
     result, output, events, state = run("success", publish=True)
     assert result.returncode == 0 and state["local"] and state["remote"] and state["public"] and not state["draft"], (result, state)
+    publish_app_signs = [e for e in events if e[:2] == ["codesign", "--force"] and not e[-1].endswith(".dmg")]
+    assert len(publish_app_signs) == 7 and all("--options" in e and "runtime" in e for e in publish_app_signs), publish_app_signs
     assert {p.name for p in output.iterdir()} >= {*assets, "appcast.xml", "release.log", "release-acceptance.json", "release-smoke.json"}
     assert {p.name for p in (output.parent / "uploaded").iterdir()} == set(assets)
     log = (output / "release.log").read_text()
@@ -1048,4 +1056,208 @@ echo "PASS packaged runtime smoke"
     result = preflight()
     assert result.returncode != 0 and "expected static ARM64 ELF" in result.stderr, result
     print("PASS build-app requires fresh host and musl artifacts and validates ARM64 ELF")
+
+    # Exercise real build-app.sh signing policy across ad-hoc, local self-signed, bogus-OU self-signed,
+    # and Apple-issued signing identities.
+    import zipfile
+
+    sign_repo = root / "build-app-sign"
+    for d in (
+        "app/scripts",
+        "app/Resources",
+        "app/Sources/CCHGatewayC/include",
+        "cli",
+        "guest-image/files",
+        "guest-image/cchbin",
+        "rust/cch-gateway/include",
+        "scripts",
+    ):
+        (sign_repo / d).mkdir(parents=True)
+    shutil.copy2(source / "app/scripts/build-app.sh", sign_repo / "app/scripts/build-app.sh")
+    shutil.copy2(source / "app/Resources/Info.plist", sign_repo / "app/Resources/Info.plist")
+    shutil.copy2(source / "app/Resources/cchouse.entitlements", sign_repo / "app/Resources/cchouse.entitlements")
+    shutil.copy2(source / "app/Resources/Packages.gz", sign_repo / "app/Resources/Packages.gz")
+    (sign_repo / "app/Resources/runtime-manifest.json").write_text("{}")
+    (sign_repo / "app/Resources/AppIcon.icns").write_bytes(b"icns")
+    (sign_repo / "rust/cch-gateway/include/cch_gateway.h").write_text("/* h */\n")
+    (sign_repo / "app/Sources/CCHGatewayC/include/cch_gateway.h").write_text("/* h */\n")
+    for gf in ("cch-ime-bridge", "cch-ime-session"):
+        p = sign_repo / "guest-image/files" / gf
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+    for gc in ("cch-upgrade", "cch-set-color-scheme"):
+        p = sign_repo / "guest-image/cchbin" / gc
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+    hook_check = sign_repo / "scripts/check-release-test-hooks.sh"
+    hook_check.write_text("#!/usr/bin/env bash\nexit 0\n")
+    hook_check.chmod(0o755)
+
+    stub_src = sign_repo / "stub.c"
+    stub_bin = sign_repo / "stub-arm64"
+    stub_src.write_text("int main(void) { return 0; }\n")
+    subprocess.run(["/usr/bin/clang", "-arch", "arm64", str(stub_src), "-o", str(stub_bin)], check=True, capture_output=True)
+    subprocess.run(["codesign", "--remove-signature", str(stub_bin)], capture_output=True)
+
+    sign_lib = sign_repo / "lib"
+    sign_lib.mkdir()
+    (sign_lib / "libcch_gateway.a").write_bytes(b"!<arch>\n")
+    nethelper = sign_lib / "cch-nethelper"
+    shutil.copyfile(stub_bin, nethelper)
+    nethelper.chmod(0o755)
+
+    sign_guest = sign_repo / "guest"
+    sign_guest.mkdir()
+    for gb in ("cch-guestd", "cch-open-url"):
+        p = sign_guest / gb
+        p.write_bytes(guest_fixture)
+        p.chmod(0o755)
+
+    swift_bin = sign_repo / "swift-bin"
+    sparkle_fw = swift_bin / "Sparkle.framework"
+    (sparkle_fw / "Versions/B/Updater.app/Contents/MacOS").mkdir(parents=True)
+    (sparkle_fw / "Versions/B/XPCServices").mkdir(parents=True)
+    (sparkle_fw / "Versions/Current").symlink_to("B")
+    (sparkle_fw / "Sparkle").symlink_to("Versions/Current/Sparkle")
+    for bin_path in (
+        swift_bin / "cchouse",
+        swift_bin / "cch",
+        sparkle_fw / "Versions/B/Autoupdate",
+        sparkle_fw / "Versions/B/Sparkle",
+        sparkle_fw / "Versions/B/Updater.app/Contents/MacOS/Updater",
+    ):
+        shutil.copyfile(stub_bin, bin_path)
+        bin_path.chmod(0o755)
+
+    xray_zip = sign_repo / "xray.zip"
+    with zipfile.ZipFile(xray_zip, "w") as zf:
+        zi = zipfile.ZipInfo("xray")
+        zi.external_attr = 0o755 << 16
+        zf.writestr(zi, "#!/bin/sh\necho 'Xray 26.11.9 (fixture)'\n")
+
+    sign_tools = sign_repo / "tools"
+    sign_tools.mkdir()
+    sign_dispatch = sign_tools / "dispatch"
+    sign_dispatch.write_text(r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+tool, *args = [Path(sys.argv[0]).name, *sys.argv[1:]]
+if tool == "shasum":
+    if args[-1] == os.environ["MOCK_XRAY_ZIP"]:
+        print("233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26  " + args[-1])
+        sys.exit(0)
+    sys.exit(subprocess.call(["/usr/bin/shasum", *args]))
+elif tool == "git":
+    print("1" * 40)
+elif tool == "swift":
+    if "--show-bin-path" in args:
+        print(os.environ["MOCK_SWIFT_BIN"])
+elif tool == "xcrun":
+    if args == ["--show-sdk-version"]:
+        print("15.0")
+elif tool == "otool":
+    if args[:1] == ["-l"]:
+        print("cmd LC_BUILD_VERSION\nsdk 15.0\nntools 0\ncmd LC_RPATH\npath @executable_path/../Frameworks (offset 12)")
+    elif args[:1] == ["-L"]:
+        print("\t@rpath/Sparkle.framework/Versions/B/Sparkle (compatibility version 1.0.0)")
+elif tool == "install_name_tool":
+    pass
+elif tool == "security":
+    print(os.environ.get("MOCK_SECURITY_IDENTITIES", ""))
+elif tool == "codesign":
+    with open(os.environ["MOCK_CS_LOG"], "a") as out:
+        out.write(json.dumps(args) + "\n")
+    if args[:1] == ["--display"]:
+        sys.exit(1)
+    if args[:1] == ["-d"]:
+        print("com.apple.security.virtualization")
+        sys.exit(0)
+    if args[:1] == ["-dv"]:
+        team = os.environ.get("MOCK_TEAM_ID", "not set")
+        print(f"TeamIdentifier={team}", file=sys.stderr)
+        sys.exit(0)
+    if args[:2] == ["--verify", "-R=anchor apple generic"]:
+        sys.exit(0 if os.environ.get("MOCK_APPLE_ANCHOR") == "1" else 1)
+    sys.exit(0)
+''')
+    sign_dispatch.chmod(0o755)
+    for t in ("shasum", "git", "swift", "xcrun", "otool", "install_name_tool", "security", "codesign"):
+        (sign_tools / t).symlink_to(sign_dispatch)
+
+    def run_build_app(label, cli_args, team_id="not set", apple_anchor="0", identities="", extra_env=None):
+        cs_log = sign_repo / f"{label}.codesign.jsonl"
+        if cs_log.exists():
+            cs_log.unlink()
+        b_env = dict(
+            os.environ,
+            PATH=f"{sign_tools}:{os.environ['PATH']}",
+            CCH_GATEWAY_LIB_DIR=str(sign_lib),
+            CCH_GUESTD_DIR=str(sign_guest),
+            CCH_XRAY_ZIP=str(xray_zip),
+            MOCK_XRAY_ZIP=str(xray_zip),
+            MOCK_SWIFT_BIN=str(swift_bin),
+            MOCK_CS_LOG=str(cs_log),
+            MOCK_TEAM_ID=team_id,
+            MOCK_APPLE_ANCHOR=apple_anchor,
+            MOCK_SECURITY_IDENTITIES=identities,
+        )
+        b_env.pop("CCH_DEV_CODESIGN_IDENTITY", None)
+        if extra_env:
+            b_env.update(extra_env)
+        res = subprocess.run(
+            ["bash", str(sign_repo / "app/scripts/build-app.sh"), *cli_args],
+            env=b_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert res.returncode == 0, (label, res.stdout, res.stderr)
+        calls = [json.loads(line) for line in cs_log.read_text().splitlines()]
+        force_calls = [c for c in calls if c[:1] == ["--force"]]
+        return force_calls
+
+    # 1. Default build (ad-hoc): never passes --options runtime.
+    adhoc_calls = run_build_app("adhoc", [])
+    assert len(adhoc_calls) == 7, adhoc_calls
+    assert all("--options" not in c and "runtime" not in c for c in adhoc_calls), adhoc_calls
+
+    # 2. --dev with local self-signed "cchouse Local Dev" (TeamIdentifier=not set): never passes --options runtime.
+    local_sha = "A" * 40
+    local_calls = run_build_app(
+        "dev-local",
+        ["--dev"],
+        team_id="not set",
+        apple_anchor="0",
+        identities=f'  1) {local_sha} "cchouse Local Dev"\n',
+    )
+    assert all("--options" not in c and "runtime" not in c for c in local_calls), local_calls
+    assert all(c[c.index("--sign") + 1] == local_sha for c in local_calls), local_calls
+
+    # 3. --dev with non-Apple self-signed cert that has an OU/TeamIdentifier: still never passes --options runtime.
+    bogus_calls = run_build_app(
+        "dev-bogus-ou",
+        ["--dev"],
+        team_id="LOCALFAKE1",
+        apple_anchor="0",
+        extra_env={"CCH_DEV_CODESIGN_IDENTITY": "Custom Self Signed"},
+    )
+    assert all("--options" not in c and "runtime" not in c for c in bogus_calls), bogus_calls
+
+    # 4. --dev with real Apple Development identity (TeamIdentifier + anchor apple generic): passes --options runtime
+    #    on every final inside-out signing call.
+    apple_sha = "B" * 40
+    apple_calls = run_build_app(
+        "dev-apple",
+        ["--dev"],
+        team_id="LTLULSL8A2",
+        apple_anchor="1",
+        identities=f'  1) {apple_sha} "Apple Development: Fixture (LTLULSL8A2)"\n',
+    )
+    final_seven = apple_calls[-7:]
+    assert [Path(c[-1]).name for c in final_seven] == [
+        "cch", "cch-nethelper", "xray", "Autoupdate", "Updater.app", "Sparkle.framework", "cchouse-dev.app"
+    ], final_seven
+    assert all("--options" in c and "runtime" in c for c in final_seven), final_seven
+    print("PASS build-app signs with --options runtime only for Apple-issued identities with a Team ID")
 PY

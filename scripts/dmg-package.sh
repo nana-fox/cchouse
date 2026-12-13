@@ -133,17 +133,19 @@ for macho in mach_os:
             team_id = line.split("=", 1)[1].strip()
         elif line.startswith("Timestamp=") and line.split("=", 1)[1].strip():
             has_timestamp = True
-    if flags is None or "runtime" not in flags:
-        sys.exit(f"app signature gate: missing hardened runtime flag: {rel}")
     if require_release:
         if is_adhoc:
             sys.exit(f"app signature gate: ad-hoc signature is forbidden for release: {rel}")
+        if flags is None or "runtime" not in flags:
+            sys.exit(f"app signature gate: missing hardened runtime flag: {rel}")
         if team_id != expected_team_id:
             sys.exit(
                 f"app signature gate: unexpected TeamIdentifier (got {team_id!r}, expected {expected_team_id!r}): {rel}"
             )
         if not has_timestamp:
             sys.exit(f"app signature gate: missing secure timestamp: {rel}")
+    elif flags is None:
+        sys.exit(f"app signature gate: unsigned or invalid code signature: {rel}")
 PY
 }
 
@@ -152,6 +154,11 @@ package_dmg() {
   local notice helper binary stage_app="$payload/cchouse.app"
   local timestamp=(--timestamp=none)
   [ -z "$profile" ] || timestamp=(--timestamp)
+  local sign_args=(--force --sign "$identity")
+  # Hardened Runtime (Library Validation) rejects embedded Sparkle.framework on ad-hoc builds
+  # (TeamIdentifier=not set); keep it mandatory for every signed release identity.
+  [ "$identity" = - ] || sign_args+=(--options runtime)
+  sign_args+=("${timestamp[@]}")
   (cd "$ROOT" && "$ROOT/scripts/privacy-audit.sh") || die 'privacy audit failed; packaging stopped'
   [ "$(uname -s)" = Darwin ] || die 'macOS required'
   binary="$app/Contents/MacOS/cchouse"
@@ -177,17 +184,17 @@ package_dmg() {
   for helper in cch cch-nethelper xray; do
     binary="$stage_app/Contents/Resources/bin/$helper"
     [ -f "$binary" ] && [ ! -L "$binary" ] && [ "$(lipo -archs "$binary")" = arm64 ] || die "missing arm64 $helper"
-    sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$binary"
+    sign_release_artifact "${sign_args[@]}" "$binary"
   done
   local sparkle="$stage_app/Contents/Frameworks/Sparkle.framework"
   [ -d "$sparkle" ] && [ ! -L "$sparkle" ] || die 'missing Sparkle.framework'
   [ -f "$sparkle/Versions/B/Autoupdate" ] && [ ! -L "$sparkle/Versions/B/Autoupdate" ] || die 'missing Sparkle Autoupdate'
   [ -d "$sparkle/Versions/B/Updater.app" ] && [ ! -L "$sparkle/Versions/B/Updater.app" ] || die 'missing Sparkle Updater.app'
   [ -f "$sparkle/Versions/B/Sparkle" ] && [ ! -L "$sparkle/Versions/B/Sparkle" ] || die 'missing Sparkle library'
-  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$sparkle/Versions/B/Autoupdate"
-  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$sparkle/Versions/B/Updater.app"
-  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$sparkle"
-  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" \
+  sign_release_artifact "${sign_args[@]}" "$sparkle/Versions/B/Autoupdate"
+  sign_release_artifact "${sign_args[@]}" "$sparkle/Versions/B/Updater.app"
+  sign_release_artifact "${sign_args[@]}" "$sparkle"
+  sign_release_artifact "${sign_args[@]}" \
     --entitlements "$ROOT/app/Resources/cchouse.entitlements" "$stage_app"
   codesign --verify --deep --strict "$stage_app"
   verify_app_signatures "$stage_app" "$identity" || die 'staged App Mach-O signature gate failed; packaging stopped'

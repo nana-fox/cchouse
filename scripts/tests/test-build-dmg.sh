@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 source = Path(sys.argv[1])
 dispatcher = r'''#!/usr/bin/env python3
@@ -38,7 +40,7 @@ elif tool == 'codesign':
     if args[:1] == ['--force']:
         assert '--deep' not in args, f'forbidden --deep signing: {args}'
     elif args[:1] == ['-dv']:
-        print('CodeDirectory v=20500 size=512 flags=0x10002(adhoc,runtime) hashes=10+2 location=embedded', file=sys.stderr)
+        print('CodeDirectory v=20400 size=512 flags=0x2(adhoc) hashes=10+2 location=embedded', file=sys.stderr)
         print('Signature=adhoc', file=sys.stderr)
         print('TeamIdentifier=not set', file=sys.stderr)
     elif len(args) > 1 and args[1].startswith('-R='):
@@ -174,7 +176,9 @@ with tempfile.TemporaryDirectory() as directory:
     result, output, events = run('adhoc', CCH_ALLOW_ADHOC='1')
     assert result.returncode == 0, result.stderr
     assert all(event[0] not in ('xcrun', 'spctl') for event in events)
-    signed_targets = [event[-1] for event in events if event[:2] == ['codesign', '--force']]
+    sign_events = [event for event in events if event[:2] == ['codesign', '--force']]
+    assert all('--options' not in event and 'runtime' not in event for event in sign_events), sign_events
+    signed_targets = [event[-1] for event in sign_events]
     assert sum('--timestamp=none' in event for event in events) == 8, events
     assert [
         Path(t).name for t in signed_targets
@@ -191,5 +195,56 @@ with tempfile.TemporaryDirectory() as directory:
 
     result, output, events = run('fresh-output', CCH_ALLOW_ADHOC='1', TEST_NO_SUMS='1')
     assert result.returncode == 0 and not (output / 'SHA256SUMS').exists(), result
+
+    # Live dyld smoke check when an ad-hoc app/build/cchouse.app has been built locally:
+    # confirm Sparkle.framework loads without SIGABRT / Team ID mismatch and AppDelegate runs.
+    built_app = source / 'app/build/cchouse.app'
+    built_bin = built_app / 'Contents/MacOS/cchouse'
+    if built_bin.is_file():
+        old_home = temp / 'layout2-home'
+        old_home.mkdir()
+        (old_home / 'layout-version').write_text('2\n')
+        (old_home / 'sentinel').write_text('preserve me\n')
+        log_path = temp / 'launch.log'
+        launch_env = dict(os.environ, CCHOUSE_HOME=str(old_home), CCH_BACKGROUND='1')
+        launch_env.pop('CCH_LAUNCHED_BY_CLI', None)
+        with log_path.open('wb') as stream:
+            proc = subprocess.Popen(
+                [str(built_bin)],
+                env=launch_env,
+                stdout=stream,
+                stderr=stream,
+                start_new_session=True,
+            )
+            reached = False
+            try:
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    if 'refusing data root' in log_path.read_text(errors='replace'):
+                        reached = True
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.1)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5)
+        launch_log = log_path.read_text(errors='replace')
+        assert reached, (
+            f'built cchouse.app failed to load Sparkle.framework and reach AppDelegate '
+            f'(rc={proc.returncode}): {launch_log}'
+        )
+        assert 'different Team IDs' not in launch_log and 'Library Validation' not in launch_log, launch_log
+        assert (old_home / 'sentinel').read_text() == 'preserve me\n'
 print('PASS standalone DMG suffix, checksum isolation, privacy and signing gates')
 PY
