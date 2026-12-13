@@ -2,6 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 -u -I - "$ROOT" <<'PY'
+import base64
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from xml.etree import ElementTree as ET
 
 source = Path(sys.argv[1])
 commit = "1" * 40
@@ -50,13 +52,24 @@ if tool == "git":
         changed = case == "head-before-sign" and Path("app/build/cchouse.app").exists()
         print("3" * 40 if changed else commit)
     elif args[:1] == ["fetch"]:
-        assert args == ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]
-        save(fetches=state.get("fetches", 0) + 1)
+        if args == ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]:
+            save(fetches=state.get("fetches", 0) + 1)
+        elif len(args) == 4 and args[:3] == ["fetch", "--no-tags", "origin"] and args[3].startswith("+refs/tags/"):
+            left, sep, right = args[3][1:].partition(":")
+            assert sep == ":" and left == right and left.startswith("refs/tags/v"), args
+            if case == "fetch-latest-tag-fails":
+                sys.exit(1)
+            fetched = sorted(set(state.get("fetched_tags", [])) | {left})
+            save(fetched_tags=fetched)
+        else:
+            sys.exit(99)
     elif args == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
         print("3" * 40 if case == "not-main" else commit)
     elif args == ["show", f"{'4' * 40}:app/Resources/Info.plist"]:
         print(Path("app/Resources/Info.plist").read_text())
     elif args[:1] == ["show"] and len(args) == 2 and args[1].startswith("refs/tags/") and args[1].endswith(":app/Resources/Info.plist"):
+        tag_ref = args[1].split(":", 1)[0]
+        assert tag_ref in state.get("fetched_tags", []), (tag_ref, state)
         prev_build = "abc" if case == "prev-build-non-int" else "7"
         prev_plist = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -259,8 +272,70 @@ with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust", "docs/releases"):
         (root / directory).mkdir(parents=True)
-    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "dmg-package.sh", "release-network.py"):
+    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "dmg-package.sh",
+                  "release-network.py", "sparkle-tools.sh", "sparkle-appcast.py"):
         shutil.copy2(source / "scripts" / name_, root / "scripts")
+    # Obtain the real pinned Sparkle 2.10.1 archive once for all test cases in this run.
+    sign_update_bin = Path(subprocess.check_output(
+        ["bash", str(source / "scripts/sparkle-tools.sh")],
+        env=dict(os.environ, ROOT=str(source)),
+        text=True,
+        timeout=120,
+    ).strip())
+    sparkle_archive = source / "app/.cache/sparkle/2.10.1/Sparkle-2.10.1.tar.xz"
+    assert sparkle_archive.is_file() and sign_update_bin.is_file()
+
+    def ed25519_keypair():
+        p = (1 << 255) - 19
+        d = (-121665 * pow(121666, p - 2, p)) % p
+        by = (4 * pow(5, p - 2, p)) % p
+        xx = (by * by - 1) * pow(d * by * by + 1, p - 2, p) % p
+        bx = pow(xx, (p + 3) // 8, p)
+        if (bx * bx - xx) % p != 0:
+            bx = (bx * pow(2, (p - 1) // 4, p)) % p
+        if bx % 2:
+            bx = p - bx
+        base = (bx % p, by % p, 1, (bx * by) % p)
+
+        def add(p1, p2):
+            x1, y1, z1, t1 = p1
+            x2, y2, z2, t2 = p2
+            a = (y1 - x1) * (y2 - x2) % p
+            b = (y1 + x1) * (y2 + x2) % p
+            c = 2 * d * t1 * t2 % p
+            dd = 2 * z1 * z2 % p
+            e, f, g, h = (b - a) % p, (dd - c) % p, (dd + c) % p, (b + a) % p
+            return (e * f % p, g * h % p, f * g % p, e * h % p)
+
+        seed = os.urandom(32)
+        digest_bytes = bytearray(hashlib.sha512(seed).digest())
+        digest_bytes[0] &= 248
+        digest_bytes[31] &= 63
+        digest_bytes[31] |= 64
+        scalar = int.from_bytes(digest_bytes[:32], "little")
+        res, cur = (0, 1, 1, 0), base
+        while scalar > 0:
+            if scalar & 1:
+                res = add(res, cur)
+            cur = add(cur, cur)
+            scalar >>= 1
+        zi = pow(res[2], p - 2, p)
+        x, y = (res[0] * zi) % p, (res[1] * zi) % p
+        pub = (y | ((x & 1) << 255)).to_bytes(32, "little")
+        return base64.b64encode(seed).decode("ascii"), base64.b64encode(pub).decode("ascii")
+
+    ed_seed_b64, ed_pub_b64 = ed25519_keypair()
+    _, other_ed_pub_b64 = ed25519_keypair()
+    ed_key = root / "sparkle-ed.key"
+    ed_key.write_text(ed_seed_b64 + "\n")
+    ed_key.chmod(0o600)
+    wide_key = root / "sparkle-wide.key"
+    wide_key.write_text(ed_seed_b64 + "\n")
+    wide_key.chmod(0o644)
+    sym_key = root / "sparkle-sym.key"
+    sym_key.symlink_to(ed_key)
+    bad_sparkle_archive = root / "bad-sparkle.tar.xz"
+    bad_sparkle_archive.write_bytes(b"corrupted sparkle archive")
     for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         (root / notice).touch()
     lock = root / "rust/Cargo.lock"
@@ -493,21 +568,31 @@ echo "PASS packaged runtime smoke"
             "build-regressed": "6",
             "build-non-int": "8.1",
             "build-zero": "0",
+            "dry-run-with-sparkle-ok": "9",
         }.get(case, "8")
-        (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(
-            dict(info, CFBundleShortVersionString=source_version, CFBundleVersion=source_build)))
+        plist_data = dict(info, CFBundleShortVersionString=source_version, CFBundleVersion=source_build)
+        if case in ("success", "dry-run-with-sparkle", "dry-run-with-sparkle-ok"):
+            plist_data["SUPublicEDKey"] = ed_pub_b64
+        elif case == "wrong-bundle-pub-key":
+            plist_data["SUPublicEDKey"] = other_ed_pub_b64
+        (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(plist_data))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
+                   CCH_SPARKLE_ARCHIVE=str(sparkle_archive),
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag, TEST_PUBLISH="1" if publish else "0",
                    TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_SMOKE_RECEIPT=json.dumps(smoke),
                    EXPECTED_SMOKE_MODE=smoke_mode, EXPECTED_GUEST_BUILD=commit)
+        if publish:
+            env["SPARKLE_ED_KEY_FILE"] = str(ed_key)
+        else:
+            env.pop("SPARKLE_ED_KEY_FILE", None)
         env.pop("CCH_ALLOW_ADHOC", None)
         env.pop("CCH_RELEASE_VERSION", None)
         env.update(overrides)
-        flags = ["--publish"] if publish else (["--dry-run"] if case in ("explicit", "light-dry-run") else [])
+        flags = ["--publish"] if publish else (["--dry-run"] if case in ("explicit", "light-dry-run", "dry-run-with-sparkle", "dry-run-with-sparkle-ok") else [])
         if publish and m1_evidence:
             flags += ["--m1-evidence", proof]
-        if publish and case != "missing-notes":
+        if (publish and case != "missing-notes") or case in ("dry-run-with-sparkle", "dry-run-with-sparkle-ok"):
             flags += ["--notes-file", notes]
         command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags, *extra_flags]
         if publish and wait_for_m1:
@@ -649,6 +734,7 @@ echo "PASS packaged runtime smoke"
         assert not any(state[k] for k in ("local", "remote", "draft", "public")), state
         dev = name.replace(".dmg", "-dev.dmg")
         assert (output / dev).read_bytes() == b"dmg"
+        assert not (output / "appcast.xml").exists()
         record = json.loads((output / "release-acceptance.json").read_text())
         assert record["result"] == "dry-run" and record["signing_team"] is None
         light = case == "light-dry-run"
@@ -665,6 +751,10 @@ echo "PASS packaged runtime smoke"
         ("adhoc", "CCH_ALLOW_ADHOC is forbidden", {"CCH_ALLOW_ADHOC": "1"}),
         ("no-identity", "must select a Developer ID", {"CODESIGN_IDENTITY": "-"}),
         ("no-profile", "NOTARY_PROFILE is required", {"NOTARY_PROFILE": ""}),
+        ("missing-sparkle-key", "SPARKLE_ED_KEY_FILE is required for --publish", {"SPARKLE_ED_KEY_FILE": ""}),
+        ("wide-sparkle-key", "SPARKLE_ED_KEY_FILE must have mode 0600", {"SPARKLE_ED_KEY_FILE": str(wide_key)}),
+        ("symlink-sparkle-key", "SPARKLE_ED_KEY_FILE must be an existing regular file", {"SPARKLE_ED_KEY_FILE": str(sym_key)}),
+        ("fetch-latest-tag-fails", "unable to fetch current Latest tag", {}),
         ("absent-proof", "--m1-evidence requires a private directory", {"evidence": False}),
         ("heavy-no-proof", "heavy --publish requires a private M1 evidence directory", {"m1_evidence": False}),
         ("no-wait", "heavy --publish requires --wait-for-m1", {"wait_for_m1": False}),
@@ -699,17 +789,27 @@ echo "PASS packaged runtime smoke"
         "incomplete-evidence": "M1 L2 must be PASS",
         "heavy-layout-only-smoke": "heavy release requires a full smoke",
     }
+    specific_refusals = {
+        **evidence_refusals,
+        "bad-nested-timestamp": "app signature gate: missing secure timestamp: Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate",
+        "bad-nested-team": "app signature gate: unexpected TeamIdentifier (got 'WRONGTEAM1', expected 'LTLULSL8A2'): Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater",
+        "bad-sparkle-archive": "Sparkle archive SHA-256 mismatch",
+        "wrong-bundle-pub-key": "EdDSA signature does not match --dmg and --public-key",
+    }
     for case in ci_field_cases:
         assert_ci_field(case)
 
     for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-timestamp", "bad-nested-team",
+                 "bad-sparkle-archive", "wrong-bundle-pub-key",
                  "no-ticket", "gatekeeper-fails",
                  "stale-commit", "wrong-bundle", "smoke-fails", "invalid-runtime", "missing-musl", *evidence_refusals):
         kwargs = {"receipt_mode": "layout-only"} if case == "heavy-layout-only-smoke" else {}
+        if case == "bad-sparkle-archive":
+            kwargs["CCH_SPARKLE_ARCHIVE"] = str(bad_sparkle_archive)
         result, output, events, _ = run(case, publish=True, **kwargs)
         assert result.returncode != 0 and not git_mutations(events), (case, result)
-        if case in evidence_refusals:
-            assert evidence_refusals[case] in result.stderr, (case, result)
+        if case in specific_refusals:
+            assert specific_refusals[case] in result.stderr, (case, result)
         if case in ("dirty-before-sign", "head-before-sign"):
             assert not any(e[:2] == ["codesign", "--force"] for e in events), events
     print("PASS changed checkout, signer, bundle, commit, runtime, smoke mode and digest-bound M1 gates")
@@ -731,10 +831,59 @@ echo "PASS packaged runtime smoke"
 
     result, output, events, state = run("success", publish=True)
     assert result.returncode == 0 and state["local"] and state["remote"] and state["public"] and not state["draft"], (result, state)
-    assert {p.name for p in output.iterdir()} >= {*assets, "release.log", "release-acceptance.json", "release-smoke.json"}
+    assert {p.name for p in output.iterdir()} >= {*assets, "appcast.xml", "release.log", "release-acceptance.json", "release-smoke.json"}
     assert {p.name for p in (output.parent / "uploaded").iterdir()} == set(assets)
     log = (output / "release.log").read_text()
-    assert "Release tier" in log and "START draft-verify" in log and "END promotion" in log and "TOTAL " in log
+    assert "Release tier" in log and "START appcast" in log and "END appcast" in log and "START draft-verify" in log and "END promotion" in log and "TOTAL " in log
+    assert "refs/tags/v0.1.6" in state.get("fetched_tags", []), state
+    appcast_path = output / "appcast.xml"
+    appcast_text = appcast_path.read_text()
+    assert "<!-- sparkle-signatures:" in appcast_text, appcast_text
+    assert ed_seed_b64 not in log and ed_seed_b64 not in result.stdout and ed_seed_b64 not in result.stderr
+    subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(appcast_path)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    sparkle_ns = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+    appcast_root = ET.fromstring(appcast_text.split("<!-- sparkle-signatures:", 1)[0])
+    appcast_item = appcast_root.find("channel/item")
+    assert appcast_item is not None
+    assert appcast_item.findtext(f"{sparkle_ns}version") == "8"
+    assert appcast_item.findtext(f"{sparkle_ns}shortVersionString") == "0.1.7"
+    assert appcast_item.findtext(f"{sparkle_ns}phasedRolloutInterval") == "86400"
+    enc = appcast_item.find("enclosure")
+    assert enc is not None and enc.attrib["length"] == str(len(b"dmg stapled"))
+    subprocess.check_call(
+        [str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(output / name), enc.attrib[f"{sparkle_ns}edSignature"]],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+    )
+
+    # Dry-run with SPARKLE_ED_KEY_FILE + --prev-appcast + --phased-rollout 0 generates and signs appcast.xml without publishing.
+    dry_sparkle, dry_out, dry_events, dry_state = run(
+        "dry-run-with-sparkle",
+        publish=False,
+        version_tag="v0.1.8",
+        extra_flags=("--prev-appcast", str(appcast_path), "--phased-rollout", "0"),
+        SPARKLE_ED_KEY_FILE=str(ed_key),
+    )
+    # version_tag v0.1.8 keeps default build 8 which equals existing 8; re-run with higher build via info bump:
+    assert dry_sparkle.returncode != 0 and "strictly greater than existing maximum (8)" in dry_sparkle.stderr, dry_sparkle
+    dry_sparkle_ok, dry_out_ok, dry_events_ok, dry_state_ok = run(
+        "dry-run-with-sparkle-ok",
+        publish=False,
+        version_tag="v0.1.8",
+        extra_flags=("--prev-appcast", str(appcast_path), "--phased-rollout", "0"),
+        SPARKLE_ED_KEY_FILE=str(ed_key),
+    )
+    assert dry_sparkle_ok.returncode == 0 and not git_mutations(dry_events_ok), dry_sparkle_ok
+    dry_appcast = dry_out_ok / "appcast.xml"
+    assert dry_appcast.is_file()
+    dry_text = dry_appcast.read_text()
+    assert dry_text.count("<!-- sparkle-signatures:") == 1, dry_text
+    subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(dry_appcast)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    dry_items = ET.fromstring(dry_text.split("<!-- sparkle-signatures:", 1)[0]).findall("channel/item")
+    assert [it.findtext(f"{sparkle_ns}version") for it in dry_items] == ["9", "8"]
+    assert dry_items[0].find(f"{sparkle_ns}phasedRolloutInterval") is None
+    assert dry_items[1].findtext(f"{sparkle_ns}phasedRolloutInterval") == "86400"
     assert "cleaned-swift-products" in result.stdout and "reached-tests" not in result.stdout, result
     assert "Skipping duplicate tests after successful main push CI 12345" in log
     assert not list((root / "docs/releases").iterdir())
@@ -826,8 +975,12 @@ echo "PASS packaged runtime smoke"
     print("PASS automatic smoke, L2 polling and timeout, light scope and flags, fail-fast Rust and local timing log")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)
-    preview, _, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")
+    preview, preview_out, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")
     assert preview.returncode == 0 and remote["public"], (preview, remote)
+    preview_appcast = (preview_out / "appcast.xml").read_text()
+    assert "phasedRolloutInterval" not in preview_appcast and "<!-- sparkle-signatures:" in preview_appcast
+    subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(preview_out / "appcast.xml")],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     for case in ("recovery-interrupt", "recovery-kill"):
         assert run(case, publish=True, recovery_mode="--resume")[3]["public"]
     # A kill before upload leaves no tag; the same signed image accepts delayed heavy evidence.

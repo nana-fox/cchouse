@@ -10,8 +10,8 @@ usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
   echo '       release.sh VERSION [--resume | --abort] --out EXISTING_DIR'
   echo '       [--tier heavy | --tier light --reason REASON] [--run-tests] [--clean] [--with-smoke]'
-  echo '       [--evidence-timeout SECONDS (default 3600)]'
-  echo '       --publish requires --notes-file FILE; heavy also requires --wait-for-m1 --m1-evidence PRIVATE_DIR'
+  echo '       [--prev-appcast FILE] [--phased-rollout SECONDS] [--evidence-timeout SECONDS (default 3600)]'
+  echo '       --publish requires --notes-file FILE and SPARKLE_ED_KEY_FILE (0600); heavy also requires --wait-for-m1 --m1-evidence PRIVATE_DIR'
 }
 
 [ "$#" -gt 0 ] || { usage >&2; exit 2; }
@@ -19,21 +19,25 @@ case "$1" in -h|--help) usage; exit 0 ;; esac
 version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
-mode="" out="" evidence="" notes="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
+mode="" out="" evidence="" notes="" prev_appcast="" phased_rollout="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
 tier_reason="" run_tests=no clean=no with_smoke=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
       [ -z "$mode" ] || die 'select one release mode'
       mode="$1"; shift ;;
-    --out|--m1-evidence|--notes-file)
+    --out|--m1-evidence|--notes-file|--prev-appcast)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 requires a path"
       case "$1" in
         --out) out="$2" ;;
         --m1-evidence) evidence="$2" ;;
         --notes-file) notes="$2" ;;
+        --prev-appcast) prev_appcast="$2" ;;
       esac
       shift 2 ;;
+    --phased-rollout)
+      [ "$#" -ge 2 ] && [[ "$2" =~ ^(0|[1-9][0-9]{0,7})$ ]] || die '--phased-rollout requires non-negative seconds'
+      phased_rollout="$2"; shift 2 ;;
     --wait-for-m1) wait_for_m1=yes; shift ;;
     --evidence-timeout)
       [ "$#" -ge 2 ] && [[ "$2" =~ ^[1-9][0-9]{0,5}$ ]] || die '--evidence-timeout requires positive seconds'
@@ -62,12 +66,16 @@ case "$mode" in
   --dry-run) publish=no ;;
   --resume|--abort) recovery=yes ;;
 esac
+sparkle_key_file="${SPARKLE_ED_KEY_FILE:-}"
 case "$out" in ''|/*) ;; *) out="$PWD/$out" ;; esac
 case "$evidence" in ''|/*) ;; *) evidence="$PWD/$evidence" ;; esac
 case "$notes" in ''|/*) ;; *) notes="$PWD/$notes" ;; esac
+case "$prev_appcast" in ''|/*) ;; *) prev_appcast="$PWD/$prev_appcast" ;; esac
+case "$sparkle_key_file" in ''|/*) ;; *) sparkle_key_file="$PWD/$sparkle_key_file" ;; esac
 
 cd "$ROOT"
 . "$ROOT/scripts/dmg-package.sh"
+. "$ROOT/scripts/sparkle-tools.sh"
 repo=nana-fox/cchouse
 ref="refs/tags/$tag"
 gh_release() { gh release "$@" --repo "github.com/$repo"; }
@@ -115,6 +123,8 @@ verify_latest_version() {
   python3 -I -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("."))) <= tuple(map(int, sys.argv[2].split("."))))' \
     "$version" "${latest#v}" || die 'candidate version must be strictly newer than current Latest'
   [[ "$source_build" =~ ^[1-9][0-9]*$ ]] || die 'candidate CFBundleVersion must be a positive integer'
+  git fetch --no-tags origin "+refs/tags/$latest:refs/tags/$latest" ||
+    die "unable to fetch current Latest tag $latest"
   prev_plist="$(git show "refs/tags/$latest:app/Resources/Info.plist")" ||
     die "unable to read app/Resources/Info.plist from $latest"
   prev_build="$(read_bundle_version <<<"$prev_plist")" ||
@@ -140,9 +150,15 @@ source_build="$(read_bundle_version <"$source_plist")" || die 'Info.plist CFBund
 identity=- profile="" suffix=-dev ci_run="" make_latest=true
 prerelease=()
 if [[ "$version" = *-* ]]; then prerelease=(--prerelease); make_latest=false; fi
+phased_rollout_set=no
+if [ -n "$phased_rollout" ]; then phased_rollout_set=yes; fi
+if [ -z "$phased_rollout" ]; then
+  if [ "$make_latest" = true ]; then phased_rollout=86400; else phased_rollout=0; fi
+fi
 private_dir() {
   [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%Lp:%u' "$1")" = "700:$(id -u)" ]
 }
+sparkle_sign=no
 if [ "$mode" = --publish ]; then
   [ -n "$notes" ] || die '--publish requires --notes-file'
   [ -z "$evidence" ] || private_dir "$evidence" ||
@@ -151,12 +167,30 @@ if [ "$mode" = --publish ]; then
   identity="${CODESIGN_IDENTITY:-}" profile="${NOTARY_PROFILE:-}"
   check_signing_identity "$identity"
   [ -n "$profile" ] || die 'NOTARY_PROFILE is required'
+  [ -n "$sparkle_key_file" ] || die 'SPARKLE_ED_KEY_FILE is required for --publish'
+  sparkle_sign=yes
 else
   [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
     { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
     die 'resume, abort and dry-run do not accept publish-only M1 options'
   [ "$recovery" = no ] || { [ "$run_tests" = no ] && [ "$clean" = no ] && [ "$with_smoke" = no ]; } ||
     die '--run-tests, --clean and --with-smoke require a new build'
+  if [ "$recovery" = yes ] && { [ -n "$prev_appcast" ] || [ "$phased_rollout_set" = yes ]; }; then
+    die 'resume and abort do not accept --prev-appcast or --phased-rollout'
+  fi
+  if [ "$mode" = --dry-run ] && [ -n "$sparkle_key_file" ]; then
+    sparkle_sign=yes
+  fi
+fi
+if [ -n "$prev_appcast" ] && { [ ! -f "$prev_appcast" ] || [ -L "$prev_appcast" ]; }; then
+  die '--prev-appcast must be an existing regular file'
+fi
+if [ "$sparkle_sign" = yes ]; then
+  [ -f "$sparkle_key_file" ] && [ ! -L "$sparkle_key_file" ] ||
+    die 'SPARKLE_ED_KEY_FILE must be an existing regular file'
+  [ -s "$sparkle_key_file" ] || die 'SPARKLE_ED_KEY_FILE must not be empty'
+  [ "$(stat -f '%Lp:%u' "$sparkle_key_file")" = "600:$(id -u)" ] ||
+    die 'SPARKLE_ED_KEY_FILE must have mode 0600 owned by the current user'
 fi
 if [ "$publish" = yes ]; then
   suffix=""
@@ -424,10 +458,13 @@ bash "$ROOT/scripts/privacy-audit.sh" || die 'worktree privacy audit failed'
 
 if [ "$recovery" = no ]; then
   draft_notes="$work/release-notes.md"
+  appcast_notes=""
   if [ -n "$notes" ]; then
     cp "$notes" "$draft_notes"
     LC_ALL=C grep -q '[^[:space:]]' "$draft_notes" || die '--notes-file must be a non-empty text file'
     bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
+    appcast_notes="$work/appcast-notes.md"
+    cp "$draft_notes" "$appcast_notes"
     printf '\n\n<!-- %s -->\n' "$marker" >>"$draft_notes"
   fi
   if [ "$publish" = yes ]; then
@@ -566,6 +603,49 @@ hdiutil detach "$mnt" -quiet
 mnt=""
 
 if [ "$recovery" = no ]; then
+  if [ "$sparkle_sign" = yes ]; then
+    begin_phase appcast
+    [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
+    sign_update="$(ensure_sparkle_sign_update "$work/sparkle")"
+    ed_sig="$("$sign_update" --ed-key-file "$sparkle_key_file" -p "$dmg")" ||
+      die 'Sparkle sign_update failed to sign candidate DMG'
+    ed_sig="${ed_sig%$'\r'}"
+    [[ "$ed_sig" =~ ^[A-Za-z0-9+/]{86}==$ ]] ||
+      die 'Sparkle sign_update produced an invalid EdDSA signature'
+    "$sign_update" --verify --ed-key-file "$sparkle_key_file" "$dmg" "$ed_sig" >/dev/null ||
+      die 'Sparkle sign_update failed to verify candidate DMG signature'
+    appcast_args=(
+      --version "$version"
+      --build "$source_build"
+      --dmg "$dmg"
+      --url "https://github.com/$repo/releases/download/$tag/cchouse-$tag-arm64.dmg"
+      --ed-signature "$ed_sig"
+      --min-system-version "14.0"
+      --out "$work/appcast.xml"
+    )
+    if [ "$phased_rollout" -gt 0 ]; then
+      appcast_args+=(--phased-rollout "$phased_rollout")
+    fi
+    if [ -n "$appcast_notes" ]; then
+      appcast_args+=(--notes-file "$appcast_notes")
+    fi
+    if [ -n "$prev_appcast" ]; then
+      appcast_args+=(--previous-appcast "$prev_appcast")
+    fi
+    bundle_ed_pub="$(plist "$work/bundle.plist" SUPublicEDKey 2>/dev/null || true)"
+    if [ -n "$bundle_ed_pub" ]; then
+      appcast_args+=(--public-key "$bundle_ed_pub")
+    fi
+    python3 -I "$ROOT/scripts/sparkle-appcast.py" "${appcast_args[@]}"
+    "$sign_update" --ed-key-file "$sparkle_key_file" --disable-signing-warning "$work/appcast.xml" >/dev/null ||
+      die 'Sparkle sign_update failed to sign appcast.xml'
+    "$sign_update" --verify --ed-key-file "$sparkle_key_file" "$work/appcast.xml" >/dev/null ||
+      die 'Sparkle sign_update failed to verify signed appcast.xml'
+    grep -q '<!-- sparkle-signatures:' "$work/appcast.xml" ||
+      die 'signed appcast.xml is missing sparkle-signatures block'
+    [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
+    mv "$work/appcast.xml" "$artifacts/appcast.xml"
+  fi
   if [ "$publish" = yes ]; then
     if [ "$tier" = heavy ]; then
       # A fresh private directory per candidate; the L2 result is bound by the DMG digest.
@@ -599,6 +679,9 @@ if [ "$recovery" = no ]; then
     checkpoint_ready=yes
   fi
 else
+  [ -f "$out/appcast.xml" ] && [ ! -L "$out/appcast.xml" ] &&
+    grep -q '<!-- sparkle-signatures:' "$out/appcast.xml" ||
+    die 'resumed candidate is missing signed appcast.xml'
   printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
 fi
 acceptance=(--tier "$tier" --smoke-dir "$artifacts")
