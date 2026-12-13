@@ -25,7 +25,7 @@ if tool == 'uname':
 elif tool == 'lipo':
     print('arm64')
 elif tool == 'ditto':
-    shutil.copytree(*args)
+    shutil.copytree(*args, symlinks=True)
     if os.environ.get('TEST_LEAK_AFTER_COPY') == '1':
         (Path(args[1]) / 'Contents/Resources/copy-note.txt').write_text('/Users/' + 'bundle-fixture/private')
 elif tool == 'hdiutil' and args[0] == 'create':
@@ -34,11 +34,18 @@ elif tool == 'hdiutil' and args[0] == 'create':
     for file in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
         assert (payload / file).read_bytes() == (Path(os.environ['TEST_ROOT']) / file).read_bytes()
     Path(args[-1]).write_bytes(b'test disk image')
-elif tool == 'codesign' and len(args) > 1 and args[1].startswith('-R='):
-    assert 'anchor apple generic' in args[1] and '1.2.840.113635.100.6.1.13' in args[1]
-    assert 'identifier "com.cchouse.app"' in args[1] and 'subject.OU] = "LTLULSL8A2"' in args[1]
-    if os.environ.get('TEST_DENY_CERT') == '1':
-        sys.exit(1)
+elif tool == 'codesign':
+    if args[:1] == ['--force']:
+        assert '--deep' not in args, f'forbidden --deep signing: {args}'
+    elif args[:1] == ['-dv']:
+        print('CodeDirectory v=20500 size=512 flags=0x10002(adhoc,runtime) hashes=10+2 location=embedded', file=sys.stderr)
+        print('Signature=adhoc', file=sys.stderr)
+        print('TeamIdentifier=not set', file=sys.stderr)
+    elif len(args) > 1 and args[1].startswith('-R='):
+        assert 'anchor apple generic' in args[1] and '1.2.840.113635.100.6.1.13' in args[1]
+        assert 'identifier "com.cchouse.app"' in args[1] and 'subject.OU] = "LTLULSL8A2"' in args[1]
+        if os.environ.get('TEST_DENY_CERT') == '1':
+            sys.exit(1)
 '''
 
 with tempfile.TemporaryDirectory() as directory:
@@ -57,12 +64,24 @@ with tempfile.TemporaryDirectory() as directory:
     for tool in ('uname', 'lipo', 'ditto', 'hdiutil', 'xcrun', 'codesign', 'spctl'):
         (tools / tool).symlink_to(runner)
     app = temp / 'cchouse.app'
-    paths = ['Contents/MacOS/cchouse'] + [f'Contents/Resources/bin/{name}' for name in ('cch', 'cch-nethelper', 'xray')]
+    macho_stub = bytes.fromhex('cffaedfe') + b'\0' * 12
+    paths = [
+        'Contents/MacOS/cchouse',
+        *[f'Contents/Resources/bin/{name}' for name in ('cch', 'cch-nethelper', 'xray')],
+        'Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate',
+        'Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle',
+        'Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater',
+    ]
     for path in paths:
         binary = app / path
         binary.parent.mkdir(parents=True, exist_ok=True)
-        binary.write_bytes(b'fixture')
+        binary.write_bytes(macho_stub)
+    sparkle_root = app / 'Contents/Frameworks/Sparkle.framework'
+    (sparkle_root / 'Versions/Current').symlink_to('B')
+    (sparkle_root / 'Sparkle').symlink_to('Versions/Current/Sparkle')
     resources = app / "Contents/Resources"
+    (resources / "guest").mkdir(parents=True, exist_ok=True)
+    (resources / "guest/cch-guestd").write_bytes(b'\x7fELF' + b'\0' * 16)
     (resources / "runtime-manifest.json").write_text("{}")
     shutil.copy2(source / "app/Resources/Packages.gz", resources)
     (resources / "guest-files").mkdir()
@@ -129,7 +148,7 @@ with tempfile.TemporaryDirectory() as directory:
     helper = 'Contents/Resources/bin/cch'
     (app / helper).write_bytes(bytes.fromhex('cffaedfe') + b'\0' + token.encode() + b'\0')
     assert_bundle_blocked('Mach-O strings', 'bundle strings', helper, 'credential', token)
-    (app / helper).write_bytes(b'fixture')
+    (app / helper).write_bytes(macho_stub)
     assert_bundle_blocked('staged copy', 'bundle', 'Contents/Resources/copy-note.txt',
                           'personal-home-path', sample_home, TEST_LEAK_AFTER_COPY='1')
 
@@ -155,7 +174,11 @@ with tempfile.TemporaryDirectory() as directory:
     result, output, events = run('adhoc', CCH_ALLOW_ADHOC='1')
     assert result.returncode == 0, result.stderr
     assert all(event[0] not in ('xcrun', 'spctl') for event in events)
-    assert sum('--timestamp=none' in event for event in events) == 5
+    signed_targets = [event[-1] for event in events if event[:2] == ['codesign', '--force']]
+    assert sum('--timestamp=none' in event for event in events) == 8, events
+    assert [
+        Path(t).name for t in signed_targets
+    ] == ['cch', 'cch-nethelper', 'xray', 'Autoupdate', 'Updater.app', 'Sparkle.framework', 'cchouse.app', 'cchouse-v0.1.1-arm64-dev.dmg'], signed_targets
     check_sum(output)
 
     for case, config in [

@@ -93,14 +93,35 @@ verify_ci() {
   [ "$conclusion" = success ] || die 'CI conclusion is not success'
   printf '%s\n' "$run_id"
 }
+read_bundle_version() {
+  python3 -I -c '
+import plistlib, re, sys
+try:
+    data = plistlib.loads(sys.stdin.buffer.read())
+except Exception:
+    sys.exit(1)
+value = data.get("CFBundleVersion")
+if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
+    sys.exit(1)
+print(value)
+'
+}
 verify_latest_version() {
   [ "$make_latest" = true ] || return 0
-  local latest
+  local latest prev_plist prev_build
   latest="$(gh api --hostname github.com "repos/$repo/releases/latest" --jq .tag_name)" ||
     die 'unable to determine current Latest release'
   [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid current Latest release tag'
   python3 -I -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("."))) <= tuple(map(int, sys.argv[2].split("."))))' \
     "$version" "${latest#v}" || die 'candidate version must be strictly newer than current Latest'
+  [[ "$source_build" =~ ^[1-9][0-9]*$ ]] || die 'candidate CFBundleVersion must be a positive integer'
+  prev_plist="$(git show "refs/tags/$latest:app/Resources/Info.plist")" ||
+    die "unable to read app/Resources/Info.plist from $latest"
+  prev_build="$(read_bundle_version <<<"$prev_plist")" ||
+    die "previous Latest $latest CFBundleVersion must be a positive integer"
+  python3 -I -c 'import sys; sys.exit(int(sys.argv[1]) <= int(sys.argv[2]))' \
+    "$source_build" "$prev_build" ||
+    die "candidate CFBundleVersion ($source_build) must be strictly greater than current Latest $latest ($prev_build)"
 }
 verify_release_checkout() {
   local status head
@@ -114,6 +135,7 @@ source_plist="$ROOT/app/Resources/Info.plist"
 [ "$(plist "$source_plist" CFBundleIdentifier)" = "$release_bundle_id" ] || die "Info.plist bundle identifier must be $release_bundle_id"
 # Both tiers ship the version merged to main by the thin version-bump PR.
 [ "$(plist "$source_plist" CFBundleShortVersionString)" = "$version" ] || die "Info.plist version must be $version"
+source_build="$(read_bundle_version <"$source_plist")" || die 'Info.plist CFBundleVersion must be a positive integer'
 
 identity=- profile="" suffix=-dev ci_run="" make_latest=true
 prerelease=()
@@ -520,9 +542,15 @@ hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mnt" -quiet 
 bundled_app="$mnt/cchouse.app"
 dmg_plist="$bundled_app/Contents/Info.plist"
 [ "$(plist "$dmg_plist" CFBundleShortVersionString)" = "$version" ] || die 'DMG contains a stale App version'
+[ "$(plist "$dmg_plist" CFBundleVersion)" = "$source_build" ] || die 'DMG contains a stale App build version'
 [ "$(plist "$dmg_plist" CCHGitCommit)" = "$commit" ] || die 'DMG App commit does not match HEAD'
 [ "$(plist "$dmg_plist" CFBundleIdentifier)" = "$release_bundle_id" ] || die 'DMG App bundle identifier does not match'
 codesign --verify --deep --strict "$bundled_app"
+if [ "$publish" = yes ]; then
+  verify_app_signatures "$bundled_app" release || die 'DMG App Mach-O signature gate failed'
+else
+  verify_app_signatures "$bundled_app" - || die 'DMG App Mach-O signature gate failed'
+fi
 bash "$ROOT/scripts/privacy-audit.sh" --bundle "$bundled_app" || die 'DMG App privacy audit failed'
 if [ "$publish" = yes ]; then
   codesign --verify -R="$release_requirement" "$bundled_app"

@@ -32,6 +32,8 @@ let package = Package(
         .package(url: "https://github.com/migueldeicaza/SwiftTerm", exact: "1.99.5"),
         // Streaming decoder for the pinned Claude Code binary.
         .package(url: "https://github.com/facebook/zstd", exact: "1.5.7"),
+        // In-app updater framework; linked only into the cchouse executable target.
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],
     targets: [
         // Pure logic shared with cli/: paths, config codecs, wire protocols, policies.
@@ -53,7 +55,10 @@ let package = Package(
                            .product(name: "libzstd", package: "zstd")],
             linkerSettings: [.linkedFramework("Virtualization")]
         ),
-        .executableTarget(name: "cchouse", dependencies: ["CCHouseKit"]),
+        .executableTarget(
+            name: "cchouse",
+            dependencies: ["CCHouseKit", .product(name: "Sparkle", package: "Sparkle")]
+        ),
         .testTarget(name: "CCHCoreTests", dependencies: ["CCHCore"]),
         .testTarget(name: "CCHGatewayTests", dependencies: ["CCHGateway"]),
         .testTarget(name: "CCHouseKitTests", dependencies: ["CCHouseKit", "CCHCore", .product(name: "libzstd", package: "zstd")]),
