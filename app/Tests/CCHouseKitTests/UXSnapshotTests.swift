@@ -1649,10 +1649,10 @@ final class UXSnapshotTests: XCTestCase {
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
         let (updatingWelcome, updatingWelcomeRoot) = try makeModel(readyBase: true)
         defer { dispose(updatingWelcome, updatingWelcomeRoot) }
-        updatingWelcome.baseSetup.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.3))
+        updatingWelcome.claudeCache.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.3))
         XCTAssertFalse(updatingWelcome.showsSetupPage)
         XCTAssertFalse(updatingWelcome.canCreateAccount)
-        XCTAssertEqual(updatingWelcome.welcomeDisabledReason, "正在准备，完成后可用")
+        XCTAssertEqual(updatingWelcome.welcomeDisabledReason, "正在下载 Claude Code，完成后可用")
         try shot("welcome-disabled", WelcomeView(), model: updatingWelcome, canvas: Self.pageCanvas)
     }
 
@@ -2760,30 +2760,42 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(model.tab, .overview)
         XCTAssertNil(rt.terminal.pendingInput)
 
-        // 2. Stopped account while background update is running (sheet hidden via ×): startRefusal disables login & desktop open.
+        // 2. When a usable base already exists, background base update does not block starting/logging in (#341).
         rt.setVMStateForTesting(.stopped)
         model.baseSetup.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.4))
         model.sheet = nil
-        XCTAssertEqual(rt.powerControl.startRefusal, "正在准备，请稍候")
-        XCTAssertFalse(rt.overview.isEnabled(.login))
-        XCTAssertEqual(rt.overview.disabledReason(.login), "正在准备，请稍候")
-        model.loginInTerminal(rt)
-        XCTAssertEqual(model.tab, .overview)
-        XCTAssertNil(rt.terminal.pendingInput)
+        XCTAssertNil(rt.powerControl.startRefusal)
+        XCTAssertTrue(rt.overview.isEnabled(.login))
+        model.baseSetup.setStateForTesting(.idle)
 
-        // Desktop row also reflects startRefusal when stopped during update.
+        // 3. When no usable base exists yet and setup is working (sheet hidden via ×): startRefusal disables login & desktop open.
+        let (unreadyModel, unreadyRoot) = try makeModel(readyBase: false, account: config)
+        defer { dispose(unreadyModel, unreadyRoot) }
+        let unreadyRT = try XCTUnwrap(unreadyModel.selected)
+        unreadyRT.setVMStateForTesting(.stopped)
+        unreadyModel.baseSetup.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.4))
+        unreadyModel.sheet = nil
+        XCTAssertEqual(unreadyRT.powerControl.startRefusal, "正在准备，请稍候")
+        XCTAssertFalse(unreadyRT.overview.isEnabled(.login))
+        XCTAssertEqual(unreadyRT.overview.disabledReason(.login), "正在准备，请稍候")
+        unreadyModel.tab = .overview
+        unreadyModel.loginInTerminal(unreadyRT)
+        XCTAssertEqual(unreadyModel.tab, .overview)
+        XCTAssertNil(unreadyRT.terminal.pendingInput)
+
+        // Desktop row also reflects startRefusal when stopped during blocking preparation.
         var desktopFacts = DesktopAppRowSpec.Facts(stopped: true)
-        desktopFacts.operation = rt.powerControl.startRefusal
+        desktopFacts.operation = unreadyRT.powerControl.startRefusal
         let blockedDesktop = DesktopAppRowSpec.derive(desktopFacts)
         XCTAssertEqual(blockedDesktop.open, .disabled)
         XCTAssertEqual(blockedDesktop.text, "正在准备，请稍候")
-        model.requestDesktopOpen(rt)
-        XCTAssertNil(model.dialog)
+        unreadyModel.requestDesktopOpen(unreadyRT)
+        XCTAssertNil(unreadyModel.dialog)
 
-        // 3. Once preparation finishes, login becomes enabled again.
-        model.baseSetup.setStateForTesting(.idle)
-        XCTAssertNil(rt.powerControl.startRefusal)
-        XCTAssertTrue(rt.overview.isEnabled(.login))
+        // 4. Once preparation finishes, startRefusal clears and login becomes enabled again.
+        unreadyModel.baseSetup.setStateForTesting(.idle)
+        XCTAssertNil(unreadyRT.powerControl.startRefusal)
+        XCTAssertTrue(unreadyRT.overview.isEnabled(.login))
     }
 
     /// 外观 (#288): 终端配色 in dark appearance and with 自定义 colors, and the preferences row for 自定义.

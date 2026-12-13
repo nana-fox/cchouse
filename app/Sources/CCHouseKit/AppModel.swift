@@ -586,7 +586,7 @@ final class AppModel: ObservableObject {
     var welcomeDisabledReason: String? {
         guard !canCreateAccount else { return nil }
         if isQuitting { return "cchouse 正在退出" }
-        if baseSetup.isWorking { return "正在准备，完成后可用" }
+        if baseBlocksAccountActions { return "正在准备，完成后可用" }
         if claudeCache.isWorking { return "正在下载 Claude Code，完成后可用" }
         if baseNeedsSetup { return "准备未完成" }
         if !claudeCache.isInstalled { return "Claude Code 未下载" }
