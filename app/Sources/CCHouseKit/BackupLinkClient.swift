@@ -376,6 +376,7 @@ final class BackupLinkClient: @unchecked Sendable {
     var simulateDiskFullForTesting = false
     var uploadRetryDelayNanosecondsForTesting: UInt64?
     var nowForTesting: (@Sendable () -> Date)?
+    var onBeforePreCompleteSHA256ChunkForTesting: (@Sendable () -> Void)?
     #endif
 
     private var currentNow: Date {
@@ -555,43 +556,55 @@ final class BackupLinkClient: @unchecked Sendable {
               BackupLinkURL.validateUploadHeaders(created.uploadHeaders) else {
             throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
         }
-        // P2-2: Check size against server's returned max_size_bytes before PUT.
-        if created.maxSizeBytes > 0 && fileSize > created.maxSizeBytes {
-            throw BackupLinkError.payloadTooLarge(actualBytes: fileSize, maxBytes: created.maxSizeBytes)
-        }
-
-        // Step 2: Single-path chunked PUT upload with breakpoint query, halving on 524/5xx, and 409 handling.
-        try await performChunkedFileUpload(
-            fileURL: fileURL,
-            fileSize: fileSize,
-            sha256: sha256,
-            linkID: created.linkID,
-            revokeToken: created.revokeToken,
-            uploadURL: uploadURL,
-            headers: created.uploadHeaders,
-            initialChunkSize: created.uploadChunkSize,
-            uploadExpiresAt: created.uploadExpiresAt,
-            onProgress: onProgress
-        )
-
-        // Step 3 (P1-D + P1-1 + P1-3): Atomically persist `activation_pending` inside AccountStore lock BEFORE complete.
+        // Unified pre-complete cleanup: any exit before /complete is sent (failure, cancellation,
+        // protocol error, or max_size_bytes mismatch) sends one best-effort DELETE (detached, 5s timeout).
+        var completeSent = false
         var record = existingRecord ?? BackupLinkRecord(
             accountMachineIDB64: accountMachineIDB64,
             active: nil,
             activationPending: nil
         )
-        record.accountMachineIDB64 = accountMachineIDB64
-        record.activationPending = .init(
-            linkID: created.linkID,
-            revokeToken: created.revokeToken,
-            replacesRevokeToken: existingActiveToken,
-            uploadExpiresAt: created.uploadExpiresAt
-        )
-        try store.saveBackupLinkRecord(record, for: accountID)
+        do {
+            // P2: Check size against server's returned max_size_bytes before PUT.
+            if created.maxSizeBytes > 0 && fileSize > created.maxSizeBytes {
+                throw BackupLinkError.payloadTooLarge(actualBytes: fileSize, maxBytes: created.maxSizeBytes)
+            }
 
-        // P1-1: Unified classification across first attempt and automatic replay (max 2 attempts).
-        // Definitive 4xx rejection on EITHER attempt clears activationPending and preserves prior active.
-        // Only network/5xx indeterminate outcomes keep activationPending.
+            // Step 2: Single-path chunked PUT upload with breakpoint query, halving on 524/5xx, and 409 handling.
+            try await performChunkedFileUpload(
+                fileURL: fileURL,
+                fileSize: fileSize,
+                sha256: sha256,
+                uploadURL: uploadURL,
+                headers: created.uploadHeaders,
+                initialChunkSize: created.uploadChunkSize,
+                uploadExpiresAt: created.uploadExpiresAt,
+                onProgress: onProgress
+            )
+
+            // P1-2: Check cancellation after pre-complete SHA-256 verification and before persisting activation_pending.
+            try Task.checkCancellation()
+
+            // Step 3 (P1-D + P1-1 + P1-3): Atomically persist `activation_pending` inside AccountStore lock BEFORE complete.
+            record.accountMachineIDB64 = accountMachineIDB64
+            record.activationPending = .init(
+                linkID: created.linkID,
+                revokeToken: created.revokeToken,
+                replacesRevokeToken: existingActiveToken,
+                uploadExpiresAt: created.uploadExpiresAt
+            )
+            try store.saveBackupLinkRecord(record, for: accountID)
+        } catch {
+            if !completeSent {
+                await bestEffortDeleteUnactivatedLink(linkID: created.linkID, revokeToken: created.revokeToken)
+            }
+            throw error
+        }
+
+        // P1-1 & P1-3: Unified classification across first attempt and automatic replay (max 2 attempts).
+        // Definitive 4xx rejection (except 429) sends best-effort DELETE, clears activationPending, and preserves prior active.
+        // Network/5xx/429 indeterminate outcomes do NOT DELETE and keep activationPending.
+        completeSent = true
         var completedReceipt: BackupLinkReceipt?
         for attempt in 0..<2 {
             do {
@@ -602,6 +615,7 @@ final class BackupLinkClient: @unchecked Sendable {
                 )
                 break
             } catch let err as BackupLinkError where err == .uploadInterrupted {
+                await bestEffortDeleteUnactivatedLink(linkID: created.linkID, revokeToken: created.revokeToken)
                 record.activationPending = nil
                 try? store.saveBackupLinkRecord(record, for: accountID)
                 throw err
@@ -1327,12 +1341,31 @@ final class BackupLinkClient: @unchecked Sendable {
         return currentNow < deadline
     }
 
+    /// Sends a detached, non-cancellable DELETE with a 5s timeout to release an unactivated link.
+    /// Failures are ignored so cancellation or error reporting is never blocked.
+    private func bestEffortDeleteUnactivatedLink(linkID: String, revokeToken: String) async {
+        var req = makeRequest(url: endpointURL("/\(linkID)"), method: "DELETE")
+        req.setValue("Bearer \(revokeToken)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 5
+        let request = req
+        let session = self.session
+        let delegate = self.delegate
+        await Task.detached(priority: .utility) {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let task = session.dataTask(with: request) { _, _, _ in
+                    cont.resume()
+                }
+                let taskID = task.taskIdentifier
+                task.resume()
+                _ = (delegate, taskID)
+            }
+        }.value
+    }
+
     private func performChunkedFileUpload(
         fileURL: URL,
         fileSize: UInt64,
         sha256: String,
-        linkID: String,
-        revokeToken: String,
         uploadURL: URL,
         headers: [String: String]?,
         initialChunkSize: UInt64,
@@ -1341,19 +1374,14 @@ final class BackupLinkClient: @unchecked Sendable {
     ) async throws {
         try Task.checkCancellation()
 
-        func abandonUpload(_ error: BackupLinkError = .uploadInterrupted) async -> BackupLinkError {
-            _ = try? await revokeLink(linkID: linkID, revokeToken: revokeToken)
-            return error
-        }
-
         let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw await abandonUpload() }
+        guard fd >= 0 else { throw BackupLinkError.uploadInterrupted }
         defer { close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               UInt64(max(st.st_size, 0)) == fileSize else {
-            throw await abandonUpload()
+            throw BackupLinkError.uploadInterrupted
         }
 
         final class MonotonicProgress: @unchecked Sendable {
@@ -1396,7 +1424,7 @@ final class BackupLinkClient: @unchecked Sendable {
         while uploadedBytes < fileSize {
             try Task.checkCancellation()
             guard currentNow < deadline, failureCount < Self.maxUploadFailureBudget else {
-                throw await abandonUpload()
+                throw BackupLinkError.uploadInterrupted
             }
 
             // P1-2: Verify source file size via fstat before every chunk read.
@@ -1404,7 +1432,7 @@ final class BackupLinkClient: @unchecked Sendable {
             guard fstat(fd, &chunkStat) == 0,
                   (chunkStat.st_mode & S_IFMT) == S_IFREG,
                   UInt64(max(chunkStat.st_size, 0)) == fileSize else {
-                throw await abandonUpload()
+                throw BackupLinkError.uploadInterrupted
             }
 
             let remaining = fileSize - uploadedBytes
@@ -1412,12 +1440,7 @@ final class BackupLinkClient: @unchecked Sendable {
             let start = uploadedBytes
             let end = start + chunkLen - 1
 
-            let chunkData: Data
-            do {
-                chunkData = try readExactRange(fd: fd, offset: start, length: Int(chunkLen))
-            } catch {
-                throw await abandonUpload()
-            }
+            let chunkData = try readExactRange(fd: fd, offset: start, length: Int(chunkLen))
 
             let outcome = try await sendPutChunk(
                 data: chunkData,
@@ -1435,7 +1458,7 @@ final class BackupLinkClient: @unchecked Sendable {
             case .advanced(let newOffset):
                 // P1-1: PUT 200/204 must land exactly on end + 1 and never regress or exceed fileSize.
                 guard newOffset == end + 1, newOffset >= uploadedBytes, newOffset <= fileSize else {
-                    throw await abandonUpload()
+                    throw BackupLinkError.uploadInterrupted
                 }
                 uploadedBytes = newOffset
                 progress.report(uploadedBytes)
@@ -1445,14 +1468,14 @@ final class BackupLinkClient: @unchecked Sendable {
                 consecutiveInProgressCount = 0
 
             case .offsetMismatch(let serverOffset):
-                guard consumeFailureBudget() else { throw await abandonUpload() }
+                guard consumeFailureBudget() else { throw BackupLinkError.uploadInterrupted }
                 // P1-1: Never allow uploaded_bytes to regress below local confirmed offset or exceed fileSize.
                 guard serverOffset >= uploadedBytes, serverOffset <= fileSize else {
-                    throw await abandonUpload()
+                    throw BackupLinkError.uploadInterrupted
                 }
                 consecutiveMismatchCount += 1
                 guard consecutiveMismatchCount <= 8 else {
-                    throw await abandonUpload()
+                    throw BackupLinkError.uploadInterrupted
                 }
                 if serverOffset > uploadedBytes {
                     consecutiveMismatchCount = 0
@@ -1463,17 +1486,17 @@ final class BackupLinkClient: @unchecked Sendable {
                 progress.report(uploadedBytes)
 
             case .inProgress(let retryAfter):
-                guard consumeFailureBudget() else { throw await abandonUpload() }
+                guard consumeFailureBudget() else { throw BackupLinkError.uploadInterrupted }
                 consecutiveInProgressCount += 1
                 guard consecutiveInProgressCount <= 5 else {
-                    throw await abandonUpload()
+                    throw BackupLinkError.uploadInterrupted
                 }
                 guard try await uploadRetrySleep(
                     retryAfterSeconds: retryAfter,
                     attempt: consecutiveInProgressCount,
                     deadline: deadline
                 ) else {
-                    throw await abandonUpload()
+                    throw BackupLinkError.uploadInterrupted
                 }
                 let bp = try await queryUploadBreakpointWithRetry(
                     uploadURL: uploadURL,
@@ -1485,7 +1508,7 @@ final class BackupLinkClient: @unchecked Sendable {
                 case .ok(let serverOffset, let exp):
                     // P1-1: Reject regression or out-of-bounds.
                     guard serverOffset >= uploadedBytes, serverOffset <= fileSize else {
-                        throw await abandonUpload()
+                        throw BackupLinkError.uploadInterrupted
                     }
                     deadline = min(deadline, exp)
                     if serverOffset > uploadedBytes {
@@ -1496,22 +1519,22 @@ final class BackupLinkClient: @unchecked Sendable {
                     uploadedBytes = serverOffset
                     progress.report(uploadedBytes)
                 case .definitiveReject, .transient:
-                    throw await abandonUpload()
+                    throw BackupLinkError.uploadInterrupted
                 case .redirectRejected:
-                    throw await abandonUpload(.serviceUnavailable(category: "redirect_rejected"))
+                    throw BackupLinkError.serviceUnavailable(category: "redirect_rejected")
                 }
 
             case .conflict, .definitiveReject:
-                throw await abandonUpload()
+                throw BackupLinkError.uploadInterrupted
 
             case .redirectRejected:
-                throw await abandonUpload(.serviceUnavailable(category: "redirect_rejected"))
+                throw BackupLinkError.serviceUnavailable(category: "redirect_rejected")
 
             case .transient(let retryAfter):
-                guard consumeFailureBudget() else { throw await abandonUpload() }
+                guard consumeFailureBudget() else { throw BackupLinkError.uploadInterrupted }
                 if let retryAfter, retryAfter > 0 {
                     guard try await uploadRetrySleep(retryAfterSeconds: retryAfter, deadline: deadline) else {
-                        throw await abandonUpload()
+                        throw BackupLinkError.uploadInterrupted
                     }
                 }
                 let bp = try await queryUploadBreakpointWithRetry(
@@ -1524,7 +1547,7 @@ final class BackupLinkClient: @unchecked Sendable {
                 case .ok(let serverOffset, let exp):
                     // P1-1: Reject regression or out-of-bounds.
                     guard serverOffset >= uploadedBytes, serverOffset <= fileSize else {
-                        throw await abandonUpload()
+                        throw BackupLinkError.uploadInterrupted
                     }
                     deadline = min(deadline, exp)
                     if serverOffset > uploadedBytes {
@@ -1537,7 +1560,7 @@ final class BackupLinkClient: @unchecked Sendable {
                     }
                     if chunkLen <= Self.minUploadChunkSize {
                         if didHalveOnCurrentOffset || failedAtMinChunk {
-                            throw await abandonUpload()
+                            throw BackupLinkError.uploadInterrupted
                         }
                         failedAtMinChunk = true
                     } else {
@@ -1547,18 +1570,26 @@ final class BackupLinkClient: @unchecked Sendable {
                     progress.report(uploadedBytes)
 
                 case .definitiveReject, .transient:
-                    throw await abandonUpload()
+                    throw BackupLinkError.uploadInterrupted
                 case .redirectRejected:
-                    throw await abandonUpload(.serviceUnavailable(category: "redirect_rejected"))
+                    throw BackupLinkError.serviceUnavailable(category: "redirect_rejected")
                 }
             }
         }
 
-        // P1-2: Recompute full-file SHA-256 on the open fd before calling /complete.
-        guard currentNow < deadline,
-              let finalSHA = try? Self.sha256Hex(fd: fd, expectedSize: fileSize),
-              finalSHA == sha256 else {
-            throw await abandonUpload()
+        // P1-2: Recompute full-file SHA-256 on the open fd with cancellation checks before calling /complete.
+        try Task.checkCancellation()
+        guard currentNow < deadline else { throw BackupLinkError.uploadInterrupted }
+        let shaChunkHook: (@Sendable () -> Void)? = {
+            #if DEBUG
+            return onBeforePreCompleteSHA256ChunkForTesting
+            #else
+            return nil
+            #endif
+        }()
+        let finalSHA = try Self.sha256Hex(fd: fd, expectedSize: fileSize, onChunk: shaChunkHook)
+        guard finalSHA == sha256 else {
+            throw BackupLinkError.uploadInterrupted
         }
 
         progress.report(fileSize)
@@ -1752,7 +1783,11 @@ final class BackupLinkClient: @unchecked Sendable {
         return Data(buf)
     }
 
-    private static func sha256Hex(fd: Int32, expectedSize: UInt64) throws -> String {
+    private static func sha256Hex(
+        fd: Int32,
+        expectedSize: UInt64,
+        onChunk: (@Sendable () -> Void)? = nil
+    ) throws -> String {
         var st = stat()
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
@@ -1762,7 +1797,13 @@ final class BackupLinkClient: @unchecked Sendable {
         var hasher = SHA256()
         var buf = [UInt8](repeating: 0, count: 65_536)
         var offset: UInt64 = 0
+        var nextCheckAt: UInt64 = 0
         while offset < expectedSize {
+            if offset >= nextCheckAt {
+                onChunk?()
+                try Task.checkCancellation()
+                nextCheckAt = offset + 1_048_576
+            }
             let want = Int(min(UInt64(buf.count), expectedSize - offset))
             let n = buf.withUnsafeMutableBytes { raw in
                 Darwin.pread(fd, raw.baseAddress!, want, off_t(offset))
@@ -1774,6 +1815,7 @@ final class BackupLinkClient: @unchecked Sendable {
             }
             offset += UInt64(n)
         }
+        try Task.checkCancellation()
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

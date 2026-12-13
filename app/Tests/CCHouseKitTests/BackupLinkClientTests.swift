@@ -80,6 +80,8 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     var getUploadActions: [(status: Int, code: String?, location: String?)] = []
     var getUploadOverrideUploadedBytes: [UInt64] = []
     var putUploadHook: ((Int) -> Void)?
+    var delayPutMs: Int = 0
+    var forceCreateMaxSizeBytes: UInt64?
     var uploadExpiresInSeconds: TimeInterval = 3600
     var fakeProgressPlusOneOn524 = false
     private var fakeProgressBytes: UInt64 = 0
@@ -206,16 +208,18 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             return
         }
 
-        // PUT /upload/<id>
-        if method == "PUT", path.hasPrefix("/upload/") {
-            let id = String(path.dropFirst("/upload/".count))
+        let pathOnly = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+
+        // PUT /upload/<id>?token=...
+        if method == "PUT", pathOnly.hasPrefix("/upload/") {
+            let id = String(pathOnly.dropFirst("/upload/".count))
             handlePutUpload(conn: conn, linkID: id, headers: headers, body: body)
             return
         }
 
-        // GET /upload/<id> (breakpoint query)
-        if method == "GET", path.hasPrefix("/upload/") {
-            let id = String(path.dropFirst("/upload/".count))
+        // GET /upload/<id>?token=... (breakpoint query)
+        if method == "GET", pathOnly.hasPrefix("/upload/") {
+            let id = String(pathOnly.dropFirst("/upload/".count))
             handleGetUpload(conn: conn, linkID: id)
             return
         }
@@ -297,14 +301,15 @@ final class LocalBackupLinkServer: @unchecked Sendable {
         }
         let iso = ISO8601DateFormatter()
         let uploadExp = lock.withLock { now().addingTimeInterval(uploadExpiresInSeconds) }
+        let reportedMaxBytes = lock.withLock { forceCreateMaxSizeBytes ?? maxBytes }
         var responseObj: [String: Any] = [
             "link_id": id,
-            "upload_url": "http://127.0.0.1:\(port)/upload/\(id)",
+            "upload_url": "http://127.0.0.1:\(port)/upload/\(id)?token=uptok_\(id)",
             "upload_method": "PUT",
             "upload_headers": uploadHeaders,
             "upload_expires_at": iso.string(from: uploadExp),
             "revoke_token": revokeToken,
-            "max_size_bytes": maxBytes
+            "max_size_bytes": reportedMaxBytes
         ]
         if let chunkSize = lock.withLock({ uploadChunkSize }) {
             responseObj["upload_chunk_size"] = chunkSize
@@ -313,11 +318,21 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     }
 
     private func handlePutUpload(conn: NWConnection, linkID: String, headers: [String: String], body: Data) {
-        let (callIndex, hook, fakePlusOne) = lock.withLock { () -> (Int, ((Int) -> Void)?, Bool) in
+        let (callIndex, hook, fakePlusOne, delayMs) = lock.withLock { () -> (Int, ((Int) -> Void)?, Bool, Int) in
             putCallCount += 1
-            return (putCallCount, putUploadHook, fakeProgressPlusOneOn524)
+            return (putCallCount, putUploadHook, fakeProgressPlusOneOn524, delayPutMs)
         }
         hook?(callIndex)
+        if delayMs > 0 {
+            queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                self?.continueHandlePutUpload(conn: conn, linkID: linkID, headers: headers, body: body, fakePlusOne: fakePlusOne)
+            }
+            return
+        }
+        continueHandlePutUpload(conn: conn, linkID: linkID, headers: headers, body: body, fakePlusOne: fakePlusOne)
+    }
+
+    private func continueHandlePutUpload(conn: NWConnection, linkID: String, headers: [String: String], body: Data, fakePlusOne: Bool) {
         if fakePlusOne {
             sendJSON(conn, status: 524, object: ["error": ["code": "service_unavailable", "message": "524"]])
             return
@@ -2441,5 +2456,152 @@ final class BackupLinkClientTests: XCTestCase {
         // Verify exactly one DELETE was sent with the session's revoke_token.
         let deletes = server.observedRequests.filter { $0.method == "DELETE" && $0.path.hasPrefix("/api/v1/backup-links/") }
         XCTAssertEqual(deletes.count, 1)
+    }
+
+    // MARK: - Review Round 2 P1 & P2 Fixes (Unified Pre-Complete & Post-Complete DELETE)
+
+    func testChunkedUploadCancelDuringPutAndBackoffSendsDeleteAndLeavesNoPending() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "r2cancel1", machineID: "MACH-R2C1")
+        let file = tmpRoot.appendingPathComponent("r2-cancel.cchbackup")
+        try makeRandomBytes(1_200_000).write(to: file)
+        server.uploadChunkSize = 1_048_576
+
+        // Case 1: Cancel while PUT is in flight.
+        server.observedRequests.removeAll()
+        server.delayPutMs = 400
+        let putStarted = DispatchSemaphore(value: 0)
+        server.putUploadHook = { _ in putStarted.signal() }
+        let client1 = makeClient()
+        let task1 = Task {
+            try await client1.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+        }
+        XCTAssertEqual(putStarted.wait(timeout: .now() + 5), .success)
+        task1.cancel()
+        do {
+            _ = try await task1.value
+            XCTFail("expected CancellationError during PUT")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(server.observedRequests.filter { $0.method == "DELETE" }.count, 1, "cancel during PUT must send DELETE")
+        XCTAssertEqual(server.observedRequests.filter { $0.path.hasSuffix("/complete") }.count, 0)
+        XCTAssertNil(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)?.activationPending)
+
+        // Case 2: Cancel while sleeping in retry backoff (503 + Retry-After).
+        server.observedRequests.removeAll()
+        server.delayPutMs = 0
+        server.putUploadHook = nil
+        server.putUploadActions = [
+            (status: 503, code: "service_unavailable", uploadedBytes: nil, retryAfter: 10, location: nil, advanceChunk: false),
+        ]
+        let put503Seen = DispatchSemaphore(value: 0)
+        server.putUploadHook = { _ in put503Seen.signal() }
+        let client2 = makeClient()
+        let task2 = Task {
+            try await client2.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+        }
+        XCTAssertEqual(put503Seen.wait(timeout: .now() + 5), .success)
+        try await Task.sleep(nanoseconds: 50_000_000) // 50ms -> inside Retry-After sleep
+        task2.cancel()
+        do {
+            _ = try await task2.value
+            XCTFail("expected CancellationError during retry backoff")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(server.observedRequests.filter { $0.method == "DELETE" }.count, 1, "cancel during backoff must send DELETE")
+        XCTAssertEqual(server.observedRequests.filter { $0.path.hasSuffix("/complete") }.count, 0)
+        XCTAssertNil(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)?.activationPending)
+    }
+
+    func testChunkedUploadCancelDuringPreCompleteSHA256SendsDeleteWithoutPendingOrComplete() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "r2sha", machineID: "MACH-R2SHA")
+        let file = tmpRoot.appendingPathComponent("r2-sha.cchbackup")
+        try makeRandomBytes(2_200_000).write(to: file)
+        server.uploadChunkSize = 1_048_576
+
+        let client = makeClient()
+        final class TaskHolder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var t: Task<BackupLinkReceipt, Error>?
+            func set(_ task: Task<BackupLinkReceipt, Error>) { lock.withLock { t = task } }
+            func cancel() { lock.withLock { t?.cancel() } }
+        }
+        let holder = TaskHolder()
+        client.onBeforePreCompleteSHA256ChunkForTesting = {
+            holder.cancel()
+        }
+
+        let task = Task {
+            try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+        }
+        holder.set(task)
+
+        do {
+            _ = try await task.value
+            XCTFail("expected CancellationError during pre-complete SHA-256")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertNil(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)?.activationPending)
+        XCTAssertEqual(server.observedRequests.filter { $0.path.hasSuffix("/complete") }.count, 0)
+        XCTAssertEqual(server.observedRequests.filter { $0.method == "DELETE" }.count, 1)
+    }
+
+    func testCompleteDefinitive4xxSendsDeleteAndClearsPendingWhile503DoesNotDelete() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "r2comp", machineID: "MACH-R2C")
+        let file = tmpRoot.appendingPathComponent("r2-comp.cchbackup")
+        try makeRandomBytes(16_384).write(to: file)
+        server.uploadChunkSize = 1_048_576
+        let client = makeClient()
+
+        // Seed an active link first.
+        let activeReceipt = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+
+        // Case 1 & 2: complete returns 400 checksum_mismatch and 410 upload_expired -> each sends 1 DELETE, clears pending, keeps active.
+        for (status, code) in [(400, "checksum_mismatch"), (410, "upload_expired")] {
+            server.observedRequests.removeAll()
+            server.completeStatusQueue = [(status, code)]
+            do {
+                _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+                XCTFail("expected uploadInterrupted on complete \(status) \(code)")
+            } catch let err as BackupLinkError {
+                XCTAssertEqual(err, .uploadInterrupted)
+            }
+            XCTAssertEqual(server.observedRequests.filter { $0.method == "DELETE" }.count, 1, "complete \(status) \(code) must send DELETE")
+            let rec = store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)
+            XCTAssertNil(rec?.activationPending)
+            XCTAssertEqual(rec?.active?.linkID, activeReceipt.linkID)
+        }
+
+        // Case 3: complete returns 503 on both attempts -> 0 DELETEs sent, pending preserved.
+        server.observedRequests.removeAll()
+        server.completeStatusQueue = [(503, "service_unavailable"), (503, "service_unavailable")]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected activationUnconfirmed on complete 503")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .activationUnconfirmed)
+        }
+        XCTAssertEqual(server.observedRequests.filter { $0.method == "DELETE" }.count, 0, "complete 503 must NOT send DELETE")
+        XCTAssertNotNil(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)?.activationPending)
+    }
+
+    func testCreate201WithSmallerMaxSizeBytesSendsDeleteAndThrowsPayloadTooLarge() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "r2maxsize", machineID: "MACH-R2MS")
+        let file = tmpRoot.appendingPathComponent("r2-maxsize.cchbackup")
+        try makeRandomBytes(16_384).write(to: file)
+        server.uploadChunkSize = 1_048_576
+        server.forceCreateMaxSizeBytes = 4096
+        let client = makeClient()
+
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected payloadTooLarge")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .payloadTooLarge(actualBytes: 16_384, maxBytes: 4096))
+        }
+        XCTAssertEqual(server.observedRequests.filter { $0.method == "PUT" }.count, 0)
+        XCTAssertEqual(server.observedRequests.filter { $0.method == "DELETE" }.count, 1)
     }
 }

@@ -80,7 +80,7 @@ Content-Type: application/json
 ```json
 {
   "link_id": "AbCdEfGhIjKlMnOpQrStUv",
-  "upload_url": "https://backup.cchouse.app/api/v1/backup-links/AbCdEfGhIjKlMnOpQrStUv/upload",
+  "upload_url": "https://backup.cchouse.app/api/v1/backup-links/AbCdEfGhIjKlMnOpQrStUv/upload?token=<upload_token>",
   "upload_method": "PUT",
   "upload_headers": {
     "Content-Type": "application/octet-stream"
@@ -92,7 +92,7 @@ Content-Type: application/json
 }
 ```
 
-- `upload_url`：本次上传的目标 `https://` 地址，须满足 §1 约束，且不跟随重定向。
+- `upload_url`：本次上传的目标 `https://` 地址，须满足 §1 约束，且不跟随重定向。客户端将其视为不透明的完整 URL 原样用于 `PUT` 与 `GET` 断点查询，不拆解也不修改其路径或查询参数（如 `?token=<upload_token>`）。
 - `upload_method`：固定为 `"PUT"`。
 - `upload_headers`：可选的字符串键值映射；客户端**仅接受严格白名单内的头**（`Content-Type`、`Content-Length`、`Content-MD5`），值不得含 CR/LF，出现任何非白名单头一律拒绝请求。
 - `upload_chunk_size`（必返，uint64）：单块上传字节上限，服务端保证范围为 `1048576`（1 MiB）至 `67108864`（64 MiB），默认 `8388608`（8 MiB）。缺失或越界按协议错误处理。
