@@ -2220,6 +2220,26 @@ final class UXSnapshotTests: XCTestCase {
                      ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, mismatch))
                         .padding(12).frame(width: dark ? 473 : 640).fixedSize(horizontal: false, vertical: true),
                      model: model, dark: dark)
+            let spaceMac = DesktopAppRowSpec.derive(.init(failure: .space(.mac(requiredBytes: 2_100_000_000))))
+            try shot("desktop-space-mac" + suffix,
+                     ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, spaceMac))
+                        .padding(12).frame(width: dark ? 473 : 640).fixedSize(horizontal: false, vertical: true),
+                     model: model, dark: dark)
+            let spaceAccount = dark
+                ? DesktopAppRowSpec.derive(.init(failure: .space(.accountInodes(requiredInodes: 5_120))))
+                : DesktopAppRowSpec.derive(.init(installed: true, knownActive: true, canExit: true,
+                                                 failure: .space(.accountBytes(requiredBytes: 3_200_000_000)), update: true))
+            try shot("desktop-space-account" + suffix,
+                     ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, spaceAccount))
+                        .padding(12).frame(width: dark ? 473 : 640).fixedSize(horizontal: false, vertical: true),
+                     model: model, dark: dark)
+            let spaceCheckFailed = dark
+                ? DesktopAppRowSpec.derive(.init(installed: true, failure: .space(.checkFailed(.account))))
+                : DesktopAppRowSpec.derive(.init(failure: .space(.checkFailed(.mac))))
+            try shot("desktop-space-check-failed" + suffix,
+                     ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, spaceCheckFailed))
+                        .padding(12).frame(width: dark ? 473 : 640).fixedSize(horizontal: false, vertical: true),
+                     model: model, dark: dark)
             try shot("desktop-resume-stopped" + suffix,
                      ExtensionsSheet(catalog: model.extensionsCatalog, preview: Self.extensionsSheetFixture,
                                      applicationPreview: pending), model: model, dark: dark)

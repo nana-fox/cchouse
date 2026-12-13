@@ -377,8 +377,8 @@ final class DesktopArtifactStoreTests: XCTestCase {
     func testHostCapacityFailureCarriesRequiredBytesAndVolume() throws {
         let store = try makeStore()
         let required = UInt64.max
-        XCTAssertThrowsError(try DesktopArtifactStore.requireDiskSpace(store.paths.root, bytes: required, volume: .cache)) {
-            XCTAssertEqual($0 as? DesktopArtifactStore.InsufficientSpace, .init(requiredBytes: required, volume: .cache))
+        XCTAssertThrowsError(try DesktopArtifactStore.requireDiskSpace(store.paths.root, bytes: required, target: .cache)) {
+            XCTAssertEqual($0 as? DesktopSpaceFailure, .macSpace(requiredBytes: required, target: .cache))
         }
     }
 

@@ -1,0 +1,571 @@
+import AppKit
+import CCHCore
+import CryptoKit
+import Darwin
+import Foundation
+import os
+import Virtualization
+import XCTest
+@testable import CCHouseKit
+
+@MainActor
+final class DesktopSpaceFailureTests: XCTestCase {
+    private static let baseDiskID = String(repeating: "a", count: 64)
+    private static let manifestDigest = "fd2ee2569423d316e913871ad7b1d56e0a6914813d9196d0209332ef43c99c81"
+    private static let packageDigest = "97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"
+    private static let manifestData = Data(#"{"version":1,"app_id":"claude-desktop","app_version":"1:2.0~rc1-1","base_disk_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","architecture":"arm64","packages":[{"name":"claude-desktop","version":"1:2.0~rc1-1","architecture":"arm64","size":9,"sha256":"97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"}],"base_packages":[],"ext4_peak_bytes":1073741824,"ext4_peak_inodes":4096,"apfs_growth_bytes":1200000000,"keyring_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#.utf8)
+    private static let artifactData = Data("test deb\n".utf8)
+    private static let packageURL = "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/example.deb"
+
+    private func eventually(timeout: Duration = .seconds(3), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(condition())
+    }
+
+    func testMacSpaceFailureAndGuidance() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-space-mac-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let required = UInt64.max
+        XCTAssertThrowsError(try DesktopArtifactStore.requireDiskSpace(root, bytes: required, target: .cache)) { error in
+            XCTAssertEqual(error as? DesktopSpaceFailure, .macSpace(requiredBytes: required, target: .cache))
+        }
+
+        let firstInstall = DesktopAppRowSpec.derive(.init(failure: .space(.mac(requiredBytes: 2_100_000_000))))
+        XCTAssertTrue(firstInstall.red)
+        XCTAssertEqual(firstInstall.open, .disabled)
+        XCTAssertEqual(firstInstall.exit, .hidden)
+        XCTAssertNil(firstInstall.remedy)
+        XCTAssertEqual(firstInstall.text, "Mac 空间不足（需 2.1 GB）")
+        let note = try XCTUnwrap(firstInstall.note)
+        XCTAssertTrue(note.contains("Mac"))
+        XCTAssertTrue(note.contains("清理"))
+
+        let upgradeRunning = DesktopAppRowSpec.derive(.init(
+            installed: true, knownActive: true, canExit: true,
+            failure: .space(.mac(requiredBytes: 3_200_000_000)), update: true
+        ))
+        XCTAssertTrue(upgradeRunning.red)
+        XCTAssertEqual(upgradeRunning.open, .current)
+        XCTAssertEqual(upgradeRunning.exit, .available)
+        XCTAssertEqual(upgradeRunning.text, "Mac 空间不足（需 3.2 GB）")
+        XCTAssertEqual(upgradeRunning.note, note)
+
+        let actionMsg = DesktopAppUX.actionError(DesktopSpaceFailure.macSpace(requiredBytes: 2_100_000_000, target: .cache))
+        XCTAssertTrue(actionMsg.contains("Mac 空间不足"))
+        XCTAssertTrue(actionMsg.contains("2.1 GB"))
+        XCTAssertTrue(actionMsg.contains("Mac"))
+    }
+
+    func testAccountSpaceShortfallsDistinguishBytesInodesAndBoth() throws {
+        let bytesSpec = DesktopAppRowSpec.derive(.init(failure: .space(.accountBytes(requiredBytes: 2_100_000_000))))
+        XCTAssertTrue(bytesSpec.red)
+        XCTAssertEqual(bytesSpec.open, .disabled)
+        XCTAssertEqual(bytesSpec.text, "账号内空间不足（需 2.1 GB）")
+        let bytesNote = try XCTUnwrap(bytesSpec.note)
+        XCTAssertTrue(bytesNote.contains("此账号"))
+        XCTAssertTrue(bytesNote.contains("终端"))
+
+        let inodesSpec = DesktopAppRowSpec.derive(.init(failure: .space(.accountInodes(requiredInodes: 5_120))))
+        XCTAssertTrue(inodesSpec.red)
+        XCTAssertEqual(inodesSpec.open, .disabled)
+        XCTAssertEqual(inodesSpec.text, "账号内可用文件数不足（需 5120 个）")
+        let inodesNote = try XCTUnwrap(inodesSpec.note)
+        XCTAssertTrue(inodesNote.contains("此账号"))
+        XCTAssertTrue(inodesNote.contains("小文件"))
+
+        let bothSpec = DesktopAppRowSpec.derive(.init(
+            installed: true, knownActive: true, canExit: true,
+            failure: .space(.accountBytesAndInodes(requiredBytes: 3_200_000_000, requiredInodes: 8_192)),
+            update: true
+        ))
+        XCTAssertTrue(bothSpec.red)
+        XCTAssertEqual(bothSpec.open, .current)
+        XCTAssertEqual(bothSpec.exit, .available)
+        XCTAssertEqual(bothSpec.text, "账号内空间不足（需 3.2 GB，8192 个可用文件数）")
+        XCTAssertNotNil(bothSpec.note)
+
+        let actionBytes = DesktopAppUX.actionError(
+            DesktopSpaceFailure.accountSpace(requiredBytes: 2_100_000_000, requiredInodes: 5_120, shortfall: .bytes)
+        )
+        XCTAssertTrue(actionBytes.contains("账号内空间不足"))
+        XCTAssertTrue(actionBytes.contains("2.1 GB"))
+
+        let actionInodes = DesktopAppUX.actionError(
+            DesktopSpaceFailure.accountSpace(requiredBytes: 2_100_000_000, requiredInodes: 5_120, shortfall: .inodes)
+        )
+        XCTAssertTrue(actionInodes.contains("账号内可用文件数不足"))
+        XCTAssertTrue(actionInodes.contains("5120"))
+    }
+
+    func testSpaceCheckFailureDistinguishedFromInsufficientSpace() async throws {
+        // 1. Missing disk path -> host checkFailed (never misreported as macSpace).
+        let missing = URL(fileURLWithPath: "/tmp/cch-nonexistent-disk-\(UUID().uuidString).raw")
+        XCTAssertThrowsError(try DesktopArtifactStore.requireDiskSpace(missing, bytes: 1_024, target: .accountDisk)) { error in
+            XCTAssertEqual(
+                error as? DesktopSpaceFailure,
+                .checkFailed(target: .host(.accountDisk, requiredBytes: 1_024))
+            )
+        }
+
+        // 2. Non-APFS and arithmetic overflow -> host checkFailed.
+        XCTAssertThrowsError(try DesktopArtifactStore.evaluateHostSpace(
+            fsType: "exfat", availableBytes: 100_000_000_000, requiredBytes: 1_024, target: .cache
+        )) { error in
+            XCTAssertEqual(error as? DesktopSpaceFailure, .checkFailed(target: .host(.cache, requiredBytes: 1_024)))
+        }
+        XCTAssertThrowsError(try DesktopArtifactStore.evaluateHostSpace(
+            fsType: "apfs", availableBytes: nil, requiredBytes: 1_024, target: .accountDisk
+        )) { error in
+            XCTAssertEqual(error as? DesktopSpaceFailure, .checkFailed(target: .host(.accountDisk, requiredBytes: 1_024)))
+        }
+
+        // 3. Row copy & guidance for Mac check failure vs Account check failure.
+        let macCheck = DesktopAppRowSpec.derive(.init(failure: .space(.checkFailed(.mac))))
+        XCTAssertTrue(macCheck.red)
+        XCTAssertEqual(macCheck.open, .disabled)
+        XCTAssertEqual(macCheck.text, "空间检测失败")
+        XCTAssertTrue(try XCTUnwrap(macCheck.note).contains("Mac"))
+
+        let accountCheck = DesktopAppRowSpec.derive(.init(installed: true, failure: .space(.checkFailed(.account))))
+        XCTAssertTrue(accountCheck.red)
+        XCTAssertEqual(accountCheck.open, .current)
+        XCTAssertEqual(accountCheck.text, "空间检测失败")
+        XCTAssertTrue(try XCTUnwrap(accountCheck.note).contains("账号"))
+
+        // 4. Guest check failure on unexpected exit code, thrown error, and CancellationError propagation.
+        let harness = try InstallHarness()
+        defer { harness.close() }
+
+        harness.rt.desktopApps.guestSpaceExec = { _, _, _ in 2 }
+        do {
+            try await harness.rt.desktopApps.recheckCapacity(.accountSpace(
+                requiredBytes: 1_500_000_000, requiredInodes: 5_120, shortfall: .bytes
+            ))
+            XCTFail("Expected checkFailed on exit 2")
+        } catch let failure as DesktopSpaceFailure {
+            XCTAssertEqual(failure, .checkFailed(target: .account(requiredBytes: 1_500_000_000, requiredInodes: 5_120)))
+        }
+
+        harness.rt.desktopApps.guestSpaceExec = { _, _, _ in
+            throw AccountBackupCoordinator.BackupError.guestFailed("timeout")
+        }
+        do {
+            try await harness.rt.desktopApps.recheckCapacity(.checkFailed(
+                target: .account(requiredBytes: 1_500_000_000, requiredInodes: 5_120)
+            ))
+            XCTFail("Expected checkFailed on exec error")
+        } catch let failure as DesktopSpaceFailure {
+            XCTAssertEqual(failure, .checkFailed(target: .account(requiredBytes: 1_500_000_000, requiredInodes: 5_120)))
+        }
+
+        harness.rt.desktopApps.guestSpaceExec = { _, _, _ in throw CancellationError() }
+        do {
+            try await harness.rt.desktopApps.recheckCapacity(.checkFailed(
+                target: .account(requiredBytes: 1_500_000_000, requiredInodes: 5_120)
+            ))
+            XCTFail("CancellationError must propagate")
+        } catch is CancellationError {}
+    }
+
+    func testGuestSpaceScriptExitCodesWithPython() throws {
+        // Verify the embedded Python script branches cleanly for ok (0), low bytes (10),
+        // low inodes (11), both low (12), and non-ext4 / statvfs failure (2).
+        let cases: [(mount: String, frsize: Int, bavail: Int, favail: Int, reqBytes: Int, reqInodes: Int, expected: Int32)] = [
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, 1_000_000, 20_000, 1_000_000, 5_120, 0),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, 100, 20_000, 1_000_000, 5_120, 10),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, 1_000_000, 100, 1_000_000, 5_120, 11),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, 100, 100, 1_000_000, 5_120, 12),
+            ("28 0 254:1 / / rw - tmpfs none rw\n", 4096, 1_000_000, 20_000, 1_000_000, 5_120, 2),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 0, 1_000_000, 20_000, 1_000_000, 5_120, 2)
+        ]
+        let script = AccountDesktopApps.guestSpaceCheckScript
+        let wrapper = """
+        import builtins, io, os, types, sys
+        mount = sys.argv[1]
+        frsize, bavail, favail = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+        req_b, req_i = sys.argv[5], sys.argv[6]
+        script = sys.argv[7]
+        real_open = builtins.open
+        def fake_open(path, *a, **kw):
+            if path == '/proc/self/mountinfo':
+                return io.StringIO(mount)
+            return real_open(path, *a, **kw)
+        builtins.open = fake_open
+        os.statvfs = lambda _: types.SimpleNamespace(f_frsize=frsize, f_bavail=bavail, f_favail=favail)
+        sys.argv = ['check', req_b, req_i]
+        exec(compile(script, '<guest-space>', 'exec'), {'__name__': '__main__'})
+        """
+        for item in cases {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [
+                "-I", "-c", wrapper,
+                item.mount, String(item.frsize), String(item.bavail), String(item.favail),
+                String(item.reqBytes), String(item.reqInodes), script
+            ]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, item.expected, "mount=\(item.mount) frsize=\(item.frsize) bavail=\(item.bavail) favail=\(item.favail)")
+        }
+    }
+
+    func testMacSpaceRecoveryViaAutoRecheckAllowsRetryWithoutRestart() async throws {
+        let harness = try await InstallHarness.ready()
+        defer { harness.close() }
+
+        let macFull = OSAllocatedUnfairLock(initialState: true)
+        harness.model.store.desktopCatalog.artifacts.hostSpaceOverride = { target, bytes in
+            if macFull.withLock({ $0 }) {
+                throw DesktopSpaceFailure.macSpace(requiredBytes: bytes, target: target)
+            }
+        }
+        harness.rt.desktopApps.guestSpaceExec = { _, _, _ in 0 }
+
+        // First attempt fails with Mac space insufficient.
+        let preflight = harness.servePreflightAbsent()
+        harness.model.openDesktop(harness.rt, replacing: harness.selection)
+        try await preflight.value
+        try await eventually { harness.model.capacityWarning(for: harness.rt) != nil }
+
+        let warning = try XCTUnwrap(harness.model.capacityWarning(for: harness.rt))
+        guard case .macSpace(let requiredBytes, _) = warning else {
+            return XCTFail("Expected .macSpace, got \(warning)")
+        }
+        XCTAssertEqual(requiredBytes, DesktopSpaceBudget.minimumBytes)
+        let blockedRow = try XCTUnwrap(harness.model.desktopRow(for: harness.rt))
+        XCTAssertEqual(blockedRow.spec.open, .disabled)
+        XCTAssertTrue(blockedRow.spec.text.hasPrefix("Mac 空间不足"))
+        XCTAssertTrue(try XCTUnwrap(blockedRow.spec.note).contains("Mac"))
+
+        // Auto-recheck keeps warning while Mac space is still full, then clears once freed.
+        let recheck = Task { @MainActor in
+            await harness.model.recheckDesktopCapacity(harness.rt, warning: warning, retryDelay: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(harness.model.capacityWarning(for: harness.rt), warning)
+
+        macFull.withLock { $0 = false }
+        await recheck.value
+        XCTAssertNil(harness.model.capacityWarning(for: harness.rt))
+        XCTAssertEqual(harness.model.desktopRow(for: harness.rt)?.spec.open, .firstInstall)
+
+        // Retry directly without restarting App -> install and launch succeed.
+        try await harness.retryInstallAndAssertSuccess()
+    }
+
+    func testAccountSpaceRecoveryViaAutoRecheckAllowsRetryWithoutRestart() async throws {
+        for (exitCode, expectedShortfall, expectedPrefix) in [
+            (Int32(10), DesktopSpaceFailure.AccountShortfall.bytes, "账号内空间不足"),
+            (Int32(11), DesktopSpaceFailure.AccountShortfall.inodes, "账号内可用文件数不足")
+        ] {
+            let harness = try await InstallHarness.ready()
+            defer { harness.close() }
+
+            let currentExit = OSAllocatedUnfairLock(initialState: exitCode)
+            harness.model.store.desktopCatalog.artifacts.hostSpaceOverride = { _, _ in }
+            harness.rt.desktopApps.guestSpaceExec = { _, _, _ in currentExit.withLock { $0 } }
+
+            let preflight = harness.servePreflightAbsent()
+            harness.model.openDesktop(harness.rt, replacing: harness.selection)
+            try await preflight.value
+            try await eventually { harness.model.capacityWarning(for: harness.rt) != nil }
+
+            let warning = try XCTUnwrap(harness.model.capacityWarning(for: harness.rt))
+            guard case .accountSpace(_, _, let shortfall) = warning else {
+                return XCTFail("Expected .accountSpace, got \(warning)")
+            }
+            XCTAssertEqual(shortfall, expectedShortfall)
+            let blockedRow = try XCTUnwrap(harness.model.desktopRow(for: harness.rt))
+            XCTAssertEqual(blockedRow.spec.open, .disabled)
+            XCTAssertTrue(blockedRow.spec.text.hasPrefix(expectedPrefix), blockedRow.spec.text)
+            XCTAssertTrue(try XCTUnwrap(blockedRow.spec.note).contains("此账号"))
+
+            let recheck = Task { @MainActor in
+                await harness.model.recheckDesktopCapacity(harness.rt, warning: warning, retryDelay: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(harness.model.capacityWarning(for: harness.rt), warning)
+
+            // Free space/inodes inside the account -> auto-recheck clears warning.
+            currentExit.withLock { $0 = 0 }
+            await recheck.value
+            XCTAssertNil(harness.model.capacityWarning(for: harness.rt))
+            XCTAssertEqual(harness.model.desktopRow(for: harness.rt)?.spec.open, .firstInstall)
+
+            // Retry directly without restarting App -> succeeds.
+            try await harness.retryInstallAndAssertSuccess()
+        }
+    }
+
+    func testSpaceCheckFailureTransitionsAndRecoversViaAutoRecheck() async throws {
+        let harness = try await InstallHarness.ready()
+        defer { harness.close() }
+
+        enum GuestProbeState { case throwError, lowInodes, ok }
+        let probeState = OSAllocatedUnfairLock(initialState: GuestProbeState.throwError)
+        harness.model.store.desktopCatalog.artifacts.hostSpaceOverride = { _, _ in }
+        harness.rt.desktopApps.guestSpaceExec = { _, _, _ in
+            switch probeState.withLock({ $0 }) {
+            case .throwError: throw AccountBackupCoordinator.BackupError.guestFailed("exec timeout")
+            case .lowInodes: return 11
+            case .ok: return 0
+            }
+        }
+
+        let preflight = harness.servePreflightAbsent()
+        harness.model.openDesktop(harness.rt, replacing: harness.selection)
+        try await preflight.value
+        try await eventually { harness.model.capacityWarning(for: harness.rt) != nil }
+
+        let initialWarning = try XCTUnwrap(harness.model.capacityWarning(for: harness.rt))
+        guard case .checkFailed(target: .account) = initialWarning else {
+            return XCTFail("Expected .checkFailed(.account), got \(initialWarning)")
+        }
+        XCTAssertEqual(harness.model.desktopRow(for: harness.rt)?.spec.text, "空间检测失败")
+
+        // Recheck recovers from check failure into actual inode shortage, updating the warning.
+        probeState.withLock { $0 = .lowInodes }
+        await harness.model.recheckDesktopCapacity(harness.rt, warning: initialWarning, retryDelay: .milliseconds(20))
+        let updatedWarning = try XCTUnwrap(harness.model.capacityWarning(for: harness.rt))
+        guard case .accountSpace(_, _, .inodes) = updatedWarning else {
+            return XCTFail("Expected transition to .accountSpace(.inodes), got \(updatedWarning)")
+        }
+
+        // Free inodes -> recheck clears warning -> retry succeeds without restarting App.
+        probeState.withLock { $0 = .ok }
+        await harness.model.recheckDesktopCapacity(harness.rt, warning: updatedWarning, retryDelay: .milliseconds(20))
+        XCTAssertNil(harness.model.capacityWarning(for: harness.rt))
+        try await harness.retryInstallAndAssertSuccess()
+    }
+
+    // MARK: - Test Harness
+
+    @MainActor
+    private final class InstallHarness {
+        let root: URL
+        let model: AppModel
+        let rt: AccountRuntime
+        let selection: DesktopArtifactStore.Selection
+        let guest: DesktopPackageRecoveryTests.Guest
+        let fd: Int32
+        let peer: PluginSocket
+        let boot = DesktopGuest.newID()
+
+        init() throws {
+            _ = NSApplication.shared
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-space-harness-\(UUID().uuidString.prefix(8))")
+            let paths = CCHPaths(root: root)
+            let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+            try store.prepareDirectories()
+
+            // Sign and accept a valid index + pre-cached immutable bundle on disk.
+            let signer = Curve25519.Signing.PrivateKey()
+            let now = Date()
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime]
+            let app: [String: Any] = [
+                "id": DesktopGuest.appID,
+                "name": DesktopAppUX.name,
+                "version": "1:2.0~rc1-1",
+                "min_app_version": "0.1.21",
+                "variants": [[
+                    "base_disk_id": DesktopSpaceFailureTests.baseDiskID,
+                    "architecture": "arm64",
+                    "manifest_sha256": DesktopSpaceFailureTests.manifestDigest,
+                    "manifest_size": DesktopSpaceFailureTests.manifestData.count,
+                    "artifacts": [[
+                        "url": DesktopSpaceFailureTests.packageURL,
+                        "size": DesktopSpaceFailureTests.artifactData.count,
+                        "sha256": DesktopSpaceFailureTests.packageDigest
+                    ]]
+                ]]
+            ]
+            let payloadBytes = try JSONSerialization.data(withJSONObject: [
+                "format": "cchouse-desktop-app-index",
+                "version": 1,
+                "serial": 1,
+                "issued_at": fmt.string(from: now.addingTimeInterval(-60)),
+                "expires_at": fmt.string(from: now.addingTimeInterval(3600)),
+                "apps": [app],
+                "revoked": []
+            ], options: .sortedKeys)
+            let signature = try signer.signature(for: Data("cchouse-desktop-app-index-v1\0".utf8) + payloadBytes)
+            let envelope = try JSONSerialization.data(withJSONObject: [
+                "payload": DesktopAppRules.base64URL(payloadBytes),
+                "signatures": [[
+                    "key_id": DesktopAppRules.keyID(signer.publicKey),
+                    "sig": DesktopAppRules.base64URL(signature)
+                ]]
+            ])
+
+            let artifactStore = DesktopArtifactStore(
+                paths: paths,
+                https: PluginHTTPS(testProtocol: OfflineProtocol.self),
+                keys: [signer.publicKey],
+                now: { now }
+            )
+            let index = try artifactStore.accept(envelope)
+            selection = try artifactStore.selection(index: index, baseDiskID: DesktopSpaceFailureTests.baseDiskID, hostVersion: "0.1.30")
+            let share = try DesktopArtifactStore.prepareShare(in: paths)
+
+            // Populate immutable sha256 cache directory and library.json.
+            let shaDir = paths.appSHA256Dir.appendingPathComponent(DesktopSpaceFailureTests.manifestDigest, isDirectory: true)
+            try FileManager.default.createDirectory(at: shaDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try FileOps.writeAtomically(DesktopSpaceFailureTests.manifestData, to: shaDir.appendingPathComponent("manifest.json"), mode: 0o444)
+            try FileOps.writeAtomically(DesktopSpaceFailureTests.artifactData, to: shaDir.appendingPathComponent(DesktopSpaceFailureTests.packageDigest + ".deb"), mode: 0o444)
+            XCTAssertEqual(chmod(shaDir.path, 0o555), 0)
+            let libraryBytes = try JSONSerialization.data(withJSONObject: [
+                "version": 1,
+                "entries": [[
+                    "id": DesktopGuest.appID,
+                    "name": DesktopAppUX.name,
+                    "state": "cached",
+                    "bundles": [[
+                        "app_version": "1:2.0~rc1-1",
+                        "base_disk_id": DesktopSpaceFailureTests.baseDiskID,
+                        "manifest_sha256": DesktopSpaceFailureTests.manifestDigest
+                    ]]
+                ]]
+            ])
+            try FileOps.writeAtomically(libraryBytes, to: paths.appLibraryFile, mode: 0o600)
+
+            // Create account with matching desktopDiskID and admitted registration.
+            let id = try XCTUnwrap(AccountID("spaceacct"))
+            let config = AccountConfig(
+                id: id, displayName: "Space Account", macAddress: "02:00:00:00:00:42",
+                cpus: 2, memoryMiB: 6144, network: .hostDirect, proxy: nil,
+                machineIdB64: "", baseDiskID: DesktopSpaceFailureTests.baseDiskID
+            )
+            _ = try store.save(config)
+            let diskURL = paths.disk(id)
+            try Data(count: 4096).write(to: diskURL)
+            let disk = try DesktopDiskIdentity(disk: diskURL)
+            let registration = DesktopAppRegistration(disk: disk, neverAdmitted: false)
+            try registration.write(in: paths.accountDir(id), root: root)
+
+            var fds: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw PluginSocket.Failure.io }
+            fd = fds[0]
+            peer = try PluginSocket(fds[1])
+
+            model = try AppModel(paths: paths, secrets: MemorySecretStore())
+            model.desktopHostVersion = { "0.1.30" }
+            model.store.desktopCatalog.artifacts = artifactStore
+            model.store.desktopCatalog.reload()
+            rt = try XCTUnwrap(model.runtime(id))
+            model.selectedID = id
+            rt.guest.adopt(writer: SerialFDWriter(fd: fd, generation: 1))
+            guest = DesktopPackageRecoveryTests.Guest(peer: peer, channel: rt.guest, boot: boot)
+
+            let metadata = try DesktopAppMetadataShare(paths: paths, diskID: DesktopSpaceFailureTests.baseDiskID)
+            let vm = rt.beginStartAttempt(mode: .hostDirect, bootLabel: nil, completion: nil)
+            rt.desktopApps.beginVM(vm, disk: disk, registration: registration, share: share, metadata: metadata, memoryMiB: 6144)
+            rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        }
+
+        static func ready() async throws -> InstallHarness {
+            let harness = try InstallHarness()
+            await harness.model.store.desktopCatalog.startupSweep?.value
+            let capabilities = [DesktopGuest.controlCapability, DesktopGuest.appsCapability]
+            harness.rt.desktopApps.receivePing([
+                "guestd_boot_id": .string(harness.boot),
+                "capabilities": .array(capabilities.map { .string($0) })
+            ], vm: try XCTUnwrap(harness.rt.readyVM))
+            let hello = try await harness.guest.request("desktop_hello")
+            try await harness.guest.reply(hello, ["events": []])
+            let initial = try await harness.guest.request("desktop_status")
+            var snap = harness.guest.snapshot(installed: false)
+            for field in ["device", "session", "resource"] { snap[field] = "ready" }
+            try await harness.guest.reply(initial, snap)
+            _ = try await harness.guest.request("desktop_policy")
+            return harness
+        }
+
+        func servePreflightAbsent() -> Task<Void, Error> {
+            Task.detached { [guest = self.guest] in
+                let status = try await guest.request("desktop_status")
+                var snap = guest.snapshot(installed: false)
+                for field in ["device", "session", "resource"] { snap[field] = "ready" }
+                try await guest.reply(status, snap)
+            }
+        }
+
+        func retryInstallAndAssertSuccess() async throws {
+            let appVersion = selection.app.version
+            let manifestDigest = selection.variant.manifestDigest
+            let service = Task.detached { [guest = self.guest] in
+                func readySnapshot(installed: Bool, quiescence: [String: String]? = nil, job: [String: Any]? = nil, window: String? = nil) -> [String: Any] {
+                    var snap = guest.snapshot(installed: installed, quiescence: quiescence, window: window)
+                    for field in ["device", "session", "resource"] { snap[field] = "ready" }
+                    if installed, var entries = snap["entries"] as? [[String: Any]] {
+                        entries[0]["app_version"] = appVersion
+                        entries[0]["manifest_sha256"] = manifestDigest
+                        snap["entries"] = entries
+                    }
+                    if let job { snap["job"] = job }
+                    return snap
+                }
+                // 1. install() preflight status
+                let preflight = try await guest.request("desktop_status")
+                try await guest.reply(preflight, readySnapshot(installed: false))
+                // 2. executePackage(): quiesce -> status(lease) -> policy -> package -> status(job) -> quiesce(renew) -> release
+                let freeze = try await guest.request("desktop_quiesce")
+                let lease = try XCTUnwrap(freeze["lease_id"]?.string)
+                try await guest.reply(freeze, ["quiescence": guest.clear(lease)])
+                let proof = try await guest.request("desktop_status")
+                try await guest.reply(proof, readySnapshot(installed: false, quiescence: guest.clear(lease)))
+                let submit = try await guest.request("desktop_package")
+                let jobID = try XCTUnwrap(submit["job_id"]?.string)
+                let job: [String: Any] = ["job_id": jobID, "app_id": DesktopGuest.appID, "kind": "install", "state": "succeeded"]
+                try await guest.reply(submit, ["job": job])
+                let query = try await guest.request("desktop_status")
+                try await guest.reply(query, readySnapshot(installed: true, job: job))
+                try await guest.release(lease)
+                // 3. open() after install: status -> policy -> launch
+                let openStatus = try await guest.request("desktop_status")
+                try await guest.reply(openStatus, readySnapshot(installed: true))
+                let launch = try await guest.request("desktop_launch")
+                try await guest.reply(launch, ["instance_id": DesktopGuest.newID(), "state": "running"])
+            }
+            defer { service.cancel() }
+
+            model.openDesktop(rt, replacing: selection)
+            try await service.value
+            let deadline = ContinuousClock.now + .seconds(3)
+            while model.desktopActions[ObjectIdentifier(rt)] != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
+            XCTAssertNil(model.capacityWarning(for: rt))
+            XCTAssertEqual(rt.desktopApps.presentation.installed?.version, appVersion)
+        }
+
+        func close() {
+            model.shutdownControl()
+            rt.teardown(error: nil)
+            Darwin.close(fd)
+            peer.close()
+            let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey])
+            while let child = entries?.nextObject() as? URL {
+                if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    _ = chmod(child.path, 0o700)
+                }
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private final class OfflineProtocol: URLProtocol, @unchecked Sendable {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        }
+        override func stopLoading() {}
+    }
+}

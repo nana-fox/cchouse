@@ -68,6 +68,13 @@ struct DesktopAppWorkspace: View {
                     if rt.vmState != .stopped {
                         Text(row.spec.text).font(.cc(.footnote))
                             .foregroundStyle(row.spec.red ? Palette.red : Palette.ink2)
+                            .multilineTextAlignment(.center)
+                        if let note = row.spec.note {
+                            Text(note).font(.cc(.caption))
+                                .foregroundStyle(Palette.ink2)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
+                        }
                     }
                     if rt.vmState == .stopped {
                         DesktopAppOpenButton(name: row.name, spec: row.spec, primary: true, stoppedTitle: "启动并打开") {

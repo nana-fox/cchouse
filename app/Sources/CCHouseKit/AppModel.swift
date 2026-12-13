@@ -109,7 +109,7 @@ final class AppModel: ObservableObject {
     @Published var toast: Toast?
     @Published var dialog: Dialog?
     @Published var desktopActions: [ObjectIdentifier: DesktopAppAction] = [:]
-    @Published private var desktopCapacity: [ObjectIdentifier: DesktopArtifactStore.InsufficientSpace] = [:]
+    @Published private var desktopCapacity: [ObjectIdentifier: DesktopSpaceFailure] = [:]
     @Published private var desktopReinstallAccounts: Set<AccountID> = []
     @Published var sheet: Sheet? {
         didSet {
@@ -930,7 +930,7 @@ final class AppModel: ObservableObject {
         facts.work = action?.work
         facts.failure = action?.failure
         if facts.work == nil, facts.failure == nil, let space = desktopCapacity[accountKey] {
-            facts.failure = .space(space.requiredBytes)
+            facts.failure = .space(space.rowFailure)
         }
         if entry?.run == .stopping { facts.work = .exiting }
         if facts.work == nil, entry?.run == .starting { facts.work = .opening }
@@ -1282,8 +1282,13 @@ final class AppModel: ObservableObject {
                     desktopActions[key] = nil
                     return
                 }
-                if let space = error as? DesktopArtifactStore.InsufficientSpace {
+                if let space = error as? DesktopSpaceFailure {
                     desktopCapacity[key] = space
+                    desktopActions[key] = nil
+                    return
+                }
+                if error as? DesktopAppError == .insufficientSpace {
+                    desktopCapacity[key] = .checkFailed(target: .host(.accountDisk, requiredBytes: DesktopSpaceBudget.minimumBytes))
                     desktopActions[key] = nil
                     return
                 }
@@ -1316,11 +1321,12 @@ final class AppModel: ObservableObject {
         desktopReinstallAccounts.insert(id)
     }
 
-    func capacityWarning(for rt: AccountRuntime) -> DesktopArtifactStore.InsufficientSpace? {
+    func capacityWarning(for rt: AccountRuntime) -> DesktopSpaceFailure? {
         desktopCapacity[ObjectIdentifier(rt)]
     }
 
-    func recheckDesktopCapacity(_ rt: AccountRuntime, warning: DesktopArtifactStore.InsufficientSpace) async {
+    func recheckDesktopCapacity(_ rt: AccountRuntime, warning: DesktopSpaceFailure,
+                                retryDelay: Duration = .seconds(5)) async {
         let key = ObjectIdentifier(rt)
         while !Task.isCancelled, selected === rt, desktopCapacity[key] == warning {
             do {
@@ -1328,8 +1334,12 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled, desktopCapacity[key] == warning else { return }
                 desktopCapacity[key] = nil
                 return
+            } catch let updated as DesktopSpaceFailure where updated != warning {
+                guard !Task.isCancelled, desktopCapacity[key] == warning else { return }
+                desktopCapacity[key] = updated
+                return
             } catch {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                do { try await Task.sleep(for: retryDelay) } catch { return }
             }
         }
     }

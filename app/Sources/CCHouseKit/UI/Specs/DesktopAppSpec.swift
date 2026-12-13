@@ -5,8 +5,18 @@ struct DesktopAppRowSpec: Equatable, Codable {
     enum Open: String, Codable { case disabled, progress, reconnect, current, firstInstall, chooseUpdate }
     enum Exit: String, Codable { case hidden, disabled, available, progress }
     enum Work: String { case opening, installing, upgrading, exiting }
+    enum SpaceFailure: Equatable {
+        enum CheckScope: Equatable { case mac, account }
+
+        case mac(requiredBytes: UInt64)
+        case accountBytes(requiredBytes: UInt64)
+        case accountInodes(requiredInodes: UInt64)
+        case accountBytesAndInodes(requiredBytes: UInt64, requiredInodes: UInt64)
+        case checkFailed(CheckScope)
+    }
+
     enum Failure: Equatable {
-        case install, upgrade, open, exit, stopUnverified, space(UInt64)
+        case install, upgrade, open, exit, stopUnverified, space(SpaceFailure)
     }
 
     struct Facts {
@@ -93,9 +103,9 @@ struct DesktopAppRowSpec: Equatable, Codable {
             return row(environment, remedy: remedy)
         }
         if let waiting = f.waiting { return row(waiting) }
-        if case .space(let bytes) = f.failure {
-            let amount = String(format: "%.1f GB", locale: Locale(identifier: "en_US_POSIX"), ceil(Double(bytes) / 100_000_000) / 10)
-            return row("空间不足（需 \(amount)）", f.installed ? .current : .disabled, red: true)
+        if case .space(let space) = f.failure {
+            let presentation = DesktopAppUX.spacePresentation(space)
+            return row(presentation.text, f.installed ? .current : .disabled, red: true, note: presentation.note)
         }
         if f.work == .opening { return row("正在打开…", .progress) }
         if f.failure == .install { return row("安装失败", f.authorization == nil ? .firstInstall : .disabled, red: true) }
@@ -169,15 +179,57 @@ enum DesktopAppUX {
         }
     }
 
+    static func formatGB(_ bytes: UInt64) -> String {
+        String(format: "%.1f GB", locale: Locale(identifier: "en_US_POSIX"), ceil(Double(bytes) / 100_000_000) / 10)
+    }
+
+    static func spacePresentation(_ failure: DesktopAppRowSpec.SpaceFailure) -> (text: String, note: String) {
+        switch failure {
+        case .mac(let bytes):
+            return (
+                "Mac 空间不足（需 \(formatGB(bytes))）",
+                "请在 Mac 上清理磁盘空间，释放后会自动复查并可重试。"
+            )
+        case .accountBytes(let bytes):
+            return (
+                "账号内空间不足（需 \(formatGB(bytes))）",
+                "请在此账号的终端或浏览器中清理不需要的文件，释放后会自动复查并可重试。"
+            )
+        case .accountInodes(let inodes):
+            return (
+                "账号内可用文件数不足（需 \(inodes) 个）",
+                "请在此账号的终端中删除大量小文件或临时目录，释放后会自动复查并可重试。"
+            )
+        case .accountBytesAndInodes(let bytes, let inodes):
+            return (
+                "账号内空间不足（需 \(formatGB(bytes))，\(inodes) 个可用文件数）",
+                "请在此账号的终端或浏览器中清理不需要的文件与缓存目录，释放后会自动复查并可重试。"
+            )
+        case .checkFailed(.mac):
+            return (
+                "空间检测失败",
+                "未能读取 Mac 磁盘可用空间，请确认数据目录所在磁盘可访问，恢复后会自动复查并可重试。"
+            )
+        case .checkFailed(.account):
+            return (
+                "空间检测失败",
+                "未能读取账号内可用空间，请确认账号运行正常或重启账号，恢复后会自动复查并可重试。"
+            )
+        }
+    }
+
     static func actionError(_ error: Error) -> String {
         if error is DesktopArtifactStore.DownloadTimeout { return "下载超时，请重试" }
         if error is URLError { return "下载中断，请检查本机网络" }
         if error as? PluginStoreError == .invalidDownload { return "下载响应异常，请重试" }
-        if error is DesktopArtifactStore.InsufficientSpace { return "空间不足" }
+        if let space = error as? DesktopSpaceFailure {
+            let presentation = spacePresentation(space.rowFailure)
+            return "\(presentation.text)，\(presentation.note)"
+        }
         if let code = error as? DesktopGuest.Code {
             switch code {
             case .needsRestart: return "重启账号后可用"
-            case .insufficientSpace: return "空间不足"
+            case .insufficientSpace: return "账号内空间不足，请在此账号的终端或浏览器中清理不需要的文件后重试"
             case .keyringUnavailable: return "登录钥匙环不可用，请重启此账号"
             case .stopUnverified: return "无法确认已退出"
             case .busy: return "账号操作进行中"
@@ -185,13 +237,32 @@ enum DesktopAppUX {
             }
         }
         switch error as? DesktopAppError {
-        case .insufficientSpace: return "空间不足"
+        case .insufficientSpace: return "空间检测失败，请确认磁盘与账号状态正常后重试"
         case .busy: return "账号操作进行中"
         case .corruptState: return "应用状态无法读取"
         case .expired: return "应用列表已过期"
         case .invalidArtifact: return "安装包校验失败，请重试"
         case .authorizationChanged: return "应用列表已更新"
         default: return "应用暂不可用"
+        }
+    }
+}
+
+extension DesktopSpaceFailure {
+    var rowFailure: DesktopAppRowSpec.SpaceFailure {
+        switch self {
+        case .macSpace(let requiredBytes, _):
+            return .mac(requiredBytes: requiredBytes)
+        case .accountSpace(let requiredBytes, _, .bytes):
+            return .accountBytes(requiredBytes: requiredBytes)
+        case .accountSpace(_, let requiredInodes, .inodes):
+            return .accountInodes(requiredInodes: requiredInodes)
+        case .accountSpace(let requiredBytes, let requiredInodes, .bytesAndInodes):
+            return .accountBytesAndInodes(requiredBytes: requiredBytes, requiredInodes: requiredInodes)
+        case .checkFailed(target: .host):
+            return .checkFailed(.mac)
+        case .checkFailed(target: .account):
+            return .checkFailed(.account)
         }
     }
 }
