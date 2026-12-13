@@ -19,6 +19,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var appKitQuitPending = false
     private var signals: TerminationSignals?
     private var quitHUD: NSPanel?
+    private let updater: any AppUpdating
+    private var relaunchCoordinator: AppUpdateRelaunchCoordinator?
     private let exportDiagnosticsAction: (AppModel) -> Void
 
     /// `cch` started the app in the background (`open -g --env CCH_LAUNCHED_BY_CLI=1`): it must not take
@@ -64,7 +66,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     #endif
     nonisolated static func statusTitle(_ text: String, dev: Bool) -> String { dev ? "DEV " + text : text }
 
-    public override init() {
+    public override convenience init() {
+        self.init(updater: DisabledAppUpdater())
+    }
+
+    public init(updater: any AppUpdating) {
+        self.updater = updater
         exportDiagnosticsAction = { $0.exportDiagnostics() }
         super.init()
         AppDelegate.shared = self
@@ -72,6 +79,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     init(model: AppModel, exportDiagnosticsAction: @escaping (AppModel) -> Void) {
         self.model = model
+        self.updater = model.updater
         self.exportDiagnosticsAction = exportDiagnosticsAction
         super.init()
     }
@@ -115,8 +123,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             refuseDataRoot(paths, error)
             return
         }
+        model.attachUpdater(updater)
         installTerminationSignals()
         launchUI(for: model, environment: ProcessInfo.processInfo.environment)
+        startUpdater(for: model)
         unsetenv(Self.launchedByCLIKey) // not passed on to Xray / helper children
     }
 
@@ -133,6 +143,47 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             .store(in: &cancellables)
         refreshStatusItem()
         if Self.showsWindowAtLaunch(environment: environment) { showMainWindow() }
+    }
+
+    private func startUpdater(for model: AppModel) {
+        let coordinator = AppUpdateRelaunchCoordinator(
+            activitySnapshot: { [weak model] in model?.updateActivitySnapshot() ?? AppUpdateActivitySnapshot() },
+            prepareForTermination: { [weak self] in self?.prepareForTermination() },
+            confirmShutdown: { [weak self] runningCount, completion in
+                self?.confirmShutdownForUpdate(runningCount: runningCount, completion: completion)
+            },
+            showNotice: { [weak model] message in model?.showToast(message, duration: 5) },
+            observeActivityChanges: { [weak model] handler in
+                model?.observeUpdateActivityChanges(handler) ?? AnyCancellable {}
+            }
+        )
+        relaunchCoordinator = coordinator
+        let host = AppUpdaterHost(
+            isAppActive: { NSApp.isActive },
+            hasVisibleWindow: { [weak self] in self?.window?.isVisible == true },
+            hasBlockingModal: { [weak self, weak model] in
+                model?.sheet != nil || model?.dialog != nil || self?.window?.attachedSheet != nil
+            },
+            activateIfAllowed: { [weak self] in self?.activateUnlessBackground() },
+            showNotice: { [weak model] message in model?.showToast(message, duration: 5) },
+            relaunchCoordinator: coordinator
+        )
+        updater.startIfEligible(host: host)
+    }
+
+    private func confirmShutdownForUpdate(runningCount: Int, completion: @escaping (Bool) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { completion(false); return }
+            self.activateUnlessBackground()
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = AppUpdateRelaunchGate.shutdownConfirmationTitle()
+            alert.informativeText = AppUpdateRelaunchGate.shutdownConfirmationMessage(runningCount: runningCount)
+            alert.addButton(withTitle: "关闭并更新")
+            alert.addButton(withTitle: "稍后")
+            let response = alert.runModal()
+            completion(response == .alertFirstButtonReturn)
+        }
     }
 
     private struct DevRootRefusal: Error, CustomStringConvertible { let description: String }
@@ -181,6 +232,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     /// `.terminateLater` would spin AppKit's nested run loop *inside* that block — the serial main
     /// queue could then never drain again (stop timeouts, guestDidStop, the stopAll completion all
     /// starve), which is exactly the SIGTERM hang. Stop first; terminate once nothing is running.
+    /// Dismisses modal sheets attached to the main window (innermost first) and clears `model.sheet`
+    /// so AppKit does not swallow `NSApp.terminate` during signal shutdown or updater relaunch.
+    public func prepareForTermination() {
+        model?.sheet = nil
+        Self.dismissAttachedSheets(on: window)
+    }
+
+    static func dismissAttachedSheets(on window: NSWindow?) {
+        guard let window else { return }
+        var chain: [(parent: NSWindow, sheet: NSWindow)] = []
+        var parent = window
+        while let sheet = parent.attachedSheet {
+            chain.append((parent, sheet))
+            parent = sheet
+        }
+        for pair in chain.reversed() {
+            pair.parent.endSheet(pair.sheet, returnCode: .cancel)
+        }
+    }
+
     func quitFromSignal() {
         guard !quitting else { return }
         quitting = true
@@ -191,12 +262,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 NSApp.reply(toApplicationShouldTerminate: true)
                 return
             }
-            // AppKit can ignore terminate while Preferences is still attached. Only cancel
-            // that sheet, after the signal-driven shutdown has actually finished draining.
-            if case .preferences? = model.sheet, let window, let sheet = window.attachedSheet,
-               sheet.attachedSheet == nil {
-                window.endSheet(sheet, returnCode: .cancel)
-            }
+            prepareForTermination()
             NSApp.terminate(nil)
         }
     }
@@ -408,11 +474,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     @objc private func about() { NSApp.activate(ignoringOtherApps: true); NSApp.orderFrontStandardAboutPanel(nil) }
-    /// User-initiated only: opens 偏好设置 and asks GitHub once.
+    /// User-initiated update check: invokes the updater directly without opening Preferences first.
     @objc private func checkUpdates() {
-        guard let model, model.presentGlobalSheet(.preferences) else { return }
-        showMainWindow()
-        model.maintenance.checkForUpdates()
+        guard let model, model.canPresentGlobalSheet, model.updater.canCheckForUpdates else { return }
+        model.checkForAppUpdates()
+    }
+    @objc private func openUpdateReminder() {
+        model?.updater.openPendingReminder()
     }
     @objc private func exportDiagnostics() {
         guard let model, model.canPresentGlobalSheet else { return }
@@ -481,8 +549,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
             return model?.canShowAccountEntry(item.action == #selector(newAccount) ? .new : .restore) == true
         }
+        if item.action == #selector(checkUpdates) {
+            return model?.canPresentGlobalSheet == true && model?.updater.canCheckForUpdates == true
+        }
+        if item.action == #selector(openUpdateReminder) {
+            return model?.updater.pendingReminderVersion != nil
+        }
         if item.action == #selector(preferences) || item.action == #selector(extensions)
-            || item.action == #selector(checkUpdates) || item.action == #selector(openGuide)
+            || item.action == #selector(openGuide)
             || item.action == #selector(exportDiagnostics) {
             return model?.canPresentGlobalSheet == true
         }
@@ -566,6 +640,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         menu.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        if let version = model.updater.pendingReminderVersion {
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "有新版本 \(version)…", action: #selector(openUpdateReminder), keyEquivalent: "").target = self
+        }
     }
 
     @objc private func openAccount(_ sender: NSMenuItem) {
@@ -584,9 +662,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
 /// Entry point used by the `cchouse` executable.
 @MainActor
-public func runCCHouse() {
+public func runCCHouse(updater: (any AppUpdating)? = nil) {
     let app = NSApplication.shared
-    let delegate = AppDelegate()
+    let delegate = AppDelegate(updater: updater ?? DisabledAppUpdater())
     app.delegate = delegate
     app.setActivationPolicy(AppDelegate.runsInBackground ? .accessory : .regular)
     withExtendedLifetime(delegate) { app.run() }

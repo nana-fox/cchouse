@@ -1,8 +1,26 @@
 import AppKit
 import CCHCore
+import Combine
 import CryptoKit
 import XCTest
 @testable import CCHouseKit
+
+@MainActor
+private final class AvailableStubUpdater: AppUpdating {
+    var availability: AppUpdateAvailability = .available
+    var canCheckForUpdates = true
+    var automaticallyChecksForUpdates = true
+    var automaticallyDownloadsUpdates = false
+    var pendingReminderVersion: String?
+    var deferredStatusMessage: String?
+    private(set) var checkRequests = 0
+    private let subject = PassthroughSubject<Void, Never>()
+    var stateDidChange: AnyPublisher<Void, Never> { subject.eraseToAnyPublisher() }
+
+    func startIfEligible(host: AppUpdaterHost) {}
+    func checkForUpdates() { checkRequests += 1 }
+    func openPendingReminder() { checkRequests += 1 }
+}
 
 @MainActor
 final class GlobalSheetOAuthTests: XCTestCase {
@@ -53,7 +71,8 @@ final class GlobalSheetOAuthTests: XCTestCase {
 
     func testGlobalMenuItemsRespectAnActiveSheet() throws {
         _ = NSApplication.shared
-        try withModel { model in
+        let updater = AvailableStubUpdater()
+        try withModel(updater: updater) { model in
             let account = try addAccount("cc01", to: model)
             let permit = try XCTUnwrap(account.beginOperation(.exportBackup))
             defer { account.finishOperation(permit) }
@@ -81,11 +100,11 @@ final class GlobalSheetOAuthTests: XCTestCase {
                     XCTAssertFalse(item.isEnabled, "\(item.title) should be disabled over \(sheet.id)")
                     // Bypass menu validation to exercise the action guard as well.
                     model.sheet = sheet
-                    let update = model.maintenance.update
+                    let checksBefore = updater.checkRequests
                     let requests = diagnosticsRequests
                     _ = delegate.perform(try XCTUnwrap(item.action))
                     XCTAssertEqual(model.sheet?.id, sheet.id, item.title)
-                    XCTAssertEqual(model.maintenance.update, update, item.title)
+                    XCTAssertEqual(updater.checkRequests, checksBefore, item.title)
                     XCTAssertEqual(diagnosticsRequests, requests, item.title)
                     XCTAssertEqual(account.operation, permit)
                 }
@@ -151,7 +170,7 @@ final class GlobalSheetOAuthTests: XCTestCase {
         }
     }
 
-    private func withModel(ready: Bool = false, _ test: (AppModel) throws -> Void) throws {
+    private func withModel(ready: Bool = false, updater: (any AppUpdating)? = nil, _ test: (AppModel) throws -> Void) throws {
         let root = URL(fileURLWithPath: "/tmp/cch290-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = CCHPaths(root: root)
@@ -168,7 +187,7 @@ final class GlobalSheetOAuthTests: XCTestCase {
             try FileOps.writeAtomically(media, to: directory.appendingPathComponent("claude"), mode: 0o700)
             try Data("2.1.1\n".utf8).write(to: paths.claudeCurrentFile)
         }
-        let model = try AppModel(paths: paths)
+        let model = try AppModel(paths: paths, secrets: nil, updater: updater)
         defer { model.shutdownControl() }
         try test(model)
     }

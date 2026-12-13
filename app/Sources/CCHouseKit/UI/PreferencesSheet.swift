@@ -8,7 +8,7 @@ struct PreferencesSheet: View {
     @ObservedObject var setup: BaseSetup
     /// Same for the shared Claude Code download (started on the setup page or the 概览 banner).
     @ObservedObject var claudeCache: ClaudeCache
-    var previewUpdate: UpdateChecker.State? = nil
+    var previewUpdate: AppUpdatePresentation? = nil
     /// Offscreen snapshots pin the machine-dependent rows.
     var previewCLIStatus: CLIInstaller.Status? = nil
     var previewUsage: MaintenanceCenter.DiskReport? = nil
@@ -42,20 +42,23 @@ struct PreferencesSheet: View {
     static let horizontalPadding: CGFloat = SheetLayout.horizontalPadding
 
     static let appUpdateTitle = "cchouse"
+    static let autoCheckTitle = "自动检查更新"
+    static let autoDownloadTitle = "自动下载，退出时安装"
 
-    /// The cchouse update row's subtitle for each state.
-    static func updateSubtitle(_ state: UpdateChecker.State, current: String) -> String {
-        switch state {
-        case .available(let v, _): return "新版本 \(v)"
-        case .checking: return "正在检查…"
-        case .upToDate: return "\(current) · 已是最新"
-        case .rateLimited(_, let seconds):
-            guard let seconds, seconds > 0 else { return "暂时无法检查更新，请稍后重试" }
-            let wait = seconds < 60 ? "\(seconds) 秒" : "\((seconds - 1) / 60 + 1) 分钟"
-            return "请求过于频繁，请约 \(wait)后再试"
-        case .failed(let msg): return msg
-        case .idle: return "当前版本 \(current)"
+    /// The cchouse update row's subtitle for each availability / reminder state.
+    static func updateSubtitle(_ state: AppUpdatePresentation, current: String) -> String {
+        if case .unavailable(let suppression) = state.availability {
+            return "当前版本 \(current) · \(suppression.notice)"
         }
+        if let deferred = state.deferredStatusMessage, !deferred.isEmpty {
+            return deferred
+        }
+        if let version = state.pendingReminderVersion, !version.isEmpty {
+            return "有新版本 \(version)"
+        }
+        return state.automaticallyChecksForUpdates
+            ? "当前版本 \(current) · 每天自动检查"
+            : "当前版本 \(current) · 手动检查"
     }
 
     /// 偏好设置 → Claude Code, the line under the title.
@@ -94,23 +97,39 @@ struct PreferencesSheet: View {
     }
 
     @ViewBuilder private var updateRow: some View {
-        let state = previewUpdate ?? model.maintenance.update
-        CCSettingsRow(title: Self.appUpdateTitle, subtitle: Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
-            switch state {
-            case .available(_, let page):
-                Button("下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
-            case .checking:
-                ProgressView().controlSize(.small)
-            case .upToDate, .idle:
-                Button("检查更新") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
-            case .rateLimited(let page, _):
-                HStack(spacing: 8) {
-                    Button("前往下载页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
-                    Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
+        let state = previewUpdate ?? model.updater.presentation
+        let autoCheckBinding = Binding(
+            get: { state.controlsEnabled && state.automaticallyChecksForUpdates },
+            set: { model.updater.automaticallyChecksForUpdates = $0 }
+        )
+        let autoDownloadBinding = Binding(
+            get: { state.autoDownloadEnabled && state.automaticallyDownloadsUpdates },
+            set: { model.updater.automaticallyDownloadsUpdates = $0 }
+        )
+        VStack(alignment: .leading, spacing: 0) {
+            CCSettingsRow(title: Self.appUpdateTitle, subtitle: Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
+                if state.hasPendingReminder {
+                    Button("查看更新") { model.updater.openPendingReminder() }.buttonStyle(.cc)
+                } else {
+                    Button("检查更新") { model.updater.checkForUpdates() }
+                        .buttonStyle(.cc)
+                        .disabled(!state.canCheckForUpdates)
                 }
-            case .failed:
-                Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
             }
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(Self.autoCheckTitle, isOn: autoCheckBinding)
+                    .toggleStyle(.checkbox)
+                    .font(.cc(.footnote))
+                    .foregroundStyle(state.controlsEnabled ? Palette.ink2 : Palette.ink3)
+                    .disabled(!state.controlsEnabled)
+                Toggle(Self.autoDownloadTitle, isOn: autoDownloadBinding)
+                    .toggleStyle(.checkbox)
+                    .font(.cc(.footnote))
+                    .foregroundStyle(state.autoDownloadEnabled ? Palette.ink2 : Palette.ink3)
+                    .disabled(!state.autoDownloadEnabled)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
         }
     }
 

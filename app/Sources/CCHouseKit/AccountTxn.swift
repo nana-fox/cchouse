@@ -5,6 +5,20 @@ import Foundation
 enum AccountTxn {
     enum Kind: String, Codable {
         case create, delete, bind, reset, restart, exportBackup, restore, configurePlugin, desktopApps
+
+        var relaunchActivityDescription: String {
+            switch self {
+            case .create: return "创建账号"
+            case .delete: return "删除账号"
+            case .bind: return "绑定网络"
+            case .reset: return "重置账号"
+            case .restart: return "重启账号"
+            case .exportBackup: return "导出备份"
+            case .restore: return "恢复备份"
+            case .configurePlugin: return "配置扩展"
+            case .desktopApps: return "处理桌面应用"
+            }
+        }
     }
 
     struct Permit: Equatable {

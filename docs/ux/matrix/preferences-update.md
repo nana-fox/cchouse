@@ -1,15 +1,14 @@
-# 偏好设置 · 检查 App 更新
+# 偏好设置 · 检查 App 更新（Sparkle 2）
 
-检查只对 `https://github.com/nana-fox/cchouse/releases/latest` 发一次 `HEAD`，跟随官方重定向，从最终地址 `/releases/tag/vX.Y.Z` 读出版本号，不调用 GitHub REST API。
+应用更新仅在正式生产环境下启用 Sparkle 2（`https://cchouse.app/appcast.xml`，EdDSA 验签与签名 feed）；满足任一非生产/隔离条件（开发版、`CCH_BACKGROUND=1`、非默认 `CCHOUSE_HOME`、`CCH_UI_PREVIEW=1`、只读卷或 App Translocation）时不启动更新器、不联网、不写 `com.cchouse.app` defaults。
 
-| GitHub 响应 | 副标题 | 按钮 |
-|---|---|---|
-| 跳转到 `/releases/tag/vX.Y.Z`，版本更高 | 新版本 X.Y.Z | 下载（打开该版本官方页面） |
-| 跳转到 `/releases/tag/vX.Y.Z`，版本相同或更低 | 0.1.29 · 已是最新 | 检查更新 |
-| 404，或停留在 `/releases` 未跳到具体版本 | 检查失败：还没有正式发布的版本 | 重试 |
-| 跳转或最终地址不在本仓库官方发布页 | 检查失败：GitHub 返回了非官方地址 | 重试 |
-| 429 或明确限流的 403，有等待时长 | 请求过于频繁，请约 42 秒后再试 / 请求过于频繁，请约 1 分钟后再试 | 前往下载页、重试 |
-| 429 或明确限流的 403，无等待时长 | 暂时无法检查更新，请稍后重试 | 前往下载页、重试 |
-| 普通 403、其他 HTTP 状态或网络错误 | 检查失败：GitHub 返回 HTTP 403 / 检查失败：（系统错误说明） | 重试 |
+| 状态 | 副标题 | 主按钮 | 开关可用性 |
+|---|---|---|---|
+| 正式版 · 自动检查开启 | 当前版本 0.1.30 · 每天自动检查 | 检查更新 | 自动检查可用；自动下载可用 |
+| 正式版 · 自动检查关闭 | 当前版本 0.1.30 · 手动检查 | 检查更新 | 自动检查可用；自动下载禁用 |
+| 正式版 · 有温和提醒（`0.1.32`） | 有新版本 0.1.32 | 查看更新 | 同上；菜单栏菜单底部临时显示「有新版本 0.1.32…」 |
+| 正式版 · 等待活跃任务完成 | 正在 \<任务\>，完成后自动更新 | 检查更新 | 任务完成后自动放行或弹出关机确认 |
+| 开发版 | 当前版本 0.1.30-dev · 开发版不检查更新 | 检查更新（禁用） | 均禁用 |
+| 只读卷 / App Translocation | 当前版本 0.1.30 · 请将 cchouse 移到「应用程序」后再更新 | 检查更新（禁用） | 均禁用 |
 
-`UpdateCheckTests` 与 `V014MaintenanceTests` 验证分类，`V014UITests` 验证副标题和按钮接线，`UXSnapshotTests.testRenderPreferencesUpdateRateLimited` 生成限流等待快照（[浅色](../shots/preferences-update-rate-limited.png)、[深色](../shots/preferences-update-rate-limited-dark.png)）。
+`AppUpdateTests` 与 `V014MaintenanceTests` 验证 5 重禁启门禁、三态重启门禁、温和提醒策略、Sheet 收起与 `Info.plist` 断言，`V014UITests` 验证副标题和按钮/开关接线，`UXSnapshotTests.testRenderPreferencesUpdateReminder` 生成温和提醒快照（[浅色](../shots/preferences-update-reminder.png)、[深色](../shots/preferences-update-reminder-dark.png)）。
