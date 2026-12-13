@@ -1093,13 +1093,18 @@ echo "PASS packaged runtime smoke"
     hook_check.write_text("#!/usr/bin/env bash\nexit 0\n")
     hook_check.chmod(0o755)
 
+    stub_src = sign_repo / "stub.c"
+    stub_bin = sign_repo / "stub-arm64"
+    stub_src.write_text("int main(void) { return 0; }\n")
+    subprocess.run(["/usr/bin/clang", "-arch", "arm64", str(stub_src), "-o", str(stub_bin)], check=True, capture_output=True)
+    subprocess.run(["codesign", "--remove-signature", str(stub_bin)], capture_output=True)
+
     sign_lib = sign_repo / "lib"
     sign_lib.mkdir()
     (sign_lib / "libcch_gateway.a").write_bytes(b"!<arch>\n")
     nethelper = sign_lib / "cch-nethelper"
-    shutil.copyfile("/usr/bin/true", nethelper)
+    shutil.copyfile(stub_bin, nethelper)
     nethelper.chmod(0o755)
-    subprocess.run(["codesign", "--remove-signature", str(nethelper)], check=True, capture_output=True)
 
     sign_guest = sign_repo / "guest"
     sign_guest.mkdir()
@@ -1121,9 +1126,8 @@ echo "PASS packaged runtime smoke"
         sparkle_fw / "Versions/B/Sparkle",
         sparkle_fw / "Versions/B/Updater.app/Contents/MacOS/Updater",
     ):
-        shutil.copyfile("/usr/bin/true", bin_path)
+        shutil.copyfile(stub_bin, bin_path)
         bin_path.chmod(0o755)
-        subprocess.run(["codesign", "--remove-signature", str(bin_path)], check=True, capture_output=True)
 
     xray_zip = sign_repo / "xray.zip"
     with zipfile.ZipFile(xray_zip, "w") as zf:
