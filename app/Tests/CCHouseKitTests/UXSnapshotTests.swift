@@ -1534,11 +1534,11 @@ final class UXSnapshotTests: XCTestCase {
     func testRenderPreferencesUpdateRateLimited() throws {
         let (model, root) = try makeModel(readyBase: true)
         defer { dispose(model, root) }
-        try shot("preferences-update-rate-limited",
-                 PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
-                                  previewUpdate: .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60),
-                                  previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture),
-                 model: model)
+        let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
+                                     previewUpdate: .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60),
+                                     previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture)
+        try shot("preferences-update-rate-limited", sheet, model: model)
+        try shot("preferences-update-rate-limited-dark", sheet, model: model, dark: true)
     }
 
     func testRenderAccountMenuCopyCommand() throws {

@@ -129,11 +129,12 @@ final class MaintenanceCenter: ObservableObject {
     }
 }
 
-/// GitHub Releases `latest`, read-only, only on demand.
+/// GitHub Releases `latest`, read-only, only on demand. One HEAD to the public releases page: it
+/// redirects to `/releases/tag/<tag>`, so no REST API call (and no 60/hour anonymous quota) is involved.
 enum UpdateChecker {
     static let repo = "nana-fox/cchouse"
-    static let latestAPI = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(repo)/releases/latest")!
+    private static let releasesPath = ["/"] + repo.split(separator: "/").map(String.init) + ["releases"]
 
     enum State: Equatable, Sendable {
         case idle, checking
@@ -145,44 +146,68 @@ enum UpdateChecker {
 
     /// Ephemeral session (no cookies, cache or stored credentials), generic User-Agent, 15 s.
     static func fetchLatest(current: String, _ done: @escaping @Sendable (State) -> Void) {
+        let session = URLSession(configuration: sessionConfiguration(), delegate: RedirectGuard(), delegateQueue: nil)
+        session.dataTask(with: request()) { _, resp, err in
+            defer { session.finishTasksAndInvalidate() }
+            done(evaluateResponse(resp, error: err, current: current))
+        }.resume()
+    }
+
+    static func sessionConfiguration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 20
         config.httpShouldSetCookies = false
-        var req = URLRequest(url: latestAPI)
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("cchouse-update-check", forHTTPHeaderField: "User-Agent")
-        let session = URLSession(configuration: config)
-        session.dataTask(with: req) { data, resp, err in
-            defer { session.finishTasksAndInvalidate() }
-            done(evaluateResponse(data, response: resp, error: err, current: current))
-        }.resume()
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return config
     }
 
-    static func evaluateResponse(_ data: Data?, response: URLResponse?, error: Error?, current: String,
-                                 now: Date = Date()) -> State {
+    static func request() -> URLRequest {
+        var req = URLRequest(url: releasesPageURL, timeoutInterval: 15)
+        req.httpMethod = "HEAD"
+        req.setValue("cchouse-update-check", forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
+    /// Redirects are followed only within this repository's release pages.
+    static func followsRedirect(to url: URL?) -> Bool {
+        url.map(isOfficialPage) ?? false
+    }
+
+    private final class RedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            guard UpdateChecker.followsRedirect(to: request.url) else { return completionHandler(nil) }
+            var next = request
+            next.httpMethod = "HEAD"
+            completionHandler(next)
+        }
+    }
+
+    static func evaluateResponse(_ response: URLResponse?, error: Error?, current: String, now: Date = Date()) -> State {
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
         if let http, code == 429 || code == 403 {
             let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
             let delay = retryAfter.flatMap { retryDelay($0, now: now) }
-            if code == 429 || http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
-                || delay != nil || reportsSecondaryLimit(data) {
+            if code == 429 || http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" || delay != nil {
                 let wait = retryAfter == nil ? resetDelay(http, now: now) : delay
                 return .rateLimited(releasesPageURL, retryAfterSeconds: wait.flatMap { $0 > 0 ? $0 : nil })
             }
         }
         if let error { return .failed("检查失败：\(error.localizedDescription)") }
-        guard code == 200, let data else {
-            let reason = code == 404 ? "还没有正式发布的版本" : "GitHub 返回 HTTP \(code)"
-            return .failed("检查失败：\(reason)")
+        switch code {
+        case 200:
+            guard let url = http?.url else { return .failed("检查失败：GitHub 返回 HTTP 200") }
+            return evaluate(finalURL: url, current: current)
+        case 404: return .failed("检查失败：还没有正式发布的版本")
+        // A redirect `RedirectGuard` refused to follow.
+        case 300..<400: return .failed("检查失败：GitHub 返回了非官方地址")
+        default: return .failed("检查失败：GitHub 返回 HTTP \(code)")
         }
-        return evaluate(data, current: current)
-    }
-
-    private static func reportsSecondaryLimit(_ data: Data?) -> Bool {
-        guard let data, let body = String(data: data, encoding: .utf8)?.lowercased() else { return false }
-        return body.contains("secondary rate limit") || body.contains("abuse detection")
     }
 
     private static func retryDelay(_ header: String, now: Date) -> Int? {
@@ -205,20 +230,27 @@ enum UpdateChecker {
         return Int(seconds)
     }
 
-    /// `tag_name` vs the running version; the page link is only ever this repository's release page.
-    static func evaluate(_ data: Data, current: String) -> State {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tag = obj["tag_name"] as? String, let latest = ReleaseVersion(tag) else {
+    /// Where `releases/latest` ended up: `/releases/tag/<tag>` vs the running version, or `/releases`
+    /// when nothing is published. The page link is only ever this repository's release page.
+    static func evaluate(finalURL url: URL, current: String) -> State {
+        guard isOfficialPage(url) else { return .failed("检查失败：GitHub 返回了非官方地址") }
+        let rest = Array(url.pathComponents.dropFirst(releasesPath.count))
+        if rest.isEmpty { return .failed("检查失败：还没有正式发布的版本") }
+        guard rest.count == 2, rest[0] == "tag", let latest = ReleaseVersion(rest[1]),
+              var page = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return .failed("无法解析 GitHub 返回的版本信息")
         }
         guard let mine = ReleaseVersion(current), mine < latest else { return .upToDate(latest.description) }
-        let page = (obj["html_url"] as? String).flatMap(URL.init(string:)).flatMap { isOfficialPage($0) ? $0 : nil }
-            ?? releasesPageURL
-        return .available(version: latest.description, page: page)
+        page.query = nil
+        page.fragment = nil
+        return .available(version: latest.description, page: page.url.flatMap { isOfficialPage($0) ? $0 : nil } ?? releasesPageURL)
     }
 
     static func isOfficialPage(_ url: URL) -> Bool {
-        url.scheme == "https" && url.host?.lowercased() == "github.com" && url.path.hasPrefix("/\(repo)/releases")
+        guard url.scheme == "https", url.host?.lowercased() == "github.com",
+              url.user == nil, url.password == nil, url.port == nil else { return false }
+        let parts = url.pathComponents
+        return parts.starts(with: releasesPath) && !parts.contains("..") && !parts.contains(".")
     }
 }
 
