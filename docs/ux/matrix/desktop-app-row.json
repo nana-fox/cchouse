@@ -346,21 +346,53 @@
     }
   },
   {
-    "id" : "space-first-install",
+    "id" : "space-mac-install",
     "spec" : {
       "exit" : "hidden",
+      "note" : "请在 Mac 上清理磁盘空间，释放后会自动复查并可重试。",
       "open" : "disabled",
       "red" : true,
-      "text" : "空间不足（需 2.1 GB）"
+      "text" : "Mac 空间不足（需 2.1 GB）"
     }
   },
   {
-    "id" : "space-upgrade-running",
+    "id" : "space-account-bytes-upgrade",
     "spec" : {
       "exit" : "available",
+      "note" : "请在此账号的终端或浏览器中清理不需要的文件，释放后会自动复查并可重试。",
       "open" : "current",
       "red" : true,
-      "text" : "空间不足（需 3.2 GB）"
+      "text" : "账号内空间不足（需 3.2 GB）"
+    }
+  },
+  {
+    "id" : "space-account-inodes-install",
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "请在此账号的终端中删除大量小文件或临时目录，释放后会自动复查并可重试。",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "账号内可用文件数不足（需 5120 个）"
+    }
+  },
+  {
+    "id" : "space-check-failed-mac",
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "未能读取 Mac 磁盘可用空间，请确认数据目录所在磁盘可访问，恢复后会自动复查并可重试。",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "空间检测失败"
+    }
+  },
+  {
+    "id" : "space-check-failed-account",
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "未能读取账号内可用空间，请确认账号运行正常或重启账号，恢复后会自动复查并可重试。",
+      "open" : "current",
+      "red" : true,
+      "text" : "空间检测失败"
     }
   },
   {

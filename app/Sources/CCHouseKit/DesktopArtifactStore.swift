@@ -4,6 +4,28 @@ import Darwin
 import Foundation
 import os
 
+enum DesktopSpaceFailure: Error, Equatable, Hashable, Sendable {
+    enum HostTarget: Equatable, Hashable, Sendable {
+        case cache
+        case accountDisk
+    }
+
+    enum AccountShortfall: Equatable, Hashable, Sendable {
+        case bytes
+        case inodes
+        case bytesAndInodes
+    }
+
+    enum CheckTarget: Equatable, Hashable, Sendable {
+        case host(HostTarget, requiredBytes: UInt64)
+        case account(requiredBytes: UInt64, requiredInodes: UInt64)
+    }
+
+    case macSpace(requiredBytes: UInt64, target: HostTarget)
+    case accountSpace(requiredBytes: UInt64, requiredInodes: UInt64, shortfall: AccountShortfall)
+    case checkFailed(target: CheckTarget)
+}
+
 /// All preference and index mutations use the desktop lock. Downloads use a per-bundle
 /// lock in part/ so a new index can be accepted while a bundle is in flight.
 struct DesktopArtifactStore: Sendable {
@@ -11,6 +33,7 @@ struct DesktopArtifactStore: Sendable {
     var https = PluginHTTPS()
     var keys = DesktopAppIndex.productionKeys
     var now: @Sendable () -> Date = { Date() }
+    var hostSpaceOverride: (@Sendable (DesktopSpaceFailure.HostTarget, UInt64) throws -> Void)?
 
     var downloadRetryDelays: [Duration] = [.seconds(1), .seconds(3)]
     var downloadTimeout: Duration = .seconds(15 * 60)
@@ -48,12 +71,6 @@ struct DesktopArtifactStore: Sendable {
     }
 
     struct DownloadTimeout: Error {}
-
-    struct InsufficientSpace: Error, Equatable {
-        enum Volume: Equatable { case cache, account, guest(inodes: UInt64) }
-        let requiredBytes: UInt64
-        let volume: Volume
-    }
 
     /// Keep a shared flock on the immutable directory until the guest's last read settles.
     final class BundleLease {
@@ -138,7 +155,7 @@ struct DesktopArtifactStore: Sendable {
             guard library.entries.first?.bundles.contains(descriptor) == true else { throw DesktopAppError.unavailable }
             let next = try bundle(descriptor.digest, in: apps, matching: selection)
             let previous = try previousDigest.map { try bundle($0, in: apps, matching: nil) }
-            return try DesktopSpaceBudget(new: next.manifest, coexisting: previous?.manifest)
+            return try Self.spaceBudget(new: next.manifest, coexisting: previous?.manifest)
         }
     }
 
@@ -347,20 +364,24 @@ struct DesktopArtifactStore: Sendable {
             let file = try staging.openRegular(artifact.sha256 + ".deb", mode: 0o600)
             let size = try file.map { try PluginFiles.stat($0.fileDescriptor).st_size } ?? 0
             let remaining = size < artifact.size ? artifact.size - UInt64(size) : artifact.size
-            missing = try DesktopSpaceBudget.sum(missing, remaining)
+            missing = try Self.sumSpace(missing, remaining, target: .cache)
         }
         if let accountDisk {
-            let budget = try DesktopSpaceBudget(new: verified, coexisting: prepared.previous?.manifest)
+            let budget = try Self.spaceBudget(new: verified, coexisting: prepared.previous?.manifest)
             var metadata = stat()
             guard lstat(accountDisk.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG
-            else { throw DesktopAppError.insufficientSpace }
+            else { throw DesktopSpaceFailure.checkFailed(target: .host(.accountDisk, requiredBytes: budget.hostGrowth)) }
             if try PluginFiles.stat(staging.fd).st_dev == metadata.st_dev {
-                missing = try DesktopSpaceBudget.sum(missing, budget.hostGrowth)
+                missing = try Self.sumSpace(missing, budget.hostGrowth, target: .cache)
             } else {
-                try Self.requireDiskSpace(accountDisk, bytes: budget.hostGrowth)
+                try checkHostDiskSpace(accountDisk, bytes: budget.hostGrowth, target: .accountDisk)
             }
         }
-        try Self.requireSpace(at: staging.fd, bytes: missing, volume: .cache)
+        if let hostSpaceOverride {
+            try hostSpaceOverride(.cache, missing)
+        } else {
+            try Self.requireSpace(at: staging.fd, bytes: missing, target: .cache)
+        }
         var received = UInt64(manifest.count)
         for artifact in variant.artifacts {
             let previous = received
@@ -569,8 +590,8 @@ struct DesktopArtifactStore: Sendable {
             guard library.entries.first?.bundles.contains(descriptor) == true else { throw DesktopAppError.unavailable }
             let lease = try bundle(descriptor.digest, in: apps, matching: selection)
             let previous = try previousDigest.map { try bundle($0, in: apps, matching: nil) }
-            let budget = try DesktopSpaceBudget(new: lease.manifest, coexisting: previous?.manifest)
-            try Self.requireDiskSpace(disk, bytes: budget.hostGrowth)
+            let budget = try Self.spaceBudget(new: lease.manifest, coexisting: previous?.manifest)
+            try checkHostDiskSpace(disk, bytes: budget.hostGrowth, target: .accountDisk)
             return try reserve(lease, budget)
         }
     }
@@ -600,19 +621,61 @@ struct DesktopArtifactStore: Sendable {
         return BundleLease(directory: directory, manifest: manifest)
     }
 
-    static func requireDiskSpace(_ disk: URL, bytes: UInt64, volume: InsufficientSpace.Volume = .account) throws {
-        let fd = open(disk.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw DesktopAppError.insufficientSpace }
-        defer { close(fd) }
-        try requireSpace(at: fd, bytes: bytes, volume: volume)
+    func checkHostDiskSpace(_ url: URL, bytes: UInt64,
+                            target: DesktopSpaceFailure.HostTarget = .accountDisk) throws {
+        if let hostSpaceOverride {
+            try hostSpaceOverride(target, bytes)
+            return
+        }
+        try Self.requireDiskSpace(url, bytes: bytes, target: target)
     }
 
-    private static func requireSpace(at fd: Int32, bytes: UInt64, volume: InsufficientSpace.Volume) throws {
+    static func requireDiskSpace(_ disk: URL, bytes: UInt64,
+                                 target: DesktopSpaceFailure.HostTarget = .accountDisk) throws {
+        let fd = open(disk.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw DesktopSpaceFailure.checkFailed(target: .host(target, requiredBytes: bytes))
+        }
+        defer { close(fd) }
+        try requireSpace(at: fd, bytes: bytes, target: target)
+    }
+
+    private static func requireSpace(at fd: Int32, bytes: UInt64,
+                                     target: DesktopSpaceFailure.HostTarget) throws {
         var fs = statfs()
-        guard fstatfs(fd, &fs) == 0 else { throw DesktopAppError.insufficientSpace }
+        guard fstatfs(fd, &fs) == 0 else {
+            throw DesktopSpaceFailure.checkFailed(target: .host(target, requiredBytes: bytes))
+        }
         let type = withUnsafeBytes(of: &fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         let (available, overflow) = fs.f_bavail.multipliedReportingOverflow(by: UInt64(fs.f_bsize))
-        guard type == "apfs", !overflow else { throw DesktopAppError.insufficientSpace }
-        guard available >= bytes else { throw InsufficientSpace(requiredBytes: bytes, volume: volume) }
+        try evaluateHostSpace(fsType: type, availableBytes: overflow ? nil : available,
+                              requiredBytes: bytes, target: target)
+    }
+
+    static func evaluateHostSpace(fsType: String, availableBytes: UInt64?, requiredBytes: UInt64,
+                                  target: DesktopSpaceFailure.HostTarget) throws {
+        guard fsType == "apfs", let availableBytes else {
+            throw DesktopSpaceFailure.checkFailed(target: .host(target, requiredBytes: requiredBytes))
+        }
+        guard availableBytes >= requiredBytes else {
+            throw DesktopSpaceFailure.macSpace(requiredBytes: requiredBytes, target: target)
+        }
+    }
+
+    private static func spaceBudget(new: DesktopAppManifest, coexisting old: DesktopAppManifest?) throws -> DesktopSpaceBudget {
+        do {
+            return try DesktopSpaceBudget(new: new, coexisting: old)
+        } catch DesktopAppError.insufficientSpace {
+            throw DesktopSpaceFailure.checkFailed(target: .host(.accountDisk, requiredBytes: DesktopSpaceBudget.minimumBytes))
+        }
+    }
+
+    private static func sumSpace(_ lhs: UInt64, _ rhs: UInt64,
+                                 target: DesktopSpaceFailure.HostTarget) throws -> UInt64 {
+        do {
+            return try DesktopSpaceBudget.sum(lhs, rhs)
+        } catch DesktopAppError.insufficientSpace {
+            throw DesktopSpaceFailure.checkFailed(target: .host(target, requiredBytes: lhs))
+        }
     }
 }

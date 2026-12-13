@@ -80,6 +80,7 @@ final class AccountDesktopApps {
     var onExitInvalidated: ((_ stillUnverified: Bool) -> Void)?
     var onFocus: ((DesktopGuest.Focus) -> Void)?
     var onOAuth: ((DesktopGuest.OAuthStage) -> Void)?
+    var guestSpaceExec: (@MainActor (AccountRuntime, [String], TimeInterval) async throws -> Int32)?
 
     init(runtime: AccountRuntime) { self.runtime = runtime }
 
@@ -808,7 +809,9 @@ final class AccountDesktopApps {
         do {
             try await executePackage(kind, permit: admitted.0, selection: selection, artifact: admitted.1, budget: admitted.2)
         } catch DesktopGuest.Code.insufficientSpace {
-            throw DesktopArtifactStore.InsufficientSpace(requiredBytes: budget.guestBytes, volume: .guest(inodes: budget.guestInodes))
+            throw DesktopSpaceFailure.accountSpace(requiredBytes: budget.guestBytes,
+                                                   requiredInodes: budget.guestInodes,
+                                                   shortfall: .bytesAndInodes)
         }
     }
 
@@ -893,7 +896,7 @@ final class AccountDesktopApps {
             }
             if let budget {
                 try await checkGuestSpace(budget)
-                try DesktopArtifactStore.requireDiskSpace(runtime.paths.disk(runtime.id), bytes: budget.hostGrowth)
+                try checkHostSpace(runtime.paths.disk(runtime.id), bytes: budget.hostGrowth, target: .accountDisk)
             }
             let proof = try await status(.lease(lease))
             guard proof.quiescence?.purpose == .package, proof.quiescence?.state == .clear,
@@ -1067,36 +1070,87 @@ final class AccountDesktopApps {
         packageRevoked = false
     }
 
+    private func checkHostSpace(_ url: URL, bytes: UInt64, target: DesktopSpaceFailure.HostTarget) throws {
+        if let artifacts = catalog?.artifacts {
+            try artifacts.checkHostDiskSpace(url, bytes: bytes, target: target)
+        } else {
+            try DesktopArtifactStore.requireDiskSpace(url, bytes: bytes, target: target)
+        }
+    }
+
     private func checkGuestSpace(_ budget: DesktopSpaceBudget) async throws {
         try await checkGuestSpace(bytes: budget.guestBytes, inodes: budget.guestInodes)
     }
 
-    func recheckCapacity(_ space: DesktopArtifactStore.InsufficientSpace) async throws {
+    func recheckCapacity(_ failure: DesktopSpaceFailure) async throws {
         guard let runtime else { throw DesktopAppError.unavailable }
-        switch space.volume {
-        case .cache:
-            try DesktopArtifactStore.requireDiskSpace(runtime.paths.root, bytes: space.requiredBytes, volume: .cache)
-        case .account:
-            try DesktopArtifactStore.requireDiskSpace(runtime.paths.disk(runtime.id), bytes: space.requiredBytes)
-        case .guest(let inodes):
+        switch failure {
+        case .macSpace(let requiredBytes, let target),
+             .checkFailed(target: .host(let target, let requiredBytes)):
+            let url = target == .cache ? runtime.paths.root : runtime.paths.disk(runtime.id)
+            try checkHostSpace(url, bytes: requiredBytes, target: target)
+        case .accountSpace(let requiredBytes, let requiredInodes, _),
+             .checkFailed(target: .account(let requiredBytes, let requiredInodes)):
             guard runtime.vmState == .running, runtime.operation == nil else { throw DesktopAppError.busy }
-            try await checkGuestSpace(bytes: space.requiredBytes, inodes: inodes)
+            try await checkGuestSpace(bytes: requiredBytes, inodes: requiredInodes)
         }
     }
 
-    private func checkGuestSpace(bytes: UInt64, inodes: UInt64) async throws {
-        guard let runtime else { throw DesktopAppError.insufficientSpace }
-        let script = """
-        import os, sys
+    static let guestSpaceCheckScript = """
+    import os, sys
+    try:
         with open('/proc/self/mountinfo', encoding='utf-8') as stream:
             ext4 = any(line.split(' - ', 1)[0].split()[4] == '/' and
                        line.split(' - ', 1)[1].split()[0] == 'ext4' for line in stream)
+        if not ext4:
+            sys.exit(2)
         space = os.statvfs('/')
-        sys.exit(0 if ext4 and space.f_frsize * space.f_bavail >= int(sys.argv[1]) and
-                 space.f_favail >= int(sys.argv[2]) else 1)
-        """
-        guard try await runtime.execGuest(["/usr/bin/python3", "-I", "-c", script,
-                                           String(bytes), String(inodes)], timeout: 5) == 0
-        else { throw DesktopArtifactStore.InsufficientSpace(requiredBytes: bytes, volume: .guest(inodes: inodes)) }
+        if space.f_frsize <= 0:
+            sys.exit(2)
+        need_bytes = int(sys.argv[1])
+        need_inodes = int(sys.argv[2])
+        low_bytes = space.f_frsize * space.f_bavail < need_bytes
+        low_inodes = space.f_favail < need_inodes
+        if low_bytes and low_inodes:
+            sys.exit(12)
+        if low_bytes:
+            sys.exit(10)
+        if low_inodes:
+            sys.exit(11)
+        sys.exit(0)
+    except Exception:
+        sys.exit(2)
+    """
+
+    private func checkGuestSpace(bytes: UInt64, inodes: UInt64) async throws {
+        guard let runtime else {
+            throw DesktopSpaceFailure.checkFailed(target: .account(requiredBytes: bytes, requiredInodes: inodes))
+        }
+        let command = ["/usr/bin/python3", "-I", "-c", Self.guestSpaceCheckScript, String(bytes), String(inodes)]
+        let code: Int32
+        do {
+            if let guestSpaceExec {
+                code = try await guestSpaceExec(runtime, command, 5)
+            } else {
+                code = try await runtime.execGuest(command, timeout: 5)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            throw DesktopSpaceFailure.checkFailed(target: .account(requiredBytes: bytes, requiredInodes: inodes))
+        }
+        switch code {
+        case 0:
+            return
+        case 10:
+            throw DesktopSpaceFailure.accountSpace(requiredBytes: bytes, requiredInodes: inodes, shortfall: .bytes)
+        case 11:
+            throw DesktopSpaceFailure.accountSpace(requiredBytes: bytes, requiredInodes: inodes, shortfall: .inodes)
+        case 12:
+            throw DesktopSpaceFailure.accountSpace(requiredBytes: bytes, requiredInodes: inodes, shortfall: .bytesAndInodes)
+        default:
+            throw DesktopSpaceFailure.checkFailed(target: .account(requiredBytes: bytes, requiredInodes: inodes))
+        }
     }
 }

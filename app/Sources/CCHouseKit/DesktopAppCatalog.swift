@@ -12,7 +12,7 @@ final class DesktopAppCatalog: ObservableObject {
     @Published private(set) var refreshing = false
     private(set) var revocations: [DesktopRevocation]?
     private(set) var lastVerifiedRevocations: [DesktopRevocation] = []
-    let artifacts: DesktopArtifactStore
+    var artifacts: DesktopArtifactStore
     private var acceptedOnline: (ContinuousClock.Instant, Date)?
     // Removal fixtures can wait for startup maintenance to release the nonblocking catalog lock.
     private(set) var startupSweep: Task<Void, Never>?

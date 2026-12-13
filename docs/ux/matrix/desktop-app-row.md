@@ -41,8 +41,11 @@
 | reconnect-busy | 正在导出备份 | disabled | hidden | 0 |
 | control-disconnected | 正在连接… | disabled | disabled | 0 |
 | checking-capability | 正在准备… | disabled | hidden | 0 |
-| space-first-install | 空间不足（需 2.1 GB） | disabled | hidden | 1 |
-| space-upgrade-running | 空间不足（需 3.2 GB） | current | available | 1 |
+| space-mac-install | Mac 空间不足（需 2.1 GB） | disabled | hidden | 1 |
+| space-account-bytes-upgrade | 账号内空间不足（需 3.2 GB） | current | available | 1 |
+| space-account-inodes-install | 账号内可用文件数不足（需 5120 个） | disabled | hidden | 1 |
+| space-check-failed-mac | 空间检测失败 | disabled | hidden | 1 |
+| space-check-failed-account | 空间检测失败 | current | hidden | 1 |
 | opening | 正在打开… | progress | hidden | 0 |
 | opening-instance | 正在打开… | progress | available | 0 |
 | open-failed | 打开失败 | current | hidden | 1 |
