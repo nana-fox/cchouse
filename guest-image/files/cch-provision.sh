@@ -158,7 +158,6 @@ grep -q '^cchclaude ' /etc/fstab || echo 'cchclaude /mnt/cchclaude virtiofs ro,n
 # M2a: each shared folder is ~/share/<alias> (bind of the virtiofs root); the empty dir stays when nothing is shared.
 install -o claude -g claude -m 0755 -d $H/share
 grep -q '^/mnt/share ' /etc/fstab || echo "/mnt/share $H/share none bind,nofail,x-systemd.requires-mounts-for=/mnt/share 0 0" >> /etc/fstab
-update-grub
 
 step network
 rm -f /etc/netplan/*.yaml
@@ -173,6 +172,20 @@ rm -f /var/lib/dbus/machine-id
 cloud-init clean --logs || true
 apt-get -y autoremove
 apt-get clean
+
+step initramfs
+# The base supplies e2fsprogs. Rebuild after package changes with the final root mounted.
+test -x /sbin/e2fsck
+awk '$1 !~ /^#/ && $2 == "/" { roots++; pass = $6 } END { exit !(roots == 1 && pass == 1) }' /etc/fstab
+update-initramfs -u -k all
+for initrd in /boot/initrd.img-*; do
+  [ -f "$initrd" ] || { echo "Missing initrd: $initrd" >&2; false; }
+  # Read the whole listing so pipefail also catches late lsinitramfs errors.
+  lsinitramfs "$initrd" | grep -E '^(usr/)?sbin/(e2fsck|fsck\.ext4)$' >/dev/null ||
+    { echo "Cannot verify ext4 checker in $initrd" >&2; false; }
+done
+update-grub
+
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* $H/.cache
 journalctl --rotate && journalctl --vacuum-time=1s || true
 umount /mnt/seed
