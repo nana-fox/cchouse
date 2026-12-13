@@ -147,9 +147,9 @@ public enum NodeCheckStep: Int, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .connectivity: return "连接代理"
-        case .stableIP: return "IP 固定"
-        case .dns: return "域名解析"
+        case .connectivity: return "连接网络"
+        case .stableIP: return "固定 IP"
+        case .dns: return "网址解析"
         }
     }
 }
@@ -231,9 +231,9 @@ public enum NodeCheckError: Error, Equatable, CustomStringConvertible {
     public var description: String {
         switch self {
         case .unstableIP(let ips):
-            return "每次测出的 IP 都不同（\(ips.joined(separator: " / "))），这是轮换 IP 的代理。请换用固定 IP 的代理。"
+            return "每次测出的 IP 都不同（\(ips.joined(separator: " / "))），这是轮换 IP。请换用固定 IP 的网络。"
         case .reservedExit(let ip):
-            return "测出的 IP \(ip) 不是公网地址，通常是本机代理软件开了 fake-ip。请关闭 fake-ip，或换用远程代理。"
+            return "测出的 IP \(ip) 不是公网地址，通常是本机网络工具开了 fake-ip。请关闭 fake-ip，或换用远程网络。"
         }
     }
 }

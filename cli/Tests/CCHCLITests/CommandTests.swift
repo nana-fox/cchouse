@@ -305,7 +305,8 @@ final class CommandTests: XCTestCase {
         let emptyClaude = DefaultAccountHint.forClaude(accountCount: emptyResp.accountCount)
         XCTAssertTrue(emptyClaude.contains("还没有账号"), emptyClaude)
         XCTAssertTrue(emptyClaude.contains("cchouse"), emptyClaude)
-        XCTAssertTrue(emptyClaude.contains("运行环境"), emptyClaude)
+        XCTAssertTrue(emptyClaude.contains("完成准备"), emptyClaude)
+        XCTAssertFalse(emptyClaude.contains("运行环境"), emptyClaude)
         XCTAssertFalse(emptyClaude.contains("cch use"), emptyClaude)
         let emptyUse = DefaultAccountHint.forUse(accountCount: emptyResp.accountCount)
         XCTAssertTrue(emptyUse.contains("还没有账号"), emptyUse)
@@ -315,11 +316,11 @@ final class CommandTests: XCTestCase {
         let existingResp = try XCTUnwrap(ControlResponse.parse(ControlResponse.defaultAccount(nil, accountCount: 2)))
         XCTAssertEqual(existingResp.accountCount, 2)
         XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: existingResp.accountCount),
-                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 账号菜单点「设为命令行默认账号」。")
         XCTAssertEqual(DefaultAccountHint.forUse(accountCount: existingResp.accountCount),
                        "尚未设置默认账号。用 cch use <账号> 设置。")
         XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: nil),
-                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 账号菜单点「设为命令行默认账号」。")
     }
 
     func testStartFormatReflectsOfflineState() throws {

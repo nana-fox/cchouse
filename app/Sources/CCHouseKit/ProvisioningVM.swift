@@ -11,8 +11,8 @@ enum ProvisioningError: LocalizedError {
         case .unsafeConfiguration: return "装盘虚拟机设备配置不符合离线约束"
         case .invalidImage: return "Debian 镜像中的分区或启动文件无效"
         case .invalidArchive: return "Debian 镜像归档内容或磁盘大小无效"
-        case .invalidStaging: return "运行环境暂存目录无效"
-        case .invalidComponents: return "运行环境组件缺失或校验失败"
+        case .invalidStaging: return "暂存目录无效"
+        case .invalidComponents: return "安装组件缺失或校验失败"
         case .commandFailed(let name, let status): return "\(name) 退出（状态 \(status)）"
         case .timedOut: return "离线装盘超时"
         }

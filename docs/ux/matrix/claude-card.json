@@ -149,7 +149,7 @@
     "header" : "—",
     "id" : "fixedNode-starting-browser",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -160,7 +160,7 @@
     "header" : "—",
     "id" : "fixedNode-starting-browser-email-max",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -171,7 +171,7 @@
     "header" : "—",
     "id" : "fixedNode-starting-browser-email-free",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -182,7 +182,7 @@
     "header" : "—",
     "id" : "fixedNode-starting-browser-email",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -193,7 +193,7 @@
     "header" : "—",
     "id" : "fixedNode-starting-browser-plan",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -204,7 +204,7 @@
     "header" : "—",
     "id" : "fixedNode-starting-browser-off",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -215,7 +215,7 @@
     "header" : "—",
     "id" : "fixedNode-starting-none",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -369,7 +369,7 @@
     "header" : "—",
     "id" : "fixedNode-stopping-browser",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -380,7 +380,7 @@
     "header" : "—",
     "id" : "fixedNode-stopping-browser-email-max",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -391,7 +391,7 @@
     "header" : "—",
     "id" : "fixedNode-stopping-browser-email-free",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -402,7 +402,7 @@
     "header" : "—",
     "id" : "fixedNode-stopping-browser-email",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -413,7 +413,7 @@
     "header" : "—",
     "id" : "fixedNode-stopping-browser-plan",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -424,7 +424,7 @@
     "header" : "—",
     "id" : "fixedNode-stopping-browser-off",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -435,7 +435,7 @@
     "header" : "—",
     "id" : "fixedNode-stopping-none",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -589,7 +589,7 @@
     "header" : "—",
     "id" : "hostDirect-starting-browser",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -600,7 +600,7 @@
     "header" : "—",
     "id" : "hostDirect-starting-browser-email-max",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -611,7 +611,7 @@
     "header" : "—",
     "id" : "hostDirect-starting-browser-email-free",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -622,7 +622,7 @@
     "header" : "—",
     "id" : "hostDirect-starting-browser-email",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -633,7 +633,7 @@
     "header" : "—",
     "id" : "hostDirect-starting-browser-plan",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -644,7 +644,7 @@
     "header" : "—",
     "id" : "hostDirect-starting-browser-off",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -655,7 +655,7 @@
     "header" : "—",
     "id" : "hostDirect-starting-none",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "starting"
   },
@@ -809,7 +809,7 @@
     "header" : "—",
     "id" : "hostDirect-stopping-browser",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -820,7 +820,7 @@
     "header" : "—",
     "id" : "hostDirect-stopping-browser-email-max",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -831,7 +831,7 @@
     "header" : "—",
     "id" : "hostDirect-stopping-browser-email-free",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -842,7 +842,7 @@
     "header" : "—",
     "id" : "hostDirect-stopping-browser-email",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -853,7 +853,7 @@
     "header" : "—",
     "id" : "hostDirect-stopping-browser-plan",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -864,7 +864,7 @@
     "header" : "—",
     "id" : "hostDirect-stopping-browser-off",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },
@@ -875,7 +875,7 @@
     "header" : "—",
     "id" : "hostDirect-stopping-none",
     "loggedIn" : "0",
-    "login" : true,
+    "login" : false,
     "text" : "已关机",
     "vmState" : "stopping"
   },

@@ -42,6 +42,10 @@ final class ClaudeCache: ObservableObject {
         installedVersion = ClaudeCacheStorage.current(in: paths)
     }
 
+    #if DEBUG
+    func setStateForTesting(_ newState: State) { state = newState }
+    #endif
+
     func installPinned(_ artifact: PreparedClaudeComponent, manifest: ClaudeCodePinned) async throws {
         defer { refresh() }
         try await ClaudeCacheStorage.installPinned(artifact, manifest: manifest, in: paths)
