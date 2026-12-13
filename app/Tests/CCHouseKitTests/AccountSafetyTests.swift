@@ -100,7 +100,7 @@ final class AccountSafetyTests: XCTestCase {
         store.diskCheckpoint = { _ in }
         let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
         let node = try NodeURI.parse(replacement.exit).get()
-        _ = try store.create(id: id, displayName: "重建", tier: .light, node: node, secret: replacement, probe: nil)
+        _ = try store.create(id: id, displayName: "重建", node: node, secret: replacement, probe: nil)
         XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertEqual(try files.load(id), replacement)
         XCTAssertEqual(try store.load(id).displayName, "重建")
@@ -661,7 +661,7 @@ final class AccountSafetyTests: XCTestCase {
         _ = NSApplication.shared
         let store = try fixture()
         try installBase(store, disk: "source", efi: "efi", version: "13.20261204.1")
-        _ = try store.create(id: id, displayName: "升级", tier: .light, network: .offline,
+        _ = try store.create(id: id, displayName: "升级", network: .offline,
                              node: nil, secret: nil, probe: nil)
         let model = try AppModel(paths: store.paths)
         defer { model.shutdownControl() }

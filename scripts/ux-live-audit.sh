@@ -248,7 +248,6 @@ for acc in accounts:
 state = {
     "default_account": "cc01",
     "selected_account": "cc01",
-    "default_tier": "standard",
     "clipboard_sync": True,
 }
 state_file = home / "state.json"

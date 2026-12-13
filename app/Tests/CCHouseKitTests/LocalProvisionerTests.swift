@@ -293,12 +293,12 @@ final class LocalProvisionerTests: XCTestCase {
         try store.commitBaseStaging(staging(paths, disk: "raw", efi: "efi"), expectedDiskID: diskID) { false }
         let rebooted = AccountStore(paths: paths, secrets: MemorySecretStore())
         let valid = try XCTUnwrap(AccountID("valid"))
-        _ = try rebooted.create(id: valid, displayName: "Valid", tier: SizeTier.allCases[0], network: .offline,
+        _ = try rebooted.create(id: valid, displayName: "Valid", network: .offline,
                                 node: nil, secret: nil, probe: nil)
         XCTAssertEqual(try Data(contentsOf: paths.disk(valid)), Data("raw".utf8))
         try Data("bad".utf8).write(to: paths.baseDisk)
         let bad = try XCTUnwrap(AccountID("bad"))
-        XCTAssertThrowsError(try rebooted.create(id: bad, displayName: "Bad", tier: SizeTier.allCases[0], network: .offline,
+        XCTAssertThrowsError(try rebooted.create(id: bad, displayName: "Bad", network: .offline,
                                                 node: nil, secret: nil, probe: nil))
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.accountDir(bad).path))
     }

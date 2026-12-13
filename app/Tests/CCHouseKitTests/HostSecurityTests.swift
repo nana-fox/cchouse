@@ -272,7 +272,7 @@ final class DataRootGuardTests: XCTestCase {
         store.saveState(GlobalState())
         XCTAssertThrowsError(try store.reset(id))
         XCTAssertThrowsError(try store.delete(id))
-        XCTAssertThrowsError(try store.create(id: AccountID("cc02")!, displayName: "y", tier: .standard,
+        XCTAssertThrowsError(try store.create(id: AccountID("cc02")!, displayName: "y",
                                               node: try NodeURI.parse("socks5://u:p@192.0.2.1:1080").get(),
                                               secret: ProxySecret(exit: "socks5://u:p@192.0.2.1:1080"), probe: nil))
         XCTAssertEqual(refusals.count, 6)

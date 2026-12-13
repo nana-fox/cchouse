@@ -72,8 +72,23 @@ final class ConfigTests: XCTestCase {
 
     func testGlobalStateDefaults() throws {
         let s = try JSONDecoder().decode(GlobalState.self, from: Data("{}".utf8))
-        XCTAssertEqual(s.defaultTier, .light)
         XCTAssertTrue(s.clipboardSync)
+        XCTAssertNil(s.selectedAccount)
+        XCTAssertNil(s.defaultAccount)
+
+        // Legacy state.json with default_tier decodes cleanly without dropping sibling fields,
+        // and re-encoding omits the retired default_tier key.
+        let legacy = try JSONDecoder().decode(
+            GlobalState.self,
+            from: Data(#"{"default_tier":"standard","clipboard_sync":false,"selected_account":"work"}"#.utf8)
+        )
+        XCTAssertFalse(legacy.clipboardSync)
+        XCTAssertEqual(legacy.selectedAccount?.rawValue, "work")
+        let encoded = try JSONEncoder().encode(legacy)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(obj["default_tier"])
+        XCTAssertEqual(obj["clipboard_sync"] as? Bool, false)
+        XCTAssertEqual(obj["selected_account"] as? String, "work")
     }
 
     func testPaths() {

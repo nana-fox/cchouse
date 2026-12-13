@@ -158,7 +158,7 @@ SHOTS = [
     {"shot": "terminal-login-cancelled", "label": "终端登录 · 取消授权", "group": "已有账号",
      "check": ["提示「已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude」"]},
     {"shot": "preferences", "label": "偏好设置", "group": "已有账号",
-     "check": ["新账号配置无副标题", "无运行环境行", "磁盘占用仅显示总量"]},
+     "check": ["无档位选择器", "无运行环境行", "磁盘占用仅显示总量"]},
     {"shot": "preferences-update-rate-limited", "label": "偏好设置 · 检查更新受限", "group": "已有账号",
      "check": ["副标题显示大致等待时长", "按钮为前往下载页"]},
     {"shot": "preferences-cli-hint", "label": "偏好设置 · cch 路径提示", "group": "已有账号",

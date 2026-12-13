@@ -79,7 +79,7 @@ final class NetworkLockTests: XCTestCase {
     func testCreateRequiresNodeOnlyForFixedNode() throws {
         let store = try tempStore()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        XCTAssertThrowsError(try store.create(id: AccountID("cc02")!, displayName: "y", tier: .standard, network: .fixedNode,
+        XCTAssertThrowsError(try store.create(id: AccountID("cc02")!, displayName: "y", network: .fixedNode,
                                               node: nil, secret: nil, probe: nil)) { error in
             guard case AccountStore.StoreError.missingNode = error else { return XCTFail("\(error)") }
         }

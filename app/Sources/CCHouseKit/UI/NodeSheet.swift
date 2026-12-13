@@ -329,13 +329,12 @@ final class NodeWizard: ObservableObject {
                         secret: ProxySecret?, probe: AccountConfig.Probe?) {
         if case .building = phase { return }
         let display = displayName
-        let tier = model.global.defaultTier
         let store = model.store
         buildingName = display
         phase = .building(0.35, "")
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                Result { try store.create(id: id, displayName: display, tier: tier,
+                Result { try store.create(id: id, displayName: display,
                                           network: network, node: node, secret: secret, probe: probe) }
             }.value
             guard !model.isQuitting else { return }

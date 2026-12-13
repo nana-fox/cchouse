@@ -598,7 +598,7 @@ final class ResetStoreTests: XCTestCase {
     private func seeded() throws -> AccountStore {
         let store = try isolatedStore()
         try installBase(store, disk: "old-disk", version: "13.20261001.1200")
-        _ = try store.create(id: id, displayName: "x", tier: .light, network: .offline, node: nil, secret: nil, probe: nil)
+        _ = try store.create(id: id, displayName: "x", network: .offline, node: nil, secret: nil, probe: nil)
         try Data("old-disk+login".utf8).write(to: store.paths.disk(id)) // the account's own changes
         try installBase(store, disk: "new-disk", version: "13.20261130.0800")
         return store

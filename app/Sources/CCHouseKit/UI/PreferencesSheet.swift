@@ -15,10 +15,6 @@ struct PreferencesSheet: View {
 
     var body: some View {
         CCSheet("偏好设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
-            CCGroupBox {
-                TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-            }
             CCGroupBox { AppearancePreferenceRows() }
             CCGroupBox {
                 if !model.baseNeedsSetup {
@@ -186,41 +182,6 @@ struct PreferencesSheet: View {
 
     /// `~/…` instead of the full home path.
     static func displayPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
-}
-
-struct TierPreferenceRow: View {
-    @Binding var selection: SizeTier
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("新账号的配置").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
-            TierSegmentedControl(selection: $selection)
-        }
-    }
-}
-
-/// Equal-width segments that fill the row.
-struct TierSegmentedControl: View {
-    @Binding var selection: SizeTier
-
-    /// Horizontal space the control itself takes: outer padding plus the gaps between segments.
-    static let chrome: CGFloat = CCSegmented<SizeTier>.chrome(size: .compact24, count: SizeTier.allCases.count)
-
-    static func title(_ tier: SizeTier) -> String { "\(tier.label) \(tier.cpus) 核 / \(tier.memoryMiB / 1024) GB" }
-    static func accessibilityLabel(_ tier: SizeTier) -> String {
-        "\(tier.label)：\(tier.cpus) 核 CPU，\(tier.memoryMiB / 1024) GB 内存"
-    }
-
-    static func segmentLabel(_ tier: SizeTier, active: Bool) -> some View {
-        CCSegmented<SizeTier>.segmentLabel(title(tier), active: active, size: .compact24)
-    }
-
-    var body: some View {
-        CCSegmented(selection: $selection,
-                    options: SizeTier.allCases.map { .init(value: $0, title: Self.title($0), accessibilityLabel: Self.accessibilityLabel($0)) },
-                    size: .compact24)
-            .accessibilityLabel("新账号的配置")
-    }
 }
 
 /// 偏好设置「外观」 (#288): the App's light/dark (also pushed to every VM's browser) and the built-in

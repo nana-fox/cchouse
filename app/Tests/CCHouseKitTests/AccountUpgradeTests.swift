@@ -20,7 +20,7 @@ final class AccountUpgradeTests: XCTestCase {
         try original.write(to: paths.baseEFI)
         try BaseManifest(version: "13.20261204.1", diskID: hash, diskSHA256: hash,
                          diskSize: UInt64(original.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
-        _ = try store.create(id: id, displayName: "升级", tier: .light,
+        _ = try store.create(id: id, displayName: "升级",
                              network: pendingBinding ? .fixedNode : .offline, node: nil, secret: nil, probe: nil,
                              allowPendingFixedNode: pendingBinding)
         return store

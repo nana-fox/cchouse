@@ -32,7 +32,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         XCTAssertTrue(model.canCreateAccount)
         XCTAssertTrue(model.canShowAccountEntry(.new))
         let createdID = try XCTUnwrap(AccountID("during-download"))
-        let created = try model.store.create(id: createdID, displayName: "下载期间新建", tier: .standard,
+        let created = try model.store.create(id: createdID, displayName: "下载期间新建",
                                              network: .offline, node: nil, secret: nil, probe: nil)
         XCTAssertEqual(created.baseDiskID, oldDiskID)
 
@@ -166,7 +166,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
 
         // Newly created account after commit clones the new template.
         let freshID = try XCTUnwrap(AccountID("after-commit"))
-        let fresh = try model.store.create(id: freshID, displayName: "提交后新建", tier: .standard,
+        let fresh = try model.store.create(id: freshID, displayName: "提交后新建",
                                            network: .offline, node: nil, secret: nil, probe: nil)
         XCTAssertEqual(fresh.baseDiskID, newDiskID)
         let collectCalls = await worker.collectCalls
@@ -901,7 +901,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         try seedStore.prepareDirectories()
         try commitFixtureBase(in: seedStore, diskID: oldDiskID, payload: "old-gen-base")
         let resetID = try XCTUnwrap(AccountID("to-reset"))
-        _ = try seedStore.create(id: resetID, displayName: "待重置", tier: .standard,
+        _ = try seedStore.create(id: resetID, displayName: "待重置",
                                  network: .offline, node: nil, secret: nil, probe: nil)
 
         // Case 1: Fresh store (verifiedLocalBase == nil) runs create; commitBaseStaging swaps mid-verify.
@@ -913,7 +913,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
             try? commitFixtureBase(in: storeForCreate, diskID: newDiskID, payload: "new-gen-base-1")
         }
         let createdID = try XCTUnwrap(AccountID("created-during-swap"))
-        let created = try storeForCreate.create(id: createdID, displayName: "换代中新建", tier: .standard,
+        let created = try storeForCreate.create(id: createdID, displayName: "换代中新建",
                                                 network: .offline, node: nil, secret: nil, probe: nil)
         XCTAssertTrue(swappedForCreate)
         XCTAssertEqual(created.baseDiskID, newDiskID)
@@ -947,7 +947,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
 
         let freshStore = AccountStore(paths: paths, secrets: MemorySecretStore())
         let id = try XCTUnwrap(AccountID("should-fail"))
-        XCTAssertThrowsError(try freshStore.create(id: id, displayName: "损坏拒绝", tier: .standard,
+        XCTAssertThrowsError(try freshStore.create(id: id, displayName: "损坏拒绝",
                                                    network: .offline, node: nil, secret: nil, probe: nil)) { error in
             if case ProvisioningError.invalidComponents = error {} else {
                 XCTFail("expected invalidComponents, got \(error)")
@@ -1069,7 +1069,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
             try Data("partial-bytes".utf8).write(to: part)
         }
         let id = try XCTUnwrap(AccountID("existing"))
-        _ = try store.create(id: id, displayName: "已有账号", tier: .standard,
+        _ = try store.create(id: id, displayName: "已有账号",
                              network: .offline, node: nil, secret: nil, probe: nil)
         let inputs = BaseSetup.Inputs(manifest: manifest, indexSize: 1,
                                       downloader: worker, provisioner: worker, guestBin: worker)
