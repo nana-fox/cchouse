@@ -23,6 +23,130 @@ sign_release_artifact() {
   codesign "$@"
 }
 
+verify_app_signatures() {
+  local app="$1" identity="$2"
+  python3 -I - "$app" "$identity" "$release_team_id" <<'PY'
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+app = Path(sys.argv[1])
+identity = sys.argv[2]
+expected_team_id = sys.argv[3]
+require_release = identity != "-"
+
+THIN_MACHO_MAGICS = {
+    bytes.fromhex("feedface"),
+    bytes.fromhex("cefaedfe"),
+    bytes.fromhex("feedfacf"),
+    bytes.fromhex("cffaedfe"),
+}
+FAT_MACHO_BE_MAGICS = {bytes.fromhex("cafebabe"), bytes.fromhex("cafebabf")}
+FAT_MACHO_LE_MAGICS = {bytes.fromhex("bebafeca"), bytes.fromhex("bfbafeca")}
+CODE_DIR_RE = re.compile(r"^CodeDirectory\b.*\bflags=0x[0-9a-fA-F]+\(([^)]*)\)")
+
+
+def is_macho(path):
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(8)
+    except OSError as error:
+        raise RuntimeError(f"unable to read {path}: {error}") from error
+    if len(header) < 4:
+        return False
+    magic = header[:4]
+    if magic in THIN_MACHO_MAGICS:
+        return True
+    if len(header) < 8:
+        return False
+    if magic in FAT_MACHO_BE_MAGICS:
+        nfat = struct.unpack(">I", header[4:8])[0]
+        return 1 <= nfat <= 32
+    if magic in FAT_MACHO_LE_MAGICS:
+        nfat = struct.unpack("<I", header[4:8])[0]
+        return 1 <= nfat <= 32
+    return False
+
+
+if not app.is_dir():
+    sys.exit(f"app signature gate: missing app bundle {app}")
+
+mach_os = []
+for dirpath, dirs, files in os.walk(app, followlinks=False):
+    current = Path(dirpath)
+    rel_dir = current.relative_to(app)
+    for name in list(dirs) + list(files):
+        if name == "XPCServices":
+            rel = (rel_dir / name).as_posix()
+            sys.exit(f"app signature gate: unexpected XPCServices entry in app bundle: {rel}")
+    if rel_dir == Path("Contents/Resources") and "guest" in dirs:
+        dirs.remove("guest")
+    dirs.sort()
+    for name in sorted(files):
+        candidate = current / name
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        if is_macho(candidate):
+            mach_os.append(candidate)
+
+if not mach_os:
+    sys.exit(f"app signature gate: no Mach-O binaries found in {app}")
+
+batch_verify = subprocess.run(
+    ["codesign", "--verify", "--strict", *(str(m) for m in mach_os)],
+    capture_output=True,
+    text=True,
+)
+if batch_verify.returncode != 0:
+    for macho in mach_os:
+        rel = macho.relative_to(app).as_posix()
+        single = subprocess.run(["codesign", "--verify", "--strict", str(macho)], capture_output=True, text=True)
+        if single.returncode != 0:
+            sys.exit(f"app signature gate: invalid code signature: {rel}")
+    sys.exit("app signature gate: invalid code signature")
+
+for macho in mach_os:
+    rel = macho.relative_to(app).as_posix()
+    proc = subprocess.run(["codesign", "-dv", str(macho)], capture_output=True, text=True)
+    output = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    if proc.returncode != 0:
+        sys.exit(f"app signature gate: unsigned or invalid code signature: {rel}")
+    lines = output.splitlines()
+    flags = None
+    team_id = None
+    has_timestamp = False
+    is_adhoc = False
+    for line in lines:
+        match = CODE_DIR_RE.match(line)
+        if match:
+            flags = [item.strip() for item in match.group(1).split(",") if item.strip()]
+            if "adhoc" in flags:
+                is_adhoc = True
+        elif line.strip() == "Signature=adhoc":
+            is_adhoc = True
+        elif line.startswith("TeamIdentifier="):
+            team_id = line.split("=", 1)[1].strip()
+        elif line.startswith("Timestamp=") and line.split("=", 1)[1].strip():
+            has_timestamp = True
+    if flags is None or "runtime" not in flags:
+        sys.exit(f"app signature gate: missing hardened runtime flag: {rel}")
+    if require_release:
+        if is_adhoc:
+            sys.exit(f"app signature gate: ad-hoc signature is forbidden for release: {rel}")
+        if team_id != expected_team_id:
+            sys.exit(
+                f"app signature gate: unexpected TeamIdentifier (got {team_id!r}, expected {expected_team_id!r}): {rel}"
+            )
+        if not has_timestamp:
+            sys.exit(f"app signature gate: missing secure timestamp: {rel}")
+PY
+}
+
 package_dmg() {
   local app="$1" dmg="$2" payload="$3" identity="$4" profile="$5" before_sign="$6"
   local notice helper binary stage_app="$payload/cchouse.app"
@@ -55,9 +179,18 @@ package_dmg() {
     [ -f "$binary" ] && [ ! -L "$binary" ] && [ "$(lipo -archs "$binary")" = arm64 ] || die "missing arm64 $helper"
     sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$binary"
   done
+  local sparkle="$stage_app/Contents/Frameworks/Sparkle.framework"
+  [ -d "$sparkle" ] && [ ! -L "$sparkle" ] || die 'missing Sparkle.framework'
+  [ -f "$sparkle/Versions/B/Autoupdate" ] && [ ! -L "$sparkle/Versions/B/Autoupdate" ] || die 'missing Sparkle Autoupdate'
+  [ -d "$sparkle/Versions/B/Updater.app" ] && [ ! -L "$sparkle/Versions/B/Updater.app" ] || die 'missing Sparkle Updater.app'
+  [ -f "$sparkle/Versions/B/Sparkle" ] && [ ! -L "$sparkle/Versions/B/Sparkle" ] || die 'missing Sparkle library'
+  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$sparkle/Versions/B/Autoupdate"
+  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$sparkle/Versions/B/Updater.app"
+  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$sparkle"
   sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" \
     --entitlements "$ROOT/app/Resources/cchouse.entitlements" "$stage_app"
   codesign --verify --deep --strict "$stage_app"
+  verify_app_signatures "$stage_app" "$identity" || die 'staged App Mach-O signature gate failed; packaging stopped'
   if [ "$identity" != - ]; then codesign --verify -R="$release_requirement" "$stage_app"; fi
 
   hdiutil create -quiet -volname cchouse -srcfolder "$payload" -format UDZO "$dmg"

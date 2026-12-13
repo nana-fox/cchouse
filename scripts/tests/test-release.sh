@@ -54,8 +54,20 @@ if tool == "git":
         save(fetches=state.get("fetches", 0) + 1)
     elif args == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
         print("3" * 40 if case == "not-main" else commit)
-    elif args == [f"show", f"{'4' * 40}:app/Resources/Info.plist"]:
+    elif args == ["show", f"{'4' * 40}:app/Resources/Info.plist"]:
         print(Path("app/Resources/Info.plist").read_text())
+    elif args[:1] == ["show"] and len(args) == 2 and args[1].startswith("refs/tags/") and args[1].endswith(":app/Resources/Info.plist"):
+        prev_build = "abc" if case == "prev-build-non-int" else "7"
+        prev_plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            '<key>CFBundleIdentifier</key><string>com.cchouse.app</string>\n'
+            '<key>CFBundleShortVersionString</key><string>0.1.6</string>\n'
+            f'<key>CFBundleVersion</key><string>{prev_build}</string>\n'
+            '</dict></plist>'
+        )
+        print(prev_plist)
     elif args == ["rev-parse", "--verify", ref]:
         if state["local"]:
             print(oid)
@@ -170,14 +182,14 @@ elif tool == "gh":
             sys.exit(97)
 elif tool == "hdiutil":
     if args[0] == "create":
-        shutil.copytree(Path(args[args.index("-srcfolder") + 1]) / "cchouse.app", "staged.app", dirs_exist_ok=True)
+        shutil.copytree(Path(args[args.index("-srcfolder") + 1]) / "cchouse.app", "staged.app", dirs_exist_ok=True, symlinks=True)
         Path(args[-1]).write_bytes(b"dmg")
         save(created_image=True, image=args[-1])
     elif args[0] == "attach":
         assert "-readonly" in args
         mount = Path(args[args.index("-mountpoint") + 1])
         assert mount.parent.name.startswith("cch-release-build.") and mount.parent.parent == Path("/tmp"), mount
-        shutil.copytree("staged.app", mount / "cchouse.app")
+        shutil.copytree("staged.app", mount / "cchouse.app", symlinks=True)
     elif args[0] == "detach":
         shutil.rmtree(Path(args[1]) / "cchouse.app")
         if case == "changed-before-acceptance":
@@ -187,9 +199,23 @@ elif tool == "hdiutil":
     else:
         assert args[0] == "verify"
 elif tool == "codesign":
-    if args[0] == "--force" and args[-1].endswith(".dmg"):
-        assert args[args.index("--identifier") + 1] == "com.cchouse.app"
-        save(signed_image=True)
+    if args[0] == "--force":
+        assert "--deep" not in args, f"forbidden --deep signing: {args}"
+        if args[-1].endswith(".dmg"):
+            assert args[args.index("--identifier") + 1] == "com.cchouse.app"
+            save(signed_image=True)
+    elif args[0] == "-dv":
+        is_release = os.environ.get("TEST_PUBLISH") == "1"
+        if is_release:
+            print("CodeDirectory v=20500 size=512 flags=0x10000(runtime) hashes=10+2 location=embedded", file=sys.stderr)
+            if not (case == "bad-nested-timestamp" and args[-1].endswith("/Autoupdate")):
+                print("Timestamp=13 Dec 2026 at 2:44:05 PM", file=sys.stderr)
+            team = "WRONGTEAM1" if (case == "bad-nested-team" and args[-1].endswith("/Updater")) else "LTLULSL8A2"
+            print(f"TeamIdentifier={team}", file=sys.stderr)
+        else:
+            print("CodeDirectory v=20500 size=512 flags=0x10002(adhoc,runtime) hashes=10+2 location=embedded", file=sys.stderr)
+            print("Signature=adhoc", file=sys.stderr)
+            print("TeamIdentifier=not set", file=sys.stderr)
     for arg in args:
         if arg.startswith("-R="):
             assert all(item in arg for item in ('anchor apple generic', 'identifier "com.cchouse.app"',
@@ -215,7 +241,7 @@ elif tool == "spctl":
     if case == "gatekeeper-fails":
         sys.exit(1)
 elif tool == "ditto":
-    shutil.copytree(*args)
+    shutil.copytree(*args, symlinks=True)
 elif tool == "lipo":
     print("arm64")
 elif tool == "rustc":
@@ -258,7 +284,7 @@ with tempfile.TemporaryDirectory() as temp:
     for item in ("cch-provision.sh", "cch-packages", "cch-guestd-launch", "cch-guestd.service"):
         (guest_files / item).touch()
     info = {
-        "CFBundleIdentifier": "com.cchouse.app", "CFBundleShortVersionString": tag[1:],
+        "CFBundleIdentifier": "com.cchouse.app", "CFBundleShortVersionString": tag[1:], "CFBundleVersion": "8",
         "CCHGitCommit": commit, "CCHXrayVersion": "v1.2.3", "CCHXraySHA256": "a" * 64,
         "CCHGuestdCommit": commit, "CCHGuestBinChecksums": {"cch-guestd": hashlib.sha256(guest_fixture).hexdigest()},
     }
@@ -369,7 +395,19 @@ cp app/Resources/Info.plist "$app/"
 cp app/Resources/{runtime-manifest.json,Packages.gz} "$app/Resources/"
 cp -R guest-image/files "$app/Resources/guest-files"
 if [ "$CASE" = invalid-runtime ]; then echo '{}' >"$app/Resources/runtime-manifest.json"; fi
-touch "$app/MacOS/cchouse" "$app/Resources/bin/"{cch,cch-nethelper,xray}
+sparkle="$app/Frameworks/Sparkle.framework"
+mkdir -p "$sparkle/Versions/B/Updater.app/Contents/MacOS"
+ln -s B "$sparkle/Versions/Current"
+ln -s Versions/Current/Sparkle "$sparkle/Sparkle"
+python3 -I -c '
+import sys
+from pathlib import Path
+magic = bytes.fromhex("cffaedfe") + b"\0" * 12
+for p in sys.argv[1:]:
+    Path(p).write_bytes(magic)
+' "$app/MacOS/cchouse" "$app/Resources/bin/"{cch,cch-nethelper,xray} \
+  "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Sparkle" \
+  "$sparkle/Versions/B/Updater.app/Contents/MacOS/Updater"
 if [ "$CASE" = stale-commit ]; then
   /usr/libexec/PlistBuddy -c 'Set :CCHGitCommit 1111111' "$app/Info.plist"
 fi
@@ -450,11 +488,17 @@ echo "PASS packaged runtime smoke"
             external.write_text('{"caller_supplied":true}')
             external.chmod(0o600)
         source_version = "0.1.6" if case == "light-stale-version" else version_tag[1:]
+        source_build = {
+            "build-equal": "7",
+            "build-regressed": "6",
+            "build-non-int": "8.1",
+            "build-zero": "0",
+        }.get(case, "8")
         (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(
-            dict(info, CFBundleShortVersionString=source_version)))
+            dict(info, CFBundleShortVersionString=source_version, CFBundleVersion=source_build)))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
-                   STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
+                   STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag, TEST_PUBLISH="1" if publish else "0",
                    TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_SMOKE_RECEIPT=json.dumps(smoke),
                    EXPECTED_SMOKE_MODE=smoke_mode, EXPECTED_GUEST_BUILD=commit)
         env.pop("CCH_ALLOW_ADHOC", None)
@@ -629,6 +673,11 @@ echo "PASS packaged runtime smoke"
         ("ci-pending", "CI run has not completed", {}),
         ("newer-latest", "must be strictly newer than current Latest", {}),
         ("equal-latest", "must be strictly newer than current Latest", {}),
+        ("build-equal", "must be strictly greater than current Latest", {}),
+        ("build-regressed", "must be strictly greater than current Latest", {}),
+        ("build-non-int", "CFBundleVersion must be a positive integer", {}),
+        ("build-zero", "CFBundleVersion must be a positive integer", {}),
+        ("prev-build-non-int", "CFBundleVersion must be a positive integer", {}),
         ("missing-notes", "requires --notes-file", {}),
         ("empty-notes", "must be a non-empty text file", {}),
         ("private-notes", "release notes privacy audit failed", {}),
@@ -653,7 +702,8 @@ echo "PASS packaged runtime smoke"
     for case in ci_field_cases:
         assert_ci_field(case)
 
-    for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "no-ticket", "gatekeeper-fails",
+    for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-timestamp", "bad-nested-team",
+                 "no-ticket", "gatekeeper-fails",
                  "stale-commit", "wrong-bundle", "smoke-fails", "invalid-runtime", "missing-musl", *evidence_refusals):
         kwargs = {"receipt_mode": "layout-only"} if case == "heavy-layout-only-smoke" else {}
         result, output, events, _ = run(case, publish=True, **kwargs)

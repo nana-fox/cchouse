@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds build/cchouse.app (release, arm64): links the official Rust gateway, bundles the cch CLI,
-# cch-nethelper and a pinned, SHA-256-verified Xray into Contents/Resources/bin, puts the guest ELF
-# binaries in Contents/Resources/guest, ad-hoc signs with
-# com.apple.security.virtualization and verifies. Every missing or mismatched input is a hard error.
+# Builds build/cchouse.app (release, arm64): links the official Rust gateway, embeds Sparkle.framework
+# (non-sandboxed layout without XPCServices), bundles the cch CLI, cch-nethelper and a pinned,
+# SHA-256-verified Xray into Contents/Resources/bin, puts the guest ELF binaries in
+# Contents/Resources/guest, signs inside-out with com.apple.security.virtualization and verifies.
+# Every missing or mismatched input is a hard error.
 #   Gateway lib + nethelper: $CCH_GATEWAY_LIB_DIR, default ../rust/target/release (cargo build --release in rust/).
 #   Xray: downloaded once into app/.cache/xray/ (or CCH_XRAY_ZIP=/path/to/the/pinned.zip), checked against XRAY_SHA256.
 # --dev (scripts/dev-run.sh): a debug build (CCH_DEV_CONFIGURATION=release for release) at build/cchouse-dev.app,
@@ -91,12 +92,25 @@ BIN="$("${swift_build[@]}" --show-bin-path)"
 OUT="$APP_DIR/build/cchouse.app"
 if [ "${1:-}" = --dev ]; then OUT="$APP_DIR/build/cchouse-dev.app"; fi
 rm -rf "$OUT"
-mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/bin" "$OUT/Contents/Resources/guest"
+mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Frameworks" "$OUT/Contents/Resources/bin" "$OUT/Contents/Resources/guest"
 cp "$BIN/cchouse" "$OUT/Contents/MacOS/cchouse"
+if codesign --display "$OUT/Contents/MacOS/cchouse" >/dev/null 2>&1; then
+  codesign --remove-signature "$OUT/Contents/MacOS/cchouse"
+fi
 sdk_ver="$(xcrun --show-sdk-version)"
 xcrun vtool -set-build-version macos 14.0 "$sdk_ver" -replace -output "$OUT/Contents/MacOS/cchouse" "$OUT/Contents/MacOS/cchouse"
 otool -l "$OUT/Contents/MacOS/cchouse" | awk '/cmd LC_BUILD_VERSION/,/ntools/' | grep -q "sdk $sdk_ver" \
   || die "binary SDK stamp mismatch (expected sdk $sdk_ver)"
+has_frameworks_rpath() {
+  otool -l "$1" | awk '
+    $1 == "cmd" && $2 == "LC_RPATH" { in_rpath = 1; next }
+    in_rpath && $1 == "path" { if ($2 == "@executable_path/../Frameworks") found = 1; in_rpath = 0 }
+    END { exit(found ? 0 : 1) }
+  '
+}
+if ! has_frameworks_rpath "$OUT/Contents/MacOS/cchouse"; then
+  install_name_tool -add_rpath @executable_path/../Frameworks "$OUT/Contents/MacOS/cchouse"
+fi
 cp "$APP_DIR/Resources/Info.plist" "$OUT/Contents/Info.plist"
 if [ "${1:-}" = --release ] && [ -n "${CCH_RELEASE_VERSION:-}" ]; then
   /usr/bin/plutil -replace CFBundleShortVersionString -string "$CCH_RELEASE_VERSION" "$OUT/Contents/Info.plist"
@@ -152,6 +166,15 @@ done
 # SwiftPM resource bundles (SwiftTerm) live next to the binary.
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$OUT/Contents/Resources/"; done
 
+# Embed Sparkle.framework (non-sandboxed app: drop unused XPCServices before signing).
+sparkle_src="$BIN/Sparkle.framework"
+[ -d "$sparkle_src" ] || die "missing $sparkle_src"
+sparkle_dst="$OUT/Contents/Frameworks/Sparkle.framework"
+ditto "$sparkle_src" "$sparkle_dst"
+rm -rf "$sparkle_dst/Versions/B/XPCServices" "$sparkle_dst/XPCServices"
+[ -f "$sparkle_dst/Versions/B/Autoupdate" ] && [ -d "$sparkle_dst/Versions/B/Updater.app" ] && [ -f "$sparkle_dst/Versions/B/Sparkle" ] \
+  || die "incomplete Sparkle.framework in $sparkle_dst"
+
 [ -d "$ROOT/cli" ] || die "missing $ROOT/cli"
 (cd "$ROOT/cli" && "${swift_build[@]}")
 cp "$(cd "$ROOT/cli" && "${swift_build[@]}" --show-bin-path)/cch" "$OUT/Contents/Resources/bin/cch"
@@ -189,8 +212,19 @@ fi
 for f in "$OUT/Contents/Resources/bin/"*; do
   codesign --force --sign "$sign_identity" --options runtime "$f"
 done
+codesign --force --sign "$sign_identity" --options runtime "$sparkle_dst/Versions/B/Autoupdate"
+codesign --force --sign "$sign_identity" --options runtime "$sparkle_dst/Versions/B/Updater.app"
+codesign --force --sign "$sign_identity" --options runtime "$sparkle_dst"
 codesign --force --sign "$sign_identity" --options runtime --entitlements "$APP_DIR/Resources/cchouse.entitlements" "$OUT"
-codesign --verify --strict --verbose=2 "$OUT"
+codesign --verify --deep --strict --verbose=2 "$OUT"
+has_frameworks_rpath "$OUT/Contents/MacOS/cchouse" \
+  || die "cchouse executable missing @executable_path/../Frameworks rpath"
+sparkle_dep="$(otool -L "$OUT/Contents/MacOS/cchouse" | awk '/@rpath\/Sparkle\.framework\// {print $1; exit}')"
+[ -n "$sparkle_dep" ] || die "cchouse executable does not link @rpath/Sparkle.framework"
+[ -f "$OUT/Contents/Frameworks/${sparkle_dep#@rpath/}" ] \
+  || die "unresolvable Sparkle dependency: $sparkle_dep"
+[ ! -e "$sparkle_dst/XPCServices" ] && [ ! -L "$sparkle_dst/XPCServices" ] && [ ! -e "$sparkle_dst/Versions/B/XPCServices" ] \
+  || die "unexpected Sparkle XPCServices in bundle"
 codesign -d --entitlements - "$OUT" 2>/dev/null | grep -q com.apple.security.virtualization \
   || die "virtualization entitlement missing"
 for h in cch cch-nethelper xray; do [ -x "$OUT/Contents/Resources/bin/$h" ] || die "bundle missing bin/$h"; done
