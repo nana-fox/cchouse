@@ -319,7 +319,11 @@ private struct DesktopExtensionRow: View {
             case .catalog: Button(remedy.rawValue) { model.presentGlobalSheet(.extensions) }.buttonStyle(.cc)
             case .checkUpdate:
                 Button(remedy.rawValue) {
-                    if model.presentGlobalSheet(.preferences) { model.maintenance.checkForUpdates() }
+                    if model.updater.availability.isAvailable {
+                        model.checkForAppUpdates()
+                    } else if model.presentGlobalSheet(.preferences) {
+                        model.checkForAppUpdates()
+                    }
                 }.buttonStyle(.cc)
             }
         } else if spec.open == .chooseUpdate {

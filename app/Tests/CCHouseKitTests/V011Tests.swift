@@ -26,7 +26,7 @@ private func installBase(_ store: AccountStore, disk: String, version: String) t
 
 private func readString(_ url: URL) -> String? { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } }
 
-// MARK: - 检查更新
+// MARK: - 版本号与官方发布页
 
 final class UpdateCheckTests: XCTestCase {
     func testReleaseVersionOrdering() throws {
@@ -41,88 +41,19 @@ final class UpdateCheckTests: XCTestCase {
         XCTAssertNil(ReleaseVersion("v1..2"))
     }
 
-    private let tagPage = URL(string: "https://github.com/nana-fox/cchouse/releases/tag/v0.2.0")!
-
-    /// The checker reads the version from where `releases/latest` redirects, never from the REST API.
-    private func redirected(to url: String, status: Int = 200) -> HTTPURLResponse {
-        HTTPURLResponse(url: URL(string: url)!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: [:])!
-    }
-
-    func testEvaluateNewerSameAndOlder() {
-        XCTAssertEqual(UpdateChecker.evaluate(finalURL: tagPage, current: "0.1.1"),
-                       .available(version: "0.2.0", page: tagPage))
-        let same = URL(string: "https://github.com/nana-fox/cchouse/releases/tag/v0.1.1")!
-        XCTAssertEqual(UpdateChecker.evaluate(finalURL: same, current: "0.1.1"), .upToDate("0.1.1"))
-        let older = URL(string: "https://github.com/nana-fox/cchouse/releases/tag/v0.1.0-beta")!
-        XCTAssertEqual(UpdateChecker.evaluate(finalURL: older, current: "0.1.1"), .upToDate("0.1.0-beta"))
-        let garbage = URL(string: "https://github.com/nana-fox/cchouse/releases/tag/latest")!
-        XCTAssertEqual(UpdateChecker.evaluate(finalURL: garbage, current: "0.1.1"), .failed("无法解析 GitHub 返回的版本信息"))
-    }
-
-    /// 302 → `/releases/tag/vX.Y.Z` with a 200 at the end: newer, same, or an unparsable current version.
-    func testRedirectToTagPageIsTheLatestRelease() {
-        XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: tagPage.absoluteString), error: nil, current: "0.1.1"),
-                       .available(version: "0.2.0", page: tagPage))
-        XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: tagPage.absoluteString), error: nil, current: "0.2.0"),
-                       .upToDate("0.2.0"))
-        XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: tagPage.absoluteString), error: nil, current: "0.3.0"),
-                       .upToDate("0.2.0"))
-        // Query or fragment on the final URL never reaches the page that 「下载」 opens.
-        let decorated = "https://github.com/nana-fox/cchouse/releases/tag/v0.2.0?from=latest#assets"
-        XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: decorated), error: nil, current: "0.1.1"),
-                       .available(version: "0.2.0", page: tagPage))
-    }
-
-    /// No published release: 404, or `latest` lands on the releases list instead of a tag.
-    func testNoPublishedRelease() {
-        let none = UpdateChecker.State.failed("检查失败：还没有正式发布的版本")
-        for url in ["https://github.com/nana-fox/cchouse/releases", "https://github.com/nana-fox/cchouse/releases/"] {
-            XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: url), error: nil, current: "0.1.1"), none, url)
-        }
-        XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: UpdateChecker.releasesPageURL.absoluteString, status: 404),
-                                                      error: nil, current: "0.1.1"), none)
-        // Not redirected at all: `latest` itself is not a version.
-        XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: UpdateChecker.releasesPageURL.absoluteString),
-                                                      error: nil, current: "0.1.1"),
-                       .failed("无法解析 GitHub 返回的版本信息"))
-    }
-
-    /// A final URL outside this repository's release pages is never trusted for a version or a link.
-    func testForeignFinalURLIsRejected() {
-        let foreign = UpdateChecker.State.failed("检查失败：GitHub 返回了非官方地址")
-        for url in ["https://example.com/nana-fox/cchouse/releases/tag/v9.0.0",
-                    "http://github.com/nana-fox/cchouse/releases/tag/v9.0.0",
-                    "https://github.com.example.com/nana-fox/cchouse/releases/tag/v9.0.0",
-                    "https://github.com:8443/nana-fox/cchouse/releases/tag/v9.0.0",
-                    "https://github.com/other/cchouse/releases/tag/v9.0.0",
-                    "https://github.com/nana-fox/cchouse-fork/releases/tag/v9.0.0",
-                    "https://github.com/nana-fox/cchouse/releasesx/tag/v9.0.0",
-                    "https://github.com/nana-fox/cchouse/releases/../../other/releases/tag/v9.0.0",
-                    "https://github.com/nana-fox/cchouse/archive/v9.0.0"] {
-            XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: url), error: nil, current: "0.1.1"), foreign, url)
-            XCTAssertEqual(UpdateChecker.evaluate(finalURL: URL(string: url)!, current: "0.1.1"), foreign, url)
-        }
-        XCTAssertEqual(UpdateChecker.evaluate(finalURL: withUserInfo(tagPage), current: "0.1.1"), foreign)
-        // A tag page below the tag (assets, extra segments) is not the release page itself.
-        let deeper = URL(string: "https://github.com/nana-fox/cchouse/releases/tag/v9.0.0/extra")!
-        XCTAssertEqual(UpdateChecker.evaluate(finalURL: deeper, current: "0.1.1"), .failed("无法解析 GitHub 返回的版本信息"))
-        // A redirect the session refused to follow ends on the 3xx itself.
-        XCTAssertEqual(UpdateChecker.evaluateResponse(redirected(to: UpdateChecker.releasesPageURL.absoluteString, status: 302),
-                                                      error: nil, current: "0.1.1"), foreign)
-    }
-
     func testOfficialPages() {
         for url in ["https://github.com/nana-fox/cchouse/releases", "https://github.com/nana-fox/cchouse/releases/latest",
                     "https://GitHub.com/nana-fox/cchouse/releases/tag/v0.2.0"] {
-            XCTAssertTrue(UpdateChecker.isOfficialPage(URL(string: url)!), url)
+            XCTAssertTrue(MaintenanceCenter.isOfficialReleasePage(URL(string: url)!), url)
         }
         for url in ["http://github.com/nana-fox/cchouse/releases", "https://github.com/other/cchouse/releases",
                     "https://github.com/nana-fox/cchouse/releasesx", "https://github.com:444/nana-fox/cchouse/releases",
                     "https://github.com/nana-fox/cchouse/releases/../../../other/x", "https://example.com/evil"] {
-            XCTAssertFalse(UpdateChecker.isOfficialPage(URL(string: url)!), url)
+            XCTAssertFalse(MaintenanceCenter.isOfficialReleasePage(URL(string: url)!), url)
         }
-        XCTAssertFalse(UpdateChecker.isOfficialPage(withUserInfo(UpdateChecker.releasesPageURL)))
-        XCTAssertFalse(UpdateChecker.isOfficialPage(withUserInfo(UpdateChecker.releasesPageURL, password: "x")))
+        XCTAssertFalse(MaintenanceCenter.isOfficialReleasePage(withUserInfo(MaintenanceCenter.releasesPageURL)))
+        XCTAssertFalse(MaintenanceCenter.isOfficialReleasePage(withUserInfo(MaintenanceCenter.releasesPageURL, password: "x")))
+        XCTAssertEqual(MaintenanceCenter.releasesPageURL.absoluteString, "https://github.com/nana-fox/cchouse/releases/latest")
     }
 
     private func withUserInfo(_ url: URL, password: String? = nil) -> URL {
@@ -130,34 +61,6 @@ final class UpdateCheckTests: XCTestCase {
         c.user = "u"
         c.password = password
         return c.url!
-    }
-
-    /// The session follows a redirect only to an official release page.
-    func testRedirectsAreFollowedOnlyToOfficialPages() {
-        XCTAssertTrue(UpdateChecker.followsRedirect(to: tagPage))
-        XCTAssertTrue(UpdateChecker.followsRedirect(to: URL(string: "https://github.com/nana-fox/cchouse/releases")!))
-        XCTAssertFalse(UpdateChecker.followsRedirect(to: URL(string: "https://example.com/nana-fox/cchouse/releases/tag/v9.0.0")!))
-        XCTAssertFalse(UpdateChecker.followsRedirect(to: URL(string: "https://github.com/other/cchouse/releases/tag/v9.0.0")!))
-        XCTAssertFalse(UpdateChecker.followsRedirect(to: nil))
-    }
-
-    /// One HEAD to the public releases page: no REST API (and its 60/hour anonymous quota), no body.
-    func testRequestIsHeadToPublicReleasesPage() throws {
-        XCTAssertEqual(UpdateChecker.releasesPageURL.absoluteString, "https://github.com/nana-fox/cchouse/releases/latest")
-        let req = UpdateChecker.request()
-        XCTAssertEqual(req.url, UpdateChecker.releasesPageURL)
-        XCTAssertEqual(req.httpMethod, "HEAD")
-        XCTAssertEqual(req.value(forHTTPHeaderField: "User-Agent"), "cchouse-update-check")
-        XCTAssertEqual(req.timeoutInterval, 15)
-        let config = UpdateChecker.sessionConfiguration()
-        XCTAssertNil(config.httpCookieStorage)
-        XCTAssertFalse(config.httpShouldSetCookies)
-        XCTAssertNil(config.urlCredentialStorage)
-        XCTAssertNil(config.urlCache)
-        XCTAssertEqual(config.timeoutIntervalForRequest, 15)
-        let src = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/CCHouseKit/MaintenanceCenter.swift").standardizedFileURL, encoding: .utf8)
-        XCTAssertFalse(src.contains(["api", "github", "com"].joined(separator: ".")), "no REST API endpoint")
     }
 }
 

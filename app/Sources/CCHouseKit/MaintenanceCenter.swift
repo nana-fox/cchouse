@@ -3,11 +3,10 @@ import CCHCore
 import Foundation
 import Network
 
-/// 偏好设置 → 检查更新 / 导出诊断包 / 磁盘占用, and the host network watcher.
-/// Nothing here talks to the network on its own: the only request is the user's 「检查更新」 click.
+/// 偏好设置 → 导出诊断包 / 磁盘占用 / 官方发布页兜底, and the host network watcher.
+/// In-app updates are managed separately by `AppUpdating` (Sparkle 2 in production builds only).
 @MainActor
 final class MaintenanceCenter: ObservableObject {
-    @Published private(set) var update: UpdateChecker.State = .idle
     @Published private(set) var usage: DiskReport?
     @Published private(set) var exporting = false
 
@@ -18,26 +17,29 @@ final class MaintenanceCenter: ObservableObject {
     static var appVersion: String { (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "开发版" }
     static var appBuild: String { (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "0" }
 
-    // MARK: 检查更新 (manual only)
+    // MARK: 官方发布页与问题反馈
 
-    /// A dev build is not a release: comparing its `X.Y.Z-dev` with GitHub would be wrong either way.
-    nonisolated static let devUpdateNotice = "开发版不检查更新"
+    nonisolated static let repo = "nana-fox/cchouse"
+    nonisolated static let releasesPageURL = URL(string: "https://github.com/\(repo)/releases/latest")!
+    private nonisolated static let releasesPath = ["/"] + repo.split(separator: "/").map(String.init) + ["releases"]
 
-    func checkForUpdates(dev: Bool = DevBuild.current) {
-        guard update != .checking else { return }
-        if dev { update = .failed(Self.devUpdateNotice); return }
-        update = .checking
-        let current = Self.appVersion
-        UpdateChecker.fetchLatest(current: current) { [weak self] state in
-            DispatchQueue.main.async {
-                self?.update = state
-            }
-        }
+    /// A dev build is not a release: updates are suppressed by `AppUpdateSuppression.devBuild`.
+    nonisolated static let devUpdateNotice = AppUpdateSuppression.devBuild.notice
+
+    nonisolated static func isOfficialReleasePage(_ url: URL) -> Bool {
+        guard url.scheme == "https", url.host?.lowercased() == "github.com",
+              url.user == nil, url.password == nil, url.port == nil else { return false }
+        let parts = url.pathComponents
+        return parts.starts(with: releasesPath) && !parts.contains("..") && !parts.contains(".")
     }
 
-    func openReleasePage(_ url: URL) {
-        guard UpdateChecker.isOfficialPage(url) else { return }
+    static func openReleasePage(_ url: URL = releasesPageURL) {
+        guard isOfficialReleasePage(url) else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    func openReleasePage(_ url: URL = releasesPageURL) {
+        Self.openReleasePage(url)
     }
 
     nonisolated static func reportIssueURL(runtimeVersion: String?, appVersion: String, appBuild: String) -> URL {
@@ -69,7 +71,7 @@ final class MaintenanceCenter: ObservableObject {
 
         如有需要，请通过「帮助 → 导出诊断包…」生成 ZIP，并手动附到此问题。
         """
-        var url = URLComponents(string: "https://github.com/\(UpdateChecker.repo)/issues/new")!
+        var url = URLComponents(string: "https://github.com/\(Self.repo)/issues/new")!
         url.queryItems = [URLQueryItem(name: "template", value: "bug_report.md"),
                           URLQueryItem(name: "body", value: Redactor().redact(body))]
         return url.url!
@@ -126,131 +128,6 @@ final class MaintenanceCenter: ObservableObject {
             }
         }
         PanelPresenter.present(panel, over: window, completion: run)
-    }
-}
-
-/// GitHub Releases `latest`, read-only, only on demand. One HEAD to the public releases page: it
-/// redirects to `/releases/tag/<tag>`, so no REST API call (and no 60/hour anonymous quota) is involved.
-enum UpdateChecker {
-    static let repo = "nana-fox/cchouse"
-    static let releasesPageURL = URL(string: "https://github.com/\(repo)/releases/latest")!
-    private static let releasesPath = ["/"] + repo.split(separator: "/").map(String.init) + ["releases"]
-
-    enum State: Equatable, Sendable {
-        case idle, checking
-        case upToDate(String)
-        case available(version: String, page: URL)
-        case rateLimited(URL, retryAfterSeconds: Int? = nil)
-        case failed(String)
-    }
-
-    /// Ephemeral session (no cookies, cache or stored credentials), generic User-Agent, 15 s.
-    static func fetchLatest(current: String, _ done: @escaping @Sendable (State) -> Void) {
-        let session = URLSession(configuration: sessionConfiguration(), delegate: RedirectGuard(), delegateQueue: nil)
-        session.dataTask(with: request()) { _, resp, err in
-            defer { session.finishTasksAndInvalidate() }
-            done(evaluateResponse(resp, error: err, current: current))
-        }.resume()
-    }
-
-    static func sessionConfiguration() -> URLSessionConfiguration {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 20
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return config
-    }
-
-    static func request() -> URLRequest {
-        var req = URLRequest(url: releasesPageURL, timeoutInterval: 15)
-        req.httpMethod = "HEAD"
-        req.setValue("cchouse-update-check", forHTTPHeaderField: "User-Agent")
-        return req
-    }
-
-    /// Redirects are followed only within this repository's release pages.
-    static func followsRedirect(to url: URL?) -> Bool {
-        url.map(isOfficialPage) ?? false
-    }
-
-    private final class RedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            guard UpdateChecker.followsRedirect(to: request.url) else { return completionHandler(nil) }
-            var next = request
-            next.httpMethod = "HEAD"
-            completionHandler(next)
-        }
-    }
-
-    static func evaluateResponse(_ response: URLResponse?, error: Error?, current: String, now: Date = Date()) -> State {
-        let http = response as? HTTPURLResponse
-        let code = http?.statusCode ?? 0
-        if let http, code == 429 || code == 403 {
-            let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
-            let delay = retryAfter.flatMap { retryDelay($0, now: now) }
-            if code == 429 || http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" || delay != nil {
-                let wait = retryAfter == nil ? resetDelay(http, now: now) : delay
-                return .rateLimited(releasesPageURL, retryAfterSeconds: wait.flatMap { $0 > 0 ? $0 : nil })
-            }
-        }
-        if let error { return .failed("检查失败：\(error.localizedDescription)") }
-        switch code {
-        case 200:
-            guard let url = http?.url else { return .failed("检查失败：GitHub 返回 HTTP 200") }
-            return evaluate(finalURL: url, current: current)
-        case 404: return .failed("检查失败：还没有正式发布的版本")
-        // A redirect `RedirectGuard` refused to follow.
-        case 300..<400: return .failed("检查失败：GitHub 返回了非官方地址")
-        default: return .failed("检查失败：GitHub 返回 HTTP \(code)")
-        }
-    }
-
-    private static func retryDelay(_ header: String, now: Date) -> Int? {
-        let value = header.trimmingCharacters(in: .whitespaces)
-        if value.utf8.allSatisfy({ (48...57).contains($0) }) { return Int(value) }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-        guard let date = formatter.date(from: value), formatter.string(from: date) == value else { return nil }
-        return Int(exactly: max(0, date.timeIntervalSince(now).rounded(.up)))
-    }
-
-    private static func resetDelay(_ response: HTTPURLResponse, now: Date) -> Int? {
-        guard let value = response.value(forHTTPHeaderField: "X-RateLimit-Reset")?.trimmingCharacters(in: .whitespaces),
-              let timestamp = Int(value), timestamp > 0 else { return nil }
-        let seconds = (Double(timestamp) - now.timeIntervalSince1970).rounded(.up)
-        // GitHub's regular quota resets hourly. Discard implausible reset timestamps.
-        guard seconds > 0, seconds <= 24 * 60 * 60 else { return nil }
-        return Int(seconds)
-    }
-
-    /// Where `releases/latest` ended up: `/releases/tag/<tag>` vs the running version, or `/releases`
-    /// when nothing is published. The page link is only ever this repository's release page.
-    static func evaluate(finalURL url: URL, current: String) -> State {
-        guard isOfficialPage(url) else { return .failed("检查失败：GitHub 返回了非官方地址") }
-        let rest = Array(url.pathComponents.dropFirst(releasesPath.count))
-        if rest.isEmpty { return .failed("检查失败：还没有正式发布的版本") }
-        guard rest.count == 2, rest[0] == "tag", let latest = ReleaseVersion(rest[1]),
-              var page = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return .failed("无法解析 GitHub 返回的版本信息")
-        }
-        guard let mine = ReleaseVersion(current), mine < latest else { return .upToDate(latest.description) }
-        page.query = nil
-        page.fragment = nil
-        return .available(version: latest.description, page: page.url.flatMap { isOfficialPage($0) ? $0 : nil } ?? releasesPageURL)
-    }
-
-    static func isOfficialPage(_ url: URL) -> Bool {
-        guard url.scheme == "https", url.host?.lowercased() == "github.com",
-              url.user == nil, url.password == nil, url.port == nil else { return false }
-        let parts = url.pathComponents
-        return parts.starts(with: releasesPath) && !parts.contains("..") && !parts.contains(".")
     }
 }
 

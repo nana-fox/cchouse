@@ -22,6 +22,12 @@ enum PanelPresenter {
     }
 
     @MainActor
+    static func present(_ alert: NSAlert, over window: NSWindow, completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        let host = host(for: window) ?? window
+        alert.beginSheetModal(for: host, completionHandler: completion)
+    }
+
+    @MainActor
     static func present(_ alert: NSAlert, over window: NSWindow) async -> NSApplication.ModalResponse {
         let host = host(for: window) ?? window
         guard !Task.isCancelled else { return .cancel }

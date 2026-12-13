@@ -652,7 +652,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var runUpgradeForTesting: ((@escaping @Sendable (String) -> Void) async throws -> ProvisioningResult)?
     #endif
     @Published private(set) var systemUpgradeSkip: SystemUpgradeSkip?
-    private var upgradeTask: Task<Void, Never>?
+    private var upgradeTask: Task<Void, Never>? {
+        didSet { objectWillChange.send() }
+    }
+    var isUpgrading: Bool { upgradeTask != nil }
     private var upgradeWaiters: [(Result<Void, Error>) -> Void] = []
     private var upgradeRetryLock: UpgradeRetryLock?
 

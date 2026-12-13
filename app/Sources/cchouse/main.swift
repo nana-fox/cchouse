@@ -1,3 +1,3 @@
 import CCHouseKit
 
-MainActor.assumeIsolated { runCCHouse() }
+MainActor.assumeIsolated { runCCHouse(updater: SparkleUpdater()) }

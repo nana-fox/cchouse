@@ -138,8 +138,22 @@ final class AppModel: ObservableObject {
         RuntimeFreshness.updateAvailable(installedDiskID: baseInfo?.diskID, bundledDiskID: baseSetup.manifest?.diskID)
     }
     private(set) var baseSetup: BaseSetup!
-    /// 检查更新 / 诊断包 / 磁盘占用.
+    /// 诊断包 / 磁盘占用 / 官方发布页.
     let maintenance: MaintenanceCenter
+    /// In-app updater (Sparkle 2 in production builds; test double or disabled fallback elsewhere).
+    private(set) var updater: any AppUpdating
+    enum BackupTransferActivity: Equatable {
+        case uploading
+        case downloading
+
+        var description: String {
+            switch self {
+            case .uploading: return "上传备份链接"
+            case .downloading: return "下载备份链接"
+            }
+        }
+    }
+    @Published private(set) var activeBackupTransfers: [UUID: BackupTransferActivity] = [:]
     private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
@@ -198,9 +212,13 @@ final class AppModel: ObservableObject {
         try self.init(paths: paths, secrets: nil)
     }
 
+    convenience init(paths: CCHPaths = .resolve(), updater: any AppUpdating) throws {
+        try self.init(paths: paths, secrets: nil, updater: updater)
+    }
+
     init(paths: CCHPaths, secrets: SecretStore?, runtimeBundle: Bundle = .main,
          hostActivation: PluginHostActivation? = nil, makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil,
-         baseSetupInputs: BaseSetup.Inputs? = nil) throws {
+         baseSetupInputs: BaseSetup.Inputs? = nil, updater: (any AppUpdating)? = nil) throws {
         store = AccountStore(paths: paths, secrets: secrets, hostActivation: hostActivation)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
@@ -215,6 +233,7 @@ final class AppModel: ObservableObject {
         #endif
         global = store.loadState()
         maintenance = MaintenanceCenter(paths: paths)
+        self.updater = updater ?? DisabledAppUpdater()
         claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
         baseInfo = store.baseInfo
         var loaded = store.loadAllReporting()
@@ -312,6 +331,10 @@ final class AppModel: ObservableObject {
         startRuntimeServices(paths: paths)
         #endif
         maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        updaterSink = self.updater.stateDidChange.sink { [weak self] in
+            self?.objectWillChange.send()
+            self?.anyChange.send()
+        }
         claudeSink = claudeCache.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         desktopCatalogSink = store.desktopCatalog.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         claudeCache.refresh()
@@ -461,8 +484,90 @@ final class AppModel: ObservableObject {
     }
     #endif
     private var maintenanceSink: AnyCancellable?
+    private var updaterSink: AnyCancellable?
     private var claudeSink: AnyCancellable?
     private var baseSetupSink: AnyCancellable?
+
+    func attachUpdater(_ updater: any AppUpdating) {
+        self.updater = updater
+        updaterSink = updater.stateDidChange.sink { [weak self] in
+            self?.objectWillChange.send()
+            self?.anyChange.send()
+        }
+        objectWillChange.send()
+        anyChange.send()
+    }
+
+    @discardableResult
+    func beginBackupTransfer(_ activity: BackupTransferActivity) -> UUID {
+        let token = UUID()
+        activeBackupTransfers[token] = activity
+        anyChange.send()
+        return token
+    }
+
+    func endBackupTransfer(_ token: UUID) {
+        guard activeBackupTransfers.removeValue(forKey: token) != nil else { return }
+        anyChange.send()
+    }
+
+    func updateActivitySnapshot() -> AppUpdateActivitySnapshot {
+        let accountOp = runtimes.compactMap(\.operation?.kind.relaunchActivityDescription).first
+        let upgrading = runtimes.contains { $0.isUpgrading }
+        let backupTransfer = activeBackupTransfers.values.first?.description
+        let desktopActivity: String? = {
+            if extensionsCatalog.applications.removing { return "移除桌面应用" }
+            if extensionsCatalog.applications.progress != nil { return "安装桌面应用" }
+            for action in desktopActions.values {
+                switch action.work {
+                case .installing?: return "安装桌面应用"
+                case .upgrading?: return "更新桌面应用"
+                case .opening?, .exiting?, nil: break
+                }
+            }
+            return nil
+        }()
+        let pluginActivity: String? = {
+            if !extensionsCatalog.installing.isEmpty { return "安装扩展" }
+            if !extensionsCatalog.updating.isEmpty { return "更新扩展" }
+            if !extensionsCatalog.removing.isEmpty { return "移除扩展" }
+            if runtimes.contains(where: { $0.pluginBeingEdited != nil }) { return "配置扩展" }
+            return nil
+        }()
+        let runningCount = runtimes.filter { $0.vmState != .stopped }.count
+        return AppUpdateActivitySnapshot(
+            accountOperation: accountOp,
+            accountUpgrading: upgrading,
+            baseSetupWorking: baseSetup.hasActiveWork,
+            claudeCacheWorking: claudeCache.isWorking,
+            backupTransferActivity: backupTransfer,
+            desktopAppActivity: desktopActivity,
+            pluginActivity: pluginActivity,
+            runningAccountCount: runningCount
+        )
+    }
+
+    func observeUpdateActivityChanges(_ handler: @escaping () -> Void) -> AnyCancellable {
+        let publishers: [AnyPublisher<Void, Never>] = [
+            objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+            anyChange.eraseToAnyPublisher(),
+            baseSetup.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+            claudeCache.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+            extensionsCatalog.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+            extensionsCatalog.applications.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+        ]
+        return Publishers.MergeMany(publishers)
+            .receive(on: DispatchQueue.main)
+            .sink { handler() }
+    }
+
+    func checkForAppUpdates() {
+        if updater.pendingReminderVersion != nil {
+            updater.openPendingReminder()
+        } else {
+            updater.checkForUpdates()
+        }
+    }
 
     /// Every refused write surfaces as an explicit error; nothing is written (AccountStore.ensureLayout).
     private(set) var layoutRefusals = 0

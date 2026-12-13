@@ -345,8 +345,12 @@ struct ExportBackupSheet: View {
         let client = linkClient
         revokeError = nil
         phase = .working(.init(stage: .preparingVM, isLinkExport: true), isLink: true)
+        let transferToken = model.beginBackupTransfer(.uploading)
         activeTask = Task { @MainActor in
-            defer { activeTask = nil }
+            defer {
+                model.endBackupTransfer(transferToken)
+                activeTask = nil
+            }
             do {
                 let receipt = try await AccountBackupCoordinator.exportAccountToLink(
                     host: rt,
@@ -875,8 +879,12 @@ final class RestoreFlow: ObservableObject {
             activeLinkID = parsed.linkID
             phase = .verifyingLink
             let client = linkClient
+            let transferToken = model.beginBackupTransfer(.downloading)
             activeTask = Task {
-                defer { activeTask = nil }
+                defer {
+                    model.endBackupTransfer(transferToken)
+                    activeTask = nil
+                }
                 do {
                     let localArchive = try await client.downloadAndVerify(
                         linkID: parsed.linkID,

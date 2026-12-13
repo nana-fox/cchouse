@@ -1121,11 +1121,16 @@ final class UXSnapshotTests: XCTestCase {
     func testPreferencesFitSheetLimit() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(), runtimeUpdate: true)
         defer { dispose(model, root) }
-        let states: [(String, CLIInstaller.Status, UpdateChecker.State?)] = [
-            ("cli-hint", .installed(CLIInstaller.userLink), nil),
-            ("not-installed", .notInstalled, nil),
-            ("stale", .stale(CLIInstaller.userLink), .available(version: "9.9.9", page: UpdateChecker.releasesPageURL)),
-            ("rate-limited", .notInstalled, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60)),
+        let states: [(String, CLIInstaller.Status, AppUpdatePresentation?)] = [
+            ("cli-hint", .installed(CLIInstaller.userLink), .availableDefault),
+            ("not-installed", .notInstalled, .availableDefault),
+            ("reminder", .stale(CLIInstaller.userLink),
+             AppUpdatePresentation(availability: .available, canCheckForUpdates: true,
+                                   automaticallyChecksForUpdates: true, automaticallyDownloadsUpdates: true,
+                                   pendingReminderVersion: "0.1.32")),
+            ("dev-unavailable", .notInstalled,
+             AppUpdatePresentation(availability: .unavailable(.devBuild), canCheckForUpdates: false,
+                                   automaticallyChecksForUpdates: false, automaticallyDownloadsUpdates: false)),
         ]
         for (name, cli, update) in states {
             let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache, previewUpdate: update,
@@ -1532,14 +1537,21 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
-    func testRenderPreferencesUpdateRateLimited() throws {
+    func testRenderPreferencesUpdateReminder() throws {
         let (model, root) = try makeModel(readyBase: true)
         defer { dispose(model, root) }
+        let reminder = AppUpdatePresentation(
+            availability: .available,
+            canCheckForUpdates: true,
+            automaticallyChecksForUpdates: true,
+            automaticallyDownloadsUpdates: false,
+            pendingReminderVersion: "0.1.32"
+        )
         let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
-                                     previewUpdate: .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60),
+                                     previewUpdate: reminder,
                                      previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture)
-        try shot("preferences-update-rate-limited", sheet, model: model)
-        try shot("preferences-update-rate-limited-dark", sheet, model: model, dark: true)
+        try shot("preferences-update-reminder", sheet, model: model)
+        try shot("preferences-update-reminder-dark", sheet, model: model, dark: true)
     }
 
     func testRenderAccountMenuCopyCommand() throws {
@@ -1641,9 +1653,11 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(workspace, workspaceRoot) }
         let account = try XCTUnwrap(workspace.selected)
         try shot("preferences", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+                                                 previewUpdate: .availableDefault,
                                                  previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture),
                  model: workspace)
         try shot("preferences-cli-hint", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+                                                          previewUpdate: .availableDefault,
                                                           previewCLIStatus: .installed(CLIInstaller.userLink),
                                                           previewUsage: Self.usageFixture),
                  model: workspace)
@@ -2987,6 +3001,7 @@ final class UXSnapshotTests: XCTestCase {
         for dark in [false, true] {
             if dark { model.setTerminalCustomColors(low) }
             let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
+                                         previewUpdate: .availableDefault,
                                          previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture)
             XCTAssertLessThanOrEqual(fitting(sheet, model: model).height, Self.sheetLimit)
             try shot("preferences-appearance-custom" + (dark ? "-dark" : ""), sheet, model: model, dark: dark)

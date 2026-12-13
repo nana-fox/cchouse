@@ -434,8 +434,13 @@ private struct ExtensionsSheetRow: View {
             EmptyView()
         case .updateRequired:
             Button(row.actionTitle) {
-                model.sheet = .preferences
-                model.maintenance.checkForUpdates()
+                if model.updater.availability.isAvailable {
+                    model.sheet = nil
+                    model.checkForAppUpdates()
+                } else {
+                    model.sheet = .preferences
+                    model.checkForAppUpdates()
+                }
             }.buttonStyle(.cc)
         case .installing, .removing, .updating:
             Text(row.actionTitle)

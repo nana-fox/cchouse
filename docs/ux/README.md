@@ -131,7 +131,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 
 ### 检查 App 更新
 
-偏好设置中 App 自身一行标题为「cchouse」，两行均使用「检查更新」。检查只向官方发布页发一次 HEAD 并跟随重定向读出最新正式版，不调用 GitHub REST API。遇到 GitHub 限流时，可点「前往下载页」或「重试」。响应带有效等待时间时，副标题显示大致等待时长。[检查更新状态矩阵](matrix/preferences-update.md)
+偏好设置中 App 自身一行标题为「cchouse」，提供「检查更新」按钮与两项从属复选框：「自动检查更新」和「自动下载，退出时安装」（后者随前者关闭而禁用）。定时检查由 Sparkle 2 按天向签名 feed 检查；发现新版本且 App 不在前台时采用温和提醒（菜单栏菜单底部临时增加「有新版本 X.Y.Z…」，偏好设置行显示「有新版本 X.Y.Z」与「查看更新」），不抢焦点、不跳 Dock、主窗口不加横幅。菜单栏「cchouse → 检查更新…」直接唤起更新器，不再先打开偏好设置。非生产或隔离环境（开发版、`CCH_BACKGROUND=1`、非默认 `CCHOUSE_HOME`、`CCH_UI_PREVIEW=1`、只读卷或 App Translocation）禁启更新器并置灰控件，副标题写明原因。[检查更新状态矩阵](matrix/preferences-update.md)
 
 磁盘占用仅显示总量。未启用 cch 时说明可在 Mac 终端启动账号里的 Claude Code。启用后路径以 `~/` 显示，复制成功后按钮短暂显示「已复制」。[CLI 路径提示快照](shots/preferences-cli-hint.png)
 

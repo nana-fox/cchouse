@@ -98,31 +98,28 @@ final class V014UITests: XCTestCase {
         XCTAssertTrue(message.contains("请重新安装 cchouse"))
     }
 
-    // MARK: #9 GitHub rate limit
+    // MARK: #9 In-app updater row (Sparkle 2)
 
-    func testSourceLintRateLimitedUpdateRowOffersRetryAndReleasePage() throws {
-        let page = URL(string: "https://github.com/nana-fox/cchouse/releases")!
-        XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"), "暂时无法检查更新，请稍后重试")
-        XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前版本 0.1.4")
-        XCTAssertEqual(PreferencesSheet.updateSubtitle(.upToDate("0.1.4"), current: "0.1.4"), "0.1.4 · 已是最新")
+    func testSourceLintUpdateRowWiresButtonsAndAutomaticToggles() throws {
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(.availableDefault, current: "0.1.30"),
+                       "当前版本 0.1.30 · 每天自动检查")
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(
+            AppUpdatePresentation(availability: .available, canCheckForUpdates: true,
+                                  automaticallyChecksForUpdates: true, automaticallyDownloadsUpdates: false,
+                                  pendingReminderVersion: "0.1.32"),
+            current: "0.1.30"), "有新版本 0.1.32")
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(
+            AppUpdatePresentation(availability: .unavailable(.devBuild), canCheckForUpdates: false,
+                                  automaticallyChecksForUpdates: false, automaticallyDownloadsUpdates: false),
+            current: "0.1.30-dev"), "当前版本 0.1.30-dev · 开发版不检查更新")
         let src = try source("UI/PreferencesSheet.swift")
         let row = try XCTUnwrap(src.components(separatedBy: "private var updateRow").last?
             .components(separatedBy: "private var usageRow").first)
-        let limited = try XCTUnwrap(row.components(separatedBy: "case .rateLimited(let page, _):").dropFirst().first?
-            .components(separatedBy: "case .failed").first)
-        XCTAssertTrue(limited.contains("Button(\"前往下载页\") { model.maintenance.openReleasePage(page) }"))
-        XCTAssertTrue(limited.contains("Button(\"重试\") { model.maintenance.checkForUpdates() }"))
-    }
-
-    func testRateLimitedUpdateSubtitleUsesServerWaitTime() throws {
-        for (seconds, subtitle) in [("42", "请求过于频繁，请约 42 秒后再试"),
-                                    ("60", "请求过于频繁，请约 1 分钟后再试"),
-                                    ("61", "请求过于频繁，请约 2 分钟后再试")] {
-            let response = try XCTUnwrap(HTTPURLResponse(url: UpdateChecker.releasesPageURL, statusCode: 429,
-                                                        httpVersion: "HTTP/1.1", headerFields: ["Retry-After": seconds]))
-            let state = UpdateChecker.evaluateResponse(response, error: nil, current: "0.1.4")
-            XCTAssertEqual(PreferencesSheet.updateSubtitle(state, current: "0.1.4"), subtitle)
-        }
+        XCTAssertTrue(row.contains("Button(\"查看更新\") { model.updater.openPendingReminder() }"))
+        XCTAssertTrue(row.contains("Button(\"检查更新\") { model.updater.checkForUpdates() }"))
+        XCTAssertTrue(row.contains("Toggle(Self.autoCheckTitle, isOn: autoCheckBinding)"))
+        XCTAssertTrue(row.contains("Toggle(Self.autoDownloadTitle, isOn: autoDownloadBinding)"))
+        XCTAssertTrue(row.contains(".disabled(!state.autoDownloadEnabled)"))
     }
 
     // MARK: #10 sidebar accounts in the accessibility tree
