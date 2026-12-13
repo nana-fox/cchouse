@@ -1560,6 +1560,64 @@ final class AccountStore {
         return (try? requirePrivateDirectory(directory, allowGroupAndOther: true)) != nil
     }
 
+    enum PluginSettingsDiagnosis: Equatable {
+        case readable
+        case permissionDenied
+        /// Damaged, and a remaining credential may belong to another instance. Nothing may change.
+        case unprovable
+        case repairable(PluginSettingsRepair)
+    }
+
+    /// The exact damaged bytes a person confirmed, and the instance the repaired file will name.
+    struct PluginSettingsRepair: Equatable {
+        let account: AccountID
+        let damaged: Data
+        let instance: UUID?
+    }
+
+    func diagnosePluginSettings(_ id: AccountID) -> PluginSettingsDiagnosis {
+        accountLock.withLock { pluginSettingsDiagnosis(id) }
+    }
+
+    /// A damaged file belongs to this account only when every credential under this ID is readable
+    /// and names either the file's claimed instance or the instance of an outstanding deletion of
+    /// a same-named account. The replacement keeps that claim, so each deletion sweeps only its own.
+    private func pluginSettingsDiagnosis(_ id: AccountID) -> PluginSettingsDiagnosis {
+        switch AccountPluginSettings.inspect(id, in: paths) {
+        case .missing, .available: return .readable
+        case .permissionDenied: return .permissionDenied
+        case .corrupt(nil): return .unprovable
+        case .corrupt(let damaged?):
+            guard let aliases = try? accountAliases(), aliases[id] == nil, !legacyPending(id), !transactionPending(id),
+                  let records = try? deletionRecords(),
+                  let found = try? PluginSecrets(paths: paths).instances(id) else { return .unprovable }
+            let deleting = Set(records.filter { $0.account == id }.compactMap(\.artifacts.pluginInstance))
+            let claimed = AccountPluginSettings.claimedInstance(in: damaged)
+            if let claimed, deleting.contains(claimed) { return .unprovable }
+            guard found.subtracting(deleting).isSubset(of: claimed.map { [$0] } ?? []) else { return .unprovable }
+            return .repairable(.init(account: id, damaged: damaged, instance: claimed))
+        }
+    }
+
+    /// Runs only for the diagnosis a person confirmed. The damaged bytes stay beside the new file,
+    /// every extension is disabled, and no credential, port or host setting is touched.
+    func repairPluginSettings(_ repair: PluginSettingsRepair, owner: AccountTxn.Permit? = nil,
+                              libraryLease: PluginArtifactStore.LibraryLease? = nil) throws {
+        try ensureLayout()
+        let lease = try libraryLease ?? PluginArtifactStore(paths: paths).tryLibraryLock()
+        defer { withExtendedLifetime(lease) {} }
+        try accountLock.withLock {
+            let id = repair.account
+            try requireOwner(id, owner)
+            guard pluginSettingsDiagnosis(id) == .repairable(repair) else { throw PluginSettingsFault.changed }
+            try AccountPluginSettings.preserveDamaged(repair.damaged, account: id, in: paths)
+            diskCheckpoint("pluginSettings.preserved")
+            try requireWritesOpen()
+            try AccountPluginSettings(accountInstanceUUID: repair.instance ?? UUID()).write(id, in: paths)
+            diskCheckpoint("pluginSettings.repaired")
+        }
+    }
+
     func delete(_ id: AccountID, owner: AccountTxn.Permit? = nil, libraryLease: PluginArtifactStore.LibraryLease? = nil) throws {
         try ensureLayout()
         let lease = try libraryLease ?? PluginArtifactStore(paths: paths).tryLibraryLock()
@@ -1572,7 +1630,13 @@ final class AccountStore {
             switch AccountPluginSettings.read(id, in: paths) {
             case .available(let config): pluginInstance = config.accountInstanceUUID
             case .missing: pluginInstance = nil
-            case .unreadable: throw PluginControlError.settingsUnreadable
+            case .unreadable:
+                // Never delete as if the file were missing: its credentials would lose their owner.
+                switch pluginSettingsDiagnosis(id) {
+                case .permissionDenied: throw PluginSettingsFault.permissionDenied
+                case .repairable: throw PluginSettingsFault.repairRequired
+                case .unprovable, .readable: throw PluginSettingsFault.unprovable
+                }
             }
             let credential = try secrets.credentialID(id, assigningIfMissing: true)
             if credential != nil { diskCheckpoint("delete.credentialIdentity") }

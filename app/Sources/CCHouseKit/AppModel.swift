@@ -40,6 +40,7 @@ final class AppModel: ObservableObject {
         case activeTerminal(AccountRuntime, ActiveTerminalAction, vm: UUID)
         case reset(AccountRuntime)
         case delete(AccountRuntime)
+        case repairPluginSettings(AccountRuntime, AccountStore.PluginSettingsRepair)
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
         case error(String)
         case recoveryError(String)
@@ -50,6 +51,7 @@ final class AppModel: ObservableObject {
             case .activeTerminal(let r, let action, let vm): return "\(action)-\(r.id)-\(vm)"
             case .reset(let r): return "reset-\(r.id)"
             case .delete(let r): return "delete-\(r.id)"
+            case .repairPluginSettings(let r, _): return "repair-plugin-settings-\(r.id)"
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
             case .error(let m): return "error-\(m)"
             case .recoveryError: return "recovery-error"
@@ -1514,14 +1516,26 @@ final class AppModel: ObservableObject {
         store.saveState(global)
     }
 
-    func delete(_ rt: AccountRuntime) {
+    /// A damaged extension settings file is repaired only after its own confirmation; anything
+    /// that cannot be attributed to this account is left in place with recovery guidance.
+    func delete(_ rt: AccountRuntime, repairing repair: AccountStore.PluginSettingsRepair? = nil) {
         guard lifecycleAllowed(rt) else { return }
         let lease: PluginArtifactStore.LibraryLease
         do {
             try store.ensureLayout()
             lease = try PluginArtifactStore(paths: store.paths).tryLibraryLock()
-            if AccountPluginSettings.read(rt.id, in: store.paths) == .unreadable {
-                throw PluginControlError.settingsUnreadable
+            let next: Dialog?
+            switch repair == nil ? store.diagnosePluginSettings(rt.id) : .readable {
+            case .readable: next = nil
+            case .repairable(let plan): next = .repairPluginSettings(rt, plan)
+            case .permissionDenied: next = .recoveryError(PluginSettingsFault.permissionDenied.deleteFailure)
+            case .unprovable: next = .recoveryError(PluginSettingsFault.unprovable.deleteFailure)
+            }
+            if let next {
+                if case .recoveryError = next { recoveryAccountIDs = [rt.id] }
+                // Called from the delete alert's action: present after that alert has been dismissed.
+                DispatchQueue.main.async { [weak self] in self?.dialog = next }
+                return
             }
         } catch {
             dialog = .error("删除失败：\(PluginManager.errorMessage(error))")
@@ -1533,6 +1547,7 @@ final class AppModel: ObservableObject {
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
             var cleanupError: AccountStore.StoreError?
+            if let repair { try self.store.repairPluginSettings(repair, owner: owner, libraryLease: lease) }
             do { try self.store.delete(rt.id, owner: owner, libraryLease: lease) }
             catch let error as AccountStore.StoreError {
                 guard case .deleteCleanup = error else { throw error }

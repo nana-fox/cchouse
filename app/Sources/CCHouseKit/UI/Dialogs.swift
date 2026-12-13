@@ -38,13 +38,16 @@ struct DialogsModifier: ViewModifier {
             case .delete(let rt):
                 Button("取消", role: .cancel) {}
                 Button("删除", role: .destructive) { model.delete(rt) }
+            case .repairPluginSettings(let rt, let repair):
+                Button("取消", role: .cancel) {}
+                Button(Self.repairPluginSettingsAction, role: .destructive) { model.delete(rt, repairing: repair) }
             case .folderWarning(let rt, let snap, _, let alias):
                 Button("取消", role: .cancel) {}
                 Button("仍然添加", role: .destructive) { model.addFolder(snap, to: rt, sensitiveAck: true, alias: alias) }
             case .error:
                 Button("好", role: .cancel) {}
             case .recoveryError:
-                Button("在访达中显示") { model.revealRecoveryAccounts() }
+                Button(Self.revealAction) { model.revealRecoveryAccounts() }
                 Button("好", role: .cancel) {}
             case .desktopOpen(let prompt):
                 Button("取消", role: .cancel) {}
@@ -64,6 +67,7 @@ struct DialogsModifier: ViewModifier {
             case .activeTerminal: Text(Self.activeTerminalMessage)
             case .reset: Text(Self.resetMessage)
             case .delete: Text(Self.deleteMessage)
+            case .repairPluginSettings: Text(Self.repairPluginSettingsMessage)
             case .folderWarning(_, _, let w, _): Text(w.message)
             case .error(let m), .recoveryError(let m): Text(m)
             case .desktopOpen(let prompt):
@@ -80,17 +84,23 @@ struct DialogsModifier: ViewModifier {
     static let resetMessage = "将清空账号内文件和登录状态，保留网络配置和项目文件夹授权。" + DesktopAppUX.backupExclusions
     static let resetBackupAction = "先导出备份…"
     static let deleteMessage = "此账号及其中的文件将永久删除，不可恢复。Mac 上已授权的项目文件夹会保留。" + DesktopAppUX.backupExclusions
+    static let repairPluginSettingsAction = "修复并删除"
+    static let repairPluginSettingsMessage = "此账号的扩展设置文件（plugins.json）已损坏，经核对属于此账号。"
+        + "修复会停用此账号的全部扩展，随后删除此账号及其中的文件。只清理此账号的扩展凭据，其他账号不受影响。"
     /// Generic error alert: the message names the operation (e.g. 「重启失败：…」).
     static let errorTitle = "操作失败"
+    static let recoveryTitle = "需要恢复账号"
+    static let revealAction = "在访达中显示"
 
     private var title: String {
         switch model.dialog {
         case .activeTerminal(let rt, let action, _)?: return Self.confirmationTitle(action.rawValue, rt.config.displayName)
         case .reset(let rt)?: return Self.confirmationTitle("重置", rt.config.displayName)
         case .delete(let rt)?: return Self.confirmationTitle("删除", rt.config.displayName)
+        case .repairPluginSettings(let rt, _)?: return Self.confirmationTitle("修复扩展设置并删除", rt.config.displayName)
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return Self.errorTitle
-        case .recoveryError?: return "需要恢复账号"
+        case .recoveryError?: return Self.recoveryTitle
         case .desktopOpen(let prompt)?: return prompt.title
         case nil: return ""
         }
