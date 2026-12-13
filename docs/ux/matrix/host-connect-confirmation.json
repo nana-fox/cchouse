@@ -1,19 +1,6 @@
 [
   {
-    "id" : "connection-only",
-    "spec" : {
-      "accountLabel" : "账号 工作账号",
-      "cancelTitle" : "取消",
-      "confirmTitle" : "备份并接入",
-      "currentAddress" : "http:\/\/127.0.0.1:3425",
-      "currentConnectionLabel" : "当前连接",
-      "message" : "新会话将使用账号「工作账号」的 Hello HTTP。原设置会自动备份，断开后恢复。",
-      "pluginName" : "Hello HTTP",
-      "title" : "本机 Claude Code 接入 Hello HTTP？"
-    }
-  },
-  {
-    "id" : "with-model-settings",
+    "id" : "connection",
     "spec" : {
       "accountLabel" : "账号 工作账号",
       "cancelTitle" : "取消",

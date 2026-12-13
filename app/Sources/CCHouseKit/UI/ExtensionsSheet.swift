@@ -387,7 +387,6 @@ private struct ExtensionsSheetRow: View {
     @EnvironmentObject private var model: AppModel
     var row: ExtensionsSheetSpec.Row
     var artifact: PluginLibrary.Entry?
-    @State private var refusal: String?
     var install: () -> Void
     var remove: () -> Void
     var update: () -> Void
@@ -405,7 +404,7 @@ private struct ExtensionsSheetRow: View {
                         Text(badge).font(.cc(.caption)).foregroundStyle(Palette.ink3).fixedSize()
                     }
                 }
-                Text(row.action == .updateBase ? refusal ?? row.detail : row.detail)
+                Text(row.detail)
                     .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                     .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -423,23 +422,19 @@ private struct ExtensionsSheetRow: View {
         case .remove, .resumeRemoval:
             Button(row.actionTitle, action: remove).buttonStyle(.cc)
         case .update:
-            HStack(spacing: 8) {
-                if let title = row.secondaryActionTitle { Button(title, action: remove).buttonStyle(.ccLinkQuiet) }
-                Button(row.actionTitle, action: update).buttonStyle(.cc)
+            Menu("操作") {
+                Button(row.actionTitle, action: update)
+                if let title = row.secondaryActionTitle { Button(title, action: remove) }
             }
+            .fixedSize()
+            .accessibilityLabel("\(row.name) 操作")
         case .unsupported:
-            Button(row.actionTitle, action: install).buttonStyle(.cc).disabled(true).help(row.detail)
+            EmptyView()
         case .updateRequired:
             Button(row.actionTitle) {
                 model.sheet = .preferences
                 model.maintenance.checkForUpdates()
             }.buttonStyle(.cc)
-        case .updateBase:
-            Button(row.actionTitle) { model.updateBase() }.buttonStyle(.cc)
-                .disabled(refusal != nil)
-                .onAppear { refusal = model.baseUpdateBlock }
-                .onReceive(model.anyChange) { refusal = model.baseUpdateBlock }
-                .onChange(of: model.baseUpdateBlock) { refusal = model.baseUpdateBlock }
         case .installing, .removing, .updating:
             Text(row.actionTitle)
                 .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)

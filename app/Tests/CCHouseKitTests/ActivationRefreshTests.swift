@@ -6,8 +6,8 @@ import XCTest
 
 @MainActor
 final class ActivationRefreshTests: XCTestCase {
-    private let configured = "账号已关机，暂不可用"
-    private let changed = "本机设置已更改"
+    private let configured = "暂不可用"
+    private let changed = "需要处理"
 
     func testLastRefreshBeforeWindowAttachmentNeedsNoFurtherSignal() throws {
         try withCard(attachImmediately: false) { view, _ in

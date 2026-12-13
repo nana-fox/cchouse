@@ -33,7 +33,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     }
 
     struct IndexItem: Equatable {
-        enum Block { case updateRequired, updateBase, unsupported }
+        enum Block: Equatable { case updateRequired, unsupported(String) }
 
         let id: String
         let name: String
@@ -63,7 +63,6 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         case update
         case updating(String)
         case updateRequired
-        case updateBase
         case unsupported
     }
 
@@ -97,12 +96,11 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             case .update: return "更新"
             case .updating(let progress): return "正在更新 \(progress)"
             case .updateRequired: return "检查更新"
-            case .updateBase: return "更新运行环境"
-            case .unsupported: return "安装"
+            case .unsupported: return ""
             }
         }
 
-        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update || action == .updateRequired || action == .updateBase }
+        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update || action == .updateRequired }
         var secondaryActionTitle: String? { action == .update ? "移除" : nil }
     }
 
@@ -164,8 +162,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
                     let (action, subtitle): (Action, String) = switch entry.block {
                     case nil: (.install, detail(entry.version, entry.description))
                     case .updateRequired: (.updateRequired, updateRequired)
-                    case .updateBase: (.updateBase, "更新后可在新账号中安装")
-                    case .unsupported: (.unsupported, DesktopAppUX.unsupported)
+                    case .unsupported(let reason): (.unsupported, reason)
                     }
                     rows.append(Row(id: entry.id, name: entry.name, detail: subtitle, badge: nil, action: action))
                 }
@@ -296,21 +293,8 @@ struct PluginRowSpec: Encodable, Equatable {
         static func status(_ ownership: HostOwnership, _ runtime: PluginRuntimeAvailability) -> String? {
             switch ownership {
             case .unconfigured: return nil
-            case .partial: return "本机设置只改了一部分"
-            case .drifted, .missing: return "本机设置已更改"
-            case .unknown: return "无法确认接入状态"
-            case .restorePending: return "原设置未恢复"
-            case .verified:
-                return switch runtime {
-                case .stopped: "账号已关机，暂不可用"
-                case .starting: "正在启动，暂不可用"
-                case .stopping: "正在停止，暂不可用"
-                case .paused: "已暂停，暂不可用"
-                case .failed: "启动失败，暂不可用"
-                case .portInUse: "端口被占用，暂不可用"
-                case .unavailable: "暂不可用"
-                case .forwarding: "已接入"
-                }
+            case .partial, .drifted, .missing, .unknown, .restorePending: return "需要处理"
+            case .verified: return runtime == .forwarding ? "已接入" : "暂不可用"
             }
         }
 
@@ -348,8 +332,8 @@ struct PluginRowSpec: Encodable, Equatable {
             let checkbox: HostCheckbox?
             let status = f.ownership.flatMap { HostCheckbox.status($0, f.runtimeAvailability) }
             if f.ownership == nil {
-                let checking = "正在检查接入状态…"
-                checkbox = f.hostEligible ? .init(isOn: false, disabledReason: checking, status: checking) : nil
+                let checking = "暂不可用"
+                checkbox = on && f.hostEligible ? .init(isOn: false, disabledReason: checking, status: checking) : nil
             } else if f.ownership == .verified {
                 checkbox = .init(isOn: true, status: status)
             } else if let status, f.hasRestoreRecord || f.hostEligible {
@@ -360,11 +344,10 @@ struct PluginRowSpec: Encodable, Equatable {
                 default: f.hasRestoreRecord ? .disconnect : .retry
                 }
                 checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery)
-            } else if !f.hostEligible {
+            } else if !f.hostEligible || !on {
                 checkbox = nil
-            } else if !enabled || !on {
-                let reason = enabled ? "先启动 \(name)" : (help ?? text)
-                checkbox = .init(isOn: false, disabledReason: reason, status: enabled ? "开启扩展后可接入" : nil)
+            } else if !enabled {
+                checkbox = .init(isOn: false, disabledReason: help ?? text, status: "暂不可用")
             } else {
                 checkbox = .init(isOn: false, otherAccountLabel: f.otherActiveAccount.map { "已接入「\($0)」" })
             }
@@ -393,7 +376,9 @@ struct PluginRowSpec: Encodable, Equatable {
             return row(13, "这个账号建得较早，暂时用不了扩展", on: true, enabled: false)
         case .paused: return row(14, AccountPhase.pausedDisconnected.label, on: true, enabled: true)
         case .portInUse: return row(16, "端口被占用", red: true, on: true, enabled: true)
-        case .failed: return row(17, failureHelp(f.failureCode), red: true, on: true, enabled: true, remedy: .retry)
+        case .failed:
+            return row(17, failureHelp(f.failureCode), red: true, on: true, enabled: true,
+                       remedy: f.failureCode == "artifact_mismatch" || f.failureCode == "missing_credential" ? nil : .retry)
         case .unavailable: return row(18, "暂不可用", on: true, enabled: true)
         case .running:
             guard let port = f.port else { return row(20, "正在启动…", on: true, enabled: true) }
