@@ -71,7 +71,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         }
         if let operation = f.operation { return row(operation) }
         if f.restartRequired { return row("重启账号后可用", remedy: .restart) }
-        if f.memoryRequired { return row("需要「标准」档") }
+        if f.memoryRequired { return row("账号内存不足") }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }
         if let environment = f.environment { return row(environment, remedy: environment == DesktopAppUX.legacy ? nil : .restart) }
         if let waiting = f.waiting { return row(waiting) }
@@ -111,6 +111,7 @@ enum DesktopAppUX {
     static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和账号内的其他文件，请先另存。"
     static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
     static let permissionNote = "应用可访问此账号环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
+    static let restartForMemoryNote = "需要重启此账号以增加内存，请先保存工作。"
 
     static func exportRefusal(runningVM: Bool, installed: Bool, active: Bool, canExit: Bool, hasControl: Bool,
                               stopUnverified: Bool) -> String? {

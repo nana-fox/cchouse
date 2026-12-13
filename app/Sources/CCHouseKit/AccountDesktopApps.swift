@@ -12,6 +12,7 @@ final class AccountDesktopApps {
         let registration: DesktopAppRegistration?
         let share: DesktopArtifactStore.ShareRoot?
         let metadata: DesktopAppMetadataShare?
+        let cpus: Int
         let memoryMiB: UInt64
     }
 
@@ -124,10 +125,11 @@ final class AccountDesktopApps {
     }
 
     func beginVM(_ vm: UUID, disk: DesktopDiskIdentity?, registration: DesktopAppRegistration?,
-                 share: DesktopArtifactStore.ShareRoot?, metadata: DesktopAppMetadataShare?, memoryMiB: UInt64) {
+                 share: DesktopArtifactStore.ShareRoot?, metadata: DesktopAppMetadataShare?,
+                 cpus: Int = VMResourcePlan.desktopCPUs, memoryMiB: UInt64) {
         disconnected()
         binding = Binding(vm: vm, disk: disk, registration: registration, share: share,
-                          metadata: metadata, memoryMiB: memoryMiB)
+                          metadata: metadata, cpus: cpus, memoryMiB: memoryMiB)
         publish()
     }
 
@@ -362,7 +364,8 @@ final class AccountDesktopApps {
 
     private var deviceAdmission: DesktopAppProjection.Admission {
         guard let runtime, let binding, binding.vm == runtime.readyVM else { return .unavailable }
-        guard runtime.config.memoryMiB >= 6144, binding.memoryMiB >= 6144 else { return .memoryRequired }
+        guard binding.memoryMiB >= UInt64(VMResourcePlan.desktopMemoryMiB),
+              binding.cpus >= VMResourcePlan.desktopCPUs else { return .memoryRequired }
         guard canUseNetwork else { return .offline }
         guard let share = binding.share, share.isStillInPlace(in: runtime.paths),
               binding.metadata?.isStillInPlace() == true else { return .restartRequired }

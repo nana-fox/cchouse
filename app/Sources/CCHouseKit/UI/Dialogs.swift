@@ -53,6 +53,8 @@ struct DialogsModifier: ViewModifier {
                         Button("打开当前版本") { model.acceptDesktopOpen(prompt, install: false) }
                     }
                     Button("更新并打开") { model.acceptDesktopOpen(prompt, install: true) }
+                } else if prompt.needsRestartForMemory {
+                    Button("重启并继续") { model.acceptDesktopOpen(prompt, install: true) }
                 } else {
                     Button("打开") { model.acceptDesktopOpen(prompt, install: true) }
                 }

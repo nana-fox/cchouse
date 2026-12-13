@@ -43,6 +43,16 @@ final class DesktopAppCatalog: ObservableObject {
         library = try? artifacts.library()
     }
 
+    #if DEBUG
+    func setIndexForTesting(_ verified: DesktopAppIndex, library: DesktopAppLibrary? = nil) {
+        index = verified
+        indexReadError = nil
+        if let library { self.library = library }
+        if revocations == nil { revocations = verified.revoked }
+        lastVerifiedRevocations = verified.revoked
+    }
+    #endif
+
     func refresh() async throws -> DesktopAppIndex {
         if let refreshTask { return try await refreshTask.value }
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
