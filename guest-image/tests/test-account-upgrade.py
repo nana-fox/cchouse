@@ -1,13 +1,212 @@
 import hashlib
 import json
 import runpy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-upgrade = runpy.run_path(str(Path(__file__).resolve().parents[1] / "cchbin/cch-upgrade"))
+GUEST_IMAGE = Path(__file__).resolve().parents[1]
+upgrade = runpy.run_path(str(GUEST_IMAGE / "cchbin/cch-upgrade"))
+
+# Exact shipped bytes verified via `git show <ref>:guest-image/files/<name>`.
+LEGACY_GUESTD_V019 = (
+    b"[Unit]\n"
+    b"Description=cchouse guest daemon (vsock 1024 control, 1025 PTY, 1026 SSH)\n"
+    b"Wants=cch-ssh-hostkeys.service\n"
+    b"After=systemd-user-sessions.service cch-ssh-hostkeys.service\n"
+    b"# Development hosts can omit the share. Wait for the mount attempt before choosing the binary.\n"
+    b"WantsMountsFor=/mnt/cchbin\n"
+    b"StartLimitIntervalSec=0\n"
+    b"\n"
+    b"[Service]\n"
+    b"# Root only for drop_caches; GUI commands and PTYs drop to CCH_GUEST_USER.\n"
+    b"Environment=CCH_GUEST_USER=claude CCH_DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority\n"
+    b"ExecStart=/usr/local/bin/cch-guestd-launch\n"
+    b"Restart=always\n"
+    b"RestartSec=1\n"
+    b"\n"
+    b"[Install]\n"
+    b"WantedBy=multi-user.target\n"
+)
+LEGACY_GUESTD_V0116 = (
+    b"[Unit]\n"
+    b"Description=cchouse guest daemon (vsock 1024 control, 1025 PTY, 1026 SSH)\n"
+    b"Wants=cch-ssh-hostkeys.service\n"
+    b"After=systemd-user-sessions.service cch-ssh-hostkeys.service\n"
+    b"# Development hosts can omit the share. Wait for the mount attempt before choosing the binary.\n"
+    b"WantsMountsFor=/mnt/cchbin\n"
+    b"StartLimitIntervalSec=0\n"
+    b"\n"
+    b"[Service]\n"
+    b"# Root only for drop_caches; GUI commands and PTYs drop to CCH_GUEST_USER.\n"
+    b"Environment=CCH_GUEST_USER=claude CCH_DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority\n"
+    b"ExecStart=/usr/local/bin/cch-guestd-launch\n"
+    b"Delegate=yes\n"
+    b"Restart=always\n"
+    b"RestartSec=1\n"
+    b"\n"
+    b"[Install]\n"
+    b"WantedBy=multi-user.target\n"
+)
+# Unreleased commit (Requires=cch-ssh-hostkeys.service) and layout 1/2 unit: must stay rejected.
+UNRELEASED_GUESTD_REQUIRES = (
+    b"[Unit]\n"
+    b"Description=cchouse guest daemon (vsock 1024 control, 1025 PTY, 1026 SSH)\n"
+    b"Requires=cch-ssh-hostkeys.service\n"
+    b"After=systemd-user-sessions.service cch-ssh-hostkeys.service\n"
+    b"# Development hosts can omit the share. Wait for the mount attempt before choosing the binary.\n"
+    b"WantsMountsFor=/mnt/cchbin\n"
+    b"StartLimitIntervalSec=0\n"
+    b"\n"
+    b"[Service]\n"
+    b"# Root only for drop_caches; GUI commands and PTYs drop to CCH_GUEST_USER.\n"
+    b"Environment=CCH_GUEST_USER=claude CCH_DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority\n"
+    b"ExecStart=/usr/local/bin/cch-guestd-launch\n"
+    b"Restart=always\n"
+    b"RestartSec=1\n"
+    b"\n"
+    b"[Install]\n"
+    b"WantedBy=multi-user.target\n"
+)
+LAYOUT12_GUESTD = (
+    b"[Unit]\n"
+    b"Description=cchouse guest daemon (vsock 1024 control, 1025 PTY, 1026 SSH)\n"
+    b"After=systemd-user-sessions.service\n"
+    b"StartLimitIntervalSec=0\n"
+    b"\n"
+    b"[Service]\n"
+    b"# Root only for drop_caches; GUI commands and PTYs drop to CCH_GUEST_USER.\n"
+    b"Environment=CCH_GUEST_USER=claude CCH_DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority\n"
+    b"ExecStart=/usr/local/bin/cch-guestd\n"
+    b"Restart=always\n"
+    b"RestartSec=1\n"
+    b"\n"
+    b"[Install]\n"
+    b"WantedBy=multi-user.target\n"
+)
+LEGACY_SHARED_FILES = {
+    "/usr/local/bin/cch-chromium": (
+        b"#!/bin/sh\n"
+        b"# Keep one maximized Chromium alive (\xe2\x8c\x98W on the last tab exits it). Profile stays on the local ext4 disk.\n"
+        b"while true; do\n"
+        b"  chromium --no-first-run --no-default-browser-check \\\n"
+        b"    --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \\\n"
+        b"    --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync \\\n"
+        b"    --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \\\n"
+        b"    --disable-features=Translate,MediaRouter --lang=zh-CN about:blank\n"
+        b"  sleep 1\n"
+        b"done\n"
+    ),
+    "/home/claude/.config/openbox/rc.xml": (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<openbox_config xmlns="http://openbox.org/3.4/rc">\n'
+        b"  <desktops><number>1</number></desktops>\n"
+        b"  <applications>\n"
+        b'    <application class="*"><decor>no</decor><maximized>yes</maximized></application>\n'
+        b"  </applications>\n"
+        b"</openbox_config>\n"
+    ),
+    "/home/claude/.config/openbox/autostart": (
+        b"# cchouse guest X session (user claude, display :0).\n"
+        b"xset s off -dpms\n"
+        b"# Host \xe2\x8c\x98 arrives as Super: make it Ctrl so \xe2\x8c\x98C/V/L/T/W/R hit Chromium's Ctrl shortcuts.\n"
+        b"setxkbmap -option altwin:ctrl_win\n"
+        b"/usr/local/bin/cch-resize-watch >/tmp/cch-resize.log 2>&1 &\n"
+        b"/usr/local/bin/cch-set-display-scale --serve &\n"
+        b"ime_session=/mnt/cchbin/cch-ime-session\n"
+        b'if [ ! -x "$ime_session" ]; then\n'
+        b"  ime_session=$(command -v cch-ime-session || true)\n"
+        b"fi\n"
+        b'if [ ! -x "$ime_session" ]; then\n'
+        b"  ime_session=/usr/local/bin/cch-ime-session\n"
+        b"fi\n"
+        b'if [ -x "$ime_session" ]; then\n'
+        b'  "$ime_session" /usr/local/bin/cch-chromium >/tmp/cch-chromium.log 2>&1 &\n'
+        b"else\n"
+        b"  /usr/local/bin/cch-chromium >/tmp/cch-chromium.log 2>&1 &\n"
+        b"fi\n"
+    ),
+    "/home/claude/.bash_profile": (
+        b"[ -f ~/.profile ] && . ~/.profile\n"
+        b'if [ -z "$DISPLAY" ] && [ "$(tty)" = /dev/tty1 ]; then exec startx -- -nolisten tcp vt1 >/tmp/x.log 2>&1; fi\n'
+    ),
+    "/home/claude/.xinitrc": b"exec openbox-session\n",
+}
+
+CLAUDE_USER = SimpleNamespace(pw_uid=1000, pw_gid=1000)
+
+
+def remap_managed_state(base):
+    managed_files = upgrade["managed_files"]
+    with patch.dict(managed_files.__globals__, ROOT=GUEST_IMAGE):
+        raw_files = managed_files(CLAUDE_USER)
+    files = {base / path.relative_to("/"): spec for path, spec in raw_files.items()}
+    directories = tuple(base / path.relative_to("/") for path in upgrade["DIRECTORIES"])
+    links = {base / path.relative_to("/"): target for path, target in upgrade["LINKS"].items()}
+    return files, directories, links
+
+
+def populate_rootfs(base, files, directories, links, *, generation):
+    if generation == "v0.1.21":
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o755)
+        for path, (data, mode, _uid, _gid, _legacy) in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(mode)
+        for link, target in links.items():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+        return
+
+    guestd_bytes = {"v0.1.9": LEGACY_GUESTD_V019, "v0.1.16": LEGACY_GUESTD_V0116}[generation]
+    seed = dict(LEGACY_SHARED_FILES)
+    seed["/etc/systemd/system/cch-guestd.service"] = guestd_bytes
+    for rel, content in seed.items():
+        target = base / Path(rel).relative_to("/")
+        mode = files[target][1]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        target.chmod(mode)
+
+
+def emulated_lstat(base):
+    home = base / "home/claude"
+    real_lstat = Path.lstat
+
+    def fake_lstat(path):
+        info = real_lstat(path)
+        uid, gid = (CLAUDE_USER.pw_uid, CLAUDE_USER.pw_gid) if path.is_relative_to(home) else (0, 0)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_nlink=info.st_nlink,
+            st_size=info.st_size,
+            st_uid=uid,
+            st_gid=gid,
+        )
+
+    return fake_lstat
+
+
+def run_update_through_paths(base, files, directories, links):
+    update = upgrade["update"]
+    steps = []
+    with patch.dict(
+        update.__globals__,
+        isolation=lambda: None,
+        step=steps.append,
+        managed_files=lambda _user: files,
+        DIRECTORIES=directories,
+        LINKS=links,
+    ), patch("shutil.disk_usage", return_value=SimpleNamespace(free=2 << 30)), \
+            patch("pwd.getpwnam", return_value=CLAUDE_USER), \
+            patch.object(Path, "lstat", emulated_lstat(base)), \
+            patch("subprocess.run", side_effect=AssertionError("packages should not run")):
+        return update({}), steps
 
 
 class UpgradeTests(unittest.TestCase):
@@ -17,7 +216,7 @@ class UpgradeTests(unittest.TestCase):
             path.write_bytes(b"old")
             path.chmod(0o644)
             info = path.stat()
-            files = {path: (b"new", 0o644, info.st_uid, info.st_gid, hashlib.sha256(b"old").hexdigest())}
+            files = {path: (b"new", 0o644, info.st_uid, info.st_gid, (hashlib.sha256(b"old").hexdigest(),))}
             self.assertEqual(upgrade["pending_files"](files), [path])
             path.write_bytes(b"new")
             self.assertEqual(upgrade["pending_files"](files), [])
@@ -27,6 +226,98 @@ class UpgradeTests(unittest.TestCase):
             path.unlink()
             with self.assertRaises(ValueError):
                 upgrade["pending_files"](files)
+
+    def test_legacy_whitelist_shape_and_exclusions(self):
+        legacy = upgrade["LEGACY"]
+        self.assertEqual(
+            set(legacy),
+            {"cch-chromium", "cch-guestd.service", "openbox-rc.xml", "openbox-autostart", "bash_profile", "xinitrc"},
+        )
+        for name, hashes in legacy.items():
+            self.assertIsInstance(hashes, (tuple, frozenset), name)
+            self.assertGreaterEqual(len(hashes), 1, name)
+        self.assertEqual(
+            set(legacy["cch-guestd.service"]),
+            {
+                hashlib.sha256(LEGACY_GUESTD_V019).hexdigest(),
+                hashlib.sha256(LEGACY_GUESTD_V0116).hexdigest(),
+            },
+        )
+        self.assertEqual(
+            hashlib.sha256(LEGACY_GUESTD_V019).hexdigest(),
+            "e31ee62ed6010d14603746009e42730b7c353d89dbddad39586a28baf937799d",
+        )
+        self.assertEqual(
+            hashlib.sha256(LEGACY_GUESTD_V0116).hexdigest(),
+            "53f7c23f726ee66ae62c426864c376a132e8ecb5bc3bc813794f1adafc65ec94",
+        )
+        self.assertEqual(
+            hashlib.sha256(UNRELEASED_GUESTD_REQUIRES).hexdigest(),
+            "aceba045b079be2567ff329f6ee5a4c6ec4455cdac410e7b15319e881dde6610",
+        )
+        self.assertEqual(
+            hashlib.sha256(LAYOUT12_GUESTD).hexdigest(),
+            "4cd58cb5fd6097111e6a9784769b510728af7c2d410c804349e048bb0609bd11",
+        )
+        self.assertNotIn(hashlib.sha256(UNRELEASED_GUESTD_REQUIRES).hexdigest(), legacy["cch-guestd.service"])
+        self.assertNotIn(hashlib.sha256(LAYOUT12_GUESTD).hexdigest(), legacy["cch-guestd.service"])
+
+    def test_three_generation_rootfs_pass_pending_paths(self):
+        pending_paths = upgrade["pending_paths"]
+        for generation in ("v0.1.9", "v0.1.16", "v0.1.21"):
+            with self.subTest(generation=generation), tempfile.TemporaryDirectory() as root:
+                base = Path(root).resolve()
+                files, directories, links = remap_managed_state(base)
+                populate_rootfs(base, files, directories, links, generation=generation)
+                with patch.dict(pending_paths.__globals__, DIRECTORIES=directories, LINKS=links), \
+                        patch.object(Path, "lstat", emulated_lstat(base)):
+                    result = pending_paths(files)
+                expected = [] if generation == "v0.1.21" else [*files, *directories, *links]
+                self.assertEqual(result, expected)
+
+    def test_unapproved_guestd_and_modified_files_skip_with_exit_78(self):
+        cases = (
+            ("layout-1-2-guestd", "/etc/systemd/system/cch-guestd.service", LAYOUT12_GUESTD),
+            ("unreleased-requires-guestd", "/etc/systemd/system/cch-guestd.service", UNRELEASED_GUESTD_REQUIRES),
+            ("user-edited-guestd", "/etc/systemd/system/cch-guestd.service", LEGACY_GUESTD_V019 + b"# user edit\n"),
+            ("user-edited-bash-profile", "/home/claude/.bash_profile", b"# custom profile\n"),
+        )
+        pending_paths = upgrade["pending_paths"]
+        for label, rel, content in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
+                base = Path(root).resolve()
+                files, directories, links = remap_managed_state(base)
+                populate_rootfs(base, files, directories, links, generation="v0.1.16")
+                (base / Path(rel).relative_to("/")).write_bytes(content)
+                with patch.dict(pending_paths.__globals__, DIRECTORIES=directories, LINKS=links), \
+                        patch.object(Path, "lstat", emulated_lstat(base)):
+                    with self.assertRaises(ValueError):
+                        pending_paths(files)
+                verified, _steps = run_update_through_paths(base, files, directories, links)
+                self.assertFalse(verified)
+
+    def test_missing_legacy_file_skips_with_exit_78(self):
+        pending_paths = upgrade["pending_paths"]
+        legacy_paths = (
+            "/usr/local/bin/cch-chromium",
+            "/etc/systemd/system/cch-guestd.service",
+            "/home/claude/.config/openbox/rc.xml",
+            "/home/claude/.config/openbox/autostart",
+            "/home/claude/.bash_profile",
+            "/home/claude/.xinitrc",
+        )
+        for rel in legacy_paths:
+            with self.subTest(missing=rel), tempfile.TemporaryDirectory() as root:
+                base = Path(root).resolve()
+                files, directories, links = remap_managed_state(base)
+                populate_rootfs(base, files, directories, links, generation="v0.1.9")
+                (base / Path(rel).relative_to("/")).unlink()
+                with patch.dict(pending_paths.__globals__, DIRECTORIES=directories, LINKS=links), \
+                        patch.object(Path, "lstat", emulated_lstat(base)):
+                    with self.assertRaises(ValueError):
+                        pending_paths(files)
+                verified, _steps = run_update_through_paths(base, files, directories, links)
+                self.assertFalse(verified)
 
     def test_modified_file_skips_entire_plan(self):
         with tempfile.TemporaryDirectory() as root:
@@ -82,13 +373,192 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pending({})
 
-    def test_packages_rejects_non_chromium_change(self):
-        with tempfile.TemporaryDirectory() as root:
-            manifest = {"deb_packages": [{"name": "other", "version": "2", "arch": "arm64"}]}
-            (Path(root) / "runtime-manifest.json").write_text(json.dumps(manifest))
-            packages = upgrade["packages"]
-            with patch.dict(packages.__globals__, ROOT=Path(root)), self.assertRaises(ValueError):
-                packages({"installed": dict, "exact": lambda before, key: False})
+    def test_packages_prewrite_drift_and_dirty_audit_exit_78(self):
+        packages = upgrade["packages"]
+
+        def exact(db, key):
+            return db.get((key[0], key[2])) == (key[1], "install ok installed")
+
+        cases = (
+            (
+                "non-chromium-mismatch",
+                {"deb_packages": [{"name": "other", "version": "2", "arch": "arm64"}]},
+                {("other", "arm64"): ("1", "install ok installed")},
+                "",
+            ),
+            (
+                "chromium-unexpected-version",
+                {
+                    "deb_packages": [
+                        {
+                            "name": "chromium",
+                            "version": "156.0.8078.114-2~deb13u1",
+                            "arch": "arm64",
+                            "sha256": "0" * 64,
+                            "size_bytes": 1,
+                        }
+                    ]
+                },
+                {("chromium", "arm64"): ("156.0.8078.113-1~deb13u1", "install ok installed")},
+                "",
+            ),
+            (
+                "chromium-common-unexpected-version",
+                {
+                    "deb_packages": [
+                        {
+                            "name": "chromium-common",
+                            "version": "156.0.8078.114-2~deb13u1",
+                            "arch": "arm64",
+                            "sha256": "0" * 64,
+                            "size_bytes": 1,
+                        }
+                    ]
+                },
+                {("chromium-common", "arm64"): ("156.0.8078.113-1~deb13u1", "install ok installed")},
+                "",
+            ),
+            (
+                "chromium-unexpected-arch",
+                {
+                    "deb_packages": [
+                        {
+                            "name": "chromium",
+                            "version": "156.0.8078.114-2~deb13u1",
+                            "arch": "amd64",
+                            "sha256": "0" * 64,
+                            "size_bytes": 1,
+                        }
+                    ]
+                },
+                {},
+                "",
+            ),
+            (
+                "dirty-dpkg-audit",
+                {"deb_packages": [{"name": "other", "version": "2", "arch": "arm64"}]},
+                {("other", "arm64"): ("2", "install ok installed")},
+                "The following packages are in a mess due to serious problems",
+            ),
+        )
+
+        for label, manifest, before, audit in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
+                (Path(root) / "runtime-manifest.json").write_text(json.dumps(manifest))
+                api = {
+                    "installed": lambda b=before: dict(b),
+                    "exact": exact,
+                    "configure_apt": lambda *_args: self.fail("must not configure apt on pre-write drift"),
+                    "command": lambda *_args, **_kwargs: self.fail("must not run apt on pre-write drift"),
+                }
+                with patch.dict(
+                    packages.__globals__,
+                    ROOT=Path(root),
+                    step=lambda _: None,
+                    output=lambda *args, a=audit: a if args == ("dpkg", "--audit") else "",
+                ), self.assertRaises(SystemExit) as caught:
+                    packages(api)
+                self.assertEqual(caught.exception.code, 78)
+
+    def test_packages_post_install_failure_raises_instead_of_exit_78(self):
+        packages = upgrade["packages"]
+
+        def exact(db, key):
+            return db.get((key[0], key[2])) == (key[1], "install ok installed")
+
+        manifest = {
+            "deb_packages": [
+                {
+                    "name": "chromium",
+                    "version": "156.0.8078.114-2~deb13u1",
+                    "arch": "arm64",
+                    "sha256": "a" * 64,
+                    "size_bytes": 4,
+                }
+            ]
+        }
+
+        for mode in ("apt-install-crash", "missing-verified-marker", "post-install-audit-dirty", "post-install-db-drift"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                root_path = Path(root)
+                (root_path / "runtime-manifest.json").write_text(json.dumps(manifest))
+                (root_path / ("a" * 64 + ".deb")).write_bytes(b"deb!")
+                installed_state = {("chromium", "arm64"): ("156.0.8078.114-1~deb13u1", "install ok installed")}
+                audit_calls = []
+
+                def fake_output(*args):
+                    if args == ("dpkg", "--audit"):
+                        audit_calls.append(True)
+                        if len(audit_calls) == 2 and mode == "post-install-audit-dirty":
+                            return "broken package after install"
+                    return ""
+
+                def fake_configure_apt(work, _has_packages):
+                    (work / "apt.conf").write_text("")
+                    return {}
+
+                def fake_command(args, *, capture=False, env=None):
+                    if "-s" in args:
+                        return SimpleNamespace(stdout=b"Inst chromium\n")
+                    if "-y" in args:
+                        if mode == "apt-install-crash":
+                            raise subprocess.CalledProcessError(100, args)
+                        if mode != "missing-verified-marker":
+                            (Path(env["CCH_SYSTEM_PLAN"]) / "verified").touch()
+                            if mode != "post-install-db-drift":
+                                installed_state[("chromium", "arm64")] = (
+                                    "156.0.8078.114-2~deb13u1",
+                                    "install ok installed",
+                                )
+                    return SimpleNamespace(stdout=b"")
+
+                api = {
+                    "installed": lambda: dict(installed_state),
+                    "exact": exact,
+                    "configure_apt": fake_configure_apt,
+                    "make_repository": lambda *_args: None,
+                    "identity": lambda item: (item["name"], item["version"], item["architecture"]),
+                    "verify_plan": lambda *_args: None,
+                    "command": fake_command,
+                }
+                expected_exc = subprocess.CalledProcessError if mode == "apt-install-crash" else ValueError
+                with patch.dict(
+                    packages.__globals__,
+                    ROOT=root_path,
+                    step=lambda _: None,
+                    output=fake_output,
+                ), self.assertRaises(expected_exc):
+                    packages(api)
+
+    def test_update_returns_false_on_packages_exit_78_and_raises_on_other_errors(self):
+        update = upgrade["update"]
+        for returncode in (78, 1):
+            with self.subTest(returncode=returncode):
+                steps = []
+
+                def fake_run(args, *, check=False, **_kwargs):
+                    result = subprocess.CompletedProcess(args, returncode)
+                    if check:
+                        result.check_returncode()
+                    return result
+
+                with patch.dict(
+                    update.__globals__,
+                    isolation=lambda: None,
+                    step=steps.append,
+                    managed_files=lambda _user: {},
+                    pending_paths=lambda _files, _report=None: [],
+                ), patch("shutil.disk_usage", return_value=SimpleNamespace(free=2 << 30)), \
+                        patch("pwd.getpwnam", return_value=CLAUDE_USER), \
+                        patch("subprocess.run", side_effect=fake_run):
+                    if returncode == 78:
+                        self.assertFalse(update({}))
+                        self.assertEqual(steps, ["paths", "packages"])
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError) as caught:
+                            update({})
+                        self.assertEqual(caught.exception.returncode, 1)
+                        self.assertEqual(steps, ["paths", "packages"])
 
     def test_guest_space_reports_rounded_shortfall_before_writes(self):
         update = upgrade["update"]
