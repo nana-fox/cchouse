@@ -74,7 +74,8 @@ struct AccountUpgrade: Sendable {
     }
 
     var supported: Bool {
-        manifest.manifestVersion == "13.20261211.1" && packages.count == 2
+        // Both recipes use the same desktop delta. Existing accounts keep their initrd.
+        ["13.20261211.1", "13.20261213.1"].contains(manifest.manifestVersion) && packages.count == 2
             && Set(packages.map(\.name)) == ["chromium", "chromium-common"]
             && packages.allSatisfy { $0.arch == "arm64" }
     }
