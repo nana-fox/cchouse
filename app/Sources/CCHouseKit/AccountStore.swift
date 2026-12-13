@@ -49,7 +49,7 @@ final class AccountStore {
                 return "账号目录 \(name) 与 \(id) 的归属有冲突。请在访达中保留原件，确认后仅保留正确的 \(id) 目录。"
             case .illegalTransition: return "当前网络模式只允许切换到独立代理"
             case .missingNode: return "使用独立代理前须绑定网络"
-            case .baseMissing: return "未找到运行环境，请先在 cchouse 中获取运行环境（首页或偏好设置 → 运行环境）"
+            case .baseMissing: return "未找到运行环境，请先在 cchouse 中完成首次准备"
             case .exists(let id): return "账号 \(id) 已存在"
             case .transactionPending(let id): return "账号 \(id) 有未完成的事务，暂无法操作"
             case .staleConfig(let id): return "账号 \(id) 配置已更新，请按当前配置重试"

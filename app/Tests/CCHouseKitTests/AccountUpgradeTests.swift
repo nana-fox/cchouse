@@ -1,3 +1,4 @@
+import AppKit
 import CCHCore
 import CryptoKit
 import Virtualization
@@ -713,6 +714,374 @@ final class AccountUpgradeTests: XCTestCase {
         let updated = try String(contentsOf: logFile, encoding: .utf8)
         XCTAssertTrue(updated.contains("CCH-STEP verify") && updated.contains("maintenance interrupted"))
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: logFile.path)[.posixPermissions] as? Int, 0o600)
+    }
+
+    // MARK: - Overview Desktop Row Legacy & Upgrade States (Issue #359 PR-C)
+
+    private struct OverviewRowFixture {
+        let model: AppModel
+        let runtime: AccountRuntime
+        let root: URL
+        let manifest: RuntimeManifest
+        let targetDiskID: String
+
+        @MainActor func dispose() async {
+            model.baseSetup.stop()
+            await model.baseSetup.waitUntilStopped()
+            model.shutdownControl()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private final class HangingDownloader: ComponentDownloaderProtocol, @unchecked Sendable {
+        func prepareSystemComponents(
+            _ manifest: RuntimeManifest,
+            progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
+        ) async throws -> PreparedSystemComponents {
+            try await Task.sleep(for: .seconds(60))
+            throw CancellationError()
+        }
+        func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool { true }
+        func prepareClaudeCode(
+            _ manifest: RuntimeManifest,
+            progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
+        ) async throws -> PreparedClaudeComponent {
+            throw CancellationError()
+        }
+        func garbageCollect(retaining manifest: RuntimeManifest) async throws {}
+    }
+
+    private struct StubProvisioner: LocalProvisionerProtocol {
+        func provision(
+            _ components: PreparedSystemComponents,
+            stagingDir: URL,
+            guestBinDir: URL,
+            progress: @escaping @Sendable (ProvisioningProgress) -> Void
+        ) async throws -> ProvisioningResult {
+            throw CancellationError()
+        }
+    }
+
+    private struct StubGuestBin: GuestBinProviding {
+        let dir: URL
+        func prepareGuestBin() async throws -> URL { dir }
+    }
+
+    private func bundledRuntimeManifest() throws -> RuntimeManifest {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/runtime-manifest.json")
+        return try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: file))
+    }
+
+    @MainActor
+    private func makeOverviewRowFixture(
+        baseManifestVersion: String? = nil,
+        installedBaseDiskID: String? = nil,
+        accountBaseVersion: String? = "13.20261204.1",
+        accountBaseDiskSHA256: String? = String(repeating: "d", count: 64),
+        accountBaseDiskID: String? = nil,
+        accountEffectiveBaseDiskID: String? = nil,
+        network: NetworkMode = .hostDirect,
+        pendingFixedNode: Bool = false,
+        restorePending: Bool = false,
+        revokeDesktopApp: Bool = false
+    ) throws -> OverviewRowFixture {
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-upg-row-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+
+        let manifest = try bundledRuntimeManifest()
+        let baseDiskID = installedBaseDiskID ?? manifest.diskID
+        let baseVer = baseManifestVersion ?? manifest.manifestVersion
+        let hash = SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined()
+        try original.write(to: paths.baseDisk)
+        try original.write(to: paths.baseEFI)
+        try BaseManifest(version: baseVer, diskID: baseDiskID, diskSHA256: hash,
+                         diskSize: UInt64(original.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
+
+        let accountID = id
+        try FileManager.default.createDirectory(at: paths.accountDir(accountID), withIntermediateDirectories: true)
+        try original.write(to: paths.disk(accountID))
+        var config = AccountConfig(
+            id: accountID,
+            displayName: "老账号",
+            macAddress: "02:11:22:33:44:55",
+            cpus: 2,
+            memoryMiB: 3072,
+            network: pendingFixedNode ? .fixedNode : network,
+            proxy: pendingFixedNode ? .pendingBinding(for: accountID) : nil,
+            createdAt: Date(),
+            machineIdB64: "AAAA",
+            baseVersion: accountBaseVersion,
+            baseDiskSHA256: accountBaseDiskSHA256,
+            baseDiskID: accountBaseDiskID
+        )
+        config.effectiveBaseDiskID = accountEffectiveBaseDiskID
+        try FileOps.writeAtomically(config.encoded(), to: paths.configFile(accountID), mode: 0o600)
+        if restorePending {
+            try FileOps.writeAtomically(Data("pending\n".utf8), to: store.restorePendingFile(accountID), mode: 0o600)
+        }
+
+        // Write a signed desktop app index with variant targeting manifest.diskID + cached library entry.
+        let key = Curve25519.Signing.PrivateKey()
+        let appVersion = "1:2.0~rc1-1"
+        let appEntry: [String: Any] = [
+            "id": DesktopGuest.appID,
+            "name": DesktopAppUX.name,
+            "version": appVersion,
+            "min_app_version": "0.0.0",
+            "variants": [[
+                "base_disk_id": manifest.diskID,
+                "architecture": "arm64",
+                "manifest_sha256": String(repeating: "b", count: 64),
+                "manifest_size": 256,
+                "artifacts": [[
+                    "sha256": String(repeating: "c", count: 64),
+                    "size": 1024,
+                    "url": "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/example.deb",
+                ]],
+            ]],
+        ]
+        let iso = ISO8601DateFormatter()
+        let now = Date()
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "format": "cchouse-desktop-app-index",
+            "version": 1,
+            "serial": 1,
+            "issued_at": iso.string(from: now.addingTimeInterval(-60)),
+            "expires_at": iso.string(from: now.addingTimeInterval(86_400)),
+            "apps": [appEntry],
+            "revoked": [],
+        ], options: .sortedKeys)
+        let sig = try key.signature(for: Data("cchouse-desktop-app-index-v1\0".utf8) + payload)
+        let envelopeData = try JSONSerialization.data(withJSONObject: [
+            "payload": DesktopAppRules.base64URL(payload),
+            "signatures": [["key_id": DesktopAppRules.keyID(key.publicKey), "sig": DesktopAppRules.base64URL(sig)]],
+        ])
+        let artifactStore = DesktopArtifactStore(paths: paths, keys: [key.publicKey])
+        let verified = try artifactStore.accept(envelopeData)
+        if revokeDesktopApp {
+            // Simulate a high-water index-state revocation causing desktopSelection(for:) to return nil
+            // while the cached index still lists a variant for manifest.diskID.
+            let statePayload = try JSONSerialization.data(withJSONObject: [
+                "version": 1,
+                "serial": 2,
+                "payload_sha256": DesktopAppRules.digest(payload),
+                "issued_at": iso.string(from: now),
+                "revoked": [["id": DesktopGuest.appID, "version": appVersion]],
+            ], options: .sortedKeys)
+            try FileOps.writeAtomically(statePayload, to: paths.appIndexStateFile, mode: 0o600)
+        }
+
+        let inputs = BaseSetup.Inputs(
+            manifest: manifest,
+            indexSize: 1024,
+            downloader: HangingDownloader(),
+            provisioner: StubProvisioner(),
+            guestBin: StubGuestBin(dir: paths.baseDir)
+        )
+        _ = NSApplication.shared
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore(), baseSetupInputs: inputs)
+        model.desktopHostVersion = { "0.1.29" }
+        var cachedLibrary = DesktopAppLibrary()
+        cachedLibrary.entries = [.init(app: verified.apps[0])]
+        model.store.desktopCatalog.setIndexForTesting(verified, library: cachedLibrary)
+        let rt = try XCTUnwrap(model.runtime(accountID))
+        model.selectedID = rt.id
+        return OverviewRowFixture(model: model, runtime: rt, root: root, manifest: manifest, targetDiskID: manifest.diskID)
+    }
+
+    @MainActor
+    private func simulateRunning(_ rt: AccountRuntime, cpus: Int = 2, memoryMiB: Int = 3072) {
+        let vm = rt.beginStartAttempt(mode: rt.mode, bootLabel: nil,
+                                      resources: VMResourcePlan(cpus: cpus, memoryMiB: memoryMiB),
+                                      completion: nil)
+        rt.desktopApps.beginVM(vm, disk: nil, registration: nil, share: nil, metadata: nil,
+                               cpus: cpus, memoryMiB: UInt64(memoryMiB))
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+    }
+
+    @MainActor
+    private func withOverviewRowFixture(
+        baseManifestVersion: String? = nil,
+        installedBaseDiskID: String? = nil,
+        accountBaseVersion: String? = "13.20261204.1",
+        accountBaseDiskSHA256: String? = String(repeating: "d", count: 64),
+        accountBaseDiskID: String? = nil,
+        accountEffectiveBaseDiskID: String? = nil,
+        network: NetworkMode = .hostDirect,
+        pendingFixedNode: Bool = false,
+        restorePending: Bool = false,
+        revokeDesktopApp: Bool = false,
+        body: (OverviewRowFixture) async throws -> Void
+    ) async throws {
+        let fixture = try makeOverviewRowFixture(
+            baseManifestVersion: baseManifestVersion,
+            installedBaseDiskID: installedBaseDiskID,
+            accountBaseVersion: accountBaseVersion,
+            accountBaseDiskSHA256: accountBaseDiskSHA256,
+            accountBaseDiskID: accountBaseDiskID,
+            accountEffectiveBaseDiskID: accountEffectiveBaseDiskID,
+            network: network,
+            pendingFixedNode: pendingFixedNode,
+            restorePending: restorePending,
+            revokeDesktopApp: revokeDesktopApp
+        )
+        do {
+            try await body(fixture)
+        } catch {
+            await fixture.dispose()
+            throw error
+        }
+        await fixture.dispose()
+    }
+
+    @MainActor
+    func testOverviewRowState1BaseUpdatingInBackground() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        try await withOverviewRowFixture(baseManifestVersion: "13.20261204.1", installedBaseDiskID: oldDiskID) { f in
+            // Even before startBackgroundIfNeeded starts, RuntimeFreshness.canAutoUpgrade is true.
+            let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(stoppedRow.spec.text, "运行环境更新中，关闭所有账号后自动完成")
+            XCTAssertNil(stoppedRow.spec.remedy)
+            XCTAssertEqual(stoppedRow.spec.open, .disabled)
+
+            // Actively downloading in background: stopped and running (light & heavy) must all show N2 copy.
+            f.model.baseSetup.startBackgroundIfNeeded()
+            XCTAssertEqual(f.model.baseSetup.backgroundPhase, .downloading)
+            XCTAssertEqual(f.model.desktopRow(for: f.runtime)?.spec.text, "运行环境更新中，关闭所有账号后自动完成")
+            XCTAssertNil(f.model.desktopRow(for: f.runtime)?.spec.remedy)
+
+            self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
+            let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(runningRow.spec.text, "运行环境更新中，关闭所有账号后自动完成")
+            XCTAssertNil(runningRow.spec.remedy)
+            XCTAssertEqual(runningRow.spec.open, .disabled)
+        }
+    }
+
+    @MainActor
+    func testOverviewRowState2StoppedAutoUpgradeable() async throws {
+        try await withOverviewRowFixture { f in
+            let row = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(row.spec.text, "启动账号后自动更新，之后可安装")
+            XCTAssertNil(row.spec.remedy)
+            XCTAssertEqual(row.spec.open, .disabled)
+            XCTAssertFalse(row.spec.red)
+        }
+    }
+
+    @MainActor
+    func testOverviewRowState3RunningAutoUpgradeable() async throws {
+        try await withOverviewRowFixture { f in
+            self.simulateRunning(f.runtime, cpus: 2, memoryMiB: 3072)
+            let lightRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(lightRow.spec.text, "重启账号后可安装")
+            XCTAssertEqual(lightRow.spec.remedy, .restart)
+            XCTAssertEqual(lightRow.spec.open, .disabled)
+            XCTAssertFalse(lightRow.spec.red)
+
+            // Heavy-configured running legacy account must not get shadowed by generic "重启账号后可用".
+            self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
+            let heavyRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(heavyRow.spec.text, "重启账号后可安装")
+            XCTAssertEqual(heavyRow.spec.remedy, .restart)
+        }
+    }
+
+    @MainActor
+    func testOverviewRowState4SkippedModified() async throws {
+        try await withOverviewRowFixture { f in
+            f.runtime.prepareUpgradePackages = { _ in true }
+            f.runtime.runUpgradeForTesting = { _ in
+                .init(sawCompletionMarker: false, scriptExitCode: 78, didShutDownCleanly: true)
+            }
+            let done = self.expectation(description: "exit 78 sets systemUpgradeSkip.modified")
+            f.runtime.start { _ in done.fulfill() }
+            await self.fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual(f.runtime.systemUpgradeSkip, .modified)
+
+            let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(stoppedRow.spec.text, "账号内系统文件被改过，已跳过自动更新")
+            XCTAssertNil(stoppedRow.spec.remedy)
+            XCTAssertEqual(stoppedRow.spec.open, .disabled)
+
+            self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
+            let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(runningRow.spec.text, "账号内系统文件被改过，已跳过自动更新")
+            XCTAssertNil(runningRow.spec.remedy)
+        }
+    }
+
+    @MainActor
+    func testOverviewRowState5FailedAndTrulyLegacy() async throws {
+        // 5a: systemUpgradeSkip == .failed
+        try await withOverviewRowFixture { failedFixture in
+            failedFixture.runtime.prepareUpgradePackages = { _ in true }
+            failedFixture.runtime.runUpgradeForTesting = { _ in
+                .init(sawCompletionMarker: false, scriptExitCode: 1, didShutDownCleanly: true)
+            }
+            let done = self.expectation(description: "failed upgrade sets systemUpgradeSkip.failed")
+            failedFixture.runtime.start { _ in done.fulfill() }
+            await self.fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual(failedFixture.runtime.systemUpgradeSkip, .failed)
+
+            let failedRow = try XCTUnwrap(failedFixture.model.desktopRow(for: failedFixture.runtime))
+            XCTAssertEqual(failedRow.spec.text, "自动更新未完成，暂无法安装")
+            XCTAssertNil(failedRow.spec.remedy)
+            XCTAssertEqual(failedRow.spec.open, .disabled)
+
+            self.simulateRunning(failedFixture.runtime, cpus: 4, memoryMiB: 6144)
+            let failedRunningRow = try XCTUnwrap(failedFixture.model.desktopRow(for: failedFixture.runtime))
+            XCTAssertEqual(failedRunningRow.spec.text, "自动更新未完成，暂无法安装")
+            XCTAssertNil(failedRunningRow.spec.remedy)
+        }
+
+        // 5b: truly un-upgradeable old account (very old baseVersion)
+        try await withOverviewRowFixture(accountBaseVersion: "13.20261101.1", accountBaseDiskSHA256: nil) { ancientFixture in
+            let ancientStopped = try XCTUnwrap(ancientFixture.model.desktopRow(for: ancientFixture.runtime))
+            XCTAssertEqual(ancientStopped.spec.text, "这个账号建得较早，暂时装不了")
+            XCTAssertNil(ancientStopped.spec.remedy)
+
+            self.simulateRunning(ancientFixture.runtime, cpus: 4, memoryMiB: 6144)
+            let ancientRunning = try XCTUnwrap(ancientFixture.model.desktopRow(for: ancientFixture.runtime))
+            XCTAssertEqual(ancientRunning.spec.text, "这个账号建得较早，暂时装不了")
+            XCTAssertNil(ancientRunning.spec.remedy)
+        }
+
+        // Restore-pending old account cannot auto-upgrade either.
+        try await withOverviewRowFixture(restorePending: true) { restoreFixture in
+            let restoreRow = try XCTUnwrap(restoreFixture.model.desktopRow(for: restoreFixture.runtime))
+            XCTAssertEqual(restoreRow.spec.text, "这个账号建得较早，暂时装不了")
+            XCTAssertNil(restoreRow.spec.remedy)
+        }
+    }
+
+    @MainActor
+    func testUpgradedAccountWithNilBaseDiskIDNeverShowsLegacyWhenSelectionIsNil() async throws {
+        // F4: upgraded account has baseDiskID == nil, effectiveBaseDiskID == baseInfo.diskID.
+        // When selection == nil (e.g. app version is revoked), it must NOT show "这个账号建得较早，暂时装不了".
+        let manifest = try bundledRuntimeManifest()
+        try await withOverviewRowFixture(
+            accountBaseVersion: "13.20261204.1",
+            accountBaseDiskSHA256: String(repeating: "d", count: 64),
+            accountBaseDiskID: nil,
+            accountEffectiveBaseDiskID: manifest.diskID,
+            revokeDesktopApp: true
+        ) { f in
+            XCTAssertNil(f.runtime.config.baseDiskID)
+            XCTAssertEqual(f.runtime.config.desktopDiskID, manifest.diskID)
+            let row = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertNotEqual(row.spec.text, DesktopAppUX.legacy)
+            XCTAssertEqual(row.spec.text, DesktopAppUX.unsupported)
+        }
+    }
+
+    func testBaseMissingErrorRemovesObsoletePreferencesReference() {
+        let message = AccountStore.StoreError.baseMissing.description
+        XCTAssertEqual(message, "未找到运行环境，请先在 cchouse 中完成首次准备")
+        XCTAssertFalse(message.contains("偏好设置"))
     }
 
 }

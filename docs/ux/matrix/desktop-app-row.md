@@ -25,6 +25,11 @@
 | not-bound | 需绑定独立网络 | disabled | hidden | 0 |
 | connecting | 正在连接… | disabled | hidden | 0 |
 | network-paused | 已暂停联网 | disabled | available | 0 |
+| base-updating | 运行环境更新中，关闭所有账号后自动完成 | disabled | hidden | 0 |
+| legacy-upgrade-stopped | 启动账号后自动更新，之后可安装 | disabled | hidden | 0 |
+| legacy-upgrade-running | 重启账号后可安装 | disabled | hidden | 0 |
+| legacy-upgrade-modified | 账号内系统文件被改过，已跳过自动更新 | disabled | hidden | 0 |
+| legacy-upgrade-failed | 自动更新未完成，暂无法安装 | disabled | hidden | 0 |
 | legacy | 这个账号建得较早，暂时装不了 | disabled | hidden | 0 |
 | keyring | 登录钥匙环不可用 | disabled | hidden | 0 |
 | resource-unverified | 应用暂不可用 | disabled | hidden | 0 |
