@@ -170,9 +170,23 @@ final class BaseSetup: ObservableObject {
     }
     /// Any live task (foreground or background) that quit must cancel and drain, and that
     /// `discardResume()` must not race against.
-    var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil }
-    /// True when provisioning (background or foreground takeover) holds an active task whose VM
-    /// has not yet been released, so an account start request must preempt and wait for release first.
+    var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil || accountDownloads > 0 }
+    @Published private var accountDownloads = 0
+
+    /// The account start owns cancellation and drains this call before quitting.
+    /// Protect its partial files from discard without starting base provisioning.
+    func prepareUpgradePackages(_ upgrade: AccountUpgrade) async throws -> Bool {
+        guard !stopped, let inputs, upgrade.manifest.diskID == inputs.manifest.diskID else { throw CancellationError() }
+        accountDownloads += 1
+        defer {
+            accountDownloads -= 1
+            refreshPartials()
+        }
+        return try await upgrade.preparePackages(using: inputs.downloader, retryDelays: retryDelays) {
+            !stopped && !downloadPaused && work == nil
+        }
+    }
+
     var needsYieldForAccountStart: Bool {
         if backgroundPhase == .provisioning, !backgroundProvisioningVMReleased, backgroundTask != nil {
             return true
@@ -614,7 +628,7 @@ final class BaseSetup: ObservableObject {
         try? await inputs.downloader.garbageCollect(retaining: manifest)
     }
 
-    private static func isRetryableBackgroundDownloadError(_ error: Error) -> Bool {
+    static func isRetryableBackgroundDownloadError(_ error: Error) -> Bool {
         switch error {
         case let failure as ComponentDownloader.Failure:
             return failure.isTransientNetworkFailure

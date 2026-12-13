@@ -762,7 +762,7 @@ final class AccountDesktopApps {
 
     func install(_ selection: DesktopArtifactStore.Selection) async throws {
         guard let runtime, let catalog, let vm = binding?.vm,
-              runtime.config.baseDiskID == selection.variant.baseDiskID, runtime.operation == nil
+              runtime.config.desktopDiskID == selection.variant.baseDiskID, runtime.operation == nil
         else { throw DesktopAppError.unavailable }
         if packageLease != nil || (try? registration())?.pending != nil {
             try await reconcile()

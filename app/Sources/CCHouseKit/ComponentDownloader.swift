@@ -144,12 +144,35 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                       sources: Source.mirrors(mirrors.debianCloud, path: image.relativePath)),
             Component(artifact: Artifact(hash: manifest.packagesIndex.sha256, size: indexSize),
                       sources: [], bundledFile: index),
-        ] + manifest.debPackages.map { package in
+        ] + debComponents(manifest.debPackages, manifest: manifest)
+        let prepared = try await prepareComponents(components, progress: progress)
+        let packages = Dictionary(uniqueKeysWithValues: zip(manifest.debPackages.map(\.filename), prepared.dropFirst(2)))
+        return PreparedSystemComponents(debianImage: prepared[0], packagesIndex: prepared[1], debPackages: packages)
+    }
+
+    /// Account maintenance needs neither the base image nor its full staging space.
+    func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
+        try upgrade.manifest.validate()
+        guard upgrade.supported else { throw ProvisioningError.invalidComponents }
+        let components = debComponents(upgrade.packages, manifest: upgrade.manifest)
+        let files = try await prepareComponents(components, allowDownload: allowDownload) { _ in }
+        return files.count == components.count
+    }
+
+    private func debComponents(_ packages: [DebPackage], manifest: RuntimeManifest) -> [Component] {
+        let mirrors = manifest.mirrors
+        return packages.map { package in
             let ordered = package.archive == .debianMain ? mirrors.debianMain : mirrors.debianSecurity
             return Component(artifact: Artifact(hash: package.sha256, size: package.sizeBytes),
                              sources: Source.mirrors(ordered, path: package.poolPath)
                                  + [.snapshot(mirrors.snapshot, package: package)])
         }
+    }
+
+    private func prepareComponents(
+        _ components: [Component], allowDownload: Bool = true,
+        progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
+    ) async throws -> [URL] {
         let sizes = components.map(\.artifact.size)
         let total = try sizes.reduce(UInt64(0)) { sum, size in
             let (next, overflow) = sum.addingReportingOverflow(size)
@@ -162,12 +185,13 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
             for (index, component) in components.enumerated() {
                 files[index] = try await cached(component.artifact)
             }
+            if !allowDownload, files.contains(nil) { return [] }
             let tracker = PreparationProgress(total: total, budgets: sizes,
                                               cached: files.map { $0 != nil },
                                               pendingResume: components.enumerated().map { index, component in
                                                   files[index] == nil && hasPartial(component.artifact)
                                               }, callback: progress)
-            let prepared = try await tracker.run { [files] in
+            return try await tracker.run { [files] in
                 try await withThrowingTaskGroup(of: (Int, URL).self, returning: [URL].self) { group in
                     var results = files
                     for (index, component) in components.enumerated() where files[index] == nil {
@@ -177,8 +201,6 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                     return results.compactMap { $0 }
                 }
             }
-            let packages = Dictionary(uniqueKeysWithValues: zip(manifest.debPackages.map(\.filename), prepared.dropFirst(2)))
-            return PreparedSystemComponents(debianImage: prepared[0], packagesIndex: prepared[1], debPackages: packages)
         }
     }
 

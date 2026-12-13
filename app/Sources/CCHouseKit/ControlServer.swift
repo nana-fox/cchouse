@@ -294,8 +294,17 @@ final class ControlServer {
             finish(fd, ControlResponse.error("账号不存在：\(req.account?.rawValue ?? "")", code: "not_found")); return
         }
         if let refusal = rt.lifecycleRefusal {
-            finish(fd, ControlResponse.error(refusal, code: "busy"))
-            return
+            // These requests all wait for start() before opening a guest channel.
+            // The existing session checks still run after the ordinary boot.
+            let waitsForStart = switch req {
+            case .start, .attach, .sshProxy: true
+            case .attachV2(_, let session): !session.isVersionProbe
+            default: false
+            }
+            guard waitsForStart, rt.canJoinUpgrade else {
+                finish(fd, ControlResponse.error(refusal, code: "busy"))
+                return
+            }
         }
         switch req {
         case .start:

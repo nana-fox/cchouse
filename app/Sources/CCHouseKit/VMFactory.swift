@@ -31,6 +31,7 @@ enum VMFactory {
         var guestBinDir: URL? = nil
         var desktopDeviceAuthorized = false
         var desktopMaintenance = false
+        var upgrade: AccountUpgrade.Boot? = nil
         var colorScheme = GuestColorScheme.light
     }
 
@@ -143,9 +144,14 @@ enum VMFactory {
         }
         c.platform = platform
 
-        let boot = VZEFIBootLoader()
-        boot.variableStore = VZEFIVariableStore(url: efiURL)
-        c.bootLoader = boot
+        if let upgrade = i.upgrade {
+            guard i.desktopMaintenance else { throw ProvisioningError.unsafeConfiguration }
+            c.bootLoader = upgrade.loader()
+        } else {
+            let boot = VZEFIBootLoader()
+            boot.variableStore = VZEFIVariableStore(url: efiURL)
+            c.bootLoader = boot
+        }
 
         // Disk: conservative .cached + .fsync (M0 §7 open risk; see guest-image/tests/soak-disk.sh).
         let disk = try VZDiskImageStorageDeviceAttachment(url: diskURL, readOnly: false,
@@ -224,7 +230,7 @@ enum VMFactory {
         var desktopMetadata: DesktopAppMetadataShare?
         if i.desktopDeviceAuthorized, !i.desktopMaintenance, desktopDisk != nil,
            attachesDesktop(config: i.config, mode: i.network),
-           let diskID = i.config.baseDiskID,
+           let diskID = i.config.desktopDiskID,
            let root = try? DesktopArtifactStore.prepareShare(in: i.paths),
            let metadata = try? DesktopAppMetadataShare(paths: i.paths, diskID: diskID), metadata.isStillInPlace() {
             let desktop = VZVirtioFileSystemDeviceConfiguration(tag: desktopTag)
@@ -245,12 +251,16 @@ enum VMFactory {
         }
 
         // hvc0 → console.log (readiness markers, kernel messages). Output only.
-        FileManager.default.createFile(atPath: i.consoleLog.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        if let out = try? FileHandle(forWritingTo: i.consoleLog) {
-            out.truncateFile(atOffset: 0)
-            let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
-            serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
-            c.serialPorts = [serial]
+        if let upgrade = i.upgrade {
+            try upgrade.isolate(c)
+        } else {
+            FileManager.default.createFile(atPath: i.consoleLog.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            if let out = try? FileHandle(forWritingTo: i.consoleLog) {
+                out.truncateFile(atOffset: 0)
+                let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+                serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
+                c.serialPorts = [serial]
+            }
         }
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
 
