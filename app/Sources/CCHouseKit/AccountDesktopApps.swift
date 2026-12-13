@@ -86,6 +86,7 @@ final class AccountDesktopApps {
     struct Presentation: Equatable {
         var installed: DesktopAppRegistration.Installed?
         var pending: DesktopGuest.Kind?
+        var diskMismatch = false
         var recordUnreadable = false
         var knownActiveVersion: String?
         var canExit = false
@@ -112,15 +113,19 @@ final class AccountDesktopApps {
         result.hasControl = hasControl
         result.canExit = result.hasControl && knownInstance != nil
         result.legacy = legacy
-        do {
-            if let record = try DesktopAppRegistration.read(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root) {
-                guard try DesktopDiskIdentity(disk: runtime.paths.disk(runtime.id)) == record.disk else {
-                    throw DesktopAppError.corruptState
-                }
-                result.pending = record.pending?.kind
-                if state?.entry?.install != .absent { result.installed = record.apps.first }
-            }
-        } catch { result.recordUnreadable = true }
+        switch DesktopAppRegistration.inspect(in: runtime.paths.accountDir(runtime.id),
+                                              disk: runtime.paths.disk(runtime.id),
+                                              root: runtime.paths.root) {
+        case .absent:
+            break
+        case .matched(let record):
+            result.pending = record.pending?.kind
+            if state?.entry?.install != .absent { result.installed = record.apps.first }
+        case .diskMismatch:
+            result.diskMismatch = true
+        case .unreadable:
+            result.recordUnreadable = true
+        }
         return result
     }
 

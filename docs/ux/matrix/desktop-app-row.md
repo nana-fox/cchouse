@@ -12,6 +12,9 @@
 | upgrading | 正在更新… | progress | hidden | 0 |
 | install-failed | 安装失败 | firstInstall | hidden | 1 |
 | upgrade-failed | 更新失败 | chooseUpdate | hidden | 1 |
+| disk-mismatch-running | 账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。 | disabled | hidden | 1 |
+| disk-mismatch-stopped | 账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。 | disabled | hidden | 1 |
+| disk-mismatch-exporting | 正在导出备份 | disabled | hidden | 0 |
 | library-unreadable | 无法读取已安装的应用 | disabled | available | 1 |
 | record-unreadable | 应用状态无法读取 | disabled | disabled | 1 |
 | revoked | 此版本已停用 | disabled | available | 0 |

@@ -1980,10 +1980,17 @@ final class UXSnapshotTests: XCTestCase {
         model.selectedID = rt.id
         model.setTab(.application)
         try Data(count: 8192).write(to: disk, options: .atomic)
-        XCTAssertTrue(rt.desktopApps.presentation.recordUnreadable)
-        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "应用状态无法读取")
+        XCTAssertTrue(rt.desktopApps.presentation.diskMismatch)
+        XCTAssertFalse(rt.desktopApps.presentation.recordUnreadable)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, DesktopAppUX.diskMismatch)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.note, DesktopAppUX.diskMismatchScope)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.remedy, .exportBackup)
         XCTAssertEqual(model.visibleTab, .overview)
         XCTAssertFalse(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: model.visibleTabs))
+        try Data("{corrupt".utf8).write(to: directory.appendingPathComponent(CCHPaths.accountDesktopAppsName), options: .atomic)
+        XCTAssertFalse(rt.desktopApps.presentation.diskMismatch)
+        XCTAssertTrue(rt.desktopApps.presentation.recordUnreadable)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "应用状态无法读取")
     }
 
     @MainActor func testCommandFourKeepsKeyPairsAcrossDesktopAvailabilityChanges() throws {
@@ -2066,6 +2073,11 @@ final class UXSnapshotTests: XCTestCase {
             try shot("desktop-reconnect" + suffix,
                      ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, row))
                         .padding(12).frame(width: 473).fixedSize(horizontal: false, vertical: true),
+                     model: model, dark: dark)
+            let mismatch = DesktopAppRowSpec.derive(.init(diskMismatch: true, stopped: dark))
+            try shot("desktop-disk-mismatch" + suffix,
+                     ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, mismatch))
+                        .padding(12).frame(width: dark ? 473 : 640).fixedSize(horizontal: false, vertical: true),
                      model: model, dark: dark)
             try shot("desktop-resume-stopped" + suffix,
                      ExtensionsSheet(catalog: model.extensionsCatalog, preview: Self.extensionsSheetFixture,

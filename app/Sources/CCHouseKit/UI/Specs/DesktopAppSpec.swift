@@ -19,6 +19,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         var work: Work?
         var failure: Failure?
         var libraryUnreadable = false
+        var diskMismatch = false
         var recordUnreadable = false
         var revoked = false
         var operation: String?
@@ -36,6 +37,8 @@ struct DesktopAppRowSpec: Equatable, Codable {
     enum Remedy: String, Codable {
         case bind = "绑定网络"
         case restart = "重启"
+        case shutdown = "关机"
+        case exportBackup = "导出备份…"
         case checkUpdate = "检查更新"
         case reload = "重试"
         case catalog = "扩展管理…"
@@ -43,6 +46,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
 
     let remedy: Remedy?
     let text: String
+    let note: String?
     let open: Open
     let exit: Exit
     let red: Bool
@@ -52,16 +56,21 @@ struct DesktopAppRowSpec: Equatable, Codable {
         let exit: Exit = if f.work == .exiting { .progress }
             else if f.knownActive { f.canExit ? .available : .disabled }
             else { .hidden }
-        func row(_ text: String, _ open: Open = .disabled, red: Bool = false, help: String? = nil, remedy: Remedy? = nil) -> Self {
-            .init(remedy: remedy, text: text, open: open, exit: exit, red: red, help: help)
+        func row(_ text: String, _ open: Open = .disabled, red: Bool = false, help: String? = nil,
+                 note: String? = nil, remedy: Remedy? = nil) -> Self {
+            .init(remedy: remedy, text: text, note: note, open: open, exit: exit, red: red, help: help)
         }
-        if f.reconnect, f.operation == nil { return row("无法连接到应用", .reconnect, red: true) }
+        if f.reconnect, f.operation == nil, !f.diskMismatch { return row("无法连接到应用", .reconnect, red: true) }
         if f.removing { return row("正在移除…") }
         if f.work == .exiting { return row("正在退出…") }
         if f.failure == .stopUnverified { return row("无法确认已退出", red: true, help: "确认连接后重试，或关机。") }
         if f.failure == .exit { return row("退出失败", red: true, help: "可重试退出，或关机。") }
         if f.work == .installing { return row("正在安装…", .progress) }
         if f.work == .upgrading { return row("正在更新…", .progress) }
+        if f.diskMismatch, f.operation == nil {
+            return row(DesktopAppUX.diskMismatch, red: true, note: DesktopAppUX.diskMismatchScope,
+                       remedy: f.stopped ? .exportBackup : .shutdown)
+        }
         if f.libraryUnreadable { return row("无法读取已安装的应用", red: true, remedy: .reload) }
         if f.recordUnreadable { return row("应用状态无法读取", red: true) }
         if f.revoked {
@@ -123,15 +132,28 @@ enum DesktopAppUX {
     static let upgradeSkippedModified = "账号内系统文件被改过，已跳过自动更新"
     static let upgradeSkippedFailed = "自动更新未完成，暂无法安装"
     static let unsupported = "暂无兼容版本"
+    static let diskMismatch = "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。"
+    static let diskMismatchScope = "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里。"
+    static let diskMismatchOnlineExportRefusal = "账号磁盘与桌面应用登记不一致，请先将此账号关机再导出备份。"
     static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和账号内的其他文件，请先另存。"
     static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
     static let permissionNote = "应用可访问此账号环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
     static let restartForMemoryNote = "需要重启此账号以增加内存，请先保存工作。"
 
+    static func diskMismatchExportNote(includesNodeSecret: Bool) -> String {
+        if includesNodeSecret {
+            return "备份会保留登录状态和配置（含加密的网络凭据），桌面应用自己的资料不包含在备份里，其他文件请另存。"
+        }
+        return "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里，其他文件请另存。"
+    }
+
     static func exportRefusal(runningVM: Bool, installed: Bool, active: Bool, canExit: Bool, hasControl: Bool,
-                              stopUnverified: Bool) -> String? {
+                              stopUnverified: Bool, diskMismatch: Bool = false, recordUnreadable: Bool = false) -> String? {
         guard runningVM else { return nil }
-        if stopUnverified || (installed && !hasControl) || (active && !canExit) { return "无法确认桌面应用已退出，请先将此账号关机再导出。" }
+        if diskMismatch { return diskMismatchOnlineExportRefusal }
+        if stopUnverified || recordUnreadable || (installed && !hasControl) || (active && !canExit) {
+            return "无法确认桌面应用已退出，请先将此账号关机再导出。"
+        }
         if active { return "请先退出桌面应用，再导出备份。" }
         return nil
     }

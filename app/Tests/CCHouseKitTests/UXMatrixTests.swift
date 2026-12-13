@@ -1326,6 +1326,9 @@ final class UXMatrixTests: XCTestCase {
             ("upgrading", .init(installed: true, work: .upgrading), .progress, .hidden),
             ("install-failed", .init(failure: .install), .firstInstall, .hidden),
             ("upgrade-failed", .init(installed: true, failure: .upgrade, update: true), .chooseUpdate, .hidden),
+            ("disk-mismatch-running", .init(diskMismatch: true), .disabled, .hidden),
+            ("disk-mismatch-stopped", .init(diskMismatch: true, stopped: true), .disabled, .hidden),
+            ("disk-mismatch-exporting", .init(diskMismatch: true, operation: "正在导出备份"), .disabled, .hidden),
             ("library-unreadable", .init(knownActive: true, canExit: true, libraryUnreadable: true), .disabled, .available),
             ("record-unreadable", .init(knownActive: true, recordUnreadable: true), .disabled, .disabled),
             ("revoked", .init(installed: true, knownActive: true, canExit: true, revoked: true, update: true), .disabled, .available),
@@ -1523,6 +1526,11 @@ final class UXMatrixTests: XCTestCase {
                                                  hasControl: true, stopUnverified: false), "请先退出桌面应用，再导出备份。")
         XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: true, active: true, canExit: false,
                                                  hasControl: false, stopUnverified: true), "无法确认桌面应用已退出，请先将此账号关机再导出。")
+        XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: false, active: false, canExit: false,
+                                                 hasControl: false, stopUnverified: false, diskMismatch: true),
+                       DesktopAppUX.diskMismatchOnlineExportRefusal)
+        XCTAssertNil(DesktopAppUX.exportRefusal(runningVM: false, installed: false, active: false, canExit: false,
+                                              hasControl: false, stopUnverified: false, diskMismatch: true))
         XCTAssertNil(DesktopAppUX.exportRefusal(runningVM: false, installed: true, active: false, canExit: false,
                                               hasControl: false, stopUnverified: false))
         let request = DesktopFocusRequest()

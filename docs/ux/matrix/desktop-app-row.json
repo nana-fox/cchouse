@@ -74,6 +74,37 @@
     }
   },
   {
+    "id" : "disk-mismatch-running",
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里。",
+      "open" : "disabled",
+      "red" : true,
+      "remedy" : "关机",
+      "text" : "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。"
+    }
+  },
+  {
+    "id" : "disk-mismatch-stopped",
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里。",
+      "open" : "disabled",
+      "red" : true,
+      "remedy" : "导出备份…",
+      "text" : "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。"
+    }
+  },
+  {
+    "id" : "disk-mismatch-exporting",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在导出备份"
+    }
+  },
+  {
     "id" : "library-unreadable",
     "spec" : {
       "exit" : "available",

@@ -267,10 +267,11 @@ private struct DesktopExtensionRow: View {
     let wrap: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: spec.note == nil ? .center : .top, spacing: 10) {
             PluginIconView(name: name, artifact: nil, paths: rt.paths, size: 20)
-            let layout = wrap ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-                              : AnyLayout(HStackLayout(spacing: 12))
+            let stacked = wrap || spec.note != nil
+            let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: spec.note == nil ? 6 : 4))
+                                 : AnyLayout(HStackLayout(spacing: 12))
             layout {
                 Text(name).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -278,6 +279,10 @@ private struct DesktopExtensionRow: View {
                     Text(spec.text).font(.cc(.footnote)).foregroundStyle(spec.red ? Palette.red : Palette.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(spec.help ?? "")
+                }
+                if let note = spec.note {
+                    Text(note).font(.cc(.caption)).foregroundStyle(Palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)
@@ -308,6 +313,8 @@ private struct DesktopExtensionRow: View {
             switch remedy {
             case .bind: BindNetworkButton(rt: rt)
             case .restart: Button(remedy.rawValue) { model.restart(rt) }.buttonStyle(.cc)
+            case .shutdown: Button(remedy.rawValue) { model.shutdown(rt) }.buttonStyle(.cc)
+            case .exportBackup: Button(remedy.rawValue) { model.presentGlobalSheet(.exportBackup(rt)) }.buttonStyle(.cc)
             case .reload: Button(remedy.rawValue) { model.store.desktopCatalog.reload() }.buttonStyle(.cc)
             case .catalog: Button(remedy.rawValue) { model.presentGlobalSheet(.extensions) }.buttonStyle(.cc)
             case .checkUpdate:
