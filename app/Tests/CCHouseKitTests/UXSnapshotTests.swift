@@ -872,26 +872,27 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(window.frame.maxY, top, accuracy: 0.5)
     }
 
-    private func renderBitmap(_ host: NSView) throws -> NSBitmapImageRep {
+    private func renderBitmap(_ host: NSView, dark: Bool = false) throws -> NSBitmapImageRep {
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
+        NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
             host.cacheDisplay(in: host.bounds, to: rep)
         }
         return rep
     }
 
-    private func renderFreshBitmap<V: View>(_ view: V, model: AppModel, size: CGSize) throws -> NSBitmapImageRep {
-        let h = host(view, model: model)
-        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+    private func renderFreshBitmap<V: View>(_ view: V, model: AppModel, size: CGSize? = nil, dark: Bool = false) throws -> NSBitmapImageRep {
+        let h = host(view, model: model, dark: dark)
+        let resolved = size ?? h.fittingSize
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: resolved),
                               styleMask: .borderless, backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.isReleasedWhenClosed = false
         window.contentView = h
         defer { window.contentView = nil; window.close() }
-        h.frame = CGRect(origin: .zero, size: size)
+        h.frame = CGRect(origin: .zero, size: resolved)
         h.layoutSubtreeIfNeeded()
         settle(h, seconds: 0.25)
-        return try renderBitmap(h)
+        return try renderBitmap(h, dark: dark)
     }
 
     private func compareMountedSteps(_ name: String, host: NSView, baseline: NSBitmapImageRep) throws {
@@ -2028,6 +2029,146 @@ final class UXSnapshotTests: XCTestCase {
         view.invalidateShortcutRouting()
         view.keyUp(with: key(.keyUp))
         XCTAssertEqual(hid, [.keyDown, .keyUp])
+    }
+
+    /// Issue #367: desktop app rows in overview and the extensions sheet use a neutral SF Symbol icon
+    /// instead of a monogram fallback, while service extensions keep both artifact icon.png and monogram fallback.
+    @MainActor func testDesktopAppRowsUseNeutralIconInsteadOfMonogram() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected ?? model.runtimes.first)
+
+        func leadingStripRGBA(_ bitmap: NSBitmapImageRep, widthPoints: CGFloat, totalWidthPoints: CGFloat) throws -> Data {
+            let image = try XCTUnwrap(bitmap.cgImage)
+            let scale = CGFloat(image.width) / totalWidthPoints
+            let cropWidth = Int((widthPoints * scale).rounded(.down))
+            XCTAssertGreaterThan(cropWidth, 0)
+            let cropped = try XCTUnwrap(image.cropping(to: CGRect(x: 0, y: 0, width: cropWidth, height: image.height)))
+            return try rgba(NSBitmapImageRep(cgImage: cropped))
+        }
+
+        let desktopRow = DesktopAppRowSpec.derive(.init(installed: true, knownActive: false))
+        let cardWidth: CGFloat = 560
+        for dark in [false, true] {
+            let claudeCard = try renderFreshBitmap(
+                ExtensionsCard(rt: rt, preview: nil, application: ("Claude Desktop", desktopRow))
+                    .frame(width: cardWidth).fixedSize(horizontal: false, vertical: true),
+                model: model, dark: dark)
+            let zebraCard = try renderFreshBitmap(
+                ExtensionsCard(rt: rt, preview: nil, application: ("Zebra Desktop", desktopRow))
+                    .frame(width: cardWidth).fixedSize(horizontal: false, vertical: true),
+                model: model, dark: dark)
+            XCTAssertEqual(claudeCard.pixelsWide, zebraCard.pixelsWide)
+            XCTAssertEqual(claudeCard.pixelsHigh, zebraCard.pixelsHigh)
+            XCTAssertEqual(try leadingStripRGBA(claudeCard, widthPoints: 46, totalWidthPoints: cardWidth),
+                           try leadingStripRGBA(zebraCard, widthPoints: 46, totalWidthPoints: cardWidth),
+                           "Overview desktop app row icon must be neutral (not name monogram) in dark=\(dark)")
+
+            let claudeApp = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: "Claude Desktop",
+                                                          version: "1.0.0", description: nil)
+            let zebraApp = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: "Zebra Desktop",
+                                                         version: "1.0.0", description: nil)
+            let claudeSheet = try renderFreshBitmap(
+                ExtensionsSheet(catalog: model.extensionsCatalog,
+                                preview: .derive(listing: .loaded([]), library: []),
+                                applicationPreview: .derive(listing: .loaded([claudeApp]), library: [])),
+                model: model, dark: dark)
+            let zebraSheet = try renderFreshBitmap(
+                ExtensionsSheet(catalog: model.extensionsCatalog,
+                                preview: .derive(listing: .loaded([]), library: []),
+                                applicationPreview: .derive(listing: .loaded([zebraApp]), library: [])),
+                model: model, dark: dark)
+            XCTAssertEqual(claudeSheet.pixelsWide, zebraSheet.pixelsWide)
+            XCTAssertEqual(claudeSheet.pixelsHigh, zebraSheet.pixelsHigh)
+            XCTAssertEqual(try leadingStripRGBA(claudeSheet, widthPoints: 62, totalWidthPoints: SheetLayout.standardWidth),
+                           try leadingStripRGBA(zebraSheet, widthPoints: 62, totalWidthPoints: SheetLayout.standardWidth),
+                           "Extensions sheet desktop app row icon must be neutral (not name monogram) in dark=\(dark)")
+        }
+
+        // Service extension without icon.png continues to use monogram fallback.
+        let alphaFacts = PluginRowSpec.Facts(phase: .running, enabled: true, toggleAllowed: true, guestReady: true)
+        let alphaServiceCard = try renderFreshBitmap(
+            ExtensionsCard(rt: rt, preview: .rows([(name: "Alpha Service", spec: .derive(alphaFacts, name: "Alpha Service"))]))
+                .frame(width: cardWidth).fixedSize(horizontal: false, vertical: true),
+            model: model)
+        let zebraServiceCard = try renderFreshBitmap(
+            ExtensionsCard(rt: rt, preview: .rows([(name: "Zebra Service", spec: .derive(alphaFacts, name: "Zebra Service"))]))
+                .frame(width: cardWidth).fixedSize(horizontal: false, vertical: true),
+            model: model)
+        XCTAssertNotEqual(try leadingStripRGBA(alphaServiceCard, widthPoints: 46, totalWidthPoints: cardWidth),
+                          try leadingStripRGBA(zebraServiceCard, widthPoints: 46, totalWidthPoints: cardWidth),
+                          "Service extension without icon.png must still fall back to monogram")
+
+        let alphaServiceItem = ExtensionsSheetSpec.IndexItem(id: "alpha-http", name: "Alpha Service",
+                                                             version: "0.1.0", description: nil)
+        let zebraServiceItem = ExtensionsSheetSpec.IndexItem(id: "zebra-http", name: "Zebra Service",
+                                                             version: "0.1.0", description: nil)
+        let alphaServiceSheet = try renderFreshBitmap(
+            ExtensionsSheet(catalog: model.extensionsCatalog,
+                            preview: .derive(listing: .loaded([alphaServiceItem]), library: [])),
+            model: model)
+        let zebraServiceSheet = try renderFreshBitmap(
+            ExtensionsSheet(catalog: model.extensionsCatalog,
+                            preview: .derive(listing: .loaded([zebraServiceItem]), library: [])),
+            model: model)
+        XCTAssertNotEqual(try leadingStripRGBA(alphaServiceSheet, widthPoints: 62, totalWidthPoints: SheetLayout.standardWidth),
+                          try leadingStripRGBA(zebraServiceSheet, widthPoints: 62, totalWidthPoints: SheetLayout.standardWidth),
+                          "Extensions sheet service row without icon.png must still fall back to monogram")
+
+        // Service extension with sealed artifact icon.png continues to render icon.png.
+        let entry = try ExtensionsUXFixture.entry()
+        var library = PluginLibrary()
+        library.plugins = [entry]
+        model.store.pluginLibrary = library
+        let sheetItem = ExtensionsSheetSpec.InstalledItem(id: entry.id, name: entry.name, version: entry.version,
+                                                          description: entry.description, local: false)
+        let sheetWithoutIcon = try renderFreshBitmap(
+            ExtensionsSheet(catalog: model.extensionsCatalog,
+                            preview: .derive(listing: .loaded([]), library: [sheetItem])),
+            model: model)
+        let cardWithoutIcon = try renderFreshBitmap(
+            ExtensionsCard(rt: rt).frame(width: cardWidth).fixedSize(horizontal: false, vertical: true),
+            model: model)
+        let artifact = try installSampleIcon(for: entry, in: model.store.paths)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
+        let sheetWithIcon = try renderFreshBitmap(
+            ExtensionsSheet(catalog: model.extensionsCatalog,
+                            preview: .derive(listing: .loaded([]), library: [sheetItem])),
+            model: model)
+        let cardWithIcon = try renderFreshBitmap(
+            ExtensionsCard(rt: rt).frame(width: cardWidth).fixedSize(horizontal: false, vertical: true),
+            model: model)
+        XCTAssertNotEqual(try leadingStripRGBA(sheetWithoutIcon, widthPoints: 62, totalWidthPoints: SheetLayout.standardWidth),
+                          try leadingStripRGBA(sheetWithIcon, widthPoints: 62, totalWidthPoints: SheetLayout.standardWidth),
+                          "Extensions sheet service row must still load sealed artifact icon.png")
+        XCTAssertNotEqual(try leadingStripRGBA(cardWithoutIcon, widthPoints: 46, totalWidthPoints: cardWidth),
+                          try leadingStripRGBA(cardWithIcon, widthPoints: 46, totalWidthPoints: cardWidth),
+                          "Overview service row must still load sealed artifact icon.png")
+
+        // Neutral desktop icon differs from monogram fallback and adapts across light/dark and increased contrast.
+        var renderedSymbols: [Bool: Data] = [:]
+        for dark in [false, true] {
+            let symbol = try renderFreshBitmap(
+                PluginIconView(name: "Claude Desktop", artifact: nil, paths: model.store.paths, size: 24,
+                               fallback: .desktopApp, contrastOverride: .standard),
+                model: model, size: CGSize(width: 24, height: 24), dark: dark)
+            let monogram = try renderFreshBitmap(
+                PluginIconView(name: "Claude Desktop", artifact: nil, paths: model.store.paths, size: 24,
+                               contrastOverride: .standard),
+                model: model, size: CGSize(width: 24, height: 24), dark: dark)
+            let highContrast = try renderFreshBitmap(
+                PluginIconView(name: "Claude Desktop", artifact: nil, paths: model.store.paths, size: 24,
+                               fallback: .desktopApp, contrastOverride: .increased),
+                model: model, size: CGSize(width: 24, height: 24), dark: dark)
+            let symbolRGBA = try rgba(symbol)
+            renderedSymbols[dark] = symbolRGBA
+            XCTAssertNotEqual(symbolRGBA, try rgba(monogram),
+                              "Desktop app symbol icon must visually differ from monogram in dark=\(dark)")
+            XCTAssertNotEqual(symbolRGBA, try rgba(highContrast),
+                              "Desktop app symbol icon must respond to increased contrast in dark=\(dark)")
+        }
+        XCTAssertNotEqual(renderedSymbols[false], renderedSymbols[true],
+                          "Desktop app symbol icon must adapt between light and dark appearances")
     }
 
     @MainActor func testRenderDesktopAppShots() throws {

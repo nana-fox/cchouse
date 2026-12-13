@@ -157,6 +157,20 @@ final class PluginIconTests: XCTestCase {
         XCTAssertEqual(PluginIcon.monogram(for: "👩🏽‍💻 tools"), "👩🏽‍💻")
     }
 
+    @MainActor func testDesktopAppFallbackUsesNeutralMacwindowSymbol() {
+        let paths = CCHPaths(root: root)
+        XCTAssertEqual(PluginIcon.Fallback.desktopApp, .symbol("macwindow"))
+        XCTAssertEqual(PluginIcon.fallback(for: DesktopAppUX.name, application: true), .symbol("macwindow"))
+        XCTAssertEqual(PluginIcon.fallback(for: "Claude Desktop", application: true), .desktopApp)
+        XCTAssertEqual(PluginIcon.fallback(for: "Hello HTTP", application: false), .monogram("H"))
+        XCTAssertEqual(PluginIcon.fallback(for: "Hello HTTP"), .monogram("H"))
+
+        let desktopIcon = PluginIconView(name: "Claude Desktop", artifact: nil, paths: paths, size: 20, fallback: .desktopApp)
+        XCTAssertEqual(desktopIcon.resolvedFallback, .symbol("macwindow"))
+        let serviceIcon = PluginIconView(name: "Hello HTTP", artifact: nil, paths: paths, size: 20)
+        XCTAssertEqual(serviceIcon.resolvedFallback, .monogram("H"))
+    }
+
     private func request(_ paths: CCHPaths, sha256: String? = nil, tree: String? = nil,
                          size: PluginIcon.ThumbnailSize) -> PluginIcon.Request {
         .init(paths: paths, sha256: sha256 ?? archiveSHA256, treeSHA256: tree ?? treeSHA256, size: size)

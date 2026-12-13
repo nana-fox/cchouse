@@ -268,7 +268,7 @@ private struct DesktopExtensionRow: View {
 
     var body: some View {
         HStack(alignment: spec.note == nil ? .center : .top, spacing: 10) {
-            PluginIconView(name: name, artifact: nil, paths: rt.paths, size: 20)
+            PluginIconView(name: name, artifact: nil, paths: rt.paths, size: 20, fallback: .desktopApp)
             let stacked = wrap || spec.note != nil
             let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: spec.note == nil ? 6 : 4))
                                  : AnyLayout(HStackLayout(spacing: 12))

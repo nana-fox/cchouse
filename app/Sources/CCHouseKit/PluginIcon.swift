@@ -35,6 +35,17 @@ actor PluginIcon {
         return image
     }
 
+    enum Fallback: Equatable, Sendable {
+        case monogram(String)
+        case symbol(String)
+
+        static let desktopApp: Self = .symbol("macwindow")
+    }
+
+    static func fallback(for name: String, application: Bool = false) -> Fallback {
+        application ? .desktopApp : .monogram(monogram(for: name))
+    }
+
     static func monogram(for name: String) -> String {
         guard let first = name.first else { return "" }
         let grapheme = String(first)
@@ -87,12 +98,24 @@ actor PluginIcon {
 }
 
 struct PluginIconView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let name: String
     let artifact: PluginLibrary.Entry?
     let paths: CCHPaths
     let size: CGFloat
+    var fallback: PluginIcon.Fallback? = nil
+    var contrastOverride: ColorSchemeContrast? = nil
 
     @State private var loaded: (request: PluginIcon.Request, image: CGImage)?
+
+    var resolvedFallback: PluginIcon.Fallback {
+        fallback ?? .monogram(PluginIcon.monogram(for: name))
+    }
+
+    private var increasedContrast: Bool {
+        (contrastOverride ?? contrast) == .increased
+    }
 
     var body: some View {
         let request = artifact.map {
@@ -100,6 +123,7 @@ struct PluginIconView: View {
                                size: size <= 20 ? .card : .sheet)
         }
         let shape = RoundedRectangle(cornerRadius: size / 5)
+        let foreground = increasedContrast ? Palette.ink : Palette.ink2
         Group {
             if let loaded, loaded.request == request {
                 Image(decorative: loaded.image, scale: 2)
@@ -109,12 +133,24 @@ struct PluginIconView: View {
             } else {
                 shape.fill(Palette.controlSurface)
                     .overlay {
-                        Text(verbatim: PluginIcon.monogram(for: name))
-                            .font(.system(size: size / 2, weight: .semibold))
-                            .foregroundStyle(Palette.ink2)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.5)
-                            .padding(2)
+                        switch resolvedFallback {
+                        case .monogram(let glyph):
+                            Text(verbatim: glyph)
+                                .font(.system(size: size / 2, weight: .semibold))
+                                .foregroundStyle(foreground)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.5)
+                                .padding(2)
+                        case .symbol(let systemName):
+                            Image(systemName: systemName)
+                                .font(.system(size: size * 0.52, weight: .medium))
+                                .foregroundStyle(foreground)
+                        }
+                    }
+                    .overlay {
+                        if increasedContrast {
+                            shape.strokeBorder(Palette.hairline2, lineWidth: 1)
+                        }
                     }
             }
         }
