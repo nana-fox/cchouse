@@ -139,17 +139,37 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private enum GuestStartup: Equatable { case waiting, ready, timedOut(GuestStartupTimeout) }
 
     enum GuestStartupTimeout: LocalizedError, CustomStringConvertible {
-        case ordinary, boundFixedNode
+        case ordinary, boundFixedNode, filesystemDamaged
 
         var title: String {
             switch self {
             case .ordinary: return "账号未响应"
             case .boundFixedNode: return "已绑定网络，账号未响应"
+            case .filesystemDamaged: return "账号磁盘文件系统损坏"
             }
         }
 
-        var description: String { "\(title)，请重启后再试。" }
+        var description: String {
+            self == .filesystemDamaged ? "\(title)，无法正常启动。" : "\(title)，请重启后再试。"
+        }
         var errorDescription: String? { description }
+    }
+
+    /// Only the tail of this boot's console (truncated when the VM is built) is read.
+    nonisolated static let consoleTailBytes = 64 * 1024
+
+    /// Root filesystem mount failure or ext4 damage, read after a startup timeout only.
+    /// Generic mount failures count only when they name the root filesystem.
+    nonisolated static func consoleShowsFilesystemDamage(_ log: URL, limit: Int = consoleTailBytes) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: log) else { return false }
+        defer { try? handle.close() }
+        guard let end = try? handle.seekToEnd(), end > 0,
+              (try? handle.seek(toOffset: end - min(end, UInt64(max(limit, 0))))) != nil,
+              let tail = try? handle.readToEnd() else { return false }
+        return String(decoding: tail, as: UTF8.self).split(whereSeparator: \.isNewline).contains { line in
+            line.contains("(initramfs)") || line.contains("EXT4-fs error") || line.contains("Structure needs cleaning")
+                || (line.contains("Failed to mount") && (line.contains("root file system") || line.contains("sysroot")))
+        }
     }
 
     struct BoundNodeStartupError: Error, CustomStringConvertible {
@@ -575,8 +595,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             // End the desktop overlay on its original deadline even after guestd has answered.
             self.bootText = nil
             guard self.guestStartup == .waiting else { return }
-            self.guestStartup = .timedOut(timeout)
-            self.flushStartWaiters(for: instance, .failure(timeout))
+            let console = self.paths.logsDir(self.id).appendingPathComponent("console.log")
+            let reason: GuestStartupTimeout = Self.consoleShowsFilesystemDamage(console) ? .filesystemDamaged : timeout
+            self.guestStartup = .timedOut(reason)
+            self.flushStartWaiters(for: instance, .failure(reason))
         }
     }
 
