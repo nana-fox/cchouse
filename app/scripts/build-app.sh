@@ -209,13 +209,26 @@ else
   done
   bash "$ROOT/scripts/check-release-test-hooks.sh" "$OUT/Contents/MacOS/cchouse"
 fi
+sign_args=(--force --sign "$sign_identity")
+if [ "$sign_identity" != - ]; then
+  # Hardened Runtime enables Library Validation, which rejects embedded Sparkle.framework unless the
+  # signing identity is an Apple-issued certificate with a real TeamIdentifier (ad-hoc and local
+  # self-signed certificates like "cchouse Local Dev" have TeamIdentifier=not set).
+  probe_bin="$OUT/Contents/Resources/bin/cch"
+  codesign "${sign_args[@]}" "$probe_bin"
+  team_id="$(codesign -dv "$probe_bin" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
+  if [ -n "$team_id" ] && [ "$team_id" != "not set" ] && \
+     codesign --verify -R='anchor apple generic' "$probe_bin" >/dev/null 2>&1; then
+    sign_args+=(--options runtime)
+  fi
+fi
 for f in "$OUT/Contents/Resources/bin/"*; do
-  codesign --force --sign "$sign_identity" --options runtime "$f"
+  codesign "${sign_args[@]}" "$f"
 done
-codesign --force --sign "$sign_identity" --options runtime "$sparkle_dst/Versions/B/Autoupdate"
-codesign --force --sign "$sign_identity" --options runtime "$sparkle_dst/Versions/B/Updater.app"
-codesign --force --sign "$sign_identity" --options runtime "$sparkle_dst"
-codesign --force --sign "$sign_identity" --options runtime --entitlements "$APP_DIR/Resources/cchouse.entitlements" "$OUT"
+codesign "${sign_args[@]}" "$sparkle_dst/Versions/B/Autoupdate"
+codesign "${sign_args[@]}" "$sparkle_dst/Versions/B/Updater.app"
+codesign "${sign_args[@]}" "$sparkle_dst"
+codesign "${sign_args[@]}" --entitlements "$APP_DIR/Resources/cchouse.entitlements" "$OUT"
 codesign --verify --deep --strict --verbose=2 "$OUT"
 has_frameworks_rpath "$OUT/Contents/MacOS/cchouse" \
   || die "cchouse executable missing @executable_path/../Frameworks rpath"

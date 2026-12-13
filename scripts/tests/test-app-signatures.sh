@@ -47,6 +47,11 @@ RELEASE_LINES = [
     "TeamIdentifier=LTLULSL8A2",
 ]
 ADHOC_LINES = [
+    "CodeDirectory v=20400 size=512 flags=0x2(adhoc) hashes=10+2 location=embedded",
+    "Signature=adhoc",
+    "TeamIdentifier=not set",
+]
+ADHOC_RUNTIME_LINES = [
     "CodeDirectory v=20500 size=512 flags=0x10002(adhoc,runtime) hashes=10+2 location=embedded",
     "Signature=adhoc",
     "TeamIdentifier=not set",
@@ -102,23 +107,31 @@ with tempfile.TemporaryDirectory() as directory:
     res = run_gate("Developer ID Application: Fixture", {"*": {"lines": RELEASE_LINES}})
     assert res.returncode == 0, res.stderr
 
-    # 2. Valid ad-hoc bundle passes ad-hoc mode, rejected in release mode.
-    res = run_gate("-", {"*": {"lines": ADHOC_LINES}})
-    assert res.returncode == 0, res.stderr
-    res = run_gate("Developer ID Application: Fixture", {"*": {"lines": ADHOC_LINES}})
-    assert res.returncode != 0 and "ad-hoc signature is forbidden" in res.stderr, res
+    # 2. Valid ad-hoc bundle (with or without runtime) passes ad-hoc mode, rejected in release mode.
+    for adhoc_lines in (ADHOC_LINES, ADHOC_RUNTIME_LINES):
+        res = run_gate("-", {"*": {"lines": adhoc_lines}})
+        assert res.returncode == 0, res.stderr
+        res = run_gate("Developer ID Application: Fixture", {"*": {"lines": adhoc_lines}})
+        assert res.returncode != 0 and "ad-hoc signature is forbidden" in res.stderr, res
 
-    # 3. Missing signature on a nested Sparkle Mach-O rejected.
+    # 3. Missing signature on a nested Sparkle Mach-O rejected in both release and ad-hoc modes.
     target = "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"
-    res = run_gate("Developer ID Application: Fixture", {
-        "*": {"lines": RELEASE_LINES},
-        target: {"verify_ok": False, "dv_ok": False, "lines": []},
-    })
-    assert res.returncode != 0 and target in res.stderr, res
+    for identity, default_lines in (("Developer ID Application: Fixture", RELEASE_LINES), ("-", ADHOC_LINES)):
+        res = run_gate(identity, {
+            "*": {"lines": default_lines},
+            target: {"verify_ok": False, "dv_ok": False, "lines": []},
+        })
+        assert res.returncode != 0 and target in res.stderr, (identity, res)
 
-    res = run_gate("Developer ID Application: Fixture", {
-        "*": {"lines": RELEASE_LINES},
-        target: {"verify_ok": True, "dv_ok": False, "lines": []},
+        res = run_gate(identity, {
+            "*": {"lines": default_lines},
+            target: {"verify_ok": True, "dv_ok": False, "lines": []},
+        })
+        assert res.returncode != 0 and "unsigned or invalid" in res.stderr and target in res.stderr, (identity, res)
+
+    res = run_gate("-", {
+        "*": {"lines": ADHOC_LINES},
+        target: {"verify_ok": True, "dv_ok": True, "lines": ["Signature=adhoc", "TeamIdentifier=not set"]},
     })
     assert res.returncode != 0 and "unsigned or invalid" in res.stderr and target in res.stderr, res
 
@@ -134,18 +147,22 @@ with tempfile.TemporaryDirectory() as directory:
     })
     assert res.returncode != 0 and "unexpected TeamIdentifier" in res.stderr and updater in res.stderr, res
 
-    # 5. Missing hardened runtime flag rejected in both release and ad-hoc modes.
+    # 5. Missing hardened runtime flag is rejected in release mode, allowed in ad-hoc mode.
     no_runtime = [
         "CodeDirectory v=20400 size=512 flags=0x0(none) hashes=10+2 location=embedded",
         "Timestamp=13 Dec 2026 at 2:44:05 PM",
         "TeamIdentifier=LTLULSL8A2",
     ]
-    for identity in ("Developer ID Application: Fixture", "-"):
-        res = run_gate(identity, {
-            "*": {"lines": RELEASE_LINES if identity != "-" else ADHOC_LINES},
-            "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle": {"lines": no_runtime},
-        })
-        assert res.returncode != 0 and "missing hardened runtime flag" in res.stderr, (identity, res)
+    res = run_gate("Developer ID Application: Fixture", {
+        "*": {"lines": RELEASE_LINES},
+        "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle": {"lines": no_runtime},
+    })
+    assert res.returncode != 0 and "missing hardened runtime flag" in res.stderr, res
+    res = run_gate("-", {
+        "*": {"lines": ADHOC_LINES},
+        "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle": {"lines": ADHOC_LINES},
+    })
+    assert res.returncode == 0, res.stderr
 
     # 6. Missing secure Timestamp= (only local Signed Time=) rejected in release mode.
     no_timestamp = [
@@ -159,18 +176,20 @@ with tempfile.TemporaryDirectory() as directory:
     })
     assert res.returncode != 0 and "missing secure timestamp" in res.stderr and "xray" in res.stderr, res
 
-    # 7. Residual XPCServices directory rejected.
+    # 7. Residual XPCServices directory rejected in both release and ad-hoc modes.
     xpc_dir = sparkle / "Versions/B/XPCServices"
     xpc_dir.mkdir()
-    res = run_gate("Developer ID Application: Fixture", {"*": {"lines": RELEASE_LINES}})
-    assert res.returncode != 0 and "unexpected XPCServices" in res.stderr, res
+    for identity, default_lines in (("Developer ID Application: Fixture", RELEASE_LINES), ("-", ADHOC_LINES)):
+        res = run_gate(identity, {"*": {"lines": default_lines}})
+        assert res.returncode != 0 and "unexpected XPCServices" in res.stderr, (identity, res)
     xpc_dir.rmdir()
 
-    # 8. Residual dangling XPCServices symlink rejected.
+    # 8. Residual dangling XPCServices symlink rejected in both release and ad-hoc modes.
     xpc_link = sparkle / "XPCServices"
     xpc_link.symlink_to("Versions/Current/XPCServices")
-    res = run_gate("Developer ID Application: Fixture", {"*": {"lines": RELEASE_LINES}})
-    assert res.returncode != 0 and "unexpected XPCServices" in res.stderr, res
+    for identity, default_lines in (("Developer ID Application: Fixture", RELEASE_LINES), ("-", ADHOC_LINES)):
+        res = run_gate(identity, {"*": {"lines": default_lines}})
+        assert res.returncode != 0 and "unexpected XPCServices" in res.stderr, (identity, res)
     xpc_link.unlink()
 
     # 9. Real macOS codesign smoke check on a real Mach-O binary.
@@ -179,9 +198,15 @@ with tempfile.TemporaryDirectory() as directory:
     real_bin.parent.mkdir(parents=True)
     shutil.copyfile("/usr/bin/true", real_bin)
     real_bin.chmod(0o755)
+    subprocess.run(["codesign", "--remove-signature", str(real_bin)], check=True, capture_output=True)
+    for identity in ("-", "Developer ID Application: Fixture"):
+        res = run_gate(identity, {}, target_app=real_app, use_mock=False)
+        assert res.returncode != 0 and "invalid code signature" in res.stderr, (identity, res)
     subprocess.run(["codesign", "--force", "--sign", "-", str(real_bin)], check=True, capture_output=True)
     res = run_gate("-", {}, target_app=real_app, use_mock=False)
-    assert res.returncode != 0 and "missing hardened runtime flag" in res.stderr, res
+    assert res.returncode == 0, res.stderr
+    res = run_gate("Developer ID Application: Fixture", {}, target_app=real_app, use_mock=False)
+    assert res.returncode != 0 and "ad-hoc signature is forbidden" in res.stderr, res
     subprocess.run(["codesign", "--force", "--sign", "-", "--options", "runtime", str(real_bin)],
                    check=True, capture_output=True)
     res = run_gate("-", {}, target_app=real_app, use_mock=False)
