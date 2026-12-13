@@ -411,4 +411,127 @@ final class BackupContainerTests: XCTestCase {
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stageDir.path), [])
     }
+
+    func testVerifyPassphraseMultiChunkSingleChunkExactMultipleAndErrors() throws {
+        // 1. Multi-chunk backup (> 1 MiB, default 1 MiB chunkSize)
+        let largePayload = Data((0..<(1_200_000)).map { UInt8(($0 * 13) & 0xFF) })
+        let largeArchive = try makeFile("large-claude.tgz", data: largePayload)
+        let multiURL = tmpRoot.appendingPathComponent("multi.cchbackup")
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: largeArchive,
+            browserArchiveURL: nil,
+            passphrase: "correct-passphrase-1",
+            to: multiURL
+        )
+        let multiData = try Data(contentsOf: multiURL)
+        XCTAssertGreaterThan(multiData.count, BackupContainer.defaultProbeByteCount)
+        let multiPrefix = Data(multiData.prefix(BackupContainer.defaultProbeByteCount))
+        let multiHeader = try BackupContainer.verifyPassphrase(
+            prefixData: multiPrefix,
+            totalFileSize: UInt64(multiData.count),
+            passphrase: "correct-passphrase-1"
+        )
+        XCTAssertEqual(multiHeader.chunkSize, BackupContainer.defaultChunkSize)
+
+        XCTAssertThrowsError(try BackupContainer.verifyPassphrase(
+            prefixData: multiPrefix,
+            totalFileSize: UInt64(multiData.count),
+            passphrase: "wrong-passphrase-1"
+        )) { error in
+            XCTAssertEqual(error as? BackupContainer.Error, .corruptOrWrongPassphrase)
+        }
+
+        // Forged totalFileSize that flips isFinal must fail.
+        let multiInfo = try BackupContainer.inspectPrefixHeader(multiPrefix, totalFileSize: UInt64(multiData.count))
+        XCTAssertFalse(multiInfo.isFinal)
+        XCTAssertThrowsError(try BackupContainer.verifyPassphrase(
+            prefixData: multiPrefix,
+            totalFileSize: multiInfo.chunk0EndBytes,
+            passphrase: "correct-passphrase-1"
+        ))
+
+        // 2. Single-chunk small backup (< 1 MiB, isFinal == true)
+        let smallURL = tmpRoot.appendingPathComponent("small.cchbackup")
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: nil,
+            browserArchiveURL: nil,
+            passphrase: "small-passphrase-1",
+            to: smallURL
+        )
+        let smallData = try Data(contentsOf: smallURL)
+        XCTAssertLessThan(smallData.count, BackupContainer.defaultProbeByteCount)
+        let smallInfo = try BackupContainer.inspectPrefixHeader(smallData, totalFileSize: UInt64(smallData.count))
+        XCTAssertTrue(smallInfo.isFinal)
+        _ = try BackupContainer.verifyPassphrase(
+            prefixData: smallData,
+            totalFileSize: UInt64(smallData.count),
+            passphrase: "small-passphrase-1"
+        )
+        XCTAssertThrowsError(try BackupContainer.verifyPassphrase(
+            prefixData: smallData,
+            totalFileSize: UInt64(smallData.count),
+            passphrase: "small-wrong-pass-1"
+        )) { error in
+            XCTAssertEqual(error as? BackupContainer.Error, .corruptOrWrongPassphrase)
+        }
+
+        // 3. Exact chunk multiple + empty final chunk (chunk0 is full, total has 20-byte empty final frame)
+        let probeSmall = tmpRoot.appendingPathComponent("probe-exact.cchbackup")
+        let dummyArchive = try makeFile("dummy.tgz", data: Data(repeating: 0xAA, count: 16))
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: dummyArchive,
+            browserArchiveURL: nil,
+            passphrase: "exact-passphrase-1",
+            to: probeSmall,
+            chunkSize: BackupContainer.minChunkSize
+        )
+        let probeOpened = try BackupContainer.open(
+            at: probeSmall,
+            passphrase: "exact-passphrase-1",
+            stagingDirectory: tmpRoot.appendingPathComponent("exact-stage", isDirectory: true)
+        )
+        let manifestBytes = try JSONEncoder().encode(probeOpened.manifest).count
+        // Compute exact claude archive length so total TLV plaintext == minChunkSize (65536).
+        // TLV overhead: (1+4+manifestBytes) + (1+4+archiveLen) == 65536
+        let rawArchiveLen = BackupContainer.minChunkSize - (5 + manifestBytes + 5)
+        // Re-verify manifest size with real SHA256 (JSON length is identical since SHA256 hex is always 64 chars).
+        let exactArchive = try makeFile("exact.tgz", data: Data(repeating: 0x5A, count: rawArchiveLen))
+        let exactURL = tmpRoot.appendingPathComponent("exact.cchbackup")
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: exactArchive,
+            browserArchiveURL: nil,
+            passphrase: "exact-passphrase-1",
+            to: exactURL,
+            chunkSize: BackupContainer.minChunkSize
+        )
+        let exactData = try Data(contentsOf: exactURL)
+        let exactInfo = try BackupContainer.inspectPrefixHeader(exactData, totalFileSize: UInt64(exactData.count))
+        XCTAssertFalse(exactInfo.isFinal, "exact multiple chunk must have a trailing empty final frame")
+        XCTAssertEqual(exactInfo.chunk0EndBytes + 20, UInt64(exactData.count))
+        _ = try BackupContainer.verifyPassphrase(
+            prefixData: exactData,
+            totalFileSize: UInt64(exactData.count),
+            passphrase: "exact-passphrase-1"
+        )
+
+        // 4. Truncated header / bad magic / truncated chunk0
+        XCTAssertThrowsError(try BackupContainer.verifyPassphrase(
+            prefixData: Data("BADMAGIC12345678".utf8),
+            totalFileSize: 100,
+            passphrase: "correct-passphrase-1"
+        ))
+        XCTAssertThrowsError(try BackupContainer.verifyPassphrase(
+            prefixData: Data(multiData.prefix(20)),
+            totalFileSize: UInt64(multiData.count),
+            passphrase: "correct-passphrase-1"
+        ))
+    }
 }

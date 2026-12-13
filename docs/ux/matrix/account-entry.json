@@ -44,6 +44,24 @@
     }
   },
   {
+    "id" : "verifying-link",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "downloading",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "download-interrupted",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
     "id" : "inspecting",
     "spec" : {
       "title" : "恢复账号"

@@ -47,9 +47,11 @@ enum AccountBackupCoordinator {
             case resumingBrowser
             case stoppingTempVM
             case encrypting(completedBytes: UInt64, totalBytes: UInt64)
+            case uploading(completedBytes: UInt64, totalBytes: UInt64)
         }
 
         var stage: Stage
+        var isLinkExport: Bool = false
 
         var label: String {
             switch stage {
@@ -63,20 +65,35 @@ enum AccountBackupCoordinator {
                     return String(format: "正在加密备份… %.1f / %.1f MB", Double(done) / 1_048_576, Double(total) / 1_048_576)
                 }
                 return "正在加密备份…"
+            case .uploading(let done, let total):
+                if total > 0 {
+                    return "正在上传 \(BackupLinkError.formatMB(done)) / \(BackupLinkError.formatMB(total))"
+                }
+                return "正在上传…"
             }
         }
 
         var fraction: Double {
+            let localFraction: Double
             switch stage {
-            case .preparingVM: return 0.12
-            case .quiescingBrowser: return 0.25
-            case .extractingState: return 0.45
-            case .resumingBrowser: return 0.60
-            case .stoppingTempVM: return 0.68
+            case .preparingVM: localFraction = 0.12
+            case .quiescingBrowser: localFraction = 0.25
+            case .extractingState: localFraction = 0.45
+            case .resumingBrowser: localFraction = 0.60
+            case .stoppingTempVM: localFraction = 0.68
             case .encrypting(let done, let total):
-                guard total > 0 else { return 0.85 }
-                return 0.70 + 0.30 * min(1, Double(done) / Double(total))
+                if total > 0 {
+                    localFraction = 0.70 + 0.30 * min(1, Double(done) / Double(total))
+                } else {
+                    localFraction = 0.85
+                }
+            case .uploading(let done, let total):
+                // P1-9: Uploading occupies 50%..100% monotonically.
+                guard total > 0 else { return 0.50 }
+                return 0.50 + 0.50 * min(1, Double(done) / Double(total))
             }
+            // P1-9: Packing + encrypting occupies 0%..50% for link export.
+            return isLinkExport ? (localFraction * 0.50) : localFraction
         }
     }
 
@@ -243,6 +260,49 @@ enum AccountBackupCoordinator {
         let trimmed = commit.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "dev" else { return nil }
         return trimmed
+    }
+
+    @MainActor
+    static func exportAccountToLink(
+        host: any BackupAccountHost,
+        store: AccountStore,
+        passphrase rawPassphrase: String,
+        includeProxySecret: Bool,
+        client: BackupLinkClient = BackupLinkClient(),
+        appVersion: String? = nil,
+        expectedGuestBuild: String? = expectedGuestBuild(),
+        onProgress: @escaping @MainActor (ExportProgress) -> Void = { _ in }
+    ) async throws -> BackupLinkReceipt {
+        // P1-4: Use host-private upload staging dir (`run/backup-link-up-<uuid>/`), never mounted into guest VMs.
+        let uploadDir = try store.prepareBackupLinkUploadDir(opID: UUID())
+        defer { try? FileManager.default.removeItem(at: uploadDir) }
+        let archiveURL = uploadDir.appendingPathComponent("archive.cchbackup")
+
+        try await exportAccount(
+            host: host,
+            store: store,
+            passphrase: rawPassphrase,
+            includeProxySecret: includeProxySecret,
+            destinationURL: archiveURL,
+            appVersion: appVersion,
+            expectedGuestBuild: expectedGuestBuild,
+            onProgress: { progress in
+                onProgress(.init(stage: progress.stage, isLinkExport: true))
+            }
+        )
+
+        onProgress(.init(stage: .uploading(completedBytes: 0, totalBytes: 0), isLinkExport: true))
+        return try await client.uploadAndActivate(
+            fileURL: archiveURL,
+            accountID: host.id,
+            accountMachineIDB64: host.config.machineIdB64,
+            store: store,
+            onProgress: { done, total in
+                Task { @MainActor in
+                    onProgress(.init(stage: .uploading(completedBytes: done, totalBytes: total), isLinkExport: true))
+                }
+            }
+        )
     }
 
     @MainActor
@@ -615,6 +675,7 @@ enum AccountBackupCoordinator {
         probe: AccountConfig.Probe? = nil,
         targetBaseChromiumMajor: Int? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
+        linkIDsToCleanOnSuccess: Set<String> = [],
         makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
     ) async throws -> AccountConfig {
@@ -684,6 +745,7 @@ enum AccountBackupCoordinator {
         let host = makeRuntime(config)
         guard needsGuestRestore else {
             inspected.cleanup()
+            BackupLinkDownloadStore(paths: store.paths).removeCompleteCopies(for: linkIDsToCleanOnSuccess)
             return config
         }
 
@@ -691,7 +753,8 @@ enum AccountBackupCoordinator {
         do {
             return try await restoreGuestState(
                 host: host, config: config, inspected: inspected, store: store,
-                restoreBrowser: restoreBrowser, expectedGuestBuild: expectedGuestBuild, onProgress: onProgress
+                restoreBrowser: restoreBrowser, expectedGuestBuild: expectedGuestBuild,
+                linkIDsToCleanOnSuccess: linkIDsToCleanOnSuccess, onProgress: onProgress
             )
         } catch {
             inspected.cleanup()
@@ -726,6 +789,7 @@ enum AccountBackupCoordinator {
         store: AccountStore,
         restoreBrowser: Bool,
         expectedGuestBuild: String?,
+        linkIDsToCleanOnSuccess: Set<String>,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void
     ) async throws -> AccountConfig {
         guard let permit = host.beginOperation(.restore) else {
@@ -832,6 +896,7 @@ enum AccountBackupCoordinator {
                 try store.clearRestorePending(config.id)
                 await cleanupGuestPhase()
                 inspected.cleanup()
+                BackupLinkDownloadStore(paths: store.paths).removeCompleteCopies(for: linkIDsToCleanOnSuccess)
                 return config
             } catch {
                 await cleanupGuestPhase()

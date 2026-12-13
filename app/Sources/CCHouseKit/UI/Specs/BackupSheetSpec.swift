@@ -21,6 +21,7 @@ struct AccountEntrySpec: Encodable {
 
 struct RestoreSheetSpec: Encodable {
     static let failedNodeNote = "备份中的网络不可用，恢复后需重新绑定。"
+    static let downloadingNote = "密码正确。中途断开也能接着下载。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
@@ -31,7 +32,10 @@ struct RestoreSheetSpec: Encodable {
     static func derive(phase: RestoreFlow.Phase, pendingNode: Bool = false) -> Self {
         switch phase {
         case .pickFile: return .init(primaryTitle: "继续", hasCancel: true, canGoToNew: true)
-        case .inspecting, .restoring: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
+        case .verifyingLink, .downloading, .inspecting, .restoring:
+            return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
+        case .downloadInterrupted:
+            return .init(primaryTitle: "继续下载", hasCancel: true)
         case .preview: return .init(primaryTitle: "恢复", secondaryTitle: "返回", hasCancel: true)
         case .failed: return .init(primaryTitle: nil, secondaryTitle: "返回", hasCancel: true, canGoToNew: true)
         case .createdIncomplete: return .init(primaryTitle: "前往账号")
@@ -45,7 +49,9 @@ struct RestoreSheetSpec: Encodable {
 struct ExportSheetSpec: Encodable {
     /// Issue #176: what a bound proxy backup carries, said before the passphrase is chosen.
     static let nodeSecretNote = "备份包含代理连接信息，并使用此密码加密。"
+    static let uploadingNote = "上传的是加密后的文件，没有密码无法打开。"
     let primaryTitle: String?
+    var extraTitle: String? = nil
     var secondaryTitle: String? = nil
     var hasCancel = false
     var isWorking = false
@@ -61,12 +67,15 @@ struct ExportSheetSpec: Encodable {
                        lifecycleRefusal: String?, stopping: Bool) -> Self {
         switch phase {
         case .form:
-            return .init(primaryTitle: "导出…", hasCancel: true,
+            // Main action remains "保存到本机…" so pressing Return never uploads.
+            return .init(primaryTitle: "保存到本机…", extraTitle: "生成备份链接", hasCancel: true,
                          refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil),
                          nodeNote: includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : nil)
         case .working: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
         case .failed: return .init(primaryTitle: nil, secondaryTitle: "返回", hasCancel: true)
         case .done: return .init(primaryTitle: "完成", secondaryTitle: "在访达中显示")
+        case .linkCreated(_, _, _, let isRevoked):
+            return .init(primaryTitle: "完成", secondaryTitle: isRevoked ? nil : "撤销链接")
         }
     }
 }

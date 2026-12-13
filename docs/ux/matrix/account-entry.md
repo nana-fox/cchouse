@@ -11,6 +11,9 @@
 | new-building | 新建账号 | — | — |
 | new-ready | 新建账号 | — | — |
 | pick-file | 恢复账号 | — | 返回新建账号 |
+| verifying-link | 恢复账号 | — | — |
+| downloading | 恢复账号 | — | — |
+| download-interrupted | 恢复账号 | — | — |
 | inspecting | 恢复账号 | — | — |
 | preview-no-secret | 恢复账号 | — | — |
 | preview-checking | 恢复账号 | — | — |

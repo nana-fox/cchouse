@@ -1,6 +1,6 @@
 # 单账号备份容器 `CCHBK01`
 
-`.cchbackup` 封装单个账号的配置，以及可选的代理凭据、Claude Code 状态和 Chromium 状态。宿主由 `BackupContainer` 读写容器，由 `AccountBackupCoordinator` 编排导出与恢复。客机由 `LogicalStateScripts` 生成和安装逻辑态归档。
+`.cchbackup` 封装单个账号的配置，以及可选的代理凭据、Claude Code 状态和 Chromium 状态。宿主由 `BackupContainer` 读写容器，由 `AccountBackupCoordinator` 编排导出与恢复。客机由 `LogicalStateScripts` 生成和安装逻辑态归档。通过一次性链接传输 `.cchbackup` 密文的客户端接口见 [备份链接客户端接口契约](backup-link.md)。
 
 ## 文件结构与密钥派生
 

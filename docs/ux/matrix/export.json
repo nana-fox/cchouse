@@ -4,10 +4,11 @@
     "mode" : "fixed_node",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
       "nodeNote" : "备份包含代理连接信息，并使用此密码加密。",
-      "primaryTitle" : "导出…"
+      "primaryTitle" : "保存到本机…"
     }
   },
   {
@@ -15,10 +16,11 @@
     "mode" : "fixed_node",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
       "nodeNote" : "备份包含代理连接信息，并使用此密码加密。",
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "正在重置"
     }
   },
@@ -27,15 +29,25 @@
     "mode" : "fixed_node",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
       "nodeNote" : "备份包含代理连接信息，并使用此密码加密。",
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "账号正在关机，请稍候。"
     }
   },
   {
     "id" : "fixedNode-working",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "fixedNode-uploading-link",
     "mode" : "fixed_node",
     "needsBinding" : false,
     "spec" : {
@@ -65,13 +77,35 @@
     }
   },
   {
+    "id" : "fixedNode-link-created",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "撤销链接"
+    }
+  },
+  {
+    "id" : "fixedNode-link-revoked",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成"
+    }
+  },
+  {
     "id" : "pendingFixedNode-form",
     "mode" : "fixed_node",
     "needsBinding" : true,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…"
+      "primaryTitle" : "保存到本机…"
     }
   },
   {
@@ -79,9 +113,10 @@
     "mode" : "fixed_node",
     "needsBinding" : true,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "正在重置"
     }
   },
@@ -90,14 +125,24 @@
     "mode" : "fixed_node",
     "needsBinding" : true,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "账号正在关机，请稍候。"
     }
   },
   {
     "id" : "pendingFixedNode-working",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "pendingFixedNode-uploading-link",
     "mode" : "fixed_node",
     "needsBinding" : true,
     "spec" : {
@@ -127,13 +172,35 @@
     }
   },
   {
+    "id" : "pendingFixedNode-link-created",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "撤销链接"
+    }
+  },
+  {
+    "id" : "pendingFixedNode-link-revoked",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成"
+    }
+  },
+  {
     "id" : "hostDirect-form",
     "mode" : "host_direct",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…"
+      "primaryTitle" : "保存到本机…"
     }
   },
   {
@@ -141,9 +208,10 @@
     "mode" : "host_direct",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "正在重置"
     }
   },
@@ -152,14 +220,24 @@
     "mode" : "host_direct",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "账号正在关机，请稍候。"
     }
   },
   {
     "id" : "hostDirect-working",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "hostDirect-uploading-link",
     "mode" : "host_direct",
     "needsBinding" : false,
     "spec" : {
@@ -189,13 +267,35 @@
     }
   },
   {
+    "id" : "hostDirect-link-created",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "撤销链接"
+    }
+  },
+  {
+    "id" : "hostDirect-link-revoked",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成"
+    }
+  },
+  {
     "id" : "offline-form",
     "mode" : "offline",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…"
+      "primaryTitle" : "保存到本机…"
     }
   },
   {
@@ -203,9 +303,10 @@
     "mode" : "offline",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "正在重置"
     }
   },
@@ -214,14 +315,24 @@
     "mode" : "offline",
     "needsBinding" : false,
     "spec" : {
+      "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "导出…",
+      "primaryTitle" : "保存到本机…",
       "refusal" : "账号正在关机，请稍候。"
     }
   },
   {
     "id" : "offline-working",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "offline-uploading-link",
     "mode" : "offline",
     "needsBinding" : false,
     "spec" : {
@@ -248,6 +359,27 @@
       "isWorking" : false,
       "primaryTitle" : "完成",
       "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
+    "id" : "offline-link-created",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "撤销链接"
+    }
+  },
+  {
+    "id" : "offline-link-revoked",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成"
     }
   }
 ]

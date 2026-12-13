@@ -39,6 +39,7 @@ struct CCSheetFooter: View {
 
     var leading: Action? = nil
     var secondary: Action? = nil
+    var extra: Action? = nil
     var primary: Action? = nil
 
     var bindsEscape: Bool { secondary?.cancels == true }
@@ -48,6 +49,7 @@ struct CCSheetFooter: View {
             leading?.button()
             Spacer(minLength: 8)
             secondary?.button()
+            extra?.button()
             primary?.button(primary: true)
         }
     }
@@ -415,18 +417,22 @@ struct CCTextField: View {
     /// A status dot at the field's right end (e.g. the node link's validity).
     var dot: Color? = nil
     var error: String? = nil
+    /// Draws the red error border without rendering inline error text inside this view
+    /// (used when the error message sits below an enclosing HStack row).
+    var invalid: Bool = false
     /// VoiceOver name; defaults to the enclosing `CCFormField`'s label, then the placeholder.
     var accessibilityLabel: String? = nil
     @FocusState private var isFocused: Bool
     @Environment(\.ccFieldLabel) private var fieldLabel
 
     init(text: Binding<String>, placeholder: String, style: Style = .text, dot: Color? = nil, error: String? = nil,
-         accessibilityLabel: String? = nil) {
+         invalid: Bool = false, accessibilityLabel: String? = nil) {
         self._text = text
         self.placeholder = placeholder
         self.style = style
         self.dot = dot
         self.error = error
+        self.invalid = invalid
         self.accessibilityLabel = accessibilityLabel
     }
 
@@ -437,6 +443,8 @@ struct CCTextField: View {
                     .textFieldStyle(.plain)
                     .font(font)
                     .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .focused($isFocused)
                     .accessibilityLabel(accessibilityLabel ?? fieldLabel ?? placeholder)
                 if let dot { StatusDot(color: dot, size: 6.5) }
@@ -453,7 +461,7 @@ struct CCTextField: View {
                     .shadow(color: isFocused ? Palette.accent.opacity(0.14) : .clear, radius: 4)
             )
             .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous),
-                            isFocused ? Palette.accent.opacity(0.85) : (error != nil ? Palette.red.opacity(0.6) : Palette.hairline2),
+                            isFocused ? Palette.accent.opacity(0.85) : ((invalid || error != nil) ? Palette.red.opacity(0.6) : Palette.hairline2),
                             width: isFocused ? 1.5 : 0.5)
             .animation(.easeOut(duration: 0.12), value: isFocused)
             if let error {

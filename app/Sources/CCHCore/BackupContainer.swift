@@ -199,6 +199,19 @@ public enum BackupContainer {
     public static let maxChunkSize = 4_194_304
     public static let defaultMaxPlaintextBytes: UInt64 = 2 * 1024 * 1024 * 1024
     public static let defaultMaxEntryBytes: UInt64 = 1_073_741_824
+    /// 8 (magic) + 4 (headerLen) + 65,536 (maxHeaderBytes) + 4 (frameLen) + 1,048,576 (defaultChunkSize) + 16 (tag).
+    public static let defaultProbeByteCount = magic.count + 4 + maxHeaderBytes + 4 + defaultChunkSize + aeadTagByteCount
+    /// Minimum possible valid CCHBK01 file size: magic (8) + headerLen (4) + header (>=1) + frameLen (4) + tag (16).
+    public static let minContainerBytes: UInt64 = UInt64(magic.count + 4 + 1 + 4 + aeadTagByteCount)
+
+    public struct PrefixHeaderInfo: Equatable, Sendable {
+        public let header: Header
+        public let headerLength: Int
+        public let plainLength: Int
+        /// Total byte count from offset 0 through the end of chunk 0 (`12 + headerLength + 4 + plainLength + 16`).
+        public let chunk0EndBytes: UInt64
+        public let isFinal: Bool
+    }
 
     static let hkdfInfo = Data("cchouse-backup-v1".utf8)
     static let saltByteCount = 32
@@ -706,6 +719,125 @@ public enum BackupContainer {
         let result = try tlvDecoder.finalize(createdAt: header.createdAt)
         openedSuccessfully = true
         return result
+    }
+
+    // MARK: - Prefix Inspection & Passphrase Verification (Chunk 0)
+
+    /// Parses the plaintext container header and chunk 0 frame length from an initial byte prefix.
+    /// Does not require the full chunk 0 ciphertext to be present yet so callers can compute the exact
+    /// byte range needed when `chunk_size > 1 MiB`.
+    public static func inspectPrefixHeader(_ prefixData: Data, totalFileSize: UInt64) throws -> PrefixHeaderInfo {
+        guard totalFileSize >= minContainerBytes else {
+            throw Error.invalidFormat("备份文件长度非法")
+        }
+        guard prefixData.count >= magic.count + 4 else {
+            throw Error.invalidFormat("备份文件头部不完整")
+        }
+        let start = prefixData.startIndex
+        let magicBytes = Data(prefixData[start..<(start + magic.count)])
+        guard magicBytes == magic else {
+            throw Error.invalidFormat("不是有效的 cchouse 备份文件")
+        }
+        let lenStart = start + magic.count
+        let headerLen = Int(readBigEndianUInt32(Data(prefixData[lenStart..<(lenStart + 4)])))
+        guard headerLen > 0, headerLen <= maxHeaderBytes else {
+            throw Error.invalidFormat("Header 长度非法")
+        }
+        let headerEndOffset = magic.count + 4 + headerLen
+        guard prefixData.count >= headerEndOffset + 4 else {
+            throw Error.invalidFormat("备份文件头部或首块长度不完整")
+        }
+        let headerData = Data(prefixData[(start + magic.count + 4)..<(start + headerEndOffset)])
+        let header: Header
+        do {
+            header = try jsonDecoder().decode(Header.self, from: headerData)
+        } catch {
+            throw Error.invalidFormat("无法解析备份 Header")
+        }
+        guard header.formatVersion == currentFormatVersion else {
+            throw Error.unsupportedVersion(header.formatVersion)
+        }
+        guard header.kdf.alg == "pbkdf2-hmac-sha256",
+              let salt = Data(base64Encoded: header.kdf.saltB64),
+              salt.count == saltByteCount,
+              (minIterations...maxIterations).contains(header.kdf.iterations)
+        else {
+            throw Error.invalidFormat("不支持或过弱的 KDF 参数")
+        }
+        guard header.cipher == "aes-256-gcm-chunked",
+              (minChunkSize...maxChunkSize).contains(header.chunkSize)
+        else {
+            throw Error.invalidFormat("不支持的加密参数")
+        }
+
+        let plainLen = Int(readBigEndianUInt32(Data(prefixData[(start + headerEndOffset)..<(start + headerEndOffset + 4)])))
+        guard plainLen <= header.chunkSize else {
+            throw Error.invalidFormat("分块长度超出限制")
+        }
+        let chunk0EndBytes = UInt64(headerEndOffset) + 4 + UInt64(plainLen) + UInt64(aeadTagByteCount)
+        guard chunk0EndBytes <= totalFileSize else {
+            throw Error.invalidFormat("首块长度超出备份文件总大小")
+        }
+        let isFinal = (chunk0EndBytes == totalFileSize)
+        if isFinal {
+            guard plainLen < header.chunkSize else {
+                throw Error.invalidFormat("末块长度异常")
+            }
+        } else {
+            guard plainLen == header.chunkSize else {
+                throw Error.invalidFormat("非末块长度与 chunk_size 不一致或存在尾随数据")
+            }
+        }
+        return PrefixHeaderInfo(
+            header: header,
+            headerLength: headerLen,
+            plainLength: plainLen,
+            chunk0EndBytes: chunk0EndBytes,
+            isFinal: isFinal
+        )
+    }
+
+    /// Verifies the backup passphrase using only the container header and chunk 0.
+    public static func verifyPassphrase(
+        prefixData: Data,
+        totalFileSize: UInt64,
+        passphrase rawPassphrase: String
+    ) throws -> Header {
+        let passphrase = normalizePassphrase(rawPassphrase)
+        guard !passphrase.isEmpty else {
+            throw Error.corruptOrWrongPassphrase
+        }
+        let info = try inspectPrefixHeader(prefixData, totalFileSize: totalFileSize)
+        guard UInt64(prefixData.count) >= info.chunk0EndBytes else {
+            throw Error.invalidFormat("首块加密数据不完整")
+        }
+
+        let start = prefixData.startIndex
+        let headerEndOffset = magic.count + 4 + info.headerLength
+        let headerData = Data(prefixData[(start + magic.count + 4)..<(start + headerEndOffset)])
+        let headerPrefix = makeHeaderPrefix(headerData: headerData)
+        let headerHash = Data(SHA256.hash(data: headerPrefix))
+
+        guard let salt = Data(base64Encoded: info.header.kdf.saltB64), salt.count == saltByteCount else {
+            throw Error.invalidFormat("不支持或过弱的 KDF 参数")
+        }
+        let masterKey = try deriveMasterKey(passphrase: passphrase, salt: salt, iterations: info.header.kdf.iterations)
+        let contentKey = deriveContentKey(masterKey: masterKey, headerHash: headerHash)
+
+        let cipherStart = start + headerEndOffset + 4
+        let cipherEnd = cipherStart + info.plainLength
+        let tagEnd = cipherEnd + aeadTagByteCount
+        let ciphertext = prefixData[cipherStart..<cipherEnd]
+        let tag = prefixData[cipherEnd..<tagEnd]
+        let nonce = makeNonce(index: 0)
+        let aad = makeChunkAAD(headerHash: headerHash, index: 0, isFinal: info.isFinal)
+        do {
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+            _ = try AES.GCM.open(box, using: contentKey, authenticating: aad)
+        } catch {
+            throw Error.corruptOrWrongPassphrase
+        }
+        return info.header
     }
 
     // MARK: - Helpers

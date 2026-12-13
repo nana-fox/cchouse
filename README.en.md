@@ -28,7 +28,7 @@ The interface is in Chinese. The labels below match the controls in the app.
 
 1. Open cchouse and wait for runtime and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试).
 2. New accounts default to **Light** (轻量). For Claude Desktop, **before creating the account**, open **Preferences** (偏好设置, `⌘,`) and set **New account configuration** (新账号的配置) to **Standard** (标准, 6 GB / 6144 MiB).
-3. Click **New account** (+ 新建账号) and enter a name. For **Dedicated proxy** (独立代理, the default), paste one proxy link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线).
+3. Click **New account** (+ 新建账号) and enter a name. For **Dedicated proxy** (独立代理, the default), paste one proxy link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线). If you already have a backup file or backup link, press `⌘⇧R` to restore.
 4. Once online, sign in to claude.ai in **Browser** (浏览器). For Claude Code, open **Terminal** (终端), type `claude` and follow the sign-in prompts. Browser sign-in alone may leave the CLI signed out.
 5. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The account can read and write the folder.
 
@@ -57,16 +57,16 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 - **Dedicated proxy** routes the account through the bound proxy with no direct fallback. Different proxies can share an exit. Choose distinct exits and verify their IPs under **Overview → Network exit** (概览 → 网络出口). Binding a proxy prevents switching back to Local Network.
 - **Local Network** uses macOS `VZNAT` and **does not isolate your exit IP**. Accounts share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables account networking until you bind a proxy. Folder access and clipboard sync have separate controls.
 - For dedicated proxies, forwarding stops within one second of a pause, proxy switch, proxy process exit or a change in the Mac’s network. While waiting for a response, silent loss is detected within 20 seconds of the first unanswered request. Forwarding stops within one second of confirmation. An idle green dot reflects the last known state.
-- Account settings stay on the Mac. The Mac downloads components and checks for updates. Browsers, Claude and other tools make requests to the services you use.
+- Account settings stay on the Mac. The Mac downloads components, checks for updates, and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
 - Share only necessary folders. Files written by the account, including `.git/hooks`, `.envrc` and `.vscode/tasks.json`, may run on the host when you use Git, load an environment or run IDE tasks.
 
 ## Back up and restore
 
-Choose **Export backup** (导出备份…) from the account menu. Keep the password safe. The encrypted file includes account settings, available browser and Claude Code sign-in state, and bound proxy connection details.
+Choose **Export backup** (导出备份…) from the account menu to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes account settings, available browser and Claude Code sign-in state, and bound proxy connection details.
 
 **The backup excludes** desktop app installation records, data and logins, as well as service extension data and other files inside the account. Save work files separately. Mac project folders stay on the Mac.
 
-Press `⌘⇧R` to restore, select the backup and enter the password. Reauthorize project folders and sign in again if prompted. Local Network accounts restore offline by default. Rebind an unavailable proxy. Verify the result before deleting the original.
+Press `⌘⇧R` to restore, paste a backup link or select a backup file, and enter the password. Reauthorize project folders and sign in again if prompted. Local Network accounts restore offline by default. Rebind an unavailable proxy. Verify the result before deleting the original.
 
 ## Uninstall safely
 

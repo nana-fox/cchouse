@@ -57,9 +57,11 @@
 │   ├── <account-id>.json        # 活动代理凭据
 │   ├── .<account-id>.replacement # 换节点待提交凭据
 │   ├── plugins/<account-id>/<plugin-id>.json # 扩展稳定端口与令牌（目录 0700、文件 0600）
-│   └── host-activation/        # 宿主激活专用目录（0700）
-│       ├── .host-activation.lock # 宿主激活记录锁（0600）
-│       └── state.json           # 宿主激活的原配置快照与已应用值指纹（0600）
+│   ├── host-activation/        # 宿主激活专用目录（0700）
+│   │   ├── .host-activation.lock # 宿主激活记录锁（0600）
+│   │   └── state.json           # 宿主激活的原配置快照与已应用值指纹（0600）
+│   └── backup-links/            # 备份链接撤销凭据与待核实激活记录（目录 0700、文件 0600）
+│       └── <account-id>.json    # 含账号代次与机器标识、active 与 activation_pending（不含密码）
 └── run/
     ├── app.lock                 # flock，保证一个数据根只有一个应用实例
     ├── control.sock             # 本机同 UID 控制入口（0600）
@@ -67,7 +69,9 @@
     ├── xray-<owner>.pid         # 清理本实例遗留代理进程
     ├── base-paused              # 用户主动暂停准备的标记（0600）
     ├── base-staging-<uuid>/     # 离线装盘、校验和原子交换工作区
-    └── backup-stage-*/         # backup-stage-{export,restore}-<uuid>（0700）
+    ├── backup-stage-*/          # backup-stage-{export,restore}-<uuid>（0700）
+    ├── backup-link-up-<uuid>/   # 仅宿主可访问的待上传密文暂存（0700，绝不挂载进客机）
+    └── backup-link-dl-<hash>/   # 按 link_id 摘要命名的断点与本机完整副本（0700，文件 0600）
 ```
 
 账号 ID 满足 `^[a-z0-9][a-z0-9-]{0,31}$`。正常名称按 `accounts/` 的目录项占用，未能加载的账号也占用 ID。只有真实默认根目录的非测试运行可创建 `~/.cchouse/run` 便捷链接，现有外部项不覆盖。
@@ -105,6 +109,8 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 ### 备份暂存与恢复标记
 
 `run/backup-stage-*` 暂存未加密的 Claude Code 与 Chromium 逻辑态归档。目录权限为 `0700`，App 尝试将其排除出系统备份。导出时向客机可写挂载，恢复时只读挂载。恢复预览返回重新选文件或退出弹窗时清理未使用的暂存。正在恢复的暂存由恢复任务结束后清理。App 启动时再次清扫残留。
+
+`run/backup-link-up-<uuid>/`（`0700`，排除系统备份）仅由宿主访问、绝不挂载给客机，用于暂存待上传的 `.cchbackup` 密文，上传结束、取消或启动清扫时删除。`run/backup-link-dl-<sha256(link_id) 前 16 位>/`（`0700`，内部文件 `0600`）存放链接下载断点（`payload.cchbackup.part`、`state.json`，进度以 `.part` 实际文件长度为准）及全文件 SHA-256 校验通过后的本机完整副本（`payload.cchbackup`，晋升后删除 `download_token`）。完整副本不做按天数清扫，仅在恢复成功后删除；未完成断点在超过 `expires_at` 或损坏时由启动清扫清理。`$CCHOUSE_HOME/secrets/backup-links/<account-id>.json`（`0600` 原子写，不升 `layout-version`，不含密码）存放单账号活动链接撤销凭据与待核实激活记录，账号删除事务按代次与机器标识比对清理且不联网。参见 [备份链接客户端接口契约](backup-link.md)。
 
 待写入客机登录态时，建号事务一并发布 `.restore-pending`。客机写入成功且 Chromium 暂停租约解除后删除该标记。失败或中断遗留的标记在账号概览提示恢复未完成。`.restored-folders.json` 随建号事务写入来源共享目录名的 JSON 数组，只供用户在目标机重新授权时参考。参见 [备份容器契约](backup-container.md)。
 

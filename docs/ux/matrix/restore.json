@@ -9,6 +9,31 @@
     }
   },
   {
+    "id" : "verifying-link",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "downloading",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "download-interrupted",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "继续下载"
+    }
+  },
+  {
     "id" : "inspecting",
     "spec" : {
       "canGoToNew" : false,
