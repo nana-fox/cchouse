@@ -363,6 +363,7 @@ final class BackupLinkClient: @unchecked Sendable {
     static let fixedUserAgent = "cchouse"
     static let minUploadChunkSize: UInt64 = 1_048_576
     static let maxUploadChunkSize: UInt64 = 67_108_864
+    static let maxUploadFailureBudget: Int = 64
     private static let apiPrefix = "/api/v1/backup-links"
     private static let maxAllowedDownloadBytes: UInt64 = BackupContainer.defaultMaxPlaintextBytes + 64 * 1024 * 1024
 
@@ -374,7 +375,15 @@ final class BackupLinkClient: @unchecked Sendable {
     var allowsLoopbackHTTPForTesting = false
     var simulateDiskFullForTesting = false
     var uploadRetryDelayNanosecondsForTesting: UInt64?
+    var nowForTesting: (@Sendable () -> Date)?
     #endif
+
+    private var currentNow: Date {
+        #if DEBUG
+        if let nowForTesting { return nowForTesting() }
+        #endif
+        return Date()
+    }
 
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -1288,21 +1297,34 @@ final class BackupLinkClient: @unchecked Sendable {
         case transient
     }
 
-    private func uploadRetrySleep(retryAfterSeconds: Int? = nil, attempt: Int = 1) async throws {
+    private func uploadRetrySleep(
+        retryAfterSeconds: Int? = nil,
+        attempt: Int = 1,
+        deadline: Date
+    ) async throws -> Bool {
         try Task.checkCancellation()
+        let remaining = deadline.timeIntervalSince(currentNow)
+        guard remaining > 0 else { return false }
         #if DEBUG
         if let custom = uploadRetryDelayNanosecondsForTesting {
+            if let retryAfterSeconds, Double(retryAfterSeconds) >= remaining {
+                return false
+            }
             try await Task.sleep(nanoseconds: custom)
-            return
+            return currentNow < deadline
         }
         #endif
         let secs: Double
         if let retryAfterSeconds, retryAfterSeconds > 0 {
+            if Double(retryAfterSeconds) >= remaining { return false }
             secs = Double(min(retryAfterSeconds, 30))
         } else {
             secs = min(pow(2.0, Double(max(attempt - 1, 0))) * 0.5, 8.0)
         }
-        try await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+        let bounded = min(secs, remaining)
+        guard bounded > 0 else { return false }
+        try await Task.sleep(nanoseconds: UInt64(bounded * 1_000_000_000))
+        return currentNow < deadline
     }
 
     private func performChunkedFileUpload(
@@ -1318,27 +1340,21 @@ final class BackupLinkClient: @unchecked Sendable {
         onProgress: @escaping @Sendable (UInt64, UInt64) -> Void
     ) async throws {
         try Task.checkCancellation()
+
+        func abandonUpload(_ error: BackupLinkError = .uploadInterrupted) async -> BackupLinkError {
+            _ = try? await revokeLink(linkID: linkID, revokeToken: revokeToken)
+            return error
+        }
+
         let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw BackupLinkError.uploadInterrupted }
+        guard fd >= 0 else { throw await abandonUpload() }
         defer { close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               UInt64(max(st.st_size, 0)) == fileSize else {
-            throw BackupLinkError.uploadInterrupted
+            throw await abandonUpload()
         }
-
-        let uploadDir = fileURL.deletingLastPathComponent()
-        var uploadState = BackupLinkUploadState(
-            linkID: linkID,
-            uploadURL: uploadURL.absoluteString,
-            size: fileSize,
-            sha256: sha256,
-            uploadedBytes: 0,
-            chunkSize: initialChunkSize,
-            uploadExpiresAt: uploadExpiresAt
-        )
-        try? BackupLinkUploadStore.save(uploadState, in: uploadDir)
 
         final class MonotonicProgress: @unchecked Sendable {
             private let lock = NSLock()
@@ -1365,19 +1381,44 @@ final class BackupLinkClient: @unchecked Sendable {
 
         var uploadedBytes: UInt64 = 0
         var currentChunkSize: UInt64 = initialChunkSize
+        var deadline: Date = uploadExpiresAt
+        var failureCount = 0
         var failedAtMinChunk = false
         var didHalveOnCurrentOffset = false
         var consecutiveMismatchCount = 0
         var consecutiveInProgressCount = 0
 
+        func consumeFailureBudget() -> Bool {
+            failureCount += 1
+            return failureCount < Self.maxUploadFailureBudget && currentNow < deadline
+        }
+
         while uploadedBytes < fileSize {
             try Task.checkCancellation()
+            guard currentNow < deadline, failureCount < Self.maxUploadFailureBudget else {
+                throw await abandonUpload()
+            }
+
+            // P1-2: Verify source file size via fstat before every chunk read.
+            var chunkStat = stat()
+            guard fstat(fd, &chunkStat) == 0,
+                  (chunkStat.st_mode & S_IFMT) == S_IFREG,
+                  UInt64(max(chunkStat.st_size, 0)) == fileSize else {
+                throw await abandonUpload()
+            }
+
             let remaining = fileSize - uploadedBytes
             let chunkLen = min(currentChunkSize, remaining)
             let start = uploadedBytes
             let end = start + chunkLen - 1
 
-            let chunkData = try readExactRange(fd: fd, offset: start, length: Int(chunkLen))
+            let chunkData: Data
+            do {
+                chunkData = try readExactRange(fd: fd, offset: start, length: Int(chunkLen))
+            } catch {
+                throw await abandonUpload()
+            }
+
             let outcome = try await sendPutChunk(
                 data: chunkData,
                 start: start,
@@ -1392,10 +1433,11 @@ final class BackupLinkClient: @unchecked Sendable {
 
             switch outcome {
             case .advanced(let newOffset):
+                // P1-1: PUT 200/204 must land exactly on end + 1 and never regress or exceed fileSize.
+                guard newOffset == end + 1, newOffset >= uploadedBytes, newOffset <= fileSize else {
+                    throw await abandonUpload()
+                }
                 uploadedBytes = newOffset
-                uploadState.uploadedBytes = uploadedBytes
-                uploadState.chunkSize = currentChunkSize
-                try? BackupLinkUploadStore.save(uploadState, in: uploadDir)
                 progress.report(uploadedBytes)
                 failedAtMinChunk = false
                 didHalveOnCurrentOffset = false
@@ -1403,9 +1445,14 @@ final class BackupLinkClient: @unchecked Sendable {
                 consecutiveInProgressCount = 0
 
             case .offsetMismatch(let serverOffset):
+                guard consumeFailureBudget() else { throw await abandonUpload() }
+                // P1-1: Never allow uploaded_bytes to regress below local confirmed offset or exceed fileSize.
+                guard serverOffset >= uploadedBytes, serverOffset <= fileSize else {
+                    throw await abandonUpload()
+                }
                 consecutiveMismatchCount += 1
-                guard consecutiveMismatchCount <= 8, serverOffset <= fileSize else {
-                    throw BackupLinkError.uploadInterrupted
+                guard consecutiveMismatchCount <= 8 else {
+                    throw await abandonUpload()
                 }
                 if serverOffset > uploadedBytes {
                     consecutiveMismatchCount = 0
@@ -1413,108 +1460,108 @@ final class BackupLinkClient: @unchecked Sendable {
                     didHalveOnCurrentOffset = false
                 }
                 uploadedBytes = serverOffset
-                uploadState.uploadedBytes = uploadedBytes
-                try? BackupLinkUploadStore.save(uploadState, in: uploadDir)
                 progress.report(uploadedBytes)
 
             case .inProgress(let retryAfter):
+                guard consumeFailureBudget() else { throw await abandonUpload() }
                 consecutiveInProgressCount += 1
                 guard consecutiveInProgressCount <= 5 else {
-                    throw BackupLinkError.uploadInterrupted
+                    throw await abandonUpload()
                 }
-                try await uploadRetrySleep(retryAfterSeconds: retryAfter, attempt: consecutiveInProgressCount)
+                guard try await uploadRetrySleep(
+                    retryAfterSeconds: retryAfter,
+                    attempt: consecutiveInProgressCount,
+                    deadline: deadline
+                ) else {
+                    throw await abandonUpload()
+                }
                 let bp = try await queryUploadBreakpointWithRetry(
                     uploadURL: uploadURL,
                     expectedSize: fileSize,
-                    uploadDir: uploadDir
+                    deadline: deadline,
+                    failureCount: &failureCount
                 )
                 switch bp {
                 case .ok(let serverOffset, let exp):
+                    // P1-1: Reject regression or out-of-bounds.
+                    guard serverOffset >= uploadedBytes, serverOffset <= fileSize else {
+                        throw await abandonUpload()
+                    }
+                    deadline = min(deadline, exp)
                     if serverOffset > uploadedBytes {
                         consecutiveInProgressCount = 0
                         failedAtMinChunk = false
                         didHalveOnCurrentOffset = false
                     }
                     uploadedBytes = serverOffset
-                    uploadState.uploadedBytes = uploadedBytes
-                    uploadState.uploadExpiresAt = exp
-                    try? BackupLinkUploadStore.save(uploadState, in: uploadDir)
                     progress.report(uploadedBytes)
-                case .definitiveReject:
-                    BackupLinkUploadStore.clear(in: uploadDir)
-                    throw BackupLinkError.uploadInterrupted
+                case .definitiveReject, .transient:
+                    throw await abandonUpload()
                 case .redirectRejected:
-                    throw BackupLinkError.serviceUnavailable(category: "redirect_rejected")
-                case .transient:
-                    // Preserve upload-state.json on GET 5xx/network failure.
-                    throw BackupLinkError.uploadInterrupted
+                    throw await abandonUpload(.serviceUnavailable(category: "redirect_rejected"))
                 }
 
-            case .conflict:
-                // Unrecoverable terminal state: best-effort DELETE unactivated link, clear local upload state.
-                _ = try? await revokeLink(linkID: linkID, revokeToken: revokeToken)
-                BackupLinkUploadStore.clear(in: uploadDir)
-                throw BackupLinkError.uploadInterrupted
-
-            case .definitiveReject:
-                BackupLinkUploadStore.clear(in: uploadDir)
-                throw BackupLinkError.uploadInterrupted
+            case .conflict, .definitiveReject:
+                throw await abandonUpload()
 
             case .redirectRejected:
-                throw BackupLinkError.serviceUnavailable(category: "redirect_rejected")
+                throw await abandonUpload(.serviceUnavailable(category: "redirect_rejected"))
 
             case .transient(let retryAfter):
+                guard consumeFailureBudget() else { throw await abandonUpload() }
                 if let retryAfter, retryAfter > 0 {
-                    try await uploadRetrySleep(retryAfterSeconds: retryAfter)
+                    guard try await uploadRetrySleep(retryAfterSeconds: retryAfter, deadline: deadline) else {
+                        throw await abandonUpload()
+                    }
                 }
                 let bp = try await queryUploadBreakpointWithRetry(
                     uploadURL: uploadURL,
                     expectedSize: fileSize,
-                    uploadDir: uploadDir
+                    deadline: deadline,
+                    failureCount: &failureCount
                 )
                 switch bp {
                 case .ok(let serverOffset, let exp):
-                    uploadState.uploadExpiresAt = exp
+                    // P1-1: Reject regression or out-of-bounds.
+                    guard serverOffset >= uploadedBytes, serverOffset <= fileSize else {
+                        throw await abandonUpload()
+                    }
+                    deadline = min(deadline, exp)
                     if serverOffset > uploadedBytes {
-                        // Server actually committed bytes before the timeout/524; resume forward without halving.
+                        // Server already persisted bytes before the timeout/524; resume forward without halving.
                         uploadedBytes = serverOffset
-                        uploadState.uploadedBytes = uploadedBytes
-                        try? BackupLinkUploadStore.save(uploadState, in: uploadDir)
                         progress.report(uploadedBytes)
                         failedAtMinChunk = false
                         didHalveOnCurrentOffset = false
                         continue
                     }
-                    uploadedBytes = serverOffset
-                    uploadState.uploadedBytes = uploadedBytes
                     if chunkLen <= Self.minUploadChunkSize {
                         if didHalveOnCurrentOffset || failedAtMinChunk {
-                            try? BackupLinkUploadStore.save(uploadState, in: uploadDir)
-                            throw BackupLinkError.uploadInterrupted
+                            throw await abandonUpload()
                         }
                         failedAtMinChunk = true
                     } else {
                         currentChunkSize = max(Self.minUploadChunkSize, chunkLen / 2)
                         didHalveOnCurrentOffset = true
                     }
-                    uploadState.chunkSize = currentChunkSize
-                    try? BackupLinkUploadStore.save(uploadState, in: uploadDir)
                     progress.report(uploadedBytes)
 
-                case .definitiveReject:
-                    BackupLinkUploadStore.clear(in: uploadDir)
-                    throw BackupLinkError.uploadInterrupted
+                case .definitiveReject, .transient:
+                    throw await abandonUpload()
                 case .redirectRejected:
-                    throw BackupLinkError.serviceUnavailable(category: "redirect_rejected")
-                case .transient:
-                    // Preserve upload-state.json on GET 5xx/network failure.
-                    throw BackupLinkError.uploadInterrupted
+                    throw await abandonUpload(.serviceUnavailable(category: "redirect_rejected"))
                 }
             }
         }
 
+        // P1-2: Recompute full-file SHA-256 on the open fd before calling /complete.
+        guard currentNow < deadline,
+              let finalSHA = try? Self.sha256Hex(fd: fd, expectedSize: fileSize),
+              finalSHA == sha256 else {
+            throw await abandonUpload()
+        }
+
         progress.report(fileSize)
-        BackupLinkUploadStore.clear(in: uploadDir)
     }
 
     private func sendPutChunk(
@@ -1584,7 +1631,7 @@ final class BackupLinkClient: @unchecked Sendable {
         }
         if status == 200 {
             guard let ok = try? Self.makeDecoder().decode(ChunkUploadOKResponse.self, from: respData),
-                  ok.uploadedBytes >= end + 1,
+                  ok.uploadedBytes == end + 1,
                   ok.uploadedBytes <= totalSize else {
                 return .definitiveReject
             }
@@ -1619,17 +1666,24 @@ final class BackupLinkClient: @unchecked Sendable {
     private func queryUploadBreakpointWithRetry(
         uploadURL: URL,
         expectedSize: UInt64,
-        uploadDir: URL
+        deadline: Date,
+        failureCount: inout Int
     ) async throws -> BreakpointQueryOutcome {
         for attempt in 1...3 {
             try Task.checkCancellation()
+            guard currentNow < deadline, failureCount < Self.maxUploadFailureBudget else {
+                return .transient
+            }
             let outcome = try await queryUploadBreakpointOnce(uploadURL: uploadURL, expectedSize: expectedSize)
             switch outcome {
             case .ok, .definitiveReject, .redirectRejected:
                 return outcome
             case .transient:
-                if attempt < 3 {
-                    try await uploadRetrySleep(attempt: attempt)
+                failureCount += 1
+                if attempt < 3 && failureCount < Self.maxUploadFailureBudget {
+                    guard try await uploadRetrySleep(attempt: attempt, deadline: deadline) else {
+                        return .transient
+                    }
                 }
             }
         }
@@ -1696,6 +1750,31 @@ final class BackupLinkClient: @unchecked Sendable {
             total += n
         }
         return Data(buf)
+    }
+
+    private static func sha256Hex(fd: Int32, expectedSize: UInt64) throws -> String {
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              UInt64(max(st.st_size, 0)) == expectedSize else {
+            throw BackupLinkError.uploadInterrupted
+        }
+        var hasher = SHA256()
+        var buf = [UInt8](repeating: 0, count: 65_536)
+        var offset: UInt64 = 0
+        while offset < expectedSize {
+            let want = Int(min(UInt64(buf.count), expectedSize - offset))
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.pread(fd, raw.baseAddress!, want, off_t(offset))
+            }
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { throw BackupLinkError.uploadInterrupted }
+            buf.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+            }
+            offset += UInt64(n)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func parseRetryAfter(http: HTTPURLResponse, envelope: WireErrorEnvelope?) -> Int? {
