@@ -20,7 +20,9 @@ Alternatively, run the installer in Terminal. It verifies the download and attem
 curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
 ```
 
-Before upgrading, save your work, back up important data and quit with `⌘Q`. Wait for the app to exit before replacing it or running the installer again.
+Official builds check for app updates automatically once a day. You can also check manually via **cchouse → Check for Updates…** (cchouse → 检查更新…) or in **Preferences** (偏好设置), turn off **Check for updates automatically** (自动检查更新) at any time, or opt in to **Download automatically and install on quit** (自动下载，退出时安装). When a new version is available, cchouse shows a gentle reminder in the menu bar and Preferences without interrupting running accounts. Update packages are verified by both Apple notarization and EdDSA signatures; before relaunching, cchouse safely shuts down running account environments and automatically defers installation while backups, upgrades, or installs are in progress.
+
+To upgrade manually with a `.dmg` or by re-running `install.sh`, save your work, back up important data and quit with `⌘Q`. Wait for the app to exit before replacing it or running the installer again.
 
 ## Get started
 
@@ -56,7 +58,7 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 - **Dedicated proxy** routes the account through the bound proxy with no direct fallback. Different proxies can share an exit. Choose distinct exits and verify their IPs under **Overview → Network exit** (概览 → 网络出口). Binding a proxy prevents switching back to Local Network.
 - **Local Network** uses macOS `VZNAT` and **does not isolate your exit IP**. Accounts share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables account networking until you bind a proxy. Folder access and clipboard sync have separate controls.
 - For dedicated proxies, forwarding stops within one second of a pause, proxy switch, proxy process exit or a change in the Mac’s network. While waiting for a response, silent loss is detected within 20 seconds of the first unanswered request. Forwarding stops within one second of confirmation. An idle green dot reflects the last known state.
-- Account settings stay on the Mac. The Mac downloads components, checks for updates, and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
+- Account settings stay on the Mac. By default, official builds check `https://cchouse.app/appcast.xml` once a day over the Mac’s own network (standard User-Agent only; no device or system profiling, `SUEnableSystemProfiling=NO`; never routed through any account gateway; can be turned off anytime in **Preferences**). The Mac also downloads components and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
 - Share only necessary folders. Files written by the account, including `.git/hooks`, `.envrc` and `.vscode/tasks.json`, may run on the host when you use Git, load an environment or run IDE tasks.
 
 ## Back up and restore

@@ -20,7 +20,9 @@
 curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
 ```
 
-升级前先保存工作、备份重要资料，按 `⌘Q` 等待退出，再替换 App 或重新运行脚本。[安装指南](https://cchouse.app/docs/installation)
+正式版默认每天自动检查一次应用更新，也可通过菜单栏「cchouse → 检查更新…」或在「偏好设置」手动检查、随时关闭「自动检查更新」，或按需开启「自动下载，退出时安装」。发现新版本时采用温和提醒（在菜单栏和偏好设置中提示，不打断运行中的账号）；更新包经 Apple 公证与 EdDSA 签名双重校验，重启更新前会先安全关闭运行中的账号环境，若有备份、升级或安装任务正在进行则自动推迟至完成后再更新。
+
+如需手动下载 `.dmg` 或重新运行 `install.sh` 升级，请先保存工作、备份重要资料，按 `⌘Q` 等待退出，再替换 App 或重新运行脚本。[安装指南](https://cchouse.app/docs/installation)
 
 ## 第一次使用
 
@@ -48,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 - **独立代理**只走绑定的代理，断开时暂停联网，不回退直连。不同代理可能共用出口，需隔离 IP 时请选不同出口，并在「概览 → 网络出口」核对。绑定网络后不能改回本机网络。
 - **本机网络**通过 macOS `VZNAT` 共享 Mac 出口，不隔离出口 IP。同一 NAT 子网的账号可互访监听服务。**离线**禁用账号联网，之后可绑定网络。文件夹授权和剪贴板同步另行控制。
 - 暂停、更换账号网络、代理进程退出或 Mac 换网后，独立代理在 1 秒内停止转发。上游静默失联时，从首笔等待回包的业务请求起 20 秒内判定，确认后 1 秒内停止转发。空闲时绿点表示最近状态。[网络设置与检测](https://cchouse.app/docs/network)
-- 账号配置保存在本机。Mac 会联网下载组件和检查更新，生成备份链接时会上传加密后的备份文件，账号内的浏览器、Claude 和其他工具会向所用服务发送请求。
+- 账号配置保存在本机。正式版客户端默认每天通过 Mac 本机网络向 `https://cchouse.app/appcast.xml` 自动检查一次更新（仅带常规 User-Agent，不收集设备或系统画像 `SUEnableSystemProfiling=NO`，不经过任何账号网关；可在「偏好设置」随时关闭）。此外，Mac 会联网下载组件、生成备份链接时上传加密后的备份文件，账号内的浏览器、Claude 和其他工具会向所用服务发送请求。
 - 项目文件夹允许读写。请只授权需要的目录。账号写入的 `.git/hooks`、`.envrc` 和 `.vscode/tasks.json` 等文件可能在 Mac 上被执行。
 
 ## 备份、恢复与卸载
