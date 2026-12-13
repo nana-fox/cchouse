@@ -973,11 +973,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
             // VMFactory truncates console.log; an older modification time means it kept a previous boot's log.
             let consoleSince = Date()
+            let matchedRegistration = registration?.disk == media ? registration : nil
             let built = try VMFactory.make(.init(config: config, paths: paths, network: mode, gatewayFD: gw?.guestFD,
                                                  displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: guestBinDir,
-                                                 desktopDeviceAuthorized: desktopPermit != nil && registration?.neverAdmitted == false,
+                                                 desktopDeviceAuthorized: desktopPermit != nil && matchedRegistration?.neverAdmitted == false,
                                                  desktopMaintenance: desktopMaintenance,
                                                  colorScheme: colorScheme,
                                                  resourcePlan: resourcePlan))
@@ -988,7 +989,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             gateway = gw
             vm = machine
             self.desktopMaintenance = desktopMaintenance
-            desktopApps.beginVM(instance, disk: built.desktopDisk == media ? media : nil, registration: registration,
+            desktopApps.beginVM(instance, disk: built.desktopDisk == media ? media : nil, registration: matchedRegistration,
                                 share: built.desktopShareRoot, metadata: built.desktopMetadata,
                                 cpus: built.desktopCPUCount, memoryMiB: built.desktopMemoryMiB)
             let actualResources = VMResourcePlan(cpus: built.desktopCPUCount, memoryMiB: Int(built.desktopMemoryMiB))

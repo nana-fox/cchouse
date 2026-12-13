@@ -137,10 +137,29 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
         return actual
     }
 
+    enum Inspection: Equatable {
+        case absent
+        case matched(DesktopAppRegistration)
+        case diskMismatch(DesktopAppRegistration)
+        case unreadable
+    }
+
     static func read(in directory: URL, root: URL? = nil) throws -> Self? {
         let fd = try openDirectory(directory, root: root)
         guard let bytes = try fd.readPrivate(CCHPaths.accountDesktopAppsName, limit: 32_768) else { return nil }
         return try PluginJSON.decode(Self.self, from: bytes, limit: 32_768)
+    }
+
+    /// Read-only inspection distinguishing a valid registration whose disk identity no longer matches
+    /// the current `disk.raw` from an unreadable or corrupt registration/disk. Never rewrites files.
+    static func inspect(in directory: URL, disk diskURL: URL, root: URL? = nil) -> Inspection {
+        do {
+            guard let record = try read(in: directory, root: root) else { return .absent }
+            let actual = try DesktopDiskIdentity(disk: diskURL)
+            return actual == record.disk ? .matched(record) : .diskMismatch(record)
+        } catch {
+            return .unreadable
+        }
     }
 
     func write(in directory: URL, root: URL? = nil) throws {

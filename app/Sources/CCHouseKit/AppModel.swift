@@ -903,9 +903,10 @@ final class AppModel: ObservableObject {
         let installed = presentation.installed
         let guest = projection.guest
         let entry = guest?.entry
-        let recordUnreadable = presentation.recordUnreadable || entry?.install == .unknown
+        let diskMismatch = presentation.diskMismatch
+        let recordUnreadable = presentation.recordUnreadable || (!diskMismatch && entry?.install == .unknown)
         guard cached != nil || installed != nil || presentation.knownActiveVersion != nil ||
-              presentation.pending != nil || recordUnreadable
+              presentation.pending != nil || diskMismatch || recordUnreadable
         else { return nil }
         let selection = desktopSelection(for: rt)
         let active = presentation.knownActiveVersion != nil
@@ -918,7 +919,7 @@ final class AppModel: ObservableObject {
         let pending = presentation.pending
         var facts = DesktopAppRowSpec.Facts()
         facts.reconnect = rt.desktopApps.handshakeFailed && rt.allowsDesktopControl &&
-            rt.guest.isConnected && !presentation.legacy && rt.operation == nil
+            rt.guest.isConnected && !presentation.legacy && !diskMismatch && rt.operation == nil
         facts.installed = installed != nil
         facts.knownActive = active
         facts.hasWindow = entry?.hasWindow == true
@@ -942,6 +943,7 @@ final class AppModel: ObservableObject {
             }
         }
         facts.libraryUnreadable = catalog.library == nil || catalog.revocations == nil
+        facts.diskMismatch = diskMismatch
         facts.recordUnreadable = recordUnreadable
         facts.revoked = version.map { version in
             catalog.lastVerifiedRevocations.contains { $0.matches(id: DesktopGuest.appID, version: version) }
@@ -1349,6 +1351,10 @@ final class AppModel: ObservableObject {
 
     func restart(_ rt: AccountRuntime) {
         requestPowerAction(.restart, for: rt)
+    }
+
+    func shutdown(_ rt: AccountRuntime) {
+        requestPowerAction(.shutdown, for: rt)
     }
 
     private func requestPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime) {

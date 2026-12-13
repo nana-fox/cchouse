@@ -74,14 +74,27 @@ struct ExportBackupSheet: View {
             && refusal == nil
     }
 
+    private var desktopPresentation: AccountDesktopApps.Presentation {
+        model.desktopPresentation(for: rt)
+    }
+
+    private var exportSummaryNote: String {
+        if desktopPresentation.diskMismatch {
+            return DesktopAppUX.diskMismatchExportNote(includesNodeSecret: hasExportableSecret)
+        }
+        return spec.nodeNote ?? ExportSheetSpec.standardNote
+    }
+
     private var refusal: String? {
-        let application = model.desktopPresentation(for: rt)
+        let application = desktopPresentation
         return spec.refusal ?? DesktopAppUX.exportRefusal(
             runningVM: rt.vmState == .running, installed: application.installed != nil,
             active: application.knownActiveVersion != nil, canExit: application.canExit,
             hasControl: application.hasControl,
             stopUnverified: rt.desktopAppProjection.installed?.code == .stopUnverified ||
-                model.desktopActions[ObjectIdentifier(rt)]?.failure == .stopUnverified
+                model.desktopActions[ObjectIdentifier(rt)]?.failure == .stopUnverified,
+            diskMismatch: application.diskMismatch,
+            recordUnreadable: application.recordUnreadable
         )
     }
 
@@ -110,7 +123,7 @@ struct ExportBackupSheet: View {
                 .font(.cc(.footnote, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
-            NoteBox(tone: .neutral, text: spec.nodeNote ?? ExportSheetSpec.standardNote)
+            NoteBox(tone: .neutral, text: exportSummaryNote)
 
             if let refusal {
                 NoteBox(tone: .amber, text: refusal)
