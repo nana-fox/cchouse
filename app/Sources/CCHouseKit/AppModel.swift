@@ -953,7 +953,67 @@ final class AppModel: ObservableObject {
                 let refusal = rt.powerControl.startRefusal {
             facts.operation = refusal
         }
-        facts.restartRequired = projection.admission == .restartRequired
+        let upgradeManifest = rt.upgradeManifest()
+        let canAutoUpgrade: Bool = {
+            guard let manifest = upgradeManifest,
+                  baseInfo?.diskID == manifest.diskID,
+                  rt.config.needsSystemUpgrade(to: manifest.diskID),
+                  !rt.restorePending,
+                  rt.systemUpgradeSkip == nil else { return false }
+            return AccountUpgrade(manifest: manifest, paths: rt.paths, id: rt.id).supported
+        }()
+        let baseUpdatingInBackground: Bool = {
+            guard let manifest = baseSetup.manifest,
+                  baseInfo?.diskID != manifest.diskID else { return false }
+            switch baseSetup.backgroundPhase {
+            case .downloading, .waitingForIdle, .provisioning, .retryScheduled:
+                return true
+            case .idle:
+                return RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: manifest)
+            case .pausedInsufficientDiskSpace, .failed:
+                return false
+            }
+        }()
+        let legacyStatus: String = {
+            if baseUpdatingInBackground,
+               let target = baseSetup.manifest?.diskID,
+               rt.config.desktopDiskID != target {
+                return DesktopAppUX.baseUpdating
+            }
+            if canAutoUpgrade {
+                return rt.vmState == .running ? DesktopAppUX.autoUpgradeRunning : DesktopAppUX.autoUpgradeStopped
+            }
+            switch rt.systemUpgradeSkip {
+            case .modified:
+                return DesktopAppUX.upgradeSkippedModified
+            case .failed:
+                return DesktopAppUX.upgradeSkippedFailed
+            case nil:
+                return DesktopAppUX.legacy
+            }
+        }()
+        let unalignedLegacyDisk: Bool = {
+            guard installed == nil, selection == nil, !active,
+                  catalog.indexReadError != .expired,
+                  let index = catalog.index, Date() < index.expires,
+                  let app = index.apps.first, app.supports(hostVersion: desktopHostVersion()) else {
+                return false
+            }
+            if baseUpdatingInBackground, let target = baseSetup.manifest?.diskID,
+               app.variants.contains(where: { $0.baseDiskID == target }),
+               rt.config.desktopDiskID != target {
+                return true
+            }
+            if let disk = baseInfo?.diskID,
+               app.variants.contains(where: { $0.baseDiskID == disk }),
+               rt.config.desktopDiskID != disk {
+                return true
+            }
+            return false
+        }()
+        let isLegacyEnvironment = guest?.session == .legacy || presentation.legacy ||
+            (rt.vmState == .running && unalignedLegacyDisk)
+        facts.restartRequired = projection.admission == .restartRequired && !(installed == nil && isLegacyEnvironment)
         let vmNeedsMemoryUpgrade = rt.vmState == .running &&
             (projection.admission == .memoryRequired || rt.needsRestartForDesktopResources)
         if vmNeedsMemoryUpgrade, installed != nil {
@@ -963,7 +1023,7 @@ final class AppModel: ObservableObject {
         if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
         else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }
-        if guest?.session == .legacy || presentation.legacy { facts.environment = DesktopAppUX.legacy }
+        if isLegacyEnvironment { facts.environment = legacyStatus }
         else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
         else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
             facts.environment = "应用暂不可用"
@@ -979,9 +1039,8 @@ final class AppModel: ObservableObject {
             else if installed == nil, let app = catalog.index?.apps.first {
                 if !app.supports(hostVersion: desktopHostVersion()) {
                     facts.authorization = ExtensionsSheetSpec.updateRequired
-                } else if let disk = baseInfo?.diskID, app.variants.contains(where: { $0.baseDiskID == disk }),
-                          rt.config.baseDiskID != disk {
-                    facts.authorization = DesktopAppUX.legacy
+                } else if unalignedLegacyDisk {
+                    facts.authorization = legacyStatus
                 } else {
                     facts.authorization = DesktopAppUX.unsupported
                 }

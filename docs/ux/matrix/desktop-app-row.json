@@ -195,6 +195,52 @@
     }
   },
   {
+    "id" : "base-updating",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "运行环境更新中，关闭所有账号后自动完成"
+    }
+  },
+  {
+    "id" : "legacy-upgrade-stopped",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "启动账号后自动更新，之后可安装"
+    }
+  },
+  {
+    "id" : "legacy-upgrade-running",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "重启",
+      "text" : "重启账号后可安装"
+    }
+  },
+  {
+    "id" : "legacy-upgrade-modified",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "账号内系统文件被改过，已跳过自动更新"
+    }
+  },
+  {
+    "id" : "legacy-upgrade-failed",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "自动更新未完成，暂无法安装"
+    }
+  },
+  {
     "id" : "legacy",
     "spec" : {
       "exit" : "hidden",
