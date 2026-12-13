@@ -279,7 +279,7 @@ final class AccountCrashTests: XCTestCase {
     private func create(_ store: AccountStore, mode: NetworkMode) throws {
         let secret = credential()
         let node = try NodeURI.parse(secret.exit).get()
-        _ = try store.create(id: id, displayName: "Crash", tier: .light, network: mode,
+        _ = try store.create(id: id, displayName: "Crash", network: mode,
                              node: mode == .fixedNode ? node : nil, secret: mode == .fixedNode ? secret : nil, probe: nil)
     }
 

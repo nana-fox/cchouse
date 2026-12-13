@@ -748,9 +748,10 @@ final class AccountStore {
     /// clonefile the golden disk + EFI store, mint MAC + machine identifier, persist config and secret.
     /// `node`/`secret` are required for `fixed_node` unless `allowPendingFixedNode` is true (used by backup
     /// restore when the user chose not to carry proxy credentials), and must be nil otherwise.
-    func create(id: AccountID, displayName: String, tier: SizeTier, network: NetworkMode = .fixedNode,
+    func create(id: AccountID, displayName: String, network: NetworkMode = .fixedNode,
                 node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?,
-                cpus: Int? = nil, memoryMiB: Int? = nil, clipboardSync: Bool = true, samePath: Bool = false,
+                cpus: Int = VMResourcePlan.standardCPUs, memoryMiB: Int = VMResourcePlan.standardMemoryMiB,
+                clipboardSync: Bool = true, samePath: Bool = false,
                 allowPendingFixedNode: Bool = false,
                 markRestorePending: Bool = false,
                 restoredFolderNames: [String] = []) throws -> AccountConfig {
@@ -784,7 +785,7 @@ final class AccountStore {
             let config = AccountConfig(
                 id: id, displayName: displayName,
                 macAddress: VZMACAddress.randomLocallyAdministered().string,
-                cpus: cpus ?? tier.cpus, memoryMiB: memoryMiB ?? tier.memoryMiB,
+                cpus: cpus, memoryMiB: memoryMiB,
                 network: network, proxy: proxy,
                 lastProbe: (network == .fixedNode && secret != nil) ? probe : nil, sharedFolders: [],
                 clipboardSync: clipboardSync, samePath: samePath, createdAt: Date(),

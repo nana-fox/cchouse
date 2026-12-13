@@ -712,7 +712,6 @@ enum AccountBackupCoordinator {
         }
 
         let needsGuestRestore = restoreClaude || restoreBrowser
-        let tier: SizeTier = inspected.manifest.account.cpus >= SizeTier.standard.cpus ? .standard : .light
 
         try Task.checkCancellation()
         onProgress(.init(stage: .creatingAccount))
@@ -722,7 +721,6 @@ enum AccountBackupCoordinator {
             return try store.create(
                 id: options.targetID,
                 displayName: displayName,
-                tier: tier,
                 network: targetNetwork,
                 node: parsedNode,
                 secret: restoredSecret,

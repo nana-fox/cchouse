@@ -100,14 +100,14 @@ final class AccountBackupTests: XCTestCase {
     func testPendingFixedNodeCreateCrashReplayAndLaterBind() throws {
         let id = AccountID("pendingfn")!
         XCTAssertThrowsError(try store.create(
-            id: id, displayName: "Blocked", tier: .light, network: .fixedNode,
+            id: id, displayName: "Blocked", network: .fixedNode,
             node: nil, secret: nil, probe: nil
         )) { error in
             guard case AccountStore.StoreError.missingNode = error else { return XCTFail("\(error)") }
         }
 
         let created = try store.create(
-            id: id, displayName: "Restored", tier: .light, network: .fixedNode,
+            id: id, displayName: "Restored", network: .fixedNode,
             node: nil, secret: nil, probe: nil,
             allowPendingFixedNode: true,
             markRestorePending: true,
@@ -312,7 +312,7 @@ final class AccountBackupTests: XCTestCase {
             case empty, missing, missingClaude, directory, symlink, unreadable, undeclared
             case missingManifest, malformedManifest, wrongSize, wrongDigest, wrongExit
         }
-        let config = try store.create(id: AccountID("fixture")!, displayName: "Fixture", tier: .light,
+        let config = try store.create(id: AccountID("fixture")!, displayName: "Fixture",
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let destination = root.appendingPathComponent("existing.cchbackup")
         let key = UUID().uuidString
@@ -405,7 +405,7 @@ final class AccountBackupTests: XCTestCase {
 
     @MainActor
     func testSingleAndEmptyExportsMatchGuestState() async throws {
-        let config = try store.create(id: AccountID("partial")!, displayName: "Partial", tier: .light,
+        let config = try store.create(id: AccountID("partial")!, displayName: "Partial",
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let key = UUID().uuidString
         let destination = root.appendingPathComponent("single.cchbackup")
@@ -431,7 +431,7 @@ final class AccountBackupTests: XCTestCase {
 
     @MainActor
     func testOnlineExportRequiresDesktopFreezeUntilReadyToPublish() async throws {
-        let config = try store.create(id: AccountID("fixture")!, displayName: "Fixture", tier: .light,
+        let config = try store.create(id: AccountID("fixture")!, displayName: "Fixture",
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let destination = root.appendingPathComponent("fixture.cchbackup")
         for invalidation in [0, 1, 2, 3, 4] {
@@ -482,7 +482,7 @@ final class AccountBackupTests: XCTestCase {
 
     @MainActor
     func testOnlineExportOnlyMountsAfterPluginProof() async throws {
-        let config = try store.create(id: AccountID("hello-http")!, displayName: "Hello HTTP", tier: .light,
+        let config = try store.create(id: AccountID("hello-http")!, displayName: "Hello HTTP",
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let host = FakeBackupHost(config: config, vmState: .running)
         let destination = root.appendingPathComponent("hello-http.cchbackup")
@@ -517,7 +517,7 @@ final class AccountBackupTests: XCTestCase {
 
     @MainActor
     func testOnlineExportStopsBeforeFinishingWhenCleanupFails() async throws {
-        let config = try store.create(id: AccountID("cleanup")!, displayName: "Cleanup", tier: .light,
+        let config = try store.create(id: AccountID("cleanup")!, displayName: "Cleanup",
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let destination = root.appendingPathComponent("cleanup.cchbackup")
         let existing = Data("existing backup".utf8)
@@ -575,7 +575,7 @@ final class AccountBackupTests: XCTestCase {
         let locked = AccountBackupCoordinator.BackupError.exportCleanupFailed(step: .pauseBrowser, stopped: false)
         XCTAssertFalse(locked.localizedDescription.contains("重试导出"))
         XCTAssertTrue(locked.localizedDescription.contains("仍被锁定"))
-        let config = try store.create(id: AccountID("unconfirmed")!, displayName: "Unconfirmed", tier: .light,
+        let config = try store.create(id: AccountID("unconfirmed")!, displayName: "Unconfirmed",
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let host = FakeBackupHost(config: config, vmState: .running)
         host.execHandler = { _, share in
@@ -602,7 +602,7 @@ final class AccountBackupTests: XCTestCase {
     func testExportStoppedHostDirectBootsOfflineStopsAfterwardAndRoundTripsRestore() async throws {
         let srcID = AccountID("src")!
         let srcCfg = try store.create(
-            id: srcID, displayName: "Source", tier: .light, network: .hostDirect,
+            id: srcID, displayName: "Source", network: .hostDirect,
             node: nil, secret: nil, probe: nil, samePath: true
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .stopped)
@@ -677,7 +677,7 @@ final class AccountBackupTests: XCTestCase {
     func testExportRejectsStaleGuestBuildAndInvalidatedLeaseWithoutWritingArchive() async throws {
         let srcID = AccountID("stale")!
         let srcCfg = try store.create(
-            id: srcID, displayName: "Stale", tier: .light, network: .offline,
+            id: srcID, displayName: "Stale", network: .offline,
             node: nil, secret: nil, probe: nil
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .running)
@@ -728,8 +728,9 @@ final class AccountBackupTests: XCTestCase {
         let node = try NodeURI.parse("socks5://192.0.2.30:1080#exit").get()
         let secret = ProxySecret(exit: "socks5://192.0.2.30:1080#exit")
         let srcCfg = try store.create(
-            id: srcID, displayName: "Fixed", tier: .standard, network: .fixedNode,
-            node: node, secret: secret, probe: nil
+            id: srcID, displayName: "Fixed", network: .fixedNode,
+            node: node, secret: secret, probe: nil,
+            cpus: 4, memoryMiB: 6144
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .running)
         host.pauseLease = .init(token: "t1", chromiumVersion: "156.0.8078.114-1~deb13u1", chromiumMajor: 156)
@@ -808,7 +809,7 @@ final class AccountBackupTests: XCTestCase {
     @MainActor
     private func makeClaudeOnlyInspectedBackup(source: String, includeBrowser: Bool = false) async throws -> AccountBackupCoordinator.InspectedBackup {
         let srcCfg = try store.create(
-            id: AccountID(source)!, displayName: "Src \(source)", tier: .light, network: .offline,
+            id: AccountID(source)!, displayName: "Src \(source)", network: .offline,
             node: nil, secret: nil, probe: nil
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .running)
@@ -1155,7 +1156,7 @@ final class AccountBackupTests: XCTestCase {
     func testExportCancellationStopsTempVMAndCleansStagingWithoutDestination() async throws {
         let srcID = AccountID("cancelexp")!
         let srcCfg = try store.create(
-            id: srcID, displayName: "CancelExp", tier: .light, network: .offline,
+            id: srcID, displayName: "CancelExp", network: .offline,
             node: nil, secret: nil, probe: nil
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .stopped)
@@ -1201,7 +1202,7 @@ final class AccountBackupTests: XCTestCase {
         let secret = ProxySecret(exit: "socks5://fixture-user:fixture-password@192.0.2.40:1080#exit")
         let node = try NodeURI.parse(secret.exit).get()
         let srcCfg = try store.create(
-            id: srcID, displayName: "WithSecret", tier: .light, network: .fixedNode,
+            id: srcID, displayName: "WithSecret", network: .fixedNode,
             node: node, secret: secret, probe: nil
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .running)
@@ -1271,7 +1272,7 @@ final class AccountBackupTests: XCTestCase {
 
         // host_direct explicit opt-in stays .hostDirect
         let natID = AccountID("natkeep")!
-        let natCfg = try store.create(id: natID, displayName: "NAT", tier: .light, network: .hostDirect, node: nil, secret: nil, probe: nil)
+        let natCfg = try store.create(id: natID, displayName: "NAT", network: .hostDirect, node: nil, secret: nil, probe: nil)
         let natHost = FakeBackupHost(config: natCfg, vmState: .running)
         natHost.execHandler = { _, share in
             try Self.writeManifest(in: share)
@@ -1357,5 +1358,55 @@ final class AccountBackupTests: XCTestCase {
             stagingDir: root, claudeArchiveURL: nil, browserArchiveURL: nil
         )
         XCTAssertNil(malformed.endpointPreview)
+    }
+
+    @MainActor
+    func testRestorePreservesManifestResourcesWithoutTierInference() async throws {
+        // Default account creation uses the baseline 2 CPUs / 3072 MiB without any tier parameter.
+        let baseline = try store.create(
+            id: AccountID("baseline")!, displayName: "Baseline", network: .offline,
+            node: nil, secret: nil, probe: nil
+        )
+        XCTAssertEqual(baseline.cpus, VMResourcePlan.standardCPUs)
+        XCTAssertEqual(baseline.memoryMiB, VMResourcePlan.standardMemoryMiB)
+
+        // Restoring legacy 4/6144 and custom 4/4096 backups preserves the exact manifest numbers.
+        let cases: [(id: String, cpus: Int, memoryMiB: Int)] = [
+            ("legacy-high", 4, 6144),
+            ("legacy-custom", 4, 4096),
+            ("legacy-low", 2, 3072),
+        ]
+        for item in cases {
+            let manifest = BackupManifest(
+                source: .init(appVersion: "0.1.27"),
+                account: .init(
+                    suggestedID: AccountID(item.id)!, displayName: item.id,
+                    cpus: item.cpus, memoryMiB: item.memoryMiB,
+                    network: .offline, fixedNodeLocked: false, clipboardSync: true
+                ),
+                contents: .init(hasProxySecret: false, hasClaudeState: false, hasBrowserState: false)
+            )
+            let archiveURL = root.appendingPathComponent("\(item.id).cchbackup")
+            try BackupContainer.seal(
+                manifest: manifest, secret: nil, claudeArchiveURL: nil, browserArchiveURL: nil,
+                passphrase: "passphrase-resources", to: archiveURL
+            )
+            let inspected = try await AccountBackupCoordinator.inspectBackup(
+                archiveURL: archiveURL, passphrase: "passphrase-resources", store: store
+            )
+            defer { inspected.cleanup() }
+            let targetID = AccountID(item.id)!
+            let restored = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: item.id, targetID: targetID, allowHostDirect: false, restoreBrowserState: false),
+                store: store,
+                makeRuntime: { FakeBackupHost(config: $0, vmState: .stopped) }
+            )
+            XCTAssertEqual(restored.cpus, item.cpus)
+            XCTAssertEqual(restored.memoryMiB, item.memoryMiB)
+            let reloaded = try store.load(targetID)
+            XCTAssertEqual(reloaded.cpus, item.cpus)
+            XCTAssertEqual(reloaded.memoryMiB, item.memoryMiB)
+        }
     }
 }

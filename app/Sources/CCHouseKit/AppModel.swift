@@ -1930,8 +1930,6 @@ final class AppModel: ObservableObject {
 
     // MARK: prefs & quit
 
-    func setTier(_ t: SizeTier) { global.defaultTier = t; store.saveState(global) }
-
     // MARK: appearance (#288)
 
     /// The App's effective appearance as last observed; every account's guest follows it.

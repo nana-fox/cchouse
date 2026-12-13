@@ -260,18 +260,9 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public static func decode(_ data: Data) throws -> AccountConfig { try decoder.decode(AccountConfig.self, from: data) }
 }
 
-/// VM size presets from the preferences sheet (轻量 / 标准).
-public enum SizeTier: String, Codable, Sendable, CaseIterable {
-    case light, standard
-    public var cpus: Int { self == .light ? 2 : 4 }
-    public var memoryMiB: Int { self == .light ? 3072 : 6144 }
-    public var label: String { self == .light ? "轻量" : "标准" }
-}
-
 /// Global `state.json`.
 public struct GlobalState: Codable, Equatable, Sendable {
     public var selectedAccount: AccountID?
-    public var defaultTier: SizeTier
     public var clipboardSync: Bool
     public var windowFrame: String?
     /// Target of `cch claude` (M2a).
@@ -282,16 +273,16 @@ public struct GlobalState: Codable, Equatable, Sendable {
     public var terminalTheme: TerminalThemeID
     public var terminalCustomColors: TerminalCustomColors?
 
-    public init(selectedAccount: AccountID? = nil, defaultTier: SizeTier = .light, clipboardSync: Bool = true,
+    public init(selectedAccount: AccountID? = nil, clipboardSync: Bool = true,
                 windowFrame: String? = nil, defaultAccount: AccountID? = nil, appearance: AppearanceMode = .system,
                 terminalTheme: TerminalThemeID = .followAppearance, terminalCustomColors: TerminalCustomColors? = nil) {
-        self.selectedAccount = selectedAccount; self.defaultTier = defaultTier
+        self.selectedAccount = selectedAccount
         self.clipboardSync = clipboardSync; self.windowFrame = windowFrame; self.defaultAccount = defaultAccount
         self.appearance = appearance; self.terminalTheme = terminalTheme; self.terminalCustomColors = terminalCustomColors
     }
 
     enum CodingKeys: String, CodingKey {
-        case selectedAccount = "selected_account", defaultTier = "default_tier"
+        case selectedAccount = "selected_account"
         case clipboardSync = "clipboard_sync", windowFrame = "window_frame", defaultAccount = "default_account"
         case appearance, terminalTheme = "terminal_theme", terminalCustomColors = "terminal_custom_colors"
     }
@@ -299,7 +290,6 @@ public struct GlobalState: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         selectedAccount = try? c.decodeIfPresent(AccountID.self, forKey: .selectedAccount)
-        defaultTier = (try? c.decodeIfPresent(SizeTier.self, forKey: .defaultTier)) ?? .light
         clipboardSync = (try? c.decodeIfPresent(Bool.self, forKey: .clipboardSync)) ?? true
         windowFrame = try? c.decodeIfPresent(String.self, forKey: .windowFrame)
         defaultAccount = try? c.decodeIfPresent(AccountID.self, forKey: .defaultAccount)

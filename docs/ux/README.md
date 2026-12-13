@@ -54,7 +54,7 @@ flowchart TD
 
 ### 3.2 手动更新
 
-[偏好设置](shots/preferences.png) 不显示运行环境行。新账号的配置仅显示标题和两个选项。更新按 SHA-256 复用已校验组件，完成后切换公共盘，新建账号从最新公共盘克隆。现有账号继续使用各自磁盘。Claude Code 一栏的「检查更新」可手动更新到 latest，运行环境准备保留已经安装的更新版本。
+[偏好设置](shots/preferences.png) 不显示运行环境行。更新按 SHA-256 复用已校验组件，完成后切换公共盘，新建账号从最新公共盘克隆。现有账号继续使用各自磁盘。Claude Code 一栏的「检查更新」可手动更新到 latest，运行环境准备保留已经安装的更新版本。
 
 ### 3.3 账号操作
 
@@ -198,7 +198,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 - **高度跟随内容双向变化**：`SheetWindowSizer` 读取内容的理想高度，保持窗口顶边 `maxY` 不动，平滑调整窗口高度（变化超过 1pt 才动），并同步 `contentMinSize` / `contentMaxSize`。限高为 `min(700pt, 屏幕可见高度 − 60pt)`，弹窗拖到其他显示器或显示器参数变化时重新计算。同一弹窗内从「独立代理」切到「本机网络」或「离线」时，窗口真实缩回，不留上下空白（`testSheetShrinksInPlace` 锁定）。实测 macOS 27.0.1（26A434）上，系统把弹窗居中显示在主窗口上，调整后由系统重新居中，顶边随之移动半个高度差，属系统行为。系统开启「减少动态效果」时窗口直接跳到新高度，不做动画。正文是否显示滚动条按窗口实际限高判断，短屏同样可滚。
 - 表单输入统一用 `CCTextField`：`.text`（比例字体，账号名称）、`.mono`（等宽，节点链接与账号 ID）、`.secure`（等宽，口令，可带行内「显示 / 隐藏」）。圆角 10，聚焦时柔和强调色描边，错误提示在下方，12pt `Palette.red`。
 - 分段控件 `CCSegmented` 在 macOS 26+ 采用同心胶囊造型，跟随深浅色自适应。
-- **设置类列表**（偏好设置、扩展）统一用 `CCGroupBox`（`Palette.controlSurface` 底、圆角 10、`hairlineBorder`）分组，组内行用 `CCSettingsRow`（13pt medium `ink` 标题、可选 12pt `ink3` 副标题，可等宽；内边距水平 12 / 垂直 10），行间用 `CCGroupDivider`（0.5pt `Palette.hairline`，左缩进 12）。组之间间距 12，不加组标题；组内不再叠一层 `controlSurface` 灰底，需要内嵌框时用 `cardSurface`。偏好设置分四组：「新账号的配置」；「外观 / 终端配色」（自定义时追加一行取色）；Claude Code / 终端命令 `cch` / `cchouse`；磁盘占用。
+- **设置类列表**（偏好设置、扩展）统一用 `CCGroupBox`（`Palette.controlSurface` 底、圆角 10、`hairlineBorder`）分组，组内行用 `CCSettingsRow`（13pt medium `ink` 标题、可选 12pt `ink3` 副标题，可等宽；内边距水平 12 / 垂直 10），行间用 `CCGroupDivider`（0.5pt `Palette.hairline`，左缩进 12）。组之间间距 12，不加组标题；组内不再叠一层 `controlSurface` 灰底，需要内嵌框时用 `cardSurface`。偏好设置分三组：「外观 / 终端配色」（自定义时追加一行取色）；Claude Code / 终端命令 `cch` / `cchouse`；磁盘占用。
 
 ## 7. 新建与恢复账号（Direction B）
 
