@@ -94,6 +94,17 @@ struct PluginSecrets {
         return try accounts(in: root)
     }
 
+    /// The account instances named by an account's credentials. Nil when any credential cannot be read.
+    func instances(_ account: AccountID) throws -> Set<UUID>? {
+        guard let directory = try root()?.openDirectory(account.rawValue, mode: 0o700) else { return [] }
+        var result: Set<UUID> = []
+        for plugin in try plugins(in: directory) {
+            guard let credential = try? load(plugin, in: directory) else { return nil }
+            result.insert(credential.accountInstanceUUID)
+        }
+        return result
+    }
+
     /// Includes credentials of stopped or disabled accounts and credentials awaiting cleanup.
     func portCounts() throws -> [UInt16: Int] {
         guard let root = try root() else { return [:] }

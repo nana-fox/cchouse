@@ -132,9 +132,9 @@ struct AccountPluginSettings: Codable, Equatable, Sendable {
         case version, accountInstanceUUID = "account_instance_uuid", plugins
     }
 
-    init() {
+    init(accountInstanceUUID: UUID = UUID()) {
         version = 1
-        accountInstanceUUID = UUID()
+        self.accountInstanceUUID = accountInstanceUUID
         plugins = [:]
     }
 
@@ -148,16 +148,71 @@ struct AccountPluginSettings: Codable, Equatable, Sendable {
         accountInstanceUUID = uuid
     }
 
+    /// The two unreadable cases keep every file. Only ENOENT is absence.
+    enum Inspection: Equatable, Sendable {
+        case missing
+        case available(AccountPluginSettings)
+        /// The file or a directory above it cannot be opened or read, or has another owner or mode.
+        case permissionDenied
+        /// The bytes of a private regular file, or nil for another file type or an oversized file.
+        case corrupt(Data?)
+    }
+
     static func read(_ account: AccountID, in paths: CCHPaths) -> ReadResult {
+        switch inspect(account, in: paths) {
+        case .missing: return .missing
+        case .available(let settings): return .available(settings)
+        case .permissionDenied, .corrupt: return .unreadable
+        }
+    }
+
+    static func inspect(_ account: AccountID, in paths: CCHPaths) -> Inspection {
+        let directory: PluginDirectory
         do {
             guard let root = try PluginDirectory.openTrustedRoot(paths.root),
                   let accounts = try root.openDirectory(paths.accountsDir.lastPathComponent),
-                  let directory = try accounts.openDirectory(account.rawValue),
-                  let data = try directory.readPrivate(paths.accountPluginsFile(account).lastPathComponent,
-                                                       limit: PluginLibrary.maxBytes)
-            else { return .missing }
-            return .available(try PluginJSON.decode(Self.self, from: data, limit: PluginLibrary.maxBytes))
-        } catch { return .unreadable }
+                  let opened = try accounts.openDirectory(account.rawValue) else { return .missing }
+            directory = opened
+        } catch { return .permissionDenied }
+        let name = paths.accountPluginsFile(account).lastPathComponent
+        let fd = openat(directory.fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            switch errno {
+            case ENOENT: return .missing
+            case ELOOP: return .corrupt(nil)
+            default: return .permissionDenied
+            }
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard let info = try? PluginFiles.stat(fd) else { return .permissionDenied }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { return .corrupt(nil) }
+        guard info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o600 else { return .permissionDenied }
+        guard info.st_size <= PluginLibrary.maxBytes else { return .corrupt(nil) }
+        guard let data = try? file.read(upToCount: PluginLibrary.maxBytes + 1) ?? Data(),
+              data.count == info.st_size else { return .permissionDenied }
+        guard let settings = try? PluginJSON.decode(Self.self, from: data, limit: PluginLibrary.maxBytes) else {
+            return .corrupt(data)
+        }
+        return .available(settings)
+    }
+
+    /// A damaged file may still name its instance. This is a claim, which the account store
+    /// accepts only when every credential of the account agrees with it.
+    static func claimedInstance(in data: Data) -> UUID? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = object[CodingKeys.accountInstanceUUID.rawValue] as? String, raw.utf8.count == 36 else { return nil }
+        return UUID(uuidString: raw)
+    }
+
+    /// Keeps the confirmed damaged bytes in the account directory under a name nothing reads.
+    static func preserveDamaged(_ data: Data, account: AccountID, in paths: CCHPaths) throws {
+        guard let root = try PluginDirectory.openTrustedRoot(paths.root),
+              let accounts = try root.openDirectory(paths.accountsDir.lastPathComponent),
+              let directory = try accounts.openDirectory(account.rawValue) else {
+            throw PluginControlError.writeFailed
+        }
+        let name = paths.accountPluginsFile(account).lastPathComponent + ".damaged-" + UUID().uuidString
+        try directory.writePrivate(data, to: name)
     }
 
     func write(_ account: AccountID, in paths: CCHPaths) throws {
@@ -170,4 +225,27 @@ struct AccountPluginSettings: Codable, Equatable, Sendable {
         guard encoded.count <= PluginLibrary.maxBytes else { throw PluginControlError.writeFailed }
         try directory.writePrivate(encoded, to: paths.accountPluginsFile(account).lastPathComponent)
     }
+}
+
+/// Why an account with unreadable extension settings cannot be deleted yet.
+enum PluginSettingsFault: Error, Equatable, LocalizedError {
+    case permissionDenied
+    case unprovable
+    case repairRequired
+    case changed
+
+    var errorDescription: String? {
+        switch self {
+        case .permissionDenied:
+            return "此账号的扩展设置文件（plugins.json）没有读取权限。原文件已保留，未清理任何扩展数据。"
+                + "请在访达中将该文件恢复为仅本人可读写后重试。"
+        case .unprovable:
+            return "此账号的扩展设置文件（plugins.json）已损坏，且无法确认剩余的扩展凭据属于此账号。"
+                + "原文件已保留，未清理任何扩展数据。请用备份替换该文件后重试。"
+        case .repairRequired: return "此账号的扩展设置文件（plugins.json）已损坏，请先修复再删除。"
+        case .changed: return "扩展设置在确认后发生了变化，未做修复。请重新删除。"
+        }
+    }
+
+    var deleteFailure: String { "删除失败：" + (errorDescription ?? "") }
 }

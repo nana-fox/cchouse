@@ -189,7 +189,8 @@ final class PluginArtifactStoreTests: XCTestCase {
         let broken = Data("{".utf8)
         try FileOps.writeAtomically(broken, to: settingsPath, mode: 0o600)
         XCTAssertThrowsError(try model.store.delete(id)) {
-            XCTAssertEqual($0 as? PluginControlError, .settingsUnreadable)
+            // "{" names no instance, so the remaining credential cannot be attributed (#346).
+            XCTAssertEqual($0 as? PluginSettingsFault, .unprovable)
         }
         XCTAssertEqual(try model.store.load(id), config)
         let partial = try await model.plugins.remove(entry.id)

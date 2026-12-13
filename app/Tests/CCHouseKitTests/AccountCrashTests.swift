@@ -7,7 +7,7 @@ import XCTest
 /// Runs the production store in two fresh XCTest processes at each durable cut.
 final class AccountCrashTests: XCTestCase {
     private enum Operation: String, CaseIterable {
-        case create, createOffline, delete, deleteOffline, replace, reset
+        case create, createOffline, delete, deleteOffline, deleteRepaired, replace, reset
         case bind, bindOffline, resetWithoutEFI
     }
 
@@ -16,6 +16,9 @@ final class AccountCrashTests: XCTestCase {
         case .create, .createOffline: return ["create.intent", "create.directory", "create.config", "create.prepared", "create.publish"]
         case .delete: return ["delete.intent", "delete.hide", "delete.cleanupReady", "delete.secret", "delete.pluginSecrets", "delete.directory"]
         case .deleteOffline: return ["delete.intent", "delete.hide", "delete.cleanupReady", "delete.secret", "delete.directory"]
+        case .deleteRepaired:
+            return ["pluginSettings.preserved", "pluginSettings.repaired", "delete.intent", "delete.hide", "delete.cleanupReady",
+                    "delete.secret", "delete.pluginSecrets", "delete.directory"]
         case .replace, .bind, .bindOffline:
             return ["node.intent", "node.secret", "node.prepared", "node.ready", "node.promoted", "node.lock", "node.config", "node.cleanup"]
         case .reset, .resetWithoutEFI:
@@ -186,6 +189,12 @@ final class AccountCrashTests: XCTestCase {
         case .create: try create(store, mode: .fixedNode)
         case .createOffline: try create(store, mode: .offline)
         case .delete, .deleteOffline: try store.delete(id)
+        case .deleteRepaired:
+            guard case .repairable(let repair) = store.diagnosePluginSettings(id) else {
+                throw Failure(message: "seeded damage must be attributable to the account")
+            }
+            try store.repairPluginSettings(repair)
+            try store.delete(id)
         case .replace, .bind, .bindOffline:
             var config = try store.load(id)
             config.network = .fixedNode
@@ -242,11 +251,17 @@ final class AccountCrashTests: XCTestCase {
         default: try create(store, mode: .fixedNode)
         }
         try Data(contentsOf: store.paths.configFile(id)).write(to: root.appendingPathComponent("fixture-original.json"))
-        if operation == .delete {
+        if operation == .delete || operation == .deleteRepaired {
             var settings = AccountPluginSettings()
             settings.plugins["hello-http"] = .init(enabled: true)
             try settings.write(id, in: store.paths)
             _ = try PluginSecrets(paths: store.paths).create(id, plugin: "hello-http", instance: settings.accountInstanceUUID)
+            if operation == .deleteRepaired {
+                // Damaged content that still names its instance: the repair may keep that claim.
+                let damaged = Data(#"{"version":1,"account_instance_uuid":"\#(settings.accountInstanceUUID)","plugins":{"hello-http":{"enabled":"yes"}}}"#.utf8)
+                try FileOps.writeAtomically(damaged, to: store.paths.accountPluginsFile(id), mode: 0o600)
+                try damaged.write(to: root.appendingPathComponent("fixture-damaged-plugins.json"))
+            }
         }
         try installMedia(store, version: "13.20261130.0800")
         if operation == .resetWithoutEFI {
@@ -297,11 +312,11 @@ final class AccountCrashTests: XCTestCase {
         let oldVersion = "13.20261001.1200"
         let newVersion = "13.20261130.0800"
         switch operation {
-        case .create, .createOffline, .delete, .deleteOffline:
+        case .create, .createOffline, .delete, .deleteOffline, .deleteRepaired:
             let offline = operation == .createOffline || operation == .deleteOffline
             let creating = operation == .create || operation == .createOffline
             let present = creating ? ["create.publish", "journal.retired", "journal.cleaned"].contains(point)
-                : ["delete.credentialIdentity", "delete.intent"].contains(point)
+                : ["pluginSettings.preserved", "pluginSettings.repaired", "delete.credentialIdentity", "delete.intent"].contains(point)
             return ExpectedState(present: present, config: nil, version: oldVersion,
                                  network: offline ? .offline : .fixedNode,
                                  secret: offline ? nil : credential(), hasEFI: true,
@@ -410,8 +425,16 @@ final class AccountCrashTests: XCTestCase {
     }
 
     private func verifyPluginCredential(_ store: AccountStore, operation: Operation, expected: ExpectedState) throws {
-        guard operation == .delete else { return }
+        guard operation == .delete || operation == .deleteRepaired else { return }
         let credential = try PluginSecrets(paths: store.paths).load(id, plugin: "hello-http")
+        if operation == .deleteRepaired, expected.present,
+           case .corrupt(let damaged) = AccountPluginSettings.inspect(id, in: store.paths) {
+            // Interrupted before the replacement: the confirmed original and its credential remain.
+            let original = try Data(contentsOf: store.paths.root.appendingPathComponent("fixture-damaged-plugins.json"))
+            try requireEqual(damaged, original, "repair kept the damaged original")
+            try require(credential != nil, "interrupted repair kept the credential")
+            return
+        }
         if expected.present {
             guard case .available(let config) = AccountPluginSettings.read(id, in: store.paths) else {
                 throw Failure(message: "delete rollback lost extension intent")
