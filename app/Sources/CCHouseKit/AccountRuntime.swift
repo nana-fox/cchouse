@@ -238,12 +238,24 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 desktopApps.permissionChanged()
             }
             if !clipboardSyncEnabled { onImagePasteRevoked?() }
+            if (systemUpgradeSkip != nil || upgradeRetryLock != nil),
+               let target = upgradeManifest()?.diskID, !config.needsSystemUpgrade(to: target) {
+                systemUpgradeSkip = nil
+                upgradeRetryLock = nil
+            }
         }
     }
     @Published private(set) var vmState: VMState = .stopped {
         didSet {
             publishHostRevocation()
             if oldValue != vmState {
+                if vmState == .running, !desktopMaintenance, activeBootNetworkOverride == nil,
+                   case .skipNextOrdinaryBoot(let target, false) = upgradeRetryLock {
+                    upgradeRetryLock = .skipNextOrdinaryBoot(target: target, ordinaryBootActive: true)
+                } else if vmState == .stopped,
+                          case .skipNextOrdinaryBoot(_, true) = upgradeRetryLock {
+                    upgradeRetryLock = nil
+                }
                 plugins.configurationChanged()
                 desktopApps.permissionChanged()
             }
@@ -621,14 +633,37 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
+    enum SystemUpgradeSkip: Equatable, Sendable {
+        case modified
+        case failed
+    }
+
+    private enum UpgradeRetryLock: Equatable {
+        /// Category 2 (`Outcome.guestSpace` / exit 73): allow one ordinary boot to free guest
+        /// disk space, then clear once that ordinary VM stops.
+        case skipNextOrdinaryBoot(target: String, ordinaryBootActive: Bool)
+        /// Category 3 (`Outcome.modified` or deterministic failure): locked for this app run.
+        case lockedForSession(target: String)
+    }
+
     var upgradeManifest: () -> RuntimeManifest? = { nil }
     var prepareUpgradePackages: (AccountUpgrade) async throws -> Bool = { _ in false }
     #if DEBUG
     var runUpgradeForTesting: ((@escaping @Sendable (String) -> Void) async throws -> ProvisioningResult)?
     #endif
+    @Published private(set) var systemUpgradeSkip: SystemUpgradeSkip?
     private var upgradeTask: Task<Void, Never>?
     private var upgradeWaiters: [(Result<Void, Error>) -> Void] = []
-    private var attemptedUpgrade: String?
+    private var upgradeRetryLock: UpgradeRetryLock?
+
+    private func isUpgradeLocked(for target: String) -> Bool {
+        switch upgradeRetryLock {
+        case .skipNextOrdinaryBoot(let locked, _), .lockedForSession(let locked):
+            return locked == target
+        case nil:
+            return false
+        }
+    }
 
     var canJoinUpgrade: Bool { !admissionClosed && upgradeTask != nil && vmState == .starting }
     var operationStatus: String? {
@@ -638,23 +673,29 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Start only after the current template is committed. Verify or fetch the
     /// delta before opening a journal or giving maintenance access to the disk.
-    /// A failed attempt never loops on a user-modified disk or falls back to EFI
-    /// for maintenance. The next ordinary start can use the restored account.
+    /// Pre-boot failures remain retryable; guest disk shortages allow one ordinary
+    /// boot before retrying; deterministic skips or crashes lock for this app run.
     private func beginUpgradeIfReady(displayPixels: CGSize?, bootLabel: String?,
                                      bootPurpose: VMBootPurpose,
                                      completion: ((Result<Void, Error>) -> Void)?) -> Bool {
-        guard let manifest = upgradeManifest(), attemptedUpgrade != manifest.diskID,
+        guard let manifest = upgradeManifest(), !isUpgradeLocked(for: manifest.diskID),
               config.needsSystemUpgrade(to: manifest.diskID), !restorePending,
               (try? DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root)?.pending == nil) == true else { return false }
         let upgrade = AccountUpgrade(manifest: manifest, paths: paths, id: id)
         guard upgrade.supported, let owner = beginOperation(.desktopApps) else { return false }
+        if upgradeRetryLock != nil {
+            upgradeRetryLock = nil
+            systemUpgradeSkip = nil
+        }
         if let completion { upgradeWaiters.append(completion) }
-        attemptedUpgrade = manifest.diskID
         bootText = "正在启动…"
         vmState = .starting
         let task = Task { [self] in
             var failure: Error?
             var paused = false
+            var modified = false
+            var beganTransaction = false
+            var maintenanceStarted = false
             do {
                 try Task.checkCancellation()
                 try upgrade.checkSpace()
@@ -662,8 +703,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     try Task.checkCancellation()
                     guard operation == owner else { throw CancellationError() }
                     try upgrade.checkSpace()
+                    beganTransaction = true
                     let directory = try store.beginUpgrade(owner, target: manifest.diskID)
-                    try await runUpgrade(upgrade, in: directory, owner: owner)
+                    try await runUpgrade(upgrade, in: directory, owner: owner) {
+                        maintenanceStarted = true
+                    }
                     try Task.checkCancellation()
                     guard operation == owner else { throw CancellationError() }
                     try store.commitUpgrade(owner, target: manifest.diskID)
@@ -672,6 +716,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 }
             } catch AccountUpgrade.Outcome.modified {
                 // An unknown default is a skip, never a successful upgrade.
+                modified = true
             } catch {
                 failure = error
             }
@@ -690,19 +735,49 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             bootText = nil
             finishOperation(owner)
             if Task.isCancelled || admissionClosed {
+                if maintenanceStarted {
+                    upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                }
                 complete(.failure(CancellationError()))
             } else if store.transactionPending(id) {
+                upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                systemUpgradeSkip = .failed
                 let error = AccountStore.StoreError.transactionPending(id)
                 lastError = error.description
                 complete(.failure(error))
             } else if let failure {
+                switch failure {
+                case AccountUpgrade.Outcome.guestSpace:
+                    upgradeRetryLock = .skipNextOrdinaryBoot(target: manifest.diskID, ordinaryBootActive: false)
+                    systemUpgradeSkip = nil
+                case ComponentDownloader.Failure.insufficientDiskSpace:
+                    break
+                default:
+                    if beganTransaction {
+                        upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                        systemUpgradeSkip = .failed
+                    }
+                }
                 let message = AccountUpgrade.failureMessage(failure)
                 lastError = message
                 complete(.failure(RuntimeError(message)))
+            } else if modified {
+                upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                systemUpgradeSkip = .modified
+                startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
+                          bootNetworkOverride: nil, desktopMaintenance: false,
+                          bootPurpose: bootPurpose, skipUpgrade: true, completion: complete)
+            } else if paused {
+                // Category 1: a paused cache miss boots normally now and stays eligible next start.
+                startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
+                          bootNetworkOverride: nil, desktopMaintenance: false,
+                          bootPurpose: bootPurpose, skipUpgrade: true, completion: complete)
             } else {
-                start(displayPixels: displayPixels, bootText: bootLabel, bootPurpose: bootPurpose, completion: complete)
-                // A paused cache miss must remain eligible once downloads resume.
-                if paused { attemptedUpgrade = nil }
+                upgradeRetryLock = nil
+                systemUpgradeSkip = nil
+                startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
+                          bootNetworkOverride: nil, desktopMaintenance: false,
+                          bootPurpose: bootPurpose, skipUpgrade: true, completion: complete)
             }
         }
         upgradeTask = task
@@ -721,6 +796,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let id: UUID
         let bootNetworkOverride: NetworkMode?
         var bootPurpose: VMBootPurpose
+        let skipUpgrade: Bool
         let task: Task<Void, Never>
         var waiters: [(Result<Void, Error>) -> Void]
     }
@@ -747,6 +823,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                desktopMaintenance: Bool = false,
                bootPurpose: VMBootPurpose = .standard,
                completion: ((Result<Void, Error>) -> Void)? = nil) {
+        startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
+                  bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,
+                  bootPurpose: bootPurpose, skipUpgrade: false, completion: completion)
+    }
+
+    private func startImpl(displayPixels: CGSize?, bootText bootLabel: String?,
+                           owner: OperationPermit?, bootNetworkOverride: NetworkMode?,
+                           desktopMaintenance: Bool,
+                           bootPurpose: VMBootPurpose,
+                           skipUpgrade: Bool,
+                           completion: ((Result<Void, Error>) -> Void)?) {
         dispatchPrecondition(condition: .onQueue(.main))
         if desktopMaintenance, owner?.kind != .desktopApps || owner != operation || bootNetworkOverride != .offline {
             completion?(.failure(DesktopAppError.busy))
@@ -818,20 +905,20 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     fanout(.failure(RuntimeError(refusal)))
                     return
                 }
-                self.start(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
-                           bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,
-                           bootPurpose: pending.bootPurpose,
-                           completion: fanout)
+                self.startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
+                               bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,
+                               bootPurpose: pending.bootPurpose, skipUpgrade: pending.skipUpgrade,
+                               completion: fanout)
             }
             pendingStartYield = PendingStartYield(id: yieldID, bootNetworkOverride: bootNetworkOverride,
-                                                  bootPurpose: bootPurpose,
+                                                  bootPurpose: bootPurpose, skipUpgrade: skipUpgrade,
                                                   task: task, waiters: completion.map { [$0] } ?? [])
             return
         }
         lastError = nil
         do {
             config = try store.load(id)
-            if owner == nil, bootNetworkOverride == nil, !desktopMaintenance,
+            if !skipUpgrade, owner == nil, bootNetworkOverride == nil, !desktopMaintenance,
                beginUpgradeIfReady(displayPixels: displayPixels, bootLabel: bootLabel, bootPurpose: bootPurpose, completion: completion) { return }
             if hostMemoryPressure() == .critical {
                 throw VMResourceError.criticalMemoryPressure
@@ -1069,14 +1156,18 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         vmView?.setGuestMachine(nil)
     }
 
-    private func runUpgrade(_ plan: AccountUpgrade, in directory: URL, owner: OperationPermit) async throws {
+    private func runUpgrade(_ plan: AccountUpgrade, in directory: URL, owner: OperationPermit,
+                            onMaintenanceBoot: () -> Void) async throws {
         let log = AccountUpgrade.Log()
         var result: ProvisioningResult?
         defer { log.save(paths: paths, id: id, result: result) }
         let step: @Sendable (String) -> Void = { log.record($0) }
         func boot() async throws -> ProvisioningResult {
             #if DEBUG
-            if let runUpgradeForTesting { return try await runUpgradeForTesting(step) }
+            if let runUpgradeForTesting {
+                onMaintenanceBoot()
+                return try await runUpgradeForTesting(step)
+            }
             #endif
             let upgrade = try await plan.stage(in: directory)
             try Task.checkCancellation()
@@ -1087,6 +1178,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                                  displayPixels: CGSize(width: 1280, height: 800),
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: upgrade.bin, desktopMaintenance: true, upgrade: upgrade))
+            onMaintenanceBoot()
             return try await ProvisioningVM().runOffline(built.config, pipe: upgrade.pipe, onStep: step)
         }
         let outcome = try await boot()
@@ -2257,7 +2349,11 @@ extension AccountRuntime {
             }
         }.value
         try requireStopped(owner)
-        if let updated = result.0 { config = updated }
+        if let updated = result.0 {
+            config = updated
+            systemUpgradeSkip = nil
+            upgradeRetryLock = nil
+        }
         if let error = result.1 { throw error }
     }
 }
