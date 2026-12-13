@@ -14,6 +14,8 @@ struct AccountUpgrade: Sendable {
             return "Mac 空间不足，还需 \((required - available - 1) / 1_000_000_000 + 1) GB"
         case Outcome.guestSpace(let gb):
             return "账号磁盘空间不足，还需 \(gb) GB"
+        case is URLError, ComponentDownloader.Failure.sourcesExhausted(_):
+            return "更新组件下载失败，请检查网络后重新启动"
         default:
             return "此账号无法自动更新，已保留原环境。请重新启动账号。"
         }
@@ -80,9 +82,11 @@ struct AccountUpgrade: Sendable {
             && packages.allSatisfy { $0.arch == "arm64" }
     }
 
+    static let foregroundRetryDelays: [Duration] = [.seconds(2), .seconds(5)]
+
     @MainActor
     func preparePackages(using downloader: any ComponentDownloaderProtocol,
-                         retryDelays: [Duration] = BaseSetup.defaultBackgroundRetryDelays,
+                         retryDelays: [Duration] = AccountUpgrade.foregroundRetryDelays,
                          downloadsAllowed: () -> Bool) async throws -> Bool {
         var delays = retryDelays.makeIterator()
         while true {
