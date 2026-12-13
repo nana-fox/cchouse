@@ -175,29 +175,87 @@ final class BaseBackgroundSetupTests: XCTestCase {
             .allSatisfy { !$0.hasPrefix(BaseManifest.stagingPrefix) })
     }
 
-    // MARK: - P1-2: Respect base-paused and protect discardResume during active work
+    // MARK: - P1-2: Legacy base-paused self-healing, first-install pause, and discardResume protection
 
-    func testBackgroundRespectsPersistedBasePausedAcrossRelaunch() async throws {
-        let oldDiskID = String(repeating: "1", count: 64)
-        let newDiskID = String(repeating: "2", count: 64)
-        let manifest = try makeManifest(diskID: newDiskID)
-        let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
-        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker,
-                                                     prewritePaused: true, prewritePartial: true)
-        defer { dispose(model, rt, root) }
+    func testBackgroundClearsLegacyBasePausedWithUsableBaseWhileFirstInstallStillHonorsPause() async throws {
+        // Subcase A: Usable older base + legacy run/base-paused -> background startup self-heals
+        // by deleting run/base-paused, clearing downloadPaused, completing the forward upgrade,
+        // and unblocking subsequent account upgrade package preparation.
+        do {
+            let oldDiskID = String(repeating: "1", count: 64)
+            let newDiskID = String(repeating: "2", count: 64)
+            let manifest = try makeManifest(diskID: newDiskID)
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+            let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker,
+                                                         prewritePaused: true, prewritePartial: true)
+            defer { dispose(model, rt, root) }
 
-        XCTAssertTrue(model.baseSetup.downloadPaused)
-        XCTAssertTrue(model.baseSetup.hasPartial)
+            let pauseFile = model.store.paths.runDir.appendingPathComponent("base-paused")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: pauseFile.path))
+            XCTAssertTrue(model.baseSetup.downloadPaused)
+            XCTAssertTrue(model.baseSetup.hasPartial)
 
-        model.prepareRuntimeOnFirstWindow()
-        model.baseSetup.startBackgroundIfNeeded()
-        model.baseSetup.notifyNetworkRestored()
-        try await Task.sleep(for: .milliseconds(50))
+            model.prepareRuntimeOnFirstWindow()
+            try await waitUntil {
+                model.store.baseInfo?.diskID == newDiskID
+                    && model.baseSetup.backgroundPhase == .idle
+                    && !model.baseSetup.hasActiveWork
+            }
 
-        let downloads = await worker.downloadCalls
-        XCTAssertEqual(downloads, 0, "persisted base-paused must suppress automatic background downloads")
-        XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
-        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+            XCTAssertFalse(model.baseSetup.downloadPaused, "legacy base-paused must be cleared when auto-upgrading a usable base")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pauseFile.path), "legacy run/base-paused marker must be removed")
+            let downloadsAfterBase = await worker.downloadCalls
+            let provisionsAfterBase = await worker.provisionCalls
+            XCTAssertEqual(downloadsAfterBase, 1)
+            XCTAssertEqual(provisionsAfterBase, 1)
+
+            // Account upgrade package preparation is also unblocked once legacy base-paused is cleared.
+            let plan = AccountUpgrade(manifest: try XCTUnwrap(rt.upgradeManifest()), paths: model.store.paths, id: rt.id)
+            let ready = try await rt.prepareUpgradePackages(plan)
+            XCTAssertTrue(ready)
+            let downloadsAfterUpgrade = await worker.downloadCalls
+            XCTAssertEqual(downloadsAfterUpgrade, 2)
+        }
+
+        // Subcase B: First-time install (!baseAvailable) + run/base-paused -> manual pause semantics stay intact.
+        do {
+            let newDiskID = String(repeating: "3", count: 64)
+            let manifest = try makeManifest(diskID: newDiskID)
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendDownload: true)
+            _ = NSApplication.shared
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-first-paused-\(UUID().uuidString.prefix(8))")
+            let paths = CCHPaths(root: root)
+            let seed = AccountStore(paths: paths, secrets: MemorySecretStore())
+            try seed.prepareDirectories()
+            let pauseFile = paths.runDir.appendingPathComponent("base-paused")
+            try FileOps.writeAtomically(Data("paused\n".utf8), to: pauseFile, mode: 0o600)
+
+            let model = try AppModel(
+                paths: paths, secrets: MemorySecretStore(),
+                baseSetupInputs: .init(manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)
+            )
+            defer {
+                model.baseSetup.stop()
+                model.shutdownControl()
+                try? FileManager.default.removeItem(at: root)
+            }
+
+            XCTAssertTrue(model.baseNeedsSetup)
+            XCTAssertFalse(model.baseAvailable)
+            XCTAssertTrue(model.baseSetup.downloadPaused)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: pauseFile.path))
+
+            model.prepareRuntimeOnFirstWindow()
+            model.baseSetup.startBackgroundIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+
+            let downloads = await worker.downloadCalls
+            XCTAssertEqual(downloads, 0, "first-time install without a usable base must still respect base-paused")
+            XCTAssertFalse(model.baseSetup.isWorking)
+            XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+            XCTAssertTrue(model.baseSetup.downloadPaused)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: pauseFile.path), "first-time base-paused marker must remain on disk")
+        }
     }
 
     func testAccountDownloadRespectsPauseAndProtectsPartialsUntilCancellation() async throws {
@@ -227,6 +285,65 @@ final class BaseBackgroundSetupTests: XCTestCase {
                 } catch is CancellationError {}
             }
             XCTAssertFalse(model.baseSetup.hasActiveWork)
+        }
+    }
+
+    func testPrepareUpgradePackagesUsesShortForegroundBackoffByDefaultAndPreservesCustomDelays() async throws {
+        let diskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: diskID)
+
+        // Default BaseSetup (using defaultBackgroundRetryDelays) passes short foreground backoff [.seconds(2), .seconds(5)].
+        do {
+            let worker = ControlledBackgroundWorker(newDiskID: diskID, transientDownloadFailures: 1)
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: diskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+            )) { _ in }
+            XCTAssertEqual(setup.upgradePackageRetryDelays, [.seconds(2), .seconds(5)])
+
+            let id = try XCTUnwrap(AccountID("short-backoff"))
+            let plan = AccountUpgrade(manifest: manifest, paths: store.paths, id: id)
+            let started = ContinuousClock.now
+            let ready = try await setup.prepareUpgradePackages(plan)
+            let elapsed = ContinuousClock.now - started
+
+            XCTAssertTrue(ready)
+            let calls = await worker.downloadCalls
+            XCTAssertEqual(calls, 2, "one transient failure should recover on the first 2s retry")
+            XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(1800))
+            XCTAssertLessThan(elapsed, .seconds(10), "must use 2s foreground backoff instead of 15s background backoff")
+        }
+
+        // Explicitly injected retryDelays (e.g. [.zero] or []) are preserved for tests.
+        do {
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: diskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let id = try XCTUnwrap(AccountID("custom-backoff"))
+            let plan = AccountUpgrade(manifest: manifest, paths: store.paths, id: id)
+
+            let zeroWorker = ControlledBackgroundWorker(newDiskID: diskID, transientDownloadFailures: 1)
+            let zeroSetup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: zeroWorker, provisioner: zeroWorker, guestBin: zeroWorker
+            ), retryDelays: [.zero]) { _ in }
+            XCTAssertEqual(zeroSetup.upgradePackageRetryDelays, [.zero])
+            let ready = try await zeroSetup.prepareUpgradePackages(plan)
+            XCTAssertTrue(ready)
+            let zeroCalls = await zeroWorker.downloadCalls
+            XCTAssertEqual(zeroCalls, 2)
+
+            let emptyWorker = ControlledBackgroundWorker(newDiskID: diskID, transientDownloadFailures: 1)
+            let emptySetup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: emptyWorker, provisioner: emptyWorker, guestBin: emptyWorker
+            ), retryDelays: []) { _ in }
+            XCTAssertEqual(emptySetup.upgradePackageRetryDelays, [])
+            do {
+                _ = try await emptySetup.prepareUpgradePackages(plan)
+                XCTFail("expected transient error to fail immediately when retryDelays is empty")
+            } catch {}
+            let emptyCalls = await emptyWorker.downloadCalls
+            XCTAssertEqual(emptyCalls, 1)
         }
     }
 
@@ -862,6 +979,101 @@ final class BaseBackgroundSetupTests: XCTestCase {
         }
     }
 
+    func testBackgroundInsufficientDiskSpaceResumesAfterSpaceRecoversOnResourceChange() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+
+        // Subcase A: Paused during background download -> stays paused while still short -> resumes download once space recovers.
+        do {
+            let meter = DiskSpaceMeter(1_000_000_000)
+            let worker = ControlledBackgroundWorker(
+                newDiskID: newDiskID,
+                downloadError: ComponentDownloader.Failure.insufficientDiskSpace(
+                    required: manifest.requiredFreeBytes, available: 1_000_000_000
+                )
+            )
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker,
+                freeBytes: { _ in meter.available }
+            ), retryDelays: [.milliseconds(10)]) { _ in }
+
+            setup.startBackgroundIfNeeded()
+            await setup.waitUntilStopped()
+            XCTAssertEqual(setup.backgroundPhase, .pausedInsufficientDiskSpace(
+                required: manifest.requiredFreeBytes, available: 1_000_000_000
+            ))
+            let downloadsPaused = await worker.downloadCalls
+            XCTAssertEqual(downloadsPaused, 1)
+
+            // Resource change while disk space is still below threshold must stay paused.
+            setup.notifyResourceAvailabilityChanged()
+            try await Task.sleep(for: .milliseconds(30))
+            let downloadsStillShort = await worker.downloadCalls
+            XCTAssertEqual(downloadsStillShort, 1)
+            XCTAssertEqual(setup.backgroundPhase, .pausedInsufficientDiskSpace(
+                required: manifest.requiredFreeBytes, available: 1_000_000_000
+            ))
+
+            // Disk space recovers -> notifyResourceAvailabilityChanged re-enters download & completes commit.
+            meter.set(manifest.requiredFreeBytes + 1_000_000_000)
+            await worker.setDownloadError(nil)
+            setup.notifyResourceAvailabilityChanged()
+            await setup.waitUntilStopped()
+
+            XCTAssertEqual(setup.backgroundPhase, .idle)
+            XCTAssertEqual(store.baseInfo?.diskID, newDiskID)
+            let downloadsAfterRecovery = await worker.downloadCalls
+            let provisionsAfterRecovery = await worker.provisionCalls
+            XCTAssertEqual(downloadsAfterRecovery, 2)
+            XCTAssertEqual(provisionsAfterRecovery, 1)
+        }
+
+        // Subcase B: Paused during background provisioning -> stays paused while still short -> resumes provisioning without re-downloading.
+        do {
+            let meter = DiskSpaceMeter(1_000_000_000)
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker,
+                freeBytes: { _ in meter.available }
+            )) { _ in }
+
+            setup.startBackgroundIfNeeded()
+            await setup.waitUntilStopped()
+            XCTAssertEqual(setup.backgroundPhase, .pausedInsufficientDiskSpace(
+                required: manifest.requiredFreeBytes, available: 1_000_000_000
+            ))
+            let downloadsPaused = await worker.downloadCalls
+            let provisionsPaused = await worker.provisionCalls
+            XCTAssertEqual(downloadsPaused, 1)
+            XCTAssertEqual(provisionsPaused, 0)
+
+            // Resource change while space is still insufficient keeps provisioning paused.
+            setup.notifyResourceAvailabilityChanged()
+            try await Task.sleep(for: .milliseconds(30))
+            let provisionsStillShort = await worker.provisionCalls
+            XCTAssertEqual(provisionsStillShort, 0)
+
+            // Disk space recovers -> notifyResourceAvailabilityChanged resumes provisioning using cached components.
+            meter.set(manifest.requiredFreeBytes + 1_000_000_000)
+            setup.notifyResourceAvailabilityChanged()
+            await setup.waitUntilStopped()
+
+            XCTAssertEqual(setup.backgroundPhase, .idle)
+            XCTAssertEqual(store.baseInfo?.diskID, newDiskID)
+            let downloadsAfterRecovery = await worker.downloadCalls
+            let provisionsAfterRecovery = await worker.provisionCalls
+            XCTAssertEqual(downloadsAfterRecovery, 1, "resuming provisioning after disk recovery must reuse verified downloads")
+            XCTAssertEqual(provisionsAfterRecovery, 1)
+        }
+    }
+
     // MARK: - P2-7: Quit gate blocks late first-window callback and stop() seals admission
 
     func testStopAllBlocksLateFirstWindowCallbackAndCompletesOnce() async throws {
@@ -1109,7 +1321,7 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
     let suspendDownload: Bool
     var suspendStage: ProvisioningStage?
     let delayCancelRelease: Bool
-    let downloadError: Error?
+    var downloadError: Error?
     let corruptProvision: Bool
     var transientDownloadFailures: Int
     var throwBusyYieldOnce: Bool
@@ -1157,10 +1369,19 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
         provisionCancelled = false
     }
 
+    func setDownloadError(_ error: Error?) {
+        downloadError = error
+    }
+
     func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
         guard allowDownload else { return false }
         downloadCalls += 1
         if suspendDownload { try await Task.sleep(for: .seconds(30)) }
+        if transientDownloadFailures > 0 {
+            transientDownloadFailures -= 1
+            throw ComponentDownloader.Failure.sourcesExhausted([.init(host: "deb.debian.org", statusOrReason: "离线",
+                                                                      category: .transientNetwork)])
+        }
         return true
     }
 
@@ -1316,5 +1537,24 @@ private final class BadChecksumHTTPOrigin: @unchecked Sendable {
                 self.readRequest(c, acc)
             }
         }
+    }
+}
+
+private final class DiskSpaceMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes: UInt64
+
+    init(_ initial: UInt64) { bytes = initial }
+
+    var available: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return bytes
+    }
+
+    func set(_ newValue: UInt64) {
+        lock.lock()
+        bytes = newValue
+        lock.unlock()
     }
 }

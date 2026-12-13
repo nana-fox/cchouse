@@ -24,6 +24,9 @@ final class BaseSetup: ObservableObject {
     nonisolated static let defaultBackgroundRetryDelays: [Duration] = [
         .seconds(15), .seconds(30), .seconds(60), .seconds(120), .seconds(300)
     ]
+    nonisolated static let defaultForegroundUpgradeRetryDelays: [Duration] = [
+        .seconds(2), .seconds(5)
+    ]
     nonisolated static let defaultIdleGraceDelay: Duration = .seconds(2)
 
     private enum Prepared: Sendable {
@@ -177,6 +180,10 @@ final class BaseSetup: ObservableObject {
     var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil || accountDownloads > 0 }
     @Published private var accountDownloads = 0
 
+    var upgradePackageRetryDelays: [Duration] {
+        retryDelays == Self.defaultBackgroundRetryDelays ? Self.defaultForegroundUpgradeRetryDelays : retryDelays
+    }
+
     /// The account start owns cancellation and drains this call before quitting.
     /// Protect its partial files from discard without starting base provisioning.
     func prepareUpgradePackages(_ upgrade: AccountUpgrade) async throws -> Bool {
@@ -186,7 +193,7 @@ final class BaseSetup: ObservableObject {
             accountDownloads -= 1
             refreshPartials()
         }
-        return try await upgrade.preparePackages(using: inputs.downloader, retryDelays: retryDelays) {
+        return try await upgrade.preparePackages(using: inputs.downloader, retryDelays: upgradePackageRetryDelays) {
             !stopped && !downloadPaused && work == nil
         }
     }
@@ -302,15 +309,18 @@ final class BaseSetup: ObservableObject {
         showProgress(total: total)
     }
 
-    /// Starts silent background download + idle provisioning when an older usable base exists,
-    /// automatic download is not paused, and the bundled manifest is a proven forward upgrade.
+    /// Starts silent background download + idle provisioning when an older usable base exists
+    /// and the bundled manifest is a proven forward upgrade. Clears any legacy `run/base-paused`
+    /// marker on this path (first-time setup with no usable base still honors `base-paused`).
     func startBackgroundIfNeeded() {
-        guard !stopped, !downloadPaused, work == nil, backgroundTask == nil, let inputs else { return }
-        guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else {
+        guard !stopped, work == nil, backgroundTask == nil, let inputs else { return }
+        guard let installed = store.baseInfo,
+              RuntimeFreshness.canAutoUpgrade(installed: installed, to: inputs.manifest) else {
             preparedSystemComponents = nil
             backgroundPhase = .idle
             return
         }
+        guard clearLegacyBackgroundPauseIfNeeded() else { return }
         if backgroundPhase == .waitingForIdle, let components = preparedSystemComponents {
             scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
             return
@@ -320,16 +330,37 @@ final class BaseSetup: ObservableObject {
         startBackgroundDownload(inputs: inputs)
     }
 
-    /// Re-checks idle resource availability when an account stops or an operation finishes.
+    /// Re-checks idle resource availability (and paused disk-space waits) when an account stops
+    /// or an operation finishes.
     func notifyResourceAvailabilityChanged() {
-        guard !stopped, !downloadPaused, work == nil, backgroundTask == nil, backgroundPhase == .waitingForIdle,
-              let inputs, let components = preparedSystemComponents else { return }
-        guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else {
-            preparedSystemComponents = nil
-            backgroundPhase = .idle
+        guard !stopped, !downloadPaused, work == nil, backgroundTask == nil, let inputs else { return }
+        switch backgroundPhase {
+        case .waitingForIdle:
+            guard let components = preparedSystemComponents else { return }
+            guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else {
+                preparedSystemComponents = nil
+                backgroundPhase = .idle
+                return
+            }
+            scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
+        case .pausedInsufficientDiskSpace(let required, _):
+            guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else {
+                preparedSystemComponents = nil
+                backgroundPhase = .idle
+                return
+            }
+            let threshold = max(required, inputs.manifest.requiredFreeBytes)
+            guard let available = try? inputs.freeBytes(store.paths.root), available >= threshold else { return }
+            if let components = preparedSystemComponents {
+                scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
+            } else {
+                backgroundRetryAttempt = 0
+                backgroundFailureRetryableOnNetwork = false
+                startBackgroundDownload(inputs: inputs)
+            }
+        case .idle, .downloading, .provisioning, .retryScheduled, .failed:
             return
         }
-        scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
     }
 
     /// Preempts unfinished provisioning (background or foreground takeover, before VM release) so
@@ -764,6 +795,25 @@ final class BaseSetup: ObservableObject {
 
     private func refreshPartials() {
         hasPartial = ComponentDownloader.hasPartials(in: store.paths)
+    }
+
+    private func clearLegacyBackgroundPauseIfNeeded() -> Bool {
+        let markerExists = FileManager.default.fileExists(atPath: pauseFile.path)
+        guard downloadPaused || markerExists else { return true }
+        if markerExists {
+            do {
+                try store.ensureLayout()
+                try FileManager.default.removeItem(at: pauseFile)
+            } catch is DataLayout.Refusal {
+                return false
+            } catch CocoaError.fileNoSuchFile {
+                // Already removed.
+            } catch {
+                NSLog("cchouse: legacy base-paused marker could not be removed")
+            }
+        }
+        downloadPaused = false
+        return true
     }
 
     private func setPaused(_ value: Bool) throws {
