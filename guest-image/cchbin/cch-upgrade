@@ -20,12 +20,15 @@ LINKS = {Path("/usr/local/bin/cch-desktop-browser"): "cch-desktop-client",
          DIRECTORIES[-1] / "xdg-open": "/usr/local/bin/cch-desktop-client"}
 # Only these shipped defaults may be replaced. All other entries are add-only.
 LEGACY = {
-    "cch-chromium": "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
-    "cch-guestd.service": "53f7c23f726ee66ae62c426864c376a132e8ecb5bc3bc813794f1adafc65ec94",
-    "openbox-rc.xml": "c79cb7ffb1dd586990647a89e153e0c5530aada7e869fcbf5fc10a1bd4b34bdc",
-    "openbox-autostart": "ec67d4f3e38d738b42324ae91651c48be1c653a3cac75a0ddeeeab88939fa497",
-    "bash_profile": "f4a54020a10dd357fd4b4cdc2f6456e480ba196e59fb78009a3c113826ddad04",
-    "xinitrc": hashlib.sha256(b"exec openbox-session\n").hexdigest(),
+    "cch-chromium": ("91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",),
+    "cch-guestd.service": (
+        "e31ee62ed6010d14603746009e42730b7c353d89dbddad39586a28baf937799d",
+        "53f7c23f726ee66ae62c426864c376a132e8ecb5bc3bc813794f1adafc65ec94",
+    ),
+    "openbox-rc.xml": ("c79cb7ffb1dd586990647a89e153e0c5530aada7e869fcbf5fc10a1bd4b34bdc",),
+    "openbox-autostart": ("ec67d4f3e38d738b42324ae91651c48be1c653a3cac75a0ddeeeab88939fa497",),
+    "bash_profile": ("f4a54020a10dd357fd4b4cdc2f6456e480ba196e59fb78009a3c113826ddad04",),
+    "xinitrc": (hashlib.sha256(b"exec openbox-session\n").hexdigest(),),
 }
 
 
@@ -92,7 +95,7 @@ def pending_files(files):
         require((stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) == (mode, uid, gid))
         current = path.read_bytes()
         if current != data:
-            require(hashlib.sha256(current).hexdigest() == legacy)
+            require(legacy is not None and hashlib.sha256(current).hexdigest() in legacy)
             pending.append(path)
     return pending
 
@@ -154,11 +157,14 @@ def packages(api):
         key = item["name"], item["version"], item["arch"]
         required.add(key)
         if not api["exact"](before, key):
-            require(key[0] in ("chromium", "chromium-common") and key[2] == "arm64")
+            if key[0] not in ("chromium", "chromium-common") or key[2] != "arm64":
+                sys.exit(78)
             step(key[0])
-            require(api["exact"](before, (key[0], "156.0.8078.114-1~deb13u1", "arm64")))
+            if not api["exact"](before, (key[0], "156.0.8078.114-1~deb13u1", "arm64")):
+                sys.exit(78)
             changes.append(dict(item, architecture=item["arch"], size=item["size_bytes"]))
-    require(not output("dpkg", "--audit"))
+    if output("dpkg", "--audit"):
+        sys.exit(78)
     with tempfile.TemporaryDirectory(dir="/var/tmp") as name:
         work = Path(name)
         env = api["configure_apt"](work, bool(changes))
@@ -209,7 +215,10 @@ def update(api):
         # the booted disk and proceeds with the requested ordinary start.
         return False
     step("packages")
-    subprocess.run(["/usr/bin/unshare", "--net", "--", sys.argv[0], "--packages"], check=True)
+    result = subprocess.run(["/usr/bin/unshare", "--net", "--", sys.argv[0], "--packages"])
+    if result.returncode == 78:
+        return False
+    result.check_returncode()
     isolation()
     step("files")
     require(pending_paths(files, step) == pending)
