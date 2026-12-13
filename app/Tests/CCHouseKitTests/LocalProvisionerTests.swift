@@ -53,12 +53,12 @@ final class LocalProvisionerTests: XCTestCase {
         let inputs = try Dictionary(uniqueKeysWithValues: keys.map { ($0, try XCTUnwrap(fields[$0])) })
         let canonical = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys, .withoutEscapingSlashes])
         XCTAssertEqual(digest(canonical), manifest.diskID, "Recompute disk_id using generate-manifest.py's canonical JSON formula.")
-        XCTAssertEqual(manifest.diskID, "21ca8e032fc871eee0b098649ee62f9b8035fb3f11546b785dcde6244d45d5e6")
+        XCTAssertEqual(manifest.diskID, "f29b3106e70b60f1b02d6365f69be269e91f2266d3f40ecaf64503fdd97e3943")
     }
 
     func testBundledManifestVersionLocksGuestFilesRecipe() throws {
-        let pinnedManifestVersion = "13.20261211.1"
-        let pinnedRecipeDigest = "2901e0079ac683b5b6a96535039f4cc1698e917fe7833b652f25ccb259c57464"
+        let pinnedManifestVersion = "13.20261213.1"
+        let pinnedRecipeDigest = "cb09a20c3e93bcf29c27d70cd4ad02edafc7fbee56af7bc8438869de0d655f48"
         let updateInstructions = "When guest-image/files/ changes, bump manifest_version in "
             + "app/Resources/runtime-manifest.json, recompute disk_id, and update the pinned version and recipe digest in this test."
         let manifestURL = appDirectory.appendingPathComponent("Resources/runtime-manifest.json")
