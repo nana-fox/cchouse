@@ -52,11 +52,16 @@ struct AccountUpgrade: Sendable {
                 lines.append("maintenance interrupted")
             }
             let data = Data((lines.joined(separator: "\n") + "\n").utf8)
-            try? PluginDirectory.openTrustedRoot(paths.root)?
-                .openDirectory(paths.accountsDir.lastPathComponent)?
-                .openDirectory(id.rawValue)?
-                .openDirectory(paths.logsDir(id).lastPathComponent)?
-                .writePrivate(data, to: "upgrade.log")
+            do {
+                guard let root = try PluginDirectory.openTrustedRoot(paths.root),
+                      let accounts = try root.openDirectory(paths.accountsDir.lastPathComponent),
+                      let account = try accounts.openDirectory(id.rawValue) else { return }
+                let logs = try account.openDirectory(paths.logsDir(id).lastPathComponent)
+                    ?? account.ensureDirectory(paths.logsDir(id).lastPathComponent, mode: 0o700)
+                try logs.writePrivate(data, to: "upgrade.log")
+            } catch {
+                NSLog("cchouse: upgrade diagnostic log could not be saved")
+            }
         }
     }
 

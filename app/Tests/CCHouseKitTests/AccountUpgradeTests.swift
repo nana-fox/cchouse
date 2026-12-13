@@ -341,4 +341,32 @@ final class AccountUpgradeTests: XCTestCase {
         }
     }
 
+    func testUpgradeLogCreatesMissingLogsDirAndSupportsExistingLogsDir() throws {
+        let store = try fixture(), paths = store.paths
+        let logsDir = paths.logsDir(id)
+        let logFile = logsDir.appendingPathComponent("upgrade.log")
+        try FileManager.default.removeItem(at: logsDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logsDir.path))
+
+        let log = AccountUpgrade.Log()
+        log.record("isolation-network")
+        log.record("sync")
+        log.save(paths: paths, id: id, result: .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logsDir.path))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: logsDir.path)[.posixPermissions] as? Int, 0o700)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: logFile.path)[.posixPermissions] as? Int, 0o600)
+        let text = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertTrue(text.contains("CCH-STEP isolation-network") && text.contains("CCH-PROVISIONED"))
+
+        // Existing logs/ with looser permissions (e.g. 0755 from older accounts) must still accept upgrade.log.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: logsDir.path)
+        let second = AccountUpgrade.Log()
+        second.record("verify")
+        second.save(paths: paths, id: id, result: nil)
+        let updated = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertTrue(updated.contains("CCH-STEP verify") && updated.contains("maintenance interrupted"))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: logFile.path)[.posixPermissions] as? Int, 0o600)
+    }
+
 }
