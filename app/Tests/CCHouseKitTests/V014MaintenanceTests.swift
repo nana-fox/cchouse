@@ -39,7 +39,7 @@ final class V014MaintenanceTests: XCTestCase {
     func testGitHubLimitOpensOfficialReleasesPage() throws {
         let releases = try XCTUnwrap(URL(string: "https://github.com/nana-fox/cchouse/releases/latest"))
         for field in ["x-ratelimit-remaining", "X-RaTeLiMiT-ReMaInInG"] {
-            let state = UpdateChecker.evaluateResponse(nil, response: try response(403, headers: [field: "0"]),
+            let state = UpdateChecker.evaluateResponse(try response(403, headers: [field: "0"]),
                                                        error: nil, current: "0.1.4")
             XCTAssertEqual(state, .rateLimited(releases))
             XCTAssertTrue(UpdateChecker.isOfficialPage(releases))
@@ -50,37 +50,43 @@ final class V014MaintenanceTests: XCTestCase {
         for headers in [[:], ["X-RateLimit-Remaining": "1"], ["X-RateLimit-Remaining": "00"],
                         ["Retry-After": "invalid"], ["Retry-After": "-60"], ["Retry-After": "+60"],
                         ["X-RateLimit-Reset": "1796342460"]] {
-            let body = Data(#"{"message":"Resource not accessible"}"#.utf8)
-            let state = UpdateChecker.evaluateResponse(body, response: try response(403, headers: headers),
-                                                       error: nil, current: "0.1.4")
+            let state = UpdateChecker.evaluateResponse(try response(403, headers: headers), error: nil, current: "0.1.4")
             XCTAssertEqual(state, .failed("检查失败：GitHub 返回 HTTP 403"))
         }
     }
 
     func testTooManyRequestsIsRateLimitedRegardlessOfHeaders() throws {
         let fixtures: [([String: String], Int?)] = [
-            (["X-RateLimit-Remaining": "0"], nil), (["Retry-After": "60"], 60), ([:], nil)
+            (["X-RateLimit-Remaining": "0"], nil), (["Retry-After": "60"], 60), (["Retry-After": "0"], nil), ([:], nil)
         ]
         for (headers, seconds) in fixtures {
-            let state = UpdateChecker.evaluateResponse(nil, response: try response(429, headers: headers),
-                                                       error: nil, current: "0.1.4")
+            let state = UpdateChecker.evaluateResponse(try response(429, headers: headers), error: nil, current: "0.1.4")
             XCTAssertEqual(state, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: seconds), "\(headers)")
         }
     }
 
-    func testForbiddenWithRetryAfterOrExplicitBodyIsRateLimited() throws {
-        let secondary = #"{"message":"You have exceeded a secondary rate limit."}"#
-        let fixtures: [([String: String], String, Int?)] = [
-            (["Retry-After": "60"], "Forbidden", 60),
-            (["Retry-After": "0"], "Forbidden", nil),
-            (["X-RateLimit-Remaining": "59"], secondary, nil),
-            ([:], #"{"message":"You have triggered an Abuse Detection mechanism."}"#, nil),
-            (["Retry-After": "60"], secondary, 60)
+    func testForbiddenWithRetryAfterIsRateLimited() throws {
+        let fixtures: [([String: String], Int?)] = [
+            (["Retry-After": "60"], 60),
+            (["Retry-After": "0"], nil),
+            (["Retry-After": "60", "X-RateLimit-Remaining": "59"], 60)
         ]
-        for (headers, body, seconds) in fixtures {
-            let state = UpdateChecker.evaluateResponse(Data(body.utf8), response: try response(403, headers: headers),
-                                                       error: nil, current: "0.1.4")
-            XCTAssertEqual(state, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: seconds), "\(headers) \(body)")
+        for (headers, seconds) in fixtures {
+            let state = UpdateChecker.evaluateResponse(try response(403, headers: headers), error: nil, current: "0.1.4")
+            XCTAssertEqual(state, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: seconds), "\(headers)")
+        }
+    }
+
+    /// Transport failures and other statuses keep 「重试」 and never show a version.
+    func testNetworkAndHTTPFailures() throws {
+        let offline = URLError(.notConnectedToInternet)
+        XCTAssertEqual(UpdateChecker.evaluateResponse(nil, error: offline, current: "0.1.4"),
+                       .failed("检查失败：\(offline.localizedDescription)"))
+        XCTAssertEqual(UpdateChecker.evaluateResponse(nil, error: nil, current: "0.1.4"),
+                       .failed("检查失败：GitHub 返回 HTTP 0"))
+        for status in [500, 502, 503] {
+            XCTAssertEqual(UpdateChecker.evaluateResponse(try response(status, headers: [:]), error: nil, current: "0.1.4"),
+                           .failed("检查失败：GitHub 返回 HTTP \(status)"))
         }
     }
 
@@ -97,12 +103,12 @@ final class V014MaintenanceTests: XCTestCase {
             (["X-RateLimit-Reset": "9999999999"], nil)
         ]
         for (headers, seconds) in fixtures {
-            let state = UpdateChecker.evaluateResponse(nil, response: try response(429, headers: headers),
+            let state = UpdateChecker.evaluateResponse(try response(429, headers: headers),
                                                        error: nil, current: "0.1.4", now: now)
             XCTAssertEqual(state, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: seconds), "\(headers)")
         }
         let dated = try response(403, headers: ["Retry-After": "Fri, 04 Dec 2026 00:01:30 GMT"])
-        XCTAssertEqual(UpdateChecker.evaluateResponse(nil, response: dated, error: nil, current: "0.1.4", now: now),
+        XCTAssertEqual(UpdateChecker.evaluateResponse(dated, error: nil, current: "0.1.4", now: now),
                        .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 90))
     }
 
@@ -167,7 +173,7 @@ final class V014MaintenanceTests: XCTestCase {
     }
 
     private func response(_ status: Int, headers: [String: String]) throws -> HTTPURLResponse {
-        try XCTUnwrap(HTTPURLResponse(url: UpdateChecker.latestAPI, statusCode: status,
+        try XCTUnwrap(HTTPURLResponse(url: UpdateChecker.releasesPageURL, statusCode: status,
                                      httpVersion: "HTTP/1.1", headerFields: headers))
     }
 }

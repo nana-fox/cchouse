@@ -131,7 +131,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 
 ### 检查 App 更新
 
-偏好设置中 App 自身一行标题为「cchouse」，两行均使用「检查更新」。检查遇到 GitHub 限流时，可点「前往下载页」。响应带有效等待时间时，副标题显示大致等待时长。[检查更新状态矩阵](matrix/preferences-update.md)
+偏好设置中 App 自身一行标题为「cchouse」，两行均使用「检查更新」。检查只向官方发布页发一次 HEAD 并跟随重定向读出最新正式版，不调用 GitHub REST API。遇到 GitHub 限流时，可点「前往下载页」或「重试」。响应带有效等待时间时，副标题显示大致等待时长。[检查更新状态矩阵](matrix/preferences-update.md)
 
 磁盘占用仅显示总量。未启用 cch 时说明可在 Mac 终端启动账号里的 Claude Code。启用后路径以 `~/` 显示，复制成功后按钮短暂显示「已复制」。[CLI 路径提示快照](shots/preferences-cli-hint.png)
 

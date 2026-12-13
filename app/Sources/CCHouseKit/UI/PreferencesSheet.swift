@@ -104,7 +104,10 @@ struct PreferencesSheet: View {
             case .upToDate, .idle:
                 Button("检查更新") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
             case .rateLimited(let page, _):
-                Button("前往下载页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
+                HStack(spacing: 8) {
+                    Button("前往下载页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
+                    Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
+                }
             case .failed:
                 Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
             }
