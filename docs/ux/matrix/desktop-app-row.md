@@ -20,7 +20,7 @@
 | shutdown | 正在关机… | disabled | hidden | 0 |
 | reset | 正在重置… | disabled | hidden | 0 |
 | restart | 重启账号后可用 | disabled | available | 0 |
-| memory | 需要「标准」档 | disabled | available | 0 |
+| memory | 账号内存不足 | disabled | available | 0 |
 | offline | 需绑定独立网络 | disabled | available | 0 |
 | not-bound | 需绑定独立网络 | disabled | hidden | 0 |
 | connecting | 正在连接… | disabled | hidden | 0 |

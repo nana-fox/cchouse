@@ -33,6 +33,7 @@ enum VMFactory {
         var desktopMaintenance = false
         var upgrade: AccountUpgrade.Boot? = nil
         var colorScheme = GuestColorScheme.light
+        var resourcePlan: VMResourcePlan? = nil
     }
 
     struct IsolationError: Error, CustomStringConvertible {
@@ -56,6 +57,7 @@ enum VMFactory {
         var desktopShareRoot: DesktopArtifactStore.ShareRoot?
         var desktopMetadata: DesktopAppMetadataShare?
         var desktopDisk: DesktopDiskIdentity?
+        var desktopCPUCount: Int { config.cpuCount }
         var desktopMemoryMiB: UInt64 { config.memorySize / (1024 * 1024) }
         var pluginDeviceAttached: Bool { pluginShareRoot != nil }
 
@@ -132,11 +134,10 @@ enum VMFactory {
         try requireRegularFile(efiURL, label: "的 EFI 文件")
         let desktopDisk = try? DesktopDiskIdentity(disk: diskURL)
 
+        let plan = try i.resourcePlan ?? VMResourcePlan.resolve(config: i.config, purpose: .standard)
         let c = VZVirtualMachineConfiguration()
-        c.cpuCount = max(VZVirtualMachineConfiguration.minimumAllowedCPUCount,
-                         min(i.config.cpus, VZVirtualMachineConfiguration.maximumAllowedCPUCount))
-        c.memorySize = max(VZVirtualMachineConfiguration.minimumAllowedMemorySize,
-                           min(UInt64(i.config.memoryMiB) * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize))
+        c.cpuCount = plan.cpus
+        c.memorySize = plan.memoryBytes
 
         let platform = VZGenericPlatformConfiguration()
         if let data = Data(base64Encoded: i.config.machineIdB64), let mid = VZGenericMachineIdentifier(dataRepresentation: data) {

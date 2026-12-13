@@ -528,10 +528,12 @@ final class AppModel: ObservableObject {
                   rt.vmState == .starting || rt.vmState == .running else { return }
             self?.gatewayRestartRequired.insert(rt.id)
         }
-        let power = rt.$vmState.sink { [weak self, weak rt] state in
+        let power = rt.$vmState.removeDuplicates().sink { [weak self, weak rt] state in
             if state == .stopped, let rt {
                 self?.gatewayRestartRequired.remove(rt.id)
-                self?.desktopActions[ObjectIdentifier(rt)] = nil
+                if self?.desktopActions[ObjectIdentifier(rt)]?.awaitingRestart != true {
+                    self?.desktopActions[ObjectIdentifier(rt)] = nil
+                }
                 DispatchQueue.main.async { self?.baseSetup?.notifyResourceAvailabilityChanged() }
             }
         }
@@ -879,10 +881,12 @@ final class AppModel: ObservableObject {
         return rt.desktopApps.presentation
     }
 
+    var desktopHostVersion: () -> String = { ExtensionsCatalog.appVersion }
+
     private func desktopSelection(for rt: AccountRuntime) -> DesktopArtifactStore.Selection? {
         let catalog = store.desktopCatalog
         guard let index = catalog.index, Date() < index.expires, let disk = rt.config.desktopDiskID,
-              let selection = try? catalog.artifacts.selection(index: index, baseDiskID: disk, hostVersion: ExtensionsCatalog.appVersion),
+              let selection = try? catalog.artifacts.selection(index: index, baseDiskID: disk, hostVersion: desktopHostVersion()),
               catalog.revocations?.contains(where: { $0.matches(id: selection.app.id, version: selection.app.version) }) == false
         else { return nil }
         return selection
@@ -950,7 +954,11 @@ final class AppModel: ObservableObject {
             facts.operation = refusal
         }
         facts.restartRequired = projection.admission == .restartRequired
-        facts.memoryRequired = rt.config.memoryMiB < 6144 || projection.admission == .memoryRequired
+        let vmNeedsMemoryUpgrade = rt.vmState == .running &&
+            (projection.admission == .memoryRequired || rt.needsRestartForDesktopResources)
+        if vmNeedsMemoryUpgrade, installed != nil {
+            facts.restartRequired = true
+        }
         if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
         if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
@@ -959,7 +967,7 @@ final class AppModel: ObservableObject {
         else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
         else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
             facts.environment = "应用暂不可用"
-        } else if guest?.resource == .insufficientMemory { facts.memoryRequired = true }
+        } else if guest?.resource == .insufficientMemory, !vmNeedsMemoryUpgrade { facts.memoryRequired = true }
         if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
         else if (rt.vmState == .starting || (rt.vmState == .running && projection.admission == .unavailable)),
                 action?.work == nil { facts.waiting = "正在准备…" }
@@ -969,7 +977,7 @@ final class AppModel: ObservableObject {
             } else if catalog.index == nil { facts.authorization = "暂时无法验证应用列表" }
             else if catalog.index?.apps.isEmpty == true { facts.authorization = "已下架" }
             else if installed == nil, let app = catalog.index?.apps.first {
-                if !app.supports(hostVersion: ExtensionsCatalog.appVersion) {
+                if !app.supports(hostVersion: desktopHostVersion()) {
                     facts.authorization = ExtensionsSheetSpec.updateRequired
                 } else if let disk = baseInfo?.diskID, app.variants.contains(where: { $0.baseDiskID == disk }),
                           rt.config.baseDiskID != disk {
@@ -1004,8 +1012,10 @@ final class AppModel: ObservableObject {
             let allowCurrent = version.map { version in
                 store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
             } ?? false
+            let needsRestartForMemory = row.spec.open == .firstInstall && rt.needsRestartForDesktopResources
             dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
-                                        kind: row.spec.open, currentVersion: version, allowCurrent: allowCurrent))
+                                        kind: row.spec.open, currentVersion: version, allowCurrent: allowCurrent,
+                                        needsRestartForMemory: needsRestartForMemory, sourceVM: rt.readyVM))
         }
     }
 
@@ -1017,7 +1027,13 @@ final class AppModel: ObservableObject {
               desktopRow(for: rt)?.spec.open == prompt.kind else { return }
         if install {
             guard desktopSelection(for: rt) == prompt.selection else { showToast("应用列表已更新"); return }
-            openDesktop(rt, replacing: prompt.selection)
+            if prompt.needsRestartForMemory {
+                guard rt.vmState == .running, rt.readyVM == prompt.sourceVM else {
+                    showToast("账号状态已变化，请重试")
+                    return
+                }
+            }
+            openDesktop(rt, replacing: prompt.selection, restartForDesktop: prompt.needsRestartForMemory)
         } else {
             guard let version = desktopPresentation(for: rt).installed?.version,
                   store.desktopCatalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: version) }) == false
@@ -1085,6 +1101,7 @@ final class AppModel: ObservableObject {
     }
 
     func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?,
+                     restartForDesktop: Bool = false,
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
@@ -1095,15 +1112,64 @@ final class AppModel: ObservableObject {
         let wasInstalled = desktopPresentation(for: rt).installed != nil
         let navigation = UUID()
         desktopLaunchNavigation = navigation
-        let action = DesktopAppAction(work: .opening)
+        let action = DesktopAppAction(work: .opening, awaitingRestart: restartForDesktop)
         desktopActions[key] = action
         Task { [weak self, weak rt] in
             guard let self, let rt, runtime(rt.id) === rt, desktopActions[key]?.id == action.id else { return }
             var packageFailure: DesktopAppRowSpec.Failure? = selection.map { _ in wasInstalled ? .upgrade : .install }
             do {
-                if rt.vmState == .stopped {
+                if restartForDesktop {
+                    guard rt.vmState == .running, let originalVM = rt.readyVM else {
+                        throw DesktopGuest.Code.notAllowed
+                    }
+                    let originalDisk = try? DesktopDiskIdentity(disk: rt.paths.disk(rt.id))
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        rt.start { continuation.resume(with: $0) }
+                        let label = "正在重启 \(rt.config.displayName)…"
+                        var resumed = false
+                        func finish(_ result: Result<Void, Error>) {
+                            guard !resumed else { return }
+                            resumed = true
+                            continuation.resume(with: result)
+                        }
+                        let accepted = rt.runStoppedOperation(.restart, onFailure: { error in
+                            finish(.failure(error))
+                        }) { [weak self, weak rt] _ in
+                            guard let self, let rt else { finish(.failure(CancellationError())); return }
+                            if self.desktopActions[key]?.id == action.id {
+                                self.desktopActions[key]?.awaitingRestart = false
+                            }
+                            guard !self.isQuitting, self.runtime(rt.id) === rt,
+                                  self.desktopActions[key]?.id == action.id else {
+                                finish(.failure(CancellationError()))
+                                return
+                            }
+                            if let originalDisk, (try? DesktopDiskIdentity(disk: rt.paths.disk(rt.id))) != originalDisk {
+                                finish(.failure(DesktopAppError.corruptState))
+                                return
+                            }
+                            rt.start(bootText: label, bootPurpose: .desktopApp) { result in
+                                finish(result)
+                            }
+                        }
+                        if !accepted {
+                            if self.desktopActions[key]?.id == action.id {
+                                self.desktopActions[key]?.awaitingRestart = false
+                            }
+                            finish(.failure(DesktopAppError.busy))
+                        } else if rt.operation?.kind == .restart, rt.vmState == .stopping {
+                            rt.bootText = label
+                        }
+                    }
+                    guard !Task.isCancelled, !isQuitting, runtime(rt.id) === rt,
+                          desktopActions[key]?.id == action.id,
+                          let restartedVM = rt.readyVM, restartedVM != originalVM
+                    else { throw DesktopGuest.Code.notAllowed }
+                    if let selection, desktopSelection(for: rt) != selection {
+                        throw DesktopAppError.authorizationChanged
+                    }
+                } else if rt.vmState == .stopped {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        rt.start(bootPurpose: .desktopApp) { continuation.resume(with: $0) }
                     }
                 }
                 guard let vm = rt.readyVM else { throw DesktopGuest.Code.notAllowed }
@@ -1139,6 +1205,16 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 guard desktopActions[key]?.id == action.id else { return }
+                desktopActions[key]?.awaitingRestart = false
+                if error is CancellationError {
+                    desktopActions[key] = nil
+                    return
+                }
+                if let resourceError = error as? VMResourceError {
+                    desktopActions[key] = nil
+                    dialog = .error("启动失败：\(resourceError)")
+                    return
+                }
                 if rt.desktopApps.handshakeFailed {
                     desktopActions[key] = nil
                     return

@@ -164,4 +164,10 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
     func matches(_ other: Self) -> Bool {
         accountInstance == other.accountInstance && diskGeneration == other.diskGeneration && disk == other.disk
     }
+
+    /// True when the account currently has a desktop app installed or an install/upgrade in flight.
+    /// A pending uninstall alone does not request extra boot resources.
+    var requiresDesktopResources: Bool {
+        !apps.isEmpty || pending?.kind == .install || pending?.kind == .upgrade
+    }
 }

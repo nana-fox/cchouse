@@ -196,7 +196,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var config: AccountConfig {
         didSet {
             publishHostRevocation()
-            if oldValue.memoryMiB != config.memoryMiB || oldValue.network != config.network || oldValue.proxy != config.proxy {
+            if oldValue.network != config.network || oldValue.proxy != config.proxy {
                 desktopApps.permissionChanged()
             }
             if !clipboardSyncEnabled { onImagePasteRevoked?() }
@@ -272,6 +272,21 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             publishHostRevocation()
             if oldValue != bootedMode { desktopApps.permissionChanged() }
         }
+    }
+    /// The actual CPU/memory allocation of the live VM (nil while stopped).
+    @Published private(set) var bootedResources: VMResourcePlan?
+    var hostMemoryPressure: () -> HostMemoryPressureLevel = { HostMemoryPressureMonitor.shared.currentLevel }
+    var vmResourceLimits: () -> VMResourcePlan.FrameworkLimits = { .current }
+    #if DEBUG
+    var onStartVMForTesting: ((VMResourcePlan, VMBootPurpose, ((Result<Void, Error>) -> Void)?) -> Bool)?
+    var onStopForTesting: ((@escaping () -> Void) -> Void)?
+    #endif
+
+    /// True when the account is currently running with fewer resources than required by Claude Desktop.
+    var needsRestartForDesktopResources: Bool {
+        guard vmState == .running else { return false }
+        if let bootedResources { return !bootedResources.satisfies(.desktopApp) }
+        return desktopAppProjection.admission == .memoryRequired
     }
 
     /// Whether this guestd accepts `scroll` (uinput hi-res wheel); `.fallback` maps to wheel lines.
@@ -518,6 +533,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func beginStartAttempt(instance: UUID = UUID(), mode: NetworkMode, bootLabel: String?,
                            networkOverride: NetworkMode? = nil,
+                           resources: VMResourcePlan? = nil,
                            pluginShare: PluginArtifactStore.ShareRoot? = nil, pluginStoreUnavailable: Bool = false,
                            completion: ((Result<Void, Error>) -> Void)?) -> UUID {
         pluginShareRoot = pluginShare
@@ -526,6 +542,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         readyVM = instance
         if let completion { startWaiters[instance, default: []].append(completion) }
         bootedMode = mode
+        bootedResources = resources
         activeBootNetworkOverride = networkOverride
         guestStartup = .waiting
         guestBuild = nil
@@ -583,6 +600,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// A failed attempt never loops on a user-modified disk or falls back to EFI
     /// for maintenance. The next ordinary start can use the restored account.
     private func beginUpgradeIfReady(displayPixels: CGSize?, bootLabel: String?,
+                                     bootPurpose: VMBootPurpose,
                                      completion: ((Result<Void, Error>) -> Void)?) -> Bool {
         guard let manifest = upgradeManifest(), attemptedUpgrade != manifest.diskID,
               config.needsSystemUpgrade(to: manifest.diskID), !restorePending,
@@ -641,7 +659,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 lastError = message
                 complete(.failure(RuntimeError(message)))
             } else {
-                start(displayPixels: displayPixels, bootText: bootLabel, completion: complete)
+                start(displayPixels: displayPixels, bootText: bootLabel, bootPurpose: bootPurpose, completion: complete)
                 // A paused cache miss must remain eligible once downloads resume.
                 if paused { attemptedUpgrade = nil }
             }
@@ -661,6 +679,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private struct PendingStartYield {
         let id: UUID
         let bootNetworkOverride: NetworkMode?
+        var bootPurpose: VMBootPurpose
         let task: Task<Void, Never>
         var waiters: [(Result<Void, Error>) -> Void]
     }
@@ -685,6 +704,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
                owner: OperationPermit? = nil, bootNetworkOverride: NetworkMode? = nil,
                desktopMaintenance: Bool = false,
+               bootPurpose: VMBootPurpose = .standard,
                completion: ((Result<Void, Error>) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
         if desktopMaintenance, owner?.kind != .desktopApps || owner != operation || bootNetworkOverride != .offline {
@@ -708,6 +728,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 completion?(.failure(RuntimeError("账号环境当前运行模式与所需模式不一致")))
                 return
             }
+            if bootPurpose == .desktopApp { pendingStartYield?.bootPurpose = .desktopApp }
             if let completion { pendingStartYield?.waiters.append(completion) }
             return
         }
@@ -715,6 +736,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             if let bootNetworkOverride, bootedMode != bootNetworkOverride {
                 completion?(.failure(RuntimeError("账号环境当前运行模式与所需模式不一致")))
                 return
+            }
+            if bootPurpose == .desktopApp {
+                let sufficient = bootedResources?.satisfies(.desktopApp) ?? (desktopAppProjection.admission != .memoryRequired)
+                if !sufficient {
+                    completion?(.failure(VMResourceError.restartRequiredForDesktop))
+                    return
+                }
             }
             if vmState == .running && guestStartup == .ready { completion?(.success(())) }
             else if let error = guestStartupTimeout { completion?(.failure(error)) }
@@ -751,9 +779,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 }
                 self.start(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
                            bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,
+                           bootPurpose: pending.bootPurpose,
                            completion: fanout)
             }
             pendingStartYield = PendingStartYield(id: yieldID, bootNetworkOverride: bootNetworkOverride,
+                                                  bootPurpose: bootPurpose,
                                                   task: task, waiters: completion.map { [$0] } ?? [])
             return
         }
@@ -761,7 +791,26 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         do {
             config = try store.load(id)
             if owner == nil, bootNetworkOverride == nil, !desktopMaintenance,
-               beginUpgradeIfReady(displayPixels: displayPixels, bootLabel: bootLabel, completion: completion) { return }
+               beginUpgradeIfReady(displayPixels: displayPixels, bootLabel: bootLabel, bootPurpose: bootPurpose, completion: completion) { return }
+            if hostMemoryPressure() == .critical {
+                throw VMResourceError.criticalMemoryPressure
+            }
+            let directory = paths.accountDir(id)
+            let media = try? DesktopDiskIdentity(disk: paths.disk(id))
+            var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)
+            let effectivePurpose = VMResourcePlan.effectivePurpose(
+                requested: bootPurpose,
+                desktopMaintenance: desktopMaintenance,
+                bootNetworkOverride: bootNetworkOverride,
+                registration: registration,
+                disk: media
+            )
+            let resourcePlan = try VMResourcePlan.resolve(config: config, purpose: effectivePurpose, limits: vmResourceLimits())
+            #if DEBUG
+            if let hook = onStartVMForTesting, hook(resourcePlan, effectivePurpose, completion) {
+                return
+            }
+            #endif
             let guestBinDir = try GuestBinStore.bundled(in: paths)?.prepareGuestBin()
             let mode = bootNetworkOverride ?? config.network
             var secret: ProxySecret?
@@ -782,9 +831,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             // fixed_node and offline: the paused gateway is the only NIC (offline simply never arms it).
             let instance = UUID()
             let gw: Gateway? = mode == .hostDirect || desktopMaintenance ? nil : try makeGateway(for: instance)
-            let directory = paths.accountDir(id)
-            let media = try? DesktopDiskIdentity(disk: paths.disk(id))
-            var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)
             var desktopPermit: OperationPermit?
             if !desktopMaintenance, bootNetworkOverride == nil, config.desktopDiskID.map(PluginRules.validDigest) == true,
                VMFactory.attachesDesktop(config: config, mode: mode), let media,
@@ -803,7 +849,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                                  guestBinDir: guestBinDir,
                                                  desktopDeviceAuthorized: desktopPermit != nil && registration?.neverAdmitted == false,
                                                  desktopMaintenance: desktopMaintenance,
-                                                 colorScheme: colorScheme))
+                                                 colorScheme: colorScheme,
+                                                 resourcePlan: resourcePlan))
             noteFolderRejections(built.rejected)
             folderPins = built.namedPins
             let machine = VZVirtualMachine(configuration: built.config)
@@ -812,9 +859,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             vm = machine
             self.desktopMaintenance = desktopMaintenance
             desktopApps.beginVM(instance, disk: built.desktopDisk == media ? media : nil, registration: registration,
-                                share: built.desktopShareRoot, metadata: built.desktopMetadata, memoryMiB: built.desktopMemoryMiB)
+                                share: built.desktopShareRoot, metadata: built.desktopMetadata,
+                                cpus: built.desktopCPUCount, memoryMiB: built.desktopMemoryMiB)
+            let actualResources = VMResourcePlan(cpus: built.desktopCPUCount, memoryMiB: Int(built.desktopMemoryMiB))
             let readyVM = beginStartAttempt(instance: instance, mode: mode, bootLabel: bootLabel,
-                                            networkOverride: bootNetworkOverride, pluginShare: built.pluginShareRoot,
+                                            networkOverride: bootNetworkOverride,
+                                            resources: actualResources,
+                                            pluginShare: built.pluginShareRoot,
                                             pluginStoreUnavailable: built.pluginDeviceUnavailableReason != nil,
                                             completion: completion)
             if let secret { connectNetwork(secret: secret, userInitiated: false) }
@@ -880,6 +931,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return true
         }
         if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return true }
+        #if DEBUG
+        if vm == nil, vmState == .running || vmState == .starting, let onStopForTesting {
+            vmState = .stopping
+            onStopForTesting { [weak self] in
+                self?.teardown(error: nil)
+                completion?()
+            }
+            return true
+        }
+        #endif
         var next = vmState
         guard let machine = vm, let disposition = Self.beginStopping(&next) else { completion?(); return true }
         if let completion { stopWaiters.append(completion) }
@@ -1164,6 +1225,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         netQueue.async { x.stop() }
         vmState = .stopped
         bootedMode = nil
+        bootedResources = nil
         activeBootNetworkOverride = nil
         transferShare = nil
         netConnected = false

@@ -8,10 +8,17 @@ struct DesktopOpenPrompt {
     let kind: DesktopAppRowSpec.Open
     let currentVersion: String?
     let allowCurrent: Bool
+    var needsRestartForMemory: Bool = false
+    var sourceVM: UUID? = nil
 
     @MainActor var message: String {
-        guard kind == .chooseUpdate, let currentVersion else { return DesktopAppUX.permissionNote }
-        return Self.updateMessage(account: runtime.config.displayName, current: currentVersion, target: selection.app.version)
+        if kind == .chooseUpdate, let currentVersion {
+            return Self.updateMessage(account: runtime.config.displayName, current: currentVersion, target: selection.app.version)
+        }
+        if needsRestartForMemory {
+            return DesktopAppUX.permissionNote + "\n\n" + DesktopAppUX.restartForMemoryNote
+        }
+        return DesktopAppUX.permissionNote
     }
 
     static func updateMessage(account: String, current: String, target: String) -> String {
@@ -27,6 +34,7 @@ struct DesktopAppAction {
     let id = UUID()
     var work: DesktopAppRowSpec.Work?
     var failure: DesktopAppRowSpec.Failure?
+    var awaitingRestart = false
 }
 
 /// Checked again by the guest write queue when a focus request is about to leave the host.
