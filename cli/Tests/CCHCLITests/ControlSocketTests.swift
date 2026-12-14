@@ -271,9 +271,9 @@ final class ControlSocketTests: XCTestCase {
                 var line = Data()
                 while let byte = IO.read(pastePeer, max: 1), byte != Data([10]) { line.append(byte) }
                 XCTAssertEqual(try? ControlRequest.parse(line).get(), .pasteClipboardImage(account, pasteToken: token))
-                XCTAssertTrue(IO.writeAll(pastePeer, ControlResponse.ok(["disposition": "ready"])))
+                XCTAssertTrue(IO.writeAll(pastePeer, ControlResponse.ok(["disposition": "ready", "notice": "已将剪贴板图片粘贴到「Example」"])))
             }
-            XCTAssertEqual(attach.clipboardPasteHandler(account: account, token: token)(), .ready)
+            XCTAssertEqual(attach.clipboardPasteHandler(account: account, token: token)(), .ready(notice: "已将剪贴板图片粘贴到「Example」"))
             wait(for: [served], timeout: 3)
             XCTAssertEqual(ControlResponse.parse(ControlResponse.ok(["paste_token": token]))?.pasteToken, token)
             XCTAssertThrowsError(try ControlRequest.parse(ControlRequest.pasteClipboardImage(account, pasteToken: "invalid").line()).get())

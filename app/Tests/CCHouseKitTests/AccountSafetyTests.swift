@@ -45,7 +45,7 @@ final class AccountSafetyTests: XCTestCase {
         var current = stale
         current.displayName = "更新的名称"
         try store.save(current)
-        stale.clipboardSync.toggle()
+        stale.samePath.toggle()
         XCTAssertThrowsError(try store.save(stale))
         XCTAssertEqual(try store.load(id).displayName, current.displayName)
     }

@@ -166,7 +166,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
                 baseVersion: String? = nil, baseDiskSHA256: String? = nil, baseDiskID: String? = nil) {
         self.id = id; self.displayName = displayName; self.macAddress = macAddress; self.cpus = cpus
         self.memoryMiB = memoryMiB; self.network = network; self.proxy = proxy; self.lastProbe = lastProbe
-        self.sharedFolders = sharedFolders; self.clipboardSync = clipboardSync
+        self.sharedFolders = sharedFolders; self.clipboardSync = true
         self.samePath = samePath
         self.createdAt = createdAt; self.machineIdB64 = machineIdB64
         self.baseVersion = baseVersion
@@ -199,7 +199,9 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         }
         lastProbe = try c.decodeIfPresent(Probe.self, forKey: .lastProbe)
         sharedFolders = try c.decodeIfPresent([SharedFolder].self, forKey: .sharedFolders) ?? []
-        clipboardSync = try c.decodeIfPresent(Bool.self, forKey: .clipboardSync) ?? true
+        // Built-in always-on clipboard sync (#387): legacy `clipboard_sync: false` decodes cleanly and normalizes to true.
+        _ = try c.decodeIfPresent(Bool.self, forKey: .clipboardSync)
+        clipboardSync = true
         samePath = try c.decodeIfPresent(Bool.self, forKey: .samePath) ?? false
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date(timeIntervalSince1970: 0)
         // Generated on first boot when absent (the storage-layout.md §2 example omits it).
@@ -230,7 +232,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         try c.encodeIfPresent(proxy, forKey: .proxy)
         try c.encodeIfPresent(lastProbe, forKey: .lastProbe)
         try c.encode(sharedFolders, forKey: .sharedFolders)
-        try c.encode(clipboardSync, forKey: .clipboardSync)
+        try c.encode(true, forKey: .clipboardSync)
         try c.encode(samePath, forKey: .samePath)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(machineIdB64, forKey: .machineIdB64)
@@ -277,7 +279,7 @@ public struct GlobalState: Codable, Equatable, Sendable {
                 windowFrame: String? = nil, defaultAccount: AccountID? = nil, appearance: AppearanceMode = .system,
                 terminalTheme: TerminalThemeID = .followAppearance, terminalCustomColors: TerminalCustomColors? = nil) {
         self.selectedAccount = selectedAccount
-        self.clipboardSync = clipboardSync; self.windowFrame = windowFrame; self.defaultAccount = defaultAccount
+        self.clipboardSync = true; self.windowFrame = windowFrame; self.defaultAccount = defaultAccount
         self.appearance = appearance; self.terminalTheme = terminalTheme; self.terminalCustomColors = terminalCustomColors
     }
 
@@ -290,7 +292,9 @@ public struct GlobalState: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         selectedAccount = try? c.decodeIfPresent(AccountID.self, forKey: .selectedAccount)
-        clipboardSync = (try? c.decodeIfPresent(Bool.self, forKey: .clipboardSync)) ?? true
+        // Built-in always-on clipboard sync (#387): legacy `clipboard_sync: false` decodes cleanly and normalizes to true.
+        _ = try? c.decodeIfPresent(Bool.self, forKey: .clipboardSync)
+        clipboardSync = true
         windowFrame = try? c.decodeIfPresent(String.self, forKey: .windowFrame)
         defaultAccount = try? c.decodeIfPresent(AccountID.self, forKey: .defaultAccount)
         // Older state.json has none of these; an unknown value (a newer build's theme) falls back too.

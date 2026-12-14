@@ -16,7 +16,6 @@ final class ControlServer {
         let bridge: FDBridge
         let bootID: String?
         var pasteToken: String?
-        var imagePasteApproved = false
 
         init(account: AccountID, bridge: FDBridge, bootID: String?, pasteToken: String?) {
             self.account = account
@@ -33,8 +32,6 @@ final class ControlServer {
         let watch: DispatchSourceRead
     }
 
-    enum ImagePasteDecision { case once, allowSession, cancel }
-    var confirmImagePaste: (AccountRuntime) async -> ImagePasteDecision = { await presentImagePasteAlert(for: $0) }
     var hasPasteboardImage: () -> Bool = { ClipboardImageReader.hasImageOnPasteboard() }
     var readPasteboardPNG: () -> Data? = { ClipboardImageReader.readPNG() }
     var pasteboardChangeCount: () -> Int = { NSPasteboard.general.changeCount }
@@ -431,11 +428,8 @@ final class ControlServer {
         return ControlResponse.ok(fields)
     }
 
-    static func clipboardSyncDisabledNotice(legacyMigrationPending: Bool = false) -> String {
-        if legacyMigrationPending {
-            return "该账号已关闭剪贴板同步，未粘贴图片；请先重启 cchouse 完成剪贴板设置迁移，再在该账号概览中开启剪贴板同步"
-        }
-        return "该账号已关闭剪贴板同步，未粘贴图片；可在 cchouse 该账号概览中开启剪贴板同步"
+    static func imagePastedNotice(for rt: AccountRuntime) -> String {
+        "已将剪贴板图片粘贴到「\(rt.config.displayName)」"
     }
 
     private func imagePasteRefusal(for rt: AccountRuntime, session: LiveSession) -> String? {
@@ -443,10 +437,6 @@ final class ControlServer {
               rt.lifecycleRefusal == nil, rt.guest.interactionsAllowed,
               let peer = rt.shareFence.peer, peer.supportsClipboardImage, peer.bootID == session.bootID else {
             return "当前账号状态暂不支持粘贴图片"
-        }
-        guard rt.clipboardSyncEnabled else {
-            session.imagePasteApproved = false
-            return Self.clipboardSyncDisabledNotice(legacyMigrationPending: rt.legacyClipboardDisabled)
         }
         return nil
     }
@@ -501,13 +491,6 @@ final class ControlServer {
 
         if let reason = refusal() { return Self.imageDisposition("cancelled", notice: reason) }
         if let changed = changedClipboard() { return changed }
-        if !session.imagePasteApproved {
-            let decision = await confirmImagePaste(rt)
-            guard decision != .cancel else { return Self.imageDisposition("cancelled") }
-            if let reason = refusal() { return Self.imageDisposition("cancelled", notice: reason) }
-            if let changed = changedClipboard() { return changed }
-            if decision == .allowSession { session.imagePasteApproved = true }
-        }
         guard let png = readPasteboardPNG() else { return Self.imageDisposition("passthrough") }
         guard !png.isEmpty, png.count <= GuestProtocol.clipboardImageMax else {
             return Self.imageDisposition("cancelled", notice: "剪贴板图片转换为 PNG 后超过 3 MiB 上限或无法转换")
@@ -533,32 +516,12 @@ final class ControlServer {
             }
             try await send(.clipboardImageCommit(transferID: transferID))
             if let reason = refusal() { throw RuntimeError(reason) }
-            return Self.imageDisposition("ready")
+            return Self.imageDisposition("ready", notice: Self.imagePastedNotice(for: rt))
         } catch {
             if rt.readyVM == vm, rt.shareFence.peer?.bootID == boot {
                 _ = try? await sendImageRequest(rt, .clipboardImageClear)
             }
             return Self.imageDisposition("cancelled", notice: "图片传输失败：账号环境未确认图片已就绪")
-        }
-    }
-
-    private static func presentImagePasteAlert(for rt: AccountRuntime) async -> ImagePasteDecision {
-        guard let window = AppDelegate.shared?.window, window.attachedSheet == nil, !Task.isCancelled else { return .cancel }
-        if NSApp.isHidden { NSApp.unhide(nil) }
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "将剪贴板图片粘贴到「\(rt.config.displayName)」？"
-        alert.informativeText = "仅将当前剪贴板中的图片发送到该隔离账号环境，不会同步到其他账号。"
-        alert.addButton(withTitle: "粘贴")
-        alert.addButton(withTitle: "本次会话不再询问")
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-        switch await PanelPresenter.present(alert, over: window) {
-        case .alertFirstButtonReturn: return .once
-        case .alertSecondButtonReturn: return .allowSession
-        default: return .cancel
         }
     }
 
@@ -792,7 +755,6 @@ final class ControlServer {
         pendingHandshakes[fd] = pending
         let account = rt.id
         rt.onExternalSessionsRevoked = { [weak self] in self?.cancelSessions(account) }
-        rt.onImagePasteRevoked = { [weak self] in self?.revokeImagePaste(for: account) }
         rt.externalSessionOpened()
         let watchFD = fcntl(fd, F_DUPFD_CLOEXEC, 0)
         if watchFD >= 0 {
@@ -819,21 +781,12 @@ final class ControlServer {
         return pending
     }
 
-    private func revokeImagePaste(for account: AccountID) {
-        let legacyPending = model?.runtime(account)?.legacyClipboardDisabled == true
-        for session in live.values where session.account == account { session.imagePasteApproved = false }
-        for (fd, work) in Array(imagePasteWork) where work.session.account == account {
-            finish(fd, Self.imageDisposition("cancelled", notice: Self.clipboardSyncDisabledNotice(legacyMigrationPending: legacyPending)))
-        }
-    }
-
     private func cancelSessions(_ account: AccountID) {
         for (fd, pending) in Array(pendingHandshakes) where pending.runtime.id == account {
             finish(fd, Self.sessionRefusal)
         }
         for item in live.values where item.account == account {
             item.pasteToken = nil
-            item.imagePasteApproved = false
             item.bridge.cancel()
         }
         for (fd, work) in Array(imagePasteWork) where work.session.account == account {

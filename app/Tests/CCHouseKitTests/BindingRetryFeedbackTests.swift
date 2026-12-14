@@ -6,12 +6,12 @@ import XCTest
 
 @MainActor
 final class BindingRetryFeedbackTests: XCTestCase {
-    func testClipboardChangeInvalidatesManualRetryEvenAfterChangingBack() throws {
+    func testSamePathToggleBackInvalidatesManualRetryEvenAfterChangingBack() throws {
         try checkInvalidatedRetry { rt in
-            let enabled = rt.clipboardSyncEnabled
-            rt.setClipboardSync(!enabled)
-            rt.setClipboardSync(enabled)
-            XCTAssertEqual(rt.clipboardSyncEnabled, enabled)
+            let enabled = rt.config.samePath
+            try rt.setSamePath(!enabled)
+            try rt.setSamePath(enabled)
+            XCTAssertEqual(rt.config.samePath, enabled)
         }
     }
 
@@ -26,7 +26,7 @@ final class BindingRetryFeedbackTests: XCTestCase {
     func testDiskOnlyConfigChangeInvalidatesManualRetry() throws {
         try withRollback { model, rt in
             var changed = rt.config
-            changed.clipboardSync.toggle()
+            changed.samePath.toggle()
             try model.store.save(changed)
             rt.reconnectNow()
             XCTAssertEqual(model.toast?.message, "账号设置已变化，请重新绑定网络，或将此账号关机后再启动。")

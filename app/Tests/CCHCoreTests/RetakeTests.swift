@@ -107,6 +107,104 @@ final class DataLayoutTests: XCTestCase {
         }
     }
 
+    func testArchivableLegacyVersionAllowlist() {
+        XCTAssertTrue(DataLayout.isArchivableLegacyVersion("1"))
+        XCTAssertTrue(DataLayout.isArchivableLegacyVersion("2"))
+        for denied in ["", "0", "3", "4", "10", "空", "1 ", " 2", "v1", "legacy"] {
+            XCTAssertFalse(DataLayout.isArchivableLegacyVersion(denied), denied)
+        }
+    }
+
+    func testArchiveLegacyRootMovesVersion1And2PreservingAllBytesAndHandlesCollisions() throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+        for version in ["1", "2"] {
+            let container = base.appendingPathComponent("case-v\(version)", isDirectory: true)
+            try fm.createDirectory(at: container, withIntermediateDirectories: true)
+            let root = container.appendingPathComponent("cchouse", isDirectory: true)
+            try fm.createDirectory(at: root.appendingPathComponent("accounts/old1"), withIntermediateDirectories: true)
+            try Data((version + "\n").utf8).write(to: DataLayout.marker(in: root))
+            try Data("preserve-me-\(version)\n".utf8).write(to: root.appendingPathComponent("accounts/old1/sentinel.txt"))
+            let before = tree(root)
+
+            // check() and prepare() MUST still refuse without touching anything.
+            XCTAssertEqual(DataLayout.check(root), .unsupportedVersion(root: root.path, version: version))
+            XCTAssertThrowsError(try DataLayout.prepare(root))
+            XCTAssertEqual(tree(root), before)
+
+            let archived = try DataLayout.archiveLegacyRoot(root, version: version, now: fixedDate)
+            XCTAssertEqual(archived.deletingLastPathComponent().standardizedFileURL, container.standardizedFileURL)
+            XCTAssertTrue(archived.lastPathComponent.hasPrefix("cchouse-backup-v\(version)-"), archived.lastPathComponent)
+            XCTAssertEqual(tree(archived), before, "Archived legacy directory must preserve every single byte")
+
+            // Original path is now a clean, freshly initialized layout-3 directory.
+            XCTAssertNil(DataLayout.check(root))
+            XCTAssertEqual(marker(root), "3\n")
+            XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("accounts").path))
+            var st = stat(); stat(root.path, &st)
+            XCTAssertEqual(st.st_mode & 0o777, 0o700)
+
+            // Re-creating a legacy directory at the same timestamp must not clobber the previous backup (even if empty!).
+            try fm.removeItem(at: root)
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            try Data((version + "\n").utf8).write(to: DataLayout.marker(in: root))
+            try Data("second-copy\n".utf8).write(to: root.appendingPathComponent("note.txt"))
+            let secondBefore = tree(root)
+            // Also pre-create an empty directory at -1 to ensure RENAME_EXCL never overwrites empty sibling dirs.
+            let preExistingEmpty = container.appendingPathComponent(archived.lastPathComponent + "-1", isDirectory: true)
+            try fm.createDirectory(at: preExistingEmpty, withIntermediateDirectories: false)
+
+            let secondArchived = try DataLayout.archiveLegacyRoot(root, version: version, now: fixedDate)
+            XCTAssertEqual(secondArchived.lastPathComponent, archived.lastPathComponent + "-2")
+            XCTAssertEqual(tree(archived), before)
+            XCTAssertEqual(tree(secondArchived), secondBefore)
+            XCTAssertTrue(fm.fileExists(atPath: preExistingEmpty.path))
+            XCTAssertEqual(marker(root), "3\n")
+        }
+    }
+
+    func testArchiveLegacyRootStrictlyRefusesFutureUnmarkedLegacyCLIAndSymlinkRoots() throws {
+        // 1. Future layout version 4
+        let future = base.appendingPathComponent("future", isDirectory: true)
+        try fm.createDirectory(at: future, withIntermediateDirectories: true)
+        try Data("4\n".utf8).write(to: DataLayout.marker(in: future))
+        try Data("future-data".utf8).write(to: future.appendingPathComponent("keep"))
+        let futureBefore = tree(future)
+        XCTAssertThrowsError(try DataLayout.archiveLegacyRoot(future, version: "4"))
+        XCTAssertThrowsError(try DataLayout.archiveLegacyRoot(future, version: "2"))
+        XCTAssertEqual(tree(future), futureBefore)
+
+        // 2. Unmarked non-empty directory
+        let unmarked = base.appendingPathComponent("unmarked", isDirectory: true)
+        try fm.createDirectory(at: unmarked, withIntermediateDirectories: true)
+        try Data("unknown".utf8).write(to: unmarked.appendingPathComponent("data.bin"))
+        let unmarkedBefore = tree(unmarked)
+        XCTAssertThrowsError(try DataLayout.archiveLegacyRoot(unmarked, version: "2"))
+        XCTAssertEqual(tree(unmarked), unmarkedBefore)
+
+        // 3. Legacy cchouse-cli directory (even if it also had a layout-version file)
+        let cli = base.appendingPathComponent("cli", isDirectory: true)
+        try fm.createDirectory(at: cli, withIntermediateDirectories: true)
+        try Data("2\n".utf8).write(to: DataLayout.marker(in: cli))
+        try Data("FRONT=x\n".utf8).write(to: cli.appendingPathComponent("front.env"))
+        let cliBefore = tree(cli)
+        XCTAssertThrowsError(try DataLayout.archiveLegacyRoot(cli, version: "2"))
+        XCTAssertEqual(tree(cli), cliBefore)
+
+        // 4. Mismatched version parameter (directory is v2, caller passes v1)
+        let v2 = base.appendingPathComponent("v2", isDirectory: true)
+        try fm.createDirectory(at: v2, withIntermediateDirectories: true)
+        try Data("2\n".utf8).write(to: DataLayout.marker(in: v2))
+        let v2Before = tree(v2)
+        XCTAssertThrowsError(try DataLayout.archiveLegacyRoot(v2, version: "1"))
+        XCTAssertEqual(tree(v2), v2Before)
+
+        // 5. Symlink pointing to a v2 directory must not be archived
+        let link = base.appendingPathComponent("v2-link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: v2)
+        XCTAssertThrowsError(try DataLayout.archiveLegacyRoot(link, version: "2"))
+        XCTAssertEqual(tree(v2), v2Before)
+    }
+
     /// An explicit CCHOUSE_HOME goes through the same guard (resolve → prepare).
     func testExplicitHomeIsGuardedToo() throws {
         let root = base.appendingPathComponent("custom")

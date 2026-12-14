@@ -348,7 +348,12 @@ public final class AttachSession {
     private func finishPaste(now: UInt64) {
         guard let key = heldPasteKey, let result = pasteWake?.take() else { return }
         switch result {
-        case .ready, .passthrough:
+        case .ready(let notice):
+            if let notice, isatty(errorOutput) == 1 {
+                stderrQueue.append(CLIOutput.diagnosticData(notice), now: now)
+            }
+            inputBytes.append(key)
+        case .passthrough:
             inputBytes.append(key)
         case .cancelled(let notice):
             if let notice, isatty(errorOutput) == 1 {

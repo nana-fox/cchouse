@@ -9,21 +9,23 @@ final class AppearanceTests: XCTestCase {
     }
 
     func testOldStateFilesDecodeWithDefaults() throws {
-        for json in ["{}", #"{"default_tier":"standard","clipboard_sync":false}"#] {
+        for json in ["{}", #"{"default_tier":"standard","clipboard_sync":false,"selected_account":"work"}"#] {
             let s = try decodeState(json)
             XCTAssertEqual(s.appearance, .system)
             XCTAssertEqual(s.terminalTheme, .followAppearance)
             XCTAssertNil(s.terminalCustomColors)
+            XCTAssertTrue(s.clipboardSync)
         }
-        XCTAssertFalse(try decodeState(#"{"clipboard_sync":false}"#).clipboardSync) // untouched neighbours
+        XCTAssertEqual(try decodeState(#"{"selected_account":"work","clipboard_sync":false}"#).selectedAccount?.rawValue, "work")
     }
 
     func testUnknownOrBrokenValuesFallBackInsteadOfFailing() throws {
-        let s = try decodeState(##"{"appearance":"sepia","terminal_theme":"neon","terminal_custom_colors":{"background":"#12","foreground":7},"clipboard_sync":false}"##)
+        let s = try decodeState(##"{"appearance":"sepia","terminal_theme":"neon","terminal_custom_colors":{"background":"#12","foreground":7},"selected_account":"work","clipboard_sync":false}"##)
         XCTAssertEqual(s.appearance, .system)
         XCTAssertEqual(s.terminalTheme, .followAppearance)
         XCTAssertNil(s.terminalCustomColors)
-        XCTAssertFalse(s.clipboardSync)
+        XCTAssertEqual(s.selectedAccount?.rawValue, "work")
+        XCTAssertTrue(s.clipboardSync)
     }
 
     func testChoicesRoundTripAsHex() throws {
