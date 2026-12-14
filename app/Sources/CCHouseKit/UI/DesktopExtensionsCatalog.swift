@@ -1,4 +1,5 @@
 import CCHCore
+import Combine
 import Foundation
 import SwiftUI
 
@@ -16,9 +17,100 @@ final class DesktopExtensionsCatalog: ObservableObject {
     private var download: UUID?
     private var reloadAfterDownload = false
     private var keepLoadingVisible = false
+    private var subscriptions: Set<AnyCancellable> = []
+    private var observedDiskIDs: Set<String> = []
+    private var observedBaseDiskID: String?
     private var catalog: DesktopAppCatalog { model.store.desktopCatalog }
 
-    init(model: AppModel) { self.model = model }
+    /// Real accounts' desktop disk IDs (selected account first). Never includes an unused `baseInfo.diskID`.
+    var accountDiskIDs: [String] {
+        Self.accountDiskIDs(selected: model.selected, runtimes: model.runtimes)
+    }
+
+    private static func accountDiskIDs(selected: AccountRuntime?, runtimes: [AccountRuntime]) -> [String] {
+        let selectedInRuntimes = selected.flatMap { candidate in
+            runtimes.contains(where: { $0 === candidate }) ? candidate : nil
+        }
+        let diskIDs = [selectedInRuntimes?.config.desktopDiskID]
+            + runtimes.map(\.config.desktopDiskID)
+        var seen = Set<String>()
+        return diskIDs.compactMap { $0 }.filter { seen.insert($0).inserted }
+    }
+
+    init(model: AppModel) {
+        self.model = model
+        observedDiskIDs = Set(accountDiskIDs)
+        observedBaseDiskID = model.baseInfo?.diskID
+        observeModelChanges()
+        if catalog.allowsBackgroundAutoRefresh {
+            _ = scheduleBackgroundRefresh()
+        }
+    }
+
+    private func observeModelChanges() {
+        model.$runtimes
+            .dropFirst()
+            .sink { [weak self] runtimes in
+                self?.syncObservedDiskIDs(runtimes: runtimes)
+            }
+            .store(in: &subscriptions)
+
+        model.anyChange
+            .sink { [weak self] in
+                self?.syncObservedDiskIDs()
+            }
+            .store(in: &subscriptions)
+
+        model.$baseInfo
+            .map { $0?.diskID }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] nextBaseDiskID in
+                guard let self, nextBaseDiskID != self.observedBaseDiskID else { return }
+                self.observedBaseDiskID = nextBaseDiskID
+                guard self.catalog.allowsBackgroundAutoRefresh else { return }
+                var requested = Set(self.accountDiskIDs)
+                if let nextBaseDiskID { requested.insert(nextBaseDiskID) }
+                _ = self.scheduleBackgroundRefresh(forDiskIDs: requested)
+            }
+            .store(in: &subscriptions)
+
+        catalog.$index
+            .dropFirst()
+            .sink { [weak self] index in
+                guard let self, let index,
+                      case .extensions? = self.model.sheet,
+                      self.loadTask == nil, self.download == nil else { return }
+                self.apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
+            }
+            .store(in: &subscriptions)
+    }
+
+    @discardableResult
+    func scheduleBackgroundRefresh(forDiskIDs diskIDs: Set<String>? = nil,
+                                   force: Bool = false) -> Task<Void, Never>? {
+        let targets = diskIDs ?? Set(accountDiskIDs)
+        return catalog.refreshInBackgroundIfNeeded(forDiskIDs: targets, force: force)
+    }
+
+    func syncObservedDiskIDs(runtimes: [AccountRuntime]? = nil) {
+        let current = Set(Self.accountDiskIDs(selected: model.selected, runtimes: runtimes ?? model.runtimes))
+        guard current != observedDiskIDs else { return }
+        let removed = observedDiskIDs.subtracting(current)
+        observedDiskIDs = current
+        if catalog.allowsBackgroundAutoRefresh {
+            _ = catalog.refreshInBackgroundIfNeeded(forDiskIDs: current)
+        }
+        if !removed.isEmpty {
+            _ = reclaimOrphanBundles(retainingDiskIDs: current)
+        }
+    }
+
+    @discardableResult
+    func reclaimOrphanBundles(retainingDiskIDs: Set<String>? = nil) -> Task<Set<String>, Never>? {
+        guard download == nil, !removing else { return nil }
+        return catalog.scheduleOrphanReclamation(retainingDiskIDs: retainingDiskIDs ?? Set(accountDiskIDs))
+    }
 
     func load(refresh: (() async throws -> DesktopAppIndex)? = nil) {
         guard case .extensions? = model.sheet, loadTask == nil else { return }
@@ -30,7 +122,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let index = try await (refresh ?? catalog.refresh)()
+                let index = try await (refresh ?? { try await self.catalog.refresh() })()
                 guard !Task.isCancelled else { return }
                 apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
             } catch {
@@ -43,10 +135,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     }
 
     func apply(index: DesktopAppIndex, hostVersion: String) {
-        let diskIDs = [model.baseInfo?.diskID, model.selected?.config.desktopDiskID]
-            + model.runtimes.map(\.config.desktopDiskID)
-        var seen = Set<String>()
-        let localDiskIDs = diskIDs.compactMap { $0 }.filter { seen.insert($0).inserted }
+        let localDiskIDs = accountDiskIDs
         selection = localDiskIDs.lazy.compactMap { id in
             try? self.catalog.artifacts.selection(index: index, baseDiskID: id, hostVersion: hostVersion)
         }.first
@@ -56,6 +145,9 @@ final class DesktopExtensionsCatalog: ObservableObject {
             else { block = selection == nil ? .unsupported(DesktopAppUX.unsupported) : nil }
             return .init(id: app.id, name: app.name, version: app.version, description: app.description, block: block)
         })
+        if selection == nil, !localDiskIDs.isEmpty, catalog.allowsBackgroundAutoRefresh {
+            _ = catalog.refreshInBackgroundIfNeeded(forDiskIDs: Set(localDiskIDs))
+        }
     }
 
     func cancelLoad() {
@@ -70,12 +162,23 @@ final class DesktopExtensionsCatalog: ObservableObject {
         load()
     }
 
-    func install() {
-        guard let selection, download == nil, !removing else { return }
+    func install(forDiskID targetDiskID: String? = nil, hostVersion: String? = nil) {
+        let targetSelection: DesktopArtifactStore.Selection?
+        if let targetDiskID {
+            guard let index = catalog.index else { return }
+            targetSelection = try? catalog.artifacts.selection(
+                index: index,
+                baseDiskID: targetDiskID,
+                hostVersion: hostVersion ?? ExtensionsCatalog.appVersion
+            )
+        } else {
+            targetSelection = selection
+        }
+        guard let targetSelection, download == nil, !removing else { return }
         let token = UUID()
         download = token
         notice = nil
-        progress = .init(receivedBytes: 0, totalBytes: selection.downloadBytes)
+        progress = .init(receivedBytes: 0, totalBytes: targetSelection.downloadBytes)
         Task { [weak self] in
             guard let self else { return }
             defer {
@@ -87,7 +190,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 }
             }
             do {
-                try await catalog.cache(selection) { [weak self] progress in
+                try await catalog.cache(targetSelection) { [weak self] progress in
                     Task { @MainActor in
                         guard let self, self.download == token else { return }
                         self.progress = progress

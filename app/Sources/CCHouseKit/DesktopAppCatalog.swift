@@ -2,8 +2,9 @@ import CCHCore
 import Combine
 import Foundation
 
-/// One catalog per data root. A user action can refresh it; connection and network changes
-/// consume the last committed ledger without making an HTTP request.
+/// One catalog per data root. Refreshes the signed index automatically in the background on startup,
+/// when observed account disk IDs change, or when the cached index is stale/missing a disk ID,
+/// while keeping connection and network hot paths non-blocking.
 @MainActor
 final class DesktopAppCatalog: ObservableObject {
     @Published private(set) var index: DesktopAppIndex?
@@ -13,21 +14,92 @@ final class DesktopAppCatalog: ObservableObject {
     private(set) var revocations: [DesktopRevocation]?
     private(set) var lastVerifiedRevocations: [DesktopRevocation] = []
     var artifacts: DesktopArtifactStore
+    var refreshTimeout: Duration = .seconds(20)
+    var openRefreshTimeout: Duration = .seconds(15)
+    var backgroundRefreshCooldown: Duration = .seconds(60)
+    var backgroundRefreshInterval: Duration = .seconds(60 * 60)
+    var autoRefreshEnabled: Bool = !SecretStorePolicy.isUnderTest
+    var allowsBackgroundAutoRefresh: Bool {
+        autoRefreshEnabled || artifacts.https.testProtocol != nil
+    }
     private var acceptedOnline: (ContinuousClock.Instant, Date)?
+    private var lastBackgroundRefreshAttempt: ContinuousClock.Instant?
+    private var lastAttemptedMissingDiskIDs: Set<String> = []
     // Removal fixtures can wait for startup maintenance to release the nonblocking catalog lock.
     private(set) var startupSweep: Task<Void, Never>?
+    private(set) var backgroundRefreshTask: Task<Void, Never>?
+    private(set) var orphanReclamationTask: Task<Set<String>, Never>?
     private var refreshTask: Task<DesktopAppIndex, Error>?
     private var accounts = NSHashTable<AccountRuntime>.weakObjects()
+    private var accountConfigSinks: [ObjectIdentifier: AnyCancellable] = [:]
+    private var activeCacheDigests: Set<String> = []
+    private var activeCacheDiskIDs: Set<String> = []
+    private var removingInFlight = false
 
     init(paths: CCHPaths) {
         let artifacts = DesktopArtifactStore(paths: paths)
         self.artifacts = artifacts
         reload()
-        startupSweep = Task.detached(priority: .utility) { try? artifacts.sweepOrphans() }
+        startupSweep = Task { @MainActor [weak self] in
+            let reclaimed = await Task.detached(priority: .utility) {
+                (try? artifacts.reclaimOrphanBundles()) ?? []
+            }.value
+            guard let self, !reclaimed.isEmpty else { return }
+            self.reload()
+            self.notifyAccounts()
+        }
+        if allowsBackgroundAutoRefresh {
+            _ = refreshInBackgroundIfNeeded()
+        }
     }
 
     func attach(_ runtime: AccountRuntime) {
         accounts.add(runtime)
+        pruneDeadAccountSinks()
+        let key = ObjectIdentifier(runtime)
+        if accountConfigSinks[key] == nil {
+            var previousDiskID = runtime.config.desktopDiskID
+            accountConfigSinks[key] = runtime.$config
+                .map(\.desktopDiskID)
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] nextDiskID in
+                    guard let self, nextDiskID != previousDiskID else { return }
+                    previousDiskID = nextDiskID
+                    self.handleObservedDiskIDsChanged()
+                }
+        }
+        if allowsBackgroundAutoRefresh, let diskID = runtime.config.desktopDiskID {
+            _ = refreshInBackgroundIfNeeded(forDiskIDs: [diskID])
+        }
+    }
+
+    func activeAccountDiskIDs() -> Set<String> {
+        Set(accounts.allObjects.compactMap(\.config.desktopDiskID))
+    }
+
+    func supportsDiskID(_ diskID: String, in index: DesktopAppIndex? = nil) -> Bool {
+        guard let index = index ?? self.index,
+              let app = index.apps.first else { return false }
+        return app.variants.contains { $0.baseDiskID == diskID }
+    }
+
+    func missingDiskIDs(from diskIDs: Set<String>, in index: DesktopAppIndex? = nil) -> Set<String> {
+        guard !diskIDs.isEmpty else { return [] }
+        guard let index = index ?? self.index,
+              let app = index.apps.first else { return diskIDs }
+        let supported = Set(app.variants.map(\.baseDiskID))
+        return diskIDs.subtracting(supported)
+    }
+
+    func needsRefresh(forDiskIDs diskIDs: Set<String> = [], now: Date? = nil) -> Bool {
+        let currentTime = now ?? artifacts.now()
+        guard let index else { return true }
+        if currentTime >= index.expires { return true }
+        if !missingDiskIDs(from: diskIDs, in: index).isEmpty { return true }
+        guard let (when, expires) = acceptedOnline else { return true }
+        if currentTime >= expires { return true }
+        return when.duration(to: .now) >= backgroundRefreshInterval
     }
 
     func reload() {
@@ -54,9 +126,14 @@ final class DesktopAppCatalog: ObservableObject {
     #endif
 
     func refresh() async throws -> DesktopAppIndex {
+        try await refresh(timeout: refreshTimeout)
+    }
+
+    func refresh(timeout: Duration) async throws -> DesktopAppIndex {
         if let refreshTask { return try await refreshTask.value }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: timeout)
         let artifacts = self.artifacts
+        lastBackgroundRefreshAttempt = .now
         let network = Task.detached(priority: .userInitiated) { try await artifacts.fetchIndex(deadline: deadline) }
         let work = Task { @MainActor in
             defer {
@@ -68,6 +145,10 @@ final class DesktopAppCatalog: ObservableObject {
             }
             let verified = try await network.value
             acceptedOnline = (.now, verified.expires)
+            lastAttemptedMissingDiskIDs = missingDiskIDs(
+                from: lastAttemptedMissingDiskIDs.union(activeAccountDiskIDs()),
+                in: verified
+            )
             return verified
         }
         refreshTask = work
@@ -75,22 +156,75 @@ final class DesktopAppCatalog: ObservableObject {
         return try await work.value
     }
 
-    func refreshBeforeOpen() async {
+    /// Triggers a non-blocking background index refresh if the cached index is missing, expired,
+    /// stale, or missing any requested `disk_id`. Coalesces concurrent requests and applies a
+    /// cooldown to avoid hammering the index endpoint unless a newly observed missing `disk_id` appears.
+    @discardableResult
+    func refreshInBackgroundIfNeeded(forDiskIDs diskIDs: Set<String> = [],
+                                     force: Bool = false) -> Task<Void, Never>? {
+        let targetDiskIDs = diskIDs.isEmpty ? activeAccountDiskIDs() : diskIDs
+        if !force, !needsRefresh(forDiskIDs: targetDiskIDs) {
+            return nil
+        }
+        if let existing = backgroundRefreshTask {
+            return existing
+        }
+        if let inFlight = refreshTask {
+            let joined = Task { @MainActor [weak self] in
+                _ = try? await inFlight.value
+                self?.backgroundRefreshTask = nil
+            }
+            backgroundRefreshTask = joined
+            return joined
+        }
+        let missing = missingDiskIDs(from: targetDiskIDs)
+        if !force, let lastAttempt = lastBackgroundRefreshAttempt,
+           lastAttempt.duration(to: .now) < backgroundRefreshCooldown {
+            let hasNewMissingDiskID = !missing.subtracting(lastAttemptedMissingDiskIDs).isEmpty
+            if !hasNewMissingDiskID { return nil }
+        }
+        lastBackgroundRefreshAttempt = .now
+        lastAttemptedMissingDiskIDs = missing
+        let task = Task { @MainActor [weak self] in
+            defer { self?.backgroundRefreshTask = nil }
+            guard let self else { return }
+            await self.startupSweep?.value
+            guard !Task.isCancelled else { return }
+            _ = try? await self.refresh(timeout: self.refreshTimeout)
+        }
+        backgroundRefreshTask = task
+        return task
+    }
+
+    func handleObservedDiskIDsChanged(diskIDs: Set<String>? = nil) {
+        let current = diskIDs ?? activeAccountDiskIDs()
+        if allowsBackgroundAutoRefresh {
+            _ = refreshInBackgroundIfNeeded(forDiskIDs: current)
+        }
+        _ = scheduleOrphanReclamation(retainingDiskIDs: current)
+    }
+
+    func refreshBeforeOpen(forDiskID diskID: String? = nil) async {
+        let currentTime = artifacts.now()
+        let diskCovered = diskID.map { supportsDiskID($0) } ?? true
         if let (when, expires) = acceptedOnline,
-           when.duration(to: .now) < .seconds(24 * 60 * 60), Date() < expires {
+           when.duration(to: .now) < .seconds(24 * 60 * 60),
+           currentTime < expires,
+           diskCovered {
             reload()
             notifyAccounts()
             return
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let waitDeadline = ContinuousClock.now.advanced(by: openRefreshTimeout)
+        let fetchTimeout = max(refreshTimeout, openRefreshTimeout)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let waiter = OpenRefreshWaiter(continuation: continuation)
             let timer = Task {
-                try? await Task.sleep(until: deadline, clock: .continuous)
+                try? await Task.sleep(until: waitDeadline, clock: .continuous)
                 waiter.finish()
             }
             Task {
-                _ = try? await refresh()
+                _ = try? await refresh(timeout: fetchTimeout)
                 timer.cancel()
                 waiter.finish()
             }
@@ -114,11 +248,58 @@ final class DesktopAppCatalog: ObservableObject {
     func cache(_ selection: DesktopArtifactStore.Selection, replacing previous: String? = nil,
                on accountDisk: URL? = nil,
                progress: (@Sendable (DesktopArtifactStore.DownloadProgress) -> Void)? = nil) async throws {
-        defer { reload(); notifyAccounts() }
+        activeCacheDigests.insert(selection.variant.manifestDigest)
+        activeCacheDiskIDs.insert(selection.variant.baseDiskID)
+        defer {
+            activeCacheDigests.remove(selection.variant.manifestDigest)
+            activeCacheDiskIDs.remove(selection.variant.baseDiskID)
+            reload()
+            notifyAccounts()
+        }
         try await artifacts.cache(selection, replacing: previous, on: accountDisk, progress: progress)
+        let retainDisks = activeCacheDiskIDs.union([selection.variant.baseDiskID])
+        let protectDigests = activeCacheDigests.union([selection.variant.manifestDigest])
+        let store = artifacts
+        _ = await Task.detached(priority: .utility) {
+            try? store.reclaimOrphanBundles(retainingDiskIDs: retainDisks, protectedDigests: protectDigests)
+        }.value
+    }
+
+    @discardableResult
+    func reclaimOrphanBundles(retainingDiskIDs: Set<String> = [],
+                              protectedDigests: Set<String> = []) async -> Set<String> {
+        guard !removingInFlight, library?.entries.first?.state != .removing else { return [] }
+        let retainDisks = activeCacheDiskIDs.union(retainingDiskIDs)
+        let protect = activeCacheDigests.union(protectedDigests)
+        let store = artifacts
+        let reclaimed = await Task.detached(priority: .utility) {
+            (try? store.reclaimOrphanBundles(retainingDiskIDs: retainDisks, protectedDigests: protect)) ?? []
+        }.value
+        if !reclaimed.isEmpty {
+            reload()
+            notifyAccounts()
+        }
+        return reclaimed
+    }
+
+    @discardableResult
+    func scheduleOrphanReclamation(retainingDiskIDs: Set<String> = [],
+                                   protectedDigests: Set<String> = []) -> Task<Set<String>, Never>? {
+        guard !removingInFlight, library?.entries.first?.state != .removing else { return nil }
+        if let existing = orphanReclamationTask { return existing }
+        let task = Task { @MainActor [weak self] in
+            defer { self?.orphanReclamationTask = nil }
+            guard let self else { return Set<String>() }
+            return await self.reclaimOrphanBundles(retainingDiskIDs: retainingDiskIDs,
+                                                   protectedDigests: protectedDigests)
+        }
+        orphanReclamationTask = task
+        return task
     }
 
     func remove(using runtimes: [AccountRuntime]) async throws {
+        removingInFlight = true
+        defer { removingInFlight = false }
         let pending = try artifacts.beginRemoval()
         if pending.isEmpty, library?.entries.isEmpty == true { return }
         reload()
@@ -141,6 +322,11 @@ final class DesktopAppCatalog: ObservableObject {
         defer { reload(); notifyAccounts() }
         if let failure { throw failure }
         try artifacts.finishRemoval()
+    }
+
+    private func pruneDeadAccountSinks() {
+        let live = Set(accounts.allObjects.map(ObjectIdentifier.init))
+        accountConfigSinks = accountConfigSinks.filter { live.contains($0.key) }
     }
 
     private func notifyAccounts() {
