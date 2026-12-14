@@ -70,7 +70,7 @@ elif name == 'curl':
         log.write(url + '\n')
     dest = Path(args[args.index('--output') + 1])
     releases = 'https://github.com/nana-fox/cchouse/releases/'
-    mirror_base = os.environ.get('TEST_MIRROR_BASE', 'https://cchouse.app/downloads/releases').rstrip('/')
+    mirror_base = 'https://cchouse.app/downloads/releases'
     api_url = 'https://cchouse.app/api/release'
     digest = hashlib.sha256(b'isolated dmg fixture').hexdigest()
     if os.environ.get('TEST_BAD_HASH') == '1':
@@ -112,8 +112,6 @@ elif name == 'curl':
     else:
         sys.exit(1)
 elif name == 'plutil':
-    if args[:5] == ['-extract', 'tag', 'raw', '-expect', 'string']:
-        os.execv('/usr/bin/plutil', [name, *args])
     file = Path(args[-1])
     print(plistlib.loads(file.read_bytes())['CFBundleIdentifier'])
 elif name == 'hdiutil':
@@ -206,6 +204,8 @@ with tempfile.TemporaryDirectory() as directory:
     source = (root / 'install.sh').read_text()
     # The unauthenticated releases API allows 60 requests per hour per IP; shared exits hit it.
     assert 'api.github.com' not in source
+    # Production install.sh must not allow redirecting SHA256SUMS + DMG away from official origins.
+    assert 'CCHOUSE_DOWNLOAD_BASE' not in source
     assert source.count('applications=/Applications\n') == 1
     # Redirect the system target so this test never reaches the host's /Applications.
     source = source.replace('applications=/Applications\n', 'applications="$TEST_APPLICATIONS"\n')
@@ -387,22 +387,13 @@ with tempfile.TemporaryDirectory() as directory:
                           f'{mirror}/v0.1.1/cchouse-v0.1.1-arm64.dmg'], events
     assert not any('github.com' in event for event in events), events
 
-    # Custom CCHOUSE_DOWNLOAD_BASE (with trailing slash) redirects mirror downloads while keeping security checks.
-    custom_base = 'https://mirror.example/custom/releases'
-    res, _, _, events = run('custom download base', CCHOUSE_VERSION='v0.1.1',
-                            CCHOUSE_DOWNLOAD_BASE=custom_base + '/', TEST_MIRROR_BASE=custom_base)
+    # Environment override CCHOUSE_DOWNLOAD_BASE must be ignored (only official origins are allowed).
+    res, _, _, events = run('ignore download base env', CCHOUSE_VERSION='v0.1.1',
+                            CCHOUSE_DOWNLOAD_BASE='https://evil.example/releases')
     assert res.returncode == 0 and 'cchouse v0.1.1 已安装' in res.stdout, res.stderr
-    assert events[:2] == [f'{custom_base}/v0.1.1/SHA256SUMS',
-                          f'{custom_base}/v0.1.1/cchouse-v0.1.1-arm64.dmg'], events
-
-    # Reject non-HTTPS or malformed CCHOUSE_DOWNLOAD_BASE before any network request.
-    for case, bad_base in (
-        ('http download base', 'http://mirror.example/releases'),
-        ('empty host download base', 'https://'),
-        ('space download base', 'https://mirror.example/bad path'),
-    ):
-        res, _, _, events = run(case, CCHOUSE_DOWNLOAD_BASE=bad_base)
-        assert res.returncode and 'CCHOUSE_DOWNLOAD_BASE' in res.stderr and not events, (case, res.stderr, events)
+    assert events[:2] == [f'{mirror}/v0.1.1/SHA256SUMS',
+                          f'{mirror}/v0.1.1/cchouse-v0.1.1-arm64.dmg'], events
+    assert not any('evil.example' in event for event in events), events
 
     # Reject invalid explicit CCHOUSE_VERSION before any network request.
     for case, bad_ver in (
@@ -488,7 +479,7 @@ with tempfile.TemporaryDirectory() as directory:
             f'{releases}download/{version}/cchouse-{version}-arm64.dmg',
         ], events
 
-    # Illegal or non-JSON /api/release payloads must be rejected (never used in URLs) and fall back to GitHub.
+    # Illegal or non-strict-JSON /api/release payloads must be rejected (never used in URLs) and fall back to GitHub.
     for case, bad_api_body in (
         ('api traversal tag', '{"tag":"../v0.1.2"}'),
         ('api two-part tag', '{"tag":"v0.1"}'),
@@ -496,8 +487,18 @@ with tempfile.TemporaryDirectory() as directory:
         ('api underscore tag', '{"tag":"v0.1.2_x"}'),
         ('api newline tag', '{"tag":"v0.1.2\\nv0.1.3"}'),
         ('api trailing newline tag', '{"tag":"v0.1.2\\n"}'),
+        ('api unicode newline tag', '{"tag":"v0.1.9\\u000a"}'),
         ('api number tag', '{"tag":123}'),
-        ('api nested tag only', '{"nested":{"tag":"v0.1.2"}}'),
+        ('api bool tag', '{"tag":true}'),
+        ('api null tag', '{"tag":null}'),
+        ('api nested tag only', '{"nested":{"tag":"v0.1.9"}}'),
+        ('api openstep plist', '{ tag = "v0.1.9"; }'),
+        ('api trailing comma json', '{"tag":"v0.1.9",}'),
+        ('api single quote pseudo json', "{'tag':'v0.1.9'}"),
+        ('api comment json', '{/* comment */ "tag":"v0.1.9"}'),
+        ('api trailing garbage json', '{"tag":"v0.1.9"} extra'),
+        ('api json array', '["v0.1.9"]'),
+        ('api json bare string', '"v0.1.9"'),
         ('api html page', '<html><body>502 Bad Gateway</body></html>'),
         ('api xml plist', '<?xml version="1.0"?><plist version="1.0"><dict><key>tag</key><string>v0.1.9</string></dict></plist>'),
         ('api malformed json', '{bad json'),

@@ -7,9 +7,7 @@ repo=nana-fox/cchouse
 bundle_id=com.cchouse.app
 team_id=${CCH_EXPECTED_TEAM_ID:-LTLULSL8A2}
 release_api=https://cchouse.app/api/release
-download_base=${CCHOUSE_DOWNLOAD_BASE:-https://cchouse.app/downloads/releases}
-nl='
-'
+download_base=https://cchouse.app/downloads/releases
 die() { printf 'cchouse: %s\n' "$*" >&2; exit 1; }
 note() { printf 'cchouse: %s\n' "$*" >&2; }
 
@@ -22,14 +20,6 @@ if [ "${CCH_ALLOW_ADHOC:-}" != 1 ]; then
   case "$team_id" in *[!A-Z0-9]*) die '预期的签名团队 ID 格式无效。' ;; esac
   [ "${#team_id}" -eq 10 ] || die '预期的签名团队 ID 格式无效。'
 fi
-while [ "${download_base%/}" != "$download_base" ]; do
-  download_base=${download_base%/}
-done
-case "$download_base" in
-  https://*[[:space:]]*) die 'CCHOUSE_DOWNLOAD_BASE 格式无效。' ;;
-  https://?*) ;;
-  *) die 'CCHOUSE_DOWNLOAD_BASE 必须使用 https:// 地址。' ;;
-esac
 
 app_is_running() {
   if running=$(lsappinfo find "bundleID=$bundle_id" 2>/dev/null) && [ -n "$running" ]; then
@@ -109,15 +99,23 @@ is_valid_version() {
 }
 
 extract_release_tag() {
-  head -c 256 "$1" | LC_ALL=C tr -d ' \t\r\n' | grep -q '^{' || return 1
-  raw_tag=$(plutil -extract tag raw -expect string -o - "$1" 2>/dev/null && printf x) || return 1
-  raw_tag=${raw_tag%x}
-  case "$raw_tag" in
-    *"$nl") raw_tag=${raw_tag%"$nl"} ;;
-    *) return 1 ;;
-  esac
-  is_valid_version "$raw_tag" || return 1
-  printf '%s\n' "$raw_tag"
+  # Parse strictly as RFC 8259 JSON object via stock macOS Perl JSON::PP (rejects OpenStep plist,
+  # trailing commas, comments, non-objects, and any tag outside the strict release pattern).
+  /usr/bin/perl -MJSON::PP -e '
+    use strict;
+    use warnings;
+    local $/;
+    open(my $fh, "<:raw", $ARGV[0]) or exit 1;
+    my $raw = <$fh>;
+    close($fh) or exit 1;
+    exit 1 unless defined $raw && length($raw) <= 65536;
+    my $data = eval { JSON::PP->new->utf8(1)->max_depth(8)->decode($raw) };
+    exit 1 if $@ || ref($data) ne "HASH";
+    my $tag = $data->{tag};
+    exit 1 unless defined $tag && !ref($tag);
+    exit 1 unless $tag =~ /\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?\z/;
+    print "$tag\n";
+  ' "$1" 2>/dev/null
 }
 
 download_release_asset() {

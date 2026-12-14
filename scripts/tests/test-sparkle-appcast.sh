@@ -428,6 +428,19 @@ with tempfile.TemporaryDirectory() as tmpdir:
         xml1_unsigned.replace(mirror_url("0.1.31"), mirror_url("0.1.30")),
         encoding="utf-8",
     )
+    double_enclosure_appcast = tmp / "double-enclosure.xml"
+    double_enclosure_appcast.write_text(
+        xml1_unsigned.replace(
+            "    </item>",
+            f'      <enclosure url="https://evil.example/cchouse-v0.1.31-arm64.dmg" length="123" type="application/octet-stream" sparkle:edSignature="{sig1}"/>\n    </item>',
+        ),
+        encoding="utf-8",
+    )
+    zero_enclosure_appcast = tmp / "zero-enclosure.xml"
+    zero_enclosure_appcast.write_text(
+        re.sub(r"\s*<enclosure\b[^>]*/>", "", xml1_unsigned),
+        encoding="utf-8",
+    )
 
     negative_cases = [
         ("equal-build", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(appcast2), "--out", str(bad_out)], "strictly greater than existing maximum"),
@@ -450,6 +463,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
         ("dtd-prev-appcast", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", sig1, "--previous-appcast", str(dtd_appcast), "--out", str(bad_out)], "DTD"),
         ("bad-prev-host", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(bad_prev_host_appcast), "--out", str(bad_out)], "not an official release URL"),
         ("bad-prev-ver", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(bad_prev_ver_appcast), "--out", str(bad_out)], "does not match"),
+        ("double-enclosure-prev", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(double_enclosure_appcast), "--out", str(bad_out)], "exactly one direct <enclosure>, found 2"),
+        ("zero-enclosure-prev", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(zero_enclosure_appcast), "--out", str(bad_out)], "exactly one direct <enclosure>, found 0"),
     ]
     for label, cli_args, expected_err in negative_cases:
         if bad_out.exists():

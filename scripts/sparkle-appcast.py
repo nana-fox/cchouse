@@ -384,9 +384,14 @@ def load_previous_items(path: Path) -> tuple[list[ET.Element], int | None]:
             short_version = short_el.text.strip()
             if not VERSION_RE.fullmatch(short_version):
                 raise ValueError(f"previous appcast item has invalid sparkle:shortVersionString: {short_version!r}")
-        enclosure = child.find("enclosure")
-        if enclosure is None:
-            raise ValueError("previous appcast item is missing <enclosure>")
+        enclosures = [sub for sub in child if sub.tag == "enclosure"]
+        if len(enclosures) != 1:
+            raise ValueError(
+                f"previous appcast item must contain exactly one direct <enclosure>, found {len(enclosures)}"
+            )
+        if len(child.findall(".//enclosure")) != 1:
+            raise ValueError("previous appcast item must not contain nested <enclosure> elements")
+        enclosure = enclosures[0]
         for attr in ("url", "length", f"{SPARKLE_PREFIX}edSignature"):
             if not enclosure.attrib.get(attr):
                 raise ValueError(f"previous appcast item enclosure is missing {attr}")
