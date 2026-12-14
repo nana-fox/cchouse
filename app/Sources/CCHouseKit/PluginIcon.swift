@@ -1,38 +1,132 @@
 import CCHCore
+import Combine
+import CryptoKit
+import Darwin
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Reads optional icons from sealed artifacts. File access and decoding run off the main actor.
+/// Reads optional icons from sealed artifacts and verified local index-v2 icon caches.
+/// File access, validation, and decoding run off the main actor.
 actor PluginIcon {
-    enum ThumbnailSize: Int, Sendable {
+    enum ThumbnailSize: Int, Hashable, Sendable {
         case sheet = 48
         case card = 40
     }
 
-    struct Request: Equatable, Sendable {
-        let paths: CCHPaths
+    struct ArtifactSource: Equatable, Hashable, Sendable {
         let sha256: String
         let treeSHA256: String
+    }
+
+    struct IndexIconSource: Equatable, Hashable, Sendable {
+        let category: IndexIconCategory
+        let sha256: String
+
+        init(category: IndexIconCategory, sha256: String) {
+            self.category = category
+            self.sha256 = sha256
+        }
+
+        init?(category: IndexIconCategory, ref: IndexIconRef?) {
+            guard let ref, ref.isValid(for: category) else { return nil }
+            self.category = category
+            self.sha256 = ref.sha256
+        }
+    }
+
+    struct Request: Equatable, Sendable {
+        let paths: CCHPaths
+        let artifact: ArtifactSource?
+        let indexIcon: IndexIconSource?
         let size: ThumbnailSize
+
+        init(paths: CCHPaths, artifact: ArtifactSource? = nil, indexIcon: IndexIconSource? = nil, size: ThumbnailSize) {
+            self.paths = paths
+            self.artifact = artifact
+            self.indexIcon = indexIcon
+            self.size = size
+        }
+
+        init(paths: CCHPaths, sha256: String, treeSHA256: String, size: ThumbnailSize) {
+            self.init(paths: paths, artifact: .init(sha256: sha256, treeSHA256: treeSHA256), indexIcon: nil, size: size)
+        }
     }
 
     static let shared = PluginIcon()
-    private static let maxBytes = 64 * 1024
+    @MainActor static let didCacheIcon = PassthroughSubject<IndexIconSource, Never>()
+
+    private static let maxBytes = Int(IndexIconRef.maxBytes)
     private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
     private let sheetCache = makeCache()
     private let cardCache = makeCache()
+    private var inFlight: [String: Task<Bool, Never>] = [:]
 
     func image(for request: Request) -> CGImage? {
-        guard !Task.isCancelled, PluginRules.validDigest(request.sha256), PluginRules.validDigest(request.treeSHA256)
-        else { return nil }
+        guard !Task.isCancelled else { return nil }
         let cache = request.size == .sheet ? sheetCache : cardCache
-        let key = request.treeSHA256 as NSString
-        if let image = cache.object(forKey: key) { return image }
-        guard let data = try? Self.readIcon(for: request), let image = Self.thumbnail(from: data, size: request.size)
-        else { return nil }
-        cache.setObject(image, forKey: key)
-        return image
+
+        if let artifact = request.artifact,
+           PluginRules.validDigest(artifact.sha256), PluginRules.validDigest(artifact.treeSHA256) {
+            let key = "artifact:\(request.paths.root.path):\(artifact.treeSHA256)" as NSString
+            if let image = cache.object(forKey: key) { return image }
+            if let data = try? Self.readArtifactIcon(paths: request.paths, sha256: artifact.sha256),
+               let image = Self.thumbnail(from: data, size: request.size) {
+                cache.setObject(image, forKey: key)
+                return image
+            }
+        }
+
+        if let indexIcon = request.indexIcon, PluginRules.validDigest(indexIcon.sha256) {
+            let key = "index:\(request.paths.root.path):\(indexIcon.category.rawValue):\(indexIcon.sha256)" as NSString
+            if let image = cache.object(forKey: key) { return image }
+            if let data = try? Self.readCachedIndexIcon(paths: request.paths, category: indexIcon.category,
+                                                        sha256: indexIcon.sha256),
+               let image = Self.thumbnail(from: data, size: request.size) {
+                cache.setObject(image, forKey: key)
+                return image
+            }
+        }
+
+        return nil
+    }
+
+    @discardableResult
+    func prefetch(_ ref: IndexIconRef, category: IndexIconCategory, in paths: CCHPaths,
+                  https: PluginHTTPS = PluginHTTPS(), timeout: TimeInterval = 15) async -> Bool {
+        guard !Task.isCancelled, let url = ref.validatedURL(category: category) else { return false }
+        if Self.hasValidCachedIndexIcon(paths: paths, category: category, sha256: ref.sha256, expectedSize: ref.size) {
+            return true
+        }
+        let key = "\(paths.root.path)|\(category.rawValue)|\(ref.sha256)"
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+        let task = Task<Bool, Never> {
+            do {
+                let data = try await https.icon(url: url, size: ref.size, timeout: timeout)
+                try Task.checkCancellation()
+                guard data.count == Int(ref.size),
+                      (Self.pngSignature.count...Self.maxBytes).contains(data.count),
+                      data.starts(with: Self.pngSignature),
+                      PluginTreeDigest.hex(SHA256.hash(data: data)) == ref.sha256,
+                      Self.thumbnail(from: data, size: .sheet) != nil else {
+                    return false
+                }
+                try Self.storeCachedIndexIcon(data, category: category, sha256: ref.sha256, in: paths)
+                let source = IndexIconSource(category: category, sha256: ref.sha256)
+                await MainActor.run {
+                    Self.didCacheIcon.send(source)
+                }
+                return true
+            } catch {
+                return false
+            }
+        }
+        inFlight[key] = task
+        let ok = await task.value
+        inFlight[key] = nil
+        return ok
     }
 
     enum Fallback: Equatable, Sendable {
@@ -61,12 +155,11 @@ actor PluginIcon {
         return cache
     }
 
-    private static func readIcon(for request: Request) throws -> Data? {
-        let paths = request.paths
+    private static func readArtifactIcon(paths: CCHPaths, sha256: String) throws -> Data? {
         guard let root = try PluginDirectory.openRoot(paths.root, prepare: false),
               let plugins = try root.openDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700),
               let share = try plugins.openDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755),
-              let artifact = try share.openDirectory(request.sha256, mode: 0o555),
+              let artifact = try share.openDirectory(sha256, mode: 0o555),
               let file = try artifact.openRegular("icon.png", mode: 0o444) else { return nil }
 
         let length = try PluginFiles.stat(file.fileDescriptor).st_size
@@ -74,6 +167,42 @@ actor PluginIcon {
               let bytes = try file.read(upToCount: maxBytes + 1), bytes.count == length,
               bytes.starts(with: pngSignature) else { return nil }
         return bytes
+    }
+
+    private static func readCachedIndexIcon(paths: CCHPaths, category: IndexIconCategory, sha256: String) throws -> Data? {
+        guard PluginRules.validDigest(sha256),
+              let root = try PluginDirectory.openRoot(paths.root, prepare: false),
+              let parent = try root.openDirectory(category.rawValue, mode: 0o700),
+              let icons = try parent.openDirectory("icons", mode: 0o700),
+              let file = try icons.openRegular("\(sha256).png") else { return nil }
+
+        let info = try PluginFiles.verifyRegular(file)
+        guard [0o600, 0o444].contains(info.st_mode & 0o7777) else { return nil }
+        let length = info.st_size
+        guard (Int64(pngSignature.count)...Int64(maxBytes)).contains(length),
+              let bytes = try file.read(upToCount: maxBytes + 1), bytes.count == length,
+              bytes.starts(with: pngSignature),
+              PluginTreeDigest.hex(SHA256.hash(data: bytes)) == sha256 else { return nil }
+        return bytes
+    }
+
+    private static func hasValidCachedIndexIcon(paths: CCHPaths, category: IndexIconCategory,
+                                                sha256: String, expectedSize: Int64) -> Bool {
+        guard let data = try? readCachedIndexIcon(paths: paths, category: category, sha256: sha256),
+              Int64(data.count) == expectedSize,
+              thumbnail(from: data, size: .sheet) != nil else { return false }
+        return true
+    }
+
+    private static func storeCachedIndexIcon(_ data: Data, category: IndexIconCategory,
+                                             sha256: String, in paths: CCHPaths) throws {
+        try DataLayout.requirePrepared(paths.root)
+        guard let root = try PluginDirectory.openRoot(paths.root, prepare: false) else {
+            throw PluginStoreError.storeUnavailable
+        }
+        let parent = try root.ensureDirectory(category.rawValue, mode: 0o700)
+        let icons = try parent.ensureDirectory("icons", mode: 0o700)
+        try icons.writePrivate(data, to: "\(sha256).png")
     }
 
     private static func thumbnail(from data: Data, size: ThumbnailSize) -> CGImage? {
@@ -106,8 +235,15 @@ struct PluginIconView: View {
     let size: CGFloat
     var fallback: PluginIcon.Fallback? = nil
     var contrastOverride: ColorSchemeContrast? = nil
+    var indexIcon: PluginIcon.IndexIconSource? = nil
 
     @State private var loaded: (request: PluginIcon.Request, image: CGImage)?
+    @State private var cacheRevision: UInt64 = 0
+
+    private struct LoadKey: Equatable {
+        let request: PluginIcon.Request?
+        let revision: UInt64
+    }
 
     var resolvedFallback: PluginIcon.Fallback {
         fallback ?? .monogram(PluginIcon.monogram(for: name))
@@ -118,10 +254,11 @@ struct PluginIconView: View {
     }
 
     var body: some View {
-        let request = artifact.map {
-            PluginIcon.Request(paths: paths, sha256: $0.sha256, treeSHA256: $0.treeSHA256,
-                               size: size <= 20 ? .card : .sheet)
-        }
+        let artifactSource = artifact.map { PluginIcon.ArtifactSource(sha256: $0.sha256, treeSHA256: $0.treeSHA256) }
+        let request: PluginIcon.Request? = (artifactSource != nil || indexIcon != nil)
+            ? PluginIcon.Request(paths: paths, artifact: artifactSource, indexIcon: indexIcon,
+                                 size: size <= 20 ? .card : .sheet)
+            : nil
         let shape = RoundedRectangle(cornerRadius: size / 5)
         let foreground = increasedContrast ? Palette.ink : Palette.ink2
         Group {
@@ -156,7 +293,11 @@ struct PluginIconView: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
-        .task(id: request) {
+        .onReceive(PluginIcon.didCacheIcon) { source in
+            guard source == indexIcon else { return }
+            cacheRevision &+= 1
+        }
+        .task(id: LoadKey(request: request, revision: cacheRevision)) {
             guard let request, let image = await PluginIcon.shared.image(for: request), !Task.isCancelled else { return }
             loaded = (request, image)
         }

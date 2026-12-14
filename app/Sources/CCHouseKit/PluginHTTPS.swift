@@ -38,8 +38,14 @@ struct PluginHTTPS: Sendable {
         return !decoded.utf8.split(separator: 47).contains { $0.elementsEqual([46]) || $0.elementsEqual([46, 46]) }
     }
 
-    func index() async throws -> Data {
-        try await fetch(url: PluginIndex.officialURL, limit: PluginIndex.maxBytes, file: nil, offset: 0)
+    func index(url: URL = PluginIndex.officialURL) async throws -> Data {
+        try await fetch(url: url, limit: PluginIndex.maxBytes, file: nil, offset: 0, expectedURL: url)
+    }
+
+    func icon(url: URL, size: Int64, timeout: TimeInterval = 15) async throws -> Data {
+        guard (1...IndexIconRef.maxBytes).contains(size) else { throw PluginStoreError.invalidDownload }
+        return try await fetch(url: url, limit: Int(size), file: nil, offset: 0,
+                               timeout: timeout, requestTimeout: timeout, expectedURL: url)
     }
 
     func archive(_ entry: PluginIndex.Entry, file: FileHandle, offset: Int) async throws {
@@ -52,10 +58,10 @@ struct PluginHTTPS: Sendable {
         let remaining = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
         guard remaining > 0 else { throw DesktopArtifactStore.DownloadTimeout() }
         return try await fetch(url: url, limit: limit, file: file, offset: offset,
-                               desktop: true, timeout: remaining, report: report)
+                               desktop: true, timeout: remaining, expectedURL: url, report: report)
     }
 
-    func configuration(desktop: Bool, timeout: TimeInterval) -> URLSessionConfiguration {
+    func configuration(desktop: Bool, timeout: TimeInterval, requestTimeout: TimeInterval? = nil) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -64,24 +70,29 @@ struct PluginHTTPS: Sendable {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForResource = timeout
-        if desktop { config.timeoutIntervalForRequest = min(timeout, desktopRequestTimeout) }
+        if let requestTimeout {
+            config.timeoutIntervalForRequest = min(timeout, requestTimeout)
+        } else if desktop {
+            config.timeoutIntervalForRequest = min(timeout, desktopRequestTimeout)
+        }
         if let testProtocol { config.protocolClasses = [testProtocol] }
         return config
     }
 
     private func fetch(url: URL, limit: Int, file: FileHandle?, offset: Int,
                        desktop: Bool = false, timeout: TimeInterval = 10 * 60,
+                       requestTimeout: TimeInterval? = nil, expectedURL: URL? = nil,
                        report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
         guard Self.validURL(url.absoluteString) != nil else { throw PluginStoreError.invalidDownload }
-        let config = configuration(desktop: desktop, timeout: timeout)
+        let config = configuration(desktop: desktop, timeout: timeout, requestTimeout: requestTimeout)
         let transfer = TransferState()
         let (result, diagnostics) = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let delegate = Download(limit: limit, file: file, offset: offset, desktopURL: desktop ? url : nil,
-                                        completion: continuation)
+                let delegate = Download(limit: limit, file: file, offset: offset,
+                                        expectedURL: expectedURL, completion: continuation)
                 let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
                 var request = Download.request(url, offset: offset, desktop: desktop)
-                if desktop { request.timeoutInterval = config.timeoutIntervalForRequest }
+                if desktop || requestTimeout != nil { request.timeoutInterval = config.timeoutIntervalForRequest }
                 let task = session.dataTask(with: request)
                 transfer.start(task)
             }
@@ -117,7 +128,7 @@ struct PluginHTTPS: Sendable {
         private let limit: Int
         private let file: FileHandle?
         private let offset: Int
-        private let desktopURL: URL?
+        private let expectedURL: URL?
         private let completion: Completion
         private var diagnostics = Diagnostics()
         private var hops = 0
@@ -125,11 +136,11 @@ struct PluginHTTPS: Sendable {
         private var bytes = Data()
         private var failure: Error?
 
-        init(limit: Int, file: FileHandle?, offset: Int, desktopURL: URL?, completion: Completion) {
+        init(limit: Int, file: FileHandle?, offset: Int, expectedURL: URL?, completion: Completion) {
             self.limit = limit
             self.file = file
             self.offset = offset
-            self.desktopURL = desktopURL
+            self.expectedURL = expectedURL
             self.completion = completion
         }
 
@@ -144,7 +155,7 @@ struct PluginHTTPS: Sendable {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            guard desktopURL == nil, file != nil, hops < 3, let url = request.url, PluginHTTPS.validURL(url.absoluteString) != nil,
+            guard expectedURL == nil, file != nil, hops < 3, let url = request.url, PluginHTTPS.validURL(url.absoluteString) != nil,
                   let location = response.value(forHTTPHeaderField: "Location"),
                   let rawLocation = URLComponents(string: location),
                   rawLocation.string == location,
@@ -174,8 +185,7 @@ struct PluginHTTPS: Sendable {
             do {
                 guard let http = response as? HTTPURLResponse,
                       let url = http.url, PluginHTTPS.validURL(url.absoluteString) != nil,
-                      desktopURL.map({ url.absoluteString == $0.absoluteString })
-                          ?? (file != nil || url.absoluteString == PluginIndex.officialURL.absoluteString)
+                      expectedURL.map({ url.absoluteString == $0.absoluteString }) ?? (file != nil)
                 else { throw PluginStoreError.invalidDownload }
                 diagnostics.reason = "encoding"
                 guard (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"

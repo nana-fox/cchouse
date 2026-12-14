@@ -1,9 +1,12 @@
 import AppKit
 import CCHCore
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 import os
+import UniformTypeIdentifiers
 import XCTest
 @testable import CCHouseKit
 
@@ -244,6 +247,92 @@ final class DesktopAppCatalogTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.appSHA256Dir.appendingPathComponent(dB).path))
     }
 
+    func testRefreshPrefersV2FallsBackToV1UpgradesSameSerialAndPrefetchesVerifiedIcon() async throws {
+        let paths = try makeRoot()
+        let iconPNG = try makePNG(width: 48, height: 48)
+        let iconDigest = DesktopAppRules.digest(iconPNG)
+        let iconRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(iconDigest).png",
+                                   sha256: iconDigest, size: Int64(iconPNG.count))
+
+        let v1s4 = try signedIndex(serial: 4, diskIDs: [Self.diskA], version: 1, icon: nil)
+        let v2s4 = try signedIndex(serial: 4, diskIDs: [Self.diskA], version: 2, icon: iconRef)
+
+        let catalog = DesktopAppCatalog(paths: paths)
+        await catalog.startupSweep?.value
+        catalog.artifacts = DesktopArtifactStore(
+            paths: paths,
+            https: PluginHTTPS(testProtocol: Origin.self),
+            keys: [signer.publicKey],
+            now: { Self.now },
+            downloadRetryDelays: [.zero]
+        )
+
+        // 1. v2 returns 404 -> transparent fallback to v1 serial=4.
+        let requestedURLs = OSAllocatedUnfairLock(initialState: [URL]())
+        Origin.set { request in
+            if let url = request.url { requestedURLs.withLock { $0.append(url) } }
+            if request.url == DesktopAppIndex.officialV2URL { return (404, [:], Data()) }
+            if request.url == DesktopAppIndex.officialURL { return (200, [:], v1s4) }
+            return (404, [:], Data())
+        }
+        let v1 = try await catalog.refresh()
+        XCTAssertEqual(v1.version, 1)
+        XCTAssertEqual(v1.serial, 4)
+        XCTAssertNil(v1.apps.first?.icon)
+        XCTAssertEqual(requestedURLs.withLock { $0 }, [DesktopAppIndex.officialV2URL, DesktopAppIndex.officialURL])
+
+        // 2. v2 becomes live at the SAME serial=4 -> seamless one-way upgrade + verified icon prefetch!
+        requestedURLs.withLock { $0.removeAll() }
+        Origin.set { request in
+            if let url = request.url { requestedURLs.withLock { $0.append(url) } }
+            if request.url == DesktopAppIndex.officialV2URL { return (200, [:], v2s4) }
+            if request.url?.absoluteString == iconRef.url { return (200, [:], iconPNG) }
+            return (404, [:], Data())
+        }
+        let v2 = try await catalog.refresh()
+        XCTAssertEqual(v2.version, 2)
+        XCTAssertEqual(v2.serial, 4)
+        XCTAssertEqual(v2.apps.first?.icon, iconRef)
+        await catalog.iconPrefetchTask?.value
+
+        let cachedIconFile = paths.appIconsDir.appendingPathComponent("\(iconDigest).png")
+        XCTAssertEqual(try Data(contentsOf: cachedIconFile), iconPNG)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: cachedIconFile.path)[.posixPermissions] as? Int, 0o600)
+
+        // 3. Offline restart reloads persisted v2 index and verified local icon with zero network calls!
+        Origin.set { _ in throw URLError(.notConnectedToInternet) }
+        let offlineCatalog = DesktopAppCatalog(paths: paths)
+        await offlineCatalog.startupSweep?.value
+        offlineCatalog.artifacts = DesktopArtifactStore(
+            paths: paths,
+            https: PluginHTTPS(testProtocol: Origin.self),
+            keys: [signer.publicKey],
+            now: { Self.now }
+        )
+        offlineCatalog.reload()
+        XCTAssertEqual(offlineCatalog.index?.version, 2)
+        XCTAssertEqual(offlineCatalog.index?.apps.first?.icon, iconRef)
+        let image = await PluginIcon.shared.image(for: .init(
+            paths: paths,
+            indexIcon: .init(category: .app, ref: offlineCatalog.index?.apps.first?.icon),
+            size: .card
+        ))
+        XCTAssertEqual(image?.width, 40)
+    }
+
+    private func makePNG(width: Int, height: Int) throws -> Data {
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let data = NSMutableData()
+        let encoder = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(encoder, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(encoder))
+        return data as Data
+    }
+
     private func makeRoot() throws -> CCHPaths {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("cch-cat-\(UUID().uuidString.prefix(12))")
@@ -274,7 +363,8 @@ final class DesktopAppCatalogTests: XCTestCase {
         ], options: .sortedKeys)
     }
 
-    private func signedIndex(serial: Int, diskIDs: [String], expiresAt: String = "2026-12-11T00:00:00Z") throws -> Data {
+    private func signedIndex(serial: Int, diskIDs: [String], expiresAt: String = "2026-12-11T00:00:00Z",
+                             version: Int = 1, icon: IndexIconRef? = nil) throws -> Data {
         let variants: [[String: Any]] = try diskIDs.map { diskID in
             let m = try manifestData(baseDiskID: diskID)
             return [
@@ -289,23 +379,30 @@ final class DesktopAppCatalogTests: XCTestCase {
                 ]]
             ]
         }
-        let app: [String: Any] = [
+        var app: [String: Any] = [
             "id": DesktopGuest.appID,
             "name": "Desktop",
             "version": "1:2.0~rc1-1",
             "min_app_version": "0.1.21",
             "variants": variants
         ]
+        if let icon {
+            app["icon"] = [
+                "url": icon.url,
+                "sha256": icon.sha256,
+                "size": icon.size
+            ]
+        }
         let payload = try JSONSerialization.data(withJSONObject: [
             "format": "cchouse-desktop-app-index",
-            "version": 1,
+            "version": version,
             "serial": serial,
             "issued_at": "2026-12-10T00:00:00Z",
             "expires_at": expiresAt,
             "apps": [app],
             "revoked": []
         ], options: .sortedKeys)
-        let signature = try signer.signature(for: Data("cchouse-desktop-app-index-v1\0".utf8) + payload)
+        let signature = try signer.signature(for: Data("cchouse-desktop-app-index-v\(version)\0".utf8) + payload)
         return try JSONSerialization.data(withJSONObject: [
             "payload": DesktopAppRules.base64URL(payload),
             "signatures": [[

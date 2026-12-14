@@ -21,7 +21,9 @@ struct PluginIndex: Sendable {
     static let maxBytes = 1024 * 1024
     static let maxArchiveBytes = 64 * 1024 * 1024
     static let officialURL = URL(string: "https://cchouse.app/plugins/index.json")!
+    static let officialV2URL = URL(string: "https://cchouse.app/plugins/index-v2.json")!
 
+    let version: Int
     let serial: UInt64
     let issuedAt: String
     let issued: Date
@@ -38,9 +40,10 @@ struct PluginIndex: Sendable {
         let size: Int
         let url: URL
         let minAppVersion: String?
+        let icon: IndexIconRef?
 
         private enum CodingKeys: String, CodingKey, CaseIterable {
-            case id, name, version, description, sha256, size, url, minAppVersion = "min_app_version"
+            case id, name, version, description, sha256, size, url, minAppVersion = "min_app_version", icon
         }
 
         init(from decoder: Decoder) throws {
@@ -52,9 +55,11 @@ struct PluginIndex: Sendable {
             sha256 = try fields.decode(String.self, forKey: .sha256)
             size = try fields.decode(Int.self, forKey: .size)
             minAppVersion = try fields.decodeIfPresent(String.self, forKey: .minAppVersion)
+            icon = try fields.decodeIfPresent(IndexIconRef.self, forKey: .icon)
             guard PluginRules.validMetadata(id: id, name: name, version: version, description: description),
                   PluginRules.validDigest(sha256), (1...PluginIndex.maxArchiveBytes).contains(size),
                   minAppVersion.map(PluginRules.validVersion) ?? true,
+                  icon.map({ $0.isValid(for: .plugin) }) ?? true,
                   let url = PluginHTTPS.validURL(try fields.decode(String.self, forKey: .url)) else {
                 throw PluginStoreError.pluginInvalid
             }
@@ -103,6 +108,7 @@ struct PluginIndex: Sendable {
     }
 
     private struct Payload: Decodable {
+        let version: Int
         let serial: UInt64
         let issuedAt: String
         let expiresAt: String
@@ -114,13 +120,17 @@ struct PluginIndex: Sendable {
 
         init(from decoder: Decoder) throws {
             let fields = try PluginJSON.closed(decoder, keys: CodingKeys.self)
-            guard try fields.decode(String.self, forKey: .format) == "cchouse-plugin-index",
-                  try fields.decode(Int.self, forKey: .version) == 1 else { throw PluginStoreError.pluginInvalid }
+            guard try fields.decode(String.self, forKey: .format) == "cchouse-plugin-index" else {
+                throw PluginStoreError.pluginInvalid
+            }
+            version = try fields.decode(Int.self, forKey: .version)
+            guard version == 1 || version == 2 else { throw PluginStoreError.pluginInvalid }
             serial = try fields.decode(UInt64.self, forKey: .serial)
             issuedAt = try fields.decode(String.self, forKey: .issuedAt)
             expiresAt = try fields.decode(String.self, forKey: .expiresAt)
             plugins = try fields.decode([Entry].self, forKey: .plugins)
-            guard serial >= 1, plugins.count <= 256, Set(plugins.map(\.id)).count == plugins.count else {
+            guard serial >= 1, plugins.count <= 256, Set(plugins.map(\.id)).count == plugins.count,
+                  version == 2 || plugins.allSatisfy({ $0.icon == nil }) else {
                 throw PluginStoreError.pluginInvalid
             }
         }
@@ -139,13 +149,21 @@ struct PluginIndex: Sendable {
             envelope = try PluginJSON.decode(Envelope.self, from: data, limit: maxBytes)
             guard let decoded = decodeBase64URL(envelope.payload) else { throw PluginStoreError.pluginInvalid }
             raw = decoded
-            let message = Data("cchouse-plugin-index-v1\0".utf8) + raw
-            let verified = keys.contains { key in
-                let id = String(PluginTreeDigest.hex(SHA256.hash(data: key.rawRepresentation)).prefix(16))
-                return envelope.signatures.contains { $0.keyID == id && key.isValidSignature($0.bytes, for: message) }
+            let messageV1 = Data("cchouse-plugin-index-v1\0".utf8) + raw
+            let messageV2 = Data("cchouse-plugin-index-v2\0".utf8) + raw
+            func hasValidSignature(for message: Data) -> Bool {
+                keys.contains { key in
+                    let id = String(PluginTreeDigest.hex(SHA256.hash(data: key.rawRepresentation)).prefix(16))
+                    return envelope.signatures.contains { $0.keyID == id && key.isValidSignature($0.bytes, for: message) }
+                }
             }
-            guard verified else { throw PluginStoreError.pluginInvalid }
+            let validV2 = hasValidSignature(for: messageV2)
+            let validV1 = hasValidSignature(for: messageV1)
+            guard validV1 || validV2 else { throw PluginStoreError.pluginInvalid }
             payload = try PluginJSON.decode(Payload.self, from: raw, limit: maxBytes)
+            guard (payload.version == 2 && validV2) || (payload.version == 1 && validV1) else {
+                throw PluginStoreError.pluginInvalid
+            }
         } catch {
             throw PluginStoreError.pluginInvalid
         }
@@ -154,11 +172,14 @@ struct PluginIndex: Sendable {
               issued < expires, expires.timeIntervalSince(issued) <= 90 * 24 * 60 * 60,
               now >= issued.addingTimeInterval(-300) else { throw PluginStoreError.pluginInvalid }
         guard now <= expires else { throw PluginStoreError.indexExpired }
-        return Self(serial: payload.serial, issuedAt: payload.issuedAt, issued: issued, expiresAt: expires,
-                    payloadSHA256: PluginTreeDigest.hex(SHA256.hash(data: raw)), plugins: payload.plugins)
+        return Self(version: payload.version, serial: payload.serial, issuedAt: payload.issuedAt, issued: issued,
+                    expiresAt: expires, payloadSHA256: PluginTreeDigest.hex(SHA256.hash(data: raw)),
+                    plugins: payload.plugins)
     }
 
-    private init(serial: UInt64, issuedAt: String, issued: Date, expiresAt: Date, payloadSHA256: String, plugins: [Entry]) {
+    private init(version: Int, serial: UInt64, issuedAt: String, issued: Date, expiresAt: Date, payloadSHA256: String,
+                 plugins: [Entry]) {
+        self.version = version
         self.serial = serial
         self.issuedAt = issuedAt
         self.issued = issued

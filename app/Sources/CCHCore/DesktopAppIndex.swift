@@ -101,9 +101,53 @@ public struct DesktopRevocation: Codable, Equatable, Sendable {
     }
 }
 
+public enum IndexIconCategory: String, Codable, Equatable, Hashable, Sendable {
+    case app = "apps"
+    case plugin = "plugins"
+}
+
+/// Content-addressed icon reference carried by signed index v2 entries.
+public struct IndexIconRef: Codable, Equatable, Hashable, Sendable {
+    public static let maxBytes: Int64 = 65_536
+
+    public let url: String
+    public let sha256: String
+    public let size: Int64
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case url, sha256, size }
+
+    public init(url: String, sha256: String, size: Int64) {
+        self.url = url
+        self.sha256 = sha256
+        self.size = size
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try PluginJSON.closed(decoder, keys: CodingKeys.self)
+        url = try c.decode(String.self, forKey: .url)
+        sha256 = try c.decode(String.self, forKey: .sha256)
+        size = try c.decode(Int64.self, forKey: .size)
+    }
+
+    public func validatedURL(category: IndexIconCategory) -> URL? {
+        guard PluginRules.validDigest(sha256),
+              (1...Self.maxBytes).contains(size) else { return nil }
+        let expected = "https://cchouse.app/\(category.rawValue)/icons/\(sha256).png"
+        guard url == expected,
+              let parsed = URL(string: expected, encodingInvalidCharacters: false),
+              parsed.absoluteString == expected else { return nil }
+        return parsed
+    }
+
+    public func isValid(for category: IndexIconCategory) -> Bool {
+        validatedURL(category: category) != nil
+    }
+}
+
 public struct DesktopAppIndex: Sendable {
     public static let maxBytes = 1024 * 1024
     public static let officialURL = URL(string: "https://cchouse.app/apps/index.json")!
+    public static let officialV2URL = URL(string: "https://cchouse.app/apps/index-v2.json")!
 
     // Offline Ed25519 signers for the official index: primary, then backup.
     public static let productionKeys: [Curve25519.Signing.PublicKey] = [
@@ -111,6 +155,7 @@ public struct DesktopAppIndex: Sendable {
         try! .init(rawRepresentation: Data(base64Encoded: "xNOZyYhEC19xwHS55nGqepWNJgqwlqq/TntUyiZbWC8=")!),
     ]
 
+    public let version: Int
     public let serial: UInt64
     public let issuedAt: String
     public let expiresAt: String
@@ -170,10 +215,11 @@ public struct DesktopAppIndex: Sendable {
         public let version: String
         public let minAppVersion: String
         public let description: String?
+        public let icon: IndexIconRef?
         public let variants: [Variant]
 
         enum CodingKeys: String, CodingKey, CaseIterable {
-            case id, name, version, minAppVersion = "min_app_version", description, variants
+            case id, name, version, minAppVersion = "min_app_version", description, icon, variants
         }
 
         public init(from decoder: Decoder) throws {
@@ -183,10 +229,12 @@ public struct DesktopAppIndex: Sendable {
             version = try c.decode(String.self, forKey: .version)
             minAppVersion = try c.decode(String.self, forKey: .minAppVersion)
             description = try c.decodeIfPresent(String.self, forKey: .description)
+            icon = try c.decodeIfPresent(IndexIconRef.self, forKey: .icon)
             variants = try c.decode([Variant].self, forKey: .variants)
             guard id == DesktopAppRules.appID, DesktopAppRules.text(name, limit: 80), DebianVersion(version) != nil,
                   DesktopAppRules.hostVersion(minAppVersion),
                   description.map({ DesktopAppRules.text($0, limit: 240) }) ?? true,
+                  icon.map({ $0.isValid(for: .app) }) ?? true,
                   (1...16).contains(variants.count), Set(variants.map(\.baseDiskID)).count == variants.count
             else { throw DesktopAppError.invalidDocument }
         }
@@ -233,6 +281,7 @@ public struct DesktopAppIndex: Sendable {
     }
 
     private struct Payload: Decodable {
+        let version: Int
         let serial: UInt64
         let issuedAt: String
         let expiresAt: String
@@ -245,8 +294,11 @@ public struct DesktopAppIndex: Sendable {
 
         init(from decoder: Decoder) throws {
             let c = try PluginJSON.closed(decoder, keys: CodingKeys.self)
-            guard try c.decode(String.self, forKey: .format) == "cchouse-desktop-app-index",
-                  try c.decode(Int.self, forKey: .version) == 1 else { throw DesktopAppError.invalidDocument }
+            guard try c.decode(String.self, forKey: .format) == "cchouse-desktop-app-index" else {
+                throw DesktopAppError.invalidDocument
+            }
+            version = try c.decode(Int.self, forKey: .version)
+            guard version == 1 || version == 2 else { throw DesktopAppError.invalidDocument }
             serial = try c.decode(UInt64.self, forKey: .serial)
             issuedAt = try c.decode(String.self, forKey: .issuedAt)
             expiresAt = try c.decode(String.self, forKey: .expiresAt)
@@ -254,6 +306,7 @@ public struct DesktopAppIndex: Sendable {
             revoked = try c.decode([DesktopRevocation].self, forKey: .revoked)
             guard (1...DesktopAppRules.maxInteger).contains(serial), apps.count <= 32,
                   Set(apps.map(\.id)).count == apps.count, DesktopRevocation.validate(revoked),
+                  version == 2 || apps.allSatisfy({ $0.icon == nil }),
                   !apps.contains(where: { app in revoked.contains { $0.matches(id: app.id, version: app.version) } })
             else { throw DesktopAppError.invalidDocument }
         }
@@ -262,42 +315,58 @@ public struct DesktopAppIndex: Sendable {
     public static func verify(_ data: Data, keys: [Curve25519.Signing.PublicKey] = productionKeys,
                               now: Date = Date()) throws -> Self {
         let envelope = try PluginJSON.decode(Envelope.self, from: data, limit: maxBytes)
-        let message = Data("cchouse-desktop-app-index-v1\0".utf8) + envelope.payload
-        guard (1...2).contains(keys.count), keys.contains(where: { key in
-            let id = DesktopAppRules.keyID(key)
-            return envelope.signatures.contains { $0.keyID == id && key.isValidSignature($0.bytes, for: message) }
-        }) else { throw DesktopAppError.invalidSignature }
+        guard (1...2).contains(keys.count) else { throw DesktopAppError.invalidSignature }
+        let messageV1 = Data("cchouse-desktop-app-index-v1\0".utf8) + envelope.payload
+        let messageV2 = Data("cchouse-desktop-app-index-v2\0".utf8) + envelope.payload
+        func hasValidSignature(for message: Data) -> Bool {
+            keys.contains { key in
+                let id = DesktopAppRules.keyID(key)
+                return envelope.signatures.contains { $0.keyID == id && key.isValidSignature($0.bytes, for: message) }
+            }
+        }
+        let validV2 = hasValidSignature(for: messageV2)
+        let validV1 = hasValidSignature(for: messageV1)
+        guard validV1 || validV2 else { throw DesktopAppError.invalidSignature }
 
         let payload = try PluginJSON.decode(Payload.self, from: envelope.payload, limit: maxBytes)
+        guard (payload.version == 2 && validV2) || (payload.version == 1 && validV1) else {
+            throw DesktopAppError.invalidSignature
+        }
         guard let issued = DesktopAppRules.date(payload.issuedAt), let expires = DesktopAppRules.date(payload.expiresAt),
               issued < expires, expires.timeIntervalSince(issued) <= 90 * 86_400,
               now >= issued.addingTimeInterval(-300) else { throw DesktopAppError.invalidDocument }
         guard now < expires else { throw DesktopAppError.expired }
-        return .init(serial: payload.serial, issuedAt: payload.issuedAt, expiresAt: payload.expiresAt,
-                     expires: expires, payloadDigest: DesktopAppRules.digest(envelope.payload),
+        return .init(version: payload.version, serial: payload.serial, issuedAt: payload.issuedAt,
+                     expiresAt: payload.expiresAt, expires: expires,
+                     payloadDigest: DesktopAppRules.digest(envelope.payload),
                      apps: payload.apps, revoked: payload.revoked)
     }
 }
 
 public struct DesktopIndexState: Codable, Equatable, Sendable {
     public let version: Int
+    public let indexVersion: Int?
     public let serial: UInt64
     public let payloadDigest: String
     public let issuedAt: String
     public let revoked: [DesktopRevocation]
 
+    public var effectiveIndexVersion: Int { indexVersion ?? 1 }
+
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case version, serial, payloadDigest = "payload_sha256", issuedAt = "issued_at", revoked
+        case version, indexVersion = "index_version", serial, payloadDigest = "payload_sha256", issuedAt = "issued_at", revoked
     }
 
     public init(from decoder: Decoder) throws {
         let c = try PluginJSON.closed(decoder, keys: CodingKeys.self)
         version = try c.decode(Int.self, forKey: .version)
+        indexVersion = try c.decodeIfPresent(Int.self, forKey: .indexVersion)
         serial = try c.decode(UInt64.self, forKey: .serial)
         payloadDigest = try c.decode(String.self, forKey: .payloadDigest)
         issuedAt = try c.decode(String.self, forKey: .issuedAt)
         revoked = try c.decode([DesktopRevocation].self, forKey: .revoked)
-        guard version == 1, (1...DesktopAppRules.maxInteger).contains(serial), PluginRules.validDigest(payloadDigest),
+        guard version == 1, indexVersion.map({ $0 == 1 || $0 == 2 }) ?? true,
+              (1...DesktopAppRules.maxInteger).contains(serial), PluginRules.validDigest(payloadDigest),
               DesktopAppRules.date(issuedAt) != nil, DesktopRevocation.validate(revoked) else {
             throw DesktopAppError.corruptState
         }
@@ -307,7 +376,15 @@ public struct DesktopIndexState: Codable, Equatable, Sendable {
         if let previous {
             guard index.serial >= previous.serial else { throw DesktopAppError.rollback }
             if index.serial == previous.serial {
-                guard previous.matches(index) else { throw DesktopAppError.rollback }
+                if !previous.matches(index) {
+                    guard previous.effectiveIndexVersion == 1, index.version == 2,
+                          let previousIssued = DesktopAppRules.date(previous.issuedAt),
+                          let nextIssued = DesktopAppRules.date(index.issuedAt),
+                          nextIssued >= previousIssued,
+                          previous.revoked.allSatisfy({ item in
+                              index.revoked.contains { $0.matches(id: item.id, version: item.version) }
+                          }) else { throw DesktopAppError.rollback }
+                }
             } else {
                 guard previous.revoked.allSatisfy({ item in
                     index.revoked.contains { $0.matches(id: item.id, version: item.version) }
@@ -315,6 +392,7 @@ public struct DesktopIndexState: Codable, Equatable, Sendable {
             }
         }
         version = 1
+        indexVersion = index.version == 1 ? nil : index.version
         serial = index.serial
         payloadDigest = index.payloadDigest
         issuedAt = index.issuedAt
@@ -323,6 +401,7 @@ public struct DesktopIndexState: Codable, Equatable, Sendable {
 
     public func matches(_ index: DesktopAppIndex) -> Bool {
         serial == index.serial && payloadDigest == index.payloadDigest &&
-            issuedAt == index.issuedAt && revoked == index.revoked
+            issuedAt == index.issuedAt && revoked == index.revoked &&
+            effectiveIndexVersion == index.version
     }
 }

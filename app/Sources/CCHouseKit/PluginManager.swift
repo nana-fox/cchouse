@@ -8,13 +8,38 @@ final class PluginManager {
     private unowned let model: AppModel
     private let artifacts: PluginArtifactStore
     private var recoveryTask: Task<Void, Never>?
+    private(set) var cachedIndex: PluginIndex?
+    private(set) var iconPrefetchTask: Task<Void, Never>?
 
     init(model: AppModel, artifacts: PluginArtifactStore? = nil) {
         self.model = model
-        self.artifacts = artifacts ?? PluginArtifactStore(paths: model.store.paths)
+        let store = artifacts ?? PluginArtifactStore(paths: model.store.paths)
+        self.artifacts = store
+        cachedIndex = try? store.acceptedIndex()
+        scheduleIconPrefetch(for: cachedIndex)
     }
 
     var library: PluginLibrary? { model.store.pluginLibrary }
+
+    func indexIcon(for id: String) -> IndexIconRef? {
+        cachedIndex?.plugins.first(where: { $0.id == id })?.icon
+    }
+
+    func didAcceptIndex(_ index: PluginIndex) {
+        cachedIndex = index
+        model.objectWillChange.send()
+        scheduleIconPrefetch(for: index)
+    }
+
+    private func scheduleIconPrefetch(for index: PluginIndex?) {
+        guard !SecretStorePolicy.isUnderTest || artifacts.hasTestProtocol,
+              let index, index.plugins.contains(where: { $0.icon != nil }) else { return }
+        let store = artifacts
+        iconPrefetchTask?.cancel()
+        iconPrefetchTask = Task.detached(priority: .utility) {
+            await store.prefetchIcons(for: index)
+        }
+    }
 
     private func publish(_ library: PluginLibrary?) {
         let previous = model.store.pluginLibrary
@@ -379,7 +404,10 @@ final class PluginManager {
         }
     }
 
-    func cancelRecovery() { recoveryTask?.cancel() }
+    func cancelRecovery() {
+        recoveryTask?.cancel()
+        iconPrefetchTask?.cancel()
+    }
 
     func resumePendingRemovals() async {
         guard let library else { return }

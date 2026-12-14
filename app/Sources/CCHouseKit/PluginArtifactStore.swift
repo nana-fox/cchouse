@@ -62,15 +62,38 @@ struct PluginArtifactStore: Sendable {
         }
     }
 
+    var hasTestProtocol: Bool { https.testProtocol != nil }
+
     func fetchOfficialIndex() async throws -> PluginIndex {
-        try await acceptSignedIndex(https.index())
+        do {
+            let v2 = try await https.index(url: PluginIndex.officialV2URL)
+            return try await acceptSignedIndex(v2)
+        } catch let error as PluginStoreError where error == .indexRollback || error == .indexStateCorrupt || error == .indexExpired {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let v1 = try await https.index(url: PluginIndex.officialURL)
+            return try await acceptSignedIndex(v1)
+        }
+    }
+
+    func acceptedIndex() throws -> PluginIndex {
+        guard let root = try PluginDirectory.openRoot(paths.root, prepare: false),
+              let plugins = try root.openDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700),
+              let state = try indexState(in: plugins),
+              let data = try plugins.readPrivate(paths.pluginIndexFile.lastPathComponent, limit: PluginIndex.maxBytes)
+        else { throw PluginStoreError.storeUnavailable }
+        let index = try PluginIndex.verify(data, keys: keys, now: now())
+        guard state.matches(index) else { throw PluginStoreError.indexStateCorrupt }
+        return index
     }
 
     func acceptSignedIndex(_ data: Data) async throws -> PluginIndex {
         let index = try PluginIndex.verify(data, keys: keys, now: now())
         return try await withLibraryLock { directory in
             let previous = try indexState(in: directory)
-            if let previous, index.serial <= previous.serial, !previous.matches(index) {
+            if let previous, !previous.canAccept(index) {
                 throw PluginStoreError.indexRollback
             }
             let commitTime = now()
@@ -79,8 +102,19 @@ struct PluginArtifactStore: Sendable {
             if previous?.matches(index) != true {
                 try directory.writePrivate(JSONEncoder().encode(PluginIndexState(index)),
                                            to: paths.pluginIndexStateFile.lastPathComponent)
+                try directory.writePrivate(data, to: paths.pluginIndexFile.lastPathComponent)
+            } else if (try? directory.openRegular(paths.pluginIndexFile.lastPathComponent, mode: 0o600)) == nil {
+                try directory.writePrivate(data, to: paths.pluginIndexFile.lastPathComponent)
             }
             return index
+        }
+    }
+
+    func prefetchIcons(for index: PluginIndex, iconStore: PluginIcon = .shared) async {
+        for entry in index.plugins {
+            guard !Task.isCancelled else { return }
+            guard let icon = entry.icon else { continue }
+            _ = await iconStore.prefetch(icon, category: .plugin, in: paths, https: https)
         }
     }
 
