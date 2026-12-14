@@ -56,13 +56,16 @@ public struct CCHPaths: Sendable, Equatable {
     public var guestBinDir: URL { root.appendingPathComponent("guest-bin", isDirectory: true) }
     public var appsDir: URL { root.appendingPathComponent("apps", isDirectory: true) }
     public var appSHA256Dir: URL { appsDir.appendingPathComponent("sha256", isDirectory: true) }
+    public var appIconsDir: URL { appsDir.appendingPathComponent("icons", isDirectory: true) }
     public var appPartDir: URL { appsDir.appendingPathComponent("part", isDirectory: true) }
     public var appIndexFile: URL { appsDir.appendingPathComponent("index.json") }
     public var appIndexStateFile: URL { appsDir.appendingPathComponent("index-state.json") }
     public var appLibraryFile: URL { appsDir.appendingPathComponent("library.json") }
     public var pluginsDir: URL { root.appendingPathComponent("plugins", isDirectory: true) }
     public var pluginSHA256Dir: URL { pluginsDir.appendingPathComponent("sha256", isDirectory: true) }
+    public var pluginIconsDir: URL { pluginsDir.appendingPathComponent("icons", isDirectory: true) }
     public var pluginPartDir: URL { pluginsDir.appendingPathComponent("part", isDirectory: true) }
+    public var pluginIndexFile: URL { pluginsDir.appendingPathComponent("index.json") }
     public var pluginIndexStateFile: URL { pluginsDir.appendingPathComponent("index-state.json") }
     public var pluginLibraryFile: URL { pluginsDir.appendingPathComponent("library.json") }
     public var pluginLibraryLock: URL { pluginsDir.appendingPathComponent(".lock") }

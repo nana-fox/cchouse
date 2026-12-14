@@ -3,16 +3,20 @@ import Foundation
 
 struct PluginIndexState: Codable {
     let version: Int
+    let indexVersion: Int?
     let serial: UInt64
     let payloadSHA256: String
     let issuedAt: String
 
+    var effectiveIndexVersion: Int { indexVersion ?? 1 }
+
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case version, serial, payloadSHA256 = "payload_sha256", issuedAt = "issued_at"
+        case version, indexVersion = "index_version", serial, payloadSHA256 = "payload_sha256", issuedAt = "issued_at"
     }
 
     init(_ index: PluginIndex) {
         version = 1
+        indexVersion = index.version == 1 ? nil : index.version
         serial = index.serial
         payloadSHA256 = index.payloadSHA256
         issuedAt = index.issuedAt
@@ -21,14 +25,27 @@ struct PluginIndexState: Codable {
     init(from decoder: Decoder) throws {
         let fields = try PluginJSON.closed(decoder, keys: CodingKeys.self)
         version = try fields.decode(Int.self, forKey: .version)
+        indexVersion = try fields.decodeIfPresent(Int.self, forKey: .indexVersion)
         serial = try fields.decode(UInt64.self, forKey: .serial)
         payloadSHA256 = try fields.decode(String.self, forKey: .payloadSHA256)
         issuedAt = try fields.decode(String.self, forKey: .issuedAt)
-        guard version == 1, serial >= 1, PluginRules.validDigest(payloadSHA256), PluginIndex.date(issuedAt) != nil
+        guard version == 1, indexVersion.map({ $0 == 1 || $0 == 2 }) ?? true,
+              serial >= 1, PluginRules.validDigest(payloadSHA256), PluginIndex.date(issuedAt) != nil
         else { throw PluginStoreError.indexStateCorrupt }
     }
 
-    func matches(_ index: PluginIndex) -> Bool { serial == index.serial && payloadSHA256 == index.payloadSHA256 }
+    func matches(_ index: PluginIndex) -> Bool {
+        serial == index.serial && payloadSHA256 == index.payloadSHA256 && effectiveIndexVersion == index.version
+    }
+
+    func canAccept(_ index: PluginIndex) -> Bool {
+        if index.serial > serial { return true }
+        if index.serial < serial { return false }
+        if matches(index) { return true }
+        guard effectiveIndexVersion == 1, index.version == 2,
+              let previousIssued = PluginIndex.date(issuedAt) else { return false }
+        return index.issued >= previousIssued
+    }
 }
 
 struct PluginLibrary: Codable, Equatable, Sendable {

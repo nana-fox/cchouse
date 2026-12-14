@@ -37,6 +37,11 @@ final class ExtensionsCatalog: ObservableObject {
     init(model: AppModel) {
         self.model = model
         applications = DesktopExtensionsCatalog(model: model)
+        index = model.plugins.cachedIndex
+    }
+
+    func indexIcon(for id: String) -> IndexIconRef? {
+        index?.plugins.first(where: { $0.id == id })?.icon ?? model.plugins.indexIcon(for: id)
     }
 
     private var artifacts: PluginArtifactStore { PluginArtifactStore(paths: model.store.paths) }
@@ -64,6 +69,7 @@ final class ExtensionsCatalog: ObservableObject {
             switch result {
             case .success(let index):
                 self.index = index
+                self.model.plugins.didAcceptIndex(index)
                 let appVersion = Self.appVersion
                 self.listing = .loaded(index.plugins.map {
                     .init(id: $0.id, name: $0.name, version: $0.version, description: $0.description,
@@ -369,7 +375,13 @@ struct ExtensionsSheet: View {
             ForEach(spec.rows, id: \.id) { row in
                 if header || row.id != spec.rows.first?.id { CCGroupDivider() }
                 let artifact = application ? nil : model.store.pluginLibrary?.plugins.first { $0.id == row.id }
-                ExtensionsSheetRow(row: row, artifact: artifact,
+                let iconRef: IndexIconRef? = if application {
+                    applicationPreview == nil ? model.store.desktopCatalog.index?.apps.first(where: { $0.id == row.id })?.icon : nil
+                } else {
+                    preview == nil ? catalog.indexIcon(for: row.id) : nil
+                }
+                let indexIcon = PluginIcon.IndexIconSource(category: application ? .app : .plugin, ref: iconRef)
+                ExtensionsSheetRow(row: row, artifact: artifact, indexIcon: indexIcon,
                                    fallback: PluginIcon.fallback(for: row.name, application: application), install: {
                     if application { applications.install() } else { catalog.install(row.id) }
                 }, remove: {
@@ -388,6 +400,7 @@ private struct ExtensionsSheetRow: View {
     @EnvironmentObject private var model: AppModel
     var row: ExtensionsSheetSpec.Row
     var artifact: PluginLibrary.Entry?
+    var indexIcon: PluginIcon.IndexIconSource?
     var fallback: PluginIcon.Fallback
     var install: () -> Void
     var remove: () -> Void
@@ -396,7 +409,7 @@ private struct ExtensionsSheetRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             PluginIconView(name: row.name, artifact: artifact,
-                           paths: model.store.paths, size: 24, fallback: fallback)
+                           paths: model.store.paths, size: 24, fallback: fallback, indexIcon: indexIcon)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(row.name)

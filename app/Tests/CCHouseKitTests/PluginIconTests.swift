@@ -1,9 +1,11 @@
 import CCHCore
+import Combine
 import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 import XCTest
 @testable import CCHouseKit
@@ -28,6 +30,7 @@ final class PluginIconTests: XCTestCase {
             }
         }
         try FileManager.default.removeItem(at: root)
+        IconProtocol.set(nil)
     }
 
     func testLoadsBothThumbnailSizesAndReflectsUpdatedTree() async throws {
@@ -169,6 +172,221 @@ final class PluginIconTests: XCTestCase {
         XCTAssertEqual(desktopIcon.resolvedFallback, .symbol("macwindow"))
         let serviceIcon = PluginIconView(name: "Hello HTTP", artifact: nil, paths: paths, size: 20)
         XCTAssertEqual(serviceIcon.resolvedFallback, .monogram("H"))
+    }
+
+    func testPrefetchValidatesCachesNotifiesAndReusesOnDiskCache() async throws {
+        let paths = CCHPaths(root: root)
+        let appPNG = try makePNG(width: 64, height: 64)
+        let appDigest = PluginTreeDigest.hex(SHA256.hash(data: appPNG))
+        let appRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(appDigest).png",
+                                  sha256: appDigest, size: Int64(appPNG.count))
+
+        let pluginPNG = try makePNG(width: 32, height: 32)
+        let pluginDigest = PluginTreeDigest.hex(SHA256.hash(data: pluginPNG))
+        let pluginRef = IndexIconRef(url: "https://cchouse.app/plugins/icons/\(pluginDigest).png",
+                                     sha256: pluginDigest, size: Int64(pluginPNG.count))
+
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        IconProtocol.set { request in
+            calls.withLock { $0 += 1 }
+            if request.url?.absoluteString == appRef.url { return .reply(200, [:], appPNG) }
+            if request.url?.absoluteString == pluginRef.url { return .reply(200, [:], pluginPNG) }
+            return .reply(404, [:], Data())
+        }
+
+        let events = OSAllocatedUnfairLock(initialState: [PluginIcon.IndexIconSource]())
+        let cancellable = await MainActor.run {
+            PluginIcon.didCacheIcon.sink { source in
+                events.withLock { $0.append(source) }
+            }
+        }
+        defer { cancellable.cancel() }
+
+        let https = PluginHTTPS(testProtocol: IconProtocol.self)
+        let appOK = await icons.prefetch(appRef, category: .app, in: paths, https: https)
+        let pluginOK = await icons.prefetch(pluginRef, category: .plugin, in: paths, https: https)
+        XCTAssertTrue(appOK)
+        XCTAssertTrue(pluginOK)
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+
+        // Cached files exist with 0o600 permissions inside Layout 3 icons directories.
+        let appFile = paths.appIconsDir.appendingPathComponent("\(appDigest).png")
+        let pluginFile = paths.pluginIconsDir.appendingPathComponent("\(pluginDigest).png")
+        XCTAssertEqual(try Data(contentsOf: appFile), appPNG)
+        XCTAssertEqual(try Data(contentsOf: pluginFile), pluginPNG)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: appFile.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: pluginFile.path)[.posixPermissions] as? Int, 0o600)
+
+        // Second prefetch hits on-disk verified cache with zero network requests.
+        let cachedApp = await icons.prefetch(appRef, category: .app, in: paths, https: https)
+        let cachedPlugin = await icons.prefetch(pluginRef, category: .plugin, in: paths, https: https)
+        XCTAssertTrue(cachedApp)
+        XCTAssertTrue(cachedPlugin)
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+
+        let received = events.withLock { $0 }
+        XCTAssertTrue(received.contains(.init(category: .app, sha256: appDigest)))
+        XCTAssertTrue(received.contains(.init(category: .plugin, sha256: pluginDigest)))
+
+        // Both thumbnail sizes load cleanly from the verified local icon cache.
+        let appSheet = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .app, sha256: appDigest), size: .sheet))
+        let appCard = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .app, sha256: appDigest), size: .card))
+        XCTAssertEqual(appSheet?.width, 48)
+        XCTAssertEqual(appCard?.width, 40)
+        let pluginSheet = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .plugin, sha256: pluginDigest), size: .sheet))
+        XCTAssertEqual(pluginSheet?.width, 32)
+    }
+
+    func testPrefetchRejectsRedirectsWrongDigestNonPNGAndBadDimensions() async throws {
+        let paths = CCHPaths(root: root)
+        let https = PluginHTTPS(testProtocol: IconProtocol.self)
+        let validPNG = try makePNG(width: 64, height: 64)
+        let validDigest = PluginTreeDigest.hex(SHA256.hash(data: validPNG))
+        let validRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(validDigest).png",
+                                    sha256: validDigest, size: Int64(validPNG.count))
+
+        // 1. Redirect rejected.
+        IconProtocol.set { _ in
+            .redirect(302, "https://cchouse.app/apps/icons/other.png")
+        }
+        let redirectOK = await icons.prefetch(validRef, category: .app, in: paths, https: https)
+        XCTAssertFalse(redirectOK)
+
+        // 2. Wrong digest (different PNG returned) rejected.
+        let otherPNG = try makePNG(width: 32, height: 32)
+        IconProtocol.set { _ in .reply(200, [:], otherPNG) }
+        let wrongDigestOK = await icons.prefetch(validRef, category: .app, in: paths, https: https)
+        XCTAssertFalse(wrongDigestOK)
+
+        // 3. Oversized Content-Length rejected.
+        IconProtocol.set { _ in .reply(200, ["Content-Length": "65537"], validPNG) }
+        let oversizedOK = await icons.prefetch(validRef, category: .app, in: paths, https: https)
+        XCTAssertFalse(oversizedOK)
+
+        // 4. Non-PNG bytes with matching SHA-256 rejected.
+        let fakeBytes = Data("not-a-png-file-at-all".utf8)
+        let fakeDigest = PluginTreeDigest.hex(SHA256.hash(data: fakeBytes))
+        let fakeRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(fakeDigest).png",
+                                   sha256: fakeDigest, size: Int64(fakeBytes.count))
+        IconProtocol.set { _ in .reply(200, [:], fakeBytes) }
+        let nonPNGOK = await icons.prefetch(fakeRef, category: .app, in: paths, https: https)
+        XCTAssertFalse(nonPNGOK)
+
+        // 5. Non-square PNG with matching SHA-256 rejected.
+        let rectPNG = try makePNG(width: 64, height: 32)
+        let rectDigest = PluginTreeDigest.hex(SHA256.hash(data: rectPNG))
+        let rectRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(rectDigest).png",
+                                   sha256: rectDigest, size: Int64(rectPNG.count))
+        IconProtocol.set { _ in .reply(200, [:], rectPNG) }
+        let rectOK = await icons.prefetch(rectRef, category: .app, in: paths, https: https)
+        XCTAssertFalse(rectOK)
+
+        // 6. Over-512px PNG with matching SHA-256 rejected.
+        let hugePNG = try makePNG(width: 513, height: 513)
+        let hugeDigest = PluginTreeDigest.hex(SHA256.hash(data: hugePNG))
+        let hugeRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(hugeDigest).png",
+                                   sha256: hugeDigest, size: Int64(hugePNG.count))
+        IconProtocol.set { _ in .reply(200, [:], hugePNG) }
+        let hugeOK = await icons.prefetch(hugeRef, category: .app, in: paths, https: https)
+        XCTAssertFalse(hugeOK)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.appIconsDir.path))
+    }
+
+    func testCachedIndexIconRejectsSymlinkWrongModeAndTamperedDigest() async throws {
+        let paths = CCHPaths(root: root)
+        let png = try makePNG(width: 32, height: 32)
+        let digest = PluginTreeDigest.hex(SHA256.hash(data: png))
+        try FileManager.default.createDirectory(at: paths.appIconsDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.appsDir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.appIconsDir.path)
+
+        let iconFile = paths.appIconsDir.appendingPathComponent("\(digest).png")
+        let req = PluginIcon.Request(paths: paths, indexIcon: .init(category: .app, sha256: digest), size: .sheet)
+
+        // Wrong mode (0o644) rejected.
+        try png.write(to: iconFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: iconFile.path)
+        let wrongModeImg = await icons.image(for: req)
+        XCTAssertNil(wrongModeImg)
+
+        // Tampered bytes (valid PNG with different SHA-256) rejected even with mode 0o600.
+        let otherPNG = try makePNG(width: 16, height: 16)
+        try otherPNG.write(to: iconFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: iconFile.path)
+        let tamperedImg = await icons.image(for: req)
+        XCTAssertNil(tamperedImg)
+
+        // Symlinked file rejected.
+        let target = root.appendingPathComponent("outside.png")
+        try png.write(to: target)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        try FileManager.default.removeItem(at: iconFile)
+        try FileManager.default.createSymbolicLink(at: iconFile, withDestinationURL: target)
+        let symlinkImg = await icons.image(for: req)
+        XCTAssertNil(symlinkImg)
+    }
+
+    func testIconPriorityArtifactOverCachedIndexOverFallback() async throws {
+        let paths = CCHPaths(root: root)
+        let directory = try makeArtifact(in: paths, sha256: archiveSHA256)
+
+        // Cache a 32x32 index icon under plugins/icons/<digest>.png.
+        let indexPNG = try makePNG(width: 32, height: 32)
+        let indexDigest = PluginTreeDigest.hex(SHA256.hash(data: indexPNG))
+        try FileManager.default.createDirectory(at: paths.pluginIconsDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.pluginIconsDir.path)
+        let cachedFile = paths.pluginIconsDir.appendingPathComponent("\(indexDigest).png")
+        try indexPNG.write(to: cachedFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cachedFile.path)
+
+        let indexSource = PluginIcon.IndexIconSource(category: .plugin, sha256: indexDigest)
+        let artifactSource = PluginIcon.ArtifactSource(sha256: archiveSHA256, treeSHA256: treeSHA256)
+
+        // 1. Installed plugin WITHOUT artifact icon.png -> falls back to verified cached index-v2 icon (32x32).
+        let fromIndex = await icons.image(for: .init(paths: paths, artifact: artifactSource, indexIcon: indexSource, size: .sheet))
+        XCTAssertEqual(fromIndex?.width, 32)
+
+        // 2. Installed plugin WITH artifact icon.png (16x16) -> prefers artifact icon.png over index-v2 icon!
+        try writeIcon(makePNG(width: 16, height: 16), in: directory)
+        let fromArtifact = await icons.image(for: .init(paths: paths, artifact: artifactSource, indexIcon: indexSource, size: .sheet))
+        XCTAssertEqual(fromArtifact?.width, 16)
+
+        // 3. Uninstalled plugin (artifact: nil) -> uses verified cached index-v2 icon (32x32).
+        let uninstalled = await icons.image(for: .init(paths: paths, artifact: nil, indexIcon: indexSource, size: .sheet))
+        XCTAssertEqual(uninstalled?.width, 32)
+    }
+
+    private final class IconProtocol: URLProtocol, @unchecked Sendable {
+        enum Response: Sendable {
+            case reply(Int, [String: String], Data)
+            case redirect(Int, String)
+        }
+        private static let handler = OSAllocatedUnfairLock<(@Sendable (URLRequest) -> Response)?>(initialState: nil)
+        static func set(_ block: (@Sendable (URLRequest) -> Response)?) { handler.withLock { $0 = block } }
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            guard let block = Self.handler.withLock({ $0 }), let url = request.url else {
+                client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+                return
+            }
+            switch block(request) {
+            case let .reply(status, extra, data):
+                var headers = extra
+                if headers["Content-Length"] == nil { headers["Content-Length"] = "\(data.count)" }
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+                client?.urlProtocolDidFinishLoading(self)
+            case let .redirect(status, location):
+                let target = URL(string: location, relativeTo: url)!.absoluteURL
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                               headerFields: ["Location": location])!
+                client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+            }
+        }
     }
 
     private func request(_ paths: CCHPaths, sha256: String? = nil, tree: String? = nil,

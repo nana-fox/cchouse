@@ -29,6 +29,7 @@ final class DesktopAppCatalog: ObservableObject {
     private(set) var startupSweep: Task<Void, Never>?
     private(set) var backgroundRefreshTask: Task<Void, Never>?
     private(set) var orphanReclamationTask: Task<Set<String>, Never>?
+    private(set) var iconPrefetchTask: Task<Void, Never>?
     private var refreshTask: Task<DesktopAppIndex, Error>?
     private var accounts = NSHashTable<AccountRuntime>.weakObjects()
     private var accountConfigSinks: [ObjectIdentifier: AnyCancellable] = [:]
@@ -113,6 +114,22 @@ final class DesktopAppCatalog: ObservableObject {
         revocations = try? artifacts.readRevocations()
         if let revocations { lastVerifiedRevocations = revocations }
         library = try? artifacts.library()
+        prefetchIcons(for: index)
+    }
+
+    private func prefetchIcons(for index: DesktopAppIndex?) {
+        guard allowsBackgroundAutoRefresh, let index else { return }
+        let refs = index.apps.compactMap(\.icon)
+        guard !refs.isEmpty else { return }
+        let paths = artifacts.paths
+        let https = artifacts.https
+        iconPrefetchTask?.cancel()
+        iconPrefetchTask = Task.detached(priority: .utility) {
+            for ref in refs {
+                guard !Task.isCancelled else { return }
+                _ = await PluginIcon.shared.prefetch(ref, category: .app, in: paths, https: https)
+            }
+        }
     }
 
     #if DEBUG
@@ -134,7 +151,9 @@ final class DesktopAppCatalog: ObservableObject {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         let artifacts = self.artifacts
         lastBackgroundRefreshAttempt = .now
-        let network = Task.detached(priority: .userInitiated) { try await artifacts.fetchIndex(deadline: deadline) }
+        let network = Task.detached(priority: .userInitiated) {
+            try await artifacts.fetchPreferredIndex(deadline: deadline)
+        }
         let work = Task { @MainActor in
             defer {
                 refreshTask = nil
@@ -331,5 +350,34 @@ final class DesktopAppCatalog: ObservableObject {
 
     private func notifyAccounts() {
         for runtime in accounts.allObjects { runtime.desktopApps.catalogChanged() }
+    }
+}
+
+extension DesktopArtifactStore {
+    /// Fetches signed index v2 first, transparently falling back to signed v1 when v2 is unavailable.
+    func fetchPreferredIndex(deadline: ContinuousClock.Instant) async throws -> DesktopAppIndex {
+        do {
+            let data = try await https.desktop(url: DesktopAppIndex.officialV2URL,
+                                               limit: DesktopAppIndex.maxBytes,
+                                               deadline: deadline)
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+            return try accept(data)
+        } catch let error as DesktopAppError where error == .rollback || error == .corruptState || error == .expired {
+            throw error
+        } catch is DownloadTimeout {
+            throw DownloadTimeout()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+            let data = try await https.desktop(url: DesktopAppIndex.officialURL,
+                                               limit: DesktopAppIndex.maxBytes,
+                                               deadline: deadline)
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+            return try accept(data)
+        }
     }
 }

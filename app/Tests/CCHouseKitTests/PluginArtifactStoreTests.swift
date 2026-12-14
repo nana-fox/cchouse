@@ -317,6 +317,7 @@ final class PluginArtifactStoreTests: XCTestCase {
             XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
             XCTAssertFalse(request.httpShouldHandleCookies)
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
             if request.url == PluginIndex.officialURL { return .init(body: envelope) }
             XCTAssertEqual(request.url?.absoluteString, Self.archiveURL)
             if request.value(forHTTPHeaderField: "Range") == nil {
@@ -784,10 +785,11 @@ final class PluginArtifactStoreTests: XCTestCase {
             .init(status: 206, body: envelope),
             .init(headers: ["Content-Encoding": "gzip"], body: envelope),
         ]
+        let allowedIndexURLs = [PluginIndex.officialV2URL, PluginIndex.officialURL]
         for reply in replies {
             FixtureProtocol.handle = { request in
-                XCTAssertEqual(request.url, PluginIndex.officialURL)
-                return request.url == PluginIndex.officialURL ? reply : .init(status: 500, body: Data())
+                XCTAssertTrue(request.url.map(allowedIndexURLs.contains) == true)
+                return request.url.map(allowedIndexURLs.contains) == true ? reply : .init(status: 500, body: Data())
             }
             await assertFailure(.invalidDownload) { _ = try await store.fetchOfficialIndex() }
             XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginIndexStateFile.path))

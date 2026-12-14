@@ -268,7 +268,8 @@ private struct DesktopExtensionRow: View {
 
     var body: some View {
         HStack(alignment: spec.note == nil ? .center : .top, spacing: 10) {
-            PluginIconView(name: name, artifact: nil, paths: rt.paths, size: 20, fallback: .desktopApp)
+            PluginIconView(name: name, artifact: nil, paths: rt.paths, size: 20, fallback: .desktopApp,
+                           indexIcon: .init(category: .app, ref: model.store.desktopCatalog.index?.apps.first(where: { $0.id == DesktopAppRules.appID })?.icon))
             let stacked = wrap || spec.note != nil
             let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: spec.note == nil ? 6 : 4))
                                  : AnyLayout(HStackLayout(spacing: 12))
@@ -375,7 +376,8 @@ private struct ExtensionRow: View {
                               : AnyLayout(HStackLayout(spacing: 10))
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20)
+                PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20,
+                               indexIcon: entry.flatMap { .init(category: .plugin, ref: model.plugins.indexIcon(for: $0.id)) })
                 textLayout {
                     Text(name)
                         .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
