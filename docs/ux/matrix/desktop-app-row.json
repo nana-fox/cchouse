@@ -47,6 +47,24 @@
     }
   },
   {
+    "id" : "installing-system-upgrade",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在更新系统组件…"
+    }
+  },
+  {
+    "id" : "installing-downloading",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在下载 45%"
+    }
+  },
+  {
     "id" : "upgrading",
     "spec" : {
       "exit" : "hidden",
@@ -231,6 +249,7 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "关机",
       "text" : "运行环境更新中，关闭所有账号后自动完成"
     }
   },
@@ -240,6 +259,7 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "启动",
       "text" : "启动账号后自动更新，之后可安装"
     }
   },
@@ -257,8 +277,23 @@
     "id" : "legacy-upgrade-modified",
     "spec" : {
       "exit" : "hidden",
+      "note" : "可在终端恢复被修改的系统文件后重试，或继续使用浏览器。",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "重试",
+      "secondaryRemedy" : "使用浏览器",
+      "text" : "账号内系统文件被改过，已跳过自动更新"
+    }
+  },
+  {
+    "id" : "legacy-upgrade-modified-paths",
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "检测到变更：\/home\/claude\/.bash_profile。恢复默认文件后可重试，或继续使用浏览器。",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "重试",
+      "secondaryRemedy" : "使用浏览器",
       "text" : "账号内系统文件被改过，已跳过自动更新"
     }
   },
@@ -267,7 +302,9 @@
     "spec" : {
       "exit" : "hidden",
       "open" : "disabled",
-      "red" : false,
+      "red" : true,
+      "remedy" : "重试",
+      "secondaryRemedy" : "查看日志",
       "text" : "自动更新未完成，暂无法安装"
     }
   },
@@ -437,7 +474,7 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "remedy" : "扩展管理…",
+      "remedy" : "重新检查",
       "text" : "应用列表已过期"
     }
   },
@@ -447,8 +484,45 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "remedy" : "扩展管理…",
+      "remedy" : "重新检查",
       "text" : "暂时无法验证应用列表"
+    }
+  },
+  {
+    "id" : "unsupported-recheck",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "重新检查",
+      "text" : "暂无兼容版本"
+    }
+  },
+  {
+    "id" : "rechecking-catalog",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在检查版本…"
+    }
+  },
+  {
+    "id" : "one-click-upgrade-stopped",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "firstInstall",
+      "red" : false,
+      "text" : "更新系统后安装"
+    }
+  },
+  {
+    "id" : "one-click-upgrade-running",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "firstInstall",
+      "red" : false,
+      "text" : "重启更新后安装"
     }
   },
   {

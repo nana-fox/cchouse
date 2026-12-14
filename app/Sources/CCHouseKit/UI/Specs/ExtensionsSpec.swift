@@ -268,19 +268,33 @@ struct PluginRowSpec: Encodable, Equatable {
         var runtimeAvailability: PluginRuntimeAvailability = .unavailable
         var hasRestoreRecord = false
         var otherActiveAccount: String? = nil
+        var canAutoUpgrade = false
     }
 
     static let gateFallback = "账号操作进行中"
 
     struct HostCheckbox: Encodable, Equatable {
         static let title = "接入本机 Claude Code"
+        static let partialGuidance = "请在本机 Claude Code 设置中核对并修正连接地址和令牌。"
         static let interruptedUseGuidance = "上次接入中断，无法确定账号。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
+
+        struct InlineGuidance: Encodable, Equatable {
+            enum Action: String, Encodable {
+                case openSettings = "打开设置文件"
+                case copyCommand = "复制命令"
+            }
+
+            let text: String
+            let action: Action
+            var actionTitle: String { action.rawValue }
+        }
 
         let isOn: Bool
         var disabledReason: String? = nil
         var otherAccountLabel: String? = nil
         var status: String? = nil
         var recovery: Recovery? = nil
+        var guidance: InlineGuidance? = nil
 
         enum Recovery: String, Encodable {
             case disconnect = "断开接入"
@@ -311,7 +325,7 @@ struct PluginRowSpec: Encodable, Equatable {
 
     /// 1…20, the contract row this state hit.
     let row: Int
-    enum Remedy: String, Encodable { case bind, restart, retry }
+    enum Remedy: String, Encodable { case bind, restart, upgrade, retry }
     let remedy: Remedy?
     let state: String
     let text: String
@@ -343,7 +357,15 @@ struct PluginRowSpec: Encodable, Equatable {
                 case .restorePending: f.hasRestoreRecord ? .restore : .guide
                 default: f.hasRestoreRecord ? .disconnect : .retry
                 }
-                checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery)
+                let guidance: HostCheckbox.InlineGuidance? = switch recovery {
+                case .check:
+                    .init(text: HostCheckbox.partialGuidance, action: .openSettings)
+                case .guide:
+                    .init(text: HostCheckbox.interruptedUseGuidance, action: .copyCommand)
+                case .disconnect, .restore, .retry:
+                    nil
+                }
+                checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery, guidance: guidance)
             } else if !f.hostEligible || !on {
                 checkbox = nil
             } else if !enabled {
@@ -373,6 +395,9 @@ struct PluginRowSpec: Encodable, Equatable {
         case .restartRequired: return row(10, "重启账号后可用", on: true, enabled: true, remedy: .restart)
         case .storeUnavailable: return row(11, "扩展存储异常", red: true, on: true, enabled: true)
         case .unsupported:
+            if f.canAutoUpgrade {
+                return row(13, "重启更新后可用", on: true, enabled: false, remedy: .upgrade)
+            }
             return row(13, "这个账号建得较早，暂时用不了扩展", on: true, enabled: false)
         case .paused: return row(14, AccountPhase.pausedDisconnected.label, on: true, enabled: true)
         case .portInUse: return row(16, "端口被占用", red: true, on: true, enabled: true)

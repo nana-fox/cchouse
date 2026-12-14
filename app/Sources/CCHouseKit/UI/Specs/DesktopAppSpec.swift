@@ -27,6 +27,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         var hasWindow = false
         var canExit = false
         var work: Work?
+        var progressText: String?
         var failure: Failure?
         var libraryUnreadable = false
         var diskMismatch = false
@@ -37,8 +38,11 @@ struct DesktopAppRowSpec: Equatable, Codable {
         var memoryRequired = false
         var network: String?
         var environment: String?
+        var upgradeModifiedPaths: [String] = []
         var waiting: String?
+        var recheckingCatalog = false
         var authorization: String?
+        var upgradeInstall = false
         var update = false
         var stopped = false
         var reinstall = false
@@ -46,22 +50,31 @@ struct DesktopAppRowSpec: Equatable, Codable {
 
     enum Remedy: Equatable, Codable {
         case bind
+        case start
         case restart
         case shutdown
         case exportBackup
         case checkUpdate
         case reload
         case retryBase
+        case recheckCatalog
+        case retryUpgrade
+        case openBrowser
+        case revealUpgradeLog
         case catalog
 
         var title: String {
             switch self {
             case .bind: "绑定网络"
+            case .start: "启动"
             case .restart: "重启"
             case .shutdown: "关机"
             case .exportBackup: "导出备份…"
             case .checkUpdate: "检查更新"
-            case .reload, .retryBase: "重试"
+            case .reload, .retryBase, .retryUpgrade: "重试"
+            case .recheckCatalog: "重新检查"
+            case .openBrowser: "使用浏览器"
+            case .revealUpgradeLog: "查看日志"
             case .catalog: "扩展管理…"
             }
         }
@@ -76,11 +89,15 @@ struct DesktopAppRowSpec: Equatable, Codable {
             let value = try container.decode(String.self)
             switch value {
             case "绑定网络": self = .bind
+            case "启动": self = .start
             case "重启": self = .restart
             case "关机": self = .shutdown
             case "导出备份…": self = .exportBackup
             case "检查更新": self = .checkUpdate
             case "重试": self = .reload
+            case "重新检查": self = .recheckCatalog
+            case "使用浏览器": self = .openBrowser
+            case "查看日志": self = .revealUpgradeLog
             case "扩展管理…": self = .catalog
             default:
                 throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown Remedy: \(value)")
@@ -89,6 +106,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
     }
 
     let remedy: Remedy?
+    let secondaryRemedy: Remedy?
     let text: String
     let note: String?
     let open: Open
@@ -101,16 +119,16 @@ struct DesktopAppRowSpec: Equatable, Codable {
             else if f.knownActive { f.canExit ? .available : .disabled }
             else { .hidden }
         func row(_ text: String, _ open: Open = .disabled, red: Bool = false, help: String? = nil,
-                 note: String? = nil, remedy: Remedy? = nil) -> Self {
-            .init(remedy: remedy, text: text, note: note, open: open, exit: exit, red: red, help: help)
+                 note: String? = nil, remedy: Remedy? = nil, secondaryRemedy: Remedy? = nil) -> Self {
+            .init(remedy: remedy, secondaryRemedy: secondaryRemedy, text: text, note: note, open: open, exit: exit, red: red, help: help)
         }
         if f.reconnect, f.operation == nil, !f.diskMismatch { return row("无法连接到应用", .reconnect, red: true) }
         if f.removing { return row("正在移除…") }
         if f.work == .exiting { return row("正在退出…") }
         if f.failure == .stopUnverified { return row("无法确认已退出", red: true, help: "确认连接后重试，或关机。") }
         if f.failure == .exit { return row("退出失败", red: true, help: "可重试退出，或关机。") }
-        if f.work == .installing { return row("正在安装…", .progress) }
-        if f.work == .upgrading { return row("正在更新…", .progress) }
+        if f.work == .installing { return row(f.progressText ?? "正在安装…", .progress) }
+        if f.work == .upgrading { return row(f.progressText ?? "正在更新…", .progress) }
         if f.diskMismatch, f.operation == nil {
             return row(DesktopAppUX.diskMismatch, red: true, note: DesktopAppUX.diskMismatchScope,
                        remedy: f.stopped ? .exportBackup : .shutdown)
@@ -127,38 +145,33 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.memoryRequired { return row("账号内存不足") }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }
         if let environment = f.environment {
-            let baseError = DesktopAppUX.isBaseUpdateError(environment)
-            let remedy: Remedy? = switch environment {
-            case DesktopAppUX.legacy, DesktopAppUX.baseUpdating, DesktopAppUX.autoUpgradeStopped,
-                 DesktopAppUX.upgradeSkippedModified, DesktopAppUX.upgradeSkippedFailed:
-                nil
-            case _ where baseError:
-                .retryBase
-            default:
-                .restart
-            }
-            return row(environment, red: baseError, remedy: remedy)
+            return deriveLegacyOrEnvironment(environment, facts: f, row: row)
         }
+        if f.recheckingCatalog { return row("正在检查版本…", .progress) }
         if let waiting = f.waiting { return row(waiting) }
         if case .space(let space) = f.failure {
             let presentation = DesktopAppUX.spacePresentation(space)
             return row(presentation.text, f.installed ? .current : .disabled, red: true, note: presentation.note)
         }
-        if f.work == .opening { return row("正在打开…", .progress) }
+        if f.work == .opening { return row(f.progressText ?? "正在打开…", .progress) }
         if f.failure == .install { return row("安装失败", f.authorization == nil ? .firstInstall : .disabled, red: true) }
         if f.failure == .upgrade { return row("更新失败", f.update && !f.knownActive ? .chooseUpdate : .disabled, red: true) }
         if f.failure == .open { return row("打开失败", f.installed ? .current : .disabled, red: true) }
         if let authorization = f.authorization {
             if f.installed { return row(authorization, .current) }
-            let baseError = DesktopAppUX.isBaseUpdateError(authorization)
+            if DesktopAppUX.isLegacyOrUpgradeStatus(authorization) {
+                return deriveLegacyOrEnvironment(authorization, facts: f, row: row)
+            }
             let remedy: Remedy? = switch authorization {
             case ExtensionsSheetSpec.updateRequired: .checkUpdate
-            case "应用列表已过期", "暂时无法验证应用列表": .catalog
-            case DesktopAppUX.autoUpgradeRunning: .restart
-            case _ where baseError: .retryBase
+            case "应用列表已过期", "暂时无法验证应用列表": .recheckCatalog
+            case DesktopAppUX.unsupported: .recheckCatalog
             default: nil
             }
-            return row(authorization, red: baseError, remedy: remedy)
+            return row(authorization, remedy: remedy)
+        }
+        if f.upgradeInstall {
+            return row(f.stopped ? DesktopAppUX.upgradeInstallStopped : DesktopAppUX.upgradeInstallRunning, .firstInstall)
         }
         if f.knownActive {
             let status = f.hasWindow ? "运行中" : "后台运行中"
@@ -168,6 +181,35 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.stopped { return row("账号已关机", f.installed ? .current : .firstInstall) }
         if f.installed { return row("未运行", .current) }
         return row(f.reinstall ? "打开时重新安装" : "打开时安装", .firstInstall)
+    }
+
+    private static func deriveLegacyOrEnvironment(
+        _ status: String,
+        facts f: Facts,
+        row: (String, Open, Bool, String?, String?, Remedy?, Remedy?) -> Self
+    ) -> Self {
+        let baseError = DesktopAppUX.isBaseUpdateError(status)
+        if baseError {
+            return row(status, .disabled, true, nil, nil, .retryBase, nil)
+        }
+        switch status {
+        case DesktopAppUX.legacy:
+            return row(status, .disabled, false, nil, nil, nil, nil)
+        case DesktopAppUX.baseUpdating:
+            return row(status, .disabled, false, nil, nil, f.stopped ? nil : .shutdown, nil)
+        case DesktopAppUX.autoUpgradeStopped:
+            return row(status, .disabled, false, nil, nil, .start, nil)
+        case DesktopAppUX.autoUpgradeRunning:
+            return row(status, .disabled, false, nil, nil, .restart, nil)
+        case DesktopAppUX.upgradeSkippedModified:
+            return row(status, .disabled, false, nil,
+                       DesktopAppUX.upgradeSkippedModifiedNote(paths: f.upgradeModifiedPaths),
+                       .retryUpgrade, .openBrowser)
+        case DesktopAppUX.upgradeSkippedFailed:
+            return row(status, .disabled, true, nil, nil, .retryUpgrade, .revealUpgradeLog)
+        default:
+            return row(status, .disabled, false, nil, nil, .restart, nil)
+        }
     }
 }
 
@@ -187,8 +229,18 @@ enum DesktopAppUX {
     static func isBaseUpdateError(_ text: String) -> Bool {
         text == baseUpdateFailed || text.hasPrefix(baseUpdateInsufficientSpacePrefix)
     }
+
+    static func isLegacyOrUpgradeStatus(_ text: String) -> Bool {
+        isBaseUpdateError(text) || [
+            legacy, baseUpdating, autoUpgradeStopped, autoUpgradeRunning,
+            upgradeSkippedModified, upgradeSkippedFailed
+        ].contains(text)
+    }
+
     static let autoUpgradeStopped = "启动账号后自动更新，之后可安装"
     static let autoUpgradeRunning = "重启账号后可安装"
+    static let upgradeInstallStopped = "更新系统后安装"
+    static let upgradeInstallRunning = "重启更新后安装"
     static let upgradeSkippedModified = "账号内系统文件被改过，已跳过自动更新"
     static let upgradeSkippedFailed = "自动更新未完成，暂无法安装"
     static let unsupported = "暂无兼容版本"
@@ -199,6 +251,26 @@ enum DesktopAppUX {
     static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
     static let permissionNote = "应用可访问此账号环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
     static let restartForMemoryNote = "需要重启此账号以增加内存，请先保存工作。"
+
+    static func restartNote(account: String) -> String {
+        "需要重启 \(account)（约 1 分钟），请先保存工作。"
+    }
+
+    static let stoppedUpgradeNote = "首次安装会先更新系统组件（约 1 分钟）。"
+
+    static func upgradeSkippedModifiedNote(paths: [String]) -> String {
+        if paths.isEmpty {
+            return "可在终端恢复被修改的系统文件后重试，或继续使用浏览器。"
+        }
+        return "检测到变更：\(paths.joined(separator: "、"))。恢复默认文件后可重试，或继续使用浏览器。"
+    }
+
+    static func downloadProgressText(_ progress: DesktopArtifactStore.DownloadProgress) -> String {
+        guard progress.totalBytes > 0 else { return "正在下载…" }
+        let clamped = min(progress.receivedBytes, progress.totalBytes)
+        let pct = Int((Double(clamped) * 100.0 / Double(progress.totalBytes)).rounded())
+        return "正在下载 \(min(max(pct, 0), 100))%"
+    }
 
     static func diskMismatchExportNote(includesNodeSecret: Bool) -> String {
         if includesNodeSecret {

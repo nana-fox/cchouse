@@ -963,7 +963,7 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertNil(stoppedRow.spec.remedy)
             XCTAssertEqual(stoppedRow.spec.open, .disabled)
 
-            // Actively downloading in background: stopped and running (light & heavy) must all show N2 copy.
+            // Actively downloading in background: stopped does not show a no-op 重试 button; running gets shutdown.
             f.model.baseSetup.startBackgroundIfNeeded()
             XCTAssertEqual(f.model.baseSetup.backgroundPhase, .downloading)
             XCTAssertEqual(f.model.desktopRow(for: f.runtime)?.spec.text, "运行环境更新中，关闭所有账号后自动完成")
@@ -972,7 +972,7 @@ final class AccountUpgradeTests: XCTestCase {
             self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
             let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
             XCTAssertEqual(runningRow.spec.text, "运行环境更新中，关闭所有账号后自动完成")
-            XCTAssertNil(runningRow.spec.remedy)
+            XCTAssertEqual(runningRow.spec.remedy, .shutdown)
             XCTAssertEqual(runningRow.spec.open, .disabled)
         }
     }
@@ -981,9 +981,9 @@ final class AccountUpgradeTests: XCTestCase {
     func testOverviewRowState2StoppedAutoUpgradeable() async throws {
         try await withOverviewRowFixture { f in
             let row = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(row.spec.text, "启动账号后自动更新，之后可安装")
+            XCTAssertEqual(row.spec.text, DesktopAppUX.upgradeInstallStopped)
             XCTAssertNil(row.spec.remedy)
-            XCTAssertEqual(row.spec.open, .disabled)
+            XCTAssertEqual(row.spec.open, .firstInstall)
             XCTAssertFalse(row.spec.red)
         }
     }
@@ -993,16 +993,17 @@ final class AccountUpgradeTests: XCTestCase {
         try await withOverviewRowFixture { f in
             self.simulateRunning(f.runtime, cpus: 2, memoryMiB: 3072)
             let lightRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(lightRow.spec.text, "重启账号后可安装")
-            XCTAssertEqual(lightRow.spec.remedy, .restart)
-            XCTAssertEqual(lightRow.spec.open, .disabled)
+            XCTAssertEqual(lightRow.spec.text, DesktopAppUX.upgradeInstallRunning)
+            XCTAssertNil(lightRow.spec.remedy)
+            XCTAssertEqual(lightRow.spec.open, .firstInstall)
             XCTAssertFalse(lightRow.spec.red)
 
-            // Heavy-configured running legacy account must not get shadowed by generic "重启账号后可用".
+            // Heavy-configured running legacy account also gets one-click upgrade+install, not dead-end or generic restart.
             self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
             let heavyRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(heavyRow.spec.text, "重启账号后可安装")
-            XCTAssertEqual(heavyRow.spec.remedy, .restart)
+            XCTAssertEqual(heavyRow.spec.text, DesktopAppUX.upgradeInstallRunning)
+            XCTAssertNil(heavyRow.spec.remedy)
+            XCTAssertEqual(heavyRow.spec.open, .firstInstall)
         }
     }
 
@@ -1010,23 +1011,29 @@ final class AccountUpgradeTests: XCTestCase {
     func testOverviewRowState4SkippedModified() async throws {
         try await withOverviewRowFixture { f in
             f.runtime.prepareUpgradePackages = { _ in true }
-            f.runtime.runUpgradeForTesting = { _ in
-                .init(sawCompletionMarker: false, scriptExitCode: 78, didShutDownCleanly: true)
+            f.runtime.runUpgradeForTesting = { step in
+                step("paths")
+                step("path-29")
+                return .init(sawCompletionMarker: false, scriptExitCode: 78, didShutDownCleanly: true)
             }
             let done = self.expectation(description: "exit 78 sets systemUpgradeSkip.modified")
             f.runtime.start { _ in done.fulfill() }
             await self.fulfillment(of: [done], timeout: 5)
             XCTAssertEqual(f.runtime.systemUpgradeSkip, .modified)
+            XCTAssertEqual(f.runtime.upgradeModifiedPaths, ["/home/claude/.bash_profile"])
 
             let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
             XCTAssertEqual(stoppedRow.spec.text, "账号内系统文件被改过，已跳过自动更新")
-            XCTAssertNil(stoppedRow.spec.remedy)
+            XCTAssertEqual(stoppedRow.spec.note, DesktopAppUX.upgradeSkippedModifiedNote(paths: ["/home/claude/.bash_profile"]))
+            XCTAssertEqual(stoppedRow.spec.remedy, .retryUpgrade)
+            XCTAssertEqual(stoppedRow.spec.secondaryRemedy, .openBrowser)
             XCTAssertEqual(stoppedRow.spec.open, .disabled)
 
             self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
             let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
             XCTAssertEqual(runningRow.spec.text, "账号内系统文件被改过，已跳过自动更新")
-            XCTAssertNil(runningRow.spec.remedy)
+            XCTAssertEqual(runningRow.spec.remedy, .retryUpgrade)
+            XCTAssertEqual(runningRow.spec.secondaryRemedy, .openBrowser)
         }
     }
 
@@ -1045,13 +1052,17 @@ final class AccountUpgradeTests: XCTestCase {
 
             let failedRow = try XCTUnwrap(failedFixture.model.desktopRow(for: failedFixture.runtime))
             XCTAssertEqual(failedRow.spec.text, "自动更新未完成，暂无法安装")
-            XCTAssertNil(failedRow.spec.remedy)
+            XCTAssertTrue(failedRow.spec.red)
+            XCTAssertEqual(failedRow.spec.remedy, .retryUpgrade)
+            XCTAssertEqual(failedRow.spec.secondaryRemedy, .revealUpgradeLog)
             XCTAssertEqual(failedRow.spec.open, .disabled)
 
             self.simulateRunning(failedFixture.runtime, cpus: 4, memoryMiB: 6144)
             let failedRunningRow = try XCTUnwrap(failedFixture.model.desktopRow(for: failedFixture.runtime))
             XCTAssertEqual(failedRunningRow.spec.text, "自动更新未完成，暂无法安装")
-            XCTAssertNil(failedRunningRow.spec.remedy)
+            XCTAssertTrue(failedRunningRow.spec.red)
+            XCTAssertEqual(failedRunningRow.spec.remedy, .retryUpgrade)
+            XCTAssertEqual(failedRunningRow.spec.secondaryRemedy, .revealUpgradeLog)
         }
 
         // 5b: truly un-upgradeable old account (very old baseVersion)
@@ -1153,16 +1164,18 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertEqual(f.runtime.upgradeManifest()?.diskID, f.manifest.diskID,
                            "upgradeManifest must not require installed base diskID to match bundled manifest")
 
-            // Stopped account shows autoUpgradeStopped rather than baseUpdating or legacy.
+            // Stopped account shows one-click upgrade+install rather than dead-end autoUpgradeStopped or baseUpdating.
             let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(stoppedRow.spec.text, DesktopAppUX.autoUpgradeStopped)
+            XCTAssertEqual(stoppedRow.spec.text, DesktopAppUX.upgradeInstallStopped)
+            XCTAssertEqual(stoppedRow.spec.open, .firstInstall)
             XCTAssertNil(stoppedRow.spec.remedy)
 
-            // Running account shows autoUpgradeRunning + .restart even before base updates.
+            // Running account shows one-click upgrade+install even before base updates.
             self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
             let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(runningRow.spec.text, DesktopAppUX.autoUpgradeRunning)
-            XCTAssertEqual(runningRow.spec.remedy, .restart)
+            XCTAssertEqual(runningRow.spec.text, DesktopAppUX.upgradeInstallRunning)
+            XCTAssertEqual(runningRow.spec.open, .firstInstall)
+            XCTAssertNil(runningRow.spec.remedy)
             f.runtime.teardown(error: nil)
 
             // Even if background base download fails, account upgrade succeeds independently!
@@ -1358,6 +1371,153 @@ final class AccountUpgradeTests: XCTestCase {
                 XCTAssertEqual(f.model.baseSetup.backgroundPhase, .waitingForIdle)
             }
         }
+    }
+
+    // MARK: - Issue #388: One-click Claude Desktop orchestration & dead-end elimination
+
+    @MainActor
+    func testOneClickDesktopInstallVisibleWithoutLocalCacheAndUpgradesInSingleDesktopBoot() async throws {
+        try await withOverviewRowFixture(downloader: ScriptedDownloader()) { f in
+            // Remove local cached bundle so library is empty while signed index is loaded.
+            let verified = try XCTUnwrap(f.model.store.desktopCatalog.index)
+            f.model.store.desktopCatalog.setIndexForTesting(verified, library: DesktopAppLibrary())
+            XCTAssertTrue(f.model.store.desktopCatalog.library?.entries.isEmpty == true)
+
+            // Running old 3GB/2CPU account still gets actionable one-click install row directly in Overview.
+            self.simulateRunning(f.runtime, cpus: 2, memoryMiB: 3072)
+            let row = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(row.spec.open, .firstInstall)
+            XCTAssertEqual(row.spec.text, DesktopAppUX.upgradeInstallRunning)
+
+            // Clicking install pops ONE consolidated confirmation merging restart warning + permission scope.
+            f.model.requestDesktopOpen(f.runtime)
+            guard case .desktopOpen(let prompt)? = f.model.dialog else {
+                return XCTFail("Expected single consolidated desktopOpen confirmation dialog")
+            }
+            XCTAssertTrue(prompt.needsRestart)
+            XCTAssertTrue(prompt.needsSystemUpgrade)
+            XCTAssertTrue(prompt.message.contains("需要重启 \(f.runtime.config.displayName)（约 1 分钟），请先保存工作。"))
+            XCTAssertTrue(prompt.message.contains(DesktopAppUX.permissionNote))
+            f.model.dialog = nil
+
+            var stopCount = 0
+            var upgradeRuns = 0
+            var bootPlans: [(VMResourcePlan, VMBootPurpose)] = []
+            var observedProgressWhileUpgrading: String?
+
+            f.runtime.onStopForTesting = { done in
+                stopCount += 1
+                done()
+            }
+            f.runtime.runUpgradeForTesting = { _ in
+                upgradeRuns += 1
+                observedProgressWhileUpgrading = await MainActor.run {
+                    f.model.desktopRow(for: f.runtime)?.spec.text
+                }
+                return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+            }
+            f.runtime.onStartVMForTesting = { plan, purpose, completion in
+                bootPlans.append((plan, purpose))
+                // Stop after proving the single post-upgrade boot requests 6 GB / 4 CPU (.desktopApp).
+                completion?(.failure(CancellationError()))
+                return true
+            }
+
+            f.model.acceptDesktopOpen(prompt, install: true)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while bootPlans.isEmpty, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            XCTAssertEqual(stopCount, 1, "Must stop the old running VM once")
+            XCTAssertEqual(upgradeRuns, 1, "Must run AccountUpgrade pre-boot in the same cycle")
+            XCTAssertEqual(bootPlans.count, 1, "Must boot exactly once after upgrade (zero double reboot)")
+            XCTAssertEqual(bootPlans.first?.0, VMResourcePlan(cpus: 4, memoryMiB: 6144))
+            XCTAssertEqual(bootPlans.first?.1, .desktopApp)
+            XCTAssertEqual(observedProgressWhileUpgrading, "正在更新系统组件…")
+            XCTAssertEqual(try f.model.store.load(self.id).effectiveBaseDiskID, f.manifest.diskID)
+            XCTAssertNil(f.model.dialog, "Must never pop a second confirmation dialog")
+        }
+    }
+
+    @MainActor
+    func testUnsupportedShowsRecheckAndRetryUpgradeClearsModifiedSkip() async throws {
+        let manifest = try bundledRuntimeManifest()
+        try await withOverviewRowFixture(
+            accountBaseVersion: "13.20261204.1",
+            accountBaseDiskSHA256: String(repeating: "d", count: 64),
+            accountBaseDiskID: nil,
+            accountEffectiveBaseDiskID: manifest.diskID,
+            revokeDesktopApp: true
+        ) { f in
+            let row = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(row.spec.text, DesktopAppUX.unsupported)
+            XCTAssertEqual(row.spec.remedy, .recheckCatalog)
+            XCTAssertEqual(row.spec.remedy?.title, "重新检查")
+        }
+
+        try await withOverviewRowFixture { f in
+            f.runtime.prepareUpgradePackages = { _ in true }
+            f.runtime.runUpgradeForTesting = { step in
+                step("path-28")
+                return .init(sawCompletionMarker: false, scriptExitCode: 78, didShutDownCleanly: true)
+            }
+            let done = self.expectation(description: "modified skip recorded")
+            f.runtime.start { _ in done.fulfill() }
+            await self.fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual(f.runtime.systemUpgradeSkip, .modified)
+            XCTAssertEqual(f.runtime.upgradeModifiedPaths, ["/home/claude/.config/openbox/autostart"])
+
+            // Clicking retry opens the consolidated confirmation WITHOUT clearing skip/paths yet (N2).
+            f.model.retryAccountUpgrade(for: f.runtime)
+            XCTAssertEqual(f.runtime.systemUpgradeSkip, .modified)
+            XCTAssertEqual(f.runtime.upgradeModifiedPaths, ["/home/claude/.config/openbox/autostart"])
+            guard case .desktopOpen(let retryPrompt)? = f.model.dialog else {
+                return XCTFail("Expected retryAccountUpgrade to enter consolidated install flow")
+            }
+            XCTAssertTrue(retryPrompt.needsSystemUpgrade)
+            XCTAssertTrue(retryPrompt.clearsUpgradeSkip)
+            XCTAssertFalse(retryPrompt.needsRestart)
+            XCTAssertTrue(retryPrompt.message.contains(DesktopAppUX.stoppedUpgradeNote))
+
+            // Cancelling the dialog preserves modified skip & detected path(s).
+            f.model.dialog = nil
+            XCTAssertEqual(f.runtime.systemUpgradeSkip, .modified)
+            XCTAssertEqual(f.runtime.upgradeModifiedPaths, ["/home/claude/.config/openbox/autostart"])
+
+            // Confirming the dialog clears the skip and starts the single desktop-resource upgrade boot.
+            f.runtime.runUpgradeForTesting = { _ in
+                .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+            }
+            var booted = false
+            f.runtime.onStartVMForTesting = { _, _, completion in
+                booted = true
+                completion?(.failure(CancellationError()))
+                return true
+            }
+            f.model.retryAccountUpgrade(for: f.runtime)
+            guard case .desktopOpen(let confirmedPrompt)? = f.model.dialog else {
+                return XCTFail("Expected retry prompt again after cancel")
+            }
+            f.model.dialog = nil
+            f.model.acceptDesktopOpen(confirmedPrompt, install: true)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !booted, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(booted)
+            XCTAssertNil(f.runtime.systemUpgradeSkip)
+            XCTAssertTrue(f.runtime.upgradeModifiedPaths.isEmpty)
+        }
+    }
+
+    func testManagedUpgradePathsMatchAll36ScriptSteps() {
+        XCTAssertEqual(AccountRuntime.managedUpgradePaths.count, 36)
+        XCTAssertEqual(AccountRuntime.modifiedUpgradePaths(from: ["paths", "path-1"]), ["/usr/local/bin/cch-chromium"])
+        XCTAssertEqual(AccountRuntime.modifiedUpgradePaths(from: ["paths", "path-29"]), ["/home/claude/.bash_profile"])
+        XCTAssertEqual(AccountRuntime.modifiedUpgradePaths(from: ["paths", "path-36"]), ["/usr/local/lib/cchouse/desktop-bin/xdg-open"])
+        XCTAssertEqual(AccountRuntime.modifiedUpgradePaths(from: ["packages", "chromium"]), ["系统软件包（chromium）"])
+        XCTAssertEqual(AccountRuntime.modifiedUpgradePaths(from: ["paths", "path-99"]), [])
     }
 
 }

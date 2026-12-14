@@ -974,13 +974,17 @@ final class AppModel: ObservableObject {
 
     var desktopHostVersion: () -> String = { ExtensionsCatalog.appVersion }
 
-    private func desktopSelection(for rt: AccountRuntime) -> DesktopArtifactStore.Selection? {
+    private func desktopSelection(forDiskID diskID: String?) -> DesktopArtifactStore.Selection? {
         let catalog = store.desktopCatalog
-        guard let index = catalog.index, Date() < index.expires, let disk = rt.config.desktopDiskID,
+        guard let index = catalog.index, Date() < index.expires, let disk = diskID,
               let selection = try? catalog.artifacts.selection(index: index, baseDiskID: disk, hostVersion: desktopHostVersion()),
               catalog.revocations?.contains(where: { $0.matches(id: selection.app.id, version: selection.app.version) }) == false
         else { return nil }
         return selection
+    }
+
+    private func desktopSelection(for rt: AccountRuntime) -> DesktopArtifactStore.Selection? {
+        desktopSelection(forDiskID: rt.config.desktopDiskID)
     }
 
     func desktopRow(for rt: AccountRuntime) -> (name: String, spec: DesktopAppRowSpec)? {
@@ -989,6 +993,7 @@ final class AppModel: ObservableObject {
         #endif
         let catalog = store.desktopCatalog
         let cached = catalog.library?.entries.first
+        let listed = catalog.index?.apps.first
         let presentation = desktopPresentation(for: rt)
         let projection = rt.desktopAppProjection
         let installed = presentation.installed
@@ -996,7 +1001,7 @@ final class AppModel: ObservableObject {
         let entry = guest?.entry
         let diskMismatch = presentation.diskMismatch
         let recordUnreadable = presentation.recordUnreadable || (!diskMismatch && entry?.install == .unknown)
-        guard cached != nil || installed != nil || presentation.knownActiveVersion != nil ||
+        guard cached != nil || listed != nil || installed != nil || presentation.knownActiveVersion != nil ||
               presentation.pending != nil || diskMismatch || recordUnreadable
         else { return nil }
         let selection = desktopSelection(for: rt)
@@ -1017,6 +1022,7 @@ final class AppModel: ObservableObject {
         facts.canExit = presentation.canExit
         facts.removing = cached?.state == .removing || pending == .uninstall
         facts.work = action?.work
+        facts.progressText = action?.progressText
         facts.failure = action?.failure
         if facts.work == nil, facts.failure == nil, let space = desktopCapacity[accountKey] {
             facts.failure = .space(space.rowFailure)
@@ -1047,13 +1053,9 @@ final class AppModel: ObservableObject {
             facts.operation = refusal
         }
         let upgradeManifest = rt.upgradeManifest()
-        let canAutoUpgrade: Bool = {
-            guard let manifest = upgradeManifest,
-                  rt.config.needsSystemUpgrade(to: manifest.diskID),
-                  !rt.restorePending,
-                  rt.systemUpgradeSkip == nil else { return false }
-            return AccountUpgrade.supports(manifest)
-        }()
+        let canAutoUpgrade = rt.canAutoUpgradeSystem
+        let targetUpgradeSelection = canAutoUpgrade ? desktopSelection(forDiskID: upgradeManifest?.diskID) : nil
+        let oneClickUpgradeInstall = installed == nil && !active && canAutoUpgrade && targetUpgradeSelection != nil
         let baseBackgroundStatus: String? = {
             guard let manifest = baseSetup.manifest,
                   baseInfo?.diskID != manifest.diskID,
@@ -1118,26 +1120,43 @@ final class AppModel: ObservableObject {
         }()
         let isLegacyEnvironment = guest?.session == .legacy || presentation.legacy ||
             (rt.vmState == .running && unalignedLegacyDisk)
-        facts.restartRequired = projection.admission == .restartRequired && !(installed == nil && isLegacyEnvironment)
         let vmNeedsMemoryUpgrade = rt.vmState == .running &&
             (projection.admission == .memoryRequired || rt.needsRestartForDesktopResources)
+        let needsRestartForMode = rt.vmState == .running && rt.bootedMode == .offline && rt.mode != .offline
+        let oneClickRestartableFirstInstall = installed == nil && !active && !isLegacyEnvironment && selection != nil &&
+            (vmNeedsMemoryUpgrade || projection.admission == .restartRequired || needsRestartForMode)
+        facts.restartRequired = projection.admission == .restartRequired &&
+            !oneClickUpgradeInstall && !oneClickRestartableFirstInstall && !(installed == nil && isLegacyEnvironment)
         if vmNeedsMemoryUpgrade, installed != nil {
             facts.restartRequired = true
         }
-        if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
+        if needsRestartForMode, !oneClickUpgradeInstall, !oneClickRestartableFirstInstall {
+            facts.restartRequired = true
+        }
         if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
-        else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }
-        if isLegacyEnvironment { facts.environment = legacyStatus }
-        else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
-        else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
-            facts.environment = "应用暂不可用"
-        } else if guest?.resource == .insufficientMemory, !vmNeedsMemoryUpgrade { facts.memoryRequired = true }
-        if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
-        else if (rt.vmState == .starting || (rt.vmState == .running && projection.admission == .unavailable)),
-                action?.work == nil { facts.waiting = "正在准备…" }
-        if selection == nil, !active {
-            if catalog.indexReadError == .expired || catalog.index.map({ Date() >= $0.expires }) == true {
+        else if rt.vmState == .running, !rt.desktopNetworkReady, !needsRestartForMode { facts.network = "正在连接…" }
+        facts.upgradeModifiedPaths = rt.upgradeModifiedPaths
+        if !oneClickUpgradeInstall {
+            if isLegacyEnvironment { facts.environment = legacyStatus }
+            else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
+            else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
+                facts.environment = "应用暂不可用"
+            } else if guest?.resource == .insufficientMemory, !vmNeedsMemoryUpgrade { facts.memoryRequired = true }
+        }
+        if rt.isUpgrading, action?.work == nil {
+            facts.waiting = "正在更新系统组件…"
+        } else if !oneClickUpgradeInstall, !oneClickRestartableFirstInstall {
+            if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
+            else if (rt.vmState == .starting || (rt.vmState == .running && projection.admission == .unavailable)),
+                    action?.work == nil { facts.waiting = "正在准备…" }
+        } else if rt.vmState == .starting, action?.work == nil {
+            facts.waiting = "正在准备…"
+        }
+        if selection == nil, !active, !oneClickUpgradeInstall {
+            if catalog.refreshing, installed == nil {
+                facts.recheckingCatalog = true
+            } else if catalog.indexReadError == .expired || catalog.index.map({ Date() >= $0.expires }) == true {
                 facts.authorization = "应用列表已过期"
             } else if catalog.index == nil { facts.authorization = "暂时无法验证应用列表" }
             else if catalog.index?.apps.isEmpty == true { facts.authorization = "已下架" }
@@ -1151,10 +1170,59 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        facts.upgradeInstall = oneClickUpgradeInstall
         facts.update = update
         facts.stopped = rt.vmState == .stopped
         facts.reinstall = desktopReinstallAccounts.contains(rt.id)
-        return (cached?.name ?? catalog.index?.apps.first?.name ?? DesktopAppUX.name, .derive(facts))
+        return (cached?.name ?? listed?.name ?? DesktopAppUX.name, .derive(facts))
+    }
+
+    func recheckDesktopCatalog(for rt: AccountRuntime) {
+        guard !isQuitting else { return }
+        var targets = Set(extensionsCatalog.applications.accountDiskIDs)
+        if let disk = rt.config.desktopDiskID { targets.insert(disk) }
+        if let upgradeDisk = rt.upgradeManifest()?.diskID { targets.insert(upgradeDisk) }
+        _ = extensionsCatalog.applications.scheduleBackgroundRefresh(forDiskIDs: targets, force: true)
+    }
+
+    func retryAccountUpgrade(for rt: AccountRuntime) {
+        guard !isQuitting, runtime(rt.id) === rt else { return }
+        if selected === rt, sheet == nil, dialog == nil,
+           rt.isUpgradeEligibleIgnoringSkip,
+           desktopPresentation(for: rt).installed == nil,
+           !NodeWizard.needsBinding(rt), rt.mode != .offline, rt.lifecycleRefusal == nil,
+           rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
+           let selection = desktopSelection(forDiskID: rt.upgradeManifest()?.diskID) {
+            let name = desktopRow(for: rt)?.name ?? DesktopAppUX.name
+            let needsRestartForMemory = rt.needsRestartForDesktopResources
+            let needsRestartForOther = rt.vmState == .running &&
+                (rt.desktopAppProjection.admission == .restartRequired || (rt.bootedMode == .offline && rt.mode != .offline))
+            dialog = .desktopOpen(.init(runtime: rt, name: name, selection: selection,
+                                        kind: .firstInstall, currentVersion: nil, allowCurrent: false,
+                                        needsRestartForMemory: needsRestartForMemory,
+                                        needsSystemUpgrade: true,
+                                        needsRestartForOther: needsRestartForOther,
+                                        clearsUpgradeSkip: true,
+                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
+            return
+        }
+        rt.clearUpgradeSkipForRetry()
+        if rt.vmState == .running {
+            restart(rt)
+        } else if rt.vmState == .stopped {
+            powerToggle(rt)
+        }
+    }
+
+    func revealUpgradeLog(for rt: AccountRuntime) {
+        let logFile = rt.paths.logsDir(rt.id).appendingPathComponent("upgrade.log")
+        if FileManager.default.fileExists(atPath: logFile.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([logFile])
+        } else if FileManager.default.fileExists(atPath: rt.paths.logsDir(rt.id).path) {
+            NSWorkspace.shared.open(rt.paths.logsDir(rt.id))
+        } else {
+            exportDiagnostics()
+        }
     }
 
     func requestDesktopOpen(_ rt: AccountRuntime) {
@@ -1171,33 +1239,57 @@ final class AppModel: ObservableObject {
             rt.desktopApps.retryHandshake()
         case .current: openDesktop(rt, replacing: nil)
         case .firstInstall, .chooseUpdate:
-            guard let selection = desktopSelection(for: rt) else { return }
+            let needsSystemUpgrade = row.spec.open == .firstInstall && rt.canAutoUpgradeSystem && desktopSelection(for: rt) == nil
+            let targetSelection = needsSystemUpgrade
+                ? desktopSelection(forDiskID: rt.upgradeManifest()?.diskID)
+                : desktopSelection(for: rt)
+            guard let selection = targetSelection else { return }
             let version = desktopPresentation(for: rt).installed?.version
             let allowCurrent = version.map { version in
                 store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
             } ?? false
             let needsRestartForMemory = row.spec.open == .firstInstall && rt.needsRestartForDesktopResources
+            let needsRestartForOther = row.spec.open == .firstInstall && rt.vmState == .running &&
+                (rt.desktopAppProjection.admission == .restartRequired || (rt.bootedMode == .offline && rt.mode != .offline))
             dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
                                         kind: row.spec.open, currentVersion: version, allowCurrent: allowCurrent,
-                                        needsRestartForMemory: needsRestartForMemory, sourceVM: rt.readyVM))
+                                        needsRestartForMemory: needsRestartForMemory,
+                                        needsSystemUpgrade: needsSystemUpgrade,
+                                        needsRestartForOther: needsRestartForOther,
+                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
         }
     }
 
     func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
         let rt = prompt.runtime
+        let row = desktopRow(for: rt)
+        let rowMatches = prompt.clearsUpgradeSkip ? row?.spec.remedy == .retryUpgrade : row?.spec.open == prompt.kind
         guard selected === rt, sheet == nil, !isQuitting,
               rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
               desktopPresentation(for: rt).installed?.version == prompt.currentVersion,
-              desktopRow(for: rt)?.spec.open == prompt.kind else { return }
+              rowMatches else { return }
         if install {
-            guard desktopSelection(for: rt) == prompt.selection else { showToast("应用列表已更新"); return }
-            if prompt.needsRestartForMemory {
+            if prompt.needsSystemUpgrade {
+                let upgradeEligible = prompt.clearsUpgradeSkip ? rt.isUpgradeEligibleIgnoringSkip : rt.canAutoUpgradeSystem
+                guard upgradeEligible,
+                      desktopSelection(forDiskID: rt.upgradeManifest()?.diskID) == prompt.selection else {
+                    showToast("应用列表已更新")
+                    return
+                }
+            } else {
+                guard desktopSelection(for: rt) == prompt.selection else { showToast("应用列表已更新"); return }
+            }
+            if prompt.needsRestart {
                 guard rt.vmState == .running, rt.readyVM == prompt.sourceVM else {
                     showToast("账号状态已变化，请重试")
                     return
                 }
             }
-            openDesktop(rt, replacing: prompt.selection, restartForDesktop: prompt.needsRestartForMemory)
+            if prompt.clearsUpgradeSkip {
+                rt.clearUpgradeSkipForRetry()
+            }
+            openDesktop(rt, replacing: prompt.selection, restartForDesktop: prompt.needsRestart,
+                        expectSystemUpgrade: prompt.needsSystemUpgrade)
         } else {
             guard let version = desktopPresentation(for: rt).installed?.version,
                   store.desktopCatalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: version) }) == false
@@ -1266,6 +1358,7 @@ final class AppModel: ObservableObject {
 
     func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?,
                      restartForDesktop: Bool = false,
+                     expectSystemUpgrade: Bool = false,
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
@@ -1274,13 +1367,20 @@ final class AppModel: ObservableObject {
         let key = ObjectIdentifier(rt)
         guard desktopActions[key]?.work == nil else { return }
         let wasInstalled = desktopPresentation(for: rt).installed != nil
+        let willInstall = selection != nil || expectSystemUpgrade
         let navigation = UUID()
         desktopLaunchNavigation = navigation
-        let action = DesktopAppAction(work: .opening, awaitingRestart: restartForDesktop)
+        let initialWork: DesktopAppRowSpec.Work = willInstall ? (wasInstalled ? .upgrading : .installing) : .opening
+        let initialProgress: String? = if expectSystemUpgrade { "正在更新系统组件…" }
+            else if restartForDesktop { "正在重启账号…" }
+            else if willInstall && rt.vmState == .stopped { "正在启动账号…" }
+            else { nil }
+        let needsStartOrRestart = restartForDesktop || rt.vmState == .stopped
+        let action = DesktopAppAction(work: initialWork, progressText: initialProgress, awaitingRestart: needsStartOrRestart)
         desktopActions[key] = action
         Task { [weak self, weak rt] in
             guard let self, let rt, runtime(rt.id) === rt, desktopActions[key]?.id == action.id else { return }
-            var packageFailure: DesktopAppRowSpec.Failure? = selection.map { _ in wasInstalled ? .upgrade : .install }
+            var packageFailure: DesktopAppRowSpec.Failure? = willInstall ? (wasInstalled ? .upgrade : .install) : nil
             do {
                 if restartForDesktop {
                     guard rt.vmState == .running, let originalVM = rt.readyVM else {
@@ -1288,7 +1388,7 @@ final class AppModel: ObservableObject {
                     }
                     let originalDisk = try? DesktopDiskIdentity(disk: rt.paths.disk(rt.id))
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        let label = "正在重启 \(rt.config.displayName)…"
+                        let label = expectSystemUpgrade ? "正在更新系统组件…" : "正在重启 \(rt.config.displayName)…"
                         var resumed = false
                         func finish(_ result: Result<Void, Error>) {
                             guard !resumed else { return }
@@ -1299,9 +1399,6 @@ final class AppModel: ObservableObject {
                             finish(.failure(error))
                         }) { [weak self, weak rt] _ in
                             guard let self, let rt else { finish(.failure(CancellationError())); return }
-                            if self.desktopActions[key]?.id == action.id {
-                                self.desktopActions[key]?.awaitingRestart = false
-                            }
                             guard !self.isQuitting, self.runtime(rt.id) === rt,
                                   self.desktopActions[key]?.id == action.id else {
                                 finish(.failure(CancellationError()))
@@ -1316,27 +1413,40 @@ final class AppModel: ObservableObject {
                             }
                         }
                         if !accepted {
-                            if self.desktopActions[key]?.id == action.id {
-                                self.desktopActions[key]?.awaitingRestart = false
-                            }
                             finish(.failure(DesktopAppError.busy))
                         } else if rt.operation?.kind == .restart, rt.vmState == .stopping {
                             rt.bootText = label
                         }
                     }
+                    if desktopActions[key]?.id == action.id {
+                        desktopActions[key]?.awaitingRestart = false
+                    }
                     guard !Task.isCancelled, !isQuitting, runtime(rt.id) === rt,
                           desktopActions[key]?.id == action.id,
                           let restartedVM = rt.readyVM, restartedVM != originalVM
                     else { throw DesktopGuest.Code.notAllowed }
-                    if let selection, desktopSelection(for: rt) != selection {
-                        throw DesktopAppError.authorizationChanged
-                    }
                 } else if rt.vmState == .stopped {
+                    let bootLabel = expectSystemUpgrade ? "正在更新系统组件…" : nil
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        rt.start(bootPurpose: .desktopApp) { continuation.resume(with: $0) }
+                        rt.start(bootText: bootLabel, bootPurpose: .desktopApp) { continuation.resume(with: $0) }
+                    }
+                    if desktopActions[key]?.id == action.id {
+                        desktopActions[key]?.awaitingRestart = false
+                    }
+                }
+                if expectSystemUpgrade {
+                    if rt.systemUpgradeSkip != nil {
+                        if desktopActions[key]?.id == action.id { desktopActions[key] = nil }
+                        return
+                    }
+                    if let target = rt.upgradeManifest()?.diskID, rt.config.needsSystemUpgrade(to: target) {
+                        throw DesktopAppError.unavailable
                     }
                 }
                 guard let vm = rt.readyVM else { throw DesktopGuest.Code.notAllowed }
+                if willInstall, desktopActions[key]?.id == action.id {
+                    desktopActions[key]?.progressText = "正在准备安装环境…"
+                }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(20))
                 try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: deadline, sleepUntil: sleepUntil)
                 guard !Task.isCancelled, runtime(rt.id) === rt, rt.readyVM == vm,
@@ -1344,14 +1454,38 @@ final class AppModel: ObservableObject {
                       !rt.desktopApps.handshakeFailed, rt.lifecycleRefusal == nil,
                       ContinuousClock.now < deadline
                 else { throw DesktopGuest.Code.notAllowed }
-                if let selection {
+                if willInstall {
                     desktopActions[key]?.work = wasInstalled ? .upgrading : .installing
-                    try await rt.desktopApps.install(selection)
+                    desktopActions[key]?.progressText = "正在检查版本…"
+                    await store.desktopCatalog.refreshBeforeOpen(forDiskID: rt.config.desktopDiskID)
+                    guard !Task.isCancelled, desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
+                    let resolvedSelection = desktopSelection(for: rt)
+                    guard let installSelection = resolvedSelection else {
+                        if store.desktopCatalog.indexReadError == .expired ||
+                            store.desktopCatalog.index.map({ Date() >= $0.expires }) == true {
+                            throw DesktopAppError.expired
+                        }
+                        throw DesktopAppError.unavailable
+                    }
+                    if !expectSystemUpgrade, let expected = selection, wasInstalled, installSelection != expected {
+                        throw DesktopAppError.authorizationChanged
+                    }
+                    desktopActions[key]?.progressText = "正在下载…"
+                    try await rt.desktopApps.install(installSelection, onProgress: { [weak self] progress in
+                        guard let self, let current = self.desktopActions[key],
+                              current.id == action.id,
+                              current.work == .installing || current.work == .upgrading else { return }
+                        self.desktopActions[key]?.progressText = DesktopAppUX.downloadProgressText(progress)
+                    }, onInstalling: { [weak self] in
+                        guard let self, self.desktopActions[key]?.id == action.id else { return }
+                        self.desktopActions[key]?.progressText = nil
+                    })
                     guard desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
                     packageFailure = nil
                     desktopCapacity[key] = nil
                     desktopReinstallAccounts.remove(rt.id)
                     desktopActions[key]?.work = .opening
+                    desktopActions[key]?.progressText = nil
                 }
                 if rt.desktopAppProjection.installed?.hasWindow == true {
                     do { try await rt.desktopApps.activateApp() }
@@ -1370,6 +1504,10 @@ final class AppModel: ObservableObject {
             } catch {
                 guard desktopActions[key]?.id == action.id else { return }
                 desktopActions[key]?.awaitingRestart = false
+                if expectSystemUpgrade, rt.systemUpgradeSkip != nil {
+                    desktopActions[key] = nil
+                    return
+                }
                 if error is CancellationError {
                     desktopActions[key] = nil
                     return

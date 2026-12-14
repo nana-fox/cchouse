@@ -26,6 +26,7 @@
 | 18-unavailable | rows | 18 | 暂不可用 | 0 | — | 开 | — | — |
 | 19-running | rows | 19 | 运行中 | 0 | — | 开 | — | 复制地址、复制令牌 |
 | 20-other | rows | 20 | 正在启动… | 0 | — | 开 | — | — |
+| unsupported-upgradeable | rows | 13 | 重启更新后可用 | 0 | — | 开、禁用 | — | — |
 | failed-retry | rows | 17 | 启动失败 | 1 | — | 开 | — | — |
 | host-switch-off | rows | 7 | 未启动 | 0 | — | 关 | — | — |
 | host-use-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选 | — |

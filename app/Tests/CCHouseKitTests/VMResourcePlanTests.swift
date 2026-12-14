@@ -296,7 +296,8 @@ final class VMResourcePlanTests: XCTestCase {
             return XCTFail("Expected desktopOpen confirmation dialog")
         }
         XCTAssertFalse(prompt.needsRestartForMemory)
-        XCTAssertFalse(prompt.message.contains("需要重启此账号以增加内存"))
+        XCTAssertFalse(prompt.needsRestart)
+        XCTAssertFalse(prompt.message.contains("需要重启"))
 
         var bootPlans: [(VMResourcePlan, VMBootPurpose)] = []
         rt.hostMemoryPressure = { .normal }
@@ -350,8 +351,10 @@ final class VMResourcePlanTests: XCTestCase {
             return XCTFail("Expected desktopOpen confirmation dialog for running light account")
         }
         XCTAssertTrue(prompt.needsRestartForMemory)
+        XCTAssertTrue(prompt.needsRestart)
         XCTAssertEqual(prompt.sourceVM, initialVM)
-        XCTAssertTrue(prompt.message.contains("需要重启此账号以增加内存，请先保存工作"))
+        XCTAssertTrue(prompt.message.contains("需要重启 \(rt.config.displayName)（约 1 分钟），请先保存工作。"))
+        XCTAssertTrue(prompt.message.contains(DesktopAppUX.permissionNote))
 
         // Cancel: dismissing dialog leaves VM running untouched, zero restarts
         var stopCount = 0
@@ -476,6 +479,14 @@ final class VMResourcePlanTests: XCTestCase {
             VMResourceError.criticalMemoryPressure.description,
             VMResourceError.restartRequiredForDesktop.description,
             DesktopAppUX.restartForMemoryNote,
+            DesktopAppUX.restartNote(account: "工作"),
+            DesktopAppUX.stoppedUpgradeNote,
+            DesktopAppUX.upgradeInstallStopped,
+            DesktopAppUX.upgradeInstallRunning,
+            DesktopAppUX.upgradeSkippedModifiedNote(paths: []),
+            DesktopAppUX.upgradeSkippedModifiedNote(paths: ["/home/claude/.bash_profile"]),
+            PluginRowSpec.HostCheckbox.partialGuidance,
+            PluginRowSpec.HostCheckbox.interruptedUseGuidance,
         ]
         for msg in messages {
             for word in jargon {

@@ -2302,6 +2302,41 @@ final class UXSnapshotTests: XCTestCase {
             try shot("desktop-resume-stopped" + suffix,
                      ExtensionsSheet(catalog: model.extensionsCatalog, preview: Self.extensionsSheetFixture,
                                      applicationPreview: pending), model: model, dark: dark)
+            let oneClickStates: [(String, DesktopAppRowSpec)] = [
+                ("一键更新安装（运行中）", DesktopAppRowSpec.derive(.init(upgradeInstall: true))),
+                ("系统组件更新中", DesktopAppRowSpec.derive(.init(work: .installing, progressText: "正在更新系统组件…"))),
+                ("下载进度", DesktopAppRowSpec.derive(.init(work: .installing, progressText: "正在下载 48%"))),
+                ("暂无兼容版本（可重检）", DesktopAppRowSpec.derive(.init(authorization: DesktopAppUX.unsupported))),
+            ]
+            try shot("desktop-oneclick-upgrade" + suffix,
+                     VStack(alignment: .leading, spacing: 8) {
+                         ForEach(oneClickStates.indices, id: \.self) { index in
+                             Text(oneClickStates[index].0).font(.system(size: 11)).foregroundStyle(Palette.ink3)
+                             ExtensionsCard(rt: rt, preview: nil, application: (DesktopAppUX.name, oneClickStates[index].1))
+                                 .fixedSize(horizontal: false, vertical: true)
+                         }
+                     }
+                     .frame(width: dark ? 473 : 600).padding(16).background(Palette.canvas),
+                     model: model, dark: dark)
+            let recoveryStates: [(String, DesktopAppRowSpec)] = [
+                ("系统文件被改过（列明变更文件）", DesktopAppRowSpec.derive(.init(
+                    environment: DesktopAppUX.upgradeSkippedModified,
+                    upgradeModifiedPaths: ["/home/claude/.bash_profile"]
+                ))),
+                ("自动更新未完成（可重试与查看日志）", DesktopAppRowSpec.derive(.init(
+                    environment: DesktopAppUX.upgradeSkippedFailed
+                ))),
+            ]
+            try shot("desktop-upgrade-recovery" + suffix,
+                     VStack(alignment: .leading, spacing: 8) {
+                         ForEach(recoveryStates.indices, id: \.self) { index in
+                             Text(recoveryStates[index].0).font(.system(size: 11)).foregroundStyle(Palette.ink3)
+                             ExtensionsCard(rt: rt, preview: nil, application: (DesktopAppUX.name, recoveryStates[index].1))
+                                 .fixedSize(horizontal: false, vertical: true)
+                         }
+                     }
+                     .frame(width: dark ? 473 : 600).padding(16).background(Palette.canvas),
+                     model: model, dark: dark)
         }
     }
 
@@ -2881,6 +2916,7 @@ final class UXSnapshotTests: XCTestCase {
                                          gateReason: AccountTxn.Kind.exportBackup.status))),
             ("本机网络", Self.cardRow(F(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true))),
             ("重启账号后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
+            ("可升级旧账号", Self.cardRow(F(phase: .unsupported, enabled: true, toggleAllowed: false, guestReady: true, canAutoUpgrade: true))),
             ("启动失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, failureCode: "spawn_failed"))),
             ("文件校验失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, failureCode: "artifact_mismatch"))),
             ("无法读取已安装的扩展", .unreadable),

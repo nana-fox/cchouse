@@ -3,6 +3,7 @@ import CCHCore
 import CCHGateway
 import Combine
 import Foundation
+import os
 @preconcurrency import Virtualization
 
 /// One account: VM + in-process gateway + Xray upstream + guest control channel.
@@ -241,6 +242,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                let target = upgradeManifest()?.diskID, !config.needsSystemUpgrade(to: target) {
                 systemUpgradeSkip = nil
                 upgradeRetryLock = nil
+                upgradeModifiedPaths = []
             }
         }
     }
@@ -647,12 +649,88 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var runUpgradeForTesting: ((@escaping @Sendable (String) -> Void) async throws -> ProvisioningResult)?
     #endif
     @Published private(set) var systemUpgradeSkip: SystemUpgradeSkip?
+    @Published private(set) var upgradeModifiedPaths: [String] = []
     private var upgradeTask: Task<Void, Never>? {
         didSet { objectWillChange.send() }
     }
     var isUpgrading: Bool { upgradeTask != nil }
     private var upgradeWaiters: [(Result<Void, Error>) -> Void] = []
     private var upgradeRetryLock: UpgradeRetryLock?
+
+    /// True when this account's system components can be upgraded automatically (ignoring any session skip).
+    var isUpgradeEligibleIgnoringSkip: Bool {
+        guard let manifest = upgradeManifest(),
+              config.needsSystemUpgrade(to: manifest.diskID),
+              !restorePending else { return false }
+        return AccountUpgrade.supports(manifest)
+    }
+
+    /// True when this account's system components can be upgraded automatically on start/restart.
+    var canAutoUpgradeSystem: Bool {
+        systemUpgradeSkip == nil && isUpgradeEligibleIgnoringSkip
+    }
+
+    func clearUpgradeSkipForRetry() {
+        systemUpgradeSkip = nil
+        upgradeRetryLock = nil
+        upgradeModifiedPaths = []
+    }
+
+    /// Exact 1-based path list matching `cch-upgrade`'s `pending_paths` (`path-1` .. `path-36`).
+    nonisolated static let managedUpgradePaths: [String] = [
+        "/usr/local/bin/cch-chromium",
+        "/usr/local/bin/cch-x-session",
+        "/usr/local/bin/cch-ime-bridge",
+        "/usr/local/bin/cch-desktop-session-probe",
+        "/usr/local/bin/cch-desktop-shutdown",
+        "/usr/local/bin/cch-desktop-package",
+        "/usr/local/bin/cch-desktop-client",
+        "/usr/local/bin/cch-normal-boot",
+        "/etc/systemd/system/cch-desktop-shutdown.service",
+        "/etc/systemd/system/cch-guestd.service",
+        "/etc/systemd/system/getty@tty1.service.d/90-cch-normal.conf",
+        "/etc/systemd/system/ssh.service.d/90-cch-normal.conf",
+        "/etc/systemd/system/cch-ssh-hostkeys.service.d/90-cch-normal.conf",
+        "/etc/systemd/system/cch-desktop-shutdown.service.d/90-cch-normal.conf",
+        "/etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/app.slice.d/90-cch-desktop.conf",
+        "/etc/systemd/logind.conf.d/zz-cch-desktop.conf",
+        "/usr/local/share/applications/cch-desktop.desktop",
+        "/etc/xdg/mimeapps.list",
+        "/etc/xdg/xdg-desktop-portal/openbox-portals.conf",
+        "/usr/sbin/policy-rc.d",
+        "/home/claude/.config/openbox-mimeapps.list",
+        "/home/claude/.config/openbox/rc.xml",
+        "/home/claude/.config/openbox/autostart",
+        "/home/claude/.bash_profile",
+        "/home/claude/.xinitrc",
+        "/mnt/cchapps",
+        "/mnt/cchappmeta",
+        "/etc/xdg/autostart",
+        "/usr/local/lib/cchouse/desktop-bin",
+        "/usr/local/bin/cch-desktop-browser",
+        "/usr/local/lib/cchouse/desktop-bin/xdg-open",
+    ]
+
+    nonisolated static func modifiedUpgradePaths(from steps: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for step in steps {
+            if step.hasPrefix("path-"), let idx = Int(step.dropFirst(5)),
+               idx >= 1, idx <= managedUpgradePaths.count {
+                let path = managedUpgradePaths[idx - 1]
+                if seen.insert(path).inserted { result.append(path) }
+            }
+        }
+        if result.isEmpty, steps.contains(where: { $0 == "chromium" || $0 == "chromium-common" }) {
+            result.append("系统软件包（chromium）")
+        }
+        return result
+    }
 
     private func isUpgradeLocked(for target: String) -> Bool {
         switch upgradeRetryLock {
@@ -685,6 +763,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             upgradeRetryLock = nil
             systemUpgradeSkip = nil
         }
+        upgradeModifiedPaths = []
         if let completion { upgradeWaiters.append(completion) }
         bootText = "正在启动…"
         vmState = .starting
@@ -773,6 +852,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             } else {
                 upgradeRetryLock = nil
                 systemUpgradeSkip = nil
+                upgradeModifiedPaths = []
                 startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
                           bootNetworkOverride: nil, desktopMaintenance: false,
                           bootPurpose: bootPurpose, skipUpgrade: true, completion: complete)
@@ -1158,9 +1238,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func runUpgrade(_ plan: AccountUpgrade, in directory: URL, owner: OperationPermit,
                             onMaintenanceBoot: () -> Void) async throws {
         let log = AccountUpgrade.Log()
+        let recordedSteps = OSAllocatedUnfairLock(initialState: [String]())
         var result: ProvisioningResult?
         defer { log.save(paths: paths, id: id, result: result) }
-        let step: @Sendable (String) -> Void = { log.record($0) }
+        let step: @Sendable (String) -> Void = { name in
+            log.record(name)
+            recordedSteps.withLock { if $0.count < 96 { $0.append(name) } }
+        }
         func boot() async throws -> ProvisioningResult {
             #if DEBUG
             if let runUpgradeForTesting {
@@ -1183,7 +1267,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let outcome = try await boot()
         result = outcome
         if outcome.didShutDownCleanly, !outcome.sawCompletionMarker {
-            if outcome.scriptExitCode == 78 { throw AccountUpgrade.Outcome.modified }
+            if outcome.scriptExitCode == 78 {
+                upgradeModifiedPaths = Self.modifiedUpgradePaths(from: recordedSteps.withLock { $0 })
+                throw AccountUpgrade.Outcome.modified
+            }
             if outcome.scriptExitCode == 73, let gb = log.shortfall { throw AccountUpgrade.Outcome.guestSpace(gb) }
         }
         guard outcome.succeeded else { throw ProvisioningError.invalidComponents }
@@ -2328,6 +2415,7 @@ extension AccountRuntime {
             config = updated
             systemUpgradeSkip = nil
             upgradeRetryLock = nil
+            upgradeModifiedPaths = []
         }
         if let error = result.1 { throw error }
     }

@@ -121,7 +121,9 @@ struct ExtensionsCard: View {
                     EmptyView()
                 }
                 if let application {
-                    if content != .hidden { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
+                    if content == .unreadable || (content == .rows && !rows.isEmpty) {
+                        Rectangle().fill(Palette.hairline).frame(height: 0.5)
+                    }
                     DesktopExtensionRow(rt: rt, name: application.name, spec: application.spec,
                                         wrap: wrap)
                 }
@@ -255,7 +257,8 @@ struct ExtensionsCard: View {
                      hostEligible: manifest.map { HostPluginActivation.canUse($0.http) } ?? false,
                      ownership: host?.ownership, runtimeAvailability: host?.runtimeAvailability ?? .unavailable,
                      hasRestoreRecord: host?.hasRestoreRecord == true && host?.reference != nil,
-                     otherActiveAccount: active.flatMap { $0.account == rt.id ? nil : activeAccountName })
+                     otherActiveAccount: active.flatMap { $0.account == rt.id ? nil : activeAccountName },
+                     canAutoUpgrade: rt.canAutoUpgradeSystem)
     }
 }
 
@@ -277,7 +280,8 @@ private struct DesktopExtensionRow: View {
                 Text(name).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
                 if !spec.text.isEmpty {
-                    Text(spec.text).font(.cc(.footnote)).foregroundStyle(spec.red ? Palette.red : Palette.ink2)
+                    Text(spec.text).font(.cc(.footnote)).monospacedDigit()
+                        .foregroundStyle(spec.red ? Palette.red : Palette.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(spec.help ?? "")
                 }
@@ -311,29 +315,54 @@ private struct DesktopExtensionRow: View {
 
     @ViewBuilder private var actions: some View {
         if let remedy = spec.remedy {
-            switch remedy {
-            case .bind: BindNetworkButton(rt: rt)
-            case .restart: Button(remedy.title) { model.restart(rt) }.buttonStyle(.cc)
-            case .shutdown: Button(remedy.title) { model.shutdown(rt) }.buttonStyle(.cc)
-            case .exportBackup: Button(remedy.title) { model.presentGlobalSheet(.exportBackup(rt)) }.buttonStyle(.cc)
-            case .reload: Button(remedy.title) { model.store.desktopCatalog.reload() }.buttonStyle(.cc)
-            case .retryBase: Button(remedy.title) { model.retryBackgroundBaseUpdate() }.buttonStyle(.cc)
-            case .catalog: Button(remedy.title) { model.presentGlobalSheet(.extensions) }.buttonStyle(.cc)
-            case .checkUpdate:
-                Button(remedy.title) {
-                    if model.updater.availability.isAvailable {
-                        model.checkForAppUpdates()
-                    } else if model.presentGlobalSheet(.preferences) {
-                        model.checkForAppUpdates()
-                    }
-                }.buttonStyle(.cc)
+            if let secondary = spec.secondaryRemedy {
+                remedyButton(secondary, quiet: true)
             }
+            remedyButton(remedy, quiet: false)
         } else if spec.open == .chooseUpdate {
             Button("更新…") { model.requestDesktopOpen(rt) }.buttonStyle(.cc)
         } else if spec.open == .firstInstall {
-            Button("安装并打开") { model.requestDesktopOpen(rt) }.buttonStyle(.cc)
+            Button("安装并打开") { model.requestDesktopOpen(rt) }
+                .buttonStyle(.cc)
+                .accessibilityLabel("安装并打开 \(name)")
         } else if spec.open != .disabled {
             DesktopAppOpenButton(name: name, spec: spec) { model.requestDesktopOpen(rt) }
+        }
+    }
+
+    @ViewBuilder private func remedyButton(_ remedy: DesktopAppRowSpec.Remedy, quiet: Bool) -> some View {
+        if remedy == .bind {
+            BindNetworkButton(rt: rt)
+        } else {
+            let button = Button(remedy.title) { performRemedy(remedy) }
+            if quiet {
+                button.buttonStyle(.ccLinkQuiet)
+            } else {
+                button.buttonStyle(.cc)
+            }
+        }
+    }
+
+    private func performRemedy(_ remedy: DesktopAppRowSpec.Remedy) {
+        switch remedy {
+        case .bind: model.presentGlobalSheet(.replaceNode(rt))
+        case .start: model.powerToggle(rt)
+        case .restart: model.restart(rt)
+        case .shutdown: model.shutdown(rt)
+        case .exportBackup: model.presentGlobalSheet(.exportBackup(rt))
+        case .reload: model.store.desktopCatalog.reload()
+        case .retryBase: model.retryBackgroundBaseUpdate()
+        case .recheckCatalog: model.recheckDesktopCatalog(for: rt)
+        case .retryUpgrade: model.retryAccountUpgrade(for: rt)
+        case .openBrowser: model.setTab(.browser)
+        case .revealUpgradeLog: model.revealUpgradeLog(for: rt)
+        case .catalog: model.presentGlobalSheet(.extensions)
+        case .checkUpdate:
+            if model.updater.availability.isAvailable {
+                model.checkForAppUpdates()
+            } else if model.presentGlobalSheet(.preferences) {
+                model.checkForAppUpdates()
+            }
         }
     }
 
@@ -393,6 +422,7 @@ private struct ExtensionRow: View {
                     switch spec.remedy {
                     case .bind: BindNetworkButton(rt: rt)
                     case .restart: Button("重启") { model.restart(rt) }.buttonStyle(.ccLink)
+                    case .upgrade: Button("重启更新") { model.restart(rt) }.buttonStyle(.ccLink)
                     case .retry:
                         Button("重试") {
                             Task {
@@ -429,43 +459,98 @@ private struct ExtensionRow: View {
     }
 
     private func hostAction(_ checkbox: PluginRowSpec.HostCheckbox) -> some View {
-        HStack(spacing: 8) {
-            Toggle(PluginRowSpec.HostCheckbox.title, isOn: Binding(
-                get: { checkbox.isOn },
-                set: { isOn in
-                    let changed = isOn ? use() : stopUse()
-                    // Reset the native control when no confirmed change will drive a new projection.
-                    if !changed { checkboxRevision += 1 }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Toggle(PluginRowSpec.HostCheckbox.title, isOn: Binding(
+                    get: { checkbox.isOn },
+                    set: { isOn in
+                        let changed = isOn ? use() : stopUse()
+                        // Reset the native control when no confirmed change will drive a new projection.
+                        if !changed { checkboxRevision += 1 }
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .disabled(!checkbox.isEnabled)
+                .help(checkbox.disabledReason ?? checkbox.otherAccountLabel ?? "")
+                .accessibilityLabel(checkbox.accessibilityLabel)
+                .fixedSize()
+                .id(checkboxRevision)
+                if let status = checkbox.status {
+                    Text(status)
+                        .font(.cc(.caption))
+                        .foregroundStyle(checkbox.guidance != nil ? Palette.amber : (checkbox.recovery == nil ? Palette.ink2 : Palette.red))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
                 }
-            ))
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
-            .disabled(!checkbox.isEnabled)
-            .help(checkbox.disabledReason ?? checkbox.otherAccountLabel ?? "")
-            .accessibilityLabel(checkbox.accessibilityLabel)
-            .fixedSize()
-            .id(checkboxRevision)
-            if let status = checkbox.status {
-                Text(status)
-                    .font(.cc(.caption))
-                    .foregroundStyle(checkbox.recovery == nil ? Palette.ink2 : Palette.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityHidden(true)
+                if checkbox.guidance == nil, let action = checkbox.recovery {
+                    Button(action.rawValue) {
+                        switch action {
+                        case .disconnect, .restore: _ = stopUse()
+                        case .check, .guide: break
+                        case .retry: refresh()
+                        }
+                    }
+                    .buttonStyle(.ccLinkQuiet)
+                    .fixedSize()
+                    .accessibilityLabel("\(action.rawValue) \(name) 本机接入")
+                }
             }
-            if let action = checkbox.recovery {
-                Button(action.rawValue) {
-                    switch action {
-                    case .disconnect, .restore: _ = stopUse()
-                    case .check:
-                        model.dialog = .error("请在本机 Claude Code 设置中核对并修正连接地址和令牌。")
-                    case .guide:
-                        model.dialog = .error(PluginRowSpec.HostCheckbox.interruptedUseGuidance)
-                    case .retry: refresh()
+            if let guidance = checkbox.guidance {
+                hostGuidanceBanner(guidance)
+            }
+        }
+    }
+
+    private func hostGuidanceBanner(_ guidance: PluginRowSpec.HostCheckbox.InlineGuidance) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.cc(.caption, weight: .semibold))
+                .foregroundStyle(Palette.amber)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(guidance.text)
+                    .font(.cc(.caption))
+                    .foregroundStyle(Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button(guidance.actionTitle) {
+                        performHostGuidanceAction(guidance.action)
+                    }
+                    .buttonStyle(.ccLink)
+                    .controlSize(.small)
+                    Button("重新检测") { refresh() }
+                        .buttonStyle(.ccLinkQuiet)
+                        .controlSize(.small)
+                }
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(Palette.infoBg))
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), Palette.infoBorder)
+    }
+
+    private func performHostGuidanceAction(_ action: PluginRowSpec.HostCheckbox.InlineGuidance.Action) {
+        switch action {
+        case .openSettings:
+            let fm = FileManager.default
+            if let settingsFile = model.store.hostActivation.watchedSettingsFile {
+                if fm.fileExists(atPath: settingsFile.path) {
+                    NSWorkspace.shared.activateFileViewerSelecting([settingsFile])
+                } else {
+                    let parent = settingsFile.deletingLastPathComponent()
+                    if fm.fileExists(atPath: parent.path) {
+                        NSWorkspace.shared.open(parent)
+                    } else {
+                        model.showToast("未找到本机 Claude Code 设置文件")
                     }
                 }
-                .buttonStyle(.ccLinkQuiet)
-                .fixedSize()
-                .accessibilityLabel("\(action.rawValue) \(name) 本机接入")
+            }
+        case .copyCommand:
+            if CCCopyLink.copyText("cch plugin unuse") {
+                model.showToast("已复制 cch plugin unuse")
             }
         }
     }
