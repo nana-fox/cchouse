@@ -1072,8 +1072,10 @@ final class AppModel: ObservableObject {
                   rt.config.desktopDiskID != manifest.diskID,
                   RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: manifest) else { return nil }
             switch baseSetup.backgroundPhase {
-            case .downloading, .waitingForIdle, .provisioning, .retryScheduled, .idle:
+            case .downloading, .waitingForIdle, .provisioning, .retryScheduled:
                 return DesktopAppUX.baseUpdating
+            case .idle:
+                return baseSetup.downloadPaused ? nil : DesktopAppUX.baseUpdating
             case .pausedInsufficientDiskSpace(let required, let available):
                 return DesktopAppUX.baseUpdateInsufficientSpace(required: required, available: available)
             case .failed:

@@ -1289,15 +1289,29 @@ final class AccountUpgradeTests: XCTestCase {
                 }
 
                 let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+                XCTAssertEqual(stoppedRow.spec.text, DesktopAppUX.baseUpdateFailed)
                 XCTAssertNotEqual(stoppedRow.spec.text, DesktopAppUX.legacy)
                 XCTAssertTrue(stoppedRow.spec.red)
-                XCTAssertNil(stoppedRow.spec.remedy)
+                XCTAssertEqual(stoppedRow.spec.remedy, .retryBase)
+                XCTAssertEqual(stoppedRow.spec.remedy?.title, "重试")
 
                 self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
                 let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+                XCTAssertEqual(runningRow.spec.text, DesktopAppUX.baseUpdateFailed)
                 XCTAssertNotEqual(runningRow.spec.text, DesktopAppUX.legacy)
                 XCTAssertTrue(runningRow.spec.red)
-                XCTAssertNil(runningRow.spec.remedy)
+                XCTAssertEqual(runningRow.spec.remedy, .retryBase)
+                XCTAssertEqual(runningRow.spec.remedy?.title, "重试")
+
+                // Triggering the .retryBase action retries background base download while running
+                // and transitions cleanly into waitingForIdle.
+                failingDownloader.setSystemError(nil)
+                f.model.retryBackgroundBaseUpdate()
+                let deadline = ContinuousClock.now + .seconds(3)
+                while f.model.baseSetup.backgroundPhase != .waitingForIdle, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(f.model.baseSetup.backgroundPhase, .waitingForIdle)
             }
         }
 
@@ -1323,14 +1337,25 @@ final class AccountUpgradeTests: XCTestCase {
                 XCTAssertNotEqual(stoppedRow.spec.text, DesktopAppUX.legacy)
                 XCTAssertTrue(stoppedRow.spec.text.contains("空间不足"), "got: \(stoppedRow.spec.text)")
                 XCTAssertTrue(stoppedRow.spec.red)
-                XCTAssertNil(stoppedRow.spec.remedy)
+                XCTAssertEqual(stoppedRow.spec.remedy, .retryBase)
+                XCTAssertEqual(stoppedRow.spec.remedy?.title, "重试")
 
                 self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
                 let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
                 XCTAssertNotEqual(runningRow.spec.text, DesktopAppUX.legacy)
                 XCTAssertTrue(runningRow.spec.text.contains("空间不足"), "got: \(runningRow.spec.text)")
                 XCTAssertTrue(runningRow.spec.red)
-                XCTAssertNil(runningRow.spec.remedy)
+                XCTAssertEqual(runningRow.spec.remedy, .retryBase)
+                XCTAssertEqual(runningRow.spec.remedy?.title, "重试")
+
+                // Triggering .retryBase after space recovers resumes background download.
+                spaceDownloader.setSystemError(nil)
+                f.model.retryBackgroundBaseUpdate()
+                let deadline = ContinuousClock.now + .seconds(3)
+                while f.model.baseSetup.backgroundPhase != .waitingForIdle, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(f.model.baseSetup.backgroundPhase, .waitingForIdle)
             }
         }
     }

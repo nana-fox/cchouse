@@ -44,14 +44,48 @@ struct DesktopAppRowSpec: Equatable, Codable {
         var reinstall = false
     }
 
-    enum Remedy: String, Codable {
-        case bind = "绑定网络"
-        case restart = "重启"
-        case shutdown = "关机"
-        case exportBackup = "导出备份…"
-        case checkUpdate = "检查更新"
-        case reload = "重试"
-        case catalog = "扩展管理…"
+    enum Remedy: Equatable, Codable {
+        case bind
+        case restart
+        case shutdown
+        case exportBackup
+        case checkUpdate
+        case reload
+        case retryBase
+        case catalog
+
+        var title: String {
+            switch self {
+            case .bind: "绑定网络"
+            case .restart: "重启"
+            case .shutdown: "关机"
+            case .exportBackup: "导出备份…"
+            case .checkUpdate: "检查更新"
+            case .reload, .retryBase: "重试"
+            case .catalog: "扩展管理…"
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(title)
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            let value = try container.decode(String.self)
+            switch value {
+            case "绑定网络": self = .bind
+            case "重启": self = .restart
+            case "关机": self = .shutdown
+            case "导出备份…": self = .exportBackup
+            case "检查更新": self = .checkUpdate
+            case "重试": self = .reload
+            case "扩展管理…": self = .catalog
+            default:
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown Remedy: \(value)")
+            }
+        }
     }
 
     let remedy: Remedy?
@@ -99,7 +133,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
                  DesktopAppUX.upgradeSkippedModified, DesktopAppUX.upgradeSkippedFailed:
                 nil
             case _ where baseError:
-                nil
+                .retryBase
             default:
                 .restart
             }
@@ -121,6 +155,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case ExtensionsSheetSpec.updateRequired: .checkUpdate
             case "应用列表已过期", "暂时无法验证应用列表": .catalog
             case DesktopAppUX.autoUpgradeRunning: .restart
+            case _ where baseError: .retryBase
             default: nil
             }
             return row(authorization, red: baseError, remedy: remedy)
