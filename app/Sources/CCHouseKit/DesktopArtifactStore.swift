@@ -41,6 +41,10 @@ struct DesktopArtifactStore: Sendable {
     var logDownloadFailure: @Sendable (String) -> Void = { message in
         logger.error("\(message, privacy: .public)")
     }
+    /// Uses APFS `fclonefileat` by default; tests can override to exercise verified-copy fallback.
+    var cloneArtifact: @Sendable (Int32, Int32, String) -> Int32 = { sourceFD, dstDirFD, dstName in
+        fclonefileat(sourceFD, dstDirFD, dstName, UInt32(CLONE_NOOWNERCOPY))
+    }
 
     struct ShareRoot {
         let url: URL
@@ -224,6 +228,141 @@ struct DesktopArtifactStore: Sendable {
         }
     }
 
+    /// Reclaims cached desktop-app bundles whose `base_disk_id` is no longer needed by any real account
+    /// and whose manifest digest is not referenced by any account registration, pending job, removal flow,
+    /// active download, or open bundle lease. Also sweeps unreferenced directories under `apps/sha256/`.
+    @discardableResult
+    func reclaimOrphanBundles(retainingDiskIDs: Set<String> = [],
+                              protectedDigests: Set<String> = []) throws -> Set<String> {
+        try locked { apps in
+            var library = try readLibrary(in: apps)
+            if library.entries.first?.state == .removing { return [] }
+            guard let references = try accountBundleReferences() else { return [] }
+            var retainedDiskIDs = references.diskIDs
+            retainedDiskIDs.formUnion(retainingDiskIDs)
+            var protected = references.installedDigests
+            protected.formUnion(protectedDigests)
+            protected.formUnion(try activeTransferDigests(in: apps))
+
+            var reclaimed: Set<String> = []
+            let root = try apps.openDirectory("sha256", mode: 0o755)
+
+            if var entry = library.entries.first {
+                var keptBundles: [DesktopAppLibrary.Bundle] = []
+                var libraryChanged = false
+                for bundle in entry.bundles {
+                    if retainedDiskIDs.contains(bundle.baseDiskID) || protected.contains(bundle.digest) {
+                        keptBundles.append(bundle)
+                        continue
+                    }
+                    guard let root else {
+                        reclaimed.insert(bundle.digest)
+                        libraryChanged = true
+                        continue
+                    }
+                    if let directory = try root.openDirectory(bundle.digest) {
+                        guard flock(directory.fd, LOCK_EX | LOCK_NB) == 0 else {
+                            keptBundles.append(bundle)
+                            continue
+                        }
+                        let info = try PluginFiles.stat(directory.fd)
+                        guard info.st_uid == geteuid(), [0o555, 0o700].contains(info.st_mode & 0o7777) else {
+                            keptBundles.append(bundle)
+                            continue
+                        }
+                        do {
+                            try Self.remove(bundle.digest, directory: directory, from: root)
+                            reclaimed.insert(bundle.digest)
+                            libraryChanged = true
+                        } catch {
+                            keptBundles.append(bundle)
+                        }
+                    } else {
+                        reclaimed.insert(bundle.digest)
+                        libraryChanged = true
+                    }
+                }
+                if libraryChanged {
+                    if keptBundles.isEmpty {
+                        library.entries = []
+                    } else {
+                        entry.bundles = keptBundles
+                        library.entries = [entry]
+                    }
+                    try save(library, in: apps)
+                }
+            }
+
+            protected.formUnion(library.entries.flatMap { $0.bundles.map(\.digest) })
+            if let root {
+                for bytes in try root.names(limit: 65_536) {
+                    let name = String(decoding: bytes, as: UTF8.self)
+                    guard PluginRules.validDigest(name), !protected.contains(name),
+                          let directory = try root.openDirectory(name),
+                          flock(directory.fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+                    let info = try PluginFiles.stat(directory.fd)
+                    guard info.st_uid == geteuid(), [0o555, 0o700].contains(info.st_mode & 0o7777) else { continue }
+                    if (try? Self.remove(name, directory: directory, from: root)) != nil {
+                        reclaimed.insert(name)
+                    }
+                }
+            }
+            return reclaimed
+        }
+    }
+
+    private struct AccountBundleReferences {
+        var diskIDs: Set<String> = []
+        var installedDigests: Set<String> = []
+    }
+
+    private func accountBundleReferences() throws -> AccountBundleReferences? {
+        let accounts = try accountDirectories()
+        guard !accounts.isEmpty else { return AccountBundleReferences() }
+        guard let root = try PluginDirectory.openTrustedRoot(paths.root),
+              let accountsDir = try root.openDirectory("accounts") else { return nil }
+        var result = AccountBundleReferences()
+        for account in accounts {
+            do {
+                if let registration = try DesktopAppRegistration.read(in: account, root: paths.root) {
+                    guard registration.pending == nil else { return nil }
+                    result.installedDigests.formUnion(registration.apps.map(\.digest))
+                }
+            } catch {
+                return nil
+            }
+            guard let dir = try? accountsDir.openDirectory(account.lastPathComponent),
+                  let configFile = try? dir.openRegular("config.json"),
+                  let data = try? configFile.read(upToCount: 256 * 1024 + 1),
+                  data.count <= 256 * 1024,
+                  let config = try? AccountConfig.decode(data) else {
+                return nil
+            }
+            if let diskID = config.desktopDiskID {
+                result.diskIDs.insert(diskID)
+            }
+        }
+        return result
+    }
+
+    private func activeTransferDigests(in apps: PluginDirectory) throws -> Set<String> {
+        guard let part = try apps.openDirectory("part", mode: 0o700) else { return [] }
+        var active: Set<String> = []
+        for bytes in try part.names(limit: 65_536) {
+            let name = String(decoding: bytes, as: UTF8.self)
+            guard name.hasSuffix(".lock") else { continue }
+            let digest = String(name.dropLast(5))
+            guard PluginRules.validDigest(digest) else { continue }
+            let fd = openat(part.fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+            if flock(fd, LOCK_SH | LOCK_NB) != 0 {
+                active.insert(digest)
+            }
+        }
+        return active
+    }
+
     private func referencedBundles() throws -> Set<String>? {
         var protected: Set<String> = []
         for account in try accountDirectories() {
@@ -313,13 +452,16 @@ struct DesktopArtifactStore: Sendable {
         let total = selection.downloadBytes
         progress?(.init(receivedBytes: 0, totalBytes: total))
         let deadline = ContinuousClock.now.advanced(by: downloadTimeout)
-        let prepared = try locked { apps -> (part: PluginDirectory?, previous: BundleLease?, cached: BundleLease?) in
+        let prepared = try locked { apps -> (part: PluginDirectory?, shareRoot: PluginDirectory?,
+                                             preferredDigests: [String], previous: BundleLease?, cached: BundleLease?) in
             let library = try requireCurrent(selection, in: apps)
             if library.entries.first?.bundles.contains(.init(app: selection.app, variant: selection.variant)) == true {
-                return (nil, nil, try bundle(selection.variant.manifestDigest, in: apps, matching: selection))
+                return (nil, nil, [], nil, try bundle(selection.variant.manifestDigest, in: apps, matching: selection))
             }
             let previous = try previousDigest.map { try bundle($0, in: apps, matching: nil) }
-            return (try apps.ensureDirectory("part", mode: 0o700), previous, nil)
+            let shareRoot = try apps.openDirectory("sha256", mode: 0o755)
+            let preferredDigests = library.entries.flatMap { $0.bundles.map(\.digest) }
+            return (try apps.ensureDirectory("part", mode: 0o700), shareRoot, preferredDigests, previous, nil)
         }
         if let cached = prepared.cached {
             guard try Self.verifyTree(cached.directory, selection: selection, deadline: deadline)
@@ -340,6 +482,13 @@ struct DesktopArtifactStore: Sendable {
         let staging = try part.ensureDirectory(digest, mode: 0o700)
         let variant = selection.variant
         let packageNames = variant.artifacts.map { $0.sha256 + ".deb" }
+        // Clean up any temp reuse files left by an abrupt crash in private staging.
+        for bytes in try staging.names(limit: packageNames.count + 32) {
+            let name = String(decoding: bytes, as: UTF8.self)
+            if name.hasPrefix("."), name.hasSuffix(".reuse") {
+                _ = unlinkat(staging.fd, name, 0)
+            }
+        }
         // A crash before rename can leave already sealed children in private staging.
         for name in packageNames {
             if let file = try staging.openRegular(name) {
@@ -359,8 +508,33 @@ struct DesktopArtifactStore: Sendable {
             }
         }
 
+        // Reuse verified artifacts already present in staging or committed under apps/sha256/ via APFS clonefile
+        // before computing missing cache space (CoW clones consume zero extra data blocks).
+        var verifiedInStaging: Set<String> = []
+        for artifact in variant.artifacts {
+            let name = artifact.sha256 + ".deb"
+            if let existing = try staging.openRegular(name, mode: 0o600),
+               try PluginFiles.stat(existing.fileDescriptor).st_size == artifact.size,
+               try Self.verify(file: existing, digest: artifact.sha256, size: artifact.size, deadline: deadline) {
+                verifiedInStaging.insert(artifact.sha256)
+                continue
+            }
+            if try reuseFromCommittedBundles(
+                artifact,
+                in: staging,
+                shareRoot: prepared.shareRoot,
+                excluding: digest,
+                preferredDigests: prepared.preferredDigests,
+                allowCopyFallback: false,
+                deadline: deadline
+            ) {
+                verifiedInStaging.insert(artifact.sha256)
+            }
+        }
+
         var missing = UInt64(manifest.count)
         for artifact in variant.artifacts {
+            if verifiedInStaging.contains(artifact.sha256) { continue }
             let file = try staging.openRegular(artifact.sha256 + ".deb", mode: 0o600)
             let size = try file.map { try PluginFiles.stat($0.fileDescriptor).st_size } ?? 0
             let remaining = size < artifact.size ? artifact.size - UInt64(size) : artifact.size
@@ -384,14 +558,27 @@ struct DesktopArtifactStore: Sendable {
         }
         var received = UInt64(manifest.count)
         for artifact in variant.artifacts {
-            let previous = received
-            let report: (@Sendable (UInt64) -> Void)?
-            if let progress {
-                report = { bytes in progress(.init(receivedBytes: previous + bytes, totalBytes: total)) }
-            } else {
-                report = nil
+            if !verifiedInStaging.contains(artifact.sha256) {
+                let reused = try reuseFromCommittedBundles(
+                    artifact,
+                    in: staging,
+                    shareRoot: prepared.shareRoot,
+                    excluding: digest,
+                    preferredDigests: prepared.preferredDigests,
+                    allowCopyFallback: true,
+                    deadline: deadline
+                )
+                if !reused {
+                    let previous = received
+                    let report: (@Sendable (UInt64) -> Void)?
+                    if let progress {
+                        report = { bytes in progress(.init(receivedBytes: previous + bytes, totalBytes: total)) }
+                    } else {
+                        report = nil
+                    }
+                    try await download(artifact, in: staging, deadline: deadline, progress: report)
+                }
             }
-            try await download(artifact, in: staging, deadline: deadline, progress: report)
             received += artifact.size
             progress?(.init(receivedBytes: received, totalBytes: total))
         }
@@ -469,6 +656,135 @@ struct DesktopArtifactStore: Sendable {
             else { return false }
         }
         return true
+    }
+
+    /// Searches committed sealed bundle directories under `apps/sha256/` for a verified regular file
+    /// matching `artifact.sha256` and `artifact.size`. Re-verifies SHA-256 before reusing via APFS
+    /// `fclonefileat` (or verified byte-for-byte copy when `clonefile` fails and `allowCopyFallback` is true).
+    /// Hardlinks are intentionally avoided because `PluginFiles.verifyRegular` enforces `st_nlink == 1`
+    /// and staging (`0o600`) vs sealed (`0o444`) files require independent permissions.
+    private func reuseFromCommittedBundles(
+        _ artifact: DesktopAppIndex.Artifact,
+        in staging: PluginDirectory,
+        shareRoot: PluginDirectory?,
+        excluding targetDigest: String,
+        preferredDigests: [String],
+        allowCopyFallback: Bool,
+        deadline: ContinuousClock.Instant
+    ) throws -> Bool {
+        guard let shareRoot else { return false }
+        let name = artifact.sha256 + ".deb"
+        var seen = Set<String>([targetDigest])
+        var candidates: [String] = []
+        for digest in preferredDigests where PluginRules.validDigest(digest) && seen.insert(digest).inserted {
+            candidates.append(digest)
+        }
+        let onDisk = try shareRoot.names(limit: 65_536)
+            .map { String(decoding: $0, as: UTF8.self) }
+            .sorted()
+        for digest in onDisk where PluginRules.validDigest(digest) && seen.insert(digest).inserted {
+            candidates.append(digest)
+        }
+
+        for bundleDigest in candidates {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+            guard let directory = try? shareRoot.openDirectory(bundleDigest, mode: 0o555),
+                  flock(directory.fd, LOCK_SH | LOCK_NB) == 0,
+                  let source = try? directory.openRegular(name, flags: O_RDONLY, mode: 0o444) else {
+                continue
+            }
+            let verified: Bool
+            do {
+                verified = try Self.verify(file: source, digest: artifact.sha256, size: artifact.size, deadline: deadline)
+            } catch let timeout as DownloadTimeout {
+                throw timeout
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
+            guard verified else { continue }
+
+            if try materializeVerifiedArtifact(
+                from: source,
+                artifact: artifact,
+                toName: name,
+                in: staging,
+                allowCopyFallback: allowCopyFallback,
+                deadline: deadline
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func materializeVerifiedArtifact(
+        from source: FileHandle,
+        artifact: DesktopAppIndex.Artifact,
+        toName name: String,
+        in staging: PluginDirectory,
+        allowCopyFallback: Bool,
+        deadline: ContinuousClock.Instant
+    ) throws -> Bool {
+        let tempName = ".\(artifact.sha256).\(UUID().uuidString).reuse"
+        defer { unlinkat(staging.fd, tempName, 0) }
+
+        if cloneArtifact(source.fileDescriptor, staging.fd, tempName) == 0 {
+            if let cloned = try? staging.openRegular(tempName, flags: O_RDONLY),
+               fchmod(cloned.fileDescriptor, 0o600) == 0,
+               (try? PluginFiles.verifyRegular(cloned, mode: 0o600)) != nil,
+               (try? Self.verify(file: cloned, digest: artifact.sha256, size: artifact.size, deadline: deadline)) == true {
+                try cloned.synchronize()
+                try cloned.close()
+                if renameat(staging.fd, tempName, staging.fd, name) == 0, fsync(staging.fd) == 0 {
+                    return true
+                }
+            }
+            _ = unlinkat(staging.fd, tempName, 0)
+        }
+
+        guard allowCopyFallback else { return false }
+
+        let output = try staging.createFile(tempName)
+        do {
+            try source.seek(toOffset: 0)
+            var hash = SHA256()
+            var copied: UInt64 = 0
+            while let chunk = try autoreleasepool(invoking: { try source.read(upToCount: 1024 * 1024) }), !chunk.isEmpty {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+                copied += UInt64(chunk.count)
+                guard copied <= artifact.size else {
+                    try? output.close()
+                    return false
+                }
+                hash.update(data: chunk)
+                try output.write(contentsOf: chunk)
+            }
+            guard copied == artifact.size,
+                  PluginTreeDigest.hex(hash.finalize()) == artifact.sha256 else {
+                try? output.close()
+                return false
+            }
+            try output.synchronize()
+            _ = try PluginFiles.verifyRegular(output, mode: 0o600)
+            try output.close()
+            guard renameat(staging.fd, tempName, staging.fd, name) == 0, fsync(staging.fd) == 0 else {
+                return false
+            }
+            return true
+        } catch let timeout as DownloadTimeout {
+            try? output.close()
+            throw timeout
+        } catch is CancellationError {
+            try? output.close()
+            throw CancellationError()
+        } catch {
+            try? output.close()
+            return false
+        }
     }
 
     private func download(_ artifact: DesktopAppIndex.Artifact, in staging: PluginDirectory,

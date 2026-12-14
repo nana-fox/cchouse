@@ -453,8 +453,11 @@ final class DesktopArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testExtensionsListingAcceptsVariantMatchingLocalBase() throws {
-        XCTAssertNil(try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false).block)
+    func testExtensionsListingIgnoresUnusedBaseVariantWithoutMatchingAccount() throws {
+        XCTAssertEqual(
+            try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false).block,
+            .unsupported(DesktopAppUX.unsupported)
+        )
     }
 
     @MainActor
@@ -570,6 +573,242 @@ final class DesktopArtifactStoreTests: XCTestCase {
         let linked = paths.accountsDir.appendingPathComponent("linked")
         try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: directory)
         XCTAssertThrowsError(try DesktopAppRegistration.read(in: linked, root: paths.root))
+    }
+
+    func testCrossBundleReuseHitsVerifiedArtifactWithZeroDebNetworkRequests() async throws {
+        var store = try makeStore()
+        let secondBase = String(repeating: "e", count: 64)
+        let secondManifest = Data(#"{"version":1,"app_id":"claude-desktop","app_version":"1:2.0~rc1-1","base_disk_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","architecture":"arm64","packages":[{"name":"claude-desktop","version":"1:2.0~rc1-1","architecture":"arm64","size":9,"sha256":"97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"}],"base_packages":[],"ext4_peak_bytes":1073741824,"ext4_peak_inodes":4096,"apfs_growth_bytes":1200000000,"keyring_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#.utf8)
+        let secondDigest = DesktopAppRules.digest(secondManifest)
+        let env = try signedTwoVariants(secondBase: secondBase, secondManifest: secondManifest, secondDigest: secondDigest)
+        let accepted = try store.accept(env)
+        let firstSelection = try store.selection(index: accepted, baseDiskID: Self.base, hostVersion: "0.1.33")
+        let secondSelection = try store.selection(index: accepted, baseDiskID: secondBase, hostVersion: "0.1.33")
+
+        let debRequests = OSAllocatedUnfairLock(initialState: 0)
+        Origin.set { request in
+            if request.url?.lastPathComponent == Self.manifestDigest + ".json" { return (200, [:], Self.manifest) }
+            if request.url?.lastPathComponent == secondDigest + ".json" { return (200, [:], secondManifest) }
+            debRequests.withLock { $0 += 1 }
+            return (200, [:], Self.artifact)
+        }
+        try await store.cache(firstSelection)
+        XCTAssertEqual(debRequests.withLock { $0 }, 1)
+
+        // When APFS clonefile succeeds, space accounting only requires the manifest bytes (0 extra for cloned .deb).
+        let checkedSpace = OSAllocatedUnfairLock(initialState: [UInt64]())
+        store.hostSpaceOverride = { _, bytes in checkedSpace.withLock { $0.append(bytes) } }
+
+        let progress = ProgressSamples()
+        try await store.cache(secondSelection) { progress.add($0) }
+        XCTAssertEqual(debRequests.withLock { $0 }, 1, "Shared .deb must be reused across bundles without redownloading")
+        XCTAssertEqual(checkedSpace.withLock { $0 }, [UInt64(secondManifest.count)])
+        XCTAssertEqual(progress.values.first, .init(receivedBytes: 0, totalBytes: secondSelection.downloadBytes))
+        XCTAssertEqual(progress.values.last, .init(receivedBytes: secondSelection.downloadBytes, totalBytes: secondSelection.downloadBytes))
+
+        let firstPack = store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest).appendingPathComponent(Self.pkg + ".deb")
+        let secondPack = store.paths.appSHA256Dir.appendingPathComponent(secondDigest).appendingPathComponent(Self.pkg + ".deb")
+        var statA = stat()
+        var statB = stat()
+        XCTAssertEqual(lstat(firstPack.path, &statA), 0)
+        XCTAssertEqual(lstat(secondPack.path, &statB), 0)
+        XCTAssertEqual(statA.st_mode & 0o7777, 0o444)
+        XCTAssertEqual(statB.st_mode & 0o7777, 0o444)
+        XCTAssertEqual(statA.st_nlink, 1, "Original sealed artifact must keep st_nlink == 1")
+        XCTAssertEqual(statB.st_nlink, 1, "Cloned sealed artifact must keep st_nlink == 1")
+        XCTAssertNotEqual(statA.st_ino, statB.st_ino, "APFS clonefile produces an independent inode")
+
+        let disk = store.paths.root.appendingPathComponent("fixture.raw")
+        try Data(count: 4096).write(to: disk)
+        try store.admit(firstSelection, previousDigest: nil, disk: disk) { lease, _ in
+            XCTAssertEqual(lease.manifest.baseDiskID, Self.base)
+        }
+        try store.admit(secondSelection, previousDigest: nil, disk: disk) { lease, _ in
+            XCTAssertEqual(lease.manifest.baseDiskID, secondBase)
+        }
+    }
+
+    func testCrossBundleReuseFallsBackToVerifiedCopyWhenClonefileFails() async throws {
+        var store = try makeStore()
+        let secondBase = String(repeating: "e", count: 64)
+        let secondManifest = Data(#"{"version":1,"app_id":"claude-desktop","app_version":"1:2.0~rc1-1","base_disk_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","architecture":"arm64","packages":[{"name":"claude-desktop","version":"1:2.0~rc1-1","architecture":"arm64","size":9,"sha256":"97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"}],"base_packages":[],"ext4_peak_bytes":1073741824,"ext4_peak_inodes":4096,"apfs_growth_bytes":1200000000,"keyring_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#.utf8)
+        let secondDigest = DesktopAppRules.digest(secondManifest)
+        let env = try signedTwoVariants(secondBase: secondBase, secondManifest: secondManifest, secondDigest: secondDigest)
+        let accepted = try store.accept(env)
+        let firstSelection = try store.selection(index: accepted, baseDiskID: Self.base, hostVersion: "0.1.33")
+        let secondSelection = try store.selection(index: accepted, baseDiskID: secondBase, hostVersion: "0.1.33")
+
+        let debRequests = OSAllocatedUnfairLock(initialState: 0)
+        Origin.set { request in
+            if request.url?.lastPathComponent == Self.manifestDigest + ".json" { return (200, [:], Self.manifest) }
+            if request.url?.lastPathComponent == secondDigest + ".json" { return (200, [:], secondManifest) }
+            debRequests.withLock { $0 += 1 }
+            return (200, [:], Self.artifact)
+        }
+        try await store.cache(firstSelection)
+        XCTAssertEqual(debRequests.withLock { $0 }, 1)
+
+        // Simulate EXDEV / ENOTSUP from fclonefileat: must fall back to verified local copy with 0 .deb requests.
+        let cloneAttempts = OSAllocatedUnfairLock(initialState: 0)
+        store.cloneArtifact = { _, _, _ in
+            cloneAttempts.withLock { $0 += 1 }
+            errno = EXDEV
+            return -1
+        }
+        try await store.cache(secondSelection)
+        XCTAssertGreaterThanOrEqual(cloneAttempts.withLock { $0 }, 1)
+        XCTAssertEqual(debRequests.withLock { $0 }, 1, "Fallback copy must still avoid redownloading shared .deb")
+
+        let secondPack = store.paths.appSHA256Dir.appendingPathComponent(secondDigest).appendingPathComponent(Self.pkg + ".deb")
+        XCTAssertEqual(try Data(contentsOf: secondPack), Self.artifact)
+        var info = stat()
+        XCTAssertEqual(lstat(secondPack.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o7777, 0o444)
+        XCTAssertEqual(info.st_nlink, 1)
+    }
+
+    func testCrossBundleReuseFallsBackToDownloadWhenExistingArtifactIsCorrupted() async throws {
+        let store = try makeStore()
+        let secondBase = String(repeating: "e", count: 64)
+        let secondManifest = Data(#"{"version":1,"app_id":"claude-desktop","app_version":"1:2.0~rc1-1","base_disk_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","architecture":"arm64","packages":[{"name":"claude-desktop","version":"1:2.0~rc1-1","architecture":"arm64","size":9,"sha256":"97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"}],"base_packages":[],"ext4_peak_bytes":1073741824,"ext4_peak_inodes":4096,"apfs_growth_bytes":1200000000,"keyring_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#.utf8)
+        let secondDigest = DesktopAppRules.digest(secondManifest)
+        let env = try signedTwoVariants(secondBase: secondBase, secondManifest: secondManifest, secondDigest: secondDigest)
+        let accepted = try store.accept(env)
+        let firstSelection = try store.selection(index: accepted, baseDiskID: Self.base, hostVersion: "0.1.33")
+        let secondSelection = try store.selection(index: accepted, baseDiskID: secondBase, hostVersion: "0.1.33")
+
+        let debRequests = OSAllocatedUnfairLock(initialState: 0)
+        Origin.set { request in
+            if request.url?.lastPathComponent == Self.manifestDigest + ".json" { return (200, [:], Self.manifest) }
+            if request.url?.lastPathComponent == secondDigest + ".json" { return (200, [:], secondManifest) }
+            debRequests.withLock { $0 += 1 }
+            return (200, [:], Self.artifact)
+        }
+        try await store.cache(firstSelection)
+        XCTAssertEqual(debRequests.withLock { $0 }, 1)
+
+        // Corrupt the first bundle's .deb (same byte length, different content) and re-seal.
+        let firstDir = store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest)
+        let firstPack = firstDir.appendingPathComponent(Self.pkg + ".deb")
+        XCTAssertEqual(chmod(firstDir.path, 0o700), 0)
+        XCTAssertEqual(chmod(firstPack.path, 0o600), 0)
+        let corrupted = Data("XXXX deb\n".utf8)
+        XCTAssertEqual(corrupted.count, Self.artifact.count)
+        try corrupted.write(to: firstPack)
+        XCTAssertEqual(chmod(firstPack.path, 0o444), 0)
+        XCTAssertEqual(chmod(firstDir.path, 0o555), 0)
+
+        // Caching secondSelection must reject the corrupted artifact and redownload a clean copy.
+        try await store.cache(secondSelection)
+        XCTAssertEqual(debRequests.withLock { $0 }, 2, "Corrupted cached artifact must be rejected and redownloaded")
+        let secondPack = store.paths.appSHA256Dir.appendingPathComponent(secondDigest).appendingPathComponent(Self.pkg + ".deb")
+        XCTAssertEqual(try Data(contentsOf: secondPack), Self.artifact)
+    }
+
+    func testOrphanBundleReclamationRemovesUnreferencedAndPreservesReferencedAndLeased() async throws {
+        let store = try makeStore()
+        let secondBase = String(repeating: "e", count: 64)
+        let secondManifest = Data(#"{"version":1,"app_id":"claude-desktop","app_version":"1:2.0~rc1-1","base_disk_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","architecture":"arm64","packages":[{"name":"claude-desktop","version":"1:2.0~rc1-1","architecture":"arm64","size":9,"sha256":"97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"}],"base_packages":[],"ext4_peak_bytes":1073741824,"ext4_peak_inodes":4096,"apfs_growth_bytes":1200000000,"keyring_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#.utf8)
+        let secondDigest = DesktopAppRules.digest(secondManifest)
+        let env = try signedTwoVariants(secondBase: secondBase, secondManifest: secondManifest, secondDigest: secondDigest)
+        let accepted = try store.accept(env)
+        let firstSelection = try store.selection(index: accepted, baseDiskID: Self.base, hostVersion: "0.1.33")
+        let secondSelection = try store.selection(index: accepted, baseDiskID: secondBase, hostVersion: "0.1.33")
+
+        Origin.set { request in
+            if request.url?.lastPathComponent == Self.manifestDigest + ".json" { return (200, [:], Self.manifest) }
+            if request.url?.lastPathComponent == secondDigest + ".json" { return (200, [:], secondManifest) }
+            return (200, [:], Self.artifact)
+        }
+        try await store.cache(firstSelection)
+        try await store.cache(secondSelection)
+        XCTAssertEqual(Set(try store.library().entries.first?.bundles.map(\.digest) ?? []),
+                       [Self.manifestDigest, secondDigest])
+
+        // Create one real account referencing only Self.base.
+        let accountStore = AccountStore(paths: store.paths, secrets: MemorySecretStore())
+        let acctID = try XCTUnwrap(AccountID("acct1"))
+        try accountStore.save(AccountConfig(
+            id: acctID, displayName: "Acct 1", macAddress: "02:11:22:33:44:55",
+            cpus: 2, memoryMiB: 4096, network: .offline, proxy: nil,
+            machineIdB64: "AAAA", baseDiskID: Self.base
+        ))
+        let acctDir = store.paths.accountDir(acctID)
+        let diskURL = store.paths.disk(acctID)
+        try Data(count: 4096).write(to: diskURL)
+        var reg = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: diskURL), neverAdmitted: false)
+        try reg.write(in: acctDir, root: store.paths.root)
+
+        // 1. Reclaim removes unreferenced secondDigest while keeping Self.base's bundle.
+        let reclaimed1 = try store.reclaimOrphanBundles()
+        XCTAssertEqual(reclaimed1, [secondDigest])
+        XCTAssertEqual(try store.library().entries.first?.bundles.map(\.digest), [Self.manifestDigest])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.appSHA256Dir.appendingPathComponent(secondDigest).path))
+
+        // 2. Active BundleLease strictly protects an otherwise unreferenced bundle.
+        try await store.cache(secondSelection)
+        do {
+            let lease = try store.admit(secondSelection, previousDigest: nil, disk: diskURL) { lease, _ in lease }
+            XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty, "Leased bundle must not be reclaimed")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: store.paths.appSHA256Dir.appendingPathComponent(secondDigest).path))
+            withExtendedLifetime(lease) {}
+        }
+        XCTAssertEqual(try store.reclaimOrphanBundles(), [secondDigest], "Bundle is reclaimed once lease is released")
+
+        // 3. Installed digest in desktop-apps.json strictly protects bundle even if config.baseDiskID differs.
+        try await store.cache(secondSelection)
+        reg.apps = [.init(version: secondSelection.app.version, digest: secondDigest)]
+        try reg.write(in: acctDir, root: store.paths.root)
+        XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty, "Installed digest must not be reclaimed")
+
+        // 4. Pending desktop job strictly aborts reclamation.
+        reg.apps = []
+        reg.pending = .init(jobID: DesktopGuest.newID(), kind: .install)
+        try reg.write(in: acctDir, root: store.paths.root)
+        XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty, "Pending job must abort orphan reclamation")
+        reg.pending = nil
+        try reg.write(in: acctDir, root: store.paths.root)
+
+        // 5. Active transfer lock in part/ strictly protects digest.
+        let lockPath = store.paths.appPartDir.appendingPathComponent(secondDigest + ".lock").path
+        let lockFD = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(lockFD, 0)
+        XCTAssertEqual(flock(lockFD, LOCK_EX | LOCK_NB), 0)
+        XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty, "Active transfer lock must protect digest")
+        close(lockFD)
+
+        // 6. Removing all accounts reclaims all bundles and leaves a valid empty library.
+        try FileManager.default.removeItem(at: acctDir)
+        let reclaimedAll = try store.reclaimOrphanBundles()
+        XCTAssertEqual(reclaimedAll, [Self.manifestDigest, secondDigest])
+        XCTAssertTrue(try store.library().entries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.appSHA256Dir.appendingPathComponent(secondDigest).path))
+    }
+
+    private func signedTwoVariants(secondBase: String, secondManifest: Data, secondDigest: String) throws -> Data {
+        let app: [String: Any] = [
+            "id": DesktopGuest.appID, "name": "Desktop", "version": "1:2.0~rc1-1", "min_app_version": "0.1.21",
+            "variants": [
+                ["base_disk_id": Self.base, "architecture": "arm64", "manifest_sha256": Self.manifestDigest,
+                 "manifest_size": Self.manifest.count,
+                 "artifacts": [["sha256": Self.pkg, "size": Self.artifact.count, "url": Self.url]]],
+                ["base_disk_id": secondBase, "architecture": "arm64", "manifest_sha256": secondDigest,
+                 "manifest_size": secondManifest.count,
+                 "artifacts": [["sha256": Self.pkg, "size": Self.artifact.count, "url": Self.url]]]
+            ]
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "format": "cchouse-desktop-app-index", "version": 1, "serial": 1,
+            "issued_at": "2026-12-10T00:00:00Z", "expires_at": "2026-12-11T00:00:00Z",
+            "apps": [app], "revoked": []
+        ], options: .sortedKeys)
+        let sig = try signer.signature(for: Data("cchouse-desktop-app-index-v1\0".utf8) + payload)
+        return try JSONSerialization.data(withJSONObject: [
+            "payload": DesktopAppRules.base64URL(payload),
+            "signatures": [["key_id": DesktopAppRules.keyID(signer.publicKey), "sig": DesktopAppRules.base64URL(sig)]]
+        ])
     }
 
     private func makeStore() throws -> DesktopArtifactStore {
