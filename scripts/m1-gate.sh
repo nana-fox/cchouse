@@ -313,12 +313,39 @@ run_l1() {
   else fail "N5 非法节点链接：期望 invalid_config，实际 ${n5:-（已启动）}"; fi
 
   log ""; log "### resolve-dial-ip（宿主 DoH 解析节点拨号 IP，无凭据）"
-  r="$(printf '%s' '{"host":"dns.google","timeout_ms":8000}' | timeout_run 30 "$BIN/cch-nethelper" resolve-dial-ip 2>"$WORK/d1.err")"
-  local dip dsrc; dip="$(jget ip <<<"$r")"; dsrc="$(jget source <<<"$r")"
-  if [ "$(jget host <<<"$r")" = dns.google ] && kit public-ipv4 "$dip" && { [ "$dsrc" = google_doh ] || [ "$dsrc" = cloudflare_doh ]; }; then
-    pass "D1 resolve-dial-ip 公共域名 → 公网 IPv4（${dsrc}）"
+  # Parse before shell substitution can strip trailing newlines from field values.
+  # pipefail preserves a nonzero helper status even when stdout looks valid.
+  local d1
+  if d1="$(printf '%s' '{"host":"dns.google","timeout_ms":8000}' |
+    timeout_run 30 "$BIN/cch-nethelper" resolve-dial-ip 2>/dev/null |
+    python3 -I -c '
+import json, re, sys
+try:
+    doc = json.load(sys.stdin)
+except (ValueError, RecursionError):
+    doc = None
+if not isinstance(doc, dict):
+    print("JSON")
+elif doc.get("host") != "dns.google":
+    print("host")
+elif doc.get("source") not in ("google_doh", "cloudflare_doh", "alidns_doh", "dnspod_doh"):  # dial_ip.rs
+    print("source")
+elif not isinstance(doc.get("ip"), str) or not re.fullmatch(r"[0-9.]{7,15}", doc["ip"]):
+    print("ip")
+else:
+    print(doc["source"], doc["ip"])')"; then
+    case "$d1" in
+      JSON) fail "D1 resolve-dial-ip 响应不是有效 JSON 对象" ;;
+      host|source|ip) fail "D1 resolve-dial-ip ${d1} 字段缺失或不匹配" ;;
+      *)
+        if kit public-ipv4 "${d1#* }"; then
+          pass "D1 resolve-dial-ip 公共域名 → 公网 IPv4（${d1%% *}）"
+        else
+          fail "D1 resolve-dial-ip ip 字段不是公网 IPv4"
+        fi ;;
+    esac
   else
-    fail "D1 resolve-dial-ip 未得到公网 IPv4（$(head -1 "$WORK/d1.err" | jget error_code)）"
+    fail "D1 resolve-dial-ip 探测失败（退出码 $?）"
   fi
   printf '%s' '{"host":"203.0.113.9","timeout_ms":4000}' |
     timeout_run 20 "$BIN/cch-nethelper" resolve-dial-ip >/dev/null 2>"$WORK/d2.err"
