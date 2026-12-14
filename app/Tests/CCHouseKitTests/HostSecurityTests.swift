@@ -308,6 +308,7 @@ final class DataRootGuardTests: XCTestCase {
         XCTAssertTrue(model.contains("DispatchQueue.main.async { self?.layoutRefused(r) }"))
         let delegate = try String(contentsOf: dir.appendingPathComponent("AppDelegate.swift"), encoding: .utf8)
         XCTAssertTrue(delegate.contains("model = try AppModel(paths: paths)"))
-        XCTAssertEqual(delegate.components(separatedBy: "refuseDataRoot(paths, error)").count - 1, 2)
+        XCTAssertEqual(delegate.components(separatedBy: "handleDataRootRefusal(paths, error, allowArchive: true)").count - 1, 1)
+        XCTAssertEqual(delegate.components(separatedBy: "refuseDataRoot(paths, error)").count - 1, 1)
     }
 }
