@@ -71,16 +71,21 @@ struct AccountUpgrade: Sendable {
     let paths: CCHPaths
     let id: AccountID
 
-    var packages: [DebPackage] {
+    static func packages(in manifest: RuntimeManifest) -> [DebPackage] {
         manifest.debPackages.filter { ["chromium", "chromium-common"].contains($0.name) }
     }
 
-    var supported: Bool {
+    static func supports(_ manifest: RuntimeManifest) -> Bool {
         // Both recipes use the same desktop delta. Existing accounts keep their initrd.
-        ["13.20261211.1", "13.20261213.1"].contains(manifest.manifestVersion) && packages.count == 2
+        let packages = packages(in: manifest)
+        return ["13.20261211.1", "13.20261213.1"].contains(manifest.manifestVersion) && packages.count == 2
             && Set(packages.map(\.name)) == ["chromium", "chromium-common"]
             && packages.allSatisfy { $0.arch == "arm64" }
     }
+
+    var packages: [DebPackage] { Self.packages(in: manifest) }
+
+    var supported: Bool { Self.supports(manifest) }
 
     static let foregroundRetryDelays: [Duration] = [.seconds(2), .seconds(5)]
 

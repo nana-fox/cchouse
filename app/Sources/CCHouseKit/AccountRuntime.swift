@@ -674,8 +674,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         return operation?.kind.status
     }
 
-    /// Start only after the current template is committed. Verify or fetch the
-    /// delta before opening a journal or giving maintenance access to the disk.
+    /// Independent of base image provisioning: requires only a supported bundled manifest.
+    /// Verify or fetch the delta before opening a journal or giving maintenance access to the disk.
     /// Pre-boot failures remain retryable; guest disk shortages allow one ordinary
     /// boot before retrying; deterministic skips or crashes lock for this app run.
     private func beginUpgradeIfReady(displayPixels: CGSize?, bootLabel: String?,

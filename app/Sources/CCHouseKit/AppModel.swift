@@ -589,7 +589,7 @@ final class AppModel: ObservableObject {
         rt.setColorScheme(guestColorScheme)
         rt.upgradeManifest = { [weak self] in
             guard let self, let manifest = self.baseSetup?.manifest,
-                  self.baseInfo?.diskID == manifest.diskID else { return nil }
+                  AccountUpgrade.supports(manifest) else { return nil }
             return manifest
         }
         rt.prepareUpgradePackages = { [weak self] upgrade in
@@ -771,22 +771,15 @@ final class AppModel: ObservableObject {
         return runtimes.contains { $0.vmState != .stopped } ? "有账号在运行，请先关机" : nil
     }
 
-    var baseUpdateBlock: String? {
-        if baseSetup.isWorking { return "正在准备运行环境…" }
-        if claudeCache.isWorking { return "请等 Claude Code 下载完成" }
-        return runtimeUpdateRefusal
-    }
-
     func startRuntimePreparation(automatic: Bool = false) {
         guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
         if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
         baseSetup.start(allowNonForwardBaseReplacement: !automatic)
     }
 
-    func updateBase() {
-        if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
-        sheet = .baseSetup
-        startRuntimePreparation()
+    func retryBackgroundBaseUpdate() {
+        guard !isQuitting else { return }
+        baseSetup.retryBackgroundUpdate()
     }
 
     private func setupFinished(_ ok: Bool, background: Bool) {
@@ -1068,30 +1061,28 @@ final class AppModel: ObservableObject {
         let upgradeManifest = rt.upgradeManifest()
         let canAutoUpgrade: Bool = {
             guard let manifest = upgradeManifest,
-                  baseInfo?.diskID == manifest.diskID,
                   rt.config.needsSystemUpgrade(to: manifest.diskID),
                   !rt.restorePending,
                   rt.systemUpgradeSkip == nil else { return false }
-            return AccountUpgrade(manifest: manifest, paths: rt.paths, id: rt.id).supported
+            return AccountUpgrade.supports(manifest)
         }()
-        let baseUpdatingInBackground: Bool = {
+        let baseBackgroundStatus: String? = {
             guard let manifest = baseSetup.manifest,
-                  baseInfo?.diskID != manifest.diskID else { return false }
+                  baseInfo?.diskID != manifest.diskID,
+                  rt.config.desktopDiskID != manifest.diskID,
+                  RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: manifest) else { return nil }
             switch baseSetup.backgroundPhase {
             case .downloading, .waitingForIdle, .provisioning, .retryScheduled:
-                return true
+                return DesktopAppUX.baseUpdating
             case .idle:
-                return RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: manifest)
-            case .pausedInsufficientDiskSpace, .failed:
-                return false
+                return baseSetup.downloadPaused ? nil : DesktopAppUX.baseUpdating
+            case .pausedInsufficientDiskSpace(let required, let available):
+                return DesktopAppUX.baseUpdateInsufficientSpace(required: required, available: available)
+            case .failed:
+                return DesktopAppUX.baseUpdateFailed
             }
         }()
         let legacyStatus: String = {
-            if baseUpdatingInBackground,
-               let target = baseSetup.manifest?.diskID,
-               rt.config.desktopDiskID != target {
-                return DesktopAppUX.baseUpdating
-            }
             if canAutoUpgrade {
                 return rt.vmState == .running ? DesktopAppUX.autoUpgradeRunning : DesktopAppUX.autoUpgradeStopped
             }
@@ -1101,8 +1092,12 @@ final class AppModel: ObservableObject {
             case .failed:
                 return DesktopAppUX.upgradeSkippedFailed
             case nil:
-                return DesktopAppUX.legacy
+                break
             }
+            if let baseBackgroundStatus {
+                return baseBackgroundStatus
+            }
+            return DesktopAppUX.legacy
         }()
         let unalignedLegacyDisk: Bool = {
             guard installed == nil, selection == nil, !active,
@@ -1111,7 +1106,17 @@ final class AppModel: ObservableObject {
                   let app = index.apps.first, app.supports(hostVersion: desktopHostVersion()) else {
                 return false
             }
-            if baseUpdatingInBackground, let target = baseSetup.manifest?.diskID,
+            if let currentDisk = rt.config.desktopDiskID,
+               app.variants.contains(where: { $0.baseDiskID == currentDisk }) {
+                return false
+            }
+            if let target = upgradeManifest?.diskID,
+               canAutoUpgrade || rt.systemUpgradeSkip != nil,
+               app.variants.contains(where: { $0.baseDiskID == target }),
+               rt.config.desktopDiskID != target {
+                return true
+            }
+            if baseBackgroundStatus != nil, let target = baseSetup.manifest?.diskID,
                app.variants.contains(where: { $0.baseDiskID == target }),
                rt.config.desktopDiskID != target {
                 return true

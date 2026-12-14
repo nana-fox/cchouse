@@ -784,7 +784,10 @@ final class AccountUpgradeTests: XCTestCase {
         network: NetworkMode = .hostDirect,
         pendingFixedNode: Bool = false,
         restorePending: Bool = false,
-        revokeDesktopApp: Bool = false
+        revokeDesktopApp: Bool = false,
+        downloader: (any ComponentDownloaderProtocol)? = nil,
+        provisioner: (any LocalProvisionerProtocol)? = nil,
+        freeBytes: (@Sendable (URL) throws -> UInt64)? = nil
     ) throws -> OverviewRowFixture {
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-upg-row-\(UUID().uuidString.prefix(8))")
         let paths = CCHPaths(root: root)
@@ -877,9 +880,10 @@ final class AccountUpgradeTests: XCTestCase {
         let inputs = BaseSetup.Inputs(
             manifest: manifest,
             indexSize: 1024,
-            downloader: HangingDownloader(),
-            provisioner: StubProvisioner(),
-            guestBin: StubGuestBin(dir: paths.baseDir)
+            downloader: downloader ?? HangingDownloader(),
+            provisioner: provisioner ?? StubProvisioner(),
+            guestBin: StubGuestBin(dir: paths.baseDir),
+            freeBytes: freeBytes ?? { try ComponentDownloader.availableBytes(at: $0) }
         )
         _ = NSApplication.shared
         let model = try AppModel(paths: paths, secrets: MemorySecretStore(), baseSetupInputs: inputs)
@@ -914,6 +918,9 @@ final class AccountUpgradeTests: XCTestCase {
         pendingFixedNode: Bool = false,
         restorePending: Bool = false,
         revokeDesktopApp: Bool = false,
+        downloader: (any ComponentDownloaderProtocol)? = nil,
+        provisioner: (any LocalProvisionerProtocol)? = nil,
+        freeBytes: (@Sendable (URL) throws -> UInt64)? = nil,
         body: (OverviewRowFixture) async throws -> Void
     ) async throws {
         let fixture = try makeOverviewRowFixture(
@@ -926,7 +933,10 @@ final class AccountUpgradeTests: XCTestCase {
             network: network,
             pendingFixedNode: pendingFixedNode,
             restorePending: restorePending,
-            revokeDesktopApp: revokeDesktopApp
+            revokeDesktopApp: revokeDesktopApp,
+            downloader: downloader,
+            provisioner: provisioner,
+            freeBytes: freeBytes
         )
         do {
             try await body(fixture)
@@ -939,8 +949,14 @@ final class AccountUpgradeTests: XCTestCase {
 
     @MainActor
     func testOverviewRowState1BaseUpdatingInBackground() async throws {
+        // Non-auto-upgradeable account while base is updating in background shows baseUpdating copy.
         let oldDiskID = String(repeating: "1", count: 64)
-        try await withOverviewRowFixture(baseManifestVersion: "13.20261204.1", installedBaseDiskID: oldDiskID) { f in
+        try await withOverviewRowFixture(
+            baseManifestVersion: "13.20261204.1",
+            installedBaseDiskID: oldDiskID,
+            accountBaseVersion: "13.20261101.1",
+            accountBaseDiskSHA256: nil
+        ) { f in
             // Even before startBackgroundIfNeeded starts, RuntimeFreshness.canAutoUpgrade is true.
             let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
             XCTAssertEqual(stoppedRow.spec.text, "运行环境更新中，关闭所有账号后自动完成")
@@ -1082,6 +1098,266 @@ final class AccountUpgradeTests: XCTestCase {
         let message = AccountStore.StoreError.baseMissing.description
         XCTAssertEqual(message, "未找到运行环境，请先在 cchouse 中完成首次准备")
         XCTAssertFalse(message.contains("偏好设置"))
+    }
+
+    // MARK: - Issue #385: Decouple account upgrade from base provisioning & honest background failure states
+
+    private final class ScriptedDownloader: ComponentDownloaderProtocol, @unchecked Sendable {
+        private let lock = NSLock()
+        private var systemError: Error?
+        var upgradePrepareCalls = 0
+
+        init(systemError: Error? = nil) { self.systemError = systemError }
+
+        func setSystemError(_ error: Error?) {
+            lock.withLock { systemError = error }
+        }
+
+        func prepareSystemComponents(
+            _ manifest: RuntimeManifest,
+            progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
+        ) async throws -> PreparedSystemComponents {
+            if let error = lock.withLock({ systemError }) { throw error }
+            let placeholder = URL(fileURLWithPath: "/tmp")
+            return .init(debianImage: placeholder, packagesIndex: placeholder, debPackages: [:])
+        }
+
+        func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
+            lock.withLock { upgradePrepareCalls += 1 }
+            return allowDownload
+        }
+
+        func prepareClaudeCode(
+            _ manifest: RuntimeManifest,
+            progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
+        ) async throws -> PreparedClaudeComponent {
+            throw CancellationError()
+        }
+
+        func garbageCollect(retaining manifest: RuntimeManifest) async throws {}
+    }
+
+    @MainActor
+    func testAccountUpgradeDecoupledFromInstalledBaseDiskID() async throws {
+        // Real-world scenario: installed base is still older 13.20261204.1 (diskID != bundled 13.20261213.1),
+        // yet the existing 13.20261204.1 account must be eligible and able to upgrade immediately without
+        // waiting for base image provisioning.
+        let oldDiskID = "21ca8e" + String(repeating: "0", count: 58)
+        let downloader = ScriptedDownloader(systemError: ComponentDownloader.Failure.invalidCacheEntry)
+        try await withOverviewRowFixture(
+            baseManifestVersion: "13.20261204.1",
+            installedBaseDiskID: oldDiskID,
+            downloader: downloader
+        ) { f in
+            XCTAssertNotEqual(f.model.baseInfo?.diskID, f.manifest.diskID)
+            XCTAssertEqual(f.runtime.upgradeManifest()?.diskID, f.manifest.diskID,
+                           "upgradeManifest must not require installed base diskID to match bundled manifest")
+
+            // Stopped account shows autoUpgradeStopped rather than baseUpdating or legacy.
+            let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(stoppedRow.spec.text, DesktopAppUX.autoUpgradeStopped)
+            XCTAssertNil(stoppedRow.spec.remedy)
+
+            // Running account shows autoUpgradeRunning + .restart even before base updates.
+            self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
+            let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(runningRow.spec.text, DesktopAppUX.autoUpgradeRunning)
+            XCTAssertEqual(runningRow.spec.remedy, .restart)
+            f.runtime.teardown(error: nil)
+
+            // Even if background base download fails, account upgrade succeeds independently!
+            f.model.baseSetup.startBackgroundIfNeeded()
+            await f.model.baseSetup.waitUntilStopped()
+            if case .failed = f.model.baseSetup.backgroundPhase {} else {
+                XCTFail("expected background base failure, got \(f.model.baseSetup.backgroundPhase)")
+            }
+            var upgradeRuns = 0
+            f.runtime.runUpgradeForTesting = { _ in
+                upgradeRuns += 1
+                return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+            }
+            f.runtime.onStartVMForTesting = { plan, _, completion in
+                let instance = f.runtime.beginStartAttempt(mode: f.runtime.mode, bootLabel: nil,
+                                                           resources: plan, completion: completion)
+                f.runtime.desktopApps.beginVM(instance, disk: nil, registration: nil, share: nil, metadata: nil,
+                                              cpus: plan.cpus, memoryMiB: UInt64(plan.memoryMiB))
+                f.runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+                f.runtime.confirmGuestStartup(for: instance, desktopReady: true)
+                return true
+            }
+            let done = self.expectation(description: "decoupled account upgrade commits with old base")
+            f.runtime.start { result in
+                if case .failure(let error) = result { XCTFail("unexpected start failure: \(error)") }
+                done.fulfill()
+            }
+            await self.fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual(upgradeRuns, 1)
+            XCTAssertEqual(downloader.upgradePrepareCalls, 1)
+            XCTAssertEqual(try f.model.store.load(self.id).effectiveBaseDiskID, f.manifest.diskID)
+            XCTAssertEqual(f.model.store.baseInfo?.diskID, oldDiskID,
+                           "base image remains old while account upgrade succeeded independently")
+
+            // After decoupled upgrade commits, the account is ready for Claude Desktop install
+            // even while the host base image is still on oldDiskID.
+            f.runtime.teardown(error: nil)
+            let postUpgradeRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(postUpgradeRow.spec.open, .firstInstall)
+        }
+    }
+
+    @MainActor
+    func testModifiedSkipDoesNotPersistAcrossFreshAppLaunch() async throws {
+        let oldDiskID = "21ca8e" + String(repeating: "1", count: 58)
+        let root: URL
+        let paths: CCHPaths
+        let manifest: RuntimeManifest
+        do {
+            let fixture = try makeOverviewRowFixture(
+                baseManifestVersion: "13.20261204.1",
+                installedBaseDiskID: oldDiskID,
+                pendingFixedNode: true,
+                downloader: ScriptedDownloader()
+            )
+            root = fixture.root
+            paths = fixture.model.store.paths
+            manifest = fixture.manifest
+            fixture.runtime.runUpgradeForTesting = { _ in
+                .init(sawCompletionMarker: false, scriptExitCode: 78, didShutDownCleanly: true)
+            }
+            let firstDone = expectation(description: "exit 78 sets temporary modified skip")
+            fixture.runtime.start { _ in firstDone.fulfill() }
+            await fulfillment(of: [firstDone], timeout: 5)
+            XCTAssertEqual(fixture.runtime.systemUpgradeSkip, .modified)
+            XCTAssertNil(try fixture.model.store.load(id).effectiveBaseDiskID)
+
+            // Tear down first AppModel (simulating app quit / upgrade) so InstanceLock releases.
+            fixture.model.baseSetup.stop()
+            await fixture.model.baseSetup.waitUntilStopped()
+            fixture.model.shutdownControl()
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Launch a fresh AppModel against the same data directory (e.g. after upgrading the app).
+        let freshDownloader = ScriptedDownloader()
+        let freshInputs = BaseSetup.Inputs(
+            manifest: manifest,
+            indexSize: 1024,
+            downloader: freshDownloader,
+            provisioner: StubProvisioner(),
+            guestBin: StubGuestBin(dir: paths.baseDir)
+        )
+        let freshModel = try AppModel(paths: paths, secrets: MemorySecretStore(),
+                                      baseSetupInputs: freshInputs)
+        defer {
+            freshModel.baseSetup.stop()
+            freshModel.shutdownControl()
+        }
+        let freshRT = try XCTUnwrap(freshModel.runtime(id))
+        XCTAssertNil(freshRT.systemUpgradeSkip, ".modified skip must never persist across app launches/upgrades")
+
+        var rerunCount = 0
+        freshRT.runUpgradeForTesting = { _ in
+            rerunCount += 1
+            return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+        }
+        let secondDone = expectation(description: "fresh launch retries and commits upgrade")
+        freshRT.start { _ in secondDone.fulfill() }
+        await fulfillment(of: [secondDone], timeout: 5)
+        XCTAssertEqual(rerunCount, 1)
+        XCTAssertEqual(try freshModel.store.load(id).effectiveBaseDiskID, manifest.diskID)
+        XCTAssertNil(freshRT.systemUpgradeSkip)
+    }
+
+    @MainActor
+    func testBackgroundBaseFailureAndInsufficientSpaceDoNotFallBackToLegacy() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+
+        // Subcase A: background download fails -> must NOT fall back to DesktopAppUX.legacy.
+        do {
+            let failingDownloader = ScriptedDownloader(systemError: ComponentDownloader.Failure.invalidCacheEntry)
+            try await withOverviewRowFixture(
+                baseManifestVersion: "13.20261204.1",
+                installedBaseDiskID: oldDiskID,
+                accountBaseVersion: "13.20261101.1",
+                accountBaseDiskSHA256: nil,
+                downloader: failingDownloader
+            ) { f in
+                f.model.baseSetup.startBackgroundIfNeeded()
+                await f.model.baseSetup.waitUntilStopped()
+                if case .failed = f.model.baseSetup.backgroundPhase {} else {
+                    XCTFail("expected .failed phase, got \(f.model.baseSetup.backgroundPhase)")
+                }
+
+                let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+                XCTAssertEqual(stoppedRow.spec.text, DesktopAppUX.baseUpdateFailed)
+                XCTAssertNotEqual(stoppedRow.spec.text, DesktopAppUX.legacy)
+                XCTAssertTrue(stoppedRow.spec.red)
+                XCTAssertEqual(stoppedRow.spec.remedy, .retryBase)
+                XCTAssertEqual(stoppedRow.spec.remedy?.title, "重试")
+
+                self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
+                let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+                XCTAssertEqual(runningRow.spec.text, DesktopAppUX.baseUpdateFailed)
+                XCTAssertNotEqual(runningRow.spec.text, DesktopAppUX.legacy)
+                XCTAssertTrue(runningRow.spec.red)
+                XCTAssertEqual(runningRow.spec.remedy, .retryBase)
+                XCTAssertEqual(runningRow.spec.remedy?.title, "重试")
+
+                // Triggering the .retryBase action retries background base download while running
+                // and transitions cleanly into waitingForIdle.
+                failingDownloader.setSystemError(nil)
+                f.model.retryBackgroundBaseUpdate()
+                let deadline = ContinuousClock.now + .seconds(3)
+                while f.model.baseSetup.backgroundPhase != .waitingForIdle, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(f.model.baseSetup.backgroundPhase, .waitingForIdle)
+            }
+        }
+
+        // Subcase B: background paused due to insufficient disk space -> must NOT fall back to DesktopAppUX.legacy.
+        do {
+            let spaceError = ComponentDownloader.Failure.insufficientDiskSpace(
+                required: 5_000_000_000, available: 2_000_000_000
+            )
+            let spaceDownloader = ScriptedDownloader(systemError: spaceError)
+            try await withOverviewRowFixture(
+                baseManifestVersion: "13.20261204.1",
+                installedBaseDiskID: oldDiskID,
+                accountBaseVersion: "13.20261101.1",
+                accountBaseDiskSHA256: nil,
+                downloader: spaceDownloader
+            ) { f in
+                f.model.baseSetup.startBackgroundIfNeeded()
+                await f.model.baseSetup.waitUntilStopped()
+                XCTAssertEqual(f.model.baseSetup.backgroundPhase,
+                               .pausedInsufficientDiskSpace(required: 5_000_000_000, available: 2_000_000_000))
+
+                let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+                XCTAssertNotEqual(stoppedRow.spec.text, DesktopAppUX.legacy)
+                XCTAssertTrue(stoppedRow.spec.text.contains("空间不足"), "got: \(stoppedRow.spec.text)")
+                XCTAssertTrue(stoppedRow.spec.red)
+                XCTAssertEqual(stoppedRow.spec.remedy, .retryBase)
+                XCTAssertEqual(stoppedRow.spec.remedy?.title, "重试")
+
+                self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
+                let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+                XCTAssertNotEqual(runningRow.spec.text, DesktopAppUX.legacy)
+                XCTAssertTrue(runningRow.spec.text.contains("空间不足"), "got: \(runningRow.spec.text)")
+                XCTAssertTrue(runningRow.spec.red)
+                XCTAssertEqual(runningRow.spec.remedy, .retryBase)
+                XCTAssertEqual(runningRow.spec.remedy?.title, "重试")
+
+                // Triggering .retryBase after space recovers resumes background download.
+                spaceDownloader.setSystemError(nil)
+                f.model.retryBackgroundBaseUpdate()
+                let deadline = ContinuousClock.now + .seconds(3)
+                while f.model.baseSetup.backgroundPhase != .waitingForIdle, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(f.model.baseSetup.backgroundPhase, .waitingForIdle)
+            }
+        }
     }
 
 }

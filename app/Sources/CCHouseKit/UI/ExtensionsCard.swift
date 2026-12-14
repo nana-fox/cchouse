@@ -312,13 +312,14 @@ private struct DesktopExtensionRow: View {
         if let remedy = spec.remedy {
             switch remedy {
             case .bind: BindNetworkButton(rt: rt)
-            case .restart: Button(remedy.rawValue) { model.restart(rt) }.buttonStyle(.cc)
-            case .shutdown: Button(remedy.rawValue) { model.shutdown(rt) }.buttonStyle(.cc)
-            case .exportBackup: Button(remedy.rawValue) { model.presentGlobalSheet(.exportBackup(rt)) }.buttonStyle(.cc)
-            case .reload: Button(remedy.rawValue) { model.store.desktopCatalog.reload() }.buttonStyle(.cc)
-            case .catalog: Button(remedy.rawValue) { model.presentGlobalSheet(.extensions) }.buttonStyle(.cc)
+            case .restart: Button(remedy.title) { model.restart(rt) }.buttonStyle(.cc)
+            case .shutdown: Button(remedy.title) { model.shutdown(rt) }.buttonStyle(.cc)
+            case .exportBackup: Button(remedy.title) { model.presentGlobalSheet(.exportBackup(rt)) }.buttonStyle(.cc)
+            case .reload: Button(remedy.title) { model.store.desktopCatalog.reload() }.buttonStyle(.cc)
+            case .retryBase: Button(remedy.title) { model.retryBackgroundBaseUpdate() }.buttonStyle(.cc)
+            case .catalog: Button(remedy.title) { model.presentGlobalSheet(.extensions) }.buttonStyle(.cc)
             case .checkUpdate:
-                Button(remedy.rawValue) {
+                Button(remedy.title) {
                     if model.updater.availability.isAvailable {
                         model.checkForAppUpdates()
                     } else if model.presentGlobalSheet(.preferences) {
