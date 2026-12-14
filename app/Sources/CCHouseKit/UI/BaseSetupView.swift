@@ -47,8 +47,8 @@ struct BaseSetupView: View {
 
     var body: some View {
         if inSheet {
-            // Closing (× / Esc) only hides the sheet: a running download / install continues in the background
-            // (偏好设置 → 运行环境 →「查看进度」brings it back); stopping it is the separate 取消 button.
+            // Closing (× / Esc) only hides the sheet: a running download / install continues until
+            // cancelled explicitly with the 取消 button.
             let footer = sheetFooter
             CCSheet(title, closeBindsEscape: !footer.bindsEscape, onClose: { model.sheet = nil }) {
                 sheetContent

@@ -433,8 +433,8 @@ final class BaseBackgroundSetupTests: XCTestCase {
             model.prepareRuntimeOnFirstWindow()
             try await waitUntil { await worker.provisionCalls == 1 }
 
-            // User clicks manual update while background VM is running -> foreground drains old background VM.
-            model.updateBase()
+            // User triggers manual foreground setup while background VM is running -> foreground drains old background VM.
+            model.startRuntimePreparation()
             XCTAssertTrue(model.baseSetup.isWorking)
             XCTAssertTrue(rt.needsYieldBeforeStartVM(), "draining old background VM must still arbitrate account start")
 
@@ -446,14 +446,14 @@ final class BaseBackgroundSetupTests: XCTestCase {
             XCTAssertFalse(model.baseSetup.isWorking)
         }
 
-        // Subcase B: manual updateBase() is in foreground provisioning -> account start preempts & waits.
+        // Subcase B: foreground preparation is in provisioning -> account start preempts & waits.
         do {
             let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
                                                     delayCancelRelease: true)
             let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
             defer { dispose(model, rt, root) }
 
-            model.updateBase()
+            model.startRuntimePreparation()
             try await waitUntil { await worker.provisionCalls == 1 }
             XCTAssertTrue(model.baseSetup.isWorking)
             XCTAssertTrue(rt.needsYieldBeforeStartVM(), "foreground manual provisioning must arbitrate account start")
@@ -471,13 +471,13 @@ final class BaseBackgroundSetupTests: XCTestCase {
             XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
         }
 
-        // Subcase C: manual updateBase() is only downloading -> account start is NOT blocked or yielded.
+        // Subcase C: foreground preparation is only downloading -> account start is NOT blocked or yielded.
         do {
             let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendDownload: true)
             let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
             defer { dispose(model, rt, root) }
 
-            model.updateBase()
+            model.startRuntimePreparation()
             try await waitUntil { await worker.downloadCalls == 1 }
             XCTAssertTrue(model.baseSetup.isWorking)
             XCTAssertFalse(rt.preparationBlocksStart())
@@ -896,7 +896,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         try await waitUntil { await worker.provisionCalls == 1 }
         XCTAssertEqual(setup.backgroundPhase, .provisioning)
 
-        setup.cancelBackground()
+        setup.stop()
         await setup.waitUntilStopped()
 
         XCTAssertEqual(setup.backgroundPhase, .idle)
@@ -1197,6 +1197,174 @@ final class BaseBackgroundSetupTests: XCTestCase {
         await model.baseSetup.waitUntilStopped()
     }
 
+    // MARK: - Issue #385: Account upgrade vs background base provisioning mutual exclusion & idle resume
+
+    func testAccountUpgradeYieldsBackgroundProvisioningAndResumesBaseAfterAccountStops() async throws {
+        let oldDiskID = "21ca8e" + String(repeating: "0", count: 58)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID, version: "13.20261213.1")
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                delayCancelRelease: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, oldVersion: "13.20261204.1",
+                                                     manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        // Start background base provisioning and pause it while provisioning VM is live.
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.provisionCalls == 1 }
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .provisioning)
+        XCTAssertTrue(model.baseSetup.needsYieldForAccountStart)
+
+        var upgradeStartedBeforeRelease = false
+        var upgradeRuns = 0
+        var ordinaryBoots = 0
+        rt.runUpgradeForTesting = { _ in
+            upgradeRuns += 1
+            let released = await worker.cancelReleased
+            if !released { upgradeStartedBeforeRelease = true }
+            return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+        }
+        rt.onStartVMForTesting = { plan, _, completion in
+            ordinaryBoots += 1
+            let instance = rt.beginStartAttempt(mode: rt.mode, bootLabel: nil, resources: plan, completion: completion)
+            rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+            rt.confirmGuestStartup(for: instance, desktopReady: true)
+            return true
+        }
+
+        let started = expectation(description: "account upgrade finishes and boots")
+        rt.start { result in
+            if case .failure(let error) = result { XCTFail("unexpected start failure: \(error)") }
+            started.fulfill()
+        }
+
+        // Provisioning VM must be cancelled and account upgrade must wait until it releases.
+        try await waitUntil { await worker.provisionCancelled }
+        XCTAssertEqual(upgradeRuns, 0, "account upgrade must not start before background provisioning VM releases")
+
+        await worker.releaseCancel()
+        await fulfillment(of: [started], timeout: 5)
+
+        XCTAssertFalse(upgradeStartedBeforeRelease)
+        XCTAssertEqual(upgradeRuns, 1, "account must upgrade even though base is still old")
+        XCTAssertEqual(ordinaryBoots, 1)
+        XCTAssertEqual(try model.store.load(rt.id).effectiveBaseDiskID, newDiskID)
+        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID,
+                       "background base provisioning must stay parked while account is running")
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .waitingForIdle)
+        let provisionsWhileRunning = await worker.provisionCalls
+        XCTAssertEqual(provisionsWhileRunning, 1)
+
+        // Once the account stops, background base provisioning resumes automatically and commits newDiskID.
+        await worker.clearSuspension()
+        rt.teardown(error: nil)
+        try await waitUntil { model.store.baseInfo?.diskID == newDiskID }
+        let totalDownloads = await worker.downloadCalls
+        // 1 system download + 1 upgrade package prepare; no redundant second system download.
+        XCTAssertEqual(totalDownloads, 2)
+        let totalProvisions = await worker.provisionCalls
+        XCTAssertEqual(totalProvisions, 2)
+    }
+
+    func testNotifyResourceAvailabilityChangedResumesFromIdleAfterAccountsStop() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID, version: "13.20261213.1")
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, oldVersion: "13.20261204.1",
+                                                     manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        // Simulate an account already running while baseSetup is still .idle (e.g. after a prior yield/cancel).
+        boot(rt)
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+
+        // While the account is running, notifyResourceAvailabilityChanged must stay .idle.
+        model.baseSetup.notifyResourceAvailabilityChanged()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+        let downloadsWhileRunning = await worker.downloadCalls
+        XCTAssertEqual(downloadsWhileRunning, 0)
+
+        // When the account stops, notifyResourceAvailabilityChanged from .idle must kick off
+        // background download + provisioning and commit the new base.
+        rt.teardown(error: nil)
+        try await waitUntil { model.store.baseInfo?.diskID == newDiskID }
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+        let provisionsAfterStop = await worker.provisionCalls
+        XCTAssertEqual(provisionsAfterStop, 1)
+    }
+
+    func testRetryBackgroundBaseUpdateRecoversFromFailedAndInsufficientSpace() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID, version: "13.20261213.1")
+
+        // Subcase A: retry from .failed while an account is running -> downloads immediately,
+        // parks in .waitingForIdle, and commits once the account stops.
+        do {
+            let worker = ControlledBackgroundWorker(
+                newDiskID: newDiskID,
+                downloadError: ComponentDownloader.Failure.invalidCacheEntry
+            )
+            let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, oldVersion: "13.20261204.1",
+                                                         manifest: manifest, worker: worker)
+            defer { dispose(model, rt, root) }
+
+            boot(rt)
+            model.prepareRuntimeOnFirstWindow()
+            try await waitUntil {
+                if case .failed = model.baseSetup.backgroundPhase { return true }
+                return false
+            }
+
+            await worker.setDownloadError(nil)
+            model.retryBackgroundBaseUpdate()
+            try await waitUntil { model.baseSetup.backgroundPhase == .waitingForIdle }
+            XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+
+            rt.teardown(error: nil)
+            try await waitUntil { model.store.baseInfo?.diskID == newDiskID }
+            XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+        }
+
+        // Subcase B: retry from .pausedInsufficientDiskSpace after disk space recovers.
+        do {
+            let meter = DiskSpaceMeter(1_000_000_000)
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID, oldVersion: "13.20261204.1")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker,
+                freeBytes: { _ in meter.available }
+            )) { _ in }
+            setup.startBackgroundIfNeeded()
+            await setup.waitUntilStopped()
+            XCTAssertEqual(setup.backgroundPhase, .pausedInsufficientDiskSpace(
+                required: manifest.requiredFreeBytes, available: 1_000_000_000
+            ))
+
+            // Retrying while still short stays paused without spinning or redownloading.
+            setup.retryBackgroundUpdate()
+            await setup.waitUntilStopped()
+            XCTAssertEqual(setup.backgroundPhase, .pausedInsufficientDiskSpace(
+                required: manifest.requiredFreeBytes, available: 1_000_000_000
+            ))
+            let downloadsStillShort = await worker.downloadCalls
+            XCTAssertEqual(downloadsStillShort, 1)
+
+            // Retrying after space recovers reuses verified components and commits.
+            meter.set(manifest.requiredFreeBytes + 1_000_000_000)
+            setup.retryBackgroundUpdate()
+            await setup.waitUntilStopped()
+            XCTAssertEqual(setup.backgroundPhase, .idle)
+            XCTAssertEqual(store.baseInfo?.diskID, newDiskID)
+            let downloadsAfterRetry = await worker.downloadCalls
+            XCTAssertEqual(downloadsAfterRetry, 1)
+        }
+    }
+
     // MARK: - Fixtures
 
     private func sha256Hex(_ data: Data) -> String {
@@ -1260,7 +1428,8 @@ final class BaseBackgroundSetupTests: XCTestCase {
         return (store, ClaudeCache(paths: paths), root)
     }
 
-    private func makeModelFixture(oldDiskID: String, manifest: RuntimeManifest,
+    private func makeModelFixture(oldDiskID: String, oldVersion: String = "0.1.27",
+                                  manifest: RuntimeManifest,
                                   worker: ControlledBackgroundWorker,
                                   prewritePaused: Bool = false,
                                   prewritePartial: Bool = false) throws -> (AppModel, AccountRuntime, URL) {
@@ -1269,7 +1438,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths, secrets: MemorySecretStore())
         try store.prepareDirectories()
-        try commitFixtureBase(in: store, diskID: oldDiskID)
+        try commitFixtureBase(in: store, diskID: oldDiskID, version: oldVersion)
         try installFixtureClaude(in: paths)
         if prewritePaused {
             try FileOps.writeAtomically(Data("paused\n".utf8),

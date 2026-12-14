@@ -93,14 +93,17 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.memoryRequired { return row("账号内存不足") }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }
         if let environment = f.environment {
+            let baseError = DesktopAppUX.isBaseUpdateError(environment)
             let remedy: Remedy? = switch environment {
             case DesktopAppUX.legacy, DesktopAppUX.baseUpdating, DesktopAppUX.autoUpgradeStopped,
                  DesktopAppUX.upgradeSkippedModified, DesktopAppUX.upgradeSkippedFailed:
                 nil
+            case _ where baseError:
+                nil
             default:
                 .restart
             }
-            return row(environment, remedy: remedy)
+            return row(environment, red: baseError, remedy: remedy)
         }
         if let waiting = f.waiting { return row(waiting) }
         if case .space(let space) = f.failure {
@@ -113,13 +116,14 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.failure == .open { return row("打开失败", f.installed ? .current : .disabled, red: true) }
         if let authorization = f.authorization {
             if f.installed { return row(authorization, .current) }
+            let baseError = DesktopAppUX.isBaseUpdateError(authorization)
             let remedy: Remedy? = switch authorization {
             case ExtensionsSheetSpec.updateRequired: .checkUpdate
             case "应用列表已过期", "暂时无法验证应用列表": .catalog
             case DesktopAppUX.autoUpgradeRunning: .restart
             default: nil
             }
-            return row(authorization, remedy: remedy)
+            return row(authorization, red: baseError, remedy: remedy)
         }
         if f.knownActive {
             let status = f.hasWindow ? "运行中" : "后台运行中"
@@ -137,6 +141,17 @@ enum DesktopAppUX {
     static let binding = "需绑定独立网络"
     static let legacy = "这个账号建得较早，暂时装不了"
     static let baseUpdating = "运行环境更新中，关闭所有账号后自动完成"
+    static let baseUpdateFailed = "运行环境更新失败，请重试"
+    static let baseUpdateInsufficientSpacePrefix = "Mac 空间不足，运行环境更新已暂停"
+
+    static func baseUpdateInsufficientSpace(required: UInt64, available: UInt64) -> String {
+        guard required > available else { return baseUpdateInsufficientSpacePrefix }
+        return "\(baseUpdateInsufficientSpacePrefix)（还需 \(formatGB(required - available))）"
+    }
+
+    static func isBaseUpdateError(_ text: String) -> Bool {
+        text == baseUpdateFailed || text.hasPrefix(baseUpdateInsufficientSpacePrefix)
+    }
     static let autoUpgradeStopped = "启动账号后自动更新，之后可安装"
     static let autoUpgradeRunning = "重启账号后可安装"
     static let upgradeSkippedModified = "账号内系统文件被改过，已跳过自动更新"

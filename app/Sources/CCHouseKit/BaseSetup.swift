@@ -188,6 +188,7 @@ final class BaseSetup: ObservableObject {
     /// Protect its partial files from discard without starting base provisioning.
     func prepareUpgradePackages(_ upgrade: AccountUpgrade) async throws -> Bool {
         guard !stopped, let inputs, upgrade.manifest.diskID == inputs.manifest.diskID else { throw CancellationError() }
+        guard upgrade.supported else { throw ProvisioningError.invalidComponents }
         accountDownloads += 1
         defer {
             accountDownloads -= 1
@@ -358,8 +359,67 @@ final class BaseSetup: ObservableObject {
                 backgroundFailureRetryableOnNetwork = false
                 startBackgroundDownload(inputs: inputs)
             }
-        case .idle, .downloading, .provisioning, .retryScheduled, .failed:
+        case .idle:
+            guard canProvisionNow(),
+                  RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else { return }
+            if let components = preparedSystemComponents {
+                scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
+            } else {
+                backgroundRetryAttempt = 0
+                backgroundFailureRetryableOnNetwork = false
+                startBackgroundDownload(inputs: inputs)
+            }
+        case .downloading, .provisioning, .retryScheduled, .failed:
             return
+        }
+    }
+
+    /// Retries a failed, disk-space-paused, backoff-waiting, or idle background base update.
+    /// Safe to call while accounts are running: downloads run without starting a VM, and
+    /// provisioning automatically waits until all accounts are stopped.
+    func retryBackgroundUpdate() {
+        guard !stopped, work == nil, let inputs else { return }
+        guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else {
+            preparedSystemComponents = nil
+            backgroundPhase = .idle
+            return
+        }
+        guard clearLegacyBackgroundPauseIfNeeded() else { return }
+        switch backgroundPhase {
+        case .downloading, .provisioning:
+            return
+        case .waitingForIdle:
+            guard backgroundTask == nil else { return }
+            if let components = preparedSystemComponents {
+                scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
+            } else {
+                backgroundRetryAttempt = 0
+                backgroundFailureRetryableOnNetwork = false
+                startBackgroundDownload(inputs: inputs)
+            }
+        case .retryScheduled:
+            let previous = cancelBackgroundTask()
+            startBackgroundDownload(inputs: inputs, after: previous)
+        case .pausedInsufficientDiskSpace(let required, _):
+            guard backgroundTask == nil else { return }
+            let threshold = max(required, inputs.manifest.requiredFreeBytes)
+            if let components = preparedSystemComponents {
+                let available = (try? inputs.freeBytes(store.paths.root)) ?? 0
+                guard available >= threshold else {
+                    backgroundPhase = .pausedInsufficientDiskSpace(required: threshold, available: available)
+                    return
+                }
+                scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
+            } else {
+                backgroundRetryAttempt = 0
+                backgroundFailureRetryableOnNetwork = false
+                startBackgroundDownload(inputs: inputs)
+            }
+        case .failed, .idle:
+            guard backgroundTask == nil else { return }
+            backgroundRetryAttempt = 0
+            backgroundFailureRetryableOnNetwork = false
+            startBackgroundDownload(inputs: inputs)
         }
     }
 
@@ -417,10 +477,6 @@ final class BaseSetup: ObservableObject {
         case .idle, .downloading, .waitingForIdle, .provisioning, .pausedInsufficientDiskSpace, .failed:
             break
         }
-    }
-
-    func cancelBackground() {
-        _ = cancelBackgroundTask()
     }
 
     @discardableResult
