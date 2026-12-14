@@ -116,11 +116,13 @@ final class ClaudeCacheTests: XCTestCase {
         var body = Data()
         var onRequest: (() -> Void)?
         var hold = false
+        var error: Error? = nil
     }
 
     private final class ReleaseProtocol: URLProtocol, @unchecked Sendable {
         struct Server {
             var routes: [String: Reply] = [:]
+            var sequences: [String: [Reply]] = [:]
             var requests: [String] = []
         }
 
@@ -138,17 +140,35 @@ final class ClaudeCacheTests: XCTestCase {
             let path = String(url.path.dropFirst("/claude-code-releases".count))
             let reply = Self.server.withLock { server in
                 server.requests.append(path)
+                if var queue = server.sequences[path], !queue.isEmpty {
+                    let next = queue.removeFirst()
+                    server.sequences[path] = queue
+                    return next
+                }
                 return server.routes[path] ?? Reply(status: 404)
             }
+            if let error = reply.error, reply.body.isEmpty {
+                reply.onRequest?()
+                client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
+            let headers = (reply.error != nil && !reply.body.isEmpty) ? ["Content-Type": "application/octet-stream"] : nil
             let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1",
-                                           headerFields: nil)!
+                                           headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             for offset in stride(from: 0, to: reply.body.count, by: 32 << 10) {
                 let end = min(offset + (32 << 10), reply.body.count)
                 client?.urlProtocol(self, didLoad: reply.body.subdata(in: offset..<end))
             }
             reply.onRequest?()
-            if !reply.hold { client?.urlProtocolDidFinishLoading(self) }
+            if let error = reply.error {
+                let client = self.client
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            } else if !reply.hold {
+                client?.urlProtocolDidFinishLoading(self)
+            }
         }
 
         override func stopLoading() {}
@@ -164,14 +184,15 @@ final class ClaudeCacheTests: XCTestCase {
         return CCHPaths(root: root)
     }
 
-    @MainActor private func makeCache(_ paths: CCHPaths) -> ClaudeCache {
+    @MainActor private func makeCache(_ paths: CCHPaths,
+                                      retryDelays: [Duration] = TransientNetworkRetry.defaultDelays) -> ClaudeCache {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ReleaseProtocol.self]
-        return ClaudeCache(paths: paths, configuration: config)
+        return ClaudeCache(paths: paths, configuration: config, retryDelays: retryDelays)
     }
 
-    private func serve(_ routes: [String: Reply]) {
-        ReleaseProtocol.server.withLock { $0 = .init(routes: routes) }
+    private func serve(_ routes: [String: Reply], sequences: [String: [Reply]] = [:]) {
+        ReleaseProtocol.server.withLock { $0 = .init(routes: routes, sequences: sequences) }
     }
 
     private var requests: [String] { ReleaseProtocol.server.withLock { $0.requests } }
@@ -466,6 +487,86 @@ final class ClaudeCacheTests: XCTestCase {
             XCTAssertEqual(share.directory.url, paths.claudeCacheDir)
             XCTAssertEqual(try fm.attributesOfItem(atPath: paths.claudeCacheDir.path)[.posixPermissions] as? Int, 0o755)
         }
+    }
+
+    @MainActor func testTransientURLErrorRetriesMetadataAndBinaryDownloadWithTempCleanup() async throws {
+        let paths = paths()
+        let cache = makeCache(paths, retryDelays: [.zero, .zero])
+        let raw = Data("claude binary payload for retry test".utf8)
+        let compressed = zstd(raw)
+        let tls9816 = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorSecureConnectionFailed,
+            userInfo: ["_kCFStreamErrorDomainKey": 3, "_kCFStreamErrorCodeKey": -9816]
+        )
+
+        serve(
+            [
+                "/\(version)/manifest.json": try manifest(version, data: raw),
+                "/\(version)/manifest.zst.json": try manifest(version, data: compressed),
+            ],
+            sequences: [
+                "/latest": [
+                    Reply(error: tls9816),
+                    Reply(body: Data((version + "\n").utf8)),
+                ],
+                "/\(version)/linux-arm64/claude.zst": [
+                    // Partial body written to temp file before connection drops; retry must unlink before O_EXCL.
+                    Reply(body: compressed.prefix(max(1, compressed.count / 2)), error: URLError(.networkConnectionLost)),
+                    Reply(body: compressed),
+                ],
+            ]
+        )
+
+        let installed = await ensure(cache)
+        XCTAssertTrue(installed, "\(cache.state)")
+        XCTAssertEqual(cache.installedVersion, version)
+        XCTAssertEqual(try Data(contentsOf: binary(version, in: paths)), raw)
+        XCTAssertEqual(requests, [
+            "/latest",
+            "/latest",
+            "/\(version)/manifest.json",
+            "/\(version)/manifest.zst.json",
+            "/\(version)/linux-arm64/claude.zst",
+            "/\(version)/linux-arm64/claude.zst",
+        ])
+        try assertNoStaging(in: paths)
+    }
+
+    @MainActor func testNonTransientErrorsDoNotRetry() async throws {
+        let paths = paths()
+        let cache = makeCache(paths, retryDelays: [.zero, .zero])
+
+        // HTTP 404 on metadata fails immediately without retrying.
+        serve(["/latest": Reply(status: 404)])
+        let notFound = await ensure(cache)
+        XCTAssertFalse(notFound)
+        XCTAssertEqual(requests, ["/latest"])
+        cache.clearError()
+
+        // HTTP 500 on metadata fails immediately without retrying.
+        serve(["/latest": Reply(status: 500)])
+        let serverError = await ensure(cache)
+        XCTAssertFalse(serverError)
+        XCTAssertEqual(requests, ["/latest"])
+        cache.clearError()
+
+        // HTTP 404 on binary fails immediately without retrying.
+        let raw = Data("raw binary".utf8)
+        serve([
+            "/latest": Reply(body: Data(version.utf8)),
+            "/\(version)/manifest.json": try manifest(version, data: raw),
+            "/\(version)/linux-arm64/claude": Reply(status: 404),
+        ])
+        let missingBinary = await ensure(cache)
+        XCTAssertFalse(missingBinary)
+        XCTAssertEqual(requests, [
+            "/latest",
+            "/\(version)/manifest.json",
+            "/\(version)/manifest.zst.json",
+            "/\(version)/linux-arm64/claude",
+        ])
+        try assertNoStaging(in: paths)
     }
 }
 

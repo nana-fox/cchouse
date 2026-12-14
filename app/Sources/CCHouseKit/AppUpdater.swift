@@ -222,6 +222,232 @@ public enum AppUpdateGentleReminderPolicy {
     }
 }
 
+/// Structured classification of an updater error (for both privacy-safe logging and concise UI copy).
+public struct AppUpdateErrorSummary: Equatable, Sendable {
+    public var userReason: String
+    public var logSummary: String
+    public var isNoUpdate: Bool
+    public var isCancellation: Bool
+
+    public var isCancellationOrNoUpdate: Bool { isNoUpdate || isCancellation }
+
+    public init(userReason: String,
+                logSummary: String,
+                isNoUpdate: Bool = false,
+                isCancellation: Bool = false) {
+        self.userReason = userReason
+        self.logSummary = logSummary
+        self.isNoUpdate = isNoUpdate
+        self.isCancellation = isCancellation
+    }
+}
+
+/// Last in-app update download/check failure surfaced gently inside Preferences → cchouse.
+public struct AppUpdateDownloadFailure: Equatable, Sendable {
+    public var version: String?
+    public var reason: String
+    public var occurredAt: Date
+
+    public init(version: String? = nil, reason: String, occurredAt: Date = Date()) {
+        self.version = version
+        self.reason = reason
+        self.occurredAt = occurredAt
+    }
+
+    /// Concise Chinese status line shown inline in Preferences → cchouse.
+    public var inlineMessage: String {
+        if let version, !version.isEmpty {
+            let label = version.hasPrefix("v") || version.hasPrefix("V") ? version : "v\(version)"
+            return "上次下载 \(label) 失败（\(reason)）"
+        }
+        return "上次更新失败（\(reason)）"
+    }
+
+    /// Pure classifier that inspects the `NSError` / `NSUnderlyingError` chain and CFStream error codes
+    /// (such as `-9816` `errSSLClosedNoNotify`) without leaking URLs, headers, or local paths.
+    public static func classify(_ error: Error) -> AppUpdateErrorSummary {
+        if error is CancellationError {
+            return AppUpdateErrorSummary(userReason: "已取消", logSummary: "CancellationError", isCancellation: true)
+        }
+        let chain = errorChain(from: error as NSError, maxDepth: 8)
+        let logParts = chain.map { entry -> String in
+            var fields = ["domain=\(entry.domain)", "code=\(entry.code)"]
+            if let streamDomain = entry.cfStreamDomain {
+                fields.append("cfStreamDomain=\(streamDomain)")
+            }
+            if let streamCode = entry.cfStreamCode {
+                fields.append("cfStreamCode=\(streamCode)")
+            }
+            return fields.joined(separator: " ")
+        }
+        let logSummary = logParts.joined(separator: " -> ")
+
+        let isNoUpdate = chain.contains { $0.domain == "SUSparkleErrorDomain" && $0.code == 1001 }
+        let isCancellation = chain.contains { entry in
+            (entry.domain == NSURLErrorDomain && entry.code == NSURLErrorCancelled)
+                || (entry.domain == "SUSparkleErrorDomain" && (entry.code == 4007 || entry.code == 4008))
+        }
+        if isNoUpdate {
+            return AppUpdateErrorSummary(userReason: "已是最新版本", logSummary: logSummary, isNoUpdate: true)
+        }
+        if isCancellation {
+            return AppUpdateErrorSummary(userReason: "已取消", logSummary: logSummary, isCancellation: true)
+        }
+
+        let reason = userReason(for: chain)
+        return AppUpdateErrorSummary(userReason: reason, logSummary: logSummary)
+    }
+
+    private struct ErrorLink {
+        let domain: String
+        let code: Int
+        let cfStreamDomain: Int?
+        let cfStreamCode: Int?
+    }
+
+    private static func errorChain(from root: NSError, maxDepth: Int) -> [ErrorLink] {
+        var result: [ErrorLink] = []
+        var queue: [NSError] = [root]
+        var index = 0
+        while index < queue.count && result.count < maxDepth {
+            let current = queue[index]
+            index += 1
+            let userInfo = current.userInfo
+            let streamDomain = (userInfo["_kCFStreamErrorDomainKey"] as? NSNumber)?.intValue
+            let streamCode = (userInfo["_kCFStreamErrorCodeKey"] as? NSNumber)?.intValue
+            result.append(ErrorLink(domain: current.domain,
+                                    code: current.code,
+                                    cfStreamDomain: streamDomain,
+                                    cfStreamCode: streamCode))
+            if let underlying = userInfo[NSUnderlyingErrorKey] as? NSError {
+                queue.append(underlying)
+            }
+            if let multiple = userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                queue.append(contentsOf: multiple)
+            }
+        }
+        return result
+    }
+
+    private static func userReason(for chain: [ErrorLink]) -> String {
+        // Prefer specific CFStream SSL peer-close codes (e.g. -9816 errSSLClosedNoNotify).
+        for link in chain {
+            if let code = link.cfStreamCode, [-9816, -9806, -9805].contains(code) {
+                return "网络连接中断"
+            }
+        }
+        // Prefer specific NSURLErrorDomain root causes over outer Sparkle wrappers.
+        for link in chain where link.domain == NSURLErrorDomain {
+            switch link.code {
+            case NSURLErrorTimedOut:
+                return "连接超时"
+            case NSURLErrorNetworkConnectionLost:
+                return "网络连接中断"
+            case NSURLErrorNotConnectedToInternet:
+                return "网络未连接"
+            case NSURLErrorCannotConnectToHost,
+                 NSURLErrorCannotFindHost,
+                 NSURLErrorDNSLookupFailed,
+                 NSURLErrorCannotLoadFromNetwork:
+                return "无法连接更新服务器"
+            case NSURLErrorSecureConnectionFailed,
+                 NSURLErrorServerCertificateHasBadDate,
+                 NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid,
+                 NSURLErrorClientCertificateRejected,
+                 NSURLErrorClientCertificateRequired:
+                return "安全连接失败"
+            case NSURLErrorBadServerResponse,
+                 NSURLErrorZeroByteResource,
+                 NSURLErrorCannotDecodeRawData:
+                return "更新服务器响应异常"
+            default:
+                continue
+            }
+        }
+        for link in chain where link.domain == "SUSparkleErrorDomain" {
+            switch link.code {
+            case 2001:
+                return "下载中断"
+            case 1000, 1002:
+                return "无法获取更新信息"
+            case 3000, 3001, 3002:
+                return "更新包校验失败"
+            case 4012:
+                return "缺少写入权限"
+            default:
+                continue
+            }
+        }
+        return "下载失败"
+    }
+}
+
+/// Pure state tracker for Sparkle download/abort failure callbacks, testable without linking Sparkle.
+public struct AppUpdateFailureTracker: Equatable, Sendable {
+    public private(set) var lastFailure: AppUpdateDownloadFailure?
+    private var recordedDownloadFailureInCurrentSession = false
+
+    public init(lastFailure: AppUpdateDownloadFailure? = nil) {
+        self.lastFailure = lastFailure
+    }
+
+    @discardableResult
+    public mutating func beginCheckOrClear() -> Bool {
+        recordedDownloadFailureInCurrentSession = false
+        guard lastFailure != nil else { return false }
+        lastFailure = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func clearOnSuccess() -> Bool {
+        beginCheckOrClear()
+    }
+
+    @discardableResult
+    public mutating func recordDownloadFailure(
+        version: String?,
+        error: Error,
+        at now: Date = Date()
+    ) -> (summary: AppUpdateErrorSummary, changed: Bool) {
+        let summary = AppUpdateDownloadFailure.classify(error)
+        guard !summary.isCancellationOrNoUpdate else {
+            return (summary, false)
+        }
+        let normalizedVersion = version.flatMap { $0.isEmpty ? nil : $0 }
+        let failure = AppUpdateDownloadFailure(version: normalizedVersion, reason: summary.userReason, occurredAt: now)
+        recordedDownloadFailureInCurrentSession = true
+        let changed = lastFailure != failure
+        lastFailure = failure
+        return (summary, changed)
+    }
+
+    @discardableResult
+    public mutating func recordAbort(
+        error: Error,
+        at now: Date = Date()
+    ) -> (summary: AppUpdateErrorSummary, changed: Bool) {
+        let summary = AppUpdateDownloadFailure.classify(error)
+        if summary.isNoUpdate {
+            return (summary, clearOnSuccess())
+        }
+        if summary.isCancellation {
+            recordedDownloadFailureInCurrentSession = false
+            return (summary, false)
+        }
+        if recordedDownloadFailureInCurrentSession, lastFailure != nil {
+            recordedDownloadFailureInCurrentSession = false
+            return (summary, false)
+        }
+        let failure = AppUpdateDownloadFailure(version: nil, reason: summary.userReason, occurredAt: now)
+        let changed = lastFailure != failure
+        lastFailure = failure
+        return (summary, changed)
+    }
+}
+
 /// Immutable UI projection for the Preferences → cchouse row and snapshots.
 public struct AppUpdatePresentation: Equatable, Sendable {
     public var availability: AppUpdateAvailability
@@ -230,19 +456,22 @@ public struct AppUpdatePresentation: Equatable, Sendable {
     public var automaticallyDownloadsUpdates: Bool
     public var pendingReminderVersion: String?
     public var deferredStatusMessage: String?
+    public var lastDownloadFailure: AppUpdateDownloadFailure?
 
     public init(availability: AppUpdateAvailability,
                 canCheckForUpdates: Bool,
                 automaticallyChecksForUpdates: Bool,
                 automaticallyDownloadsUpdates: Bool,
                 pendingReminderVersion: String? = nil,
-                deferredStatusMessage: String? = nil) {
+                deferredStatusMessage: String? = nil,
+                lastDownloadFailure: AppUpdateDownloadFailure? = nil) {
         self.availability = availability
         self.canCheckForUpdates = canCheckForUpdates
         self.automaticallyChecksForUpdates = automaticallyChecksForUpdates
         self.automaticallyDownloadsUpdates = automaticallyDownloadsUpdates
         self.pendingReminderVersion = pendingReminderVersion
         self.deferredStatusMessage = deferredStatusMessage
+        self.lastDownloadFailure = lastDownloadFailure
     }
 
     public var controlsEnabled: Bool { availability.isAvailable }
@@ -500,6 +729,8 @@ public protocol AppUpdating: AnyObject {
     var pendingReminderVersion: String? { get }
     /// Non-nil while an update relaunch is waiting on active tasks to finish.
     var deferredStatusMessage: String? { get }
+    /// Non-nil after the last update check or download failed, until a new check succeeds or starts.
+    var lastDownloadFailure: AppUpdateDownloadFailure? { get }
     /// Fires on the main actor whenever updater state visible to UI/menus changes.
     var stateDidChange: AnyPublisher<Void, Never> { get }
 
@@ -507,9 +738,12 @@ public protocol AppUpdating: AnyObject {
     func checkForUpdates()
     func openPendingReminder()
     func openReleasePage()
+    func openDownloadPage()
 }
 
 public extension AppUpdating {
+    var lastDownloadFailure: AppUpdateDownloadFailure? { nil }
+
     var presentation: AppUpdatePresentation {
         AppUpdatePresentation(
             availability: availability,
@@ -517,12 +751,17 @@ public extension AppUpdating {
             automaticallyChecksForUpdates: automaticallyChecksForUpdates,
             automaticallyDownloadsUpdates: automaticallyDownloadsUpdates,
             pendingReminderVersion: pendingReminderVersion,
-            deferredStatusMessage: deferredStatusMessage
+            deferredStatusMessage: deferredStatusMessage,
+            lastDownloadFailure: lastDownloadFailure
         )
     }
 
     func openReleasePage() {
         MaintenanceCenter.openReleasePage()
+    }
+
+    func openDownloadPage() {
+        MaintenanceCenter.openDownloadPage()
     }
 }
 
@@ -541,6 +780,7 @@ public final class DisabledAppUpdater: AppUpdating {
     }
     public var pendingReminderVersion: String? { nil }
     public var deferredStatusMessage: String? { nil }
+    public var lastDownloadFailure: AppUpdateDownloadFailure? { nil }
     public private(set) var lastUnavailableNotice: String?
 
     private let subject = PassthroughSubject<Void, Never>()

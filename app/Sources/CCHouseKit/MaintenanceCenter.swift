@@ -21,6 +21,7 @@ final class MaintenanceCenter: ObservableObject {
 
     nonisolated static let repo = "nana-fox/cchouse"
     nonisolated static let releasesPageURL = URL(string: "https://github.com/\(repo)/releases/latest")!
+    nonisolated static let websiteURL = URL(string: "https://cchouse.app/")!
     private nonisolated static let releasesPath = ["/"] + repo.split(separator: "/").map(String.init) + ["releases"]
 
     /// A dev build is not a release: updates are suppressed by `AppUpdateSuppression.devBuild`.
@@ -33,8 +34,20 @@ final class MaintenanceCenter: ObservableObject {
         return parts.starts(with: releasesPath) && !parts.contains("..") && !parts.contains(".")
     }
 
+    nonisolated static func isOfficialDownloadPage(_ url: URL) -> Bool {
+        guard url.scheme == "https", url.host?.lowercased() == "cchouse.app",
+              url.user == nil, url.password == nil, url.port == nil else { return false }
+        let parts = url.pathComponents
+        return !parts.contains("..") && !parts.contains(".")
+    }
+
     static func openReleasePage(_ url: URL = releasesPageURL) {
         guard isOfficialReleasePage(url) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    static func openDownloadPage(_ url: URL = websiteURL) {
+        guard isOfficialDownloadPage(url) else { return }
         NSWorkspace.shared.open(url)
     }
 

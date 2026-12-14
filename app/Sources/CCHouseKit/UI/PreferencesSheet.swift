@@ -116,6 +116,25 @@ struct PreferencesSheet: View {
                         .disabled(!state.canCheckForUpdates)
                 }
             }
+            if state.availability.isAvailable, let failure = state.lastDownloadFailure {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(failure.inlineMessage)
+                        .font(.cc(.footnote))
+                        .foregroundStyle(Palette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 4) {
+                        Button("重试") { model.updater.checkForUpdates() }
+                            .buttonStyle(.ccLink)
+                            .disabled(!state.canCheckForUpdates)
+                        Button("前往官网下载") { model.updater.openDownloadPage() }
+                            .buttonStyle(.ccLink)
+                    }
+                    .fixedSize()
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Toggle(Self.autoCheckTitle, isOn: autoCheckBinding)
                     .toggleStyle(.checkbox)

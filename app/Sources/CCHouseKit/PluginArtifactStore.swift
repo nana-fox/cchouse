@@ -8,14 +8,17 @@ struct PluginArtifactStore: Sendable {
     private let keys: [Curve25519.Signing.PublicKey]
     private let https: PluginHTTPS
     private let now: @Sendable () -> Date
+    private let downloadRetryDelays: [Duration]
     private static let layoutLock = NSLock()
 
     init(paths: CCHPaths, keys: [Curve25519.Signing.PublicKey] = PluginIndex.officialKeys,
-         https: PluginHTTPS = PluginHTTPS(), now: @escaping @Sendable () -> Date = { Date() }) {
+         https: PluginHTTPS = PluginHTTPS(), now: @escaping @Sendable () -> Date = { Date() },
+         downloadRetryDelays: [Duration] = TransientNetworkRetry.defaultDelays) {
         self.paths = paths
         self.keys = keys
         self.https = https
         self.now = now
+        self.downloadRetryDelays = downloadRetryDelays
     }
 
     struct ShareRoot {
@@ -351,13 +354,15 @@ struct PluginArtifactStore: Sendable {
 
     private func download(_ entry: PluginIndex.Entry, directory: PluginDirectory, name: String) async throws {
         let file = try directory.openRegular(name, flags: O_RDWR, mode: 0o600) ?? directory.createFile(name)
-        let info = try PluginFiles.stat(file.fileDescriptor)
-        if info.st_size > entry.size {
-            try file.truncate(atOffset: 0)
-        }
-        let offset = info.st_size > entry.size ? 0 : Int(info.st_size)
-        if offset < entry.size {
-            try await https.archive(entry, file: file, offset: offset)
+        try await TransientNetworkRetry.run(delays: downloadRetryDelays) {
+            let info = try PluginFiles.stat(file.fileDescriptor)
+            if info.st_size > entry.size {
+                try file.truncate(atOffset: 0)
+            }
+            let offset = info.st_size > entry.size ? 0 : Int(info.st_size)
+            if offset < entry.size {
+                try await https.archive(entry, file: file, offset: offset)
+            }
         }
         try file.synchronize()
     }
