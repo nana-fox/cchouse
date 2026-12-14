@@ -593,7 +593,7 @@ final class AccountDesktopApps {
 
     func open() async throws {
         guard let runtime, let catalog, let vm = binding?.vm, runtime.operation == nil else { throw DesktopAppError.busy }
-        await catalog.refreshBeforeOpen()
+        await catalog.refreshBeforeOpen(forDiskID: runtime.config.desktopDiskID)
         try Task.checkCancellation()
         guard vm == binding?.vm, runtime.operation == nil else { throw DesktopAppError.busy }
         try await refreshCapabilities(runtime, vm: vm)
@@ -653,7 +653,7 @@ final class AccountDesktopApps {
 
     func activateApp() async throws {
         guard let catalog, let vm = binding?.vm else { throw DesktopGuest.Code.notAllowed }
-        await catalog.refreshBeforeOpen()
+        await catalog.refreshBeforeOpen(forDiskID: runtime?.config.desktopDiskID)
         guard binding?.vm == vm else { throw DesktopGuest.Code.staleGeneration }
         _ = try await status(nil)
         try await focusApp()
@@ -769,7 +769,9 @@ final class AccountDesktopApps {
 
     // MARK: Package work
 
-    func install(_ selection: DesktopArtifactStore.Selection) async throws {
+    func install(_ selection: DesktopArtifactStore.Selection,
+                 onProgress: (@MainActor @Sendable (DesktopArtifactStore.DownloadProgress) -> Void)? = nil,
+                 onInstalling: (@MainActor () -> Void)? = nil) async throws {
         guard let runtime, let catalog, let vm = binding?.vm,
               runtime.config.desktopDiskID == selection.variant.baseDiskID, runtime.operation == nil
         else { throw DesktopAppError.unavailable }
@@ -793,8 +795,26 @@ final class AccountDesktopApps {
         guard admission == .available || (admission == .revoked && kind == .upgrade) else {
             throw DesktopGuest.Code.notAllowed
         }
-        try await catalog.cache(selection, replacing: previous, on: runtime.paths.disk(runtime.id))
+        final class DownloadPhaseGate: @unchecked Sendable {
+            @MainActor var active = true
+        }
+        let downloadPhase = DownloadPhaseGate()
+        defer { downloadPhase.active = false }
+        let forwardProgress: (@Sendable (DesktopArtifactStore.DownloadProgress) -> Void)?
+        if let onProgress {
+            forwardProgress = { @Sendable progress in
+                Task { @MainActor in
+                    guard downloadPhase.active else { return }
+                    onProgress(progress)
+                }
+            }
+        } else {
+            forwardProgress = nil
+        }
+        try await catalog.cache(selection, replacing: previous, on: runtime.paths.disk(runtime.id), progress: forwardProgress)
+        downloadPhase.active = false
         guard binding?.vm == vm, runtime.operation == nil else { throw DesktopAppError.busy }
+        onInstalling?()
         let budget = try catalog.artifacts.cachedBudget(selection, previousDigest: previous)
         try await checkGuestSpace(budget)
         guard binding?.vm == vm, admission == .available || (admission == .revoked && kind == .upgrade),

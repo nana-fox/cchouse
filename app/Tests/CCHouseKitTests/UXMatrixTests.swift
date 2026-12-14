@@ -902,6 +902,14 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byRow[14]?.toggleOn, true)
         XCTAssertEqual(byRow[13]?.toggleEnabled, false)
         XCTAssertNil(byRow[13]?.remedy)
+        let upgradeableUnsupported = PluginRowSpec.derive(
+            F(phase: .unsupported, enabled: true, toggleAllowed: false, guestReady: true, canAutoUpgrade: true),
+            name: "Hello HTTP"
+        )
+        XCTAssertEqual(upgradeableUnsupported.row, 13)
+        XCTAssertEqual(upgradeableUnsupported.text, "重启更新后可用")
+        XCTAssertEqual(upgradeableUnsupported.remedy, .upgrade)
+        rows.append(Row(id: "unsupported-upgradeable", content: .rows, spec: upgradeableUnsupported))
         XCTAssertEqual(byRow[3]?.remedy, .bind)
         XCTAssertEqual(byRow[4]?.remedy, .bind)
         XCTAssertEqual(byRow[10]?.remedy, .restart)
@@ -984,6 +992,7 @@ final class UXMatrixTests: XCTestCase {
         let interrupted = PluginRowSpec.derive(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
                                                  hostEligible: true, ownership: .restorePending), name: "Hello HTTP")
         XCTAssertEqual(interrupted.hostCheckbox?.recovery, .guide)
+        XCTAssertEqual(interrupted.hostCheckbox?.guidance?.action, .copyCommand)
         XCTAssertFalse(interrupted.hasRestoreRecord)
         rows.append(Row(id: "host-interrupted-first-use", content: .rows, spec: interrupted))
         for (ownership, status, action) in recovery {
@@ -992,6 +1001,13 @@ final class UXMatrixTests: XCTestCase {
             let checkbox = try XCTUnwrap(spec.hostCheckbox)
             XCTAssertFalse(checkbox.isOn || checkbox.isEnabled)
             XCTAssertEqual(checkbox.recovery, action)
+            if action == .check {
+                XCTAssertEqual(checkbox.guidance?.action, .openSettings)
+            } else if action == .guide {
+                XCTAssertEqual(checkbox.guidance?.action, .copyCommand)
+            } else {
+                XCTAssertNil(checkbox.guidance)
+            }
             XCTAssertTrue(checkbox.accessibilityLabel.contains(status))
             XCTAssertEqual(spec.hasRestoreRecord, ownership != .unknown)
             rows.append(Row(id: "host-\(ownership.rawValue)", content: .rows, spec: spec))
@@ -1333,6 +1349,8 @@ final class UXMatrixTests: XCTestCase {
             ("exit-failed", .init(knownActive: true, canExit: true, failure: .exit), .disabled, .available),
             ("stop-unknown", .init(knownActive: true, failure: .stopUnverified), .disabled, .disabled),
             ("installing", .init(work: .installing), .progress, .hidden),
+            ("installing-system-upgrade", .init(work: .installing, progressText: "正在更新系统组件…"), .progress, .hidden),
+            ("installing-downloading", .init(work: .installing, progressText: "正在下载 45%"), .progress, .hidden),
             ("upgrading", .init(installed: true, work: .upgrading), .progress, .hidden),
             ("install-failed", .init(failure: .install), .firstInstall, .hidden),
             ("upgrade-failed", .init(installed: true, failure: .upgrade, update: true), .chooseUpdate, .hidden),
@@ -1356,6 +1374,8 @@ final class UXMatrixTests: XCTestCase {
             ("legacy-upgrade-stopped", .init(authorization: DesktopAppUX.autoUpgradeStopped), .disabled, .hidden),
             ("legacy-upgrade-running", .init(environment: DesktopAppUX.autoUpgradeRunning), .disabled, .hidden),
             ("legacy-upgrade-modified", .init(environment: DesktopAppUX.upgradeSkippedModified), .disabled, .hidden),
+            ("legacy-upgrade-modified-paths", .init(environment: DesktopAppUX.upgradeSkippedModified,
+                                                    upgradeModifiedPaths: ["/home/claude/.bash_profile"]), .disabled, .hidden),
             ("legacy-upgrade-failed", .init(environment: DesktopAppUX.upgradeSkippedFailed), .disabled, .hidden),
             ("legacy", .init(environment: DesktopAppUX.legacy), .disabled, .hidden),
             ("keyring", .init(environment: "登录钥匙环不可用"), .disabled, .hidden),
@@ -1378,6 +1398,10 @@ final class UXMatrixTests: XCTestCase {
             ("delisted-installed", .init(installed: true, authorization: "已下架"), .current, .hidden),
             ("expired-cache", .init(authorization: "应用列表已过期"), .disabled, .hidden),
             ("unknown-authorization", .init(authorization: "暂时无法验证应用列表"), .disabled, .hidden),
+            ("unsupported-recheck", .init(authorization: DesktopAppUX.unsupported), .disabled, .hidden),
+            ("rechecking-catalog", .init(recheckingCatalog: true), .progress, .hidden),
+            ("one-click-upgrade-stopped", .init(upgradeInstall: true, stopped: true), .firstInstall, .hidden),
+            ("one-click-upgrade-running", .init(upgradeInstall: true), .firstInstall, .hidden),
             ("window", .init(installed: true, knownActive: true, hasWindow: true, canExit: true), .current, .available),
             ("window-update", .init(installed: true, knownActive: true, hasWindow: true, canExit: true, update: true), .current, .available),
             ("windowless-update", .init(installed: true, knownActive: true, canExit: true, update: true), .current, .available),
@@ -1394,8 +1418,9 @@ final class UXMatrixTests: XCTestCase {
             return Row(id: id, spec: spec)
         }
         try assertSheetMatrix("desktop-app-row", title: "概览 · 桌面应用", rows: rows,
-                              headers: ["条件", "状态", "打开", "退出", "红字"]) { row in
-            [row.id, row.spec.text, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
+                              headers: ["条件", "状态", "操作", "打开", "退出", "红字"]) { row in
+            let remedies = [row.spec.secondaryRemedy?.title, row.spec.remedy?.title].compactMap { $0 }.joined(separator: " / ")
+            return [row.id, row.spec.text, remedies.isEmpty ? "—" : remedies, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
         }
     }
 

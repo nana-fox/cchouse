@@ -314,6 +314,22 @@
   },
   {
     "content" : "rows",
+    "id" : "unsupported-upgradeable",
+    "spec" : {
+      "menu" : [
+
+      ],
+      "red" : false,
+      "remedy" : "upgrade",
+      "row" : 13,
+      "state" : "unsupported",
+      "text" : "重启更新后可用",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
     "id" : "failed-retry",
     "spec" : {
       "menu" : [
@@ -632,6 +648,10 @@
     "spec" : {
       "hostCheckbox" : {
         "disabledReason" : "需要处理",
+        "guidance" : {
+          "action" : "复制命令",
+          "text" : "上次接入中断，无法确定账号。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
+        },
         "isOn" : false,
         "recovery" : "恢复指引",
         "status" : "需要处理"
@@ -653,6 +673,10 @@
     "spec" : {
       "hostCheckbox" : {
         "disabledReason" : "需要处理",
+        "guidance" : {
+          "action" : "打开设置文件",
+          "text" : "请在本机 Claude Code 设置中核对并修正连接地址和令牌。"
+        },
         "isOn" : false,
         "recovery" : "查看原因",
         "status" : "需要处理"

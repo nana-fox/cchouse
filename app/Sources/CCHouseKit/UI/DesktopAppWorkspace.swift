@@ -9,14 +9,24 @@ struct DesktopOpenPrompt {
     let currentVersion: String?
     let allowCurrent: Bool
     var needsRestartForMemory: Bool = false
+    var needsSystemUpgrade: Bool = false
+    var needsRestartForOther: Bool = false
+    var clearsUpgradeSkip: Bool = false
     var sourceVM: UUID? = nil
+
+    var needsRestart: Bool {
+        needsRestartForMemory || needsRestartForOther || (needsSystemUpgrade && sourceVM != nil)
+    }
 
     @MainActor var message: String {
         if kind == .chooseUpdate, let currentVersion {
             return Self.updateMessage(account: runtime.config.displayName, current: currentVersion, target: selection.app.version)
         }
-        if needsRestartForMemory {
-            return DesktopAppUX.permissionNote + "\n\n" + DesktopAppUX.restartForMemoryNote
+        if needsRestart {
+            return DesktopAppUX.restartNote(account: runtime.config.displayName) + "\n\n" + DesktopAppUX.permissionNote
+        }
+        if needsSystemUpgrade {
+            return DesktopAppUX.stoppedUpgradeNote + "\n\n" + DesktopAppUX.permissionNote
         }
         return DesktopAppUX.permissionNote
     }
@@ -26,13 +36,14 @@ struct DesktopOpenPrompt {
     }
 
     var title: String {
-        kind == .firstInstall ? "打开「\(name)」？" : "更新「\(name)」？"
+        kind == .firstInstall ? "安装「\(name)」？" : "更新「\(name)」？"
     }
 }
 
 struct DesktopAppAction {
     let id = UUID()
     var work: DesktopAppRowSpec.Work?
+    var progressText: String?
     var failure: DesktopAppRowSpec.Failure?
     var awaitingRestart = false
 }
