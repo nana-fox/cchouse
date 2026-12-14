@@ -1161,7 +1161,7 @@ final class UXSnapshotTests: XCTestCase {
             }
         }
         XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet", "GuideSheet",
-                                     "ExtensionsSheet", "HostConnectConfirmationSheet"])
+                                     "ExtensionsSheet", "HostConnectConfirmationSheet", "RenameAccountSheet"])
         let setup = try source("UI/BaseSetupView.swift")
         XCTAssertTrue(setup.contains("CCSheet(title"), "the 运行环境 sheet shares the shell")
     }
@@ -1190,7 +1190,8 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(chrome.contains("button.keyboardShortcut(.cancelAction)"))
         XCTAssertTrue(chrome.contains(".help(\"关闭\")") && chrome.contains(".accessibilityLabel(\"关闭\")"))
         XCTAssertTrue(chrome.contains("secondary?.cancels == true"), "only the footer cancel action owns Esc")
-        for file in ["UI/NodeSheet.swift", "UI/AccountEntrySheet.swift", "UI/BackupSheets.swift", "UI/BaseSetupView.swift"] {
+        for file in ["UI/NodeSheet.swift", "UI/AccountEntrySheet.swift", "UI/BackupSheets.swift", "UI/BaseSetupView.swift",
+                     "UI/RenameAccountSheet.swift"] {
             let text = try source(file)
             XCTAssertTrue(text.contains("closeBindsEscape: !footer.bindsEscape"), "\(file): × must yield Esc to 取消")
         }
@@ -1579,6 +1580,30 @@ final class UXSnapshotTests: XCTestCase {
         let permit = try XCTUnwrap(account.beginOperation(.restart))
         defer { account.finishOperation(permit) }
         try shot("account-menu-restarting", MoreMenu(rt: account, previewOpen: true, previewCLIInstalled: false), model: model)
+    }
+
+    func testRenameAccountSheetFitsAndRenders() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let account = try XCTUnwrap(model.selected)
+        var other = fixtureAccount()
+        other.id = AccountID("other")!
+        other.displayName = "工作号"
+        try model.store.save(other)
+        _ = model.added(other)
+
+        let normal = RenameAccountSheet(rt: account, initialName: "客户项目")
+        let duplicate = RenameAccountSheet(rt: account, initialName: "工作号")
+        for (label, view) in [("normal", normal), ("duplicate", duplicate)] {
+            let size = fitting(view, model: model)
+            XCTAssertEqual(size.width, 456, accuracy: 0.5, label)
+            XCTAssertGreaterThan(size.height, 140, label)
+            XCTAssertLessThanOrEqual(size.height, Self.sheetLimit, "\(label): \(size.height)pt")
+        }
+
+        try shot("rename-account-sheet", normal, model: model)
+        try shot("rename-account-sheet-dark", normal, model: model, dark: true)
+        try shot("rename-account-sheet-error", duplicate, model: model)
     }
 
     func testRenderWorkspaceStartupUnconfirmed() throws {

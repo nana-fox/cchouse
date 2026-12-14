@@ -201,6 +201,24 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(s, "cc01  在线\nwork  已暂停联网  工作号")
     }
 
+    func testRenamedDisplayNameKeepsCopiedCommandAndCLIResolution() throws {
+        let account = id("account-1")
+        let copiedWords = account.cliAttachCommand.split(separator: " ").map(String.init)
+        XCTAssertEqual(copiedWords, ["cch", "attach", "account-1"])
+        XCTAssertEqual(try Command.parse(Array(copiedWords.dropFirst())).get(), .attach(account, exec: []))
+        XCTAssertEqual(try Command.parse(["account-1", "--", "claude", "-c"]).get(),
+                       .attach(account, exec: ["claude", "-c"]))
+        XCTAssertEqual(try Command.parse(["use", "account-1"]).get(), .use(account))
+
+        let listLine = ListFormat.render([AccountSummary(id: account.rawValue, displayName: "客户项目", state: .online)])
+        XCTAssertEqual(listLine, "account-1  在线  客户项目")
+        let defaultResp = try XCTUnwrap(ControlResponse.parse(
+            ControlResponse.defaultAccount(AccountSummary(id: account.rawValue, displayName: "客户项目", state: .online),
+                                           accountCount: 1)))
+        XCTAssertEqual(defaultResp.account, "account-1")
+        XCTAssertEqual(defaultResp.displayName, "客户项目")
+    }
+
     func testListTransitionsAndLegacyFallback() throws {
         let response = Data(#"""
         {"ok":true,"accounts":[

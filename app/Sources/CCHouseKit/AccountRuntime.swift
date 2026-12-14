@@ -2084,6 +2084,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         vmState == .running && (terminal.isLive || externalSessions > 0)
     }
 
+    @discardableResult
+    func rename(to rawDisplayName: String) throws -> AccountConfig {
+        if let refusal = powerControl.renameRefusal { throw RuntimeError(refusal) }
+        let committed = try store.rename(config, to: rawDisplayName)
+        config = committed
+        return committed
+    }
+
     func setSamePath(_ enabled: Bool) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
         guard config.samePath != enabled else { return }

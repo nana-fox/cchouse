@@ -666,12 +666,12 @@ final class UXMatrixTests: XCTestCase {
                 ? [.item(.init(action: .setDefault, title: "设为命令行默认账号"))] : []
             XCTAssertEqual(Array(kinds.prefix(copy.count + setDefault.count)), copy + setDefault, row.id)
             XCTAssertEqual(actions, (copy.isEmpty ? [] : [.copyCommand]) + (setDefault.isEmpty ? [] : [.setDefault])
-                            + [.restart, .exportBackup, .extensions, .preferences, .reset, .delete], row.id)
+                            + [.rename, .restart, .exportBackup, .extensions, .preferences, .reset, .delete], row.id)
             XCTAssertEqual(kinds.map { entry -> String? in
                 if case .item(let item) = entry { return item.title }
                 return "—"
             }, (copy.isEmpty ? [] : ["复制终端命令"]) + (setDefault.isEmpty ? [] : ["设为命令行默认账号"])
-                            + ["重启账号", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置账号…", "删除账号…"], row.id)
+                            + ["重命名…", "重启账号", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置账号…", "删除账号…"], row.id)
             for item in spec.items where [.extensions, .preferences].contains(item.action) {
                 XCTAssertTrue(item.isEnabled, "\(row.id): \(item.title) does not depend on the account")
             }
@@ -681,13 +681,23 @@ final class UXMatrixTests: XCTestCase {
             }
             if let refusal = row.lifecycleRefusal {
                 XCTAssertEqual(spec.entries.first, .status(refusal), row.id)
-                for item in spec.items where [.restart, .exportBackup, .reset, .delete].contains(item.action) {
+                for item in spec.items where [.rename, .restart, .exportBackup, .reset, .delete].contains(item.action) {
                     XCTAssertEqual(item.disabledReason, refusal, "\(row.id): \(item.title)")
                 }
             }
+            let rename = try XCTUnwrap(spec.item(for: .rename))
+            XCTAssertEqual(rename.isEnabled, row.lifecycleRefusal == nil, row.id)
             let restart = try XCTUnwrap(spec.items.first { $0.action == .restart })
             XCTAssertEqual(restart.isEnabled, row.vmState == "running" && row.lifecycleRefusal == nil, row.id)
         }
+        let editingPlugin = MoreMenuSpec.derive(power: .init(vmState: .running, lifecycleRefusal: nil, editingPlugin: true),
+                                                operationStatus: nil, cliInstalled: false,
+                                                showsDefaultControls: false, isDefault: false)
+        XCTAssertEqual(editingPlugin.item(for: .rename)?.disabledReason, AccountTxn.Kind.configurePlugin.status)
+        let pendingBinding = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: nil, needsBinding: true),
+                                                 operationStatus: nil, cliInstalled: false,
+                                                 showsDefaultControls: false, isDefault: false)
+        XCTAssertTrue(pendingBinding.item(for: .rename)?.isEnabled == true)
         XCTAssertEqual(MoreMenuSpec.width, 248)
         XCTAssertEqual(MoreMenuSpec.join([[], [], []]), [])
         let one = MoreMenuSpec.Item(action: .delete, title: "删除账号…")
