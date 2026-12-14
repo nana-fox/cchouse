@@ -12,6 +12,7 @@ struct PluginHTTPS: Sendable {
         var declaredLength: Int64?
         var received = 0
         var reason = "response"
+        var usedFallbackFile = false
     }
 
     private typealias Completion = CheckedContinuation<(Result<Data, Error>, Diagnostics), Never>
@@ -48,8 +49,15 @@ struct PluginHTTPS: Sendable {
                                timeout: timeout, requestTimeout: timeout, expectedURL: url)
     }
 
-    func archive(_ entry: PluginIndex.Entry, file: FileHandle, offset: Int) async throws {
-        _ = try await fetch(url: entry.url, limit: entry.size, file: file, offset: offset)
+    @discardableResult
+    func archive(_ entry: PluginIndex.Entry, file: FileHandle, offset: Int,
+                 fallbackFile: (@Sendable () throws -> FileHandle)? = nil) async throws -> Bool {
+        var usedFallback = false
+        _ = try await fetch(url: entry.url, limit: entry.size, file: file, offset: offset,
+                            fallbackFile: fallbackFile) { info in
+            usedFallback = info.usedFallbackFile
+        }
+        return usedFallback
     }
 
     func desktop(url: URL, limit: Int, file: FileHandle? = nil, offset: Int = 0,
@@ -82,6 +90,7 @@ struct PluginHTTPS: Sendable {
     private func fetch(url: URL, limit: Int, file: FileHandle?, offset: Int,
                        desktop: Bool = false, timeout: TimeInterval = 10 * 60,
                        requestTimeout: TimeInterval? = nil, expectedURL: URL? = nil,
+                       fallbackFile: (@Sendable () throws -> FileHandle)? = nil,
                        report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
         guard Self.validURL(url.absoluteString) != nil else { throw PluginStoreError.invalidDownload }
         let config = configuration(desktop: desktop, timeout: timeout, requestTimeout: requestTimeout)
@@ -89,7 +98,8 @@ struct PluginHTTPS: Sendable {
         let (result, diagnostics) = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let delegate = Download(limit: limit, file: file, offset: offset,
-                                        expectedURL: expectedURL, completion: continuation)
+                                        expectedURL: expectedURL, fallbackFile: fallbackFile,
+                                        completion: continuation)
                 let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
                 var request = Download.request(url, offset: offset, desktop: desktop)
                 if desktop || requestTimeout != nil { request.timeoutInterval = config.timeoutIntervalForRequest }
@@ -129,18 +139,22 @@ struct PluginHTTPS: Sendable {
         private let file: FileHandle?
         private let offset: Int
         private let expectedURL: URL?
+        private let fallbackFile: (@Sendable () throws -> FileHandle)?
         private let completion: Completion
+        private var activeFile: FileHandle?
         private var diagnostics = Diagnostics()
         private var hops = 0
         private var responseAccepted = false
         private var bytes = Data()
         private var failure: Error?
 
-        init(limit: Int, file: FileHandle?, offset: Int, expectedURL: URL?, completion: Completion) {
+        init(limit: Int, file: FileHandle?, offset: Int, expectedURL: URL?,
+             fallbackFile: (@Sendable () throws -> FileHandle)? = nil, completion: Completion) {
             self.limit = limit
             self.file = file
             self.offset = offset
             self.expectedURL = expectedURL
+            self.fallbackFile = fallbackFile
             self.completion = completion
         }
 
@@ -214,8 +228,17 @@ struct PluginHTTPS: Sendable {
                     throw PluginStoreError.invalidDownload
                 }
                 diagnostics.reason = "write"
-                if acceptedOffset == 0 { try file?.truncate(atOffset: 0) }
-                try file?.seek(toOffset: UInt64(acceptedOffset))
+                if acceptedOffset == 0, offset > 0, let fallbackFile {
+                    let target = try fallbackFile()
+                    try target.truncate(atOffset: 0)
+                    try target.seek(toOffset: 0)
+                    activeFile = target
+                    diagnostics.usedFallbackFile = true
+                } else {
+                    if acceptedOffset == 0 { try file?.truncate(atOffset: 0) }
+                    try file?.seek(toOffset: UInt64(acceptedOffset))
+                    activeFile = file
+                }
                 diagnostics.received = acceptedOffset
                 responseAccepted = true
                 completionHandler(.allow)
@@ -232,7 +255,7 @@ struct PluginHTTPS: Sendable {
                     diagnostics.reason = "bodySize"
                     throw PluginStoreError.invalidDownload
                 }
-                if let file { try file.write(contentsOf: data) } else { bytes.append(data) }
+                if let activeFile { try activeFile.write(contentsOf: data) } else { bytes.append(data) }
                 diagnostics.received += data.count
             } catch {
                 failure = error

@@ -21,6 +21,7 @@ final class ClaudeCache: ObservableObject {
 
     private let paths: CCHPaths
     private let configuration: URLSessionConfiguration
+    private let retryDelays: [Duration]
     private var work: Task<Void, Never>?
     private var operation: UUID?
     private var completions: [(Bool) -> Void] = []
@@ -32,9 +33,11 @@ final class ClaudeCache: ObservableObject {
         self.init(paths: paths, configuration: config)
     }
 
-    init(paths: CCHPaths, configuration: URLSessionConfiguration) {
+    init(paths: CCHPaths, configuration: URLSessionConfiguration,
+         retryDelays: [Duration] = TransientNetworkRetry.defaultDelays) {
         self.paths = paths
         self.configuration = configuration
+        self.retryDelays = retryDelays
         refresh()
     }
 
@@ -60,10 +63,11 @@ final class ClaudeCache: ObservableObject {
             guard let self, self.operation == id, self.work?.isCancelled == false else { return }
             self.state = state
         }
-        work = Task { [weak self, paths, configuration] in
+        work = Task { [weak self, paths, configuration, retryDelays] in
             let result: Result<Void, Error>
             do {
-                try await ClaudeCacheInstaller.install(paths: paths, configuration: configuration, forceCheck: forceCheck) { state in
+                try await ClaudeCacheInstaller.install(paths: paths, configuration: configuration,
+                                                       forceCheck: forceCheck, retryDelays: retryDelays) { state in
                     Task { @MainActor in update(state) }
                 }
                 result = .success(())
@@ -367,6 +371,7 @@ private enum ClaudeCacheInstaller {
     private static let releases = URL(string: "https://downloads.claude.ai/claude-code-releases")!
 
     static func install(paths: CCHPaths, configuration: URLSessionConfiguration, forceCheck: Bool,
+                        retryDelays: [Duration] = TransientNetworkRetry.defaultDelays,
                         progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
         try Task.checkCancellation()
         try ClaudeCacheStorage.prepareVersions(in: paths)
@@ -378,14 +383,15 @@ private enum ClaudeCacheInstaller {
         let session = URLSession(configuration: configuration, delegate: ClaudeHTTPSDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let latestURL = releases.appendingPathComponent("latest")
-        let latest = try await metadata(at: latestURL, session: session, limit: 256)
+        let latest = try await metadata(at: latestURL, session: session, limit: 256, retryDelays: retryDelays)
         guard let version = String(data: latest, encoding: .utf8)?.trimmingCharacters(in: .newlines),
               ClaudeCacheStorage.validVersion(version) else { throw ClaudeCacheError.invalidVersion }
         if forceCheck, installed == version, let receipt,
            ClaudeCacheVerification.matches(receipt, version: version, in: paths) { return }
 
         let release = releases.appendingPathComponent(version, isDirectory: true)
-        let rawManifest = try await metadata(at: release.appendingPathComponent("manifest.json"), session: session)
+        let rawManifest = try await metadata(at: release.appendingPathComponent("manifest.json"),
+                                             session: session, retryDelays: retryDelays)
         guard let raw = try ClaudeManifest.artifact(in: rawManifest, version: version) else {
             throw ClaudeCacheError.invalidManifest
         }
@@ -403,7 +409,8 @@ private enum ClaudeCacheInstaller {
         let archive = workspace.appendingPathComponent("claude.zst")
 
         let zstdManifest = try await ifAvailable {
-            try await metadata(at: release.appendingPathComponent("manifest.zst.json"), session: session)
+            try await metadata(at: release.appendingPathComponent("manifest.zst.json"),
+                               session: session, retryDelays: retryDelays)
         }
         let compressed = try zstdManifest.flatMap {
             try ClaudeManifest.artifact(in: $0, version: version, maxSize: ClaudeManifest.maxCompressedBytes)
@@ -412,7 +419,7 @@ private enum ClaudeCacheInstaller {
         if let compressed {
             downloadedCompressed = try await ifAvailable {
                 try await download(platform.appendingPathComponent("claude.zst"), to: archive, artifact: compressed,
-                                   configuration: configuration, progress: progress)
+                                   configuration: configuration, retryDelays: retryDelays, progress: progress)
             } != nil
         }
         if downloadedCompressed {
@@ -420,7 +427,7 @@ private enum ClaudeCacheInstaller {
             try decompress(archive, to: binary, expected: raw)
         } else {
             try await download(platform.appendingPathComponent("claude"), to: binary, artifact: raw,
-                               configuration: configuration, progress: progress)
+                               configuration: configuration, retryDelays: retryDelays, progress: progress)
         }
         try ClaudeCacheStorage.publish(staged, artifact: raw, version: version, in: paths)
     }
@@ -432,15 +439,18 @@ private enum ClaudeCacheInstaller {
         catch ClaudeCacheError.http(410) { return nil }
     }
 
-    private static func metadata(at url: URL, session: URLSession, limit: Int = 64 << 10) async throws -> Data {
-        let (bytes, response) = try await session.bytes(for: URLRequest(url: url))
-        try ClaudeHTTPSDelegate.validate(response)
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < limit else { throw ClaudeCacheError.invalidResponse }
-            data.append(byte)
+    private static func metadata(at url: URL, session: URLSession, limit: Int = 64 << 10,
+                                 retryDelays: [Duration] = TransientNetworkRetry.defaultDelays) async throws -> Data {
+        try await TransientNetworkRetry.run(delays: retryDelays) {
+            let (bytes, response) = try await session.bytes(for: URLRequest(url: url))
+            try ClaudeHTTPSDelegate.validate(response)
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < limit else { throw ClaudeCacheError.invalidResponse }
+                data.append(byte)
+            }
+            return data
         }
-        return data
     }
 
     fileprivate static func readChunks(_ input: FileHandle, consume: (Data) throws -> Void) throws {
@@ -494,9 +504,27 @@ private enum ClaudeCacheInstaller {
         case cancelled
     }
 
+    private static func removePartialOutput(at url: URL) throws {
+        if unlink(url.path) != 0, errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     private static func download(_ url: URL, to destination: URL, artifact: ClaudeArtifact,
                                  configuration: URLSessionConfiguration,
+                                 retryDelays: [Duration] = TransientNetworkRetry.defaultDelays,
                                  progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
+        try await TransientNetworkRetry.run(delays: retryDelays, beforeRetry: {
+            try removePartialOutput(at: destination)
+        }) {
+            try await downloadOnce(url, to: destination, artifact: artifact,
+                                   configuration: configuration, progress: progress)
+        }
+    }
+
+    private static func downloadOnce(_ url: URL, to destination: URL, artifact: ClaudeArtifact,
+                                     configuration: URLSessionConfiguration,
+                                     progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
         try Task.checkCancellation()
         let file = try outputFile(destination)
         let transfer = OSAllocatedUnfairLock(initialState: Transfer.pending)
@@ -504,27 +532,32 @@ private enum ClaudeCacheInstaller {
             progress(.working(title: "正在下载 Claude Code", detail: detail, fraction: fraction))
         }
         report(0, DownloadProgress.detail(received: 0, total: artifact.size, bytesPerSecond: 0))
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
-                let delegate = ClaudePayloadDelegate(file: file, artifact: artifact, progress: report, completion: completion)
-                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-                let task = session.dataTask(with: url)
-                transfer.withLock { state in
-                    if case .cancelled = state {
-                        task.cancel()
-                    } else {
-                        state = .running(task)
-                        task.resume()
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                    let delegate = ClaudePayloadDelegate(file: file, artifact: artifact, progress: report, completion: completion)
+                    let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                    let task = session.dataTask(with: url)
+                    transfer.withLock { state in
+                        if case .cancelled = state {
+                            task.cancel()
+                        } else {
+                            state = .running(task)
+                            task.resume()
+                        }
                     }
                 }
+            } onCancel: {
+                transfer.withLock { state in
+                    if case .running(let task) = state { task.cancel() }
+                    state = .cancelled
+                }
             }
-        } onCancel: {
-            transfer.withLock { state in
-                if case .running(let task) = state { task.cancel() }
-                state = .cancelled
-            }
+            try Task.checkCancellation()
+        } catch {
+            try? removePartialOutput(at: destination)
+            throw error
         }
-        try Task.checkCancellation()
     }
 }
 

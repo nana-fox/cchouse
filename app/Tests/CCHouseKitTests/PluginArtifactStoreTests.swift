@@ -37,9 +37,11 @@ final class PluginArtifactStoreTests: XCTestCase {
         return CCHPaths(root: root)
     }
 
-    private func store(_ paths: CCHPaths, now: @escaping @Sendable () -> Date = { fixedNow }) -> PluginArtifactStore {
+    private func store(_ paths: CCHPaths, now: @escaping @Sendable () -> Date = { fixedNow },
+                       downloadRetryDelays: [Duration] = TransientNetworkRetry.defaultDelays) -> PluginArtifactStore {
         PluginArtifactStore(paths: paths, keys: [signingKey.publicKey],
-                            https: PluginHTTPS(testProtocol: FixtureProtocol.self), now: now)
+                            https: PluginHTTPS(testProtocol: FixtureProtocol.self), now: now,
+                            downloadRetryDelays: downloadRetryDelays)
     }
 
     func testOfficialIndexKeyID() throws {
@@ -355,6 +357,233 @@ final class PluginArtifactStoreTests: XCTestCase {
         await assertFailure(.alreadyInstalled) {
             _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
         }
+    }
+
+    func testOfficialDownloadRetriesTransientURLErrorAndPreservesResumeOffset() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = store(paths, downloadRetryDelays: [.zero, .zero])
+        let envelope = try signed(payload(archive, serial: 1))
+        let breakpoint = archive.count / 2
+        let sha256 = Self.digest(archive)
+        let partial = paths.pluginPartDir.appendingPathComponent("\(sha256).part")
+        let archiveAttempts = NSLock()
+        var attemptCount = 0
+        var ranges: [String?] = []
+
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope) }
+            XCTAssertEqual(request.url?.absoluteString, Self.archiveURL)
+            let range = request.value(forHTTPHeaderField: "Range")
+            let attempt = archiveAttempts.withLock { () -> Int in
+                attemptCount += 1
+                ranges.append(range)
+                return attemptCount
+            }
+            if attempt == 1 {
+                // Deliver first half, wait until PluginHTTPS writes it to disk, then drop mid-stream.
+                return .init(status: 200,
+                             headers: [
+                                 "Content-Type": "application/octet-stream",
+                                 "Content-Length": "\(archive.count)",
+                             ],
+                             body: archive.prefix(breakpoint),
+                             error: URLError(.networkConnectionLost),
+                             waitBeforeError: {
+                                 let deadline = Date().addingTimeInterval(2)
+                                 while Date() < deadline {
+                                     let size = (try? FileManager.default.attributesOfItem(atPath: partial.path)[.size] as? NSNumber)?.intValue ?? 0
+                                     if size >= breakpoint { break }
+                                     Thread.sleep(forTimeInterval: 0.005)
+                                 }
+                             })
+            }
+            if attempt == 2 {
+                // Second transient failure before response must still preserve the partial offset on disk.
+                XCTAssertEqual(range, "bytes=\(breakpoint)-")
+                return .init(body: Data(), error: URLError(.timedOut))
+            }
+            XCTAssertEqual(range, "bytes=\(breakpoint)-")
+            return .init(status: 206,
+                         headers: ["Content-Range": "bytes \(breakpoint)-\(archive.count - 1)/\(archive.count)"],
+                         body: archive.suffix(from: breakpoint))
+        }
+
+        let index = try await store.fetchOfficialIndex()
+        let item = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        XCTAssertEqual(item.sha256, sha256)
+        XCTAssertEqual(attemptCount, 3)
+        XCTAssertEqual(ranges, [nil, "bytes=\(breakpoint)-", "bytes=\(breakpoint)-"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginPartDir.path).isEmpty)
+    }
+
+    func testOfficialDownloadRetriesTLSHandshakeErrorAndDoesNotRetryHTTP404() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = store(paths, downloadRetryDelays: [.zero, .zero])
+        let envelope = try signed(payload(archive, serial: 1))
+        let sha256 = Self.digest(archive)
+        let lock = NSLock()
+        var archiveRequests = 0
+
+        // 1. HTTP 404 must fail immediately without retrying.
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope) }
+            lock.withLock { archiveRequests += 1 }
+            return .init(status: 404, body: Data())
+        }
+        let index = try await store.fetchOfficialIndex()
+        await assertFailure(.invalidDownload) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+        XCTAssertEqual(archiveRequests, 1, "HTTP 404 must not trigger retries")
+
+        // 2. Transient TLS -9816 error retries and succeeds.
+        archiveRequests = 0
+        let tls9816 = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorSecureConnectionFailed,
+            userInfo: ["_kCFStreamErrorDomainKey": 3, "_kCFStreamErrorCodeKey": -9816]
+        )
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope) }
+            let attempt = lock.withLock { () -> Int in
+                archiveRequests += 1
+                return archiveRequests
+            }
+            if attempt == 1 {
+                return .init(body: Data(), error: tls9816)
+            }
+            return .init(body: archive)
+        }
+        let item = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        XCTAssertEqual(item.sha256, sha256)
+        XCTAssertEqual(archiveRequests, 2)
+
+        // 3. Exhausted retries surface the URLError and preserve partial bytes without truncating.
+        let paths2 = try self.paths()
+        let (_, archive2) = try makeArchive(in: paths2)
+        let store2 = self.store(paths2, downloadRetryDelays: [.zero, .zero])
+        let envelope2 = try signed(payload(archive2, serial: 1))
+        let sha2 = Self.digest(archive2)
+        let part2 = paths2.pluginPartDir.appendingPathComponent("\(sha2).part")
+        let bp2 = archive2.count / 2
+        archiveRequests = 0
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope2) }
+            let attempt = lock.withLock { () -> Int in
+                archiveRequests += 1
+                return archiveRequests
+            }
+            if attempt == 1 {
+                return .init(status: 200,
+                             headers: ["Content-Type": "application/octet-stream", "Content-Length": "\(archive2.count)"],
+                             body: archive2.prefix(bp2),
+                             error: URLError(.networkConnectionLost),
+                             waitBeforeError: {
+                                 let deadline = Date().addingTimeInterval(2)
+                                 while Date() < deadline {
+                                     let size = (try? FileManager.default.attributesOfItem(atPath: part2.path)[.size] as? NSNumber)?.intValue ?? 0
+                                     if size >= bp2 { break }
+                                     Thread.sleep(forTimeInterval: 0.005)
+                                 }
+                             })
+            }
+            return .init(body: Data(), error: URLError(.timedOut))
+        }
+        let index2 = try await store2.fetchOfficialIndex()
+        do {
+            _ = try await store2.installOfficial(id: Self.pluginID, from: index2, appVersion: "1.0.0")
+            XCTFail("expected exhausted retry URLError")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(archiveRequests, 3)
+        XCTAssertEqual(try Data(contentsOf: part2), archive2.prefix(bp2))
+    }
+
+    func testOfficialDownloadFallback200DropPreservesPartialBytesAndAllowsLaterResume() async throws {
+        let paths = try self.paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = self.store(paths, downloadRetryDelays: [.zero, .zero])
+        let envelope = try signed(payload(archive, serial: 1))
+        let breakpoint = archive.count / 2
+        let sha256 = Self.digest(archive)
+        let partial = paths.pluginPartDir.appendingPathComponent("\(sha256).part")
+        try FileManager.default.createDirectory(at: paths.pluginPartDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileOps.writeAtomically(archive.prefix(breakpoint), to: partial, mode: 0o600)
+
+        let lock = NSLock()
+        var attemptCount = 0
+        var ranges: [String?] = []
+        var observedSizeAfter200Drop = -1
+
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope) }
+            let range = request.value(forHTTPHeaderField: "Range")
+            let attempt = lock.withLock { () -> Int in
+                attemptCount += 1
+                ranges.append(range)
+                return attemptCount
+            }
+            if attempt == 1 {
+                // Server ignores Range, falls back to 200 OK full response, sends fewer bytes than breakpoint, and drops.
+                XCTAssertEqual(range, "bytes=\(breakpoint)-")
+                return .init(status: 200,
+                             headers: [
+                                 "Content-Type": "application/octet-stream",
+                                 "Content-Length": "\(archive.count)",
+                             ],
+                             body: archive.prefix(max(1, breakpoint / 4)),
+                             error: URLError(.networkConnectionLost),
+                             waitBeforeError: {
+                                 Thread.sleep(forTimeInterval: 0.03)
+                             })
+            }
+            // Before serving attempt 2, original .part file must still hold all `breakpoint` bytes untouched.
+            let currentBytes = (try? Data(contentsOf: partial)) ?? Data()
+            lock.withLock { observedSizeAfter200Drop = currentBytes.count }
+            XCTAssertEqual(currentBytes, archive.prefix(breakpoint))
+            XCTAssertEqual(range, "bytes=\(breakpoint)-")
+            return .init(status: 206,
+                         headers: ["Content-Range": "bytes \(breakpoint)-\(archive.count - 1)/\(archive.count)"],
+                         body: archive.suffix(from: breakpoint))
+        }
+
+        let index = try await store.fetchOfficialIndex()
+        let item = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        XCTAssertEqual(item.sha256, sha256)
+        XCTAssertEqual(attemptCount, 2)
+        XCTAssertEqual(observedSizeAfter200Drop, breakpoint)
+        XCTAssertEqual(ranges, ["bytes=\(breakpoint)-", "bytes=\(breakpoint)-"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginPartDir.path).isEmpty)
+
+        // Also verify a complete 200 OK fallback atomically replaces the partial file and publishes cleanly.
+        let paths2 = try self.paths()
+        let (_, archive2) = try makeArchive(in: paths2)
+        let store2 = self.store(paths2, downloadRetryDelays: [.zero])
+        let envelope2 = try signed(payload(archive2, serial: 1))
+        let sha2 = Self.digest(archive2)
+        let partial2 = paths2.pluginPartDir.appendingPathComponent("\(sha2).part")
+        try FileManager.default.createDirectory(at: paths2.pluginPartDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileOps.writeAtomically(Data(repeating: 0xAA, count: archive2.count / 2), to: partial2, mode: 0o600)
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope2) }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=\(archive2.count / 2)-")
+            return .init(status: 200, body: archive2)
+        }
+        let index2 = try await store2.fetchOfficialIndex()
+        let item2 = try await store2.installOfficial(id: Self.pluginID, from: index2, appVersion: "1.0.0")
+        XCTAssertEqual(item2.sha256, sha2)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths2.pluginPartDir.path).isEmpty)
     }
 
     @MainActor
@@ -1254,6 +1483,8 @@ final class PluginArtifactStoreTests: XCTestCase {
             var headers: [String: String] = [:]
             let body: Data
             var redirect: URL?
+            var error: Error? = nil
+            var waitBeforeError: (@Sendable () -> Void)? = nil
 
             static func redirect(status: Int, location: String, to url: URL) -> Self {
                 .init(status: status, headers: ["Location": location], body: Data(), redirect: url)
@@ -1283,9 +1514,22 @@ final class PluginArtifactStoreTests: XCTestCase {
                 client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: redirect), redirectResponse: response)
                 return
             }
+            if let error = reply.error, reply.body.isEmpty {
+                client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: reply.body)
-            client?.urlProtocolDidFinishLoading(self)
+            if let error = reply.error {
+                let client = self.client
+                let wait = reply.waitBeforeError
+                DispatchQueue.global().async {
+                    wait?()
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            } else {
+                client?.urlProtocolDidFinishLoading(self)
+            }
         }
     }
 

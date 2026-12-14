@@ -23,11 +23,15 @@ private final class StubAppUpdater: AppUpdating {
     var deferredStatusMessage: String? {
         didSet { subject.send() }
     }
+    var lastDownloadFailure: AppUpdateDownloadFailure? {
+        didSet { subject.send() }
+    }
 
     private(set) var startCount = 0
     private(set) var checkCount = 0
     private(set) var openReminderCount = 0
     private(set) var openReleasePageCount = 0
+    private(set) var openDownloadPageCount = 0
     private let subject = PassthroughSubject<Void, Never>()
     var stateDidChange: AnyPublisher<Void, Never> { subject.eraseToAnyPublisher() }
 
@@ -36,19 +40,22 @@ private final class StubAppUpdater: AppUpdating {
          automaticallyChecksForUpdates: Bool = true,
          automaticallyDownloadsUpdates: Bool = false,
          pendingReminderVersion: String? = nil,
-         deferredStatusMessage: String? = nil) {
+         deferredStatusMessage: String? = nil,
+         lastDownloadFailure: AppUpdateDownloadFailure? = nil) {
         self.availability = availability
         self.canCheckForUpdates = canCheckForUpdates
         self.automaticallyChecksForUpdates = automaticallyChecksForUpdates
         self.automaticallyDownloadsUpdates = automaticallyDownloadsUpdates
         self.pendingReminderVersion = pendingReminderVersion
         self.deferredStatusMessage = deferredStatusMessage
+        self.lastDownloadFailure = lastDownloadFailure
     }
 
     func startIfEligible(host: AppUpdaterHost) { startCount += 1 }
     func checkForUpdates() { checkCount += 1 }
     func openPendingReminder() { openReminderCount += 1 }
     func openReleasePage() { openReleasePageCount += 1 }
+    func openDownloadPage() { openDownloadPageCount += 1 }
 }
 
 final class AppUpdateTests: XCTestCase {
@@ -945,5 +952,167 @@ final class AppUpdateTests: XCTestCase {
             .components(separatedBy: "private struct DevRootRefusal").first)
         XCTAssertFalse(confirmSection.contains("DispatchQueue.main.async"),
                        "shutdown confirmation must use RunLoop.main.perform / beginSheetModal, never DispatchQueue.main.async")
+
+        // Issue #397: SparkleUpdater must log download/abort failures without showing a second NSAlert,
+        // and clear stale failure state when background or manual update checks begin.
+        XCTAssertTrue(adapterSource.contains("failedToDownloadUpdate"))
+        XCTAssertTrue(adapterSource.contains("didAbortWithError"))
+        XCTAssertTrue(adapterSource.contains("mayPerform"))
+        XCTAssertTrue(adapterSource.contains(#"Logger(subsystem: "com.cchouse.app", category: "Updater")"#))
+        XCTAssertFalse(adapterSource.contains("NSAlert"),
+                       "SparkleUpdater must not pop a second NSAlert on download failure")
+    }
+
+    // MARK: - Download failure classification, tracking & inline fallback (#397)
+
+    func testDownloadFailureClassificationExtractsCFStream9816AndURLErrors() {
+        let cfStreamError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorSecureConnectionFailed,
+            userInfo: [
+                "_kCFStreamErrorDomainKey": 3,
+                "_kCFStreamErrorCodeKey": -9816,
+            ]
+        )
+        let sparkleWrapped = NSError(
+            domain: "SUSparkleErrorDomain",
+            code: 2001,
+            userInfo: [NSUnderlyingErrorKey: cfStreamError]
+        )
+        let summary9816 = AppUpdateDownloadFailure.classify(sparkleWrapped)
+        XCTAssertEqual(summary9816.userReason, "网络连接中断")
+        XCTAssertFalse(summary9816.isCancellationOrNoUpdate)
+        XCTAssertTrue(summary9816.logSummary.contains("SUSparkleErrorDomain"))
+        XCTAssertTrue(summary9816.logSummary.contains("2001"))
+        XCTAssertTrue(summary9816.logSummary.contains("NSURLErrorDomain"))
+        XCTAssertTrue(summary9816.logSummary.contains("-1200"))
+        XCTAssertTrue(summary9816.logSummary.contains("-9816"))
+
+        let timedOut = AppUpdateDownloadFailure.classify(URLError(.timedOut))
+        XCTAssertEqual(timedOut.userReason, "连接超时")
+        XCTAssertFalse(timedOut.isCancellationOrNoUpdate)
+
+        let lost = AppUpdateDownloadFailure.classify(URLError(.networkConnectionLost))
+        XCTAssertEqual(lost.userReason, "网络连接中断")
+
+        let cannotConnect = AppUpdateDownloadFailure.classify(URLError(.cannotConnectToHost))
+        XCTAssertEqual(cannotConnect.userReason, "无法连接更新服务器")
+
+        let dnsFailed = AppUpdateDownloadFailure.classify(URLError(.dnsLookupFailed))
+        XCTAssertEqual(dnsFailed.userReason, "无法连接更新服务器")
+
+        let offline = AppUpdateDownloadFailure.classify(URLError(.notConnectedToInternet))
+        XCTAssertEqual(offline.userReason, "网络未连接")
+
+        let genericTLS = AppUpdateDownloadFailure.classify(URLError(.secureConnectionFailed))
+        XCTAssertEqual(genericTLS.userReason, "安全连接失败")
+
+        let noUpdate = AppUpdateDownloadFailure.classify(NSError(domain: "SUSparkleErrorDomain", code: 1001))
+        XCTAssertTrue(noUpdate.isNoUpdate)
+        XCTAssertTrue(noUpdate.isCancellationOrNoUpdate)
+
+        let canceledInstall = AppUpdateDownloadFailure.classify(NSError(domain: "SUSparkleErrorDomain", code: 4007))
+        XCTAssertTrue(canceledInstall.isCancellation)
+        XCTAssertTrue(canceledInstall.isCancellationOrNoUpdate)
+
+        let canceledURL = AppUpdateDownloadFailure.classify(URLError(.cancelled))
+        XCTAssertTrue(canceledURL.isCancellation)
+        XCTAssertTrue(canceledURL.isCancellationOrNoUpdate)
+    }
+
+    func testDownloadFailureInlineMessageFormatting() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(
+            AppUpdateDownloadFailure(version: "0.1.33", reason: "网络连接中断", occurredAt: now).inlineMessage,
+            "上次下载 v0.1.33 失败（网络连接中断）"
+        )
+        XCTAssertEqual(
+            AppUpdateDownloadFailure(version: "v0.1.33", reason: "连接超时", occurredAt: now).inlineMessage,
+            "上次下载 v0.1.33 失败（连接超时）"
+        )
+        XCTAssertEqual(
+            AppUpdateDownloadFailure(version: nil, reason: "无法连接更新服务器", occurredAt: now).inlineMessage,
+            "上次更新失败（无法连接更新服务器）"
+        )
+    }
+
+    func testFailureTrackerRecordsPreservesVersionAcrossAbortAndClearsOnRetryOrSuccess() {
+        var tracker = AppUpdateFailureTracker()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let cf9816 = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorSecureConnectionFailed,
+            userInfo: ["_kCFStreamErrorDomainKey": 3, "_kCFStreamErrorCodeKey": -9816]
+        )
+
+        // 1. Download failure records version + reason.
+        let downloadResult = tracker.recordDownloadFailure(version: "0.1.33", error: cf9816, at: t0)
+        XCTAssertTrue(downloadResult.changed)
+        XCTAssertEqual(tracker.lastFailure, AppUpdateDownloadFailure(version: "0.1.33", reason: "网络连接中断", occurredAt: t0))
+
+        // 2. Subsequent Sparkle didAbortWithError in the same session keeps version "0.1.33".
+        let wrappedAbort = NSError(domain: "SUSparkleErrorDomain", code: 2001, userInfo: [NSUnderlyingErrorKey: cf9816])
+        let abortAfterDownload = tracker.recordAbort(error: wrappedAbort, at: t0.addingTimeInterval(1))
+        XCTAssertFalse(abortAfterDownload.changed)
+        XCTAssertEqual(tracker.lastFailure?.version, "0.1.33")
+        XCTAssertEqual(tracker.lastFailure?.reason, "网络连接中断")
+
+        // 3. Starting a new check clears the previous failure.
+        XCTAssertTrue(tracker.beginCheckOrClear())
+        XCTAssertNil(tracker.lastFailure)
+        XCTAssertFalse(tracker.beginCheckOrClear())
+
+        // 4. Appcast/check abort without download failure records failure with nil version.
+        let checkAbort = tracker.recordAbort(error: URLError(.timedOut), at: t0.addingTimeInterval(2))
+        XCTAssertTrue(checkAbort.changed)
+        XCTAssertEqual(tracker.lastFailure, AppUpdateDownloadFailure(version: nil, reason: "连接超时", occurredAt: t0.addingTimeInterval(2)))
+
+        // 5. SUNoUpdateError clears previous failure.
+        let noUpdateAbort = tracker.recordAbort(error: NSError(domain: "SUSparkleErrorDomain", code: 1001), at: t0.addingTimeInterval(3))
+        XCTAssertTrue(noUpdateAbort.changed)
+        XCTAssertNil(tracker.lastFailure)
+
+        // 6. User cancellation does not record a failure.
+        let cancelResult = tracker.recordAbort(error: URLError(.cancelled), at: t0.addingTimeInterval(4))
+        XCTAssertFalse(cancelResult.changed)
+        XCTAssertNil(tracker.lastFailure)
+
+        // 7. Scheduled background update check clears stale download failure when it begins.
+        _ = tracker.recordDownloadFailure(version: "0.1.33", error: cf9816, at: t0.addingTimeInterval(5))
+        XCTAssertNotNil(tracker.lastFailure)
+        XCTAssertFalse(tracker.willPerformUpdateCheck(.informational))
+        XCTAssertNotNil(tracker.lastFailure)
+        XCTAssertTrue(tracker.willPerformUpdateCheck(.background))
+        XCTAssertNil(tracker.lastFailure)
+        XCTAssertFalse(tracker.willPerformUpdateCheck(.background))
+
+        // 8. Manual update check also clears stale download failure when it begins.
+        _ = tracker.recordDownloadFailure(version: "0.1.33", error: URLError(.timedOut), at: t0.addingTimeInterval(6))
+        XCTAssertNotNil(tracker.lastFailure)
+        XCTAssertTrue(tracker.willPerformUpdateCheck(.manual))
+        XCTAssertNil(tracker.lastFailure)
+    }
+
+    @MainActor
+    func testPresentationProjectsLastDownloadFailureAndOfficialDownloadPageValidation() throws {
+        let failure = AppUpdateDownloadFailure(version: "0.1.33", reason: "网络连接中断",
+                                               occurredAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let updater = StubAppUpdater(availability: .available, canCheckForUpdates: true, lastDownloadFailure: failure)
+        XCTAssertEqual(updater.presentation.lastDownloadFailure, failure)
+
+        XCTAssertTrue(MaintenanceCenter.isOfficialDownloadPage(MaintenanceCenter.websiteURL))
+        XCTAssertTrue(MaintenanceCenter.isOfficialDownloadPage(URL(string: "https://cchouse.app/")!))
+        XCTAssertFalse(MaintenanceCenter.isOfficialDownloadPage(URL(string: "http://cchouse.app/")!))
+        XCTAssertFalse(MaintenanceCenter.isOfficialDownloadPage(URL(string: "https://evil.example/")!))
+        XCTAssertFalse(MaintenanceCenter.isOfficialDownloadPage(URL(string: "https://cchouse.app:8443/")!))
+        var withUser = try XCTUnwrap(URLComponents(string: "https://cchouse.app/"))
+        withUser.user = "fixture"
+        XCTAssertFalse(MaintenanceCenter.isOfficialDownloadPage(try XCTUnwrap(withUser.url)))
+
+        let prefsSource = try String(contentsOf: appRoot.appendingPathComponent("Sources/CCHouseKit/UI/PreferencesSheet.swift"),
+                                     encoding: .utf8)
+        XCTAssertTrue(prefsSource.contains("state.lastDownloadFailure"))
+        XCTAssertTrue(prefsSource.contains("前往官网下载"))
+        XCTAssertTrue(prefsSource.contains("model.updater.openDownloadPage()"))
     }
 }

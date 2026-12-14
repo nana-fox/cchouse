@@ -2,20 +2,24 @@ import CCHCore
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 struct PluginArtifactStore: Sendable {
     let paths: CCHPaths
     private let keys: [Curve25519.Signing.PublicKey]
     private let https: PluginHTTPS
     private let now: @Sendable () -> Date
+    private let downloadRetryDelays: [Duration]
     private static let layoutLock = NSLock()
 
     init(paths: CCHPaths, keys: [Curve25519.Signing.PublicKey] = PluginIndex.officialKeys,
-         https: PluginHTTPS = PluginHTTPS(), now: @escaping @Sendable () -> Date = { Date() }) {
+         https: PluginHTTPS = PluginHTTPS(), now: @escaping @Sendable () -> Date = { Date() },
+         downloadRetryDelays: [Duration] = TransientNetworkRetry.defaultDelays) {
         self.paths = paths
         self.keys = keys
         self.https = https
         self.now = now
+        self.downloadRetryDelays = downloadRetryDelays
     }
 
     struct ShareRoot {
@@ -351,15 +355,52 @@ struct PluginArtifactStore: Sendable {
 
     private func download(_ entry: PluginIndex.Entry, directory: PluginDirectory, name: String) async throws {
         let file = try directory.openRegular(name, flags: O_RDWR, mode: 0o600) ?? directory.createFile(name)
-        let info = try PluginFiles.stat(file.fileDescriptor)
-        if info.st_size > entry.size {
-            try file.truncate(atOffset: 0)
+        var replacedByFallback = false
+        let dirFD = directory.fd
+        try await TransientNetworkRetry.run(delays: downloadRetryDelays) {
+            let info = try PluginFiles.stat(file.fileDescriptor)
+            if info.st_size > entry.size {
+                try file.truncate(atOffset: 0)
+            }
+            let offset = info.st_size > entry.size ? 0 : Int(info.st_size)
+            guard offset < entry.size else { return }
+            if offset == 0 {
+                try await https.archive(entry, file: file, offset: 0)
+                return
+            }
+            // When resuming with Range, write a 200 OK full-body fallback into a private sibling file
+            // so a mid-stream disconnect never truncates or loses the existing valid partial bytes.
+            let restartName = ".\(entry.sha256).restart-\(UUID().uuidString)"
+            let restartHandle = OSAllocatedUnfairLock<FileHandle?>(initialState: nil)
+            defer {
+                if let handle = restartHandle.withLock({ h in defer { h = nil }; return h }) {
+                    try? handle.close()
+                }
+                _ = unlinkat(dirFD, restartName, 0)
+            }
+            let usedFallback = try await https.archive(entry, file: file, offset: offset, fallbackFile: {
+                let fd = openat(dirFD, restartName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                guard fd >= 0 else { throw PluginStoreError.storeUnavailable }
+                let created = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                guard fchmod(fd, 0o600) == 0 else { throw PluginStoreError.storeUnavailable }
+                restartHandle.withLock { $0 = created }
+                return created
+            })
+            if usedFallback {
+                if let handle = restartHandle.withLock({ h in defer { h = nil }; return h }) {
+                    try handle.synchronize()
+                    try handle.close()
+                }
+                guard renameat(dirFD, restartName, dirFD, name) == 0,
+                      fsync(dirFD) == 0 else {
+                    throw PluginStoreError.storeUnavailable
+                }
+                replacedByFallback = true
+            }
         }
-        let offset = info.st_size > entry.size ? 0 : Int(info.st_size)
-        if offset < entry.size {
-            try await https.archive(entry, file: file, offset: offset)
+        if !replacedByFallback {
+            try file.synchronize()
         }
-        try file.synchronize()
     }
 
     private static func copyLocalArchive(_ input: FileHandle, into output: FileHandle, size: Int) throws {
