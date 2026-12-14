@@ -34,9 +34,13 @@ final class AccountStore {
         case mediaBackupPermissionDenied(AccountID, committed: Bool)
         case transactionPending(AccountID), staleConfig(AccountID), quitting
         case idMismatch(dir: AccountID, config: AccountID)
+        case emptyDisplayName, displayNameTooLong(Int), duplicateDisplayName(String)
         var description: String {
             switch self {
             case .idMismatch(let d, let c): return "账号目录 \(d) 与配置中的账号 \(c) 不一致，已拒绝加载"
+            case .emptyDisplayName: return "请输入账号名称"
+            case .displayNameTooLong(let limit): return "名称最多 \(limit) 个字"
+            case .duplicateDisplayName(let name): return "已有同名账号「\(name)」，换一个名称吧"
             case .lockViolation(let id, _):
                 return "账号 \(id) 已锁定使用独立代理。当前网络设置与锁定状态不一致，请恢复为独立代理"
             case .resetPending(let id): return "账号 \(id) 有未完成的重置，暂不可用"
@@ -215,7 +219,7 @@ final class AccountStore {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             } else {
-                guard errno == ENOENT, rename(stagingDir.path, paths.baseDir.path) == 0 else {
+                guard errno == ENOENT, Darwin.rename(stagingDir.path, paths.baseDir.path) == 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             }
@@ -362,6 +366,76 @@ final class AccountStore {
         try accountLock.withLock {
             try requireOwner(config.id, owner)
             return try saveConfig(config, requireExisting: requireExisting)
+        }
+    }
+
+    static let maxDisplayNameLength = 40
+
+    static func normalizedDisplayName(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func displayNamesEqual(_ lhs: String, _ rhs: String) -> Bool {
+        normalizedDisplayName(lhs).caseInsensitiveCompare(normalizedDisplayName(rhs)) == .orderedSame
+    }
+
+    static func renameDisplayNameError(typed: String, existingOthers: [String]) -> StoreError? {
+        let normalized = normalizedDisplayName(typed)
+        if normalized.isEmpty { return .emptyDisplayName }
+        if normalized.count > maxDisplayNameLength { return .displayNameTooLong(maxDisplayNameLength) }
+        if existingOthers.contains(where: { displayNamesEqual($0, normalized) }) {
+            return .duplicateDisplayName(normalized)
+        }
+        return nil
+    }
+
+    /// Updates only `displayName`, keeping the account ID, directory, network lock, credentials and
+    /// CLI commands unchanged. Rejects blank/duplicate names, stale snapshots and conflicting operations.
+    @discardableResult
+    func rename(_ expected: AccountConfig, to rawDisplayName: String, owner: AccountTxn.Permit? = nil) throws -> AccountConfig {
+        try accountLock.withLock {
+            let id = expected.id
+            try requireOwner(id, owner)
+            try ensureLayout()
+            guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
+            guard !transactionPending(id) else { throw StoreError.transactionPending(id) }
+            let normalized = Self.normalizedDisplayName(rawDisplayName)
+            guard !normalized.isEmpty else { throw StoreError.emptyDisplayName }
+            guard normalized.count <= Self.maxDisplayNameLength else { throw StoreError.displayNameTooLong(Self.maxDisplayNameLength) }
+            guard try !isDefinitelyAbsent(paths.accountDir(id)),
+                  try !isDefinitelyAbsent(paths.configFile(id)) else { throw StoreError.notFound(id) }
+            let names = try FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)
+            let aliases = caseAliases(in: names)
+            guard aliases[id] == nil else { throw StoreError.transactionPending(id) }
+            let current = try readConfig(id, healLock: true)
+            guard current.generation == expected.generation,
+                  try current.encoded() == expected.encoded() else {
+                throw StoreError.staleConfig(id)
+            }
+            var existingOthers: [String] = []
+            for otherID in names.compactMap(AccountID.init) where otherID != id && aliases[otherID] == nil {
+                if let other = try? readConfig(otherID, healLock: false, checkLock: false) {
+                    existingOthers.append(other.displayName)
+                }
+            }
+            if let pendingNames = try? FileManager.default.contentsOfDirectory(atPath: transactionsDir.path) {
+                for otherID in pendingNames.compactMap(AccountID.init) where otherID != id {
+                    if let record = try? journal(otherID) {
+                        for data in [record.before, record.target].compactMap({ $0 }) {
+                            if let other = try? AccountConfig.decode(data) {
+                                existingOthers.append(other.displayName)
+                            }
+                        }
+                    }
+                }
+            }
+            if let error = Self.renameDisplayNameError(typed: normalized, existingOthers: existingOthers) {
+                throw error
+            }
+            if current.displayName == normalized { return current }
+            var updated = current
+            updated.displayName = normalized
+            return try saveConfig(updated, requireExisting: true)
         }
     }
 
@@ -1267,7 +1341,7 @@ final class AccountStore {
         diskCheckpoint("journal.cloneReplacement." + original.lastPathComponent)
         guard chmod(scratch.path, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         diskCheckpoint("journal.replacementMode")
-        guard rename(scratch.path, destination.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard Darwin.rename(scratch.path, destination.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     }
 
     private func rollbackPlan(_ original: AccountConfig, target: AccountConfig,

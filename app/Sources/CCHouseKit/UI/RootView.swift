@@ -27,6 +27,7 @@ struct RootView: View {
             case .accountEntry(let mode, let prefill):
                 AccountEntrySheet(model: model, mode: mode, prefill: prefill, afterDismiss: $afterSheetDismiss)
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
+            case .renameAccount(let rt): RenameAccountSheet(rt: rt)
             case .exportBackup(let rt): ExportBackupSheet(rt: rt)
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
             case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
@@ -127,9 +128,15 @@ struct SidebarRow: View {
         .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
         .contextMenu {
             let powerRefusal = rt.powerControl.toggleRefusal
+            let renameItem = model.moreMenuSpec(for: rt).item(for: .rename)
             Button(PowerControlSpec.title(rt.vmState)) { model.powerToggle(rt) }
                 .disabled(powerRefusal != nil)
             if let powerRefusal { Text(powerRefusal) }
+            Button(renameItem?.title ?? MoreMenuSpec.Action.rename.title) {
+                model.performMoreMenuAction(.rename, for: rt)
+            }
+            .disabled(!model.canPresentGlobalSheet || renameItem?.isEnabled != true)
+            if let renameRefusal = renameItem?.disabledReason { Text(renameRefusal) }
             if model.showsDefaultControls, !model.isDefault(rt) { Button("设为命令行默认账号") { model.setDefault(rt) } }
         }
     }
@@ -408,6 +415,7 @@ struct MoreMenu: View {
     private func isEnabled(_ item: MoreMenuSpec.Item) -> Bool {
         switch item.action {
         case .extensions, .preferences: model.canPresentGlobalSheet
+        case .rename: item.isEnabled && model.canPresentGlobalSheet
         default: item.isEnabled
         }
     }

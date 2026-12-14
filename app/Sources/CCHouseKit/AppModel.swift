@@ -64,6 +64,7 @@ final class AppModel: ObservableObject {
         case accountEntry(AccountEntryMode, prefill: String?)
         /// 更换 / 配置 / 升级 node (the wizard picks its flavor from the account's network mode).
         case replaceNode(AccountRuntime)
+        case renameAccount(AccountRuntime)
         case exportBackup(AccountRuntime)
         case preferences
         /// 获取 / 更新系统底包 (download or import).
@@ -77,6 +78,7 @@ final class AppModel: ObservableObject {
             switch self {
             case .accountEntry: return "account-entry"
             case .replaceNode(let r): return "replace-\(r.id)"
+            case .renameAccount(let r): return "rename-\(r.id)"
             case .exportBackup(let r): return "export-\(r.id)"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
@@ -118,6 +120,7 @@ final class AppModel: ObservableObject {
             }
             // Changing the node may restart the VM: not while another operation owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
+            if case .renameAccount(let rt)? = sheet, rt.powerControl.renameRefusal != nil { sheet = nil }
         }
     }
     /// A global command must never replace an open sheet or interrupt a dialog.
@@ -1587,6 +1590,20 @@ final class AppModel: ObservableObject {
         selectedID = rt.id
         normalizeDefault()
         return rt
+    }
+
+    func presentRenameSheet(for rt: AccountRuntime) {
+        guard canPresentGlobalSheet, runtime(rt.id) === rt, rt.powerControl.renameRefusal == nil else { return }
+        sheet = .renameAccount(rt)
+    }
+
+    @discardableResult
+    func renameAccount(_ rt: AccountRuntime, to rawDisplayName: String) throws -> AccountConfig {
+        guard !isQuitting else { throw AccountStore.StoreError.quitting }
+        guard runtime(rt.id) === rt else { throw AccountStore.StoreError.notFound(rt.id) }
+        let committed = try rt.rename(to: rawDisplayName)
+        anyChange.send()
+        return committed
     }
 
     // MARK: default account (`cch claude`)

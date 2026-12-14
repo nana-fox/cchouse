@@ -8,12 +8,13 @@ struct MoreMenuSpec: Encodable, Equatable {
     static let width: CGFloat = 248
 
     enum Action: String, Encodable {
-        case copyCommand, setDefault, restart, exportBackup, extensions, preferences, reset, delete
+        case copyCommand, setDefault, rename, restart, exportBackup, extensions, preferences, reset, delete
 
         var title: String {
             switch self {
             case .copyCommand: "复制终端命令"
             case .setDefault: "设为命令行默认账号"
+            case .rename: "重命名…"
             case .restart: "重启账号"
             case .exportBackup: "导出备份…"
             case .extensions: ExtensionsEntrySpec.title
@@ -24,7 +25,7 @@ struct MoreMenuSpec: Encodable, Equatable {
         }
     }
 
-    static let mainMenuActions: [Action] = [.restart, .exportBackup, .reset, .delete]
+    static let mainMenuActions: [Action] = [.restart, .rename, .exportBackup, .reset, .delete]
 
     struct Item: Encodable, Equatable {
         let action: Action
@@ -44,6 +45,10 @@ struct MoreMenuSpec: Encodable, Equatable {
 
     var items: [Item] { entries.compactMap { if case .item(let item) = $0 { return item }; return nil } }
 
+    func item(for action: Action) -> Item? {
+        items.first { $0.action == action }
+    }
+
     static func derive(power: PowerControlSpec, operationStatus: String? = nil,
                        cliInstalled: Bool, showsDefaultControls: Bool, isDefault: Bool,
                        baseAvailable: Bool = true, baseWorking: Bool = false) -> Self {
@@ -54,6 +59,7 @@ struct MoreMenuSpec: Encodable, Equatable {
         var account: [Item] = []
         if cliInstalled { account.append(Item(action: .copyCommand, title: Action.copyCommand.title)) }
         if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: Action.setDefault.title)) }
+        account.append(Item(action: .rename, title: Action.rename.title, disabledReason: power.renameRefusal))
         account.append(Item(action: .restart, title: Action.restart.title, disabledReason: power.restartRefusal))
         account.append(Item(action: .exportBackup, title: Action.exportBackup.title, disabledReason: exportReason))
         let global = [Action.extensions, .preferences].map { Item(action: $0, title: $0.title) }
@@ -98,6 +104,7 @@ extension AppModel {
                 showToast("已复制 \(command.count > 28 ? String(command.prefix(28)) + "…" : command)")
             }
         case .setDefault: setDefault(rt)
+        case .rename: presentRenameSheet(for: rt)
         case .restart: restart(rt)
         case .exportBackup: sheet = .exportBackup(rt)
         case .reset: dialog = .reset(rt)
@@ -141,6 +148,8 @@ struct PowerControlSpec {
     private var conflict: String? {
         lifecycleRefusal ?? (editingPlugin ? AccountTxn.Kind.configurePlugin.status : nil)
     }
+
+    var renameRefusal: String? { conflict }
 
     var startRefusal: String? {
         if let conflict { return conflict }

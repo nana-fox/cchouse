@@ -6,6 +6,11 @@
     "spec" : {
       "entries" : [
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
@@ -48,6 +53,11 @@
     "isDefault" : true,
     "spec" : {
       "entries" : [
+        {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
         {
           "action" : "restart",
           "danger" : false,
@@ -102,6 +112,11 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
@@ -150,6 +165,11 @@
           "title" : "复制终端命令"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
@@ -195,6 +215,12 @@
       "entries" : [
         {
           "status" : "正在重启账号…"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -245,6 +271,12 @@
       "entries" : [
         {
           "status" : "正在重启账号…"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -307,6 +339,12 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -362,6 +400,12 @@
           "title" : "复制终端命令"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -408,6 +452,11 @@
     "spec" : {
       "entries" : [
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
@@ -450,6 +499,11 @@
     "isDefault" : true,
     "spec" : {
       "entries" : [
+        {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
         {
           "action" : "restart",
           "danger" : false,
@@ -504,6 +558,11 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
@@ -552,6 +611,11 @@
           "title" : "复制终端命令"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
@@ -597,6 +661,12 @@
       "entries" : [
         {
           "status" : "正在重启账号…"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -647,6 +717,12 @@
       "entries" : [
         {
           "status" : "正在重启账号…"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -709,6 +785,12 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -764,6 +846,12 @@
           "title" : "复制终端命令"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -810,6 +898,11 @@
     "spec" : {
       "entries" : [
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "title" : "重启账号"
@@ -851,6 +944,11 @@
     "isDefault" : true,
     "spec" : {
       "entries" : [
+        {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
         {
           "action" : "restart",
           "danger" : false,
@@ -904,6 +1002,11 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "title" : "重启账号"
@@ -951,6 +1054,11 @@
           "title" : "复制终端命令"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "title" : "重启账号"
@@ -995,6 +1103,12 @@
       "entries" : [
         {
           "status" : "正在重启账号…"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -1045,6 +1159,12 @@
       "entries" : [
         {
           "status" : "正在重启账号…"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -1107,6 +1227,12 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -1162,6 +1288,12 @@
           "title" : "复制终端命令"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -1208,6 +1340,11 @@
     "spec" : {
       "entries" : [
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
@@ -1251,6 +1388,11 @@
     "isDefault" : true,
     "spec" : {
       "entries" : [
+        {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
         {
           "action" : "restart",
           "danger" : false,
@@ -1306,6 +1448,11 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
@@ -1353,6 +1500,11 @@
           "action" : "copyCommand",
           "danger" : false,
           "title" : "复制终端命令"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -1403,6 +1555,12 @@
           "status" : "正在重启账号…"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -1451,6 +1609,12 @@
       "entries" : [
         {
           "status" : "正在重启账号…"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
@@ -1513,6 +1677,12 @@
           "title" : "设为命令行默认账号"
         },
         {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
+        },
+        {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号…",
@@ -1566,6 +1736,12 @@
           "action" : "copyCommand",
           "danger" : false,
           "title" : "复制终端命令"
+        },
+        {
+          "action" : "rename",
+          "danger" : false,
+          "disabledReason" : "正在重启账号…",
+          "title" : "重命名…"
         },
         {
           "action" : "restart",
