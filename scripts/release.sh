@@ -618,7 +618,7 @@ if [ "$recovery" = no ]; then
       --version "$version"
       --build "$source_build"
       --dmg "$dmg"
-      --url "https://github.com/$repo/releases/download/$tag/cchouse-$tag-arm64.dmg"
+      --url "https://cchouse.app/downloads/releases/$tag/cchouse-$tag-arm64.dmg"
       --ed-signature "$ed_sig"
       --min-system-version "14.0"
       --out "$work/appcast.xml"

@@ -70,24 +70,50 @@ elif name == 'curl':
         log.write(url + '\n')
     dest = Path(args[args.index('--output') + 1])
     releases = 'https://github.com/nana-fox/cchouse/releases/'
+    mirror_base = os.environ.get('TEST_MIRROR_BASE', 'https://cchouse.app/downloads/releases').rstrip('/')
+    api_url = 'https://cchouse.app/api/release'
     digest = hashlib.sha256(b'isolated dmg fixture').hexdigest()
     if os.environ.get('TEST_BAD_HASH') == '1':
         digest = '0' * 64
-    if url == releases + 'latest/download/SHA256SUMS':
+    if url == api_url:
+        if os.environ.get('TEST_API_FAIL') == '1':
+            sys.exit(22)
+        body = os.environ.get('TEST_API_BODY', '{"tag":"v0.1.2"}\n')
+        dest.write_text(body)
+    elif re.fullmatch(re.escape(mirror_base) + r'/(v[0-9][0-9A-Za-z.-]*)/SHA256SUMS', url):
+        if os.environ.get('TEST_MIRROR_FAIL') == '1' or os.environ.get('TEST_MIRROR_SUMS_FAIL') == '1':
+            sys.exit(22)
+        ver = url.rsplit('/', 2)[-2]
+        default_sums = (f'HASH  cchouse-{ver}-arm64.dmg\n'
+                        f'HASH  cchouse-base-{ver}-arm64.tar.zst\n')
+        sums = os.environ.get('TEST_MIRROR_SUMS', default_sums)
+        dest.write_text(sums.replace('UPPER', digest.upper()).replace('HASH', digest))
+    elif re.fullmatch(re.escape(mirror_base) + r'/(v[0-9][0-9A-Za-z.-]*)/cchouse-\1-arm64\.dmg', url):
+        if os.environ.get('TEST_MIRROR_FAIL') == '1' or os.environ.get('TEST_MIRROR_DMG_FAIL') == '1':
+            sys.exit(22)
+        dest.write_bytes(b'isolated dmg fixture')
+    elif url == releases + 'latest/download/SHA256SUMS':
         if os.environ.get('TEST_LATEST_FAIL') == '1':
             sys.exit(22)
         # HASH and UPPER expand to the fixture digest so cases can shape every other byte.
         sums = os.environ.get('TEST_LATEST_SUMS', 'HASH  cchouse-v0.1.2-arm64.dmg\n' +
                               'HASH  cchouse-base-v0.1.2-arm64.tar.zst\n')
         dest.write_text(sums.replace('UPPER', digest.upper()).replace('HASH', digest))
-    elif url == releases + 'download/v0.1.1/SHA256SUMS':
-        dest.write_text(f'{digest}  cchouse-v0.1.1-arm64.dmg\n' +
-                        f'{digest}  cchouse-base-v0.1.1-arm64.tar.zst\n')
+    elif re.fullmatch(re.escape(releases) + r'download/(v[0-9][0-9A-Za-z.-]*)/SHA256SUMS', url):
+        if os.environ.get('TEST_GITHUB_SUMS_FAIL') == '1':
+            sys.exit(22)
+        ver = url.rsplit('/', 2)[-2]
+        dest.write_text(f'{digest}  cchouse-{ver}-arm64.dmg\n' +
+                        f'{digest}  cchouse-base-{ver}-arm64.tar.zst\n')
     elif re.fullmatch(re.escape(releases) + r'download/(v[0-9][0-9A-Za-z.-]*)/cchouse-\1-arm64\.dmg', url):
+        if os.environ.get('TEST_GITHUB_DMG_FAIL') == '1':
+            sys.exit(22)
         dest.write_bytes(b'isolated dmg fixture')
     else:
         sys.exit(1)
 elif name == 'plutil':
+    if args[:5] == ['-extract', 'tag', 'raw', '-expect', 'string']:
+        os.execv('/usr/bin/plutil', [name, *args])
     file = Path(args[-1])
     print(plistlib.loads(file.read_bytes())['CFBundleIdentifier'])
 elif name == 'hdiutil':
@@ -208,6 +234,7 @@ with tempfile.TemporaryDirectory() as directory:
                            CCHOUSE_VERSION='v0.1.1', CCH_EXPECTED_TEAM_ID='', CCH_ALLOW_ADHOC='')
         environment.pop('BASH_ENV', None)
         environment.pop('CCHOUSE_HOME', None)
+        environment.pop('CCHOUSE_DOWNLOAD_BASE', None)
         if path_present:
             environment['PATH'] = f'{home}/.local/bin:' + environment['PATH']
         if isinstance(profile, Path):
@@ -349,30 +376,148 @@ with tempfile.TemporaryDirectory() as directory:
     assert len(res.sign_checks) == 2 and all(args[:3] == ['--verify', '--deep', '--strict'] for args in res.sign_checks)
 
     releases = 'https://github.com/nana-fox/cchouse/releases/'
+    mirror = 'https://cchouse.app/downloads/releases'
+    api_release = 'https://cchouse.app/api/release'
     latest_sums = releases + 'latest/download/SHA256SUMS'
+
+    # Primary mirror succeeds for explicit version without touching GitHub.
     res, _, _, events = run('explicit version', CCHOUSE_VERSION='v0.1.1')
     assert res.returncode == 0 and 'cchouse v0.1.1 已安装' in res.stdout, res.stderr
-    assert events[:2] == [releases + 'download/v0.1.1/SHA256SUMS',
-                          releases + 'download/v0.1.1/cchouse-v0.1.1-arm64.dmg'], events
-    # The version and checksum both come from one latest list, so a release published in between cannot mix them.
+    assert events[:2] == [f'{mirror}/v0.1.1/SHA256SUMS',
+                          f'{mirror}/v0.1.1/cchouse-v0.1.1-arm64.dmg'], events
+    assert not any('github.com' in event for event in events), events
+
+    # Custom CCHOUSE_DOWNLOAD_BASE (with trailing slash) redirects mirror downloads while keeping security checks.
+    custom_base = 'https://mirror.example/custom/releases'
+    res, _, _, events = run('custom download base', CCHOUSE_VERSION='v0.1.1',
+                            CCHOUSE_DOWNLOAD_BASE=custom_base + '/', TEST_MIRROR_BASE=custom_base)
+    assert res.returncode == 0 and 'cchouse v0.1.1 已安装' in res.stdout, res.stderr
+    assert events[:2] == [f'{custom_base}/v0.1.1/SHA256SUMS',
+                          f'{custom_base}/v0.1.1/cchouse-v0.1.1-arm64.dmg'], events
+
+    # Reject non-HTTPS or malformed CCHOUSE_DOWNLOAD_BASE before any network request.
+    for case, bad_base in (
+        ('http download base', 'http://mirror.example/releases'),
+        ('empty host download base', 'https://'),
+        ('space download base', 'https://mirror.example/bad path'),
+    ):
+        res, _, _, events = run(case, CCHOUSE_DOWNLOAD_BASE=bad_base)
+        assert res.returncode and 'CCHOUSE_DOWNLOAD_BASE' in res.stderr and not events, (case, res.stderr, events)
+
+    # Reject invalid explicit CCHOUSE_VERSION before any network request.
+    for case, bad_ver in (
+        ('two-part explicit version', 'v0.1'),
+        ('path traversal explicit version', '../v0.1.1'),
+        ('underscore explicit version', 'v0.1.1_x'),
+        ('shell metachar explicit version', 'v0.1.1;id'),
+    ):
+        res, _, _, events = run(case, CCHOUSE_VERSION=bad_ver)
+        assert res.returncode and '发布版本格式无效' in res.stderr and not events, (case, res.stderr, events)
+
+    # Mirror failures fall back to GitHub Releases seamlessly (sums-only, dmg-only, and full mirror outage).
+    res, _, _, events = run('mirror sums fallback', CCHOUSE_VERSION='v0.1.1', TEST_MIRROR_SUMS_FAIL='1')
+    assert res.returncode == 0 and 'cchouse v0.1.1 已安装' in res.stdout, res.stderr
+    assert events[:3] == [
+        f'{mirror}/v0.1.1/SHA256SUMS',
+        releases + 'download/v0.1.1/SHA256SUMS',
+        f'{mirror}/v0.1.1/cchouse-v0.1.1-arm64.dmg',
+    ], events
+
+    res, _, _, events = run('mirror dmg fallback', CCHOUSE_VERSION='v0.1.1', TEST_MIRROR_DMG_FAIL='1')
+    assert res.returncode == 0 and 'cchouse v0.1.1 已安装' in res.stdout, res.stderr
+    assert events[:3] == [
+        f'{mirror}/v0.1.1/SHA256SUMS',
+        f'{mirror}/v0.1.1/cchouse-v0.1.1-arm64.dmg',
+        releases + 'download/v0.1.1/cchouse-v0.1.1-arm64.dmg',
+    ], events
+
+    res, _, _, events = run('full mirror fallback', CCHOUSE_VERSION='v0.1.1', TEST_MIRROR_FAIL='1')
+    assert res.returncode == 0 and 'cchouse v0.1.1 已安装' in res.stdout, res.stderr
+    assert events[:4] == [
+        f'{mirror}/v0.1.1/SHA256SUMS',
+        releases + 'download/v0.1.1/SHA256SUMS',
+        f'{mirror}/v0.1.1/cchouse-v0.1.1-arm64.dmg',
+        releases + 'download/v0.1.1/cchouse-v0.1.1-arm64.dmg',
+    ], events
+
+    res, _, system, events = run('both sums unreachable', CCHOUSE_VERSION='v0.1.1',
+                                 TEST_MIRROR_SUMS_FAIL='1', TEST_GITHUB_SUMS_FAIL='1')
+    assert res.returncode and '无法下载 SHA256SUMS' in res.stderr and not list(system.iterdir()), res.stderr
+    res, _, system, events = run('both dmg unreachable', CCHOUSE_VERSION='v0.1.1',
+                                 TEST_MIRROR_DMG_FAIL='1', TEST_GITHUB_DMG_FAIL='1')
+    assert res.returncode and '无法下载安装镜像' in res.stderr and not list(system.iterdir()), res.stderr
+
+    # Latest via primary mirror API + mirror assets (zero GitHub hits).
     for case, version in (('latest', ''), ('literal latest', 'latest')):
         res, home, system, events = run(case, CCHOUSE_VERSION=version)
         assert res.returncode == 0 and 'cchouse v0.1.2 已安装' in res.stdout, res.stderr
-        assert events[:2] == [latest_sums, releases + 'download/v0.1.2/cchouse-v0.1.2-arm64.dmg'], events
-        assert sum(event.endswith('/SHA256SUMS') for event in events) == 1, events
+        assert events[:3] == [
+            api_release,
+            f'{mirror}/v0.1.2/SHA256SUMS',
+            f'{mirror}/v0.1.2/cchouse-v0.1.2-arm64.dmg',
+        ], events
+        assert not any('github.com' in event for event in events), events
         assert events[-3:] == ['attach', 'detach', 'open']
+
+    res, _, _, events = run('latest api prerelease', CCHOUSE_VERSION='',
+                            TEST_API_BODY='{"tag":"v1.0.0-rc.1","version":"1.0.0-rc.1"}\n')
+    assert res.returncode == 0 and 'cchouse v1.0.0-rc.1 已安装' in res.stdout, res.stderr
+    assert events[:3] == [
+        api_release,
+        f'{mirror}/v1.0.0-rc.1/SHA256SUMS',
+        f'{mirror}/v1.0.0-rc.1/cchouse-v1.0.0-rc.1-arm64.dmg',
+    ], events
+
+    # Latest fallback when /api/release fails: GitHub latest SHA256SUMS names version and hash,
+    # DMG still prefers mirror and falls back to GitHub on mirror outage.
+    res, _, _, events = run('latest api fail mirror dmg ok', CCHOUSE_VERSION='', TEST_API_FAIL='1')
+    assert res.returncode == 0 and 'cchouse v0.1.2 已安装' in res.stdout, res.stderr
+    assert events[:3] == [api_release, latest_sums, f'{mirror}/v0.1.2/cchouse-v0.1.2-arm64.dmg'], events
+    assert sum(event.endswith('/SHA256SUMS') for event in events) == 1, events
+
     for case, sums, version in (
         ('latest binary-mode entry', 'UPPER *cchouse-v0.1.3-arm64.dmg\n', 'v0.1.3'),
         ('latest prerelease entry', 'HASH  cchouse-v1.0.0-rc.1-arm64.dmg\nHASH  SHA256SUMS.sig\n', 'v1.0.0-rc.1'),
     ):
-        res, _, _, events = run(case, CCHOUSE_VERSION='', TEST_LATEST_SUMS=sums)
+        res, _, _, events = run(case, CCHOUSE_VERSION='', TEST_API_FAIL='1', TEST_MIRROR_FAIL='1', TEST_LATEST_SUMS=sums)
         assert res.returncode == 0 and f'cchouse {version} 已安装' in res.stdout, (case, res.stderr)
-        assert events[:2] == [latest_sums, f'{releases}download/{version}/cchouse-{version}-arm64.dmg'], events
+        assert events[:4] == [
+            api_release,
+            latest_sums,
+            f'{mirror}/{version}/cchouse-{version}-arm64.dmg',
+            f'{releases}download/{version}/cchouse-{version}-arm64.dmg',
+        ], events
+
+    # Illegal or non-JSON /api/release payloads must be rejected (never used in URLs) and fall back to GitHub.
+    for case, bad_api_body in (
+        ('api traversal tag', '{"tag":"../v0.1.2"}'),
+        ('api two-part tag', '{"tag":"v0.1"}'),
+        ('api missing v prefix', '{"tag":"0.1.2"}'),
+        ('api underscore tag', '{"tag":"v0.1.2_x"}'),
+        ('api newline tag', '{"tag":"v0.1.2\\nv0.1.3"}'),
+        ('api trailing newline tag', '{"tag":"v0.1.2\\n"}'),
+        ('api number tag', '{"tag":123}'),
+        ('api nested tag only', '{"nested":{"tag":"v0.1.2"}}'),
+        ('api html page', '<html><body>502 Bad Gateway</body></html>'),
+        ('api xml plist', '<?xml version="1.0"?><plist version="1.0"><dict><key>tag</key><string>v0.1.9</string></dict></plist>'),
+        ('api malformed json', '{bad json'),
+        ('api empty body', ''),
+    ):
+        res, _, _, events = run(case, CCHOUSE_VERSION='', TEST_API_BODY=bad_api_body, TEST_MIRROR_FAIL='1')
+        assert res.returncode == 0 and 'cchouse v0.1.2 已安装' in res.stdout, (case, res.stderr)
+        assert events[:2] == [api_release, latest_sums], (case, events)
+        assert not any('v0.1.9' in event or '..' in event for event in events), (case, events)
+
+    res, _, system, events = run('api invalid tag and github down', CCHOUSE_VERSION='',
+                                 TEST_API_BODY='{"tag":"../evil"}', TEST_LATEST_FAIL='1')
+    assert res.returncode and 'SHA256SUMS' in res.stderr and events == [api_release, latest_sums], (res.stderr, events)
+    assert not list(system.iterdir())
+
     res, _, system, events = run('latest bad hash', CCHOUSE_VERSION='', TEST_BAD_HASH='1')
     assert res.returncode and 'SHA-256 不匹配' in res.stderr and 'attach' not in events, res.stderr
     assert not list(system.iterdir())
-    res, _, system, events = run('latest unreachable', CCHOUSE_VERSION='', TEST_LATEST_FAIL='1')
-    assert res.returncode and 'SHA256SUMS' in res.stderr and events == [latest_sums], (res.stderr, events)
+    res, _, system, events = run('latest unreachable', CCHOUSE_VERSION='', TEST_API_FAIL='1', TEST_LATEST_FAIL='1')
+    assert res.returncode and 'SHA256SUMS' in res.stderr and events == [api_release, latest_sums], (res.stderr, events)
     for case, sums in (
         ('empty list', ''),
         ('no dmg', 'HASH  cchouse-base-v0.1.2-arm64.tar.zst\n'),
@@ -387,10 +532,17 @@ with tempfile.TemporaryDirectory() as directory:
         ('path in version', 'HASH  cchouse-v0.1.2/../v0.1.3-arm64.dmg\n'),
         ('valid beside malformed', 'HASH  cchouse-v0.1.2-arm64.dmg\nHASH  cchouse-v0.1-arm64.dmg\n'),
     ):
-        res, home, system, events = run(f'latest {case}', CCHOUSE_VERSION='', TEST_LATEST_SUMS=sums)
+        res, home, system, events = run(f'latest {case}', CCHOUSE_VERSION='', TEST_API_FAIL='1', TEST_LATEST_SUMS=sums)
         assert res.returncode and '缺少唯一有效的 DMG' in res.stderr, (case, res.stderr)
-        assert events == [latest_sums], (case, events)
+        assert events == [api_release, latest_sums], (case, events)
         assert not list(system.iterdir()) and not (home / 'Applications').exists()
+
+    # Also verify malformed mirror SHA256SUMS is rejected without attaching or installing.
+    res, home, system, events = run('mirror malformed sums', CCHOUSE_VERSION='',
+                                    TEST_MIRROR_SUMS='HASH  cchouse-v0.1.3-arm64.dmg\n')
+    assert res.returncode and '缺少唯一有效的 DMG' in res.stderr, res.stderr
+    assert events == [api_release, f'{mirror}/v0.1.2/SHA256SUMS'], events
+    assert not list(system.iterdir()) and not (home / 'Applications').exists()
 
     res, home, system, events = run('latest links', CCHOUSE_VERSION='')
     assert res.returncode == 0, res.stderr

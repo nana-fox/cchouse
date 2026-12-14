@@ -1,10 +1,15 @@
 #!/bin/sh
-# Install a GitHub Release. Change the login-shell PATH only with terminal consent.
+# Install an official cchouse release (mirror first, GitHub Releases fallback).
+# Change the login-shell PATH only with terminal consent.
 set -eu
 
 repo=nana-fox/cchouse
 bundle_id=com.cchouse.app
 team_id=${CCH_EXPECTED_TEAM_ID:-LTLULSL8A2}
+release_api=https://cchouse.app/api/release
+download_base=${CCHOUSE_DOWNLOAD_BASE:-https://cchouse.app/downloads/releases}
+nl='
+'
 die() { printf 'cchouse: %s\n' "$*" >&2; exit 1; }
 note() { printf 'cchouse: %s\n' "$*" >&2; }
 
@@ -17,6 +22,14 @@ if [ "${CCH_ALLOW_ADHOC:-}" != 1 ]; then
   case "$team_id" in *[!A-Z0-9]*) die '预期的签名团队 ID 格式无效。' ;; esac
   [ "${#team_id}" -eq 10 ] || die '预期的签名团队 ID 格式无效。'
 fi
+while [ "${download_base%/}" != "$download_base" ]; do
+  download_base=${download_base%/}
+done
+case "$download_base" in
+  https://*[[:space:]]*) die 'CCHOUSE_DOWNLOAD_BASE 格式无效。' ;;
+  https://?*) ;;
+  *) die 'CCHOUSE_DOWNLOAD_BASE 必须使用 https:// 地址。' ;;
+esac
 
 app_is_running() {
   if running=$(lsappinfo find "bundleID=$bundle_id" 2>/dev/null) && [ -n "$running" ]; then
@@ -79,11 +92,45 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 download() {
-  curl --fail --silent --show-error --location --retry 2 \
+  curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 \
     --proto '=https' --proto-redir '=https' --output "$2" "$1"
 }
 
+download_probe() {
+  curl --fail --silent --location --retry 1 --connect-timeout 10 --max-time 20 \
+    --max-filesize 65536 --proto '=https' --proto-redir '=https' --output "$2" "$1"
+}
+
+is_valid_version() {
+  case "$1" in
+    ''|*[!A-Za-z0-9.-]*) return 1 ;;
+  esac
+  printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$'
+}
+
+extract_release_tag() {
+  head -c 256 "$1" | LC_ALL=C tr -d ' \t\r\n' | grep -q '^{' || return 1
+  raw_tag=$(plutil -extract tag raw -expect string -o - "$1" 2>/dev/null && printf x) || return 1
+  raw_tag=${raw_tag%x}
+  case "$raw_tag" in
+    *"$nl") raw_tag=${raw_tag%"$nl"} ;;
+    *) return 1 ;;
+  esac
+  is_valid_version "$raw_tag" || return 1
+  printf '%s\n' "$raw_tag"
+}
+
+download_release_asset() {
+  if download "$mirror_release/$1" "$2" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$2"
+  note "官方下载镜像不可用，正在回退到 GitHub Releases 下载 $1。"
+  download "$github_release/$1" "$2"
+}
+
 sums="$work/SHA256SUMS"
+release_meta="$work/release.json"
 # Print "hash name" for the only DMG entry: the named one, or with no name any release DMG.
 dmg_checksum() {
   awk -v wanted="$1" '
@@ -100,26 +147,34 @@ invalid_sums='SHA256SUMS 中缺少唯一有效的 DMG 校验值。'
 entry=
 version=${CCHOUSE_VERSION:-latest}
 if [ "$version" = latest ]; then
-  # The unauthenticated releases API is rate-limited per IP. The latest checksum list names the version,
-  # and its hash is used below so a release published in between cannot pair one version with another's DMG.
-  download "https://github.com/$repo/releases/latest/download/SHA256SUMS" "$sums" ||
-    die '无法下载最新正式版的 SHA256SUMS。'
-  entry=$(dmg_checksum '') || die "$invalid_sums"
-  version=${entry#* cchouse-}
-  version=${version%-arm64.dmg}
+  api_tag=
+  if download_probe "$release_api" "$release_meta" 2>/dev/null &&
+     api_tag=$(extract_release_tag "$release_meta"); then
+    version=$api_tag
+  else
+    rm -f -- "$release_meta"
+    # Fall back to GitHub's latest checksum list when the mirror metadata API is unavailable or invalid.
+    # The unauthenticated releases API is rate-limited per IP. The latest checksum list names the version,
+    # and its hash is used below so a release published in between cannot pair one version with another's DMG.
+    download "https://github.com/$repo/releases/latest/download/SHA256SUMS" "$sums" ||
+      die '无法下载最新正式版的 SHA256SUMS。'
+    entry=$(dmg_checksum '') || die "$invalid_sums"
+    version=${entry#* cchouse-}
+    version=${version%-arm64.dmg}
+  fi
 fi
 case "$version" in v*) ;; *) version="v$version" ;; esac
-case "$version" in *[!A-Za-z0-9.-]*) die '发布版本格式无效。' ;; esac
-printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$' || die '发布版本格式无效。'
-release="https://github.com/$repo/releases/download/$version"
+is_valid_version "$version" || die '发布版本格式无效。'
+mirror_release="$download_base/$version"
+github_release="https://github.com/$repo/releases/download/$version"
 name="cchouse-$version-arm64.dmg"
 if [ -z "$entry" ]; then
-  download "$release/SHA256SUMS" "$sums" || die '无法下载 SHA256SUMS。'
+  download_release_asset SHA256SUMS "$sums" || die '无法下载 SHA256SUMS。'
   entry=$(dmg_checksum "$name") || die "$invalid_sums"
 fi
 [ "${entry#* }" = "$name" ] || die "$invalid_sums"
 expected=${entry%% *}
-download "$release/$name" "$work/$name" || die '无法下载安装镜像。'
+download_release_asset "$name" "$work/$name" || die '无法下载安装镜像。'
 digest=$(shasum -a 256 "$work/$name") || die '无法读取 DMG SHA-256。'
 [ "${digest%% *}" = "$expected" ] || die 'DMG SHA-256 不匹配，已取消安装。'
 verify_dmg_notarization() {
