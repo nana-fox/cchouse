@@ -98,44 +98,33 @@ final class Stage2HostTests: XCTestCase {
         }
     }
 
-    func testTextAndCancelNeverReadImagePayload() async throws {
+    func testTextAndInvalidTokenNeverReadImagePayload() async throws {
         try await withServer { fixture in
             let token = try await fixture.openTTY()
-            var prompts = 0, reads = 0
+            var reads = 0
             fixture.server.hasPasteboardImage = { false }
-            fixture.server.confirmImagePaste = { _ in prompts += 1; return .cancel }
             fixture.server.readPasteboardPNG = { reads += 1; return nil }
 
             let text = try await fixture.paste(token)
             XCTAssertEqual(text.disposition, "passthrough")
-            XCTAssertEqual(prompts, 0)
-            fixture.server.hasPasteboardImage = { true }
-            let cancelled = try await fixture.paste(token)
-            XCTAssertEqual(cancelled.disposition, "cancelled")
-            XCTAssertEqual(prompts, 1)
             XCTAssertEqual(reads, 0)
+            fixture.server.hasPasteboardImage = { true }
             let invalid = try await fixture.paste(UUID().uuidString)
             XCTAssertEqual(invalid.code, "bad_request")
-            XCTAssertEqual(prompts, 1)
+            XCTAssertEqual(reads, 0)
         }
     }
 
-    func testApproveOnceUploadsChunksWithDigestAndPromptsAgain() async throws {
+    func testDirectImagePasteUploadsChunksWithDigestAndReturnsNotice() async throws {
         try await withServer { fixture in
             let token = try await fixture.openTTY()
             let png = GuestProtocol.pngSignature + Data(repeating: 1, count: 768 * 1024)
             let digest = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
-            var prompts = 0
-            fixture.server.confirmImagePaste = { rt in
-                XCTAssertEqual(rt.id, fixture.runtime.id)
-                prompts += 1
-                return .once
-            }
             fixture.server.readPasteboardPNG = { png }
-            for expected in [1, 2] {
+            for _ in 1...2 {
                 let ready = try await fixture.paste(token)
                 XCTAssertEqual(ready.disposition, "ready")
-                XCTAssertEqual(prompts, expected)
+                XCTAssertEqual(ready.notice, ControlServer.imagePastedNotice(for: fixture.runtime))
                 let requests = Array(fixture.sent.suffix(4))
                 XCTAssertEqual(requests.map(\.op), ["clipboard_image_begin", "clipboard_image_chunk",
                                                     "clipboard_image_chunk", "clipboard_image_commit"])
@@ -154,94 +143,7 @@ final class Stage2HostTests: XCTestCase {
         }
     }
 
-    func testSessionApprovalScopesAndOptOutRevokesImmediately() async throws {
-        try await withServer { fixture in
-            let first = try await fixture.openTTY(), second = try await fixture.openTTY()
-            var prompts = 0, reads = 0
-            fixture.server.confirmImagePaste = { _ in prompts += 1; return .allowSession }
-            fixture.server.readPasteboardPNG = { reads += 1; return GuestProtocol.pngSignature }
-            for token in [first, first, second] {
-                let reply = try await fixture.paste(token)
-                XCTAssertEqual(reply.disposition, "ready")
-            }
-            XCTAssertEqual(prompts, 2)
-            fixture.runtime.setClipboardSync(false)
-            let disabled = try await fixture.paste(first)
-            XCTAssertEqual(disabled.disposition, "cancelled")
-            XCTAssertTrue(disabled.notice?.contains("已关闭") == true, disabled.notice ?? "nil")
-            XCTAssertTrue(disabled.notice?.contains("概览") == true, disabled.notice ?? "nil")
-            XCTAssertTrue(disabled.notice?.contains("剪贴板同步") == true, disabled.notice ?? "nil")
-            XCTAssertEqual(reads, 3)
-            fixture.runtime.setClipboardSync(true)
-            for token in [first, second] {
-                let reply = try await fixture.paste(token)
-                XCTAssertEqual(reply.disposition, "ready")
-            }
-            XCTAssertEqual(prompts, 4)
-            XCTAssertEqual(reads, 5)
-            let newBoot = fixture.runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
-            fixture.runtime.didStartMachine(for: newBoot, scheduleDeadline: { _ in }) {}
-            fixture.runtime.confirmGuestPing(for: newBoot, body: ["guestd_boot_id": .string("new-boot")])
-            let stale = try await fixture.paste(first)
-            XCTAssertEqual(stale.code, "bad_request")
-        }
-    }
-
-    func testOptOutDuringConfirmationPreventsApprovalAfterReenable() async throws {
-        try await withServer { fixture in
-            let token = try await fixture.openTTY()
-            let prompting = expectation(description: "waiting for user confirmation")
-            var decision: CheckedContinuation<ControlServer.ImagePasteDecision, Never>?
-            fixture.server.confirmImagePaste = { _ in
-                await withCheckedContinuation {
-                    decision = $0
-                    prompting.fulfill()
-                }
-            }
-            var reads = 0
-            fixture.server.readPasteboardPNG = { reads += 1; return GuestProtocol.pngSignature }
-            let pending = Task { try await fixture.paste(token) }
-            await fulfillment(of: [prompting], timeout: 1)
-            fixture.runtime.setClipboardSync(false)
-            fixture.runtime.setClipboardSync(true)
-            try XCTUnwrap(decision).resume(returning: .allowSession)
-            let cancelled = try await pending.value
-            XCTAssertEqual(cancelled.disposition, "cancelled")
-            XCTAssertTrue(cancelled.notice?.contains("概览") == true, cancelled.notice ?? "nil")
-            XCTAssertEqual(reads, 0)
-            XCTAssertTrue(fixture.sent.isEmpty)
-
-            var promptedAgain = false
-            fixture.server.confirmImagePaste = { _ in promptedAgain = true; return .cancel }
-            let next = try await fixture.paste(token)
-            XCTAssertEqual(next.disposition, "cancelled")
-            XCTAssertTrue(promptedAgain)
-            XCTAssertEqual(reads, 0)
-        }
-    }
-
-    func testOversizedImageNeverBeginsUploadAndFailedCommitClears() async throws {
-        try await withServer { fixture in
-            let token = try await fixture.openTTY()
-            fixture.server.confirmImagePaste = { _ in .once }
-            fixture.server.readPasteboardPNG = {
-                GuestProtocol.pngSignature + Data(repeating: 0, count: GuestProtocol.clipboardImageMax)
-            }
-            let oversized = try await fixture.paste(token)
-            XCTAssertEqual(oversized.disposition, "cancelled")
-            XCTAssertTrue(oversized.notice?.contains("3 MiB") == true)
-            XCTAssertTrue(fixture.sent.isEmpty)
-
-            fixture.server.readPasteboardPNG = { GuestProtocol.pngSignature }
-            fixture.failCommit = true
-            let failed = try await fixture.paste(token)
-            XCTAssertEqual(failed.disposition, "cancelled")
-            XCTAssertEqual(fixture.sent.map(\.op), ["clipboard_image_begin", "clipboard_image_chunk",
-                                                    "clipboard_image_commit", "clipboard_image_clear"])
-        }
-    }
-
-    func testOverviewClipboardOptOutRevokesTargetAccountOnlyAndPreservesOtherAccountSession() async throws {
+    func testMultiAccountImagePasteRoutesToTargetAccountAndStaleBootRefuses() async throws {
         let root = URL(fileURLWithPath: "/tmp/cch-stage2-multi-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -271,49 +173,45 @@ final class Stage2HostTests: XCTestCase {
 
         let firstToken = try await fixture.openTTY(for: first, bootID: "boot-first")
         let secondToken = try await fixture.openTTY(for: second, bootID: "boot-second")
-        var promptedAccounts: [AccountID] = []
-        fixture.server.confirmImagePaste = { rt in
-            promptedAccounts.append(rt.id)
-            return .allowSession
-        }
         fixture.server.readPasteboardPNG = { GuestProtocol.pngSignature }
 
-        let firstInitial = try await fixture.paste(firstToken, account: firstID)
-        let secondInitial = try await fixture.paste(secondToken, account: secondID)
-        XCTAssertEqual(firstInitial.disposition, "ready")
-        XCTAssertEqual(secondInitial.disposition, "ready")
-        XCTAssertEqual(promptedAccounts, [firstID, secondID])
+        let firstReply = try await fixture.paste(firstToken, account: firstID)
+        XCTAssertEqual(firstReply.disposition, "ready")
+        XCTAssertTrue(firstReply.notice?.contains("First") == true, firstReply.notice ?? "nil")
 
-        // Overview switch turns off sync for the first account only.
-        XCTAssertTrue(first.overview.isEnabled(.clipboardSync))
-        XCTAssertTrue(second.overview.isEnabled(.clipboardSync))
-        first.setClipboardSync(false)
-        XCTAssertFalse(first.clipboardSyncEnabled)
-        XCTAssertTrue(second.clipboardSyncEnabled)
-        XCTAssertFalse(try store.load(firstID).clipboardSync)
-        XCTAssertTrue(try store.load(secondID).clipboardSync)
+        let secondReply = try await fixture.paste(secondToken, account: secondID)
+        XCTAssertEqual(secondReply.disposition, "ready")
+        XCTAssertTrue(secondReply.notice?.contains("Second") == true, secondReply.notice ?? "nil")
 
-        // First account paste is refused with guidance to its Overview setting.
-        let refused = try await fixture.paste(firstToken, account: firstID)
-        XCTAssertEqual(refused.disposition, "cancelled")
-        let notice = try XCTUnwrap(refused.notice)
-        XCTAssertTrue(notice.contains("该账号概览"), notice)
-        XCTAssertTrue(notice.contains("剪贴板同步"), notice)
-
-        // Second account keeps both sync and its existing per-session paste approval (no extra prompt).
-        let unaffected = try await fixture.paste(secondToken, account: secondID)
-        XCTAssertEqual(unaffected.disposition, "ready")
-        XCTAssertEqual(promptedAccounts, [firstID, secondID])
-
-        // Re-enabling first account requires fresh per-session confirmation (prior approval was revoked).
-        first.setClipboardSync(true)
-        XCTAssertTrue(first.clipboardSyncEnabled)
-        let reenabled = try await fixture.paste(firstToken, account: firstID)
-        XCTAssertEqual(reenabled.disposition, "ready")
-        XCTAssertEqual(promptedAccounts, [firstID, secondID, firstID])
+        // A rebooted VM invalidates the prior session's paste token.
+        let newBoot = first.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        first.didStartMachine(for: newBoot, scheduleDeadline: { _ in }) {}
+        first.confirmGuestPing(for: newBoot, body: ["guestd_boot_id": .string("new-boot")])
+        let stale = try await fixture.paste(firstToken, account: firstID)
+        XCTAssertEqual(stale.code, "bad_request")
     }
 
-    func testLegacyClipboardMigrationIncompleteDisablesOverviewControlAndRefusesPaste() async throws {
+    func testOversizedImageNeverBeginsUploadAndFailedCommitClears() async throws {
+        try await withServer { fixture in
+            let token = try await fixture.openTTY()
+            fixture.server.readPasteboardPNG = {
+                GuestProtocol.pngSignature + Data(repeating: 0, count: GuestProtocol.clipboardImageMax)
+            }
+            let oversized = try await fixture.paste(token)
+            XCTAssertEqual(oversized.disposition, "cancelled")
+            XCTAssertTrue(oversized.notice?.contains("3 MiB") == true)
+            XCTAssertTrue(fixture.sent.isEmpty)
+
+            fixture.server.readPasteboardPNG = { GuestProtocol.pngSignature }
+            fixture.failCommit = true
+            let failed = try await fixture.paste(token)
+            XCTAssertEqual(failed.disposition, "cancelled")
+            XCTAssertEqual(fixture.sent.map(\.op), ["clipboard_image_begin", "clipboard_image_chunk",
+                                                    "clipboard_image_commit", "clipboard_image_clear"])
+        }
+    }
+
+    func testLegacyClipboardFalseConfigLoadsAlwaysOnAndPastesImageDirectly() async throws {
         let root = URL(fileURLWithPath: "/tmp/cch-stage2-legacy-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -321,23 +219,23 @@ final class Stage2HostTests: XCTestCase {
         let secrets = MemorySecretStore()
         let store = AccountStore(paths: paths, secrets: secrets)
         try store.prepareDirectories()
-        // Legacy global opt-out with an unreadable sibling keeps migration incomplete on startup.
-        try store.writeState(GlobalState(clipboardSync: false))
+        // Write raw legacy JSON containing clipboard_sync: false in both state.json and config.json.
+        try Data(#"{"clipboard_sync":false}"#.utf8).write(to: paths.stateFile)
         let goodID = try XCTUnwrap(AccountID("good"))
-        try store.save(.init(id: goodID, displayName: "Good", macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 3072,
-                             network: .offline, proxy: nil, sharedFolders: [], machineIdB64: "AAAA"))
-        let brokenID = try XCTUnwrap(AccountID("broken"))
-        try FileManager.default.createDirectory(at: paths.accountDir(brokenID), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: paths.accountDir(goodID), withIntermediateDirectories: true)
+        let rawConfig = """
+        {"id":"good","display_name":"Good","mac_address":"02:11:22:33:44:55","cpus":2,"memory_mib":3072,
+         "network":{"mode":"offline"},"shared_folders":[],"clipboard_sync":false,
+         "created_at":"2026-12-01T18:00:00Z","machine_id_b64":"AAAA"}
+        """
+        try Data(rawConfig.utf8).write(to: paths.configFile(goodID))
 
         let model = try AppModel(paths: paths, secrets: secrets)
         model.shutdownControl()
+        XCTAssertTrue(model.global.clipboardSync)
         let rt = try XCTUnwrap(model.runtime(goodID))
-        XCTAssertTrue(rt.legacyClipboardDisabled)
-        XCTAssertFalse(rt.clipboardSyncEnabled)
-        XCTAssertFalse(rt.overview.isEnabled(.clipboardSync))
-        XCTAssertEqual(rt.overview.disabledReason(.clipboardSync), OverviewSpec.legacyClipboardMigrationReason)
-        rt.setClipboardSync(true)
-        XCTAssertFalse(rt.clipboardSyncEnabled)
+        XCTAssertTrue(rt.config.clipboardSync)
+        XCTAssertTrue(rt.clipboardSyncEnabled)
 
         let fixture = ImageFixture(model: model, runtimes: [rt])
         defer { fixture.close() }
@@ -347,27 +245,55 @@ final class Stage2HostTests: XCTestCase {
         rt.confirmGuestPing(for: instance, body: ["guestd_boot_id": .string("boot-good"),
                                                   "capabilities": .array([.string("clipboard_image")])])
         let token = try await fixture.openTTY(for: rt, bootID: "boot-good")
-        let refused = try await fixture.paste(token, account: goodID)
-        XCTAssertEqual(refused.disposition, "cancelled")
-        let notice = try XCTUnwrap(refused.notice)
-        XCTAssertTrue(notice.contains("重启"), notice)
-        XCTAssertTrue(notice.contains("概览"), notice)
+        fixture.server.readPasteboardPNG = { GuestProtocol.pngSignature }
+        let pasted = try await fixture.paste(token, account: goodID)
+        XCTAssertEqual(pasted.disposition, "ready")
+        XCTAssertEqual(pasted.notice, ControlServer.imagePastedNotice(for: rt))
     }
 
-    func testStoppedAccountOverviewClipboardTogglePersistsWithoutOpeningBrowser() throws {
-        try withModel(folders: []) { _, runtime in
-            XCTAssertEqual(runtime.vmState, .stopped)
-            XCTAssertTrue(runtime.clipboardSyncEnabled)
-            XCTAssertTrue(runtime.overview.isEnabled(.clipboardSync))
-
-            runtime.setClipboardSync(false)
-            XCTAssertFalse(runtime.clipboardSyncEnabled)
-            XCTAssertFalse(try runtime.store.load(runtime.id).clipboardSync)
-
-            runtime.setClipboardSync(true)
-            XCTAssertTrue(runtime.clipboardSyncEnabled)
-            XCTAssertTrue(try runtime.store.load(runtime.id).clipboardSync)
+    func testLegacyLayoutRefusalAlertOffersArchiveOnlyForVersions1And2() {
+        let paths = CCHPaths(root: URL(fileURLWithPath: "/tmp/cchouse-legacy-test", isDirectory: true))
+        for version in ["1", "2"] {
+            let err = DataLayout.Refusal.unsupportedVersion(root: paths.root.path, version: version)
+            let built = AppDelegate.makeDataRootRefusalAlert(paths: paths, error: err, allowArchive: true)
+            XCTAssertEqual(built.archivableVersion, version)
+            XCTAssertEqual(built.alert.messageText, "检测到早期版本的旧数据，与当前版本不兼容")
+            XCTAssertTrue(built.alert.informativeText.contains("布局版本 \(version)"))
+            XCTAssertTrue(built.alert.informativeText.contains("绝不删除"))
+            XCTAssertEqual(built.alert.buttons.map(\.title), ["保留旧数据并全新开始", "在访达中显示", "退出"])
+            XCTAssertEqual(AppDelegate.dataRootRefusalAction(response: .alertFirstButtonReturn, archivableVersion: built.archivableVersion),
+                           .archiveAndContinue(version: version))
+            XCTAssertEqual(AppDelegate.dataRootRefusalAction(response: .alertSecondButtonReturn, archivableVersion: built.archivableVersion),
+                           .revealInFinder)
+            XCTAssertEqual(AppDelegate.dataRootRefusalAction(response: .alertThirdButtonReturn, archivableVersion: built.archivableVersion),
+                           .quit)
         }
+
+        let strictErrors: [DataLayout.Refusal] = [
+            .unsupportedVersion(root: paths.root.path, version: "4"),
+            .unsupportedVersion(root: paths.root.path, version: "空"),
+            .legacyCLI(root: paths.root.path, evidence: "front.env"),
+            .unmarked(root: paths.root.path),
+            .notDirectory(root: paths.root.path),
+            .io(root: paths.root.path, reason: "EACCES"),
+        ]
+        for err in strictErrors {
+            let built = AppDelegate.makeDataRootRefusalAlert(paths: paths, error: err, allowArchive: true)
+            XCTAssertNil(built.archivableVersion, "\(err)")
+            XCTAssertEqual(built.alert.messageText, "无法使用数据目录")
+            XCTAssertEqual(built.alert.buttons.map(\.title), ["退出", "在访达中显示"])
+            XCTAssertEqual(AppDelegate.dataRootRefusalAction(response: .alertFirstButtonReturn, archivableVersion: nil), .quit)
+            XCTAssertEqual(AppDelegate.dataRootRefusalAction(response: .alertSecondButtonReturn, archivableVersion: nil), .revealInFinder)
+        }
+
+        // Even v2 refuses archiving when allowArchive is false (post-prepare race refusal).
+        let disallowed = AppDelegate.makeDataRootRefusalAlert(
+            paths: paths,
+            error: DataLayout.Refusal.unsupportedVersion(root: paths.root.path, version: "2"),
+            allowArchive: false
+        )
+        XCTAssertNil(disallowed.archivableVersion)
+        XCTAssertEqual(disallowed.alert.buttons.map(\.title), ["退出", "在访达中显示"])
     }
 
     private func withModel(folders: [AccountConfig.SharedFolder], _ work: (AppModel, AccountRuntime) throws -> Void) throws {

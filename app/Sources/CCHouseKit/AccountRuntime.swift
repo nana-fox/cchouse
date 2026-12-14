@@ -237,7 +237,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             if oldValue.network != config.network || oldValue.proxy != config.proxy {
                 desktopApps.permissionChanged()
             }
-            if !clipboardSyncEnabled { onImagePasteRevoked?() }
             if (systemUpgradeSkip != nil || upgradeRetryLock != nil),
                let target = upgradeManifest()?.diskID, !config.needsSystemUpgrade(to: target) {
                 systemUpgradeSkip = nil
@@ -295,7 +294,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var lastGuestdBootID: String?
     private var pingEpoch = UUID()
     var onExternalSessionsRevoked: (() -> Void)?
-    var onImagePasteRevoked: (() -> Void)?
     lazy var shareFence = ShareFenceCoordinator(send: { [weak self] request, timeout in
         guard let self else { throw RuntimeError("账号环境已停止") }
         return try await self.guest.sendAsync(request, timeout: timeout)
@@ -371,9 +369,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     let paths: CCHPaths
     let store: AccountStore
-    let legacyClipboardDisabled: Bool
-    @Published private var clipboardDisabledInSession = false
-    var clipboardSyncEnabled: Bool { config.clipboardSync && !legacyClipboardDisabled && !clipboardDisabledInSession }
+    var clipboardSyncEnabled: Bool { true }
     private(set) var vm: VZVirtualMachine?
     private var gateway: Gateway? { didSet { publishHostRevocation() } }
     private var xray: XraySupervisor
@@ -446,7 +442,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Called with OAuth URLs and guest clipboard changes; wired by AppModel.
     var onGuestEvent: ((AccountRuntime, GuestProtocol.Event) -> Void)?
 
-    init(config: AccountConfig, store: AccountStore, legacyClipboardDisabled: Bool = false, netGate: NetGate = .init(),
+    init(config: AccountConfig, store: AccountStore, netGate: NetGate = .init(),
          guest: GuestChannel? = nil) {
         self.netGate = netGate
         self.hostRevocation = HostRevocationHandle(netGate: netGate)
@@ -454,7 +450,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         self.config = config
         self.id = config.id
         self.store = store
-        self.legacyClipboardDisabled = legacyClipboardDisabled
         self.paths = store.paths
         self.xray = XraySupervisor(logURL: store.paths.logsDir(config.id).appendingPathComponent("xray.log"),
                                    pidfile: XraySupervisor.pidfile(runDir: store.paths.runDir, owner: config.id.rawValue))
@@ -2286,38 +2281,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func noteFolderRejections(_ rejected: VMFactory.Rejected) {
         folderIssues = Dictionary(rejected.map { ($0.folder.id, $0.reason) }, uniquingKeysWith: { a, _ in a })
         if let first = rejected.first { lastError = first.reason }
-    }
-
-    func setClipboardSync(_ on: Bool) {
-        // An opt-out takes effect in the live session even if account writes are blocked.
-        if !on {
-            clipboardDisabledInSession = true
-            onImagePasteRevoked?()
-        }
-        let errorPrefix = "无法保存剪贴板设置"
-        do {
-            if legacyClipboardDisabled { throw RuntimeError(OverviewSpec.legacyClipboardMigrationReason) }
-            if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
-            var updated = config
-            updated.clipboardSync = on
-            config = try store.save(updated, requireExisting: true)
-            clipboardDisabledInSession = false
-            if lastError?.hasPrefix(errorPrefix) == true { lastError = nil }
-        } catch {
-            let reason = (error as? RuntimeError)?.description ?? (error as? AccountStore.StoreError)?.description
-                ?? "请检查账号配置后重试"
-            let session = on ? "" : "。剪贴板同步仅在本次运行中关闭，重启后可能重新开启"
-            let message = "\(errorPrefix)：\(reason)\(session)。"
-            lastError = message
-            // The workspace error banner is only displayed while the account is stopped.
-            if vmState != .stopped, let window = PanelPresenter.host(for: NSApp?.keyWindow ?? NSApp?.mainWindow) {
-                let alert = NSAlert()
-                alert.messageText = errorPrefix
-                alert.informativeText = "\(reason)\(session)。"
-                alert.addButton(withTitle: "好")
-                Task { await PanelPresenter.present(alert, over: window) }
-            }
-        }
     }
 
     // MARK: browser view

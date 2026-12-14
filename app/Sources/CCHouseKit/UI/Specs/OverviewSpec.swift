@@ -6,7 +6,6 @@ struct OverviewSpec: Equatable {
         case samePath = "同路径"
         case addFolder = "添加"
         case removeFolder = "移除"
-        case clipboardSync = "剪贴板同步"
         /// 绑定节点 (offline, 本机网络, fixed node still unbound) or 更换 (bound fixed node) opens the node sheet.
         case network = "网络"
         case probe = "检测"
@@ -16,17 +15,12 @@ struct OverviewSpec: Equatable {
         var writes: Bool { self != .copyPath }
     }
 
-    static let legacyClipboardMigrationReason = "请重启 cchouse 完成剪贴板设置迁移"
-
     let refusal: String?
     private let checking: Bool
     private let loginStartRefusal: String?
-    let legacyClipboardDisabled: Bool
 
-    static func derive(lifecycleRefusal: String?, checking: Bool, loginStartRefusal: String? = nil,
-                       legacyClipboardDisabled: Bool = false) -> Self {
-        Self(refusal: lifecycleRefusal, checking: checking, loginStartRefusal: loginStartRefusal,
-             legacyClipboardDisabled: legacyClipboardDisabled)
+    static func derive(lifecycleRefusal: String?, checking: Bool, loginStartRefusal: String? = nil) -> Self {
+        Self(refusal: lifecycleRefusal, checking: checking, loginStartRefusal: loginStartRefusal)
     }
 
     func isEnabled(_ control: Control) -> Bool { disabledReason(control) == nil }
@@ -34,7 +28,6 @@ struct OverviewSpec: Equatable {
     func disabledReason(_ control: Control) -> String? {
         guard control.writes else { return nil }
         if let refusal { return refusal }
-        if control == .clipboardSync, legacyClipboardDisabled { return Self.legacyClipboardMigrationReason }
         if control == .login, let loginStartRefusal { return loginStartRefusal }
         return control == .probe && checking ? "正在检测网络" : nil
     }

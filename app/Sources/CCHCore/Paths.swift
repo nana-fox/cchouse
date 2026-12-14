@@ -198,6 +198,77 @@ public enum DataLayout {
         }
     }
 
+    /// Early preview layouts (`1` / `2`) that GUI startup may offer to archive aside.
+    /// Future versions (`> 3`), empty/unknown markers, unmarked roots and legacy `cchouse-cli` roots are never archivable.
+    public static func isArchivableLegacyVersion(_ version: String) -> Bool {
+        version == "1" || version == "2"
+    }
+
+    /// Atomically renames a verified legacy layout (`1` or `2`) root to a non-colliding sibling backup directory
+    /// without deleting any bytes, then prepares a fresh layout-3 root at `root`.
+    /// Never modifies future versions, unmarked directories, symlinks, or legacy `cchouse-cli` trees.
+    @discardableResult
+    public static func archiveLegacyRoot(_ root: URL, version: String, now: Date = Date()) throws -> URL {
+        let standardized = root.standardizedFileURL
+        guard isArchivableLegacyVersion(version) else {
+            throw check(standardized) ?? Refusal.unsupportedVersion(root: standardized.path, version: version)
+        }
+        var st = stat()
+        guard lstat(standardized.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw check(standardized) ?? Refusal.notDirectory(root: standardized.path)
+        }
+        guard case .unsupportedVersion(_, let actual)? = check(standardized),
+              actual == version, isArchivableLegacyVersion(actual) else {
+            throw check(standardized) ?? Refusal.unsupportedVersion(root: standardized.path, version: version)
+        }
+        guard standardized.path != "/" else {
+            throw Refusal.io(root: standardized.path, reason: "无法归档根目录")
+        }
+
+        let parent = standardized.deletingLastPathComponent()
+        let baseName = standardized.lastPathComponent
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let prefix = "\(baseName)-backup-v\(version)-\(formatter.string(from: now))"
+
+        var archived: URL?
+        var lastErrno: Int32 = 0
+        for attempt in 0..<1000 {
+            let name = attempt == 0 ? prefix : "\(prefix)-\(attempt)"
+            let candidate = parent.appendingPathComponent(name, isDirectory: true)
+            if renamex_np(standardized.path, candidate.path, UInt32(RENAME_EXCL)) == 0 {
+                archived = candidate
+                break
+            }
+            let err = errno
+            if err == EEXIST { continue }
+            if err == ENOTSUP {
+                var destStat = stat()
+                if lstat(candidate.path, &destStat) == 0 { continue }
+                do {
+                    try FileManager.default.moveItem(at: standardized, to: candidate)
+                    archived = candidate
+                    break
+                } catch let nsError as NSError where nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteFileExistsError {
+                    continue
+                } catch {
+                    throw Refusal.io(root: standardized.path, reason: error.localizedDescription)
+                }
+            }
+            lastErrno = err
+            break
+        }
+        guard let archived else {
+            let reason = lastErrno != 0 ? String(cString: strerror(lastErrno)) : "同级备份目录名均已存在"
+            throw Refusal.io(root: standardized.path, reason: reason)
+        }
+        try prepare(standardized)
+        return archived
+    }
+
     /// `front.env` at the root, or `<dir>/instance.env` one level down (the cchouse-cli layout).
     static func legacyEvidence(root: URL, names: [String]) -> String? {
         let fm = FileManager.default

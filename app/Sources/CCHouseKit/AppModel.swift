@@ -239,19 +239,8 @@ final class AppModel: ObservableObject {
         self.updater = updater ?? DisabledAppUpdater()
         claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
         baseInfo = store.baseInfo
-        var loaded = store.loadAllReporting()
-        var clipboardMigrationError: Error?
-        #if DEBUG
-        if !previewRoot {
-            do { global = try store.migrateClipboardOptOut(global, accounts: &loaded) }
-            catch { clipboardMigrationError = error }
-        }
-        #else
-        do { global = try store.migrateClipboardOptOut(global, accounts: &loaded) }
-        catch { clipboardMigrationError = error }
-        #endif
-        let legacyClipboardDisabled = !global.clipboardSync
-        runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store, legacyClipboardDisabled: legacyClipboardDisabled) }
+        let loaded = store.loadAllReporting()
+        runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store) }
         runtimes.forEach(wire)
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
@@ -313,7 +302,6 @@ final class AppModel: ObservableObject {
             blocking.append("账号清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
         }
         if let error = loaded.enumerationError { blocking.append("账号列表无法读取：\(error)") }
-        if clipboardMigrationError != nil { blocking.append("剪贴板设置暂未迁移，同步仍关闭。请重启 cchouse 重试。") }
         recoveryAccountIDs = Set((recovery.failed + recovery.bindingFailed + recovery.resetFailed + loaded.failures).map(\.0))
         if !blocking.isEmpty {
             let message = blocking.joined(separator: "\n\n")
@@ -1584,7 +1572,7 @@ final class AppModel: ObservableObject {
     // MARK: accounts
 
     func added(_ config: AccountConfig) -> AccountRuntime {
-        let rt = AccountRuntime(config: config, store: store, legacyClipboardDisabled: !global.clipboardSync)
+        let rt = AccountRuntime(config: config, store: store)
         wire(rt)
         runtimes.append(rt)
         selectedID = rt.id

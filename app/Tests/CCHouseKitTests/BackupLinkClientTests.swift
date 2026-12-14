@@ -1439,8 +1439,8 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertNil(reconciled?.activationPending)
     }
 
-    func testClipboardToggleThenDeleteAndRecreateSameIDDoesNotLeakOldLinkRecord() throws {
-        // P1-2: Toggle clipboardSync (bumps config.generation), delete account, recreate same ID -> old record gone & unreadable.
+    func testConfigBumpThenDeleteAndRecreateSameIDDoesNotLeakOldLinkRecord() throws {
+        // P1-2: Mutate samePath (bumps config.generation), delete account, recreate same ID -> old record gone & unreadable.
         let id = AccountID("work")!
         var acc = AccountConfig(id: id, displayName: "Work", macAddress: "02:11:22:33:44:55",
                                 cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-OLD")
@@ -1453,8 +1453,8 @@ final class BackupLinkClientTests: XCTestCase {
         )
         try store.saveBackupLinkRecord(rec, for: id)
 
-        // Toggle clipboardSync via store.save (bumps config.generation automatically).
-        acc.clipboardSync = !acc.clipboardSync
+        // Mutate samePath via store.save (bumps config.generation automatically).
+        acc.samePath.toggle()
         try store.save(acc)
 
         // Delete via real AccountStore delete transaction (cleans backup link secret by machineIdB64).

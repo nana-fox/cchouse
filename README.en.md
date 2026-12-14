@@ -56,7 +56,7 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 ## Network and data boundaries
 
 - **Dedicated proxy** routes the account through the bound proxy with no direct fallback. Different proxies can share an exit. Choose distinct exits and verify their IPs under **Overview → Network exit** (概览 → 网络出口). Binding a proxy prevents switching back to Local Network.
-- **Local Network** uses macOS `VZNAT` and **does not isolate your exit IP**. Accounts share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables account networking until you bind a proxy. Folder access and clipboard sync have separate controls.
+- **Local Network** uses macOS `VZNAT` and **does not isolate your exit IP**. Accounts share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables account networking until you bind a proxy. Folder access is controlled separately; clipboard sync is built in and gated by foreground focus.
 - For dedicated proxies, forwarding stops within one second of a pause, proxy switch, proxy process exit or a change in the Mac’s network. While waiting for a response, silent loss is detected within 20 seconds of the first unanswered request. Forwarding stops within one second of confirmation. An idle green dot reflects the last known state.
 - Account settings stay on the Mac. By default, official builds check `https://cchouse.app/appcast.xml` once a day over the Mac’s own network (standard User-Agent only; no device or system profiling, `SUEnableSystemProfiling=NO`; never routed through any account gateway; can be turned off anytime in **Preferences**). The Mac also downloads components and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
 - Share only necessary folders. Files written by the account, including `.git/hooks`, `.envrc` and `.vscode/tasks.json`, may run on the host when you use Git, load an environment or run IDE tasks.
@@ -83,7 +83,7 @@ The SwiftUI/AppKit client runs Debian ARM64 environments through Virtualization.
 
 - A dedicated-proxy or offline account’s only network interface connects to the Rust `libcch_gateway.a` gateway. Xray-core supports SOCKS5, HTTP(S), VLESS, VMess, Trojan and Shadowsocks. Proxy credentials are written atomically to separate secret files with mode `0600`.
 - The CLI filters clipboard and other terminal escape sequences only for TTY sessions with terminal output. Pipes pass raw bytes. For `cch ssh-proxy`, add your public key to `~/.ssh/authorized_keys` inside the account first.
-- Keep live SQLite databases on the account disk. The current layout is version 3. The app refuses to start with older layouts, nonempty unmarked directories or legacy `cchouse-cli` data and preserves the originals.
+- Keep live SQLite databases on the account disk. The current layout is version 3. Nonempty unmarked directories, newer layouts, and legacy `cchouse-cli` data are refused untouched; for early preview layouts (1/2), the app still refuses to load them in place and offers a one-click option to archive the original directory aside and start fresh.
 
 Install Xcode and Python 3 on an Apple Silicon Mac. Use rustup to install stable Rust. Run these commands from the repository root.
 

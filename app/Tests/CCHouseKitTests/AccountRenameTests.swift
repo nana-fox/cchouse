@@ -200,7 +200,7 @@ final class AccountRenameTests: XCTestCase {
 
         // 1. Concurrent save bumps generation on disk -> stale snapshot is rejected.
         var newer = initial
-        newer.clipboardSync = false
+        newer.samePath = true
         let committedNewer = try model.store.save(newer)
         XCTAssertEqual(committedNewer.generation, initial.generation + 1)
 
@@ -215,7 +215,7 @@ final class AccountRenameTests: XCTestCase {
             }
         }
         XCTAssertEqual(try model.store.load(initial.id).displayName, "旧名称")
-        XCTAssertEqual(try model.store.load(initial.id).clipboardSync, false)
+        XCTAssertEqual(try model.store.load(initial.id).samePath, true)
         XCTAssertEqual(rt.config.displayName, "旧名称")
 
         // 2. External modification on disk without bumping generation is also rejected as stale.

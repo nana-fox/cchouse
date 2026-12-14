@@ -1916,37 +1916,24 @@ final class UXSnapshotTests: XCTestCase {
         pendingRuntime.refreshRestoreMarkers()
         XCTAssertTrue(pendingRuntime.restorePending)
         try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
-
-        // Issue #350: legacy global opt-out migration incomplete keeps the Overview clipboard switch disabled with reason.
-        let legacyRoot = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchux-clip-\(UUID().uuidString.prefix(8))")
-        let legacyPaths = CCHPaths(root: legacyRoot)
-        let legacyStore = AccountStore(paths: legacyPaths)
-        try legacyStore.prepareDirectories()
-        try legacyStore.writeState(GlobalState(clipboardSync: false))
-        try legacyStore.save(fixed)
-        try FileManager.default.createDirectory(at: legacyPaths.accountDir(try XCTUnwrap(AccountID("broken"))),
-                                                withIntermediateDirectories: true)
-        let legacyModel = try AppModel(paths: legacyPaths, secrets: nil)
-        defer { dispose(legacyModel, legacyRoot) }
-        let legacyRuntime = try XCTUnwrap(legacyModel.runtime(fixed.id))
-        XCTAssertTrue(legacyRuntime.legacyClipboardDisabled)
-        XCTAssertFalse(legacyRuntime.clipboardSyncEnabled)
-        XCTAssertFalse(legacyRuntime.overview.isEnabled(.clipboardSync))
-        XCTAssertEqual(legacyRuntime.overview.disabledReason(.clipboardSync), OverviewSpec.legacyClipboardMigrationReason)
-        for dark in [false, true] {
-            try shot("overview-clipboard-migration" + (dark ? "-dark" : ""),
-                     OverviewView(rt: legacyRuntime), model: legacyModel, canvas: wide, dark: dark)
-        }
     }
 
-    /// Issue #350: Overview and Browser clipboard sync toggles bind to the same per-account source of truth.
-    func testSourceLintOverviewAndBrowserShareClipboardSyncBinding() throws {
+    /// Issue #387: clipboard sync is built-in always-on (no Overview card, no browser capsule toggle,
+    /// no focus-stealing Ctrl-V modal), while retaining the invisible focus gate and login-jump banner.
+    func testSourceLintClipboardBuiltInAlwaysOnWithoutClutterAndKeepsFocusGate() throws {
         let tabs = try source("UI/Tabs.swift")
-        let binding = "Binding(get: { rt.clipboardSyncEnabled }, set: { rt.setClipboardSync($0) })"
-        XCTAssertEqual(tabs.components(separatedBy: binding).count - 1, 2,
-                       "Overview ClipboardCard and BrowserView must bind to the exact same per-account clipboard state")
-        XCTAssertTrue(tabs.contains(".gated(.clipboardSync, by: spec"), "Overview ClipboardCard uses OverviewSpec gate")
-        XCTAssertTrue(tabs.contains(".gated(.clipboardSync, by: rt.overview"), "BrowserView uses OverviewSpec gate")
+        XCTAssertFalse(tabs.contains("ClipboardCard"), "Overview must not render a dedicated Clipboard card")
+        XCTAssertFalse(tabs.contains("setClipboardSync"), "No clipboard toggle plumbing in Tabs.swift")
+        XCTAssertFalse(tabs.contains(".clipboardSync"), "No OverviewSpec.clipboardSync control")
+        XCTAssertTrue(tabs.contains("点击页面后可粘贴"), "Keep low-noise login-jump paste banner")
+        XCTAssertTrue(tabs.contains("中文输入"), "Keep browser capsule 中文输入 button")
+
+        let control = try source("ControlServer.swift")
+        XCTAssertFalse(control.contains("presentImagePasteAlert"), "Remove focus-stealing Ctrl-V image paste modal")
+        XCTAssertFalse(control.contains("activate(ignoringOtherApps:"), "ControlServer must never steal app focus")
+
+        let model = try source("AppModel.swift")
+        XCTAssertTrue(model.contains("ClipboardPolicy.mayExchange"), "Keep ClipboardPolicy foreground focus gate")
     }
 
     @MainActor func testDesktopOAuthRespectsModalCLIAndAccountOperationGates() throws {

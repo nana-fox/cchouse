@@ -48,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 网络与数据边界
 
 - **独立代理**只走绑定的代理，断开时暂停联网，不回退直连。不同代理可能共用出口，需隔离 IP 时请选不同出口，并在「概览 → 网络出口」核对。绑定网络后不能改回本机网络。
-- **本机网络**通过 macOS `VZNAT` 共享 Mac 出口，不隔离出口 IP。同一 NAT 子网的账号可互访监听服务。**离线**禁用账号联网，之后可绑定网络。文件夹授权和剪贴板同步另行控制。
+- **本机网络**通过 macOS `VZNAT` 共享 Mac 出口，不隔离出口 IP。同一 NAT 子网的账号可互访监听服务。**离线**禁用账号联网，之后可绑定网络。文件夹授权另行控制，剪贴板同步内置开启并受前台焦点保护。
 - 暂停、更换账号网络、代理进程退出或 Mac 换网后，独立代理在 1 秒内停止转发。上游静默失联时，从首笔等待回包的业务请求起 20 秒内判定，确认后 1 秒内停止转发。空闲时绿点表示最近状态。[网络设置与检测](https://cchouse.app/docs/network)
 - 账号配置保存在本机。正式版客户端默认每天通过 Mac 本机网络向 `https://cchouse.app/appcast.xml` 自动检查一次更新（仅带常规 User-Agent，不收集设备或系统画像 `SUEnableSystemProfiling=NO`，不经过任何账号网关；可在「偏好设置」随时关闭）。此外，Mac 会联网下载组件、生成备份链接时上传加密后的备份文件，账号内的浏览器、Claude 和其他工具会向所用服务发送请求。
 - 项目文件夹允许读写。请只授权需要的目录。账号写入的 `.git/hooks`、`.envrc` 和 `.vscode/tasks.json` 等文件可能在 Mac 上被执行。
@@ -69,7 +69,7 @@ SwiftUI / AppKit 客户端通过 Virtualization.framework 运行 Debian ARM64 �
 
 - 独立代理和离线账号的唯一网卡接入 Rust `libcch_gateway.a`。代理由 Xray-core 提供，支持 SOCKS5、HTTP(S)、VLESS、VMess、Trojan 和 Shadowsocks 等。代理凭据以 `0600` 权限原子写入独立的密钥文件。
 - 仅当会话使用 TTY 且输出也是终端时，CLI 才过滤剪贴板等终端转义序列。管道模式透传原始字节。使用 `cch ssh-proxy` 前需在账号内的 `~/.ssh/authorized_keys` 添加个人公钥。
-- 活跃的 SQLite 数据库请放在账号盘上。当前数据布局为 3，旧布局、无标记的非空目录和旧 `cchouse-cli` 数据会被保留并拒绝启动。
+- 活跃的 SQLite 数据库请放在账号盘上。当前数据布局为 3，无标记的非空目录、高于 3 的布局及旧 `cchouse-cli` 数据会被保留并拒绝启动；检测到早期测试版布局（1/2）时拒绝直接加载，但提供「保留旧数据并全新开始」将旧目录原样重命名保留在同级位置后初始化新目录。
 
 在 Apple Silicon Mac 上安装 Xcode、Python 3 和 Rust（rustup，stable），在仓库根目录运行以下命令。
 

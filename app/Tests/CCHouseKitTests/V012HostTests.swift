@@ -99,101 +99,31 @@ final class V012HostTests: XCTestCase {
 }
 
 @MainActor
-final class ClipboardOptOutMigrationTests: XCTestCase {
-    private func makeStore() throws -> AccountStore {
-        let paths = CCHPaths(root: FileManager.default.temporaryDirectory.appendingPathComponent("cch-clip-\(UUID().uuidString)"))
+final class ClipboardAlwaysOnCompatibilityTests: XCTestCase {
+    func testLegacyFalseClipboardStateAndConfigNormalizeToAlwaysOn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-clip-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths)
         try store.prepareDirectories()
-        try store.writeState(GlobalState(clipboardSync: false))
-        return store
-    }
+        try Data(#"{"clipboard_sync":false,"selected_account":"cc01"}"#.utf8).write(to: paths.stateFile)
+        let good = try XCTUnwrap(AccountID("cc01"))
+        try FileManager.default.createDirectory(at: paths.accountDir(good), withIntermediateDirectories: true)
+        let rawConfig = """
+        {"id":"cc01","display_name":"Fixture","mac_address":"02:11:22:33:44:55","cpus":2,"memory_mib":2048,
+         "network":{"mode":"offline"},"shared_folders":[],"clipboard_sync":false,
+         "created_at":"2026-12-01T18:00:00Z","machine_id_b64":"AAAA"}
+        """
+        try Data(rawConfig.utf8).write(to: paths.configFile(good))
 
-    private func add(_ id: AccountID, to store: AccountStore, createdAt: Date = Date()) throws -> AccountConfig {
-        try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: true)
-        let config = AccountConfig(id: id, displayName: "Fixture", macAddress: "02:11:22:33:44:55",
-                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
-                                   createdAt: createdAt, machineIdB64: "AAAA")
-        try store.save(config)
-        return config
-    }
+        // Even with a broken sibling directory present, legacy clipboard_sync=false never blocks startup.
+        let bad = try XCTUnwrap(AccountID("cc02"))
+        try FileManager.default.createDirectory(at: paths.accountDir(bad), withIntermediateDirectories: true)
 
-    func testUnreadableAccountAndDirectoryKeepTheOptOut() throws {
-        let store = try makeStore()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let good = try add(AccountID("cc01")!, to: store)
-        let bad = AccountID("cc02")!
-        try FileManager.default.createDirectory(at: store.paths.accountDir(bad), withIntermediateDirectories: true)
-        var loaded = store.loadAllReporting()
-        XCTAssertEqual(loaded.failures.map { $0.0 }, [bad])
-        XCTAssertFalse(try store.migrateClipboardOptOut(store.loadState(), accounts: &loaded).clipboardSync)
-        XCTAssertFalse(store.loadState().clipboardSync)
-        let runtime = AccountRuntime(config: good, store: store, legacyClipboardDisabled: true)
-        XCTAssertFalse(runtime.clipboardSyncEnabled)
-        runtime.setClipboardSync(true)
-        XCTAssertFalse(runtime.clipboardSyncEnabled)
-
-        try FileManager.default.moveItem(at: store.paths.accountsDir, to: store.paths.root.appendingPathComponent("accounts-away"))
-        loaded = store.loadAllReporting()
-        XCTAssertNotNil(loaded.enumerationError)
-        XCTAssertFalse(try store.migrateClipboardOptOut(store.loadState(), accounts: &loaded).clipboardSync)
-        XCTAssertFalse(store.loadState().clipboardSync)
-    }
-
-    func testPartialSaveKeepsMarkerUntilRetryPersistsAllAccounts() throws {
-        let store = try makeStore()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let first = try add(AccountID("cc01")!, to: store, createdAt: Date(timeIntervalSince1970: 1))
-        let last = try add(AccountID("cc02")!, to: store)
-        var loaded = store.loadAllReporting()
-        let lastConfig = store.paths.configFile(last.id)
-        try FileManager.default.removeItem(at: lastConfig)
-        try FileManager.default.createDirectory(at: lastConfig, withIntermediateDirectories: false)
-        XCTAssertThrowsError(try store.migrateClipboardOptOut(store.loadState(), accounts: &loaded))
-        XCTAssertFalse(store.loadState().clipboardSync)
-        XCTAssertFalse(try store.load(first.id).clipboardSync)
-
-        try FileManager.default.removeItem(at: lastConfig)
-        try store.save(last)
-        loaded = store.loadAllReporting()
-        XCTAssertTrue(try store.migrateClipboardOptOut(store.loadState(), accounts: &loaded).clipboardSync)
         XCTAssertTrue(store.loadState().clipboardSync)
-        XCTAssertEqual(store.loadAll().map(\.clipboardSync), [false, false])
-    }
-
-    func testFailedClipboardSaveRemainsOffForTheLiveAccount() throws {
-        let store = try makeStore()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let config = try add(AccountID("cc01")!, to: store)
-        let runtime = AccountRuntime(config: config, store: store)
-        let configFile = store.paths.configFile(config.id)
-        try FileManager.default.removeItem(at: configFile)
-        try FileManager.default.createDirectory(at: configFile, withIntermediateDirectories: false)
-        runtime.setClipboardSync(false)
-        XCTAssertFalse(runtime.clipboardSyncEnabled)
-        XCTAssertTrue(runtime.lastError?.contains("仅在本次运行中关闭") == true)
-        runtime.setClipboardSync(true)
-        XCTAssertFalse(runtime.clipboardSyncEnabled)
-    }
-
-    func testClipboardOptOutReportsRefusedWriteAndPersistsOnRetry() throws {
-        let store = try makeStore()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let config = try add(AccountID("cc01")!, to: store)
-        let runtime = AccountRuntime(config: config, store: store)
-        let legacy = store.paths.accountDir(config.id).appendingPathComponent(".reset-old")
-        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: false)
-        let file = store.paths.configFile(config.id)
-        let original = try Data(contentsOf: file)
-
-        runtime.setClipboardSync(false)
-        XCTAssertFalse(runtime.clipboardSyncEnabled)
-        XCTAssertEqual(try Data(contentsOf: file), original)
-        XCTAssertTrue(runtime.lastError?.contains("仅在本次运行中关闭") == true)
-
-        try FileManager.default.removeItem(at: legacy)
-        runtime.setClipboardSync(false)
-        XCTAssertNil(runtime.lastError)
-        let reloaded = AccountRuntime(config: try store.load(config.id), store: store)
-        XCTAssertFalse(reloaded.clipboardSyncEnabled)
+        let loaded = try store.load(good)
+        XCTAssertTrue(loaded.clipboardSync)
+        let runtime = AccountRuntime(config: loaded, store: store)
+        XCTAssertTrue(runtime.clipboardSyncEnabled)
     }
 }

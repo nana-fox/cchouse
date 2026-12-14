@@ -4,7 +4,7 @@ import Foundation
 
 public enum ClipboardPasteResult: Equatable, Sendable {
     case passthrough
-    case ready
+    case ready(notice: String? = nil)
     case cancelled(notice: String?)
 }
 
@@ -22,7 +22,7 @@ extension ControlConnection {
                 let reply = try connection.request(.pasteClipboardImage(account, pasteToken: token), timeout: 120)
                 switch reply.disposition {
                 case "passthrough": return .passthrough
-                case "ready": return .ready
+                case "ready": return .ready(notice: reply.notice)
                 case "cancelled": return .cancelled(notice: reply.notice)
                 default: return .cancelled(notice: "图片粘贴响应无效")
                 }

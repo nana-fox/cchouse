@@ -76,19 +76,34 @@ final class ConfigTests: XCTestCase {
         XCTAssertNil(s.selectedAccount)
         XCTAssertNil(s.defaultAccount)
 
-        // Legacy state.json with default_tier decodes cleanly without dropping sibling fields,
-        // and re-encoding omits the retired default_tier key.
+        // Legacy state.json with default_tier and clipboard_sync=false decodes cleanly without dropping
+        // sibling fields, omits the retired default_tier key, and normalizes clipboardSync to true (#387).
         let legacy = try JSONDecoder().decode(
             GlobalState.self,
             from: Data(#"{"default_tier":"standard","clipboard_sync":false,"selected_account":"work"}"#.utf8)
         )
-        XCTAssertFalse(legacy.clipboardSync)
+        XCTAssertTrue(legacy.clipboardSync)
         XCTAssertEqual(legacy.selectedAccount?.rawValue, "work")
         let encoded = try JSONEncoder().encode(legacy)
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         XCTAssertNil(obj["default_tier"])
-        XCTAssertEqual(obj["clipboard_sync"] as? Bool, false)
+        XCTAssertEqual(obj["clipboard_sync"] as? Bool, true)
         XCTAssertEqual(obj["selected_account"] as? String, "work")
+
+        // Legacy AccountConfig with clipboard_sync=false decodes cleanly and normalizes to true (#387).
+        let legacyAccountJSON = """
+        {"id":"work","display_name":"Work","mac_address":"02:aa:bb:cc:dd:ee","cpus":2,"memory_mib":2048,
+         "network":{"mode":"offline"},"shared_folders":[],"clipboard_sync":false,
+         "created_at":"2026-12-01T18:00:00Z","machine_id_b64":"Zm9v"}
+        """
+        let decodedAccount = try AccountConfig.decode(Data(legacyAccountJSON.utf8))
+        XCTAssertTrue(decodedAccount.clipboardSync)
+        let reencodedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: try decodedAccount.encoded()) as? [String: Any])
+        XCTAssertEqual(reencodedObj["clipboard_sync"] as? Bool, true)
+        let constructed = AccountConfig(id: AccountID("work")!, displayName: "Work", macAddress: "02:aa:bb:cc:dd:ee",
+                                        cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                        clipboardSync: false, machineIdB64: "Zm9v")
+        XCTAssertTrue(constructed.clipboardSync)
     }
 
     func testPaths() {

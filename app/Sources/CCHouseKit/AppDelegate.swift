@@ -99,11 +99,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             refuseDataRoot(paths, DevRootRefusal(description: refusal))
             return
         }
+        var archivedLegacyRoot: URL?
         do {
             try DataLayout.prepare(paths.root)
         } catch {
-            refuseDataRoot(paths, error)
-            return
+            guard let archived = handleDataRootRefusal(paths, error, allowArchive: true) else { return }
+            archivedLegacyRoot = archived
         }
         // Single instance per CCHOUSE_HOME: a second copy would boot the same disk.raw twice.
         if ControlServer.isLive(paths.controlSocket.path) {
@@ -126,6 +127,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         model.attachUpdater(updater)
         installTerminationSignals()
         launchUI(for: model, environment: ProcessInfo.processInfo.environment)
+        if let archivedLegacyRoot {
+            model.showToast("已将旧数据保留至「\(archivedLegacyRoot.lastPathComponent)」", duration: 6)
+        }
         startUpdater(for: model)
         unsetenv(Self.launchedByCLIKey) // not passed on to Xray / helper children
     }
@@ -238,10 +242,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private struct DevRootRefusal: Error, CustomStringConvertible { let description: String }
 
-    private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
-        NSLog("cchouse: refusing data root \(paths.root.path): \(error)")
-        activateUnlessBackground()
+    enum DataRootRefusalAction: Equatable {
+        case quit
+        case revealInFinder
+        case archiveAndContinue(version: String)
+    }
+
+    static func makeDataRootRefusalAlert(paths: CCHPaths, error: Error, allowArchive: Bool = true) -> (alert: NSAlert, archivableVersion: String?) {
         let alert = NSAlert()
+        if allowArchive,
+           case let DataLayout.Refusal.unsupportedVersion(root, version) = error,
+           DataLayout.isArchivableLegacyVersion(version) {
+            alert.alertStyle = .warning
+            alert.messageText = "检测到早期版本的旧数据，与当前版本不兼容"
+            alert.informativeText = "旧目录「\(root)」来自早期测试版本（布局版本 \(version)），新版环境无法直接沿用。点击「保留旧数据并全新开始」会将旧目录原样重命名保留在同级位置（绝不删除），并立即以全新数据目录启动。"
+            alert.addButton(withTitle: "保留旧数据并全新开始")
+            alert.addButton(withTitle: "在访达中显示")
+            alert.addButton(withTitle: "退出").keyEquivalent = "\u{1b}"
+            return (alert, version)
+        }
         alert.alertStyle = .critical
         alert.messageText = "无法使用数据目录"
         if let refusal = error as? DataLayout.Refusal {
@@ -251,11 +270,63 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         alert.addButton(withTitle: "退出")
         alert.addButton(withTitle: "在访达中显示")
-        // Nothing is read or written here: revealing the folder only lets the user back it up / move it.
-        if alert.runModal() == .alertSecondButtonReturn {
-            NSWorkspace.shared.activateFileViewerSelecting([paths.root])
+        return (alert, nil)
+    }
+
+    static func dataRootRefusalAction(response: NSApplication.ModalResponse, archivableVersion: String?) -> DataRootRefusalAction {
+        if let version = archivableVersion {
+            switch response {
+            case .alertFirstButtonReturn: return .archiveAndContinue(version: version)
+            case .alertSecondButtonReturn: return .revealInFinder
+            default: return .quit
+            }
         }
-        NSApp.terminate(nil)
+        return response == .alertSecondButtonReturn ? .revealInFinder : .quit
+    }
+
+    static func makeArchiveFailureAlert(paths: CCHPaths, error: Error) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "无法归档旧数据目录"
+        alert.informativeText = "\(error)\n\n原数据目录已保留未被删除：\(paths.root.path)"
+        alert.addButton(withTitle: "退出")
+        alert.addButton(withTitle: "在访达中显示")
+        return alert
+    }
+
+    private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
+        _ = handleDataRootRefusal(paths, error, allowArchive: false)
+    }
+
+    private func handleDataRootRefusal(_ paths: CCHPaths, _ error: Error, allowArchive: Bool) -> URL? {
+        NSLog("cchouse: refusing data root \(paths.root.path): \(error)")
+        activateUnlessBackground()
+        let built = Self.makeDataRootRefusalAlert(paths: paths, error: error, allowArchive: allowArchive)
+        let response = built.alert.runModal()
+        switch Self.dataRootRefusalAction(response: response, archivableVersion: built.archivableVersion) {
+        case .archiveAndContinue(let version):
+            do {
+                let archived = try DataLayout.archiveLegacyRoot(paths.root, version: version)
+                NSLog("cchouse: archived legacy layout-version \(version) root to \(archived.path)")
+                return archived
+            } catch {
+                NSLog("cchouse: failed to archive legacy data root \(paths.root.path): \(error)")
+                let failure = Self.makeArchiveFailureAlert(paths: paths, error: error)
+                if failure.runModal() == .alertSecondButtonReturn {
+                    NSWorkspace.shared.activateFileViewerSelecting([paths.root])
+                }
+                NSApp.terminate(nil)
+                return nil
+            }
+        case .revealInFinder:
+            // Nothing is read or written here: revealing the folder only lets the user back it up / move it.
+            NSWorkspace.shared.activateFileViewerSelecting([paths.root])
+            NSApp.terminate(nil)
+            return nil
+        case .quit:
+            NSApp.terminate(nil)
+            return nil
+        }
     }
 
     public func applicationWillTerminate(_ notification: Notification) { model?.shutdownControl() }

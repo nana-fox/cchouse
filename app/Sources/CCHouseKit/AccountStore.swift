@@ -164,21 +164,6 @@ final class AccountStore {
         return LoadedAccounts(configs: configs.sorted { $0.createdAt < $1.createdAt }, failures: failures)
     }
 
-    /// A legacy global opt-out is the fail-closed marker until every saved account carries it.
-    /// A partial write is safe to retry: accounts already written as off need no further change.
-    func migrateClipboardOptOut(_ state: GlobalState, accounts: inout LoadedAccounts) throws -> GlobalState {
-        guard !state.clipboardSync, accounts.enumerationError == nil, accounts.failures.isEmpty else { return state }
-        for i in accounts.configs.indices where accounts.configs[i].clipboardSync {
-            var config = accounts.configs[i]
-            config.clipboardSync = false
-            accounts.configs[i] = try save(config)
-        }
-        var migrated = state
-        migrated.clipboardSync = true
-        try writeState(migrated)
-        return migrated
-    }
-
     @discardableResult
     func requireCloneBase() throws -> BaseManifest {
         guard let base = try LocalBaseSnapshot.read(paths.baseDir) else { throw StoreError.baseMissing }
