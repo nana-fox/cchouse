@@ -859,6 +859,7 @@ echo "PASS packaged runtime smoke"
     assert appcast_item.findtext(f"{sparkle_ns}phasedRolloutInterval") == "86400"
     enc = appcast_item.find("enclosure")
     assert enc is not None and enc.attrib["length"] == str(len(b"dmg stapled"))
+    assert enc.attrib["url"] == "https://cchouse.app/downloads/releases/v0.1.7/cchouse-v0.1.7-arm64.dmg", enc.attrib
     subprocess.check_call(
         [str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(output / name), enc.attrib[f"{sparkle_ns}edSignature"]],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
@@ -890,6 +891,8 @@ echo "PASS packaged runtime smoke"
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     dry_items = ET.fromstring(dry_text.split("<!-- sparkle-signatures:", 1)[0]).findall("channel/item")
     assert [it.findtext(f"{sparkle_ns}version") for it in dry_items] == ["9", "8"]
+    assert dry_items[0].find("enclosure").attrib["url"] == "https://cchouse.app/downloads/releases/v0.1.8/cchouse-v0.1.8-arm64.dmg"
+    assert dry_items[1].find("enclosure").attrib["url"] == "https://cchouse.app/downloads/releases/v0.1.7/cchouse-v0.1.7-arm64.dmg"
     assert dry_items[0].find(f"{sparkle_ns}phasedRolloutInterval") is None
     assert dry_items[1].findtext(f"{sparkle_ns}phasedRolloutInterval") == "86400"
     assert "cleaned-swift-products" in result.stdout and "reached-tests" not in result.stdout, result

@@ -90,7 +90,11 @@ def run_appcast(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def official_url(version: str) -> str:
+def mirror_url(version: str) -> str:
+    return f"https://cchouse.app/downloads/releases/v{version}/cchouse-v{version}-arm64.dmg"
+
+
+def github_url(version: str) -> str:
     return f"https://github.com/nana-fox/cchouse/releases/download/v{version}/cchouse-v{version}-arm64.dmg"
 
 
@@ -185,11 +189,11 @@ with tempfile.TemporaryDirectory() as tmpdir:
     )
 
     appcast1 = tmp / "appcast-v1.xml"
+    # Omit --url to verify the default enclosure URL points to cchouse.app/downloads/releases/v<ver>/...
     res = run_appcast(
         "--version", "0.1.31",
         "--build", "32",
         "--dmg", str(dmg1),
-        "--url", official_url("0.1.31"),
         "--ed-signature", sig1,
         "--public-key", pub_b64,
         "--phased-rollout", "86400",
@@ -221,7 +225,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
     assert it1.findtext(f"{SPARKLE_PREFIX}phasedRolloutInterval") == "86400"
     enc1 = it1.find("enclosure")
     assert enc1 is not None
-    assert enc1.attrib["url"] == official_url("0.1.31")
+    assert enc1.attrib["url"] == mirror_url("0.1.31")
     assert enc1.attrib["length"] == str(dmg1.stat().st_size)
     assert enc1.attrib["type"] == "application/octet-stream"
     assert enc1.attrib[f"{SPARKLE_PREFIX}edSignature"] == sig1
@@ -273,7 +277,27 @@ with tempfile.TemporaryDirectory() as tmpdir:
     assert verify_tampered.returncode != 0, verify_tampered
     print("PASS single-item generation, safe HTML notes filtering, and real sign_update feed signing")
 
-    # 3. Prepend to previous signed appcast (strip old signature block) + re-sign.
+    # 3. Prepend new cchouse.app item onto a legacy GitHub-URL signed appcast (mixed history) + re-sign.
+    legacy_appcast = tmp / "appcast-legacy.xml"
+    res_legacy = run_appcast(
+        "--version", "0.1.31",
+        "--build", "32",
+        "--dmg", str(dmg1),
+        "--url", github_url("0.1.31"),
+        "--ed-signature", sig1,
+        "--public-key", pub_b64,
+        "--phased-rollout", "86400",
+        "--notes-file", str(notes1),
+        "--out", str(legacy_appcast),
+    )
+    assert res_legacy.returncode == 0, res_legacy
+    subprocess.check_call(
+        [str(sign_update), "--ed-key-file", str(key_file), "--disable-signing-warning", str(legacy_appcast)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+
     dmg2 = tmp / "cchouse-v0.1.32-arm64.dmg"
     dmg2.write_bytes(b"stapled-dmg-v0.1.32-payload" * 120)
     sig2 = subprocess.check_output(
@@ -288,11 +312,11 @@ with tempfile.TemporaryDirectory() as tmpdir:
         "--version", "0.1.32",
         "--build", "33",
         "--dmg", str(dmg2),
-        "--url", official_url("0.1.32"),
+        "--url", mirror_url("0.1.32"),
         "--ed-signature", sig2,
         "--public-key", pub_b64,
         "--notes-file", str(notes2),
-        "--previous-appcast", str(appcast1),
+        "--previous-appcast", str(legacy_appcast),
         "--out", str(appcast2),
     )
     assert res2.returncode == 0, res2
@@ -303,6 +327,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     items2 = root2.find("channel").findall("item")
     assert [it.findtext(f"{SPARKLE_PREFIX}version") for it in items2] == ["33", "32"]
     assert [it.findtext(f"{SPARKLE_PREFIX}shortVersionString") for it in items2] == ["0.1.32", "0.1.31"]
+    assert items2[0].find("enclosure").attrib["url"] == mirror_url("0.1.32")
+    assert items2[1].find("enclosure").attrib["url"] == github_url("0.1.31")
     assert items2[0].find(f"{SPARKLE_PREFIX}phasedRolloutInterval") is None
     assert items2[1].findtext(f"{SPARKLE_PREFIX}phasedRolloutInterval") == "86400"
     assert items2[1].find("enclosure").attrib[f"{SPARKLE_PREFIX}edSignature"] == sig1
@@ -321,6 +347,32 @@ with tempfile.TemporaryDirectory() as tmpdir:
         stderr=subprocess.DEVNULL,
         timeout=30,
     )
+
+    # Prepend a third item onto the mixed (cchouse.app + GitHub) appcast and verify both historical URLs stay intact.
+    dmg3 = tmp / "cchouse-v0.1.33-arm64.dmg"
+    dmg3.write_bytes(b"stapled-dmg-v0.1.33-payload" * 130)
+    sig3 = subprocess.check_output(
+        [str(sign_update), "--ed-key-file", str(key_file), "-p", str(dmg3)],
+        text=True,
+        timeout=30,
+    ).strip()
+    appcast3 = tmp / "appcast-v3.xml"
+    res3 = run_appcast(
+        "--version", "0.1.33",
+        "--build", "34",
+        "--dmg", str(dmg3),
+        "--ed-signature", sig3,
+        "--public-key", pub_b64,
+        "--previous-appcast", str(appcast2),
+        "--out", str(appcast3),
+    )
+    assert res3.returncode == 0, res3
+    items3 = ET.fromstring(appcast3.read_text(encoding="utf-8")).find("channel").findall("item")
+    assert [it.find("enclosure").attrib["url"] for it in items3] == [
+        mirror_url("0.1.33"),
+        mirror_url("0.1.32"),
+        github_url("0.1.31"),
+    ]
 
     # Also test prepending onto an empty signed placeholder appcast (with warning comment).
     empty_placeholder = tmp / "empty-placeholder.xml"
@@ -347,7 +399,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
         "--version", "0.1.31",
         "--build", "32",
         "--dmg", str(dmg1),
-        "--url", official_url("0.1.31"),
+        "--url", mirror_url("0.1.31"),
         "--ed-signature", sig1,
         "--previous-appcast", str(empty_placeholder),
         "--out", str(from_empty),
@@ -357,7 +409,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
     assert "<!-- sparkle-sign-warning:" not in from_empty_text
     assert "<!-- sparkle-signatures:" not in from_empty_text
     assert len(ET.fromstring(from_empty_text).find("channel").findall("item")) == 1
-    print("PASS prepending to previous signed appcast and empty placeholder strips old signature blocks")
+    print("PASS prepending to previous signed appcast (mixed mirror + GitHub history) and empty placeholder")
 
     # 4. Reject non-strictly-increasing build, non-official URLs, bad signatures, wrong public key, DTD, empty notes.
     bad_out = tmp / "rejected.xml"
@@ -366,22 +418,53 @@ with tempfile.TemporaryDirectory() as tmpdir:
     script_only_notes.write_text("<script>alert(1)</script>\n", encoding="utf-8")
     dtd_appcast = tmp / "dtd.xml"
     dtd_appcast.write_text('<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY x "y">]><rss version="2.0"><channel/></rss>', encoding="utf-8")
+    bad_prev_host_appcast = tmp / "bad-prev-host.xml"
+    bad_prev_host_appcast.write_text(
+        xml1_unsigned.replace(mirror_url("0.1.31"), "https://evil.example/downloads/releases/v0.1.31/cchouse-v0.1.31-arm64.dmg"),
+        encoding="utf-8",
+    )
+    bad_prev_ver_appcast = tmp / "bad-prev-ver.xml"
+    bad_prev_ver_appcast.write_text(
+        xml1_unsigned.replace(mirror_url("0.1.31"), mirror_url("0.1.30")),
+        encoding="utf-8",
+    )
+    double_enclosure_appcast = tmp / "double-enclosure.xml"
+    double_enclosure_appcast.write_text(
+        xml1_unsigned.replace(
+            "    </item>",
+            f'      <enclosure url="https://evil.example/cchouse-v0.1.31-arm64.dmg" length="123" type="application/octet-stream" sparkle:edSignature="{sig1}"/>\n    </item>',
+        ),
+        encoding="utf-8",
+    )
+    zero_enclosure_appcast = tmp / "zero-enclosure.xml"
+    zero_enclosure_appcast.write_text(
+        re.sub(r"\s*<enclosure\b[^>]*/>", "", xml1_unsigned),
+        encoding="utf-8",
+    )
 
     negative_cases = [
-        ("equal-build", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", official_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(appcast2), "--out", str(bad_out)], "strictly greater than existing maximum"),
-        ("lower-build", ["--version", "0.1.32", "--build", "31", "--dmg", str(dmg2), "--url", official_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(appcast2), "--out", str(bad_out)], "strictly greater than existing maximum"),
-        ("zero-build", ["--version", "0.1.31", "--build", "0", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", sig1, "--out", str(bad_out)], "positive integer"),
-        ("leading-v-version", ["--version", "v0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", sig1, "--out", str(bad_out)], "invalid --version"),
+        ("equal-build", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(appcast2), "--out", str(bad_out)], "strictly greater than existing maximum"),
+        ("lower-build", ["--version", "0.1.32", "--build", "31", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(appcast2), "--out", str(bad_out)], "strictly greater than existing maximum"),
+        ("zero-build", ["--version", "0.1.31", "--build", "0", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", sig1, "--out", str(bad_out)], "positive integer"),
+        ("leading-v-version", ["--version", "v0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", sig1, "--out", str(bad_out)], "invalid --version"),
         ("wrong-host-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", "https://example.com/cchouse-v0.1.31-arm64.dmg", "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
-        ("http-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31").replace("https://", "http://"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
-        ("wrong-ver-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.30"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
-        ("dev-suffix-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31").replace(".dmg", "-dev.dmg"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
-        ("short-sig", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", "AAAA==", "--out", str(bad_out)], "invalid --ed-signature"),
-        ("non-canonical-sig", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", non_canonical_sig, "--out", str(bad_out)], "canonical Base64"),
-        ("wrong-public-key", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", sig1, "--public-key", other_pub_b64, "--out", str(bad_out)], "does not match --dmg and --public-key"),
-        ("zero-rollout", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", sig1, "--phased-rollout", "0", "--out", str(bad_out)], "--phased-rollout must be a positive integer"),
-        ("script-only-notes", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", sig1, "--notes-file", str(script_only_notes), "--out", str(bad_out)], "no safe renderable text"),
-        ("dtd-prev-appcast", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", official_url("0.1.31"), "--ed-signature", sig1, "--previous-appcast", str(dtd_appcast), "--out", str(bad_out)], "DTD"),
+        ("subdomain-spoof-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", "https://evil.cchouse.app/downloads/releases/v0.1.31/cchouse-v0.1.31-arm64.dmg", "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
+        ("empty-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", "", "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
+        ("http-mirror-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31").replace("https://", "http://"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
+        ("http-github-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", github_url("0.1.31").replace("https://", "http://"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
+        ("wrong-ver-mirror-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.30"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
+        ("wrong-ver-github-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", github_url("0.1.30"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
+        ("dev-suffix-url", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31").replace(".dmg", "-dev.dmg"), "--ed-signature", sig1, "--out", str(bad_out)], "--url must equal"),
+        ("short-sig", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", "AAAA==", "--out", str(bad_out)], "invalid --ed-signature"),
+        ("non-canonical-sig", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", non_canonical_sig, "--out", str(bad_out)], "canonical Base64"),
+        ("wrong-public-key", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", sig1, "--public-key", other_pub_b64, "--out", str(bad_out)], "does not match --dmg and --public-key"),
+        ("zero-rollout", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", sig1, "--phased-rollout", "0", "--out", str(bad_out)], "--phased-rollout must be a positive integer"),
+        ("script-only-notes", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", sig1, "--notes-file", str(script_only_notes), "--out", str(bad_out)], "no safe renderable text"),
+        ("dtd-prev-appcast", ["--version", "0.1.31", "--build", "32", "--dmg", str(dmg1), "--url", mirror_url("0.1.31"), "--ed-signature", sig1, "--previous-appcast", str(dtd_appcast), "--out", str(bad_out)], "DTD"),
+        ("bad-prev-host", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(bad_prev_host_appcast), "--out", str(bad_out)], "not an official release URL"),
+        ("bad-prev-ver", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(bad_prev_ver_appcast), "--out", str(bad_out)], "does not match"),
+        ("double-enclosure-prev", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(double_enclosure_appcast), "--out", str(bad_out)], "exactly one direct <enclosure>, found 2"),
+        ("zero-enclosure-prev", ["--version", "0.1.32", "--build", "33", "--dmg", str(dmg2), "--url", mirror_url("0.1.32"), "--ed-signature", sig2, "--previous-appcast", str(zero_enclosure_appcast), "--out", str(bad_out)], "exactly one direct <enclosure>, found 0"),
     ]
     for label, cli_args, expected_err in negative_cases:
         if bad_out.exists():

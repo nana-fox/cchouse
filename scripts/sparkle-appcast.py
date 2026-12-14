@@ -26,8 +26,18 @@ CHANNEL_TITLE = "cchouse"
 CHANNEL_LINK = "https://cchouse.app"
 CHANNEL_LANGUAGE = "zh-CN"
 OFFICIAL_REPO = "nana-fox/cchouse"
+OFFICIAL_MIRROR_PREFIX = f"{CHANNEL_LINK}/downloads/releases/"
+OFFICIAL_GITHUB_PREFIX = f"https://github.com/{OFFICIAL_REPO}/releases/download/"
 
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?$")
+OFFICIAL_ENCLOSURE_URL_RE = re.compile(
+    r"^(?:"
+    + re.escape(OFFICIAL_MIRROR_PREFIX)
+    + r"|"
+    + re.escape(OFFICIAL_GITHUB_PREFIX)
+    + r")v([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?)/"
+    r"cchouse-v([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?)-arm64\.dmg$"
+)
 POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
 MIN_SYS_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,2}$")
 ED_SIG_RE = re.compile(r"^[A-Za-z0-9+/]{86}==$")
@@ -313,6 +323,31 @@ def _serialize_element(elem: ET.Element, level: int) -> str:
     return "\n".join(lines)
 
 
+def official_mirror_url(version: str) -> str:
+    return f"{OFFICIAL_MIRROR_PREFIX}v{version}/cchouse-v{version}-arm64.dmg"
+
+
+def official_github_url(version: str) -> str:
+    return f"{OFFICIAL_GITHUB_PREFIX}v{version}/cchouse-v{version}-arm64.dmg"
+
+
+def official_urls(version: str) -> tuple[str, str]:
+    return (official_mirror_url(version), official_github_url(version))
+
+
+def validate_official_enclosure_url(url: str, expected_version: str | None = None) -> str:
+    match = OFFICIAL_ENCLOSURE_URL_RE.fullmatch(url)
+    if not match or match.group(1) != match.group(2):
+        raise ValueError(f"previous appcast item enclosure url is not an official release URL: {url!r}")
+    url_version = match.group(1)
+    if expected_version is not None and url_version != expected_version:
+        raise ValueError(
+            f"previous appcast item enclosure url version ({url_version!r}) does not match "
+            f"sparkle:shortVersionString ({expected_version!r})"
+        )
+    return url_version
+
+
 def load_previous_items(path: Path) -> tuple[list[ET.Element], int | None]:
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"previous appcast is not a regular file: {path}")
@@ -343,12 +378,24 @@ def load_previous_items(path: Path) -> tuple[list[ET.Element], int | None]:
         item_build = int(version_el.text.strip())
         if max_build is None or item_build > max_build:
             max_build = item_build
-        enclosure = child.find("enclosure")
-        if enclosure is None:
-            raise ValueError("previous appcast item is missing <enclosure>")
+        short_el = child.find(f"{SPARKLE_PREFIX}shortVersionString")
+        short_version: str | None = None
+        if short_el is not None and short_el.text and short_el.text.strip():
+            short_version = short_el.text.strip()
+            if not VERSION_RE.fullmatch(short_version):
+                raise ValueError(f"previous appcast item has invalid sparkle:shortVersionString: {short_version!r}")
+        enclosures = [sub for sub in child if sub.tag == "enclosure"]
+        if len(enclosures) != 1:
+            raise ValueError(
+                f"previous appcast item must contain exactly one direct <enclosure>, found {len(enclosures)}"
+            )
+        if len(child.findall(".//enclosure")) != 1:
+            raise ValueError("previous appcast item must not contain nested <enclosure> elements")
+        enclosure = enclosures[0]
         for attr in ("url", "length", f"{SPARKLE_PREFIX}edSignature"):
             if not enclosure.attrib.get(attr):
                 raise ValueError(f"previous appcast item enclosure is missing {attr}")
+        validate_official_enclosure_url(enclosure.attrib["url"], short_version)
         items.append(child)
     return items, max_build
 
@@ -438,7 +485,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", required=True, help="Release version without leading v (e.g. 0.1.31)")
     parser.add_argument("--build", required=True, help="Positive integer CFBundleVersion (e.g. 32)")
     parser.add_argument("--dmg", type=Path, required=True, help="Final stapled DMG file path")
-    parser.add_argument("--url", required=True, help="Official GitHub release DMG download URL")
+    parser.add_argument(
+        "--url",
+        help="Official release DMG download URL (defaults to https://cchouse.app/downloads/releases/v<version>/cchouse-v<version>-arm64.dmg)",
+    )
     parser.add_argument("--ed-signature", required=True, help="Canonical 88-char Base64 Ed25519 signature")
     parser.add_argument("--min-system-version", default="14.0", help="Minimum macOS version (default: 14.0)")
     parser.add_argument("--phased-rollout", help="Optional positive integer phased rollout interval in seconds")
@@ -461,12 +511,12 @@ def main(argv: list[str] | None = None) -> int:
     if dmg_length <= 0:
         raise ValueError(f"--dmg must not be empty: {args.dmg}")
 
-    expected_url = (
-        f"https://github.com/{OFFICIAL_REPO}/releases/download/"
-        f"v{args.version}/cchouse-v{args.version}-arm64.dmg"
-    )
-    if args.url != expected_url:
-        raise ValueError(f"--url must equal {expected_url!r}, got {args.url!r}")
+    allowed_urls = official_urls(args.version)
+    enclosure_url = args.url if args.url is not None else allowed_urls[0]
+    if enclosure_url not in allowed_urls:
+        raise ValueError(
+            f"--url must equal {allowed_urls[0]!r} or {allowed_urls[1]!r}, got {enclosure_url!r}"
+        )
 
     sig_bytes = decode_canonical_base64(args.ed_signature, 64, ED_SIG_RE, "--ed-signature")
 
@@ -514,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
         version=args.version,
         build=build_int,
         dmg_length=dmg_length,
-        url=args.url,
+        url=enclosure_url,
         ed_signature=args.ed_signature,
         min_system_version=args.min_system_version,
         phased_rollout=phased_rollout,
