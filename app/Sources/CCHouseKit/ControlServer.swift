@@ -431,6 +431,13 @@ final class ControlServer {
         return ControlResponse.ok(fields)
     }
 
+    static func clipboardSyncDisabledNotice(legacyMigrationPending: Bool = false) -> String {
+        if legacyMigrationPending {
+            return "该账号已关闭剪贴板同步，未粘贴图片；请先重启 cchouse 完成剪贴板设置迁移，再在该账号概览中开启剪贴板同步"
+        }
+        return "该账号已关闭剪贴板同步，未粘贴图片；可在 cchouse 该账号概览中开启剪贴板同步"
+    }
+
     private func imagePasteRefusal(for rt: AccountRuntime, session: LiveSession) -> String? {
         guard session.pasteToken != nil, session.bridge.isLive, rt.vmState == .running,
               rt.lifecycleRefusal == nil, rt.guest.interactionsAllowed,
@@ -439,7 +446,7 @@ final class ControlServer {
         }
         guard rt.clipboardSyncEnabled else {
             session.imagePasteApproved = false
-            return "该账号已关闭剪贴板同步，未粘贴图片"
+            return Self.clipboardSyncDisabledNotice(legacyMigrationPending: rt.legacyClipboardDisabled)
         }
         return nil
     }
@@ -813,9 +820,10 @@ final class ControlServer {
     }
 
     private func revokeImagePaste(for account: AccountID) {
+        let legacyPending = model?.runtime(account)?.legacyClipboardDisabled == true
         for session in live.values where session.account == account { session.imagePasteApproved = false }
         for (fd, work) in Array(imagePasteWork) where work.session.account == account {
-            finish(fd, Self.imageDisposition("cancelled", notice: "该账号已关闭剪贴板同步，未粘贴图片"))
+            finish(fd, Self.imageDisposition("cancelled", notice: Self.clipboardSyncDisabledNotice(legacyMigrationPending: legacyPending)))
         }
     }
 

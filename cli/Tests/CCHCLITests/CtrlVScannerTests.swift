@@ -102,6 +102,39 @@ final class CtrlVScannerTests: XCTestCase {
         }
     }
 
+    func testCancelledPasteWritesOverviewGuidanceNoticeToTTYErrorOutput() throws {
+        let input = Pipe(), output = Pipe()
+        var master: Int32 = -1, slave: Int32 = -1
+        guard openpty(&master, &slave, nil, nil, nil) == 0 else { throw POSIXError(.EIO) }
+        defer { close(master); close(slave) }
+        var sockets: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw POSIXError(.ENOTSOCK) }
+        let peer = sockets[1]
+        defer { sockets.forEach { close($0) } }
+        let guidance = "该账号已关闭剪贴板同步，未粘贴图片；可在 cchouse 该账号概览中开启剪贴板同步"
+        let driver = AttachSession(socket: sockets[0], tty: true, stdin: nil,
+                                   input: input.fileHandleForReading.fileDescriptor,
+                                   output: output.fileHandleForWriting.fileDescriptor, errorOutput: slave,
+                                   pasteHandler: { .cancelled(notice: guidance) })
+        let exited = XCTestExpectation(description: "attach session exits")
+        DispatchQueue.global().async {
+            XCTAssertEqual(driver.run(), 0)
+            exited.fulfill()
+        }
+        defer {
+            shutdown(peer, SHUT_RDWR)
+            wait(for: [exited], timeout: 3)
+        }
+
+        let window = PTYFrame(.window, Data(#"{"bytes":1024}"#.utf8))
+        XCTAssertTrue(IO.writeAll(peer, window.encoded()))
+        XCTAssertTrue(IO.writeAll(input.fileHandleForWriting.fileDescriptor, Data("a\u{16}b".utf8)))
+        XCTAssertEqual(try readPayload(2, from: peer), Data("ab".utf8))
+        let stderrText = String(decoding: try readAvailable(master, max: 1024), as: UTF8.self)
+        XCTAssertTrue(stderrText.contains(guidance), stderrText)
+        XCTAssertTrue(IO.writeAll(peer, PTYFrame(.exit, Data(#"{"code":0}"#.utf8)).encoded()))
+    }
+
     private func readPayload(_ count: Int, from peer: Int32) throws -> Data {
         var decoder = PTYFrameDecoder(), bytes = Data()
         while bytes.count < count {

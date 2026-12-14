@@ -2288,7 +2288,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         let errorPrefix = "无法保存剪贴板设置"
         do {
-            if legacyClipboardDisabled { throw RuntimeError("请重启 cchouse 完成剪贴板设置迁移") }
+            if legacyClipboardDisabled { throw RuntimeError(OverviewSpec.legacyClipboardMigrationReason) }
             if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
             var updated = config
             updated.clipboardSync = on

@@ -168,7 +168,9 @@ final class Stage2HostTests: XCTestCase {
             fixture.runtime.setClipboardSync(false)
             let disabled = try await fixture.paste(first)
             XCTAssertEqual(disabled.disposition, "cancelled")
-            XCTAssertTrue(disabled.notice?.contains("已关闭") == true)
+            XCTAssertTrue(disabled.notice?.contains("已关闭") == true, disabled.notice ?? "nil")
+            XCTAssertTrue(disabled.notice?.contains("概览") == true, disabled.notice ?? "nil")
+            XCTAssertTrue(disabled.notice?.contains("剪贴板同步") == true, disabled.notice ?? "nil")
             XCTAssertEqual(reads, 3)
             fixture.runtime.setClipboardSync(true)
             for token in [first, second] {
@@ -205,6 +207,7 @@ final class Stage2HostTests: XCTestCase {
             try XCTUnwrap(decision).resume(returning: .allowSession)
             let cancelled = try await pending.value
             XCTAssertEqual(cancelled.disposition, "cancelled")
+            XCTAssertTrue(cancelled.notice?.contains("概览") == true, cancelled.notice ?? "nil")
             XCTAssertEqual(reads, 0)
             XCTAssertTrue(fixture.sent.isEmpty)
 
@@ -235,6 +238,135 @@ final class Stage2HostTests: XCTestCase {
             XCTAssertEqual(failed.disposition, "cancelled")
             XCTAssertEqual(fixture.sent.map(\.op), ["clipboard_image_begin", "clipboard_image_chunk",
                                                     "clipboard_image_commit", "clipboard_image_clear"])
+        }
+    }
+
+    func testOverviewClipboardOptOutRevokesTargetAccountOnlyAndPreservesOtherAccountSession() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cch-stage2-multi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let secrets = MemorySecretStore()
+        let store = AccountStore(paths: paths, secrets: secrets)
+        try store.prepareDirectories()
+        let firstID = try XCTUnwrap(AccountID("first"))
+        let secondID = try XCTUnwrap(AccountID("second"))
+        try store.save(.init(id: firstID, displayName: "First", macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 3072,
+                             network: .offline, proxy: nil, sharedFolders: [], machineIdB64: "AAAA"))
+        try store.save(.init(id: secondID, displayName: "Second", macAddress: "02:11:22:33:44:56", cpus: 2, memoryMiB: 3072,
+                             network: .offline, proxy: nil, sharedFolders: [], machineIdB64: "AAAB"))
+        let model = try AppModel(paths: paths, secrets: secrets)
+        model.shutdownControl()
+        let first = try XCTUnwrap(model.runtime(firstID))
+        let second = try XCTUnwrap(model.runtime(secondID))
+        let fixture = ImageFixture(model: model, runtimes: [first, second])
+        defer { fixture.close() }
+        try fixture.server.start()
+        for rt in [first, second] {
+            let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+            rt.didStartMachine(for: instance, scheduleDeadline: { _ in }) {}
+            rt.confirmGuestPing(for: instance, body: ["guestd_boot_id": .string("boot-\(rt.id.rawValue)"),
+                                                      "capabilities": .array([.string("clipboard_image")])])
+        }
+
+        let firstToken = try await fixture.openTTY(for: first, bootID: "boot-first")
+        let secondToken = try await fixture.openTTY(for: second, bootID: "boot-second")
+        var promptedAccounts: [AccountID] = []
+        fixture.server.confirmImagePaste = { rt in
+            promptedAccounts.append(rt.id)
+            return .allowSession
+        }
+        fixture.server.readPasteboardPNG = { GuestProtocol.pngSignature }
+
+        let firstInitial = try await fixture.paste(firstToken, account: firstID)
+        let secondInitial = try await fixture.paste(secondToken, account: secondID)
+        XCTAssertEqual(firstInitial.disposition, "ready")
+        XCTAssertEqual(secondInitial.disposition, "ready")
+        XCTAssertEqual(promptedAccounts, [firstID, secondID])
+
+        // Overview switch turns off sync for the first account only.
+        XCTAssertTrue(first.overview.isEnabled(.clipboardSync))
+        XCTAssertTrue(second.overview.isEnabled(.clipboardSync))
+        first.setClipboardSync(false)
+        XCTAssertFalse(first.clipboardSyncEnabled)
+        XCTAssertTrue(second.clipboardSyncEnabled)
+        XCTAssertFalse(try store.load(firstID).clipboardSync)
+        XCTAssertTrue(try store.load(secondID).clipboardSync)
+
+        // First account paste is refused with guidance to its Overview setting.
+        let refused = try await fixture.paste(firstToken, account: firstID)
+        XCTAssertEqual(refused.disposition, "cancelled")
+        let notice = try XCTUnwrap(refused.notice)
+        XCTAssertTrue(notice.contains("该账号概览"), notice)
+        XCTAssertTrue(notice.contains("剪贴板同步"), notice)
+
+        // Second account keeps both sync and its existing per-session paste approval (no extra prompt).
+        let unaffected = try await fixture.paste(secondToken, account: secondID)
+        XCTAssertEqual(unaffected.disposition, "ready")
+        XCTAssertEqual(promptedAccounts, [firstID, secondID])
+
+        // Re-enabling first account requires fresh per-session confirmation (prior approval was revoked).
+        first.setClipboardSync(true)
+        XCTAssertTrue(first.clipboardSyncEnabled)
+        let reenabled = try await fixture.paste(firstToken, account: firstID)
+        XCTAssertEqual(reenabled.disposition, "ready")
+        XCTAssertEqual(promptedAccounts, [firstID, secondID, firstID])
+    }
+
+    func testLegacyClipboardMigrationIncompleteDisablesOverviewControlAndRefusesPaste() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cch-stage2-legacy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let secrets = MemorySecretStore()
+        let store = AccountStore(paths: paths, secrets: secrets)
+        try store.prepareDirectories()
+        // Legacy global opt-out with an unreadable sibling keeps migration incomplete on startup.
+        try store.writeState(GlobalState(clipboardSync: false))
+        let goodID = try XCTUnwrap(AccountID("good"))
+        try store.save(.init(id: goodID, displayName: "Good", macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 3072,
+                             network: .offline, proxy: nil, sharedFolders: [], machineIdB64: "AAAA"))
+        let brokenID = try XCTUnwrap(AccountID("broken"))
+        try FileManager.default.createDirectory(at: paths.accountDir(brokenID), withIntermediateDirectories: true)
+
+        let model = try AppModel(paths: paths, secrets: secrets)
+        model.shutdownControl()
+        let rt = try XCTUnwrap(model.runtime(goodID))
+        XCTAssertTrue(rt.legacyClipboardDisabled)
+        XCTAssertFalse(rt.clipboardSyncEnabled)
+        XCTAssertFalse(rt.overview.isEnabled(.clipboardSync))
+        XCTAssertEqual(rt.overview.disabledReason(.clipboardSync), OverviewSpec.legacyClipboardMigrationReason)
+        rt.setClipboardSync(true)
+        XCTAssertFalse(rt.clipboardSyncEnabled)
+
+        let fixture = ImageFixture(model: model, runtimes: [rt])
+        defer { fixture.close() }
+        try fixture.server.start()
+        let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: instance, scheduleDeadline: { _ in }) {}
+        rt.confirmGuestPing(for: instance, body: ["guestd_boot_id": .string("boot-good"),
+                                                  "capabilities": .array([.string("clipboard_image")])])
+        let token = try await fixture.openTTY(for: rt, bootID: "boot-good")
+        let refused = try await fixture.paste(token, account: goodID)
+        XCTAssertEqual(refused.disposition, "cancelled")
+        let notice = try XCTUnwrap(refused.notice)
+        XCTAssertTrue(notice.contains("重启"), notice)
+        XCTAssertTrue(notice.contains("概览"), notice)
+    }
+
+    func testStoppedAccountOverviewClipboardTogglePersistsWithoutOpeningBrowser() throws {
+        try withModel(folders: []) { _, runtime in
+            XCTAssertEqual(runtime.vmState, .stopped)
+            XCTAssertTrue(runtime.clipboardSyncEnabled)
+            XCTAssertTrue(runtime.overview.isEnabled(.clipboardSync))
+
+            runtime.setClipboardSync(false)
+            XCTAssertFalse(runtime.clipboardSyncEnabled)
+            XCTAssertFalse(try runtime.store.load(runtime.id).clipboardSync)
+
+            runtime.setClipboardSync(true)
+            XCTAssertTrue(runtime.clipboardSyncEnabled)
+            XCTAssertTrue(try runtime.store.load(runtime.id).clipboardSync)
         }
     }
 
@@ -281,19 +413,25 @@ final class Stage2HostTests: XCTestCase {
     private final class ImageFixture {
         let model: AppModel
         let runtime: AccountRuntime
+        let runtimes: [AccountRuntime]
         let server: ControlServer
         var sent: [GuestProtocol.Request] = []
         var failCommit = false
         private var peers: [Int32] = []
 
-        init(model: AppModel, runtime: AccountRuntime) {
+        convenience init(model: AppModel, runtime: AccountRuntime) {
+            self.init(model: model, runtimes: [runtime])
+        }
+
+        init(model: AppModel, runtimes: [AccountRuntime]) {
             self.model = model
-            self.runtime = runtime
+            self.runtime = runtimes[0]
+            self.runtimes = runtimes
             server = ControlServer(path: model.store.paths.controlSocket, model: model)
             server.hasPasteboardImage = { true }
             server.pasteboardChangeCount = { 1 }
             server.sendImageRequest = { [weak self] rt, request in
-                guard let self, rt === runtime else { throw RuntimeError("unexpected account") }
+                guard let self, self.runtimes.contains(where: { $0 === rt }) else { throw RuntimeError("unexpected account") }
                 self.sent.append(request)
                 if self.failCommit, case .clipboardImageCommit = request { throw RuntimeError("fixture refused commit") }
                 return ["ok": .bool(true)]
@@ -302,17 +440,21 @@ final class Stage2HostTests: XCTestCase {
 
         func close() {
             server.stop()
-            runtime.teardown(error: nil)
+            runtimes.forEach { $0.teardown(error: nil) }
             peers.forEach { Darwin.close($0) }
         }
 
         func openTTY() async throws -> String {
+            try await openTTY(for: runtime, bootID: "boot")
+        }
+
+        func openTTY(for rt: AccountRuntime, bootID: String) async throws -> String {
             let client = try pair(), guest = try pair()
-            let pending = server.reserveSession(client.0, runtime, strict: true)
+            let pending = server.reserveSession(client.0, rt, strict: true)
             pending.connection = ControlServer.GuestSocket(guest.0, release: { Darwin.close(guest.0) })
             let open = PTYFrame.Open2(cols: 80, rows: 24, cmd: ["cat"], tty: true, stdin: nil,
                                       cwd: .guestHome, requiredCaps: AttachV2.baseCaps)
-            let opened = PTYFrame.Opened(caps: open.requiredCaps, cgroupReap: false, guestdBootID: "boot")
+            let opened = PTYFrame.Opened(caps: open.requiredCaps, cgroupReap: false, guestdBootID: bootID)
             let bytes = PTYFrame(.opened, try JSONEncoder().encode(opened)).encoded()
             XCTAssertEqual(bytes.withUnsafeBytes { write(guest.1, $0.baseAddress, $0.count) }, bytes.count)
             server.negotiate(pending, open: open, shown: nil, notice: nil, instance: nil)
@@ -320,9 +462,9 @@ final class Stage2HostTests: XCTestCase {
             return try XCTUnwrap(ControlResponse.parse(response)?.pasteToken)
         }
 
-        func paste(_ token: String) async throws -> ControlResponse.Parsed {
+        func paste(_ token: String, account: AccountID? = nil) async throws -> ControlResponse.Parsed {
             let address = try XCTUnwrap(ControlServer.address(model.store.paths.controlSocket.path))
-            let request = ControlRequest.pasteClipboardImage(runtime.id, pasteToken: token).line()
+            let request = ControlRequest.pasteClipboardImage(account ?? runtime.id, pasteToken: token).line()
             let reply = try await Task.detached {
                 let fd = socket(AF_UNIX, SOCK_STREAM, 0)
                 guard fd >= 0 else { throw POSIXError(.ENOTSOCK) }

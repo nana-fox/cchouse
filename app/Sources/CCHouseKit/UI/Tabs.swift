@@ -37,6 +37,7 @@ struct OverviewView: View {
                     ClaudeCard(rt: rt, compact: false, preview: claudePreview)
                 }
                 FoldersCard(rt: rt)
+                ClipboardCard(rt: rt)
                 let application = model.desktopRow(for: rt)
                 if application != nil || ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: extensionsPreview) {
                     ExtensionsCard(rt: rt, preview: extensionsPreview, application: application)
@@ -58,7 +59,8 @@ extension AccountRuntime {
     /// 概览's control gate, from the same refusal the backend answers with.
     var overview: OverviewSpec {
         .derive(lifecycleRefusal: lifecycleRefusal, checking: checking,
-                loginStartRefusal: vmState == .running ? nil : powerControl.startRefusal)
+                loginStartRefusal: vmState == .running ? nil : powerControl.startRefusal,
+                legacyClipboardDisabled: legacyClipboardDisabled)
     }
 }
 
@@ -540,6 +542,42 @@ struct FoldersCard: View {
     }
 }
 
+/// 概览「剪贴板」: per-account clipboard sync switch sharing the exact same state & gate as BrowserView.
+struct ClipboardCard: View {
+    @ObservedObject var rt: AccountRuntime
+
+    static let title = "剪贴板"
+    static let toggleTitle = "剪贴板同步"
+    static let descriptionText = "自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认"
+
+    var body: some View {
+        let spec = rt.overview
+        let migrationPending = rt.legacyClipboardDisabled
+        Card(label: Self.title) {
+            EmptyView()
+        } content: {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Self.toggleTitle)
+                        .font(.cc(.emphasis, weight: .semibold))
+                        .foregroundStyle(Palette.ink)
+                    Text(migrationPending ? OverviewSpec.legacyClipboardMigrationReason : Self.descriptionText)
+                        .font(.cc(.footnote))
+                        .foregroundStyle(migrationPending ? Palette.amber : Palette.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Toggle(Self.toggleTitle, isOn: Binding(get: { rt.clipboardSyncEnabled }, set: { rt.setClipboardSync($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .gated(.clipboardSync, by: spec, help: Self.descriptionText)
+                    .accessibilityLabel(Self.toggleTitle)
+            }
+        }
+    }
+}
+
 /// `.folder-row`: Mac path → ~/share/<alias>, copy-guest-path and remove buttons (撤销 in toast).
 struct FolderRow: View {
     @EnvironmentObject var model: AppModel
@@ -727,14 +765,13 @@ struct BrowserView: View {
             if BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsDisconnect) {
                 HStack(spacing: 8) {
                     Toggle(isOn: Binding(get: { rt.clipboardSyncEnabled }, set: { rt.setClipboardSync($0) })) {
-                        Text("剪贴板同步")
+                        Text(ClipboardCard.toggleTitle)
                             .font(.cc(.caption))
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .disabled(rt.legacyClipboardDisabled)
+                    .gated(.clipboardSync, by: rt.overview, help: ClipboardCard.descriptionText)
                     .toggleStyle(.checkbox).controlSize(.mini)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认")
                     Button { model.toggleIME() } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "keyboard").font(.cc(.control))

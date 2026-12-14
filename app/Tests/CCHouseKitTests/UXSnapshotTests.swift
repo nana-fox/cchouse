@@ -1218,6 +1218,8 @@ final class UXSnapshotTests: XCTestCase {
         let preferences = try source("UI/PreferencesSheet.swift")
         XCTAssertFalse(preferences.contains("扩展"), "偏好设置 stays free of extension management")
         XCTAssertFalse(preferences.contains("Extensions"))
+        XCTAssertFalse(preferences.contains("剪贴板"), "偏好设置 stays free of a global clipboard switch")
+        XCTAssertFalse(preferences.contains("clipboardSync"))
         let sheet = try source("UI/ExtensionsSheet.swift")
         XCTAssertFalse(sheet.contains("从文件安装"), "no install-from-file")
         XCTAssertFalse(sheet.contains("NSOpenPanel"))
@@ -1889,6 +1891,37 @@ final class UXSnapshotTests: XCTestCase {
         pendingRuntime.refreshRestoreMarkers()
         XCTAssertTrue(pendingRuntime.restorePending)
         try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
+
+        // Issue #350: legacy global opt-out migration incomplete keeps the Overview clipboard switch disabled with reason.
+        let legacyRoot = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchux-clip-\(UUID().uuidString.prefix(8))")
+        let legacyPaths = CCHPaths(root: legacyRoot)
+        let legacyStore = AccountStore(paths: legacyPaths)
+        try legacyStore.prepareDirectories()
+        try legacyStore.writeState(GlobalState(clipboardSync: false))
+        try legacyStore.save(fixed)
+        try FileManager.default.createDirectory(at: legacyPaths.accountDir(try XCTUnwrap(AccountID("broken"))),
+                                                withIntermediateDirectories: true)
+        let legacyModel = try AppModel(paths: legacyPaths, secrets: nil)
+        defer { dispose(legacyModel, legacyRoot) }
+        let legacyRuntime = try XCTUnwrap(legacyModel.runtime(fixed.id))
+        XCTAssertTrue(legacyRuntime.legacyClipboardDisabled)
+        XCTAssertFalse(legacyRuntime.clipboardSyncEnabled)
+        XCTAssertFalse(legacyRuntime.overview.isEnabled(.clipboardSync))
+        XCTAssertEqual(legacyRuntime.overview.disabledReason(.clipboardSync), OverviewSpec.legacyClipboardMigrationReason)
+        for dark in [false, true] {
+            try shot("overview-clipboard-migration" + (dark ? "-dark" : ""),
+                     OverviewView(rt: legacyRuntime), model: legacyModel, canvas: wide, dark: dark)
+        }
+    }
+
+    /// Issue #350: Overview and Browser clipboard sync toggles bind to the same per-account source of truth.
+    func testSourceLintOverviewAndBrowserShareClipboardSyncBinding() throws {
+        let tabs = try source("UI/Tabs.swift")
+        let binding = "Binding(get: { rt.clipboardSyncEnabled }, set: { rt.setClipboardSync($0) })"
+        XCTAssertEqual(tabs.components(separatedBy: binding).count - 1, 2,
+                       "Overview ClipboardCard and BrowserView must bind to the exact same per-account clipboard state")
+        XCTAssertTrue(tabs.contains(".gated(.clipboardSync, by: spec"), "Overview ClipboardCard uses OverviewSpec gate")
+        XCTAssertTrue(tabs.contains(".gated(.clipboardSync, by: rt.overview"), "BrowserView uses OverviewSpec gate")
     }
 
     @MainActor func testDesktopOAuthRespectsModalCLIAndAccountOperationGates() throws {
