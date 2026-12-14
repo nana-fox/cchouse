@@ -384,6 +384,13 @@ public struct AppUpdateDownloadFailure: Equatable, Sendable {
     }
 }
 
+/// Kind of Sparkle update check reported to `updater(_:mayPerform:)`.
+public enum AppUpdateCheckKind: Equatable, Sendable {
+    case manual
+    case background
+    case informational
+}
+
 /// Pure state tracker for Sparkle download/abort failure callbacks, testable without linking Sparkle.
 public struct AppUpdateFailureTracker: Equatable, Sendable {
     public private(set) var lastFailure: AppUpdateDownloadFailure?
@@ -391,6 +398,17 @@ public struct AppUpdateFailureTracker: Equatable, Sendable {
 
     public init(lastFailure: AppUpdateDownloadFailure? = nil) {
         self.lastFailure = lastFailure
+    }
+
+    /// Clears stale failure state right before a manual or scheduled background update check begins.
+    @discardableResult
+    public mutating func willPerformUpdateCheck(_ kind: AppUpdateCheckKind) -> Bool {
+        switch kind {
+        case .manual, .background:
+            return beginCheckOrClear()
+        case .informational:
+            return false
+        }
     }
 
     @discardableResult

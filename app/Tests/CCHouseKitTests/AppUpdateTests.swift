@@ -953,9 +953,11 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertFalse(confirmSection.contains("DispatchQueue.main.async"),
                        "shutdown confirmation must use RunLoop.main.perform / beginSheetModal, never DispatchQueue.main.async")
 
-        // Issue #397: SparkleUpdater must log download/abort failures without showing a second NSAlert.
+        // Issue #397: SparkleUpdater must log download/abort failures without showing a second NSAlert,
+        // and clear stale failure state when background or manual update checks begin.
         XCTAssertTrue(adapterSource.contains("failedToDownloadUpdate"))
         XCTAssertTrue(adapterSource.contains("didAbortWithError"))
+        XCTAssertTrue(adapterSource.contains("mayPerform"))
         XCTAssertTrue(adapterSource.contains(#"Logger(subsystem: "com.cchouse.app", category: "Updater")"#))
         XCTAssertFalse(adapterSource.contains("NSAlert"),
                        "SparkleUpdater must not pop a second NSAlert on download failure")
@@ -1073,6 +1075,21 @@ final class AppUpdateTests: XCTestCase {
         // 6. User cancellation does not record a failure.
         let cancelResult = tracker.recordAbort(error: URLError(.cancelled), at: t0.addingTimeInterval(4))
         XCTAssertFalse(cancelResult.changed)
+        XCTAssertNil(tracker.lastFailure)
+
+        // 7. Scheduled background update check clears stale download failure when it begins.
+        _ = tracker.recordDownloadFailure(version: "0.1.33", error: cf9816, at: t0.addingTimeInterval(5))
+        XCTAssertNotNil(tracker.lastFailure)
+        XCTAssertFalse(tracker.willPerformUpdateCheck(.informational))
+        XCTAssertNotNil(tracker.lastFailure)
+        XCTAssertTrue(tracker.willPerformUpdateCheck(.background))
+        XCTAssertNil(tracker.lastFailure)
+        XCTAssertFalse(tracker.willPerformUpdateCheck(.background))
+
+        // 8. Manual update check also clears stale download failure when it begins.
+        _ = tracker.recordDownloadFailure(version: "0.1.33", error: URLError(.timedOut), at: t0.addingTimeInterval(6))
+        XCTAssertNotNil(tracker.lastFailure)
+        XCTAssertTrue(tracker.willPerformUpdateCheck(.manual))
         XCTAssertNil(tracker.lastFailure)
     }
 

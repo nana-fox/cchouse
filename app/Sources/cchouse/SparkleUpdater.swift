@@ -143,6 +143,19 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
 
     // MARK: SPUUpdaterDelegate
 
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        let kind: AppUpdateCheckKind
+        switch updateCheck {
+        case .updates: kind = .manual
+        case .updatesInBackground: kind = .background
+        case .updateInformation: kind = .informational
+        @unknown default: kind = .background
+        }
+        if failureTracker.willPerformUpdateCheck(kind) {
+            publishStateChange()
+        }
+    }
+
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         if failureTracker.clearOnSuccess() { publishStateChange() }
     }

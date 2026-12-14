@@ -506,6 +506,86 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: part2), archive2.prefix(bp2))
     }
 
+    func testOfficialDownloadFallback200DropPreservesPartialBytesAndAllowsLaterResume() async throws {
+        let paths = try self.paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = self.store(paths, downloadRetryDelays: [.zero, .zero])
+        let envelope = try signed(payload(archive, serial: 1))
+        let breakpoint = archive.count / 2
+        let sha256 = Self.digest(archive)
+        let partial = paths.pluginPartDir.appendingPathComponent("\(sha256).part")
+        try FileManager.default.createDirectory(at: paths.pluginPartDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileOps.writeAtomically(archive.prefix(breakpoint), to: partial, mode: 0o600)
+
+        let lock = NSLock()
+        var attemptCount = 0
+        var ranges: [String?] = []
+        var observedSizeAfter200Drop = -1
+
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope) }
+            let range = request.value(forHTTPHeaderField: "Range")
+            let attempt = lock.withLock { () -> Int in
+                attemptCount += 1
+                ranges.append(range)
+                return attemptCount
+            }
+            if attempt == 1 {
+                // Server ignores Range, falls back to 200 OK full response, sends fewer bytes than breakpoint, and drops.
+                XCTAssertEqual(range, "bytes=\(breakpoint)-")
+                return .init(status: 200,
+                             headers: [
+                                 "Content-Type": "application/octet-stream",
+                                 "Content-Length": "\(archive.count)",
+                             ],
+                             body: archive.prefix(max(1, breakpoint / 4)),
+                             error: URLError(.networkConnectionLost),
+                             waitBeforeError: {
+                                 Thread.sleep(forTimeInterval: 0.03)
+                             })
+            }
+            // Before serving attempt 2, original .part file must still hold all `breakpoint` bytes untouched.
+            let currentBytes = (try? Data(contentsOf: partial)) ?? Data()
+            lock.withLock { observedSizeAfter200Drop = currentBytes.count }
+            XCTAssertEqual(currentBytes, archive.prefix(breakpoint))
+            XCTAssertEqual(range, "bytes=\(breakpoint)-")
+            return .init(status: 206,
+                         headers: ["Content-Range": "bytes \(breakpoint)-\(archive.count - 1)/\(archive.count)"],
+                         body: archive.suffix(from: breakpoint))
+        }
+
+        let index = try await store.fetchOfficialIndex()
+        let item = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        XCTAssertEqual(item.sha256, sha256)
+        XCTAssertEqual(attemptCount, 2)
+        XCTAssertEqual(observedSizeAfter200Drop, breakpoint)
+        XCTAssertEqual(ranges, ["bytes=\(breakpoint)-", "bytes=\(breakpoint)-"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginPartDir.path).isEmpty)
+
+        // Also verify a complete 200 OK fallback atomically replaces the partial file and publishes cleanly.
+        let paths2 = try self.paths()
+        let (_, archive2) = try makeArchive(in: paths2)
+        let store2 = self.store(paths2, downloadRetryDelays: [.zero])
+        let envelope2 = try signed(payload(archive2, serial: 1))
+        let sha2 = Self.digest(archive2)
+        let partial2 = paths2.pluginPartDir.appendingPathComponent("\(sha2).part")
+        try FileManager.default.createDirectory(at: paths2.pluginPartDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileOps.writeAtomically(Data(repeating: 0xAA, count: archive2.count / 2), to: partial2, mode: 0o600)
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            if request.url == PluginIndex.officialURL { return .init(body: envelope2) }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=\(archive2.count / 2)-")
+            return .init(status: 200, body: archive2)
+        }
+        let index2 = try await store2.fetchOfficialIndex()
+        let item2 = try await store2.installOfficial(id: Self.pluginID, from: index2, appVersion: "1.0.0")
+        XCTAssertEqual(item2.sha256, sha2)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths2.pluginPartDir.path).isEmpty)
+    }
+
     @MainActor
     func testOfficialUpdatePreservesAccountIntentAndCredential() async throws {
         let paths = try paths()
