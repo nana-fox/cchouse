@@ -54,9 +54,13 @@ enum Radius {
 enum Palette {
     static let ink = Color(nsColor: .labelColor)
     static let ink2 = Color(nsColor: .secondaryLabelColor)
-    static let ink3 = Color.dynamic(light: 0x646D7A, dark: 0x9AA3B2)
+    static let ink3 = Color.dynamic(light: 0x8A94A3, dark: 0x858E9E)
+    /// Dedicated placeholder ink (strictly softer than `ink3` in both appearances; explicit dynamic sRGB
+    /// because SwiftUI `TextField`/`SecureField` prompts ignore catalog `NSColor.placeholderTextColor`).
+    static let placeholder = Color.dynamic(light: 0x949DAA, dark: 0x768092)
     static let hairline = Color.dynamic(light: 0x0F172A, lightAlpha: 0.08, dark: 0xFFFFFF, darkAlpha: 0.09)
     static let hairline2 = Color.dynamic(light: 0x0F172A, lightAlpha: 0.13, dark: 0xFFFFFF, darkAlpha: 0.15)
+    static let controlOffBorder = Color.dynamic(light: 0x0F172A, lightAlpha: 0.22, dark: 0xFFFFFF, darkAlpha: 0.0)
     static let planBadge = Color.dynamic(light: 0x0F172A, lightAlpha: 0.06, dark: 0xFFFFFF, darkAlpha: 0.10)
     static let segmentedTrack = Color.dynamic(light: 0x0F172A, lightAlpha: 0.055, dark: 0xFFFFFF, darkAlpha: 0.08)
     static let accent = Color.accentColor
@@ -75,6 +79,8 @@ enum Palette {
     static let canvas = Color.dynamic(light: 0xF7F7F8, dark: 0x141518)
     static let cardSurface = Color.dynamic(light: 0xFFFFFF, dark: 0x24262B)
     static let controlSurface = Color.dynamic(light: 0x0F172A, lightAlpha: 0.045, dark: 0xFFFFFF, darkAlpha: 0.07)
+    static let controlDisabledBg = Color.dynamic(light: 0x0F172A, lightAlpha: 0.06, dark: 0xFFFFFF, darkAlpha: 0.08)
+    static let controlDisabledInk = Color.dynamic(light: 0x646D7A, dark: 0x9CA4B2)
     static let pillSurface = Color.dynamic(light: 0xF1F5F9, dark: 0xFFFFFF, darkAlpha: 0.07)
     static let sidebar = Color(red: 236 / 255, green: 241 / 255, blue: 249 / 255).opacity(0.68)
     static let toastSurface = Color(hex: 0x18181B).opacity(0.9)
@@ -213,16 +219,26 @@ private struct CCButtonBody: View {
         let bg: Color
         let fg: Color
         let shadowColor: Color
+        let border: Color
 
-        switch kind {
-        case .normal:
-            bg = pressed || activeHover ? Palette.controlSurface : Palette.cardSurface
-            fg = Palette.ink
+        if !isEnabled {
+            bg = Palette.controlDisabledBg
+            fg = Palette.controlDisabledInk
             shadowColor = .clear
-        case .primary:
-            bg = pressed ? Palette.accent.opacity(0.82) : (activeHover ? Palette.accentHover : Palette.accent)
-            fg = .white
-            shadowColor = Palette.accent.opacity(isEnabled ? 0.22 : 0)
+            border = Palette.hairline2
+        } else {
+            switch kind {
+            case .normal:
+                bg = pressed || activeHover ? Palette.controlSurface : Palette.cardSurface
+                fg = Palette.ink
+                shadowColor = .clear
+                border = Palette.hairline2
+            case .primary:
+                bg = pressed ? Palette.accent.opacity(0.82) : (activeHover ? Palette.accentHover : Palette.accent)
+                fg = .white
+                shadowColor = Palette.accent.opacity(0.22)
+                border = Color.white.opacity(0.14)
+            }
         }
 
         let label = configuration.label
@@ -241,7 +257,7 @@ private struct CCButtonBody: View {
                             .fill(bg)
                             .shadow(color: shadowColor, radius: 1.5, x: 0, y: 0.5)
                     )
-                    .hairlineBorder(Capsule(), kind == .normal ? Palette.hairline2 : Color.white.opacity(0.14))
+                    .hairlineBorder(Capsule(), border)
                     .contentShape(Capsule())
             } else {
                 label
@@ -252,12 +268,11 @@ private struct CCButtonBody: View {
                             .shadow(color: shadowColor, radius: 1.5, x: 0, y: 0.5)
                     )
                     .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous),
-                                    kind == .normal ? Palette.hairline2 : Color.white.opacity(0.10))
+                                    isEnabled && kind == .primary ? Color.white.opacity(0.10) : border)
                     .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             }
         }
         .scaleEffect(pressed ? 0.98 : 1)
-        .opacity(isEnabled ? 1.0 : 0.42)
         .onHover { hovered = $0 }
         .animation(.easeOut(duration: 0.12), value: hovered)
     }
@@ -425,6 +440,7 @@ extension ButtonStyle where Self == CCButtonStyle {
 /// Uses `.menuStyle(.button)` + `.buttonStyle(.cc)` so the entire capsule shares exact hover/press chrome,
 /// full-capsule hit testing, and a genuine native `NSMenu`.
 struct CCActionMenu<Content: View>: View {
+    @Environment(\.isEnabled) private var isEnabled
     let title: String
     var accessibilityLabel: String?
     let content: Content
@@ -443,7 +459,7 @@ struct CCActionMenu<Content: View>: View {
                 Text(title)
                 Image(systemName: "chevron.down")
                     .font(.cc(.inline, weight: .semibold))
-                    .foregroundStyle(Palette.ink2)
+                    .foregroundStyle(isEnabled ? Palette.ink2 : Palette.controlDisabledInk)
             }
         }
         .menuStyle(.button)
@@ -515,6 +531,24 @@ extension View {
     /// The shared 0.5pt border (docs/ux/README.md §5): use instead of `.overlay(shape.strokeBorder(...))`.
     func hairlineBorder<S: InsettableShape>(_ shape: S, _ color: Color = Palette.hairline, width: CGFloat = 0.5) -> some View {
         overlay(HairlineRing(shape: shape, width: width).fill(color, style: FillStyle(eoFill: true)).allowsHitTesting(false))
+    }
+
+    /// Adds a subtle capsule hairline around an OFF native small switch in Light Mode so it stays distinct on white cards.
+    func lightSwitchOutline(isOn: Bool) -> some View {
+        modifier(LightSwitchOutlineModifier(isOn: isOn))
+    }
+}
+
+private struct LightSwitchOutlineModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var isOn: Bool
+
+    func body(content: Content) -> some View {
+        if colorScheme == .light && !isOn {
+            content.hairlineBorder(Capsule(), Palette.controlOffBorder, width: 0.75)
+        } else {
+            content
+        }
     }
 }
 

@@ -57,6 +57,7 @@ struct OnboardingGuide: View {
                                     .foregroundStyle(Palette.accent)
                             }
                             .frame(width: 28, height: 28)
+                            .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(bullet.title)
@@ -169,6 +170,7 @@ struct GuideSheet: View {
                     Text(OnboardingSpec.fullDocsTitle)
                     Image(systemName: "arrow.up.right")
                         .font(.cc(.inline, weight: .semibold))
+                        .accessibilityHidden(true)
                 }
             }
             .buttonStyle(.ccLink)

@@ -300,15 +300,36 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return alert
     }
 
+    nonisolated static func shouldPresentDataRootRefusalModal(environment: [String: String]) -> Bool {
+        !isBackgroundAutomation(environment: environment)
+    }
+
     private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
         _ = handleDataRootRefusal(paths, error, allowArchive: false)
     }
 
-    private func handleDataRootRefusal(_ paths: CCHPaths, _ error: Error, allowArchive: Bool) -> URL? {
+    @discardableResult
+    func handleDataRootRefusal(
+        _ paths: CCHPaths,
+        _ error: Error,
+        allowArchive: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        presentAlert: ((NSAlert) -> NSApplication.ModalResponse)? = nil,
+        terminate: ((Int32) -> Void)? = nil
+    ) -> URL? {
         NSLog("cchouse: refusing data root \(paths.root.path): \(error)")
+        fflush(stderr)
+        guard Self.shouldPresentDataRootRefusalModal(environment: environment) else {
+            if let terminate {
+                terminate(1)
+            } else {
+                exit(1)
+            }
+            return nil
+        }
         activateUnlessBackground()
         let built = Self.makeDataRootRefusalAlert(paths: paths, error: error, allowArchive: allowArchive)
-        let response = built.alert.runModal()
+        let response = presentAlert?(built.alert) ?? built.alert.runModal()
         switch Self.dataRootRefusalAction(response: response, archivableVersion: built.archivableVersion) {
         case .archiveAndContinue(let version):
             do {
@@ -318,19 +339,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             } catch {
                 NSLog("cchouse: failed to archive legacy data root \(paths.root.path): \(error)")
                 let failure = Self.makeArchiveFailureAlert(paths: paths, error: error)
-                if failure.runModal() == .alertSecondButtonReturn {
+                let failureResponse = presentAlert?(failure) ?? failure.runModal()
+                if failureResponse == .alertSecondButtonReturn {
                     NSWorkspace.shared.activateFileViewerSelecting([paths.root])
                 }
-                NSApp.terminate(nil)
+                if let terminate { terminate(1) } else { NSApp.terminate(nil) }
                 return nil
             }
         case .revealInFinder:
             // Nothing is read or written here: revealing the folder only lets the user back it up / move it.
             NSWorkspace.shared.activateFileViewerSelecting([paths.root])
-            NSApp.terminate(nil)
+            if let terminate { terminate(0) } else { NSApp.terminate(nil) }
             return nil
         case .quit:
-            NSApp.terminate(nil)
+            if let terminate { terminate(0) } else { NSApp.terminate(nil) }
             return nil
         }
     }
@@ -565,7 +587,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     // MARK: main menu
 
-    private func buildMainMenu() -> NSMenu {
+    func buildMainMenu() -> NSMenu {
         let main = NSMenu()
 
         let appItem = NSMenuItem()
@@ -577,6 +599,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         app.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏 cchouse", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = app.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
         app.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = app
@@ -622,7 +647,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         let winItem = NSMenuItem()
         let win = NSMenu(title: "窗口")
+        win.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         win.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        win.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        win.addItem(.separator())
         win.addItem(withTitle: "cchouse 主窗口", action: #selector(showMain), keyEquivalent: "0").target = self
         winItem.submenu = win
         main.addItem(winItem)
@@ -724,7 +752,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         if item.action == #selector(preferences) || item.action == #selector(extensions)
             || item.action == #selector(openGuide)
-            || item.action == #selector(exportDiagnostics) {
+            || item.action == #selector(exportDiagnostics)
+            || item.action == #selector(openAccount(_:)) {
             return model?.canPresentGlobalSheet == true
         }
         if item.action == #selector(selectTab(_:)) {
@@ -761,6 +790,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             item.target = self
             item.representedObject = tab.rawValue
         }
+        menu.addItem(.separator())
+        let toggleSidebar = menu.addItem(withTitle: "显示/隐藏侧边栏",
+                                         action: #selector(NSSplitViewController.toggleSidebar(_:)),
+                                         keyEquivalent: "s")
+        toggleSidebar.keyEquivalentModifierMask = [.command, .control]
+        menu.addItem(.separator())
+        let fullScreen = menu.addItem(withTitle: "进入全屏",
+                                      action: #selector(NSWindow.toggleFullScreen(_:)),
+                                      keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.command, .control]
     }
 
     private func buildStatusItem() {
@@ -814,7 +853,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     @objc private func openAccount(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let id = AccountID(raw) else { return }
+        guard let model, model.canPresentGlobalSheet,
+              let raw = sender.representedObject as? String, let id = AccountID(raw) else { return }
         showMainWindow()
         model.selectedID = id
         model.setTab(.browser)

@@ -901,7 +901,15 @@ final class AppModel: ObservableObject {
         if byUser { noteUserGesture(rt) }
         // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
         if t == .browser || t == .terminal {
-            if rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) { rt.start() }
+            if rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) {
+                rt.start { [weak self, weak rt] result in
+                    guard let self, let rt, !isQuitting, runtime(rt.id) === rt else { return }
+                    if case .failure(let error) = result,
+                       rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {
+                        showToast("\(error)")
+                    }
+                }
+            }
         }
         if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         if t == .browser, let v = rt.vmView {

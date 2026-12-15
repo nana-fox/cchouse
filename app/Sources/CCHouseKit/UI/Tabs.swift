@@ -796,7 +796,7 @@ struct IMEBar: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            TextField("", text: $text, prompt: Text("输入后回车").foregroundStyle(Palette.ink3))
+            TextField("", text: $text, prompt: Text("输入后回车").foregroundStyle(Palette.placeholder))
                 .textFieldStyle(.plain)
                 .font(.cc(.emphasis))
                 .padding(.horizontal, 10)
