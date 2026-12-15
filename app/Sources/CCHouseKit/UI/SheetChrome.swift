@@ -341,6 +341,7 @@ struct CCGroupDivider: View {
 struct CCSettingsRow<Trailing: View>: View {
     var title: String
     var subtitle: String? = nil
+    var subtitleColor: Color = Palette.ink3
     var mono = false
     @ViewBuilder var trailing: Trailing
 
@@ -349,7 +350,7 @@ struct CCSettingsRow<Trailing: View>: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
                 if let subtitle {
-                    Text(subtitle).font(.cc(.footnote, design: mono ? .monospaced : .default)).foregroundStyle(Palette.ink3)
+                    Text(subtitle).font(.cc(.footnote, design: mono ? .monospaced : .default)).foregroundStyle(subtitleColor)
                 }
             }
             Spacer(minLength: 12)
@@ -424,11 +425,13 @@ struct CCTextField: View {
     var invalid: Bool = false
     /// VoiceOver name; defaults to the enclosing `CCFormField`'s label, then the placeholder.
     var accessibilityLabel: String? = nil
+    /// Focuses the field and selects all prefilled text when the view first appears (e.g. RenameAccountSheet).
+    var selectAllOnAppear: Bool = false
     @FocusState private var isFocused: Bool
     @Environment(\.ccFieldLabel) private var fieldLabel
 
     init(text: Binding<String>, placeholder: String, style: Style = .text, dot: Color? = nil, error: String? = nil,
-         invalid: Bool = false, accessibilityLabel: String? = nil) {
+         invalid: Bool = false, accessibilityLabel: String? = nil, selectAllOnAppear: Bool = false) {
         self._text = text
         self.placeholder = placeholder
         self.style = style
@@ -436,6 +439,7 @@ struct CCTextField: View {
         self.error = error
         self.invalid = invalid
         self.accessibilityLabel = accessibilityLabel
+        self.selectAllOnAppear = selectAllOnAppear
     }
 
     var body: some View {
@@ -469,6 +473,15 @@ struct CCTextField: View {
             if let error {
                 Text(error).font(.cc(.footnote)).foregroundStyle(Palette.red)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear {
+            guard selectAllOnAppear else { return }
+            DispatchQueue.main.async {
+                isFocused = true
+                DispatchQueue.main.async {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                }
             }
         }
     }

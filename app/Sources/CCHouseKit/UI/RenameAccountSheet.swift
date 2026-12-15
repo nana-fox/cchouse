@@ -23,7 +23,7 @@ struct RenameAccountSheet: View {
         )
         CCSheet("重命名账号", closeBindsEscape: !footer.bindsEscape, onClose: close) {
             CCFormField("账号名称") {
-                CCTextField(text: $name, placeholder: "账号名称", error: displayedError)
+                CCTextField(text: $name, placeholder: "账号名称", error: displayedError, selectAllOnAppear: true)
                     .onSubmit { submit() }
             }
             Text("仅修改显示名称，终端命令与账号数据保持不变。")

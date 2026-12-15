@@ -13,6 +13,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     @Published private(set) var notice: ExtensionsSheetNotice?
     private unowned let model: AppModel
     private var loadTask: Task<Void, Never>?
+    private var downloadTask: Task<Void, Never>?
     private var selection: DesktopArtifactStore.Selection?
     private var download: UUID?
     private var reloadAfterDownload = false
@@ -240,11 +241,14 @@ final class DesktopExtensionsCatalog: ObservableObject {
         download = token
         notice = nil
         progress = .init(receivedBytes: 0, totalBytes: targetSelection.downloadBytes)
-        Task { [weak self] in
+        downloadTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                download = nil
-                progress = nil
+                if self.download == token {
+                    self.download = nil
+                    self.downloadTask = nil
+                    self.progress = nil
+                }
                 if reloadAfterDownload {
                     reloadAfterDownload = false
                     load()
@@ -257,7 +261,10 @@ final class DesktopExtensionsCatalog: ObservableObject {
                         self.progress = progress
                     }
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard self.download == token else { return }
                 switch error as? DesktopAppError {
                 case .authorizationChanged:
                     load()
@@ -269,6 +276,17 @@ final class DesktopExtensionsCatalog: ObservableObject {
                     notice = .failure("安装失败：\(DesktopAppUX.actionError(error))")
                 }
             }
+        }
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
+        downloadTask = nil
+        download = nil
+        progress = nil
+        if reloadAfterDownload {
+            reloadAfterDownload = false
+            load()
         }
     }
 

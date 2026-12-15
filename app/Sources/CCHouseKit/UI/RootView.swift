@@ -80,10 +80,12 @@ struct SidebarView: View {
 
     var body: some View {
         List(selection: $model.selectedID) {
-            Section("账号") {
-                ForEach(model.runtimes) { rt in
-                    SidebarRow(rt: rt)
-                        .tag(rt.id)
+            if !model.runtimes.isEmpty {
+                Section("账号") {
+                    ForEach(model.runtimes) { rt in
+                        SidebarRow(rt: rt)
+                            .tag(rt.id)
+                    }
                 }
             }
         }
@@ -138,16 +140,82 @@ struct SidebarRow: View {
         .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
         .contextMenu {
             let powerRefusal = rt.powerControl.toggleRefusal
-            let renameItem = model.moreMenuSpec(for: rt).item(for: .rename)
-            Button(PowerControlSpec.title(rt.vmState)) { model.powerToggle(rt) }
-                .disabled(powerRefusal != nil)
-            if let powerRefusal { Text(powerRefusal) }
-            Button(renameItem?.title ?? MoreMenuSpec.Action.rename.title) {
-                model.performMoreMenuAction(.rename, for: rt)
+            let spec = model.moreMenuSpec(for: rt)
+            let headerStatus = Self.headerStatus(in: spec)
+            let entries = Self.contextMenuEntries(from: spec)
+            Button {
+                model.powerToggle(rt)
+            } label: {
+                Text(PowerControlSpec.title(rt.vmState))
+                if let powerRefusal, powerRefusal != headerStatus {
+                    Text(powerRefusal)
+                }
             }
-            .disabled(!model.canPresentGlobalSheet || renameItem?.isEnabled != true)
-            if let renameRefusal = renameItem?.disabledReason { Text(renameRefusal) }
-            if model.showsDefaultControls, !model.isDefault(rt) { Button("设为命令行默认账号") { model.setDefault(rt) } }
+            .disabled(!Self.powerMenuEnabled(powerRefusal: powerRefusal, canPresentGlobalSheet: model.canPresentGlobalSheet))
+            Divider()
+            ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                switch entry {
+                case .status(let text):
+                    Text(text)
+                case .separator:
+                    Divider()
+                case .item(let item):
+                    Button(role: item.danger ? .destructive : nil) {
+                        model.performMoreMenuAction(item.action, for: rt)
+                    } label: {
+                        Text(item.title)
+                        if let subtitle = MoreMenu.menuSubtitle(for: item, headerStatus: headerStatus) {
+                            Text(subtitle)
+                        }
+                    }
+                    .disabled(!Self.contextMenuItemEnabled(item, canPresentGlobalSheet: model.canPresentGlobalSheet))
+                }
+            }
+        }
+    }
+
+    static func headerStatus(in spec: MoreMenuSpec) -> String? {
+        for entry in spec.entries {
+            if case .status(let text) = entry { return text }
+        }
+        return nil
+    }
+
+    static func contextMenuEntries(from spec: MoreMenuSpec) -> [MoreMenuSpec.Entry] {
+        let excluded: Set<MoreMenuSpec.Action> = [.extensions, .preferences]
+        var result: [MoreMenuSpec.Entry] = []
+        var pendingSeparator = false
+        for entry in spec.entries {
+            switch entry {
+            case .status(let text):
+                result.append(.status(text))
+            case .separator:
+                if result.contains(where: { if case .item = $0 { return true }; return false }) {
+                    pendingSeparator = true
+                }
+            case .item(let item):
+                guard !excluded.contains(item.action) else { continue }
+                if pendingSeparator {
+                    result.append(.separator)
+                    pendingSeparator = false
+                }
+                result.append(.item(item))
+            }
+        }
+        return result
+    }
+
+    static func powerMenuEnabled(powerRefusal: String?, canPresentGlobalSheet: Bool) -> Bool {
+        canPresentGlobalSheet && powerRefusal == nil
+    }
+
+    static func contextMenuItemEnabled(_ item: MoreMenuSpec.Item, canPresentGlobalSheet: Bool) -> Bool {
+        guard item.isEnabled else { return false }
+        switch item.action {
+        case .copyCommand, .setDefault:
+            return true
+        case .rename, .restart, .exportBackup, .reset, .delete, .extensions, .preferences:
+            return canPresentGlobalSheet
         }
     }
 
@@ -520,7 +588,10 @@ struct DisconnectBanner: View {
                     .help(refusal ?? "重启账号")
             } else {
                 HStack(spacing: 7) {
-                    Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc).fixedSize()
+                    Button("更换") { model.sheet = .replaceNode(rt) }
+                        .buttonStyle(.cc)
+                        .fixedSize()
+                        .gated(.network, by: rt.overview)
                     Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary).fixedSize()
                 }
                 .fixedSize()
@@ -614,21 +685,42 @@ struct ToastView: View {
         if let t = model.toast {
             HStack(spacing: 10) {
                 Text(t.message)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let undo = t.undo {
-                    Button("撤销") { undo(); }
+                    Button("撤销") { undo() }
                         .buttonStyle(.plain)
                         .padding(.horizontal, 9).padding(.vertical, 2)
                         .background(Capsule().fill(Color.white.opacity(0.18)))
+                        .fixedSize()
                 }
             }
             .font(.cc(.footnote, weight: .medium))
             .foregroundStyle(.white)
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(Capsule().fill(Palette.toastSurface))
+            .frame(maxWidth: 460)
+            .background(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).fill(Palette.toastSurface))
             .padding(.top, 12)
             .transition(.move(edge: .top).combined(with: .opacity))
+            .onHover { hovering in
+                model.setToastHovered(hovering)
+            }
+            .onAppear { Self.announce(t.message) }
+            .onChange(of: t.id) { _, _ in Self.announce(t.message) }
             .id(t.id)
         }
+    }
+
+    static func announce(_ message: String) {
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
     }
 }
 

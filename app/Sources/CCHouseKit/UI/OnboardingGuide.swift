@@ -25,6 +25,20 @@ struct OnboardingGuide: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                selection = selection.stepping(by: -1)
+            }
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                selection = selection.stepping(by: 1)
+            }
+            return .handled
+        }
     }
 
     @ViewBuilder
@@ -174,6 +188,7 @@ struct GuideSheet: View {
                 }
             }
             .buttonStyle(.ccLink)
+            .padding(.leading, -5)
             .help("在浏览器中打开完整说明")
 
             Spacer()

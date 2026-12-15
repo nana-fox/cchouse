@@ -114,12 +114,16 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
             self.connecting = false
             switch r {
             case .failure(let e):
-                self.view.feed(text: "\r\n\u{1b}[31m无法连接终端服务：\(e.localizedDescription)\u{1b}[0m\r\n")
+                self.view.feed(text: Self.connectionFailureText(e.localizedDescription))
             case .success(let conn):
                 guard runtime.lifecycleRefusal == nil, runtime.vm === vm else { conn.close(); return }
                 self.adopt(fd: conn.fileDescriptor, owner: conn, release: { conn.close() }, cwd: cwd)
             }
         }
+    }
+
+    nonisolated static func connectionFailureText(_ message: String) -> String {
+        "\r\n\u{1b}[31m无法连接终端服务：\(message)\u{1b}[0m\r\n\u{1b}[2m[按回车重新连接]\u{1b}[0m\r\n"
     }
 
     /// A project directory that is gone or not mounted opens the share root instead. Internal for tests.

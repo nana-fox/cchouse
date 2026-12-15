@@ -62,7 +62,7 @@ extension AccountRuntime {
     }
 }
 
-private extension View {
+extension View {
     /// A 概览 control: while the account refuses changes it is disabled and its help says why.
     func gated(_ control: OverviewSpec.Control, by spec: OverviewSpec, help: String = "") -> some View {
         disabled(!spec.isEnabled(control)).help(spec.disabledReason(control) ?? help)
@@ -76,9 +76,9 @@ struct ClaudeCodeBanner: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: icon).font(.cc(.control, weight: .semibold)).foregroundStyle(failed ? Palette.red : Palette.accent)
+            Image(systemName: icon).font(.cc(.control, weight: .semibold)).foregroundStyle(failed ? Palette.dangerText : Palette.accent)
             VStack(alignment: .leading, spacing: 6) {
-                Text(text).font(.cc(.footnote)).foregroundStyle(failed ? Palette.red : Palette.ink2)
+                Text(text).font(.cc(.footnote)).foregroundStyle(failed ? Palette.dangerText : Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(failedDetail ?? "")
                 if case .working(_, _, let fraction?) = cache.state { WizardProgressBar(value: fraction) }
@@ -91,8 +91,8 @@ struct ClaudeCodeBanner: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(Palette.infoBg))
-        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), Palette.infoBorder)
+        .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(failed ? Palette.dangerBg : Palette.infoBg))
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), failed ? Palette.dangerBorder : Palette.infoBorder)
     }
 
     private var failed: Bool { if case .failed = cache.state { return true }; return false }
@@ -245,6 +245,8 @@ struct PlanBadge: View {
         Text(plan).font(.cc(.caption, weight: .semibold)).foregroundStyle(Palette.ink2)
             .padding(.horizontal, 8).frame(height: 20)
             .background(Capsule().fill(Palette.planBadge))
+            .fixedSize()
+            .layoutPriority(1)
     }
 }
 
@@ -284,6 +286,21 @@ struct QuotaBar: View {
             .frame(height: 4)
         }
         .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.accessibilityLabel(name: name, pct: pct, reset: reset))
+    }
+
+    static func accessibilityLabel(name: String, pct: Double?, reset: String?) -> String {
+        var parts = [name]
+        if let pct {
+            parts.append("已用 \(Int(pct.rounded()))%")
+        } else {
+            parts.append("暂无数据")
+        }
+        if let label = Fmt.resetLabel(reset), !label.isEmpty {
+            parts.append(label)
+        }
+        return parts.joined(separator: "，")
     }
 
     private var color: SwiftUI.Color {
@@ -549,7 +566,46 @@ struct FolderRow: View {
     @State private var copyHover = false
     @State private var delHover = false
 
-    private var guestPath: String { FolderPolicy.guestDisplay(model.projectGuestPath(folder, in: rt)) }
+    struct UnavailableBadge: Equatable {
+        let label: String
+        let detail: String?
+        let isError: Bool
+    }
+
+    static func guestDisplayPath(rawGuestPath: String, samePath: Bool, isPreviewSamePath: Bool = false) -> String {
+        if samePath && !isPreviewSamePath {
+            return FolderPolicy.normalize(rawGuestPath)
+        }
+        return FolderPolicy.guestDisplay(rawGuestPath)
+    }
+
+    static func unavailableBadge(for state: AccountRuntime.FolderUnavailable?) -> UnavailableBadge? {
+        guard let state else { return nil }
+        switch state {
+        case .missing:
+            return .init(label: state.label, detail: state.detail, isError: false)
+        case .needsReauthorization(let issue):
+            return .init(label: state.label, detail: issue, isError: true)
+        case .samePathPending(let issue):
+            return .init(label: state.label, detail: issue ?? "同路径尚未就绪", isError: false)
+        case .notMounted:
+            return .init(label: state.label, detail: state.detail, isError: false)
+        }
+    }
+
+    private var isPreviewSamePath: Bool {
+        #if DEBUG
+        return model.previewGuestSamePath(folder) != nil
+        #else
+        return false
+        #endif
+    }
+
+    private var guestPath: String {
+        Self.guestDisplayPath(rawGuestPath: model.projectGuestPath(folder, in: rt),
+                              samePath: rt.config.samePath,
+                              isPreviewSamePath: isPreviewSamePath)
+    }
 
     private var hostDisplayPath: String {
         #if DEBUG
@@ -561,6 +617,8 @@ struct FolderRow: View {
     }
 
     var body: some View {
+        let unavailable = rt.folderUnavailable(folder)
+        let badge = Self.unavailableBadge(for: unavailable)
         HStack(spacing: 10) {
             HStack(spacing: 9) {
                 FolderIcon()
@@ -580,15 +638,12 @@ struct FolderRow: View {
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous).fill(Palette.pillSurface))
                     .hairlineBorder(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
-                switch rt.folderUnavailable(folder) {
-                case .missing?:
-                    Text("已不存在").font(.cc(.caption)).foregroundStyle(Palette.amber).fixedSize()
-                case .needsReauthorization(let issue)?:
-                    Text("需重新授权").font(.cc(.caption)).foregroundStyle(Palette.red).help(issue).fixedSize()
-                case .samePathPending(let issue?)?:
-                    Text("同路径未就绪").font(.cc(.caption)).foregroundStyle(Palette.amber).help(issue).fixedSize()
-                default:
-                    EmptyView()
+                if let badge {
+                    Text(badge.label)
+                        .font(.cc(.caption))
+                        .foregroundStyle(badge.isError ? Palette.red : Palette.amber)
+                        .help(badge.detail ?? "")
+                        .fixedSize()
                 }
             }
             Spacer(minLength: 0)
@@ -611,6 +666,108 @@ struct FolderRow: View {
             .fill(hover ? Palette.controlSurface : .clear))
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.12), value: hover)
+        .contextMenu {
+            Button("在访达中显示") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: folder.hostPath)])
+            }
+            .disabled(unavailable == .missing)
+            Button("复制路径") {
+                if CCCopyLink.copyText(guestPath) { model.showToast("已复制 \(guestPath)") }
+            }
+            .disabled(!rt.overview.isEnabled(.copyPath))
+            if case .needsReauthorization? = unavailable {
+                Button("重新授权…") { reauthorizeFolder() }
+                    .disabled(!rt.overview.isEnabled(.addFolder) || !model.canPresentGlobalSheet)
+            } else if unavailable == .missing {
+                Button("重新授权…") { reauthorizeFolder() }
+                    .disabled(!rt.overview.isEnabled(.addFolder) || !model.canPresentGlobalSheet)
+            }
+            Divider()
+            Button("移除", role: .destructive) {
+                model.removeFolder(folder, from: rt)
+            }
+            .disabled(!rt.overview.isEnabled(.removeFolder))
+        }
+    }
+
+    enum ReauthorizeDecision: Equatable {
+        case replace([AccountConfig.SharedFolder], updated: AccountConfig.SharedFolder)
+        case alreadyInList
+        case folderRemoved
+        case needsSensitiveConfirmation(FolderPolicy.Warning)
+        case blocked(String)
+    }
+
+    static func planReauthorization(
+        existing folder: AccountConfig.SharedFolder,
+        picked snap: FolderSnapshot,
+        in folders: [AccountConfig.SharedFolder],
+        shareRoot: String,
+        samePath: Bool,
+        dataRoot: String,
+        home: String = NSHomeDirectory()
+    ) -> ReauthorizeDecision {
+        guard folders.contains(where: { $0.id == folder.id }) else { return .folderRemoved }
+        let others = folders.filter { $0.id != folder.id }
+        if others.contains(where: { FolderPolicy.normalize($0.hostPath) == snap.realPath }) {
+            return .alreadyInList
+        }
+        if samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: others) {
+            return .blocked(issue.description)
+        }
+        let sameOriginalPath = snap.realPath == FolderPolicy.normalize(folder.hostPath)
+        let preservedSensitiveAck: Bool
+        if let warning = FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot) {
+            if warning.isBlocking { return .blocked(warning.message) }
+            guard sameOriginalPath && folder.sensitiveAck else {
+                return .needsSensitiveConfirmation(warning)
+            }
+            preservedSensitiveAck = true
+        } else {
+            preservedSensitiveAck = false
+        }
+        let updated = FolderPolicy.makeFolder(snap, existing: others, readOnly: folder.readOnly,
+                                              sensitiveAck: preservedSensitiveAck,
+                                              alias: folder.shareName, root: shareRoot)
+        let replaced = folders.map { $0.id == folder.id ? updated : $0 }
+        return .replace(replaced, updated: updated)
+    }
+
+    private func reauthorizeFolder() {
+        guard model.canPresentGlobalSheet, rt.overview.isEnabled(.addFolder) else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "重新授权"
+        panel.message = AppModel.folderChooserAccessMessage
+        let parent = URL(fileURLWithPath: folder.hostPath).deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: parent.path) {
+            panel.directoryURL = parent
+        }
+        PanelPresenter.present(panel, over: AppDelegate.shared?.window) { response in
+            guard response == .OK, let url = panel.url, model.runtime(rt.id) === rt else { return }
+            do {
+                let snap = try FolderPolicy.inspect(url.path)
+                switch Self.planReauthorization(existing: folder, picked: snap, in: rt.config.sharedFolders,
+                                                shareRoot: rt.config.shareRoot, samePath: rt.config.samePath,
+                                                dataRoot: rt.paths.root.path) {
+                case .folderRemoved:
+                    return
+                case .alreadyInList:
+                    model.showToast("已在列表中")
+                case .blocked(let message):
+                    model.dialog = .error(message)
+                case .needsSensitiveConfirmation(let warning):
+                    model.dialog = .error("\(warning.message) 如需改指向该敏感目录，请先移除原条目再重新添加并确认。")
+                case .replace(let replaced, let updated):
+                    try rt.setFolders(replaced)
+                    model.showToast("已重新授权 \(Self.guestDisplayPath(rawGuestPath: model.projectGuestPath(updated, in: rt), samePath: rt.config.samePath))")
+                }
+            } catch {
+                model.dialog = .error(UserErrorFormatter.message(error))
+            }
+        }
     }
 
     private func actionButton(_ symbol: String, hovered: Binding<Bool>, hoverColor: SwiftUI.Color, hoverFill: Double,
@@ -746,7 +903,7 @@ struct BrowserView: View {
     var body: some View {
         GuestSurfaceOverlay(rt: rt, showsInteractiveChrome: rt.vmState == .running) {
             if rt.vmState == .stopped {
-                Image(systemName: "power.circle")
+                Image(systemName: "globe")
                     .font(.cc(.hero, weight: .light))
                     .foregroundStyle(Palette.ink3)
                     .accessibilityHidden(true)
@@ -855,9 +1012,46 @@ enum ClaudeLoginGuide {
     static let firstRun = "首次运行 Claude Code 时，在终端按回车接受默认主题，再选择已有的 Claude 订阅账号登录，等待内置浏览器自动打开即可。"
 }
 
+@MainActor
+final class TerminalFontPreference: ObservableObject {
+    static let shared = TerminalFontPreference()
+    static let defaultSize: CGFloat = CCType.body.size
+    static let range: ClosedRange<CGFloat> = 10...24
+    private static let defaultsKey = "cchouse.terminal.fontSize"
+
+    private let defaults: UserDefaults
+    @Published private(set) var size: CGFloat
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let stored = defaults.double(forKey: Self.defaultsKey)
+        if stored > 0 {
+            self.size = Self.clamp(CGFloat(stored))
+        } else {
+            self.size = Self.defaultSize
+        }
+    }
+
+    func zoomIn() { update(size + 1) }
+    func zoomOut() { update(size - 1) }
+    func reset() { update(Self.defaultSize) }
+
+    private func update(_ next: CGFloat) {
+        let clamped = Self.clamp(next)
+        guard clamped != size else { return }
+        size = clamped
+        defaults.set(Double(clamped), forKey: Self.defaultsKey)
+    }
+
+    private static func clamp(_ value: CGFloat) -> CGFloat {
+        min(max(value.rounded(), range.lowerBound), range.upperBound)
+    }
+}
+
 struct TerminalTabView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    @ObservedObject private var fontPref = TerminalFontPreference.shared
     @Environment(\.colorScheme) private var colorScheme
 
     /// 偏好设置「终端配色」 resolved against the window's appearance; recomputed when either changes.
@@ -892,26 +1086,121 @@ struct TerminalTabView: View {
             HStack(spacing: 12) {
                 TerminalDirectoryMenu(rt: rt, terminal: rt.terminal, chrome: chrome)
                 Spacer()
-                if rt.externalSessions > 0 {
-                    Text("+\(rt.externalSessions) 外部会话")
-                        .font(.cc(.caption))
-                        .foregroundStyle(chrome.ink2)
-                }
+                TerminalToolbarStatus(terminal: rt.terminal, externalSessions: rt.externalSessions, chrome: chrome)
             }
             .padding(.horizontal, 18)
             .frame(height: 38)
             .background(chrome.toolbar)
             .overlay(alignment: .bottom) { Rectangle().fill(chrome.overlay.opacity(0.07)).frame(height: 0.5) }
             .environment(\.colorScheme, chrome.colorScheme)
-            TerminalRepresentable(session: rt.terminal, palette: chrome.palette)
+            TerminalRepresentable(session: rt.terminal, palette: chrome.palette, fontSize: fontPref.size)
                 .padding(.horizontal, 18).padding(.vertical, 14)
                 .background(chrome.canvas)
+                .background(TerminalZoomKeyMonitor(
+                    enabled: { [weak model] in model?.sheet == nil && model?.dialog == nil },
+                    onZoomIn: { fontPref.zoomIn() },
+                    onZoomOut: { fontPref.zoomOut() },
+                    onReset: { fontPref.reset() }
+                ))
         }
         .onAppear {
             if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         }
         .onChange(of: rt.vmState) { _, s in
             if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
+        }
+    }
+}
+
+private struct TerminalToolbarStatus: View {
+    @ObservedObject var terminal: TerminalSession
+    let externalSessions: Int
+    let chrome: TerminalChrome
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if terminal.connecting {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在连接终端…")
+                        .font(.cc(.caption))
+                        .foregroundStyle(chrome.ink2)
+                }
+            }
+            if externalSessions > 0 {
+                Text("+\(externalSessions) 外部会话")
+                    .font(.cc(.caption))
+                    .foregroundStyle(chrome.ink2)
+            }
+        }
+    }
+}
+
+/// Captures ⌘+ / ⌘- / ⌘0 while the built-in terminal is mounted in the key window (without colliding with
+/// 窗口 → cchouse 主窗口 ⌘0 when the terminal is not active).
+private struct TerminalZoomKeyMonitor: NSViewRepresentable {
+    let enabled: () -> Bool
+    let onZoomIn: () -> Void
+    let onZoomOut: () -> Void
+    let onReset: () -> Void
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ view: MonitorView, context: Context) {
+        update(view)
+    }
+
+    private func update(_ view: MonitorView) {
+        view.enabled = enabled
+        view.onZoomIn = onZoomIn
+        view.onZoomOut = onZoomOut
+        view.onReset = onReset
+    }
+
+    final class MonitorView: NSView {
+        var enabled: () -> Bool = { false }
+        var onZoomIn: () -> Void = {}
+        var onZoomOut: () -> Void = {}
+        var onReset: () -> Void = {}
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let win = self.window, win.isKeyWindow, self.enabled() else { return event }
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                guard flags.contains(.command), !flags.contains(.option), !flags.contains(.control) else { return event }
+                switch event.charactersIgnoringModifiers {
+                case "=", "+":
+                    self.onZoomIn()
+                    return nil
+                case "-", "_":
+                    self.onZoomOut()
+                    return nil
+                case "0":
+                    self.onReset()
+                    return nil
+                default:
+                    return event
+                }
+            }
+        }
+
+        private func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
         }
     }
 }
@@ -987,7 +1276,7 @@ private struct TerminalDirectoryMenu: View {
                 }
             }
             .padding(5)
-            .frame(minWidth: 200)
+            .frame(minWidth: 200, maxWidth: 360)
             .environment(\.colorScheme, chrome.colorScheme)
             .presentationBackground(chrome.toolbar)
         }
@@ -1045,6 +1334,7 @@ private struct TerminalDirRow: View {
 struct TerminalRepresentable: NSViewRepresentable {
     let session: TerminalSession
     let palette: TerminalPalette
+    var fontSize: CGFloat = TerminalFontPreference.defaultSize
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -1055,8 +1345,8 @@ struct TerminalRepresentable: NSViewRepresentable {
     func updateNSView(_ container: NSView, context: Context) {
         session.apply(palette) // no-op unless 外观 or 终端配色 changed
         let v = session.view
-        if v.font.pointSize != CCType.body.size {
-            v.font = NSFont.monospacedSystemFont(ofSize: CCType.body.size, weight: .regular)
+        if v.font.pointSize != fontSize {
+            v.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         }
         guard v.superview !== container else { return }
         v.removeFromSuperview()
