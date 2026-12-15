@@ -91,6 +91,7 @@ final class AccountPlugins {
         consecutiveReconcileFailures += 1
         guard consecutiveReconcileFailures < maxConsecutiveFailures else {
             reconcileExhausted = true
+            runtime?.objectWillChange.send()
             return nil
         }
         let factor = 1 << min(consecutiveReconcileFailures - 1, 6)
@@ -202,6 +203,7 @@ final class AccountPlugins {
               config.plugins[id]?.enabled == true, supportsGuest != false else { return .unavailable }
         if portFailures.contains(id) { return .portInUse }
         if credentials[id] == nil || artifactFailures.contains(id) || snapshot?.results[id]?.state == .failed { return .failed }
+        if snapshot == nil && reconcileExhausted { return .unavailable }
         guard runtime.guest.isConnected, runtime.netConnected, snapshot != nil else { return .starting }
         guard let session = readySession else { return .unavailable }
         guard admittedItems.contains(id), let service = session.results[id], service.state != .starting else { return .starting }
@@ -214,6 +216,10 @@ final class AccountPlugins {
         guard let generation else { proxy.setNetwork(nil); return }
         let proxy = self.proxy
         gate.publish(ifCurrent: generation) { proxy.setNetwork(generation) }
+        if reconcileExhausted {
+            resetReconcileBackoff()
+            queueReconcile()
+        }
     }
 
     func disconnected() {
@@ -248,6 +254,13 @@ final class AccountPlugins {
     }
 
     func receive(_ event: GuestProtocol.Event) {
+        if reconcileExhausted, case .pluginForward = event {
+            resetReconcileBackoff()
+            queueReconcile()
+        } else if reconcileExhausted, case .pluginState = event {
+            resetReconcileBackoff()
+            queueReconcile()
+        }
         guard let current = snapshot else { return }
         switch event {
         case .pluginForward(let boot, let ready) where boot == current.bootID:
@@ -268,7 +281,7 @@ final class AccountPlugins {
     }
 
     private func queueReconcile(after delay: Duration = .zero) {
-        guard reconcileTask == nil, canStart, peer?.supportsSync == true,
+        guard reconcileTask == nil, !reconcileExhausted, canStart, peer?.supportsSync == true,
               !eligible.isEmpty || sent > 0 || startupBanned else { return }
         let revision = commands.current
         reconcileTask = Task { [weak self] in
@@ -483,7 +496,7 @@ final class AccountPlugins {
                 (phase, toggleAllowed) = (runtime.pluginStoreUnavailable ? .storeUnavailable : .restartRequired, true)
             } else if peer == nil || supportsGuest == nil { (phase, toggleAllowed) = (.starting, true) }
             else if supportsGuest == false { (phase, toggleAllowed) = (.unsupported, false) }
-            else if snapshot == nil { (phase, toggleAllowed) = (.starting, true) }
+            else if snapshot == nil { (phase, toggleAllowed) = (reconcileExhausted ? .unavailable : .starting, true) }
             else if !runtime.netConnected {
                 (phase, toggleAllowed) = (runtime.pluginNetworkPaused ? .paused : .starting, true)
             } else if portFailures.contains(entry.id) { (phase, toggleAllowed) = (.portInUse, true) }

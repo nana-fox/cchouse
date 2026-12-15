@@ -164,7 +164,7 @@ final class ControlShareUpgradeTests: XCTestCase {
         XCTAssertEqual(resp.error, "模拟真实启动错误")
     }
 
-    /// Opus 5.5 #410 follow-up: CLI `cch stop` must report an error instead of `{"state":"stopped"}`
+    /// Wedged stop error reporting: CLI `cch stop` must report an error instead of `{"state":"stopped"}`
     /// when a VM wedges during stop.
     func testControlStopReportsErrorWhenVMStopWedges() async throws {
         let (model, rt, socket) = try makeModel(network: .offline)
@@ -225,7 +225,13 @@ final class ControlShareUpgradeTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(mounts, 1, "deterministic mount() == nil must stop retrying until next remount()")
         XCTAssertEqual(begins, 1)
+        XCTAssertTrue(fence.hasPermanentlyFailedCurrentRevision)
         XCTAssertEqual(fence.failedRevision, fence.revision)
+
+        // retryIfTransientlyFailed() must NOT retry a permanent local mount failure.
+        fence.retryIfTransientlyFailed()
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(mounts, 1, "permanent mount failure must stay paused until remount()")
 
         // A fresh remount() advances revision, clears failure, and succeeds cleanly.
         shouldFailMount = false
@@ -236,22 +242,43 @@ final class ControlShareUpgradeTests: XCTestCase {
         XCTAssertEqual(mounts, 2)
     }
 
-    /// M-05: Transient vsock errors in `ShareFenceCoordinator.reconcile` back off exponentially and stop at the cap.
+    /// M-05: Transient vsock errors in `ShareFenceCoordinator.reconcile` back off exponentially, stop at the cap
+    /// in the background, and self-heal when `retryIfTransientlyFailed()` is triggered after guest recovery.
     func testShareFenceTransientErrorsBackOffAndStopAtCap() async throws {
         var attempts = 0
-        let fence = ShareFenceCoordinator(retryDelay: 5_000_000, maxRetryDelay: 20_000_000, maxTransientRetries: 4, send: { _, _ in
+        var shouldFail = true
+        let fence = ShareFenceCoordinator(retryDelay: 5_000_000, maxRetryDelay: 20_000_000, maxTransientRetries: 4, send: { req, _ in
             attempts += 1
-            throw RuntimeError("transient vsock error")
+            if shouldFail {
+                throw RuntimeError("transient vsock error")
+            }
+            switch req {
+            case .shareFenceBegin(let boot, let tx, let gen):
+                return ["ok": .bool(true), "guestd_boot_id": .string(boot), "tx_id": .string(tx), "generation": .unsigned(gen)]
+            case .shareFenceCommit(let boot, let tx, let gen, _):
+                return ["ok": .bool(true), "guestd_boot_id": .string(boot), "tx_id": .string(tx), "generation": .unsigned(gen)]
+            default:
+                throw RuntimeError("unexpected")
+            }
         }) { _ in [] }
         defer { fence.stopped() }
 
         fence.connected(.init(["guestd_boot_id": .string("boot-2"), "capabilities": .array([.string("share_fence")])]))
         let failed = await fence.wait(timeout: 2) { fence.hasFailedCurrentRevision }
         XCTAssertTrue(failed)
+        XCTAssertTrue(fence.hasTransientlyFailedCurrentRevision)
+        XCTAssertFalse(fence.hasPermanentlyFailedCurrentRevision)
         let afterCap = attempts
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(attempts, 4, "transient retries must stop at maxTransientRetries")
         XCTAssertEqual(attempts, afterCap)
+
+        // Once the guest recovers, a caller-triggered retry self-heals without requiring a VM restart.
+        shouldFail = false
+        fence.retryIfTransientlyFailed()
+        let settled = await fence.wait(timeout: 2) { fence.settledRevision == fence.revision }
+        XCTAssertTrue(settled, "transient failure cap must recover via retryIfTransientlyFailed()")
+        XCTAssertFalse(fence.hasFailedCurrentRevision)
     }
 
     /// M-05: `AccountPlugins.reconcile` must back off exponentially on consecutive failures and stop at its cap.
@@ -305,7 +332,22 @@ final class ControlShareUpgradeTests: XCTestCase {
         XCTAssertTrue(plugins.reconcileExhausted, "AccountPlugins.reconcile must stop after consecutive failure cap")
         XCTAssertEqual(plugins.recordedRetryDelaysForTesting, [.milliseconds(10), .milliseconds(20), .milliseconds(40)])
 
-        // A configuration change resets the failure backoff.
+        // A same-boot ping must not defeat the failure cap.
+        plugins.receivePing([
+            "guestd_boot_id": .string(boot),
+            "capabilities": .array([.string("plugin_host")]),
+            "plugin_sync_generation": .unsigned(1),
+            "plugin_sweep_state": .string("clean"),
+        ])
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(plugins.reconcileExhausted)
+        XCTAssertEqual(plugins.recordedRetryDelaysForTesting.count, 3)
+
+        // A network recovery event resets the failure backoff and allows reconciliation to resume.
+        plugins.networkChanged(generation: gate.current)
+        XCTAssertFalse(plugins.reconcileExhausted)
+
+        // A configuration change also resets the failure backoff.
         plugins.configurationChanged()
         XCTAssertFalse(plugins.reconcileExhausted)
     }
@@ -372,5 +414,21 @@ final class ControlShareUpgradeTests: XCTestCase {
             return parsed
         }.value
         XCTAssertEqual(timeoutResp.code, "busy")
+
+        // Verify the CLI attachV2 timeout retains headroom above server upgrade + boot budgets.
+        let cliMainURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../cli/Sources/cch/main.swift")
+            .standardizedFileURL
+        let cliSource = try String(contentsOf: cliMainURL, encoding: .utf8)
+        let regex = try NSRegularExpression(pattern: #"attachV2\(account, session\), timeout: session\.isVersionProbe \? 5 : (\d+)"#)
+        let match = try XCTUnwrap(regex.firstMatch(in: cliSource, range: NSRange(cliSource.startIndex..., in: cliSource)))
+        let timeoutRange = try XCTUnwrap(Range(match.range(at: 1), in: cliSource))
+        let cliAttachTimeout = try XCTUnwrap(TimeInterval(cliSource[timeoutRange]))
+        XCTAssertGreaterThanOrEqual(
+            cliAttachTimeout,
+            ControlServer.upgradeHandshakeMaxWait + ControlServer.defaultHandshakeTimeout + 10,
+            "CLI attachV2 timeout must exceed server upgrade ceiling + normal handshake window + slack"
+        )
     }
 }

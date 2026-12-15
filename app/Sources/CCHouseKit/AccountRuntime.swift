@@ -293,6 +293,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// and stays unmounted even if its Mac path comes back mid-run.
     @Published private(set) var mountedShares: Set<String>?
     private var unconfirmedBirths: [String: [ShareBirth: FolderIdentity]] = [:]
+    private(set) var lastShareMountError: String?
     private var lastGuestdBootID: String?
     private var pingEpoch = UUID()
     var onExternalSessionsRevoked: (() -> Void)?
@@ -1717,6 +1718,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         desktopMaintenance = false
         onExternalSessionsRevoked?()
         shareFence.stopped()
+        lastShareMountError = nil
         lastGuestdBootID = nil
         pingEpoch = UUID()
         let stoppedVM = readyVM
@@ -2678,6 +2680,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Runs on the same actor as the fence, between begin acknowledgement and commit.
     private func shareSnapshot(replace: Bool) -> [GuestProtocol.ExpectedShare]? {
+        lastShareMountError = nil
         guard vmState == .running, let dev = vm?.directorySharingDevices.lazy.compactMap({ $0 as? VZVirtioFileSystemDevice })
             .first(where: { $0.tag == VMFactory.shareTag }) else { return nil }
         if replace {
@@ -2697,7 +2700,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             if !pinsStillShareable {
                 dev.share = VZMultipleDirectoryShare(directories: [:])
                 folderPins = [:]
-                lastError = "共享文件夹在挂载过程中反复被替换或移动，已暂停全部文件夹共享，请检查后重新授权。"
+                let message = "共享文件夹在挂载过程中反复被替换或移动，已暂停全部文件夹共享，请检查后重新授权。"
+                lastShareMountError = message
+                lastError = message
                 if transferShare != nil { return nil }
             }
         }
@@ -2707,7 +2712,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         if shareFence.peer?.supportsFence != true { return [] }
         guard let expected = Self.expectedShares(for: folderPins, replaced: replace) else {
-            lastError = "当前共享目录所在文件系统不支持安全共享校验（缺少文件创建时间），请改用 APFS 本地目录。"
+            let message = "当前共享目录所在文件系统不支持安全共享校验（缺少文件创建时间），请改用 APFS 本地目录。"
+            lastShareMountError = message
+            lastError = message
             return nil
         }
         return expected

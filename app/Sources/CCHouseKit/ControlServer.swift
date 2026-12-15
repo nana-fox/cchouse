@@ -329,7 +329,7 @@ final class ControlServer {
             }
         case .stop:
             let accepted = rt.stop {
-                if rt.stopWedged || rt.vmState != .stopped {
+                if rt.stopWedged {
                     self.finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? rt.lastError ?? "账号环境未能停止，请重启 cchouse",
                                                           code: "stop_failed"))
                 } else {
@@ -666,13 +666,16 @@ final class ControlServer {
                     finish(fd, Self.cwdUnavailable); return
                 }
             }
+            fence.retryIfTransientlyFailed()
             let settled = await fence.wait(timeout: 11) {
                 fence.committed != nil || fence.peer?.supportsFence == false || fence.hasFailedCurrentRevision
             }
             guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
             if fence.peer?.supportsFence == false { finish(fd, Self.handshakeError(.unsupported)); return }
             if fence.hasFailedCurrentRevision {
-                finish(fd, ControlResponse.error(rt.lastError ?? fence.failureReason ?? "共享目录挂载失败", code: "cwd_unavailable"))
+                let reason = (fence.hasPermanentlyFailedCurrentRevision ? rt.lastShareMountError : nil)
+                    ?? fence.failureReason ?? "共享目录同步失败"
+                finish(fd, ControlResponse.error(reason, code: "cwd_unavailable"))
                 return
             }
             guard settled, let snapshot = fence.committed else { finish(fd, Self.sessionRefusal); return }
