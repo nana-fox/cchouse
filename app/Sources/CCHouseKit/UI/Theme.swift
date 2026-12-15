@@ -421,6 +421,39 @@ extension ButtonStyle where Self == CCButtonStyle {
     static var ccPrimary: CCButtonStyle { CCButtonStyle(kind: .primary) }
 }
 
+/// Secondary action menu harmonized with `.cc` buttons (26pt capsule on macOS 26+, continuous rounded rect on earlier macOS).
+/// Uses `.menuStyle(.button)` + `.buttonStyle(.cc)` so the entire capsule shares exact hover/press chrome,
+/// full-capsule hit testing, and a genuine native `NSMenu`.
+struct CCActionMenu<Content: View>: View {
+    let title: String
+    var accessibilityLabel: String?
+    let content: Content
+
+    init(_ title: String, accessibilityLabel: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.accessibilityLabel = accessibilityLabel
+        self.content = content()
+    }
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                Image(systemName: "chevron.down")
+                    .font(.cc(.inline, weight: .semibold))
+                    .foregroundStyle(Palette.ink2)
+            }
+        }
+        .menuStyle(.button)
+        .buttonStyle(.cc)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(accessibilityLabel ?? title)
+    }
+}
+
 extension ButtonStyle where Self == CCLinkButtonStyle {
     static var ccLink: CCLinkButtonStyle { CCLinkButtonStyle() }
     /// Neutral gray link for quiet, rarely needed actions (e.g. 移除 beside 更新).

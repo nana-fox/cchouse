@@ -68,6 +68,10 @@ struct PluginArtifactStore: Sendable {
 
     var hasTestProtocol: Bool { https.testProtocol != nil }
 
+    func isExpired(_ index: PluginIndex) -> Bool {
+        now() > index.expiresAt
+    }
+
     func fetchOfficialIndex() async throws -> PluginIndex {
         do {
             let v2 = try await https.index(url: PluginIndex.officialV2URL)

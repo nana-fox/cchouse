@@ -373,7 +373,11 @@ struct ExtensionsSheet: View {
                 .padding(.horizontal, 12).padding(.vertical, 10)
             }
             ForEach(spec.rows, id: \.id) { row in
-                if header || row.id != spec.rows.first?.id { CCGroupDivider() }
+                if row.id != spec.rows.first?.id {
+                    CCGroupDivider(inset: 12 + ExtensionRowMetrics.textLeading)
+                } else if header {
+                    CCGroupDivider()
+                }
                 let artifact = application ? nil : model.store.pluginLibrary?.plugins.first { $0.id == row.id }
                 let iconRef: IndexIconRef? = if application {
                     applicationPreview == nil ? model.store.desktopCatalog.index?.apps.first(where: { $0.id == row.id })?.icon : nil
@@ -407,10 +411,11 @@ private struct ExtensionsSheetRow: View {
     var update: () -> Void
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
             PluginIconView(name: row.name, artifact: artifact,
-                           paths: model.store.paths, size: 24, fallback: fallback, indexIcon: indexIcon)
-            VStack(alignment: .leading, spacing: 2) {
+                           paths: model.store.paths, size: ExtensionRowMetrics.iconSlot,
+                           fallback: fallback, indexIcon: indexIcon)
+            VStack(alignment: .leading, spacing: ExtensionRowMetrics.titleSpacing) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(row.name)
                         .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
@@ -427,7 +432,7 @@ private struct ExtensionsSheetRow: View {
             Spacer(minLength: 8)
             action
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)
     }
 
     @ViewBuilder private var action: some View {
@@ -437,12 +442,10 @@ private struct ExtensionsSheetRow: View {
         case .remove, .resumeRemoval:
             Button(row.actionTitle, action: remove).buttonStyle(.cc)
         case .update:
-            Menu("操作") {
+            CCActionMenu("操作", accessibilityLabel: "\(row.name) 操作") {
                 Button(row.actionTitle, action: update)
                 if let title = row.secondaryActionTitle { Button(title, action: remove) }
             }
-            .fixedSize()
-            .accessibilityLabel("\(row.name) 操作")
         case .unsupported:
             EmptyView()
         case .updateRequired:

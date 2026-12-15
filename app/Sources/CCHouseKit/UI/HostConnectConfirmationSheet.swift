@@ -71,7 +71,7 @@ struct HostConnectConfirmationSheet: View {
             .accessibilityHidden(true)
 
             VStack(spacing: 6) {
-                PluginIconView(name: spec.pluginName, artifact: entry, paths: paths, size: Self.endpointSize)
+                PluginIconView(name: spec.pluginName, artifact: entry, paths: paths, size: Self.endpointSize, fillSlot: true)
                 VStack(spacing: 3) {
                     Text(spec.pluginName)
                         .font(.cc(.footnote, weight: .medium))

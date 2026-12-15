@@ -1376,15 +1376,53 @@ final class AccountUpgradeTests: XCTestCase {
     // MARK: - Issue #388: One-click Claude Desktop orchestration & dead-end elimination
 
     @MainActor
-    func testOneClickDesktopInstallVisibleWithoutLocalCacheAndUpgradesInSingleDesktopBoot() async throws {
+    func testOldDiskAutoUpgradeableAccountIsInstallableInExtensionsSheetThenShowsOneClickInOverview() async throws {
         try await withOverviewRowFixture(downloader: ScriptedDownloader()) { f in
-            // Remove local cached bundle so library is empty while signed index is loaded.
+            let verified = try XCTUnwrap(f.model.store.desktopCatalog.index)
+            f.model.store.desktopCatalog.setIndexForTesting(verified, library: DesktopAppLibrary())
+            XCTAssertTrue(f.runtime.canAutoUpgradeSystem)
+
+            // 1. Empty local cache -> hidden in Overview (installed-only rule).
+            XCTAssertNil(f.model.desktopRow(for: f.runtime))
+
+            // 2. In ExtensionsSheet, selectableDiskIDs falls back to the auto-upgrade target disk ID
+            //    so Claude Desktop is installable (action == .install), never dead-ended as 暂无兼容版本.
+            let applications = f.model.extensionsCatalog.applications
+            XCTAssertTrue(applications.selectableDiskIDs.contains(f.targetDiskID))
+            applications.apply(index: verified, hostVersion: "0.1.29")
+            guard case .loaded(let items) = applications.listing else {
+                return XCTFail("Expected loaded desktop app listing")
+            }
+            XCTAssertEqual(items.count, 1)
+            XCTAssertNil(items.first?.block, "Auto-upgradeable old-disk account must be able to install from ExtensionsSheet")
+            XCTAssertEqual(applications.visibleSpec?.rows.first?.action, .install)
+
+            // 3. Once cached locally, Overview surfaces the 1-click 安装并打开 row.
+            var cachedLibrary = DesktopAppLibrary()
+            cachedLibrary.entries = [.init(app: verified.apps[0])]
+            f.model.store.desktopCatalog.setIndexForTesting(verified, library: cachedLibrary)
+            let row = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
+            XCTAssertEqual(row.spec.open, .firstInstall)
+            XCTAssertEqual(row.spec.text, DesktopAppUX.upgradeInstallStopped)
+        }
+    }
+
+    @MainActor
+    func testOverviewHidesUncachedDesktopAppAndOneClickUpgradeWorksWhenCached() async throws {
+        try await withOverviewRowFixture(downloader: ScriptedDownloader()) { f in
+            // Remove local cached bundle so library is empty while signed index is loaded:
+            // Overview must NOT show an uninstalled/uncached desktop app solely because listed != nil.
             let verified = try XCTUnwrap(f.model.store.desktopCatalog.index)
             f.model.store.desktopCatalog.setIndexForTesting(verified, library: DesktopAppLibrary())
             XCTAssertTrue(f.model.store.desktopCatalog.library?.entries.isEmpty == true)
-
-            // Running old 3GB/2CPU account still gets actionable one-click install row directly in Overview.
             self.simulateRunning(f.runtime, cpus: 2, memoryMiB: 3072)
+            XCTAssertNil(f.model.desktopRow(for: f.runtime),
+                         "Uncached & uninstalled desktop app must stay hidden in Overview even when index is loaded")
+
+            // Once cached locally, running old 3GB/2CPU account gets actionable one-click install row in Overview.
+            var cachedLibrary = DesktopAppLibrary()
+            cachedLibrary.entries = [.init(app: verified.apps[0])]
+            f.model.store.desktopCatalog.setIndexForTesting(verified, library: cachedLibrary)
             let row = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
             XCTAssertEqual(row.spec.open, .firstInstall)
             XCTAssertEqual(row.spec.text, DesktopAppUX.upgradeInstallRunning)

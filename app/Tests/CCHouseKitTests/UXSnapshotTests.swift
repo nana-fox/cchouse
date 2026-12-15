@@ -1232,6 +1232,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(sheet.contains("role: .destructive"), "移除 confirms with a native destructive alert")
         XCTAssertTrue(sheet.contains("Button(\"完成\")") && sheet.contains(".keyboardShortcut(.defaultAction)"))
         let card = try source("UI/ExtensionsCard.swift")
+        XCTAssertTrue(card.contains("ExtensionsCardSpec.manageTitle"), "Overview card header exposes a quiet 管理… link")
+        XCTAssertTrue(card.contains("ExtensionRowMetrics"), "Overview card uses shared ExtensionRowMetrics")
+        XCTAssertFalse(card.contains("wrapWidth"), "480pt wrap jump is removed")
         XCTAssertTrue(card.contains("BackupPassphraseClipboard.copy(address"), "the address is copied through the private-marker path")
         XCTAssertTrue(card.contains("rt.plugins.copyToken(for: entry)"), "the token is copied through the private-marker path")
         XCTAssertFalse(card.contains("Text(address)") || card.contains("tokenMask"), "the row never displays connection values")
@@ -2939,7 +2942,7 @@ final class UXSnapshotTests: XCTestCase {
                      }
                      .frame(width: 640).padding(16).background(Palette.canvas),
                      model: model, dark: dark)
-            // A 480pt card has less than 480pt of content after its horizontal insets.
+            // Narrow 480pt card verifies the fixed two-line row layout stays balanced without wrapping jumps.
             try shot("extensions-card-narrow" + (dark ? "-dark" : ""),
                      ExtensionsCard(rt: rt, preview: Self.activationCard).fixedSize(horizontal: false, vertical: true)
                          .frame(width: 480).padding(16).background(Palette.canvas),
