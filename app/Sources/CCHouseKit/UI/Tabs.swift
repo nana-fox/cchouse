@@ -677,10 +677,10 @@ struct FolderRow: View {
             .disabled(!rt.overview.isEnabled(.copyPath))
             if case .needsReauthorization? = unavailable {
                 Button("重新授权…") { reauthorizeFolder() }
-                    .disabled(!rt.overview.isEnabled(.addFolder))
+                    .disabled(!rt.overview.isEnabled(.addFolder) || !model.canPresentGlobalSheet)
             } else if unavailable == .missing {
                 Button("重新授权…") { reauthorizeFolder() }
-                    .disabled(!rt.overview.isEnabled(.addFolder))
+                    .disabled(!rt.overview.isEnabled(.addFolder) || !model.canPresentGlobalSheet)
             }
             Divider()
             Button("移除", role: .destructive) {
@@ -690,7 +690,51 @@ struct FolderRow: View {
         }
     }
 
+    enum ReauthorizeDecision: Equatable {
+        case replace([AccountConfig.SharedFolder], updated: AccountConfig.SharedFolder)
+        case alreadyInList
+        case folderRemoved
+        case needsSensitiveConfirmation(FolderPolicy.Warning)
+        case blocked(String)
+    }
+
+    static func planReauthorization(
+        existing folder: AccountConfig.SharedFolder,
+        picked snap: FolderSnapshot,
+        in folders: [AccountConfig.SharedFolder],
+        shareRoot: String,
+        samePath: Bool,
+        dataRoot: String,
+        home: String = NSHomeDirectory()
+    ) -> ReauthorizeDecision {
+        guard folders.contains(where: { $0.id == folder.id }) else { return .folderRemoved }
+        let others = folders.filter { $0.id != folder.id }
+        if others.contains(where: { FolderPolicy.normalize($0.hostPath) == snap.realPath }) {
+            return .alreadyInList
+        }
+        if samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: others) {
+            return .blocked(issue.description)
+        }
+        let sameOriginalPath = snap.realPath == FolderPolicy.normalize(folder.hostPath)
+        let preservedSensitiveAck: Bool
+        if let warning = FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot) {
+            if warning.isBlocking { return .blocked(warning.message) }
+            guard sameOriginalPath && folder.sensitiveAck else {
+                return .needsSensitiveConfirmation(warning)
+            }
+            preservedSensitiveAck = true
+        } else {
+            preservedSensitiveAck = false
+        }
+        let updated = FolderPolicy.makeFolder(snap, existing: others, readOnly: folder.readOnly,
+                                              sensitiveAck: preservedSensitiveAck,
+                                              alias: folder.shareName, root: shareRoot)
+        let replaced = folders.map { $0.id == folder.id ? updated : $0 }
+        return .replace(replaced, updated: updated)
+    }
+
     private func reauthorizeFolder() {
+        guard model.canPresentGlobalSheet, rt.overview.isEnabled(.addFolder) else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -702,22 +746,26 @@ struct FolderRow: View {
             panel.directoryURL = parent
         }
         PanelPresenter.present(panel, over: AppDelegate.shared?.window) { response in
-            guard response == .OK, let url = panel.url else { return }
+            guard response == .OK, let url = panel.url, model.runtime(rt.id) === rt else { return }
             do {
                 let snap = try FolderPolicy.inspect(url.path)
-                if let warning = FolderPolicy.warning(for: snap, dataRoot: rt.paths.root.path), warning.isBlocking {
-                    model.dialog = .error(warning.message)
+                switch Self.planReauthorization(existing: folder, picked: snap, in: rt.config.sharedFolders,
+                                                shareRoot: rt.config.shareRoot, samePath: rt.config.samePath,
+                                                dataRoot: rt.paths.root.path) {
+                case .folderRemoved:
                     return
+                case .alreadyInList:
+                    model.showToast("已在列表中")
+                case .blocked(let message):
+                    model.dialog = .error(message)
+                case .needsSensitiveConfirmation(let warning):
+                    model.dialog = .error("\(warning.message) 如需改指向该敏感目录，请先移除原条目再重新添加并确认。")
+                case .replace(let replaced, let updated):
+                    try rt.setFolders(replaced)
+                    model.showToast("已重新授权 \(Self.guestDisplayPath(rawGuestPath: model.projectGuestPath(updated, in: rt), samePath: rt.config.samePath))")
                 }
-                let others = rt.config.sharedFolders.filter { $0.id != folder.id }
-                let updated = FolderPolicy.makeFolder(snap, existing: others, readOnly: folder.readOnly,
-                                                      sensitiveAck: folder.sensitiveAck,
-                                                      alias: folder.shareName, root: rt.config.shareRoot)
-                let replaced = rt.config.sharedFolders.map { $0.id == folder.id ? updated : $0 }
-                try rt.setFolders(replaced)
-                model.showToast("已重新授权 \(Self.guestDisplayPath(rawGuestPath: model.projectGuestPath(updated, in: rt), samePath: rt.config.samePath))")
             } catch {
-                model.dialog = .error(AccountErrorPresentation.message(error))
+                model.dialog = .error(UserErrorFormatter.message(error))
             }
         }
     }

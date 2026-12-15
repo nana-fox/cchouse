@@ -126,13 +126,93 @@ final class Issue421UIPolishA11yTests: XCTestCase {
         XCTAssertNil(apps.progress)
         XCTAssertNil(apps.notice)
 
-        // ExtensionsCatalog must expose cancelDownload(_:) for service extensions.
+        // ExtensionsCatalog must expose cancelDownload(_:) and isolate cancel-and-restart tokens so a stale
+        // unwinding task cannot wipe a restarted download's progress state.
+        let staleToken = model.extensionsCatalog.beginTrackedDownload(id: "example", updating: false, initialProgress: "0.0 / 5.0 MB")
         model.extensionsCatalog.cancelDownload("example")
         XCTAssertTrue(model.extensionsCatalog.installing.isEmpty)
-        XCTAssertTrue(model.extensionsCatalog.updating.isEmpty)
+        let freshToken = model.extensionsCatalog.beginTrackedDownload(id: "example", updating: false, initialProgress: "1.0 / 5.0 MB")
+        XCTAssertFalse(model.extensionsCatalog.finishTrackedDownload(id: "example", token: staleToken),
+                       "Stale cancelled download token must not clear a restarted download")
+        XCTAssertEqual(model.extensionsCatalog.installing["example"], "1.0 / 5.0 MB")
+        XCTAssertTrue(model.extensionsCatalog.finishTrackedDownload(id: "example", token: freshToken))
+        XCTAssertTrue(model.extensionsCatalog.installing.isEmpty)
 
         let extSource = try source("CCHouseKit/UI/ExtensionsSheet.swift")
         XCTAssertTrue(extSource.contains("暂无可用扩展"), "ExtensionsSheet must show empty state text when loaded with 0 rows")
+    }
+
+    func testFolderRowPlanReauthorizationGuardsRemovedDuplicateAndSensitiveConsent() throws {
+        let base = try makeTempDir("cch421-reauth")
+        let fakeHome = base.appendingPathComponent("home", isDirectory: true)
+        let dataRoot = base.appendingPathComponent("data", isDirectory: true)
+        let projA = fakeHome.appendingPathComponent("projA", isDirectory: true)
+        let projB = fakeHome.appendingPathComponent("projB", isDirectory: true)
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        let awsDir = fakeHome.appendingPathComponent(".aws", isDirectory: true)
+        for dir in [fakeHome, dataRoot, projA, projB, sshDir, awsDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let snapA = try FolderPolicy.inspect(projA.path)
+        let snapB = try FolderPolicy.inspect(projB.path)
+        let snapSSH = try FolderPolicy.inspect(sshDir.path)
+        let snapAWS = try FolderPolicy.inspect(awsDir.path)
+
+        let existingA = AccountConfig.SharedFolder(id: "proj-a", hostPath: snapA.realPath,
+                                                   guestMount: "\(FolderPolicy.guestShareRoot)/projA",
+                                                   identity: snapA.identity, sensitiveAck: false)
+        let existingB = AccountConfig.SharedFolder(id: "proj-b", hostPath: snapB.realPath,
+                                                   guestMount: "\(FolderPolicy.guestShareRoot)/projB",
+                                                   identity: snapB.identity, sensitiveAck: false)
+        let existingAWS = AccountConfig.SharedFolder(id: "proj-aws", hostPath: snapAWS.realPath,
+                                                     guestMount: "\(FolderPolicy.guestShareRoot)/aws",
+                                                     identity: snapAWS.identity, sensitiveAck: true)
+
+        // 1. Folder removed while NSOpenPanel was open.
+        XCTAssertEqual(
+            FolderRow.planReauthorization(existing: existingA, picked: snapA, in: [existingB],
+                                          shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                          dataRoot: dataRoot.path, home: fakeHome.path),
+            .folderRemoved
+        )
+
+        // 2. Picking a directory already shared by another entry.
+        XCTAssertEqual(
+            FolderRow.planReauthorization(existing: existingA, picked: snapB, in: [existingA, existingB],
+                                          shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                          dataRoot: dataRoot.path, home: fakeHome.path),
+            .alreadyInList
+        )
+
+        // 3. Picking a DIFFERENT sensitive directory must NOT carry over previous sensitiveAck.
+        XCTAssertEqual(
+            FolderRow.planReauthorization(existing: existingAWS, picked: snapSSH, in: [existingAWS],
+                                          shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                          dataRoot: dataRoot.path, home: fakeHome.path),
+            .needsSensitiveConfirmation(.sensitive("~/.ssh"))
+        )
+
+        // 4. Reauthorizing the SAME sensitive directory preserves prior sensitiveAck.
+        let sameSensitive = FolderRow.planReauthorization(existing: existingAWS, picked: snapAWS, in: [existingAWS],
+                                                          shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                                          dataRoot: dataRoot.path, home: fakeHome.path)
+        if case .replace(let replaced, let updated) = sameSensitive {
+            XCTAssertEqual(replaced.count, 1)
+            XCTAssertTrue(updated.sensitiveAck)
+            XCTAssertEqual(updated.shareName, "aws")
+        } else {
+            XCTFail("Expected .replace for same sensitive path, got \(sameSensitive)")
+        }
+
+        // 5. Reauthorizing a normal directory resets sensitiveAck to false.
+        let normal = FolderRow.planReauthorization(existing: existingAWS, picked: snapA, in: [existingAWS],
+                                                   shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                                   dataRoot: dataRoot.path, home: fakeHome.path)
+        if case .replace(_, let updated) = normal {
+            XCTAssertFalse(updated.sensitiveAck)
+        } else {
+            XCTFail("Expected .replace for normal path, got \(normal)")
+        }
     }
 
     // MARK: 4. Built-in Terminal (M-52)

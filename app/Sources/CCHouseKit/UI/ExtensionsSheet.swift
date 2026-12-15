@@ -31,6 +31,7 @@ final class ExtensionsCatalog: ObservableObject {
     private var index: PluginIndex?
     private var loadTask: Task<Void, Never>?
     private var downloadTasks: [String: Task<Void, Never>] = [:]
+    private var downloadTokens: [String: UUID] = [:]
     /// A list read waits for active downloads: they share the library lock.
     private var reloadAfterDownload = false
     private var downloading: Bool { !installing.isEmpty || !updating.isEmpty }
@@ -100,19 +101,19 @@ final class ExtensionsCatalog: ObservableObject {
         guard case .extensions? = model.sheet, let index, installing[id] == nil,
               let entry = index.plugins.first(where: { $0.id == id }) else { return }
         notice = nil
-        installing[id] = ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size))
+        let token = beginTrackedDownload(id: id, updating: false,
+                                         initialProgress: ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size)))
         let artifacts = self.artifacts
         let appVersion = Self.appVersion
         let meter = meter(for: entry) { [weak self] in
+            guard self?.downloadTokens[id] == token else { return }
             if self?.installing[id] != $0 { self?.installing[id] = $0 }
         }
         downloadTasks[id] = Task { [weak self] in
             var failure: Error?
             do { _ = try await artifacts.installOfficial(id: id, from: index, appVersion: appVersion) } catch { failure = error }
             meter.cancel()
-            guard let self else { return }
-            self.downloadTasks[id] = nil
-            self.installing[id] = nil
+            guard let self, self.finishTrackedDownload(id: id, token: token) else { return }
             if let failure, !(failure is CancellationError) {
                 switch failure as? PluginStoreError {
                 case .indexUpdated?:
@@ -147,43 +148,76 @@ final class ExtensionsCatalog: ObservableObject {
         guard case .extensions? = model.sheet, let index, updating[id] == nil, !removing.contains(id),
               updateVersions[id] != nil, let entry = index.plugins.first(where: { $0.id == id }) else { return }
         notice = nil
-        updating[id] = ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size))
+        let token = beginTrackedDownload(id: id, updating: true,
+                                         initialProgress: ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size)))
         let meter = meter(for: entry) { [weak self] in
+            guard self?.downloadTokens[id] == token else { return }
             if self?.updating[id] != $0 { self?.updating[id] = $0 }
         }
         downloadTasks[id] = Task { [weak self] in
             defer { meter.cancel() }
             guard let self else { return }
+            var failure: Error?
             do {
                 try await self.model.plugins.update(id, from: index, appVersion: Self.appVersion) {
                     meter.cancel()
+                    guard self.downloadTokens[id] == token else { return }
                     let total = Int64(entry.size)
                     self.updating[id] = ExtensionsSheetSpec.progress(received: total, total: total)
                 }
-            } catch is CancellationError {
-                // User cancelled download cleanly.
-            } catch PluginStoreError.indexUpdated {
-                self.notice = .advisory(ExtensionsSheetSpec.indexUpdated)
-                self.reloadAfterDownload = true
-            } catch PluginStoreError.indexExpired {
-                self.notice = .advisory(ExtensionsSheetSpec.indexExpired)
-                self.reloadAfterDownload = true
-            } catch PluginManager.UpdateFailure.accountBusy {
-                self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。账号正在执行其他操作。")
-            } catch PluginManager.UpdateFailure.retainedOldVersion {
-                self.notice = .failure(ExtensionsSheetSpec.updateFailed)
-            } catch PluginManager.UpdateFailure.activeHostInterfaceUnavailable {
-                self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。请先在概览中断开本机 Claude Code 接入。")
             } catch {
-                self.notice = .failure("更新失败：\(Self.installFailure(error))")
+                failure = error
             }
-            self.downloadTasks[id] = nil
-            self.updating[id] = nil
+            guard self.finishTrackedDownload(id: id, token: token) else { return }
+            if let failure {
+                switch failure {
+                case is CancellationError:
+                    break
+                case PluginStoreError.indexUpdated:
+                    self.notice = .advisory(ExtensionsSheetSpec.indexUpdated)
+                    self.reloadAfterDownload = true
+                case PluginStoreError.indexExpired:
+                    self.notice = .advisory(ExtensionsSheetSpec.indexExpired)
+                    self.reloadAfterDownload = true
+                case PluginManager.UpdateFailure.accountBusy:
+                    self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。账号正在执行其他操作。")
+                case PluginManager.UpdateFailure.retainedOldVersion:
+                    self.notice = .failure(ExtensionsSheetSpec.updateFailed)
+                case PluginManager.UpdateFailure.activeHostInterfaceUnavailable:
+                    self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。请先在概览中断开本机 Claude Code 接入。")
+                default:
+                    self.notice = .failure("更新失败：\(Self.installFailure(failure))")
+                }
+            }
             self.downloadFinished()
         }
     }
 
+    @discardableResult
+    func beginTrackedDownload(id: String, updating isUpdating: Bool, initialProgress: String) -> UUID {
+        let token = UUID()
+        downloadTokens[id] = token
+        if isUpdating {
+            updating[id] = initialProgress
+        } else {
+            installing[id] = initialProgress
+        }
+        return token
+    }
+
+    /// Returns true only if `token` is still the active download for `id`; stale cancelled tasks must not
+    /// clear a restarted download's task handle or progress state.
+    func finishTrackedDownload(id: String, token: UUID) -> Bool {
+        guard downloadTokens[id] == token else { return false }
+        downloadTokens[id] = nil
+        downloadTasks[id] = nil
+        installing[id] = nil
+        updating[id] = nil
+        return true
+    }
+
     func cancelDownload(_ id: String) {
+        downloadTokens[id] = nil
         downloadTasks[id]?.cancel()
         downloadTasks[id] = nil
         installing[id] = nil
