@@ -13,10 +13,11 @@ enum ClipboardImageReader {
     }
 
     /// Do not materialize lazy pasteboard items or read file URLs while deciding whether to prompt.
-    static func hasImageOnPasteboard() -> Bool { !imageTypes(in: .general).isEmpty }
+    static func hasImageOnPasteboard(_ pasteboard: NSPasteboard = .general) -> Bool {
+        !imageTypes(in: pasteboard).isEmpty
+    }
 
-    static func readPNG() -> Data? {
-        let pasteboard = NSPasteboard.general
+    static func readPNG(from pasteboard: NSPasteboard = .general) -> Data? {
         var sawImageData = false
         for type in imageTypes(in: pasteboard) {
             guard let bytes = pasteboard.data(forType: type) else { continue }

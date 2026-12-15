@@ -31,8 +31,16 @@ struct AccountUpgrade: Sendable {
         ]
         private let steps = OSAllocatedUnfairLock(initialState: [String]())
 
+        static func parseManagedPathIndex(_ step: String) -> Int? {
+            guard step.hasPrefix("path-") else { return nil }
+            let suffix = step.dropFirst(5)
+            guard !suffix.isEmpty, suffix.first != "0", let idx = Int(suffix),
+                  idx >= 1, idx <= AccountUpgrade.managedUpgradePaths.count else { return nil }
+            return idx
+        }
+
         func record(_ step: String) {
-            guard Self.allowed.contains(step) || step.wholeMatch(of: #/path-([1-9]|[12][0-9]|3[0-6])/#) != nil else { return }
+            guard Self.allowed.contains(step) || Self.parseManagedPathIndex(step) != nil else { return }
             steps.withLock { if $0.count < 96 { $0.append(step) } }
         }
 
@@ -65,6 +73,63 @@ struct AccountUpgrade: Sendable {
                 NSLog("cchouse: upgrade diagnostic log could not be saved")
             }
         }
+    }
+
+    /// Single Swift source of truth for the 1-based managed path list matching
+    /// `guest-image/cchbin/cch-upgrade`'s `(*managed_files(user), *DIRECTORIES, *LINKS)`.
+    /// Verified against `cch-upgrade` by `ArchContractsAndCoverageTests`.
+    static let managedUpgradePaths: [String] = [
+        "/usr/local/bin/cch-chromium",
+        "/usr/local/bin/cch-x-session",
+        "/usr/local/bin/cch-ime-bridge",
+        "/usr/local/bin/cch-desktop-session-probe",
+        "/usr/local/bin/cch-desktop-shutdown",
+        "/usr/local/bin/cch-desktop-package",
+        "/usr/local/bin/cch-desktop-client",
+        "/usr/local/bin/cch-normal-boot",
+        "/etc/systemd/system/cch-desktop-shutdown.service",
+        "/etc/systemd/system/cch-guestd.service",
+        "/etc/systemd/system/getty@tty1.service.d/90-cch-normal.conf",
+        "/etc/systemd/system/ssh.service.d/90-cch-normal.conf",
+        "/etc/systemd/system/cch-ssh-hostkeys.service.d/90-cch-normal.conf",
+        "/etc/systemd/system/cch-desktop-shutdown.service.d/90-cch-normal.conf",
+        "/etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
+        "/etc/systemd/user/app.slice.d/90-cch-desktop.conf",
+        "/etc/systemd/logind.conf.d/zz-cch-desktop.conf",
+        "/usr/local/share/applications/cch-desktop.desktop",
+        "/etc/xdg/mimeapps.list",
+        "/etc/xdg/xdg-desktop-portal/openbox-portals.conf",
+        "/usr/sbin/policy-rc.d",
+        "/home/claude/.config/openbox-mimeapps.list",
+        "/home/claude/.config/openbox/rc.xml",
+        "/home/claude/.config/openbox/autostart",
+        "/home/claude/.bash_profile",
+        "/home/claude/.xinitrc",
+        "/mnt/cchapps",
+        "/mnt/cchappmeta",
+        "/etc/xdg/autostart",
+        "/usr/local/lib/cchouse/desktop-bin",
+        "/usr/local/bin/cch-desktop-browser",
+        "/usr/local/lib/cchouse/desktop-bin/xdg-open",
+    ]
+
+    static func modifiedUpgradePaths(from steps: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for step in steps {
+            if let idx = Log.parseManagedPathIndex(step) {
+                let path = managedUpgradePaths[idx - 1]
+                if seen.insert(path).inserted { result.append(path) }
+            }
+        }
+        if result.isEmpty, steps.contains(where: { $0 == "chromium" || $0 == "chromium-common" }) {
+            result.append("系统软件包（chromium）")
+        }
+        return result
     }
 
     let manifest: RuntimeManifest
