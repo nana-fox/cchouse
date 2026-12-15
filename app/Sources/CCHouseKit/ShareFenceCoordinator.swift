@@ -247,13 +247,13 @@ final class ShareFenceCoordinator {
                         }
                         guard revision == target else { continue }
                         guard outcome.acknowledged else {
-                            throw ReconcileFailure.transient(desired.enabled ? "账号环境未确认同路径挂载" : "未能确认已解除同路径挂载")
+                            throw ReconcileFailure.transient(desired.enabled ? "环境未确认同路径挂载" : "未能确认已解除同路径挂载")
                         }
                         if !desired.enabled {
                             needsBindCleanup = false
                         }
                     } else if desired.enabled {
-                        for spec in specs { errors[spec.shareName] = "当前账号环境不支持「保持相同路径」" }
+                        for spec in specs { errors[spec.shareName] = "当前环境不支持「保持相同路径」" }
                     }
                     committed = Committed(bootID: boot, generation: tx.generation, names: names,
                                           samePathShares: active, samePathErrors: errors)
@@ -330,7 +330,7 @@ final class ShareFenceCoordinator {
         var errors: [String: String] = [:]
         let reply = try? await send(request, 5)
         guard let reply, tx.acknowledged(by: reply), case .array(let entries) = reply["results"] else {
-            for spec in specs { errors[spec.shareName] = "账号环境未确认同路径挂载" }
+            for spec in specs { errors[spec.shareName] = "环境未确认同路径挂载" }
             return (active, errors, false)
         }
         let results = entries.compactMap(GuestProtocol.BindResult.init(wire:))
@@ -338,11 +338,11 @@ final class ShareFenceCoordinator {
         for spec in specs {
             guard let matches = byName[spec.shareName], matches.count == 1, let result = matches.first,
                   result.hostPath.utf8.elementsEqual(spec.hostPath.utf8) else {
-                errors[spec.shareName] = "账号环境未确认同路径挂载"
+                errors[spec.shareName] = "环境未确认同路径挂载"
                 continue
             }
             if result.ok { active.insert(spec.shareName) }
-            else { errors[spec.shareName] = result.error ?? "账号环境未能挂载同路径" }
+            else { errors[spec.shareName] = result.error ?? "环境未能挂载同路径" }
         }
         return (active, errors, !specs.isEmpty || entries.isEmpty)
     }

@@ -244,7 +244,7 @@ public final class AttachSession {
                 terminal = .exit(Int32(code))
             case .error:
                 let payload = try? frame.decode(PTYFrame.ErrorPayload.self)
-                terminal = .error(payload?.message ?? "账号环境会话出错", deadline: now + nanos(limits.errorFlush))
+                terminal = .error(payload?.message ?? "环境会话出错", deadline: now + nanos(limits.errorFlush))
             default: throw FrameError.invalidPayload
             }
             received = nil
@@ -262,7 +262,7 @@ public final class AttachSession {
                 }
                 continue
             }
-            guard count == 1, firstSignals.insert(number).inserted else { throw Failure("已中止账号会话") }
+            guard count == 1, firstSignals.insert(number).inserted else { throw Failure("已中止环境会话") }
             if let value = SessionSignals.names[number], terminal == nil {
                 controls.append(Outgoing(value.frame(), deadline: now + nanos(1)))
             }
@@ -270,12 +270,12 @@ public final class AttachSession {
                 terminationDeadline = min(terminationDeadline ?? .max, now + nanos(limits.signalGrace))
             }
         }
-        if let deadline = terminationDeadline, now >= deadline { throw Failure("账号会话未在信号宽限期内退出") }
+        if let deadline = terminationDeadline, now >= deadline { throw Failure("环境会话未在信号宽限期内退出") }
     }
 
     private func prepareOutgoing(now: UInt64) throws {
         for frame in controls + [outgoing].compactMap({ $0 }) {
-            if let deadline = frame.deadline, now >= deadline { throw Failure("信号未能写入账号会话") }
+            if let deadline = frame.deadline, now >= deadline { throw Failure("信号未能写入环境会话") }
         }
         if let writing = outgoing, writing.isInput, writing.offset == 0, !controls.isEmpty || resize != nil {
             deferredInput = writing
@@ -307,7 +307,7 @@ public final class AttachSession {
             send(socket, $0.baseAddress! + offset, $0.count - offset, MSG_DONTWAIT)
         }
         if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
-        guard n > 0 else { throw Failure("无法写入账号会话") }
+        guard n > 0 else { throw Failure("无法写入环境会话") }
         frame.offset += n
         if frame.offset == frame.bytes.count {
             credit -= frame.creditCost
@@ -321,7 +321,7 @@ public final class AttachSession {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         let n = recv(socket, &buffer, buffer.count, MSG_DONTWAIT)
         if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
-        guard n > 0 else { throw Failure("账号会话在返回退出状态前已断开") }
+        guard n > 0 else { throw Failure("环境会话在返回退出状态前已断开") }
         decoder.append(Data(buffer.prefix(n)))
     }
 

@@ -429,7 +429,7 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         runtime.hostNetworkInvalidated(switched)
         XCTAssertEqual(gate.current, revoked)
         runtime.hostNetworkRecovered()
-        XCTAssertTrue(runtime.lastError?.contains("没有找到该账号的代理信息") == true)
+        XCTAssertTrue(runtime.lastError?.contains("没有找到该环境的代理信息") == true)
         XCTAssertFalse(runtime.netConnected)
     }
 

@@ -5,16 +5,16 @@ enum AccountErrorPresentation {
     static func message(_ error: Error) -> String {
         switch error as? AccountStore.StoreError {
         case .idMismatch(let directory, let account):
-            return "账号目录「\(directory)」与其中的账号「\(account)」不匹配。请在访达中核对原件。"
+            return "环境目录「\(directory)」与其中的环境「\(account)」不匹配。请在访达中核对原件。"
         case .lockViolation(let id, _):
-            return "账号「\(id)」已锁定为独立网络，当前网络配置不一致。请恢复原有的网络配置。"
+            return "环境「\(id)」已锁定为独立网络，当前网络配置不一致。请恢复原有的网络配置。"
         case .illegalTransition(let from, let to):
             let names = Dictionary(uniqueKeysWithValues: NodeSheetSpec.modeOptions.map { ($0.mode, $0.title) })
             return "无法从「\(names[from] ?? "")」切换到「\(names[to] ?? "")」。"
         case .bindingRequired:
             return "请先绑定网络，再切换网络模式。"
         case .missingNode:
-            return "请为独立网络账号填写网络地址。"
+            return "请为独立网络环境填写网络地址。"
         default:
             return UserErrorFormatter.message(error)
         }
@@ -81,15 +81,15 @@ struct DialogsModifier: ViewModifier {
     /// Keep the scope of data loss explicit.
     static let activeTerminalMessage = "有活动终端，此操作会结束正在运行的任务。"
     static func confirmationTitle(_ action: String, _ object: String) -> String { "\(action)「\(object)」？" }
-    static let resetMessage = "将清空账号内文件和登录状态，保留网络配置和项目文件夹授权。" + DesktopAppUX.backupExclusions
+    static let resetMessage = "将清空环境内文件和登录状态，保留网络配置和项目文件夹授权。" + DesktopAppUX.backupExclusions
     static let resetBackupAction = "先导出备份…"
-    static let deleteMessage = "此账号及其中的文件将永久删除，不可恢复。Mac 上已授权的项目文件夹会保留。" + DesktopAppUX.backupExclusions
+    static let deleteMessage = "此环境及其中的文件将永久删除，不可恢复。Mac 上已授权的项目文件夹会保留。" + DesktopAppUX.backupExclusions
     static let repairPluginSettingsAction = "修复并删除"
-    static let repairPluginSettingsMessage = "此账号的扩展设置已损坏，经核对属于此账号。"
-        + "修复会停用此账号的全部扩展，随后删除此账号及其中的文件。只清理此账号的扩展凭据，其他账号不受影响。"
+    static let repairPluginSettingsMessage = "此环境的扩展设置已损坏，经核对属于此环境。"
+        + "修复会停用此环境的全部扩展，随后删除此环境及其中的文件。只清理此环境的扩展凭据，其他环境不受影响。"
     /// Generic error alert: the message names the operation (e.g. 「重启失败：…」).
     static let errorTitle = "操作失败"
-    static let recoveryTitle = "需要恢复账号"
+    static let recoveryTitle = "需要恢复环境"
     static let revealAction = "在访达中显示"
 
     private var title: String {

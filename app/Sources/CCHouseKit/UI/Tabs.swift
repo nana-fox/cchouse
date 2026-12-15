@@ -51,7 +51,7 @@ struct OverviewView: View {
         .onAppear { rt.refreshClaudeStatus() }
     }
 
-    static let restorePendingNote = "备份恢复未完成，登录状态可能不完整。需要重新恢复时，从账号菜单删除后再恢复。"
+    static let restorePendingNote = "备份恢复未完成，登录状态可能不完整。需要重新恢复时，从环境菜单删除后再恢复。"
 }
 
 extension AccountRuntime {
@@ -499,7 +499,7 @@ struct NodeProbeButton: View {
     var body: some View {
         Button(rt.checking ? "检测中…" : "检测") {
             guard rt.vmState == .running else {
-                model.dialog = .error("请先启动账号，再检测网络。")
+                model.dialog = .error("请先启动环境，再检测网络。")
                 return
             }
             guard rt.netConnected else {
@@ -527,7 +527,7 @@ struct FoldersCard: View {
                     Text("保持相同路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 }
                 .toggleStyle(.checkbox).controlSize(.small)
-                .gated(.samePath, by: rt.overview, help: "在账号内使用与 Mac 相同的绝对路径（支持 Git worktree）")
+                .gated(.samePath, by: rt.overview, help: "在环境内使用与 Mac 相同的绝对路径（支持 Git worktree）")
                 Button { model.pickFolder(for: rt) } label: { Label("添加", systemImage: "plus") }
                     .buttonStyle(.ccLink)
                     .gated(.addFolder, by: rt.overview)
@@ -791,7 +791,7 @@ struct FolderRow: View {
 
 /// 浏览器 and 终端 on a stopped account: the same words above the same 启动.
 enum StoppedPage {
-    static let title = "账号已关机"
+    static let title = "环境已关机"
     /// A fixed-network account with no network bound cannot start: the page asks to bind one instead.
     static let pendingTitle = "待绑定网络"
     static let bindTitle = "绑定网络"

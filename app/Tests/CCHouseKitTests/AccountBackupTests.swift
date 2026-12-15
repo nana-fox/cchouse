@@ -555,7 +555,7 @@ final class AccountBackupTests: XCTestCase {
                     XCTFail("Export accepted an unconfirmed \(fault) result")
                 } catch {
                     XCTAssertTrue(error.localizedDescription.contains(fault.rawValue), "\(error)")
-                    XCTAssertTrue(error.localizedDescription.contains("账号环境已关机"), "\(error)")
+                    XCTAssertTrue(error.localizedDescription.contains("环境已关机"), "\(error)")
                 }
                 XCTAssertEqual(host.exportSteps, fault.stepsBeforeStop + ["stop", "finish"])
                 XCTAssertEqual(host.vmState, .stopped)
@@ -590,7 +590,7 @@ final class AccountBackupTests: XCTestCase {
                                                               includeProxySecret: false, destinationURL: destination)
             XCTFail("Export accepted an unconfirmed shutdown")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("未能确认账号环境已关机"), "\(error)")
+            XCTAssertTrue(error.localizedDescription.contains("未能确认环境已关机"), "\(error)")
         }
         XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "resume", "stop"])
         XCTAssertEqual(host.currentPermit?.kind, .exportBackup)
@@ -873,7 +873,7 @@ final class AccountBackupTests: XCTestCase {
             }
             XCTAssertEqual(id, targetID)
             XCTAssertTrue(message.contains("「Fail Target」已创建"), message)
-            XCTAssertTrue(message.contains("删除该账号后重新从备份恢复"), message)
+            XCTAssertTrue(message.contains("删除该环境后重新从备份恢复"), message)
         }
         XCTAssertTrue(store.isRestorePending(targetID))
         XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "staging must be released")

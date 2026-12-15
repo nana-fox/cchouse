@@ -13,14 +13,14 @@ struct MoreMenuSpec: Encodable, Equatable {
         var title: String {
             switch self {
             case .copyCommand: "复制终端命令"
-            case .setDefault: "设为命令行默认账号"
+            case .setDefault: "设为命令行默认环境"
             case .rename: "重命名…"
-            case .restart: "重启账号"
+            case .restart: "重启环境"
             case .exportBackup: "导出备份…"
             case .extensions: ExtensionsEntrySpec.title
             case .preferences: "偏好设置…"
-            case .reset: "重置账号…"
-            case .delete: "删除账号…"
+            case .reset: "重置环境…"
+            case .delete: "删除环境…"
             }
         }
     }

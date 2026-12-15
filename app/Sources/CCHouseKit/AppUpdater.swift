@@ -175,10 +175,10 @@ public enum AppUpdateRelaunchGate {
             return .deferUntilIdle(reason: op)
         }
         if snapshot.accountUpgrading {
-            return .deferUntilIdle(reason: "升级账号环境")
+            return .deferUntilIdle(reason: "升级环境")
         }
         if snapshot.baseSetupWorking {
-            return .deferUntilIdle(reason: "准备运行环境")
+            return .deferUntilIdle(reason: "准备系统组件")
         }
         if snapshot.claudeCacheWorking {
             return .deferUntilIdle(reason: "下载 Claude Code")
@@ -203,11 +203,11 @@ public enum AppUpdateRelaunchGate {
     }
 
     public static func shutdownConfirmationTitle() -> String {
-        "关闭运行中的账号并更新？"
+        "关闭运行中的环境并更新？"
     }
 
     public static func shutdownConfirmationMessage(runningCount: Int) -> String {
-        "将安全关闭 \(runningCount) 个账号环境后更新，请先保存工作。"
+        "将安全关闭 \(runningCount) 个环境后更新，请先保存工作。"
     }
 }
 

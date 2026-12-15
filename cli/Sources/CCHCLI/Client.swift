@@ -16,9 +16,9 @@ public enum ClientError: Error, CustomStringConvertible {
         case .socketPathTooLong(let path, let bytes, let limit):
             return "运行通信路径过长（\(bytes) 字节，超过系统 \(limit) 字节上限）：\(path)。请改用更短的 CCHOUSE_HOME 目录（如 /tmp/cch）。"
         case .accountAmbiguous(let accounts):
-            let hint = "请用 -a 指定账号 ID。"
+            let hint = "请用 -a 指定环境 ID。"
             if accounts.isEmpty { return hint }
-            return hint + "可选账号：" + accounts.map(\.rawValue).joined(separator: "、")
+            return hint + "可选环境：" + accounts.map(\.rawValue).joined(separator: "、")
         case .folderUnshared(_, _, let m): return m
         }
     }

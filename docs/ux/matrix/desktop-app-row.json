@@ -110,7 +110,7 @@
       "open" : "disabled",
       "red" : true,
       "remedy" : "关机",
-      "text" : "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。"
+      "text" : "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。"
     }
   },
   {
@@ -122,7 +122,7 @@
       "open" : "disabled",
       "red" : true,
       "remedy" : "导出备份…",
-      "text" : "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。"
+      "text" : "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。"
     }
   },
   {
@@ -214,7 +214,7 @@
       "open" : "disabled",
       "red" : false,
       "remedy" : "重启",
-      "text" : "重启账号后可用"
+      "text" : "重启环境后可用"
     }
   },
   {
@@ -224,7 +224,7 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "账号内存不足"
+      "text" : "环境内存不足"
     }
   },
   {
@@ -277,7 +277,7 @@
       "open" : "disabled",
       "red" : false,
       "remedy" : "关机",
-      "text" : "运行环境更新中，关闭所有账号后自动完成"
+      "text" : "所有环境关机后，系统组件会自动完成更新"
     }
   },
   {
@@ -288,7 +288,7 @@
       "open" : "disabled",
       "red" : false,
       "remedy" : "启动",
-      "text" : "启动账号后自动更新，之后可安装"
+      "text" : "启动环境后自动更新，之后可安装"
     }
   },
   {
@@ -299,7 +299,7 @@
       "open" : "disabled",
       "red" : false,
       "remedy" : "重启",
-      "text" : "重启账号后可安装"
+      "text" : "重启环境后可安装"
     }
   },
   {
@@ -312,7 +312,7 @@
       "red" : false,
       "remedy" : "重试",
       "secondaryRemedy" : "使用浏览器",
-      "text" : "账号内系统文件被改过，已跳过自动更新"
+      "text" : "环境内系统文件被改过，已跳过自动更新"
     }
   },
   {
@@ -325,7 +325,7 @@
       "red" : false,
       "remedy" : "重试",
       "secondaryRemedy" : "使用浏览器",
-      "text" : "账号内系统文件被改过，已跳过自动更新"
+      "text" : "环境内系统文件被改过，已跳过自动更新"
     }
   },
   {
@@ -345,11 +345,11 @@
     "overviewVisible" : false,
     "spec" : {
       "exit" : "hidden",
-      "note" : "可先导出备份，再恢复到新账号以使用桌面应用。",
+      "note" : "可先导出备份，再恢复到新环境以使用桌面应用。",
       "open" : "disabled",
       "red" : false,
       "remedy" : "导出备份…",
-      "text" : "这个账号建得较早，暂时装不了"
+      "text" : "这个环境建得较早，暂时装不了"
     }
   },
   {
@@ -440,10 +440,10 @@
     "overviewVisible" : true,
     "spec" : {
       "exit" : "available",
-      "note" : "请在此账号的终端或浏览器中清理不需要的文件，释放后会自动复查并可重试。",
+      "note" : "请在此环境的终端或浏览器中清理不需要的文件，释放后会自动复查并可重试。",
       "open" : "current",
       "red" : true,
-      "text" : "账号内空间不足（需 3.2 GB）"
+      "text" : "环境内空间不足（需 3.2 GB）"
     }
   },
   {
@@ -451,10 +451,10 @@
     "overviewVisible" : true,
     "spec" : {
       "exit" : "hidden",
-      "note" : "请在此账号的终端中删除大量小文件或临时目录，释放后会自动复查并可重试。",
+      "note" : "请在此环境的终端中删除大量小文件或临时目录，释放后会自动复查并可重试。",
       "open" : "disabled",
       "red" : true,
-      "text" : "账号内可用文件数不足（需 5120 个）"
+      "text" : "环境内可用文件数不足（需 5120 个）"
     }
   },
   {
@@ -473,7 +473,7 @@
     "overviewVisible" : true,
     "spec" : {
       "exit" : "hidden",
-      "note" : "未能读取账号内可用空间，请确认账号运行正常或重启账号，恢复后会自动复查并可重试。",
+      "note" : "未能读取环境内可用空间，请确认环境运行正常或重启环境，恢复后会自动复查并可重试。",
       "open" : "current",
       "red" : true,
       "text" : "空间检测失败"
@@ -629,7 +629,7 @@
       "exit" : "hidden",
       "open" : "current",
       "red" : false,
-      "text" : "账号已关机"
+      "text" : "环境已关机"
     }
   },
   {

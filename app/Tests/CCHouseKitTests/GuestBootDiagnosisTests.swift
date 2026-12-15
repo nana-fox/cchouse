@@ -112,16 +112,16 @@ final class GuestBootDiagnosisTests: XCTestCase {
 
         let damaged = try timeOut(normalBoot + "Structure needs cleaning\n(initramfs) ")
         XCTAssertEqual((damaged as? AccountRuntime.GuestStartupTimeout), .filesystemDamaged)
-        XCTAssertEqual(runtime.guestStartupError, "账号磁盘文件系统损坏，无法正常启动。")
-        XCTAssertEqual(damaged?.localizedDescription, "账号磁盘文件系统损坏，无法正常启动。")
+        XCTAssertEqual(runtime.guestStartupError, "环境磁盘文件系统损坏，无法正常启动。")
+        XCTAssertEqual(damaged?.localizedDescription, "环境磁盘文件系统损坏，无法正常启动。")
         runtime.teardown(error: nil)
 
         _ = try timeOut(normalBoot)
-        XCTAssertEqual(runtime.guestStartupError, "账号未响应，请重启后再试。")
+        XCTAssertEqual(runtime.guestStartupError, "环境未响应，请重启后再试。")
         runtime.teardown(error: nil)
 
         _ = try timeOut(nil, timeout: .boundFixedNode)
-        XCTAssertEqual(runtime.guestStartupError, "已绑定网络，账号未响应，请重启后再试。")
+        XCTAssertEqual(runtime.guestStartupError, "已绑定网络，环境未响应，请重启后再试。")
         runtime.teardown(error: nil)
 
         let boundDamaged = try timeOut("EXT4-fs error (device vda1): bad\n", timeout: .boundFixedNode)
@@ -129,11 +129,11 @@ final class GuestBootDiagnosisTests: XCTestCase {
         runtime.teardown(error: nil)
 
         _ = try timeOut("(initramfs) ", since: Date().addingTimeInterval(60))
-        XCTAssertEqual(runtime.guestStartupError, "账号未响应，请重启后再试。", "A log older than this boot is ignored")
+        XCTAssertEqual(runtime.guestStartupError, "环境未响应，请重启后再试。", "A log older than this boot is ignored")
         runtime.teardown(error: nil)
 
         _ = try timeOut("(initramfs) ", since: nil)
-        XCTAssertEqual(runtime.guestStartupError, "账号未响应，请重启后再试。", "No boot time, no diagnosis")
+        XCTAssertEqual(runtime.guestStartupError, "环境未响应，请重启后再试。", "No boot time, no diagnosis")
     }
 
     func testIgnoresConsoleLogLeftFromAnEarlierBoot() throws {

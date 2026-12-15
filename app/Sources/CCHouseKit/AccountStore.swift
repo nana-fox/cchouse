@@ -37,33 +37,33 @@ final class AccountStore {
         case emptyDisplayName, displayNameTooLong(Int), duplicateDisplayName(String)
         var description: String {
             switch self {
-            case .idMismatch(let d, let c): return "账号目录 \(d) 与配置中的账号 \(c) 不一致，已拒绝加载"
-            case .emptyDisplayName: return "请输入账号名称"
+            case .idMismatch(let d, let c): return "环境目录 \(d) 与配置中的环境 \(c) 不一致，已拒绝加载"
+            case .emptyDisplayName: return "请输入环境名称"
             case .displayNameTooLong(let limit): return "名称最多 \(limit) 个字"
-            case .duplicateDisplayName(let name): return "已有同名账号「\(name)」，换一个名称吧"
+            case .duplicateDisplayName(let name): return "已有同名环境「\(name)」，换一个名称吧"
             case .lockViolation(let id, _):
-                return "账号 \(id) 已锁定使用独立网络。当前网络设置与锁定状态不一致，请恢复为独立网络"
-            case .resetPending(let id): return "账号 \(id) 有未完成的重置，暂不可用"
-            case .bindingPending(let id): return "账号 \(id) 有未完成的网络绑定，暂不可用"
-            case .legacyOperationPending: return "账号目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
+                return "环境 \(id) 已锁定使用独立网络。当前网络设置与锁定状态不一致，请恢复为独立网络"
+            case .resetPending(let id): return "环境 \(id) 有未完成的重置，暂不可用"
+            case .bindingPending(let id): return "环境 \(id) 有未完成的网络绑定，暂不可用"
+            case .legacyOperationPending: return "环境目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
             case .bindingRequired: return "请先绑定网络以完成切换"
             case .accountDirectoryAlias(let name, let id):
-                return "账号目录 \(name) 的大小写与 \(id) 不一致，请在访达中改为 \(id)。"
+                return "环境目录 \(name) 的大小写与 \(id) 不一致，请在访达中改为 \(id)。"
             case .accountDirectoryConflict(let name, let id):
-                return "账号目录 \(name) 与 \(id) 的归属有冲突。请在访达中保留原件，确认后仅保留正确的 \(id) 目录。"
+                return "环境目录 \(name) 与 \(id) 的归属有冲突。请在访达中保留原件，确认后仅保留正确的 \(id) 目录。"
             case .illegalTransition: return "当前网络模式只允许切换到独立网络"
             case .missingNode: return "使用独立网络前须绑定网络"
-            case .baseMissing: return "未找到运行环境，请先在 cchouse 中完成首次准备"
-            case .exists(let id): return "账号 \(id) 已存在"
-            case .transactionPending(let id): return "账号 \(id) 有未完成的操作，暂无法执行"
-            case .staleConfig(let id): return "账号 \(id) 配置已更新，请按当前配置重试"
+            case .baseMissing: return "未找到系统组件，请先在 cchouse 中完成首次准备"
+            case .exists(let id): return "环境 \(id) 已存在"
+            case .transactionPending(let id): return "环境 \(id) 有未完成的操作，暂无法执行"
+            case .staleConfig(let id): return "环境 \(id) 配置已更新，请按当前配置重试"
             case .quitting: return "cchouse 正在退出"
             case .deleteCleanup(let id, let reason):
-                return "账号 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
+                return "环境 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
             case .mediaBackupPermissionDenied(let id, let committed):
-                let settlement = committed ? "新环境已生效" : "已恢复到操作前的环境"
-                return "账号 \(id) 的当前环境已核实，\(settlement)。清理已确认的旧备份时权限不足。请在访达中查看备份目录，解除阻碍后重启 cchouse 重试。账号暂不可用。"
-            case .notFound(let id): return "账号 \(id) 不存在"
+                let settlement = committed ? "新状态已生效" : "已恢复到操作前状态"
+                return "环境 \(id) 的当前数据已核实，\(settlement)。清理已确认的旧备份时权限不足。请在访达中查看备份目录，解除阻碍后重启 cchouse 重试。环境暂不可用。"
+            case .notFound(let id): return "环境 \(id) 不存在"
             }
         }
     }
@@ -568,7 +568,7 @@ final class AccountStore {
         guard lstat(url.path, &metadata) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         guard metadata.st_mode & S_IFMT == S_IFDIR, metadata.st_uid == getuid(),
               allowGroupAndOther || metadata.st_mode & 0o077 == 0 else {
-            throw RuntimeError("账号操作记录目录类型或权限异常")
+            throw RuntimeError("环境操作记录目录类型或权限异常")
         }
     }
 
@@ -587,7 +587,7 @@ final class AccountStore {
         try requirePrivateDirectory(transactionsDir)
         try requirePrivateDirectory(directory)
         let file = directory.appendingPathComponent("op.json")
-        guard regularFile(file) else { throw RuntimeError("无法读取账号操作记录") }
+        guard regularFile(file) else { throw RuntimeError("无法读取环境操作记录") }
         let record = try JSONDecoder().decode(AccountTxn.Journal.self, from: Data(contentsOf: file))
         guard record.version == 1 else { throw StoreError.transactionPending(record.account) }
         return record

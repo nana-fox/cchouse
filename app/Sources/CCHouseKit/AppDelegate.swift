@@ -490,7 +490,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         p.backgroundColor = .clear
         p.isOpaque = false
         p.hasShadow = true
-        p.contentView = NSHostingView(rootView: QuitHUDView(text: "正在安全关闭 \(running) 个账号环境…"))
+        p.contentView = NSHostingView(rootView: QuitHUDView(text: "正在安全关闭 \(running) 个环境…"))
         if let w = window, w.isVisible {
             p.setFrameOrigin(NSPoint(x: w.frame.midX - 150, y: w.frame.midY - 32))
         } else {
@@ -630,9 +630,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         main.addItem(viewItem)
 
         let acctItem = NSMenuItem()
-        let acct = NSMenu(title: "账号")
-        acct.addItem(withTitle: "新建账号…", action: #selector(newAccount), keyEquivalent: "n").target = self
-        let restore = acct.addItem(withTitle: "从备份恢复账号…", action: #selector(restoreBackup), keyEquivalent: "r")
+        let acct = NSMenu(title: "环境")
+        acct.addItem(withTitle: "新建环境…", action: #selector(newAccount), keyEquivalent: "n").target = self
+        let restore = acct.addItem(withTitle: "从备份恢复环境…", action: #selector(restoreBackup), keyEquivalent: "r")
         restore.target = self
         restore.keyEquivalentModifierMask = [.command, .shift]
         acct.addItem(.separator())
@@ -824,7 +824,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if menu === workspaceMenu { updateWorkspaceMenu(); return }
         menu.removeAllItems()
         if model.runtimes.isEmpty {
-            let none = NSMenuItem(title: "暂无账号", action: nil, keyEquivalent: "")
+            let none = NSMenuItem(title: "暂无环境", action: nil, keyEquivalent: "")
             none.isEnabled = false
             menu.addItem(none)
         }

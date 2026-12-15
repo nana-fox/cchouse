@@ -107,7 +107,7 @@ final class CommandTests: XCTestCase {
         for unknown in [["--unknown"], ["-x"], ["start", "--foo"], ["list", "--foo"], ["use", "--foo"]] {
             if case .failure(.invalidOption(let message)) = Command.parse(unknown) {
                 XCTAssertTrue(message.contains("未知选项"), "\(unknown): \(message)")
-                XCTAssertFalse(message.contains("无效的账号"), "\(unknown): \(message)")
+                XCTAssertFalse(message.contains("无效的环境"), "\(unknown): \(message)")
             } else {
                 XCTFail("Expected unknown option error for \(unknown), got \(Command.parse(unknown))")
             }
@@ -186,14 +186,14 @@ final class CommandTests: XCTestCase {
                        .pluginUse("hello-http", .init(accountFlag: "fixture"), replaceLoopback: "*"))
         XCTAssertEqual(try PluginCommand.use("hello-http", accountFlag: nil).request(cwd: "/", envAccount: nil),
                        .pluginUse("hello-http", .init()))
-        XCTAssertTrue(Command.usage.contains("cch plugin use <扩展> [-a <账号 ID>] [--force]"))
+        XCTAssertTrue(Command.usage.contains("cch plugin use <扩展> [-a <环境 ID>] [--force]"))
         XCTAssertFalse(Command.usage.contains("宿主"))
         XCTAssertFalse(Command.usage.contains("--require-cgroup-reap"))
         XCTAssertTrue(Command.usage.contains("共享并在这里运行？[Y/n]"))
         XCTAssertFalse(PluginCommand.usage.contains("宿主"))
-        XCTAssertTrue(Command.ParseError.missingAccount("use").description.contains("账号 ID"))
+        XCTAssertTrue(Command.ParseError.missingAccount("use").description.contains("环境 ID"))
         XCTAssertTrue(Command.ParseError.missingAccount("use").description.contains("cch list"))
-        XCTAssertTrue(Command.ParseError.badAccount("工作号").description.contains("账号 ID"))
+        XCTAssertTrue(Command.ParseError.badAccount("工作号").description.contains("环境 ID"))
         XCTAssertTrue(Command.ParseError.badAccount("工作号").description.contains("cch list"))
     }
 
@@ -350,11 +350,11 @@ final class CommandTests: XCTestCase {
     }
 
     func testUseFormatOmitsSpaceAfterFullWidthClosingParen() {
-        XCTAssertEqual(UseFormat.set(account: "work", displayName: "work"), "已将 work 设为默认账号（cch claude）")
-        XCTAssertEqual(UseFormat.set(account: "work", displayName: "工作号"), "已将 work（工作号）设为默认账号（cch claude）")
+        XCTAssertEqual(UseFormat.set(account: "work", displayName: "work"), "已将 work 设为默认环境（cch claude）")
+        XCTAssertEqual(UseFormat.set(account: "work", displayName: "工作号"), "已将 work（工作号）设为默认环境（cch claude）")
         XCTAssertFalse(UseFormat.set(account: "work", displayName: "工作号").contains("） "))
-        XCTAssertEqual(UseFormat.show(account: "work", displayName: "work"), "默认账号：work")
-        XCTAssertEqual(UseFormat.show(account: "work", displayName: "工作号"), "默认账号：work（工作号）")
+        XCTAssertEqual(UseFormat.show(account: "work", displayName: "work"), "默认环境：work")
+        XCTAssertEqual(UseFormat.show(account: "work", displayName: "工作号"), "默认环境：work（工作号）")
     }
 
     func testRenamedDisplayNameKeepsCopiedCommandAndCLIResolution() throws {
@@ -432,8 +432,8 @@ final class CommandTests: XCTestCase {
     }
 
     func testServerErrorSurfaces() {
-        let e = ClientError.server("账号不存在：x", code: "not_found")
-        XCTAssertEqual(e.description, "账号不存在：x")
+        let e = ClientError.server("环境不存在：x", code: "not_found")
+        XCTAssertEqual(e.description, "环境不存在：x")
     }
 
     func testAutoLaunchPassesCCHouseHome() {
@@ -477,24 +477,24 @@ final class CommandTests: XCTestCase {
         XCTAssertNil(emptyResp.account)
         XCTAssertEqual(emptyResp.accountCount, 0)
         let emptyClaude = DefaultAccountHint.forClaude(accountCount: emptyResp.accountCount)
-        XCTAssertTrue(emptyClaude.contains("还没有账号"), emptyClaude)
+        XCTAssertTrue(emptyClaude.contains("还没有环境"), emptyClaude)
         XCTAssertTrue(emptyClaude.contains("cchouse"), emptyClaude)
         XCTAssertTrue(emptyClaude.contains("完成准备"), emptyClaude)
         XCTAssertFalse(emptyClaude.contains("运行环境"), emptyClaude)
         XCTAssertFalse(emptyClaude.contains("cch use"), emptyClaude)
         let emptyUse = DefaultAccountHint.forUse(accountCount: emptyResp.accountCount)
-        XCTAssertTrue(emptyUse.contains("还没有账号"), emptyUse)
+        XCTAssertTrue(emptyUse.contains("还没有环境"), emptyUse)
         XCTAssertFalse(emptyUse.contains("cch use"), emptyUse)
 
         // Existing accounts without default (or older app without account_count): keep existing guidance.
         let existingResp = try XCTUnwrap(ControlResponse.parse(ControlResponse.defaultAccount(nil, accountCount: 2)))
         XCTAssertEqual(existingResp.accountCount, 2)
         XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: existingResp.accountCount),
-                       "尚未设置默认账号：先运行 cch use <账号 ID>（运行 cch list 查看），或在 cchouse 账号菜单点「设为命令行默认账号」。")
+                       "尚未设置默认环境：先运行 cch use <环境 ID>（运行 cch list 查看），或在 cchouse 环境菜单点「设为命令行默认环境」。")
         XCTAssertEqual(DefaultAccountHint.forUse(accountCount: existingResp.accountCount),
-                       "尚未设置默认账号。用 cch use <账号 ID> 设置（运行 cch list 查看）。")
+                       "尚未设置默认环境。用 cch use <环境 ID> 设置（运行 cch list 查看）。")
         XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: nil),
-                       "尚未设置默认账号：先运行 cch use <账号 ID>（运行 cch list 查看），或在 cchouse 账号菜单点「设为命令行默认账号」。")
+                       "尚未设置默认环境：先运行 cch use <环境 ID>（运行 cch list 查看），或在 cchouse 环境菜单点「设为命令行默认环境」。")
     }
 
     func testStartFormatReflectsOfflineState() throws {
@@ -517,7 +517,7 @@ final class CommandTests: XCTestCase {
     }
 
     func testUnsharedCwdNotice() {
-        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，已在账号环境的家目录（~）运行")
+        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，已在环境的家目录（~）运行")
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app"))
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: nil, guestCwd: nil))
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: "", guestCwd: nil))
@@ -527,7 +527,7 @@ final class CommandTests: XCTestCase {
     }
 
     func testAttachHintNoLongerMentionsAWindow() {
-        XCTAssertEqual(AttachHint.waitingForBoot, "正在启动账号环境…")
+        XCTAssertEqual(AttachHint.waitingForBoot, "正在启动环境…")
         XCTAssertFalse(AttachHint.waitingForBoot.contains("窗口"))
         XCTAssertLessThanOrEqual(AttachHint.delay, 3)
     }

@@ -72,7 +72,7 @@ public enum PluginRuntimeAvailability: String, Codable, Sendable {
 
     fileprivate var status: String {
         switch self {
-        case .stopped: return "账号已关机，服务不可用"
+        case .stopped: return "环境已关机，服务不可用"
         case .starting: return "正在启动，服务不可用"
         case .stopping: return "正在停止，服务不可用"
         case .paused: return "已暂停，服务不可用"

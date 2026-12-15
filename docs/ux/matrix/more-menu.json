@@ -14,7 +14,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -36,12 +36,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -62,7 +62,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -84,12 +84,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -109,7 +109,7 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
@@ -120,7 +120,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -142,12 +142,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -173,7 +173,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -195,12 +195,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -210,28 +210,28 @@
     "cliInstalled" : false,
     "id" : "stopped-busy-nocli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -249,14 +249,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -266,28 +266,28 @@
     "cliInstalled" : false,
     "id" : "stopped-busy-nocli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -305,14 +305,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -322,11 +322,11 @@
     "cliInstalled" : true,
     "id" : "stopped-busy-cli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -336,24 +336,24 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -371,14 +371,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -388,11 +388,11 @@
     "cliInstalled" : true,
     "id" : "stopped-busy-cli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -402,19 +402,19 @@
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -432,14 +432,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -460,7 +460,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -482,12 +482,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -508,7 +508,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -530,12 +530,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -555,7 +555,7 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
@@ -566,7 +566,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -588,12 +588,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -619,7 +619,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -641,12 +641,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -656,28 +656,28 @@
     "cliInstalled" : false,
     "id" : "starting-busy-nocli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -695,14 +695,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -712,28 +712,28 @@
     "cliInstalled" : false,
     "id" : "starting-busy-nocli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -751,14 +751,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -768,11 +768,11 @@
     "cliInstalled" : true,
     "id" : "starting-busy-cli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -782,24 +782,24 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -817,14 +817,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -834,11 +834,11 @@
     "cliInstalled" : true,
     "id" : "starting-busy-cli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -848,19 +848,19 @@
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -878,14 +878,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -905,7 +905,7 @@
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -927,12 +927,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -952,7 +952,7 @@
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -974,12 +974,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -999,7 +999,7 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
@@ -1009,7 +1009,7 @@
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -1031,12 +1031,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1061,7 +1061,7 @@
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -1083,12 +1083,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1098,28 +1098,28 @@
     "cliInstalled" : false,
     "id" : "running-busy-nocli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1137,14 +1137,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1154,28 +1154,28 @@
     "cliInstalled" : false,
     "id" : "running-busy-nocli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1193,14 +1193,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1210,11 +1210,11 @@
     "cliInstalled" : true,
     "id" : "running-busy-cli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -1224,24 +1224,24 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1259,14 +1259,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1276,11 +1276,11 @@
     "cliInstalled" : true,
     "id" : "running-busy-cli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -1290,19 +1290,19 @@
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1320,14 +1320,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1348,7 +1348,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -1371,12 +1371,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1397,7 +1397,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -1420,12 +1420,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1445,7 +1445,7 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
@@ -1456,7 +1456,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -1479,12 +1479,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1510,7 +1510,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启账号"
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
@@ -1533,12 +1533,12 @@
         {
           "action" : "reset",
           "danger" : false,
-          "title" : "重置账号…"
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除账号…"
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1548,28 +1548,28 @@
     "cliInstalled" : false,
     "id" : "stopping-busy-nocli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1587,14 +1587,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1604,28 +1604,28 @@
     "cliInstalled" : false,
     "id" : "stopping-busy-nocli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1643,14 +1643,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1660,11 +1660,11 @@
     "cliInstalled" : true,
     "id" : "stopping-busy-cli-other",
     "isDefault" : false,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -1674,24 +1674,24 @@
         {
           "action" : "setDefault",
           "danger" : false,
-          "title" : "设为命令行默认账号"
+          "title" : "设为命令行默认环境"
         },
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1709,14 +1709,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },
@@ -1726,11 +1726,11 @@
     "cliInstalled" : true,
     "id" : "stopping-busy-cli-default",
     "isDefault" : true,
-    "lifecycleRefusal" : "正在重启账号…",
+    "lifecycleRefusal" : "正在重启环境…",
     "spec" : {
       "entries" : [
         {
-          "status" : "正在重启账号…"
+          "status" : "正在重启环境…"
         },
         {
           "action" : "copyCommand",
@@ -1740,19 +1740,19 @@
         {
           "action" : "rename",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "重命名…"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重启账号"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重启环境"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
+          "disabledReason" : "正在重启环境…",
           "title" : "导出备份…"
         },
         "—",
@@ -1770,14 +1770,14 @@
         {
           "action" : "reset",
           "danger" : false,
-          "disabledReason" : "正在重启账号…",
-          "title" : "重置账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "重置环境…"
         },
         {
           "action" : "delete",
           "danger" : true,
-          "disabledReason" : "正在重启账号…",
-          "title" : "删除账号…"
+          "disabledReason" : "正在重启环境…",
+          "title" : "删除环境…"
         }
       ]
     },

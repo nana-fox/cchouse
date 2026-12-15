@@ -80,15 +80,15 @@ enum VMResourceError: LocalizedError, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .invalidConfig:
-            return "无法启动账号环境：账号配置中的处理器或内存数值无效。"
+            return "无法启动环境：环境配置中的处理器或内存数值无效。"
         case .cpuOutOfBounds(let requested, let min, let max):
-            return "无法启动账号环境：所需处理器核心数（\(requested) 核）超出这台 Mac 支持的范围（\(min)–\(max) 核）。"
+            return "无法启动环境：所需处理器核心数（\(requested) 核）超出这台 Mac 支持的范围（\(min)–\(max) 核）。"
         case .memoryOutOfBounds(let requestedMiB, let minMiB, let maxMiB):
-            return "无法启动账号环境：所需内存（\(Self.formatMemory(UInt64(requestedMiB)))）超出这台 Mac 支持的范围（\(Self.formatMemory(minMiB))–\(Self.formatMemory(maxMiB))）。"
+            return "无法启动环境：所需内存（\(Self.formatMemory(UInt64(requestedMiB)))）超出这台 Mac 支持的范围（\(Self.formatMemory(minMiB))–\(Self.formatMemory(maxMiB))）。"
         case .criticalMemoryPressure:
-            return "这台 Mac 当前内存压力过高，已暂缓启动账号环境，请先关闭部分应用或账号后再试。"
+            return "这台 Mac 当前内存压力过高，已暂缓启动环境，请先关闭部分应用或环境后再试。"
         case .restartRequiredForDesktop:
-            return "需要重启此账号以增加内存，请先保存工作。"
+            return "需要重启此环境以增加内存，请先保存工作。"
         }
     }
 

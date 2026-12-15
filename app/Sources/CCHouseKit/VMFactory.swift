@@ -127,7 +127,7 @@ enum VMFactory {
         func requireRegularFile(_ url: URL, label: String) throws {
             var metadata = stat()
             guard lstat(url.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else {
-                throw RuntimeError("账号 \(id.rawValue) \(label) \(url.lastPathComponent) 缺失或不是普通文件，请恢复该文件或删除账号")
+                throw RuntimeError("环境 \(id.rawValue) \(label) \(url.lastPathComponent) 缺失或不是普通文件，请恢复该文件或删除环境")
             }
         }
         try requireRegularFile(diskURL, label: "的系统盘")

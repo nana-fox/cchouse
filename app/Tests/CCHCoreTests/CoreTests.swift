@@ -204,6 +204,7 @@ final class NodeURITests: XCTestCase {
         XCTAssertEqual(DiagnosticFields.errorCode("没有找到该环境的网络信息（文件）"), "node_missing")
 
         // Unrelated errors keep their own categories
+        XCTAssertNotEqual(DiagnosticFields.errorCode("没有找到该环境的网络接口"), "node_missing")
         XCTAssertEqual(DiagnosticFields.errorCode("网络连接已断开"), "network")
         XCTAssertEqual(DiagnosticFields.errorCode("环境响应超时"), "timeout")
     }

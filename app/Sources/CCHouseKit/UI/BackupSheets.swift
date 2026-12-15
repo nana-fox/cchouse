@@ -100,7 +100,7 @@ struct ExportBackupSheet: View {
 
     var body: some View {
         let footer = self.footer
-        CCSheet("导出账号备份", closeDisabled: spec.isWorking, closeBindsEscape: !footer.bindsEscape, dismissDisabled: spec.isWorking,
+        CCSheet("导出环境备份", closeDisabled: spec.isWorking, closeBindsEscape: !footer.bindsEscape, dismissDisabled: spec.isWorking,
                 bodySpacing: 12, onClose: { model.sheet = nil }) {
             content
         } footer: {
@@ -119,7 +119,7 @@ struct ExportBackupSheet: View {
     private var content: some View {
         switch phase {
         case .form:
-            Text("账号：\(rt.config.displayName)")
+            Text("环境：\(rt.config.displayName)")
                 .font(.cc(.footnote, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
@@ -234,7 +234,7 @@ struct ExportBackupSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("在其他设备的 cchouse 中按 ⇧⌘R，或从菜单栏选择「账号 → 从备份恢复账号…」，粘贴链接并输入密码。")
+            Text("在其他设备的 cchouse 中按 ⇧⌘R，或从菜单栏选择「环境 → 从备份恢复环境…」，粘贴链接并输入密码。")
                 .font(.cc(.footnote))
                 .foregroundStyle(Palette.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -525,8 +525,8 @@ struct RestoreBackupSheet {
             .font(.cc(.caption))
             .foregroundStyle(Palette.ink2)
 
-        CCFormField("账号名称") {
-            CCTextField(text: $flow.displayName, placeholder: "账号名称", error: flow.nameError)
+        CCFormField("环境名称") {
+            CCTextField(text: $flow.displayName, placeholder: "环境名称", error: flow.nameError)
         }
 
         HStack(spacing: 6) {
@@ -613,7 +613,7 @@ struct RestoreBackupSheet {
             return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "返回") { flow.returnFromFailure(inspected) },
                                  secondary: cancel)
         case .createdIncomplete(let id, _):
-            return CCSheetFooter(primary: .init(title: spec.primaryTitle ?? "前往账号") { finish(id) })
+            return CCSheetFooter(primary: .init(title: spec.primaryTitle ?? "前往环境") { finish(id) })
         case .ready(let id, _):
             return CCSheetFooter(leading: spec.secondaryTitle.map { title in
                 .init(title: title) { finish(id) }

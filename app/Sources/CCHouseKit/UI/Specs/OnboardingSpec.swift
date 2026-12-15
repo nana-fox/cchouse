@@ -48,7 +48,7 @@ struct OnboardingSpec: Equatable, Encodable {
     static let fullDocsTitle = "完整说明"
     static let dismissTitle = "好"
     static let restoreTitle = "从备份恢复…"
-    static let newAccountTitle = "新建账号"
+    static let newAccountTitle = "新建环境"
     static let websiteURL = URL(string: "https://cchouse.app/docs/")!
 
     let surface: Surface
@@ -92,7 +92,7 @@ struct OnboardingSpec: Equatable, Encodable {
                     .init(icon: "person.2.crop.square.stack", title: "独立登录",
                           detail: "各自保存网页与终端登录状态，切换不用重登。"),
                     .init(icon: "network.badge.shield.half.filled", title: "独立网络",
-                          detail: "支持为每个账号单独设置出口，断开时自动暂停联网。"),
+                          detail: "支持为每个环境单独设置出口，断开时自动暂停联网。"),
                     .init(icon: "folder.badge.gearshape", title: "文件隔离",
                           detail: "仅可读写你授权的项目文件夹。"),
                 ],
@@ -111,7 +111,7 @@ struct OnboardingSpec: Equatable, Encodable {
                 bullets: [],
                 networkCards: [
                     .init(title: "独立网络", badge: "推荐",
-                          detail: "每个账号可单独设置出口，请核对 IP；断开时暂停联网。",
+                          detail: "每个环境可单独设置出口，请核对 IP；断开时暂停联网。",
                           recommended: true),
                     .init(title: "本机网络", badge: "免设置",
                           detail: "直接通过这台 Mac 上网，共用出口 IP。",

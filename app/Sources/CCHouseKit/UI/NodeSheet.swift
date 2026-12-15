@@ -156,15 +156,15 @@ final class NodeWizard: ObservableObject {
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty { return t }
         var n = existing.count + 1
-        while existing.contains("账号 \(n)") { n += 1 }
-        return "账号 \(n)"
+        while existing.contains("环境 \(n)") { n += 1 }
+        return "环境 \(n)"
     }
 
     /// Shown as soon as the name is typed (not only after pressing 创建).
     nonisolated static func nameError(typed: String, existing: [String]) -> String? {
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.count > 40 { return "名称最多 40 个字" }
-        if !t.isEmpty, existing.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) { return "已有同名账号「\(t)」，换一个名称吧" }
+        if !t.isEmpty, existing.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) { return "已有同名环境「\(t)」，换一个名称吧" }
         return nil
     }
 
@@ -357,8 +357,8 @@ final class NodeWizard: ObservableObject {
         }
     }
 
-    static let buildingCreateStage = "正在创建账号环境…"
-    static let buildingStartStage = "正在启动账号…"
+    static let buildingCreateStage = "正在创建环境…"
+    static let buildingStartStage = "正在启动环境…"
 
     var canRetryFromFailed: Bool {
         guard case .failed = phase else { return false }

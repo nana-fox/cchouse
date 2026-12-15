@@ -7,7 +7,7 @@
       "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
+      "nodeNote" : "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
       "primaryTitle" : "保存到本机…"
     }
   },
@@ -19,7 +19,7 @@
       "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
+      "nodeNote" : "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
       "primaryTitle" : "保存到本机…",
       "refusal" : "正在重置"
     }
@@ -32,9 +32,9 @@
       "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
+      "nodeNote" : "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
       "primaryTitle" : "保存到本机…",
-      "refusal" : "账号正在关机，请稍候。"
+      "refusal" : "环境正在关机，请稍候。"
     }
   },
   {
@@ -129,7 +129,7 @@
       "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "保存到本机…",
-      "refusal" : "账号正在关机，请稍候。"
+      "refusal" : "环境正在关机，请稍候。"
     }
   },
   {
@@ -224,7 +224,7 @@
       "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "保存到本机…",
-      "refusal" : "账号正在关机，请稍候。"
+      "refusal" : "环境正在关机，请稍候。"
     }
   },
   {
@@ -319,7 +319,7 @@
       "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "保存到本机…",
-      "refusal" : "账号正在关机，请稍候。"
+      "refusal" : "环境正在关机，请稍候。"
     }
   },
   {

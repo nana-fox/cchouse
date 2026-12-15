@@ -24,10 +24,10 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     static let indexUpdated = "扩展列表已更新"
     static let indexExpired = "扩展列表已过期"
     static let updateFailed = "更新失败，仍为旧版本"
-    static let accountSettingsUnreadable = "此账号扩展设置无法读取"
+    static let accountSettingsUnreadable = "此环境扩展设置无法读取"
     static let networkRequired = "需要独立网络"
     static let networkRequiredHelp = "此扩展需要独立网络"
-    static let installedInAccount = "已装入此账号"
+    static let installedInAccount = "已装入此环境"
 
     struct AccountContext: Equatable {
         enum Access: Equatable {
@@ -339,9 +339,9 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
 
     /// Removal confirmation (native alert, `.destructive`).
     static func removeTitle(_ name: String) -> String { "移除「\(name)」？" }
-    static let removeMessage = "所有账号将停用此扩展，已有数据会保留。"
+    static let removeMessage = "所有环境将停用此扩展，已有数据会保留。"
     static func accountRemoveTitle(account: String, name: String) -> String { "从「\(account)」移除「\(name)」？" }
-    static let accountRemoveMessage = "此账号将停止并移除该扩展，其他账号不受影响。"
+    static let accountRemoveMessage = "此环境将停止并移除该扩展，其他环境不受影响。"
     static func updateTitle(_ name: String) -> String { "更新「\(name)」？" }
     static let updateMessage = "正在运行的扩展会短暂重启，数据与连接信息保留。"
 }
@@ -438,12 +438,12 @@ struct PluginRowSpec: Encodable, Equatable {
         var canAutoUpgrade = false
     }
 
-    static let gateFallback = "账号操作进行中"
+    static let gateFallback = "环境操作进行中"
 
     struct HostCheckbox: Encodable, Equatable {
         static let title = "接入本机 Claude Code"
         static let partialGuidance = "请在本机 Claude Code 设置中核对并修正连接地址和令牌。"
-        static let interruptedUseGuidance = "上次接入中断，无法确定账号。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
+        static let interruptedUseGuidance = "上次接入中断，无法确定环境。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
 
         struct InlineGuidance: Encodable, Equatable {
             enum Action: String, Encodable {
@@ -559,13 +559,13 @@ struct PluginRowSpec: Encodable, Equatable {
         switch f.phase {
         case .stopped: return row(7, "未启动", on: false, enabled: true)
         case .waitingVM: return row(8, "开机后启动", on: true, enabled: true)
-        case .restartRequired: return row(10, "重启账号后可用", on: true, enabled: true, remedy: .restart)
+        case .restartRequired: return row(10, "重启环境后可用", on: true, enabled: true, remedy: .restart)
         case .storeUnavailable: return row(11, "扩展存储异常", red: true, on: true, enabled: true)
         case .unsupported:
             if f.canAutoUpgrade {
                 return row(13, "重启更新后可用", on: true, enabled: false, remedy: .upgrade)
             }
-            return row(13, "这个账号建得较早，暂时用不了扩展", on: true, enabled: false)
+            return row(13, "这个环境建得较早，暂时用不了扩展", on: true, enabled: false)
         case .paused: return row(14, AccountPhase.pausedDisconnected.label, on: true, enabled: true)
         case .portInUse: return row(16, "端口被占用", red: true, on: true, enabled: true)
         case .failed:
@@ -620,9 +620,9 @@ struct HostConnectConfirmationSpec: Encodable, Equatable {
     init(pluginName: String, currentAddress: String, accountDisplayName: String) {
         self.pluginName = pluginName
         self.currentAddress = currentAddress
-        accountLabel = "账号 \(accountDisplayName)"
+        accountLabel = "目标环境：\(accountDisplayName)"
         title = "本机 Claude Code 接入 \(pluginName)？"
-        message = "新会话将使用账号「\(accountDisplayName)」的 \(pluginName)。原设置会自动备份，断开后恢复。"
+        message = "新会话将使用环境「\(accountDisplayName)」的 \(pluginName)。原设置会自动备份，断开后恢复。"
     }
 
     static func feedback(switchedFrom: String?, backedUp: Bool) -> (message: String, seconds: Double) {

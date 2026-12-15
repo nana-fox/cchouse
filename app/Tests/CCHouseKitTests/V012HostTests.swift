@@ -17,15 +17,23 @@ final class V012HostTests: XCTestCase {
     // MARK: account name
 
     func testEmptyNameBecomesAccountN() {
-        XCTAssertEqual(NodeWizard.displayName(typed: "  ", existing: []), "账号 1")
-        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["work", "账号 2"]), "账号 3")
+        XCTAssertEqual(NodeWizard.displayName(typed: "  ", existing: []), "环境 1")
+        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["work", "环境 2"]), "环境 3")
+        // Legacy "账号 1" coexists with new "环境 N" numbering without colliding or migrating.
+        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["账号 1"]), "环境 2")
+        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["账号 1", "环境 2"]), "环境 3")
         XCTAssertEqual(NodeWizard.displayName(typed: " 工作号 ", existing: []), "工作号")
+        // AccountID keeps pinyin conversion and account-N fallback for both legacy and new names.
+        let legacyID = AccountID.make(forDisplayName: "账号 1", taken: [])
+        let newID = AccountID.make(forDisplayName: "环境 1", taken: [legacyID.rawValue])
+        XCTAssertNotEqual(legacyID, newID)
+        XCTAssertEqual(AccountID.make(forDisplayName: "!!!", taken: []), AccountID("account-1"))
     }
 
     func testNameErrorsShowBeforeCreate() {
         XCTAssertNil(NodeWizard.nameError(typed: "", existing: ["工作号"]))
         XCTAssertNil(NodeWizard.nameError(typed: "个人号", existing: ["工作号"]))
-        XCTAssertEqual(NodeWizard.nameError(typed: " 工作号", existing: ["工作号"]), "已有同名账号「工作号」，换一个名称吧")
+        XCTAssertEqual(NodeWizard.nameError(typed: " 工作号", existing: ["工作号"]), "已有同名环境「工作号」，换一个名称吧")
         XCTAssertNotNil(NodeWizard.nameError(typed: "WORK", existing: ["work"]))
         XCTAssertNotNil(NodeWizard.nameError(typed: String(repeating: "长", count: 41), existing: []))
         XCTAssertNil(NodeWizard.nameError(typed: String(repeating: "长", count: 40), existing: []))

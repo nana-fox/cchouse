@@ -22,7 +22,7 @@ final class Issue414CopyErrorBoundaryTests: XCTestCase {
         let exhausted = AccountRuntime.claudeStatusErrorMessage(attempt: 8, error: rawErr)
         XCTAssertNotNil(exhausted)
         XCTAssertFalse(exhausted?.contains("稍后自动重试") == true, "attempt 8 must not lie about auto retry: \(String(describing: exhausted))")
-        XCTAssertTrue(exhausted?.contains("重启账号") == true)
+        XCTAssertTrue(exhausted?.contains("重启环境") == true)
         XCTAssertFalse(exhausted?.contains("Error Domain") == true)
     }
 

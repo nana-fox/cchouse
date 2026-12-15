@@ -396,7 +396,7 @@ final class AppModel: ObservableObject {
         if !recovery.bindingFailed.isEmpty {
             entries.append(.init(
                 kind: .blocking,
-                message: "以下账号的网络绑定恢复失败，暂不加载：\n"
+                message: "以下环境的网络绑定恢复失败，暂不加载：\n"
                     + recovery.bindingFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、")
             ))
         }
@@ -410,14 +410,14 @@ final class AppModel: ObservableObject {
         if !recovery.resetFailed.isEmpty {
             entries.append(.init(
                 kind: .blocking,
-                message: "以下账号的重置恢复失败，暂不加载：\n"
+                message: "以下环境的重置恢复失败，暂不加载：\n"
                     + recovery.resetFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、")
             ))
         }
         if !recovery.failed.isEmpty {
             entries.append(.init(
                 kind: .blocking,
-                message: "以下账号有未完成的操作需要处理，暂不加载：\n"
+                message: "以下环境有未完成的操作需要处理，暂不加载：\n"
                     + recovery.failed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n")
             ))
         }
@@ -426,13 +426,13 @@ final class AppModel: ObservableObject {
             informational.append("检测到状态文件损坏，已保留备份并恢复默认状态")
         }
         if !loaded.failures.isEmpty {
-            blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
+            blocking.append("以下环境未加载：\n" + loaded.failures.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
         }
         if !recovery.cleanupFailures.isEmpty {
-            blocking.append("账号清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
+            blocking.append("环境清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
         }
         if let error = loaded.enumerationError {
-            blocking.append(UserErrorFormatter.prefixed("账号列表无法读取", error))
+            blocking.append(UserErrorFormatter.prefixed("环境列表无法读取", error))
         }
         let recoveryAccountIDs = Set((recovery.failed + recovery.bindingFailed + recovery.resetFailed + loaded.failures).map(\.0))
         let isRecoveryError = !recovery.failed.isEmpty || !recovery.bindingFailed.isEmpty || !recovery.resetFailed.isEmpty
@@ -729,7 +729,7 @@ final class AppModel: ObservableObject {
             self.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
         }
         rt.onBindingRetryConfigChanged = { [weak self] in
-            self?.showToast("账号设置已变化，请重新绑定网络，或将此账号关机后再启动。", duration: 6)
+            self?.showToast("环境设置已变化，请重新绑定网络，或将此环境关机后再启动。", duration: 6)
         }
         rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
             guard let self, let rt, self.selected === rt, self.visibleTabs.contains(.application),
@@ -852,7 +852,7 @@ final class AppModel: ObservableObject {
         if claudeWorking { return "正在下载 Claude Code，完成后可\(verb)" }
         if baseNeedsSetup { return "准备未完成" }
         if claudeMissing { return "Claude Code 未下载，完成准备后可\(verb)" }
-        return mode == .restore ? "从备份恢复账号（⇧⌘R）" : "新建账号（⌘N）"
+        return mode == .restore ? "从备份恢复环境（⇧⌘R）" : "新建环境（⌘N）"
     }
 
     func newAccount(prefill: String? = nil) {
@@ -894,9 +894,9 @@ final class AppModel: ObservableObject {
 
     var runtimeUpdateRefusal: String? {
         if runtimes.contains(where: { $0.operation != nil || $0.pluginBeingEdited != nil }) {
-            return "请等待账号操作完成"
+            return "请等待环境操作完成"
         }
-        return runtimes.contains { $0.vmState != .stopped } ? "有账号在运行，请先关机" : nil
+        return runtimes.contains { $0.vmState != .stopped } ? "有环境在运行，请先关机" : nil
     }
 
     func startRuntimePreparation(automatic: Bool = false) {
@@ -939,7 +939,7 @@ final class AppModel: ObservableObject {
     private func claudeCodeFinished(_ ok: Bool, before: String?) {
         guard ok, let version = claudeCache.installedVersion else { return } // failed / cancelled: the UI shows the state
         if before == nil {
-            showToast("Claude Code 已就绪（\(version)），所有账号共用")
+            showToast("Claude Code 已就绪（\(version)），所有环境共用")
         } else if before != version {
             showToast("Claude Code 已更新到 \(version)")
         } else {
@@ -1513,7 +1513,7 @@ final class AppModel: ObservableObject {
             }
             if prompt.needsRestart {
                 guard rt.vmState == .running, rt.readyVM == prompt.sourceVM else {
-                    showToast("账号状态已变化，请重试")
+                    showToast("环境状态已变化，请重试")
                     return
                 }
             }
@@ -1604,8 +1604,8 @@ final class AppModel: ObservableObject {
         desktopLaunchNavigation = navigation
         let initialWork: DesktopAppRowSpec.Work = willInstall ? (wasInstalled ? .upgrading : .installing) : .opening
         let initialProgress: String? = if expectSystemUpgrade { "正在更新系统组件…" }
-            else if restartForDesktop { "正在重启账号…" }
-            else if willInstall && rt.vmState == .stopped { "正在启动账号…" }
+            else if restartForDesktop { "正在重启环境…" }
+            else if willInstall && rt.vmState == .stopped { "正在启动环境…" }
             else { nil }
         let needsStartOrRestart = restartForDesktop || rt.vmState == .stopped
         let action = DesktopAppAction(work: initialWork, progressText: initialProgress, awaitingRestart: needsStartOrRestart)
@@ -1866,7 +1866,7 @@ final class AppModel: ObservableObject {
     private func requestPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime) {
         guard canPresentGlobalSheet, runtime(rt.id) === rt else { return }
         if let reason = rt.powerControl.refusal(for: action) { showToast(reason); return }
-        guard let vm = rt.readyVM else { showToast("账号状态已变化，请重试"); return }
+        guard let vm = rt.readyVM else { showToast("环境状态已变化，请重试"); return }
         if rt.hasActiveTerminal { dialog = .activeTerminal(rt, action, vm: vm) }
         else { performPowerAction(action, for: rt, vm: vm) }
     }
@@ -1878,7 +1878,7 @@ final class AppModel: ObservableObject {
                   target === rt, pending == action, original == vm else { return }
         }
         guard runtime(rt.id) === rt, rt.readyVM == vm else {
-            showToast("账号状态已变化，请重试")
+            showToast("环境状态已变化，请重试")
             return
         }
         if let reason = rt.powerControl.refusal(for: action) { showToast(reason); return }
@@ -1888,7 +1888,7 @@ final class AppModel: ObservableObject {
                 guard let self, !rt.stopWedged else { return }
                 self.showToast("\(rt.config.displayName) 已关机")
             }
-            if !accepted { showToast(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成") }
+            if !accepted { showToast(rt.powerControl.shutdownRefusal ?? "请等待环境操作完成") }
         case .restart:
             restartConfirmed(rt)
         }
@@ -1910,7 +1910,7 @@ final class AppModel: ObservableObject {
                 }
             }
         }
-        guard accepted else { showToast(rt.powerControl.restartRefusal ?? "请等待账号操作完成"); return }
+        guard accepted else { showToast(rt.powerControl.restartRefusal ?? "请等待环境操作完成"); return }
         if rt.operation?.kind == .restart, rt.vmState == .stopping { rt.bootText = label }
     }
 
@@ -2022,9 +2022,9 @@ final class AppModel: ObservableObject {
     func setDefault(_ rt: AccountRuntime, toast: Bool = true) {
         do {
             try setDefaultAccount(rt)
-            if toast { showToast("已将 \(rt.config.displayName) 设为默认账号（cch claude）") }
+            if toast { showToast("已将 \(rt.config.displayName) 设为默认环境（cch claude）") }
         } catch {
-            dialog = .error(UserErrorFormatter.prefixed("设为默认账号失败", error))
+            dialog = .error(UserErrorFormatter.prefixed("设为默认环境失败", error))
         }
     }
 
@@ -2192,7 +2192,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    static let folderChooserAccessMessage = "账号环境可读写所选文件夹。"
+    static let folderChooserAccessMessage = "环境可读写所选文件夹。"
 
     /// The native folder chooser behind 「＋ 添加」. Returns what the user picked (real path +
     /// identity); every later step re-checks against it. Blocking locations are refused right here.
@@ -2391,7 +2391,7 @@ final class AppModel: ObservableObject {
                 completion?()
             }
         case .tooLarge:
-            showToast("剪贴板内容编码后超过 1 MiB，未同步到账号环境"); completion?()
+            showToast("剪贴板内容编码后超过 1 MiB，未同步到环境"); completion?()
         case .send(let req):
             let id = rt.id
             session.waiters[changeCount] = completion.map { [$0] } ?? []

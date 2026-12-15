@@ -337,7 +337,7 @@
         "action" : "继续移除",
         "actionEnabled" : true,
         "badge" : "已下架",
-        "detail" : "请先在「工作账号」中退出 Claude Desktop",
+        "detail" : "请先在「工作环境」中退出 Claude Desktop",
         "id" : "claude-desktop",
         "name" : "Claude Desktop"
       }
@@ -473,7 +473,7 @@
       {
         "action" : "移除",
         "actionEnabled" : true,
-        "detail" : "版本 1.0.0 · 已装入此账号",
+        "detail" : "版本 1.0.0 · 已装入此环境",
         "id" : "claude-desktop",
         "name" : "Claude Desktop"
       }
@@ -498,7 +498,7 @@
       {
         "action" : "移除",
         "actionEnabled" : true,
-        "detail" : "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。",
+        "detail" : "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。",
         "detailIsError" : true,
         "id" : "claude-desktop",
         "name" : "Claude Desktop"
@@ -524,7 +524,7 @@
       {
         "action" : "安装",
         "actionEnabled" : true,
-        "detail" : "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。",
+        "detail" : "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。",
         "detailIsError" : true,
         "id" : "claude-desktop",
         "name" : "Claude Desktop"

@@ -141,7 +141,7 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
         let prefs = try source("UI/PreferencesSheet.swift")
         XCTAssertTrue(root.contains("openBaseSetup") || root.contains(".baseSetup"),
                       "WorkspaceView must provide a recovery entry to open .baseSetup when baseNeedsSetup")
-        XCTAssertTrue(prefs.contains("准备运行环境") && (prefs.contains("openBaseSetup") || prefs.contains(".baseSetup")),
+        XCTAssertTrue(prefs.contains("准备系统组件") && (prefs.contains("openBaseSetup") || prefs.contains(".baseSetup")),
                       "PreferencesSheet must offer a recovery button when baseNeedsSetup is true")
     }
 
@@ -158,7 +158,7 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
         guard case .loaded(let items) = applications.listing else {
             return XCTFail("Expected loaded listing")
         }
-        XCTAssertEqual(items.first?.block, .unsupported("新建账号后可安装"),
+        XCTAssertEqual(items.first?.block, .unsupported("新建环境后可安装"),
                        "0 accounts with compatible base disk must guide user to create an account, not say 暂无兼容版本")
     }
 

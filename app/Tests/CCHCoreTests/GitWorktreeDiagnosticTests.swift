@@ -70,7 +70,7 @@ final class GitWorktreeDiagnosticTests: XCTestCase {
             try Data("../../../main/.git\n".utf8).write(to: admin.appendingPathComponent("commondir"))
             let notice = try XCTUnwrap(fixture.notice(roots: [fixture.worktree]))
             XCTAssertTrue(notice.contains("主仓库（~/main）"))
-            XCTAssertTrue(notice.contains("不在当前账号的共享目录内"))
+            XCTAssertTrue(notice.contains("不在当前环境的共享目录内"))
             let separate = try XCTUnwrap(fixture.notice(roots: [fixture.worktree, fixture.main]))
             XCTAssertTrue(separate.contains("位于不同共享目录"), separate)
         }

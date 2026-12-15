@@ -146,13 +146,13 @@ public struct BackupManifest: Codable, Equatable, Sendable {
             throw BackupContainer.Error.unsupportedVersion(formatVersion)
         }
         guard account.cpus > 0, account.memoryMiB > 0 else {
-            throw BackupContainer.Error.invalidManifest("账号 CPU 或内存配置无效")
+            throw BackupContainer.Error.invalidManifest("环境 CPU 或内存配置无效")
         }
         if account.fixedNodeLocked && account.network != .fixedNode {
             throw BackupContainer.Error.invalidManifest("独立网络锁定与网络模式冲突")
         }
         if contents.hasProxySecret && account.network != .fixedNode {
-            throw BackupContainer.Error.invalidManifest("只有使用独立网络的账号才能携带网络凭据")
+            throw BackupContainer.Error.invalidManifest("只有使用独立网络的环境才能携带网络凭据")
         }
         guard contents.hasProxySecret == hasSecretEntry else {
             throw BackupContainer.Error.invalidManifest("网络凭据声明与归档内容不一致")

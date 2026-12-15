@@ -149,7 +149,7 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertTrue(stoppedRow.spec.text.contains("磁盘"))
         XCTAssertTrue(stoppedRow.spec.text.contains("关机"))
         XCTAssertTrue(stoppedRow.spec.text.contains("导出备份"))
-        XCTAssertTrue(stoppedRow.spec.text.contains("恢复到新账号"))
+        XCTAssertTrue(stoppedRow.spec.text.contains("恢复到新环境"))
 
         let scopeNote = try XCTUnwrap(stoppedRow.spec.note)
         XCTAssertEqual(scopeNote, DesktopAppUX.diskMismatchScope)

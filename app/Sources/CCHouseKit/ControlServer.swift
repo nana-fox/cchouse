@@ -365,7 +365,7 @@ final class ControlServer {
             return
         }
         guard let id = req.account, let rt = model.runtime(id) else {
-            finish(fd, ControlResponse.error("账号不存在：\(req.account?.rawValue ?? "")", code: "not_found")); return
+            finish(fd, ControlResponse.error("环境不存在：\(req.account?.rawValue ?? "")", code: "not_found")); return
         }
         if let refusal = rt.lifecycleRefusal {
             // These requests all wait for start() before opening a guest channel.
@@ -397,7 +397,7 @@ final class ControlServer {
         case .stop:
             let accepted = rt.stop {
                 if rt.stopWedged {
-                    self.finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? rt.lastError ?? "账号环境未能停止，请重启 cchouse",
+                    self.finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? rt.lastError ?? "环境未能停止，请重启 cchouse",
                                                           code: "stop_failed"))
                 } else {
                     self.finish(fd, ControlResponse.ok(["state": "stopped"]))
@@ -405,10 +405,10 @@ final class ControlServer {
             }
             if !accepted {
                 if rt.stopWedged {
-                    finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? rt.lastError ?? "账号环境未能停止，请重启 cchouse",
+                    finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? rt.lastError ?? "环境未能停止，请重启 cchouse",
                                                      code: "stop_failed"))
                 } else {
-                    finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成", code: "busy"))
+                    finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待环境操作完成", code: "busy"))
                 }
             }
         case .attach(_, let cols, let rows, let cwd, let exec, let share):
@@ -461,7 +461,7 @@ final class ControlServer {
             guard rt.vmState == .running else { finish(fd, ControlResponse.error("未开机", code: "not_running")); return }
             rt.nextGuestClipboard(timeout: Double(ms) / 1000) { text in
                 // Never echo the clipboard itself over the socket: digest + size only.
-                guard let text else { self.finish(fd, ControlResponse.error("账号环境剪贴板无变化", code: "timeout")); return }
+                guard let text else { self.finish(fd, ControlResponse.error("环境剪贴板无变化", code: "timeout")); return }
                 self.finish(fd, ControlResponse.ok(["sha256": GuestClipboardDigest.sha256Hex(text), "bytes": text.utf8.count]))
             }
         case .setDefault:
@@ -469,7 +469,7 @@ final class ControlServer {
                 try model.setDefaultAccount(rt)
                 finish(fd, ControlResponse.defaultAccount(Self.summary(rt), accountCount: model.runtimes.count))
             } catch {
-                finish(fd, ControlResponse.error("设为默认账号失败：\(error)", code: "state_write_failed"))
+                finish(fd, ControlResponse.error("设为默认环境失败：\(error)", code: "state_write_failed"))
             }
         case .list, .getDefault, .pasteClipboardImage, .pluginList, .pluginOn, .pluginOff, .pluginUse, .pluginUnuse, .pluginAdd, .pluginRemove:
             break
@@ -536,7 +536,7 @@ final class ControlServer {
         guard session.pasteToken != nil, session.bridge.isLive, rt.vmState == .running,
               rt.lifecycleRefusal == nil, rt.guest.interactionsAllowed,
               let peer = rt.shareFence.peer, peer.supportsClipboardImage, peer.bootID == session.bootID else {
-            return "当前账号状态暂不支持粘贴图片"
+            return "当前环境状态暂不支持粘贴图片"
         }
         return nil
     }
@@ -578,7 +578,7 @@ final class ControlServer {
     private func transferClipboardImage(to rt: AccountRuntime, session: LiveSession, changeCount: Int) async -> Data {
         let vm = rt.readyVM
         let boot = session.bootID
-        let interrupted = "图片粘贴已取消，账号环境或会话已变化"
+        let interrupted = "图片粘贴已取消，环境或会话已变化"
         func refusal() -> String? {
             guard !Task.isCancelled, rt.readyVM == vm else { return interrupted }
             return imagePasteRefusal(for: rt, session: session)
@@ -604,7 +604,7 @@ final class ControlServer {
         func send(_ request: GuestProtocol.Request) async throws {
             if let reason = refusal() { throw RuntimeError(reason) }
             let reply = try await sendImageRequest(rt, request)
-            guard reply["ok"]?.bool == true else { throw RuntimeError("账号环境未确认图片传输") }
+            guard reply["ok"]?.bool == true else { throw RuntimeError("环境未确认图片传输") }
         }
 
         do {
@@ -621,7 +621,7 @@ final class ControlServer {
             if rt.readyVM == vm, rt.shareFence.peer?.bootID == boot {
                 _ = try? await sendImageRequest(rt, .clipboardImageClear)
             }
-            return Self.imageDisposition("cancelled", notice: "图片传输失败：账号环境未确认图片已就绪")
+            return Self.imageDisposition("cancelled", notice: "图片传输失败：环境未确认图片已就绪")
         }
     }
 
@@ -652,7 +652,7 @@ final class ControlServer {
                 return
             }
             if !Self.isGuestReadyForDirectAttach(rt) {
-                finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
+                finish(fd, ControlResponse.error("环境未运行", code: "not_running"))
                 return
             }
         } else if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
@@ -665,7 +665,7 @@ final class ControlServer {
         case .changed:
             finish(fd, ControlResponse.error("确认后目录已变化，请重新授权", code: "folder_changed")); return
         case .ask(let snapshot):
-            finish(fd, ControlResponse.error("当前目录尚未共享给该账号", code: "folder_unshared",
+            finish(fd, ControlResponse.error("当前目录尚未共享给该环境", code: "folder_unshared",
                    extra: ["folder_path": FolderPolicy.display(snapshot.realPath),
                            "share_token": AttachShare.token(snapshot.identity)]))
             return
@@ -689,7 +689,7 @@ final class ControlServer {
             } else if Self.isGuestReadyForDirectAttach(rt), let vm = rt.vm {
                 open(.success(vm))
             } else {
-                finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
+                finish(fd, ControlResponse.error("环境未运行", code: "not_running"))
             }
         } else {
             withRunningVM(rt, pending: pending, open)
@@ -906,8 +906,8 @@ final class ControlServer {
         }
     }
 
-    private static let sessionRefusal = ControlResponse.error("账号环境终端已取消或暂时不可用", code: "busy")
-    private static let upgradeTimeoutRefusal = ControlResponse.error("账号正在更新系统组件，等待超时，请稍后重试", code: "timeout")
+    private static let sessionRefusal = ControlResponse.error("环境终端已取消或暂时不可用", code: "busy")
+    private static let upgradeTimeoutRefusal = ControlResponse.error("环境正在更新系统组件，等待超时，请稍后重试", code: "timeout")
 
     private var effectiveHandshakeTimeout: TimeInterval {
         #if DEBUG
@@ -1043,7 +1043,7 @@ final class ControlServer {
             item.bridge.cancel()
         }
         for (fd, work) in Array(imagePasteWork) where work.session.account == account {
-            finish(fd, Self.imageDisposition("cancelled", notice: "当前账号状态暂不支持粘贴图片"))
+            finish(fd, Self.imageDisposition("cancelled", notice: "当前环境状态暂不支持粘贴图片"))
         }
     }
 
@@ -1086,7 +1086,7 @@ final class ControlServer {
             case .failure where attempts > 1:
                 self.retryDial(pending, vm: vm, port: port, attempts: attempts - 1, ready: ready)
             case .failure:
-                self.finish(pending.fd, ControlResponse.error("账号环境终端服务不可用", code: "guest_unavailable"))
+                self.finish(pending.fd, ControlResponse.error("环境终端服务不可用", code: "guest_unavailable"))
             }
         }
     }

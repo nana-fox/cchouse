@@ -18,7 +18,7 @@ final class V014UITests: XCTestCase {
 
     func testDesktopUpdateNamesAccountAndBothVersions() {
         XCTAssertEqual(DesktopOpenPrompt.updateMessage(account: "工作", current: "1.0", target: "1.1"),
-                       "仅更新账号「工作」中的应用。\n1.0 → 1.1")
+                       "仅更新环境「工作」中的应用。\n1.0 → 1.1")
     }
 
     func testBackupAndAccountRiskCopy() {
@@ -28,8 +28,8 @@ final class V014UITests: XCTestCase {
         }
         let standard = ExportSheetSpec.summaryNote(mode: .offline, needsBinding: false)
         let withNode = ExportSheetSpec.summaryNote(mode: .fixedNode, needsBinding: false)
-        XCTAssertEqual(standard, "仅备份账号配置和已有登录状态，其他文件请另存。")
-        XCTAssertEqual(withNode, "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。")
+        XCTAssertEqual(standard, "仅备份环境配置和已有登录状态，其他文件请另存。")
+        XCTAssertEqual(withNode, "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。")
         XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, nil)
         XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .fixedNode, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, withNode)
         XCTAssertEqual(ExportBackupSheet.exportNote, standard)
@@ -40,13 +40,13 @@ final class V014UITests: XCTestCase {
 
     func testActionableTerminology() {
         let pauseStopped = AccountBackupCoordinator.BackupError.exportCleanupFailed(step: .pauseBrowser, stopped: true)
-        XCTAssertEqual(ExportBackupSheet.exportError(pauseStopped), "导出已中止，账号环境已关机。未能确认浏览器已暂停，请重试导出。")
+        XCTAssertEqual(ExportBackupSheet.exportError(pauseStopped), "导出已中止，环境已关机。未能确认浏览器已暂停，请重试导出。")
         let pauseNotStopped = AccountBackupCoordinator.BackupError.exportCleanupFailed(step: .pauseBrowser, stopped: false)
-        XCTAssertEqual(ExportBackupSheet.exportError(pauseNotStopped), "无法确认已完成暂停内置浏览器，导出已中止。未能确认账号环境已关机，账号操作仍被锁定。")
+        XCTAssertEqual(ExportBackupSheet.exportError(pauseNotStopped), "无法确认已完成暂停内置浏览器，导出已中止。未能确认环境已关机，环境操作仍被锁定。")
         let resumeStopped = AccountBackupCoordinator.BackupError.exportCleanupFailed(step: .resumeBrowser, stopped: true)
-        XCTAssertEqual(ExportBackupSheet.exportError(resumeStopped), "无法确认已完成恢复内置浏览器，导出已中止。账号环境已关机。")
+        XCTAssertEqual(ExportBackupSheet.exportError(resumeStopped), "无法确认已完成恢复内置浏览器，导出已中止。环境已关机。")
         XCTAssertEqual(ExportBackupSheet.exportError(AccountBackupCoordinator.BackupError.exportStopUnconfirmed),
-                       "未能确认临时账号环境已关机，导出已中止，账号操作仍被锁定。")
+                       "未能确认临时环境已关机，导出已中止，环境操作仍被锁定。")
         XCTAssertEqual(ExportBackupSheet.exportError(AccountBackupCoordinator.BackupError.guestFailed("未能确认浏览器已暂停。")),
                        "未能确认浏览器已暂停。")
         // Stale token wording is no longer special-cased; real pause failures come through exportCleanupFailed(.pauseBrowser, ...) or chromiumPause.
@@ -54,8 +54,8 @@ final class V014UITests: XCTestCase {
         XCTAssertEqual(ExportBackupSheet.exportError(staleLiteral), "账号环境未返回有效的浏览器暂停令牌")
         XCTAssertEqual(DisconnectBanner.restartMessage, "网络异常，已暂停联网，请先保存工作。")
         XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的网络链接。")
-        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "账号内存不足")
-        XCTAssertEqual(DesktopAppRowSpec.derive(.init(stopped: true)).text, "账号已关机")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "环境内存不足")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(stopped: true)).text, "环境已关机")
         let direct = PluginRowSpec.Facts(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true)
         XCTAssertEqual(PluginRowSpec.derive(direct, name: "服务").text, "需要独立网络")
         XCTAssertEqual(PluginRowSpec.failureHelp("unknown"), "启动失败")

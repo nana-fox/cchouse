@@ -117,7 +117,7 @@
       "red" : false,
       "row" : 6,
       "state" : "running",
-      "text" : "正在重启账号…",
+      "text" : "正在重启环境…",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -178,7 +178,7 @@
       "remedy" : "restart",
       "row" : 10,
       "state" : "restart_required",
-      "text" : "重启账号后可用",
+      "text" : "重启环境后可用",
       "toggleEnabled" : true,
       "toggleOn" : true
     }
@@ -223,7 +223,7 @@
       "red" : false,
       "row" : 13,
       "state" : "unsupported",
-      "text" : "这个账号建得较早，暂时用不了扩展",
+      "text" : "这个环境建得较早，暂时用不了扩展",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -489,7 +489,7 @@
       "address" : "127.0.0.1:43125",
       "hostCheckbox" : {
         "isOn" : false,
-        "otherAccountLabel" : "已接入「工作账号」"
+        "otherAccountLabel" : "已接入「工作环境」"
       },
       "menu" : [
         "复制地址",
@@ -508,7 +508,7 @@
     "id" : "host-gated",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "正在重启账号…",
+        "disabledReason" : "正在重启环境…",
         "isOn" : false,
         "status" : "暂不可用"
       },
@@ -518,7 +518,7 @@
       "red" : false,
       "row" : 6,
       "state" : "waiting_vm",
-      "text" : "正在重启账号…",
+      "text" : "正在重启环境…",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -538,7 +538,7 @@
       "restoreRecord" : true,
       "row" : 6,
       "state" : "running",
-      "text" : "账号操作进行中",
+      "text" : "环境操作进行中",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -558,7 +558,7 @@
       "restoreRecord" : true,
       "row" : 6,
       "state" : "running",
-      "text" : "账号操作进行中",
+      "text" : "环境操作进行中",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -578,7 +578,7 @@
       "restoreRecord" : true,
       "row" : 6,
       "state" : "running",
-      "text" : "账号操作进行中",
+      "text" : "环境操作进行中",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -598,7 +598,7 @@
       "restoreRecord" : true,
       "row" : 6,
       "state" : "running",
-      "text" : "账号操作进行中",
+      "text" : "环境操作进行中",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -618,7 +618,7 @@
       "restoreRecord" : true,
       "row" : 6,
       "state" : "running",
-      "text" : "账号操作进行中",
+      "text" : "环境操作进行中",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -673,7 +673,7 @@
         "disabledReason" : "需要处理",
         "guidance" : {
           "action" : "复制命令",
-          "text" : "上次接入中断，无法确定账号。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
+          "text" : "上次接入中断，无法确定环境。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
         },
         "isOn" : false,
         "recovery" : "恢复指引",
@@ -843,7 +843,7 @@
       "red" : false,
       "row" : 6,
       "state" : "paused",
-      "text" : "正在重启账号…",
+      "text" : "正在重启环境…",
       "toggleEnabled" : false,
       "toggleOn" : false
     }

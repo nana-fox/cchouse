@@ -321,7 +321,7 @@
         }
       ],
       "statusIsError" : false,
-      "subtitle" : "安装到「工作账号」"
+      "subtitle" : "安装到「工作环境」"
     }
   },
   {
@@ -339,7 +339,7 @@
         }
       ],
       "statusIsError" : false,
-      "subtitle" : "安装到「工作账号」"
+      "subtitle" : "安装到「工作环境」"
     }
   },
   {
@@ -351,7 +351,7 @@
         {
           "action" : "",
           "actionEnabled" : false,
-          "detail" : "此账号扩展设置无法读取",
+          "detail" : "此环境扩展设置无法读取",
           "detailIsError" : true,
           "id" : "hello-http",
           "name" : "Hello HTTP"
@@ -359,14 +359,14 @@
         {
           "action" : "",
           "actionEnabled" : false,
-          "detail" : "此账号扩展设置无法读取",
+          "detail" : "此环境扩展设置无法读取",
           "detailIsError" : true,
           "id" : "hello-http-next",
           "name" : "Hello HTTP Next"
         }
       ],
       "statusIsError" : false,
-      "subtitle" : "安装到「工作账号」"
+      "subtitle" : "安装到「工作环境」"
     }
   },
   {
@@ -408,7 +408,7 @@
         }
       ],
       "statusIsError" : false,
-      "subtitle" : "安装到「离线账号」"
+      "subtitle" : "安装到「离线环境」"
     }
   },
   {
@@ -421,7 +421,7 @@
       ],
       "status" : "无法读取已安装的扩展",
       "statusIsError" : true,
-      "subtitle" : "安装到「工作账号」"
+      "subtitle" : "安装到「工作环境」"
     }
   }
 ]

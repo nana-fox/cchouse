@@ -55,7 +55,7 @@ enum AccountBackupCoordinator {
 
         var label: String {
             switch stage {
-            case .preparingVM: return "正在准备账号环境…"
+            case .preparingVM: return "正在准备环境…"
             case .quiescingBrowser: return "正在暂停内置浏览器以保证数据一致性…"
             case .extractingState: return "正在读取 Claude 与浏览器登录态…"
             case .resumingBrowser: return "正在恢复内置浏览器…"
@@ -115,8 +115,8 @@ enum AccountBackupCoordinator {
                     return String(format: "正在解密并校验备份… %.1f / %.1f MB", Double(done) / 1_048_576, Double(total) / 1_048_576)
                 }
                 return "正在解密并校验备份…"
-            case .creatingAccount: return "正在创建隔离账号磁盘…"
-            case .bootingOffline: return "正在离线启动新账号环境…"
+            case .creatingAccount: return "正在创建隔离环境磁盘…"
+            case .bootingOffline: return "正在离线启动新环境…"
             case .installingState: return "正在写入登录态并校验完整性…"
             case .stoppingTempVM: return "正在关闭临时离线环境…"
             }
@@ -203,35 +203,35 @@ enum AccountBackupCoordinator {
             case .busy(let reason):
                 return reason
             case .staleGuestService:
-                return "账号环境内的服务版本已过期，请先重启该账号后再导出备份。"
+                return "环境内的服务版本已过期，请先重启该环境后再导出备份。"
             case .desktopNotQuiescent:
                 return "无法确认桌面应用已退出并暂停启动。请先退出桌面应用，或关机后导出备份。"
             case .leaseInvalidated:
-                return "内置浏览器暂停已超时或账号环境中途重启，导出已中止，未生成备份文件。"
+                return "内置浏览器暂停已超时或环境中途重启，导出已中止，未生成备份文件。"
             case .exportCleanupFailed(let step, let stopped):
                 if step == .pauseBrowser && stopped {
-                    return "导出已中止，账号环境已关机。未能确认浏览器已暂停，请重试导出。"
+                    return "导出已中止，环境已关机。未能确认浏览器已暂停，请重试导出。"
                 }
-                let outcome = stopped ? "账号环境已关机。" : "未能确认账号环境已关机，账号操作仍被锁定。"
+                let outcome = stopped ? "环境已关机。" : "未能确认环境已关机，环境操作仍被锁定。"
                 return "无法确认已完成\(step.rawValue)，导出已中止。\(outcome)"
             case .exportStopUnconfirmed:
-                return "未能确认临时账号环境已关机，导出已中止，账号操作仍被锁定。"
+                return "未能确认临时环境已关机，导出已中止，环境操作仍被锁定。"
             case .chromiumDowngrade(let sourceMajor, let targetMajor):
                 return "当前浏览器版本（Chromium \(targetMajor)）低于备份来源（\(sourceMajor)），请在浏览器版本不低于来源的 cchouse 上恢复。"
             case .invalidAccountID:
-                return "账号 ID 格式无效，只能包含小写字母、数字和连字符。"
+                return "环境 ID 格式无效，只能包含小写字母、数字和连字符。"
             case .duplicateAccountID(let id):
-                return "账号 ID「\(id.rawValue)」已被占用，请修改后重试。"
+                return "环境 ID「\(id.rawValue)」已被占用，请修改后重试。"
             case .corruptSecret(let reason):
                 return "读取或解析网络凭据失败：\(reason)"
             case .guestFailed(let reason):
                 return reason
             case .createdButGuestRestoreIncomplete(_, let name, let cancelled, let reason):
-                let tail = "可前往该账号查看；如需完整登录态，请删除该账号后重新从备份恢复。"
+                let tail = "可前往该环境查看；如需完整登录态，请删除该环境后重新从备份恢复。"
                 if cancelled {
-                    return "账号「\(name)」已创建，但登录态恢复已取消。\(tail)"
+                    return "环境「\(name)」已创建，但登录态恢复已取消。\(tail)"
                 }
-                return "账号「\(name)」已创建，但登录态恢复未完成：\(reason)\n\(tail)"
+                return "环境「\(name)」已创建，但登录态恢复未完成：\(reason)\n\(tail)"
             }
         }
 
@@ -321,7 +321,7 @@ enum AccountBackupCoordinator {
             throw BackupError.passphraseTooShort
         }
         guard let permit = host.beginOperation(.exportBackup) else {
-            throw BackupError.busy(host.lifecycleRefusal ?? "账号正在执行其他操作，暂无法导出备份")
+            throw BackupError.busy(host.lifecycleRefusal ?? "环境正在执行其他操作，暂无法导出备份")
         }
 
         let work = Task { @MainActor in
@@ -380,7 +380,7 @@ enum AccountBackupCoordinator {
                    configSnapshot.network == .fixedNode,
                    configSnapshot.proxy?.isPendingBinding != true {
                     guard let loaded = try store.secrets.load(host.id) else {
-                        throw BackupError.corruptSecret("未找到当前账号的网络凭据，无法连同网络导出")
+                        throw BackupError.corruptSecret("未找到当前环境的网络凭据，无法连同网络导出")
                     }
                     exportedSecret = loaded
                 } else {
@@ -652,7 +652,7 @@ enum AccountBackupCoordinator {
 
     static func suggestedDisplayName(from base: String, existing: [String]) -> String {
         let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidate = trimmed.isEmpty ? "已恢复账号" : trimmed
+        let candidate = trimmed.isEmpty ? "恢复的环境" : trimmed
         let conflict = { (s: String) in existing.contains { $0.caseInsensitiveCompare(s) == .orderedSame } }
         if !conflict(candidate) { return String(candidate.prefix(40)) }
         let suffix = "（恢复）"
@@ -808,11 +808,11 @@ enum AccountBackupCoordinator {
     private static func guestRestoreFailureReason(_ error: Error) -> String {
         switch error as? BackupError {
         case .chromiumDowngrade(let sourceMajor, let targetMajor)?:
-            return "账号环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），未导入登录态。"
+            return "环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），未导入登录态。"
         case .staleGuestService?:
-            return "账号环境内的服务版本已过期，未导入登录态。"
+            return "环境内的服务版本已过期，未导入登录态。"
         case .leaseInvalidated?:
-            return "内置浏览器暂停已超时或账号环境中途重启，无法确认登录状态已完整写入。"
+            return "内置浏览器暂停已超时或环境中途重启，无法确认登录状态已完整写入。"
         default:
             return "\(error)"
         }
@@ -830,7 +830,7 @@ enum AccountBackupCoordinator {
         onProgress: @escaping @MainActor (RestoreProgress) -> Void
     ) async throws -> AccountConfig {
         guard let permit = host.beginOperation(.restore) else {
-            throw BackupError.busy(host.lifecycleRefusal ?? "无法获取账号恢复操作权限")
+            throw BackupError.busy(host.lifecycleRefusal ?? "无法获取环境恢复操作权限")
         }
 
         let work = Task { @MainActor in
@@ -1068,7 +1068,7 @@ extension AccountRuntime: BackupAccountHost {
 
     func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32 {
         guard let vm else {
-            throw AccountBackupCoordinator.BackupError.guestFailed("账号环境未在运行，无法执行命令")
+            throw AccountBackupCoordinator.BackupError.guestFailed("环境未在运行，无法执行命令")
         }
         let code = try await GuestExec.run(vm, cmd: cmd, timeout: timeout)
         return Int32(code)

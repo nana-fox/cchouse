@@ -12,9 +12,9 @@ struct AccountEntrySpec: Encodable {
     static func derive(mode: AccountEntryMode, nodePhase: NodeWizard.Phase, restore: RestoreSheetSpec) -> Self {
         switch mode {
         case .new:
-            return .init(title: "新建账号", restoreLink: nodePhase == .edit ? "恢复备份" : nil, backLabel: nil)
+            return .init(title: "新建环境", restoreLink: nodePhase == .edit ? "恢复备份" : nil, backLabel: nil)
         case .restore:
-            return .init(title: "恢复账号", restoreLink: nil, backLabel: restore.canGoToNew ? "返回新建账号" : nil)
+            return .init(title: "恢复环境", restoreLink: nil, backLabel: restore.canGoToNew ? "返回新建环境" : nil)
         }
     }
 }
@@ -40,7 +40,7 @@ struct RestoreSheetSpec: Encodable {
             return .init(primaryTitle: "继续下载", hasCancel: true)
         case .preview: return .init(primaryTitle: "恢复", secondaryTitle: "返回", hasCancel: true)
         case .failed: return .init(primaryTitle: nil, secondaryTitle: "返回", hasCancel: true, canGoToNew: true)
-        case .createdIncomplete: return .init(primaryTitle: "前往账号")
+        case .createdIncomplete: return .init(primaryTitle: "前往环境")
         case .ready(_, let restoredBrowser):
             return .init(primaryTitle: pendingNode ? "绑定网络" : "打开", secondaryTitle: pendingNode ? nil : "完成",
                          browserNote: !pendingNode && restoredBrowser ? "Google 等站点可能需要重新登录。" : nil,
@@ -51,8 +51,8 @@ struct RestoreSheetSpec: Encodable {
 
 struct ExportSheetSpec: Encodable {
     /// Combined standing note on the export form (docs/ux/README.md §8).
-    static let standardNote = "仅备份账号配置和已有登录状态，其他文件请另存。"
-    static let nodeSecretNote = "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。"
+    static let standardNote = "仅备份环境配置和已有登录状态，其他文件请另存。"
+    static let nodeSecretNote = "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。"
     static let uploadingNote = "上传的是加密后的文件，没有密码无法打开。"
     let primaryTitle: String?
     var extraTitle: String? = nil
@@ -77,7 +77,7 @@ struct ExportSheetSpec: Encodable {
         case .form:
             // Main action remains "保存到本机…" so pressing Return never uploads.
             return .init(primaryTitle: "保存到本机…", extraTitle: "生成备份链接", hasCancel: true,
-                         refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil),
+                         refusal: lifecycleRefusal ?? (stopping ? "环境正在关机，请稍候。" : nil),
                          nodeNote: includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : nil)
         case .working: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
         case .failed: return .init(primaryTitle: nil, secondaryTitle: "返回", hasCancel: true)

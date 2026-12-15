@@ -465,7 +465,7 @@ final class LifecycleWatchdogTests: XCTestCase {
         wait(for: [done], timeout: 5)
         XCTAssertTrue(rt.stopWedged, "wedged VM outside quit must set stopWedged")
         XCTAssertEqual(rt.vmState, .stopping, "wedged VM outside quit must NOT be marked .stopped")
-        XCTAssertEqual(rt.lifecycleRefusal, "账号环境未能停止，请重启 cchouse")
+        XCTAssertEqual(rt.lifecycleRefusal, "环境未能停止，请重启 cchouse")
         XCTAssertNil(rt.beginOperation(.reset), "reset must be refused while VM is wedged")
         XCTAssertNil(rt.beginOperation(.delete), "delete must be refused while VM is wedged")
         XCTAssertGreaterThanOrEqual(wedged.canStopChecks, 2)

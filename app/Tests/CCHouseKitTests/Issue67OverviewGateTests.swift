@@ -93,7 +93,7 @@ final class Issue67OverviewGateTests: XCTestCase {
         XCTAssertNotEqual(availableProbe.help, refusal)
         XCTAssertTrue(availableProbe.press())
         guard case .error(let message)? = model.dialog else { return XCTFail("Expected a persistent probe error") }
-        XCTAssertEqual(message, "请先启动账号，再检测网络。")
+        XCTAssertEqual(message, "请先启动环境，再检测网络。")
         XCTAssertNil(model.toast)
     }
 

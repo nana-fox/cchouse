@@ -14,8 +14,8 @@
 | upgrading | 1 | 正在更新… | — | progress | hidden | 0 |
 | install-failed | 1 | 安装失败 | — | firstInstall | hidden | 1 |
 | upgrade-failed | 1 | 更新失败 | — | chooseUpdate | hidden | 1 |
-| disk-mismatch-running | 1 | 账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。 | 关机 | disabled | hidden | 1 |
-| disk-mismatch-stopped | 1 | 账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。 | 导出备份… | disabled | hidden | 1 |
+| disk-mismatch-running | 1 | 环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。 | 关机 | disabled | hidden | 1 |
+| disk-mismatch-stopped | 1 | 环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。 | 导出备份… | disabled | hidden | 1 |
 | disk-mismatch-exporting | 1 | 正在导出备份 | — | disabled | hidden | 0 |
 | library-unreadable | 1 | 无法读取已安装的应用 | 重试 | disabled | available | 1 |
 | record-unreadable | 1 | 应用状态无法读取 | — | disabled | disabled | 1 |
@@ -24,19 +24,19 @@
 | export | 1 | 正在导出备份 | — | disabled | available | 0 |
 | shutdown | 0 | 正在关机… | — | disabled | hidden | 0 |
 | reset | 0 | 正在重置… | — | disabled | hidden | 0 |
-| restart | 1 | 重启账号后可用 | 重启 | disabled | available | 0 |
-| memory | 1 | 账号内存不足 | — | disabled | available | 0 |
+| restart | 1 | 重启环境后可用 | 重启 | disabled | available | 0 |
+| memory | 1 | 环境内存不足 | — | disabled | available | 0 |
 | offline | 1 | 需绑定独立网络 | 绑定网络 | disabled | available | 0 |
 | not-bound | 0 | 需绑定独立网络 | 绑定网络 | disabled | hidden | 0 |
 | connecting | 0 | 正在连接… | — | disabled | hidden | 0 |
 | network-paused | 1 | 已暂停联网 | — | disabled | available | 0 |
-| base-updating | 0 | 运行环境更新中，关闭所有账号后自动完成 | 关机 | disabled | hidden | 0 |
-| legacy-upgrade-stopped | 0 | 启动账号后自动更新，之后可安装 | 启动 | disabled | hidden | 0 |
-| legacy-upgrade-running | 0 | 重启账号后可安装 | 重启 | disabled | hidden | 0 |
-| legacy-upgrade-modified | 0 | 账号内系统文件被改过，已跳过自动更新 | 使用浏览器 / 重试 | disabled | hidden | 0 |
-| legacy-upgrade-modified-paths | 0 | 账号内系统文件被改过，已跳过自动更新 | 使用浏览器 / 重试 | disabled | hidden | 0 |
+| base-updating | 0 | 所有环境关机后，系统组件会自动完成更新 | 关机 | disabled | hidden | 0 |
+| legacy-upgrade-stopped | 0 | 启动环境后自动更新，之后可安装 | 启动 | disabled | hidden | 0 |
+| legacy-upgrade-running | 0 | 重启环境后可安装 | 重启 | disabled | hidden | 0 |
+| legacy-upgrade-modified | 0 | 环境内系统文件被改过，已跳过自动更新 | 使用浏览器 / 重试 | disabled | hidden | 0 |
+| legacy-upgrade-modified-paths | 0 | 环境内系统文件被改过，已跳过自动更新 | 使用浏览器 / 重试 | disabled | hidden | 0 |
 | legacy-upgrade-failed | 0 | 自动更新未完成，暂无法安装 | 查看日志 / 重试 | disabled | hidden | 1 |
-| legacy | 0 | 这个账号建得较早，暂时装不了 | 导出备份… | disabled | hidden | 0 |
+| legacy | 0 | 这个环境建得较早，暂时装不了 | 导出备份… | disabled | hidden | 0 |
 | keyring | 0 | 登录钥匙环不可用 | 重启 | disabled | hidden | 0 |
 | resource-unverified | 0 | 应用暂不可用 | 重启 | disabled | hidden | 0 |
 | reconnect | 1 | 无法连接到应用 | — | reconnect | hidden | 1 |
@@ -45,8 +45,8 @@
 | control-disconnected | 1 | 正在连接… | — | disabled | disabled | 0 |
 | checking-capability | 0 | 正在准备… | — | disabled | hidden | 0 |
 | space-mac-install | 1 | Mac 空间不足（需 2.1 GB） | — | disabled | hidden | 1 |
-| space-account-bytes-upgrade | 1 | 账号内空间不足（需 3.2 GB） | — | current | available | 1 |
-| space-account-inodes-install | 1 | 账号内可用文件数不足（需 5120 个） | — | disabled | hidden | 1 |
+| space-account-bytes-upgrade | 1 | 环境内空间不足（需 3.2 GB） | — | current | available | 1 |
+| space-account-inodes-install | 1 | 环境内可用文件数不足（需 5120 个） | — | disabled | hidden | 1 |
 | space-check-failed-mac | 1 | 空间检测失败 | — | disabled | hidden | 1 |
 | space-check-failed-account | 1 | 空间检测失败 | — | current | hidden | 1 |
 | opening | 1 | 正在打开… | — | progress | hidden | 0 |
@@ -63,7 +63,7 @@
 | window-update | 1 | 退出后可更新 | — | current | available | 0 |
 | windowless-update | 1 | 退出后可更新 | — | current | available | 0 |
 | update | 1 | 有可用更新 | — | chooseUpdate | hidden | 0 |
-| shutdown-open | 1 | 账号已关机 | — | current | hidden | 0 |
+| shutdown-open | 1 | 环境已关机 | — | current | hidden | 0 |
 | cached | 0 | 打开时安装 | — | firstInstall | hidden | 0 |
 | reinstall | 1 | 打开时重新安装 | — | firstInstall | hidden | 0 |
 | not-running | 1 | 未运行 | — | current | hidden | 0 |

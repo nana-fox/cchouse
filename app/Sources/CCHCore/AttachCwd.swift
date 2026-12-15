@@ -104,7 +104,7 @@ public enum AttachCwd {
         case unavailable
     }
 
-    public static let skippedNotice = "当前目录未共享，已在账号环境的家目录（~）运行。之后可在 cchouse 的「项目文件夹」里添加。"
+    public static let skippedNotice = "当前目录未共享，已在环境的家目录（~）运行。之后可在 cchouse 的「项目文件夹」里添加。"
 
     /// - Parameters:
     ///   - folders: the account's usable shared folders (ones with an open issue excluded).
@@ -120,7 +120,7 @@ public enum AttachCwd {
         }
         let snap: FolderSnapshot
         do { snap = try inspect(cwd) } catch {
-            return .home(notice: "当前目录无法共享（\(error)），已在账号环境的家目录（~）运行。")
+            return .home(notice: "当前目录无法共享（\(error)），已在环境的家目录（~）运行。")
         }
         if containsReservedShare(snap.realPath) { return .unavailable }
         var warning = FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot)
@@ -157,10 +157,10 @@ public enum AttachCwd {
 
     /// The terminal line for a directory `cch` will not offer to share.
     public static func notice(for w: FolderPolicy.Warning, path: String) -> String {
-        let tail = "已在账号环境的家目录（~）运行。"
+        let tail = "已在环境的家目录（~）运行。"
         switch w {
         case .homeDirectory:
-            return "「\(path)」是你的整个家目录（含密钥与浏览器数据），不会共享给账号环境；\(tail)请 cd 到具体项目文件夹再运行。"
+            return "「\(path)」是你的整个家目录（含密钥与浏览器数据），不会共享给环境；\(tail)请 cd 到具体项目文件夹再运行。"
         case .sensitive(let name):
             return "「\(path)」位于存放密钥或凭据的「\(name)」中，不会从终端共享；\(tail)如确需共享，请在 cchouse 的「项目文件夹」里手动添加。"
         case .systemRoot:

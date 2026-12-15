@@ -19,7 +19,7 @@ final class GuestDisplayView: VZVirtualMachineView {
         let mods = modifiers.intersection([.command, .shift, .option, .control])
         let key = key.lowercased()
         if mods == .command, hostKeys.contains(key) || tabs.contains(where: { $0.keyEquivalent == key }) { return true }
-        return key == "r" && mods == [.command, .shift] // 从备份恢复账号…
+        return key == "r" && mods == [.command, .shift] // 从备份恢复环境…
     }
 
     private var workspaceTabs: [AppModel.Tab] {
@@ -556,7 +556,7 @@ final class GuestDisplayView: VZVirtualMachineView {
         if Self.isHostShortcut(key: key, modifiers: event.modifierFlags, tabs: workspaceTabs) {
             if key == AppModel.Tab.application.keyEquivalent { return routeHostShortcut(event) }
             claimHostKey(event)
-            return false // the main menu: Quit / Preferences / Hide / Minimize / 视图 tabs / 恢复账号
+            return false // the main menu: Quit / Preferences / Hide / Minimize / 视图 tabs / 恢复环境
         }
         guard inputRuntime != nil else { return false }
         keyDown(with: event) // one path for every guest ⌘ key, whichever way AppKit delivered it

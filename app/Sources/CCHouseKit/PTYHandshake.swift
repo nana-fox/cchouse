@@ -13,9 +13,9 @@ enum PTYHandshake {
         let code: String
         let message: String
 
-        static let unsupported = Self(code: "unsupported", message: "账号环境协议版本或所需能力不匹配，请升级并重启账号")
+        static let unsupported = Self(code: "unsupported", message: "环境协议版本或所需能力不匹配，请升级并重启环境")
         static let unavailable = Self(code: "cwd_unavailable", message: "共享目录实例已变化，请重试")
-        static let timeout = Self(code: "busy", message: "账号环境终端服务响应超时或已断开")
+        static let timeout = Self(code: "busy", message: "环境终端服务响应超时或已断开")
     }
 
     static func run(fd: Int32, open: PTYFrame.Open2, timeout: TimeInterval = 5) -> Result<Accepted, Failure> {

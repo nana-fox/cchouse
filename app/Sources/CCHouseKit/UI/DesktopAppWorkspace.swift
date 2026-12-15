@@ -32,7 +32,7 @@ struct DesktopOpenPrompt {
     }
 
     static func updateMessage(account: String, current: String, target: String) -> String {
-        "仅更新账号「\(account)」中的应用。\n\(current) → \(target)"
+        "仅更新环境「\(account)」中的应用。\n\(current) → \(target)"
     }
 
     var title: String {

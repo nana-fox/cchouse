@@ -24,7 +24,7 @@ final class ControlSocketTests: XCTestCase {
             }
             let stopped = try output(["state": "waiting_vm", "active": false, "ownership": "verified",
                                       "runtime_availability": "stopped"])
-            XCTAssertTrue(stopped.contains("本机已配置 · 账号已关机，服务不可用"))
+            XCTAssertTrue(stopped.contains("本机已配置 · 环境已关机，服务不可用"))
             let running = try output(["state": "running", "active": true, "ownership": "verified",
                                       "runtime_availability": "forwarding"])
             XCTAssertTrue(running.contains("本机已配置 · 服务可用"))
@@ -187,7 +187,7 @@ final class ControlSocketTests: XCTestCase {
             XCTAssertEqual(unavailable.status, 1)
 
             let ambiguous = try runPlugin(root, args, request: request,
-                                          reply: ControlResponse.error("请指定账号", code: "account_ambiguous",
+                                          reply: ControlResponse.error("请指定环境", code: "account_ambiguous",
                                                                        extra: ["extra": ["accounts": ["chosen", "fixture"]]]))
             XCTAssertEqual(ambiguous.status, 2)
             for value in ["-a", "chosen", "fixture"] { XCTAssertTrue(ambiguous.error.contains(value), ambiguous.error) }
@@ -333,7 +333,7 @@ final class ControlSocketTests: XCTestCase {
             let unknown = try capture(process(root, ["plugin", "bogus"]))
             XCTAssertEqual(unknown.status, 2)
             XCTAssertTrue(unknown.error.contains("未知的扩展子命令"), unknown.error)
-            XCTAssertFalse(unknown.error.contains("账号不存在"), unknown.error)
+            XCTAssertFalse(unknown.error.contains("环境不存在"), unknown.error)
         }
     }
 

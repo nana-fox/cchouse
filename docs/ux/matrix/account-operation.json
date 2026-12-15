@@ -9,13 +9,13 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "重启",
-    "status" : "正在重启账号…"
+    "status" : "正在重启环境…"
   },
   {
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "重置",
-    "status" : "正在重置账号…"
+    "status" : "正在重置环境…"
   },
   {
     "canBeginAnotherOperation" : false,
@@ -39,7 +39,7 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "删除",
-    "status" : "正在删除账号…"
+    "status" : "正在删除环境…"
   },
   {
     "canBeginAnotherOperation" : true,
@@ -51,7 +51,7 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "待恢复重置",
-    "status" : "正在恢复账号环境，请重启 cchouse"
+    "status" : "正在恢复环境，请重启 cchouse"
   },
   {
     "canBeginAnotherOperation" : false,
