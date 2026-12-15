@@ -27,7 +27,7 @@ use crate::{
 
 const HEADER_LEN: usize = 12;
 const DNS_TIMEOUT: Duration = Duration::from_secs(8);
-const REUSE_BUDGET: Duration = Duration::from_millis(2_500);
+const REUSE_HEDGE_DELAY: Duration = Duration::from_millis(2_500);
 const PREFERRED_BUDGET: Duration = Duration::from_secs(5);
 const PORT_443_BUDGET: Duration = Duration::from_secs(4);
 const DNS_IDLE: Duration = Duration::from_secs(10);
@@ -205,20 +205,30 @@ impl Pool {
             let now = Instant::now();
             if now < deadline {
                 let remaining = deadline - now;
-                let reuse_deadline = now + REUSE_BUDGET.min(remaining / 2);
-                let reused = timeout_at(reuse_deadline, async {
+                let hedge_at = now + REUSE_HEDGE_DELAY.min(remaining / 2);
+                let reuse_fut = async move {
                     let answer = query_resolver(&mut stream, wire).await?;
                     let reply = validate_reply(&answer, query)?;
-                    Ok::<_, io::Error>((answer, reply))
-                })
-                .await;
-                match reused {
-                    Ok(Ok((answer, reply))) => {
+                    Ok::<_, io::Error>((stream, answer, reply))
+                };
+                tokio::pin!(reuse_fut);
+                let hedge_sleep = tokio::time::sleep_until(hedge_at);
+                tokio::pin!(hedge_sleep);
+
+                // Phase 1: give the pooled socket an exclusive head start so healthy
+                // low/medium-RTT paths avoid extra dials.
+                let phase1 = tokio::select! {
+                    biased;
+                    result = &mut reuse_fut => Some(result),
+                    () = &mut hedge_sleep => None,
+                };
+                match phase1 {
+                    Some(Ok((stream, answer, reply))) => {
                         *lane = Some(PooledStream { resolver, stream });
                         tracked.received();
                         return Ok((answer, reply));
                     }
-                    Ok(Err(error))
+                    Some(Err(error))
                         if matches!(
                             error.kind(),
                             io::ErrorKind::UnexpectedEof
@@ -230,14 +240,73 @@ impl Pool {
                         // Idle resolvers may close a lane. Reopen through the
                         // current preferred resolver, then try the rest if needed.
                     }
-                    Ok(Err(_)) | Err(_) => {
-                        // A timed-out or malformed reply on a reused lane discards the
-                        // stale socket and fails over to a backup resolver first.
+                    Some(Err(_)) => {
+                        // A malformed/unexpected reply on a reused lane discards the
+                        // socket and fails over to a backup resolver first.
                         demoted_resolver = Some(resolver);
+                    }
+                    None => {
+                        // Phase 2: keep the slow reused lane in flight up to `deadline`
+                        // while hedging fresh fallback resolver(s) concurrently so
+                        // high-RTT retransmits still succeed without ServFail while
+                        // blackholed pooled sockets fail over cleanly.
+                        let fallback_fut =
+                            self.dial_fresh(proxy, wire, query, deadline, Some(resolver));
+                        tokio::pin!(fallback_fut);
+                        let mut reuse_done = false;
+                        let mut fallback_done = false;
+                        while !reuse_done || !fallback_done {
+                            tokio::select! {
+                                biased;
+                                result = &mut reuse_fut, if !reuse_done => {
+                                    reuse_done = true;
+                                    if let Ok((stream, answer, reply)) = result {
+                                        *lane = Some(PooledStream { resolver, stream });
+                                        tracked.received();
+                                        return Ok((answer, reply));
+                                    }
+                                }
+                                result = &mut fallback_fut, if !fallback_done => {
+                                    fallback_done = true;
+                                    if let Ok((index, stream, answer, reply)) = result {
+                                        self.set_preferred(index);
+                                        *lane = Some(PooledStream {
+                                            resolver: index,
+                                            stream,
+                                        });
+                                        tracked.received();
+                                        return Ok((answer, reply));
+                                    }
+                                }
+                            }
+                        }
+                        return Err(io::Error::other(
+                            "no TCP DNS resolver replied through the proxy",
+                        ));
                     }
                 }
             }
         }
+        let (index, stream, answer, reply) = self
+            .dial_fresh(proxy, wire, query, deadline, demoted_resolver)
+            .await?;
+        self.set_preferred(index);
+        *lane = Some(PooledStream {
+            resolver: index,
+            stream,
+        });
+        tracked.received();
+        Ok((answer, reply))
+    }
+
+    async fn dial_fresh(
+        &self,
+        proxy: &ProxyConfig,
+        wire: &[u8],
+        query: &Message,
+        deadline: Instant,
+        demoted_resolver: Option<usize>,
+    ) -> io::Result<(usize, TcpStream, Vec<u8>, Message)> {
         let preferred = self.preferred.load(Ordering::Relaxed).checked_sub(1);
         let demoted =
             demoted_resolver.is_some_and(|failed| preferred == Some(failed) || preferred.is_none());
@@ -282,13 +351,7 @@ impl Pool {
                 Ok::<_, io::Error>((stream, answer, reply))
             };
             if let Ok(Ok((stream, answer, reply))) = timeout_at(attempt_deadline, attempt).await {
-                self.set_preferred(index);
-                *lane = Some(PooledStream {
-                    resolver: index,
-                    stream,
-                });
-                tracked.received();
-                return Ok((answer, reply));
+                return Ok((index, stream, answer, reply));
             }
         }
         Err(io::Error::other(
@@ -355,7 +418,8 @@ impl Pool {
         {
             return Some(answer);
         }
-        let deadline = Instant::now() + DNS_TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + DNS_TIMEOUT;
         match timeout_at(
             deadline,
             self.exchange(proxy, wire, query, activity, deadline),
@@ -371,7 +435,9 @@ impl Pool {
                 Some(answer)
             }
             _ => {
-                activity.record_fast_failure();
+                if started.elapsed() < activity.fast_fail_max_age() {
+                    activity.record_fast_failure();
+                }
                 local_reply(query, false)
             }
         }
@@ -640,6 +706,10 @@ mod tests {
                         Ipv4Addr::new(req[4], req[5], req[6], req[7]),
                         u16::from_be_bytes([req[8], req[9]]),
                     );
+                    if mode == "slow_primary_only" && dst != TCP_DNS_RESOLVERS[0] {
+                        let _ = socket.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        return;
+                    }
                     if socket
                         .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
                         .await
@@ -662,6 +732,10 @@ mod tests {
                                     let bad_wire = bad.to_vec().unwrap();
                                     let _ = write_message(&mut socket, &bad_wire).await;
                                     return;
+                                } else if mode == "slow_primary_only" {
+                                    // Reply past the hedge head-start (600ms on a 1200ms deadline)
+                                    // but before the overall deadline.
+                                    tokio::time::sleep(Duration::from_millis(800)).await;
                                 }
                             }
                         }
@@ -707,7 +781,10 @@ mod tests {
         let (proxy, server) = start_mock_socks5_dns("blackhole").await;
         let pool = Pool::default();
         pool.set_preferred(0);
-        let activity = Activity::new(std::sync::Arc::new(tokio::sync::Notify::new()));
+        let activity = Activity::new(
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            crate::health::PRODUCTION.stall,
+        );
 
         let (w1, q1) = make_query(1, "first.example.");
         let (_, r1) = pool
@@ -734,7 +811,7 @@ mod tests {
         )
         .await
         .expect("pooled failover must finish before total deadline")
-        .expect("blackholed pooled socket should time out and fail over to backup");
+        .expect("blackholed pooled socket should hedge and fail over to backup");
         assert_eq!(
             r2.answers[0].data,
             RData::A(A::new(203, 0, 113, 2)),
@@ -744,11 +821,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pooled_socket_slow_reply_after_hedge_still_succeeds_without_servfail() {
+        let (proxy, server) = start_mock_socks5_dns("slow_primary_only").await;
+        let pool = Pool::default();
+        pool.set_preferred(0);
+        let activity = Activity::new(
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            crate::health::PRODUCTION.stall,
+        );
+
+        let (w1, q1) = make_query(20, "first.example.");
+        let (_, r1) = pool
+            .exchange(
+                &proxy,
+                &w1,
+                &q1,
+                &activity,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("first query populates pooled lane");
+        assert_eq!(r1.answers[0].data, RData::A(A::new(203, 0, 113, 1)));
+
+        // Query #2 replies on the reused lane at 800ms (> 600ms hedge delay, < 1200ms deadline)
+        // while backup resolvers reject connections: hedging must keep the reused lane alive
+        // and return its valid answer instead of dropping it at the hedge delay.
+        let (w2, q2) = make_query(21, "second.example.");
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let (_, r2) = timeout_at(
+            deadline,
+            pool.exchange(&proxy, &w2, &q2, &activity, deadline),
+        )
+        .await
+        .expect("slow reused lane must finish before deadline")
+        .expect("slow-but-healthy reused lane must succeed after hedge delay");
+        assert_eq!(r2.answers[0].data, RData::A(A::new(203, 0, 113, 1)));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn pooled_socket_invalid_reply_discards_and_fails_over_to_backup_resolver() {
         let (proxy, server) = start_mock_socks5_dns("invalid_reply").await;
         let pool = Pool::default();
         pool.set_preferred(0);
-        let activity = Activity::new(std::sync::Arc::new(tokio::sync::Notify::new()));
+        let activity = Activity::new(
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            crate::health::PRODUCTION.stall,
+        );
 
         let (w1, q1) = make_query(10, "first.example.");
         pool.exchange(

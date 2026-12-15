@@ -244,6 +244,7 @@ struct WarmCheck {
 #[derive(Clone, Copy)]
 pub(crate) struct Check {
     pub(crate) due: Instant,
+    pub(crate) fast_fail: bool,
     warm: Option<WarmCheck>,
     cold_deadline: Instant,
 }
@@ -357,6 +358,7 @@ impl Health {
             let due = fast_fail.triggered.max(self.next_round).min(cold_deadline);
             return Some(Check {
                 due,
+                fast_fail: true,
                 warm: None,
                 cold_deadline,
             });
@@ -376,12 +378,14 @@ impl Health {
             let hedge = (due + self.timing.warm_head_start).min(deadline);
             Some(Check {
                 due,
+                fast_fail: false,
                 warm: Some(WarmCheck { hedge, deadline }),
                 cold_deadline,
             })
         } else {
             Some(Check {
                 due,
+                fast_fail: false,
                 warm: None,
                 cold_deadline,
             })
@@ -671,12 +675,13 @@ mod tests {
             last_verified: past,
             timing: PRODUCTION,
         };
-        let activity = Activity::new(Arc::new(Notify::new()));
+        let activity = Activity::new(Arc::new(Notify::new()), PRODUCTION.stall);
         let mut tracked = activity.track();
         tracked.waiting();
         let pending_since = activity.pending().unwrap().waiting_since.unwrap();
         let check = health.due(&activity).expect("pending work yields check");
         assert!(check.warm.is_none());
+        assert!(!check.fast_fail);
         assert_eq!(check.due, pending_since + PRODUCTION.stall);
         assert_eq!(check.cold_deadline, pending_since + PRODUCTION.cold_limit);
     }
@@ -699,7 +704,7 @@ mod tests {
             last_verified: past,
             timing: PRODUCTION,
         };
-        let activity = Activity::new(Arc::new(Notify::new()));
+        let activity = Activity::new(Arc::new(Notify::new()), PRODUCTION.stall);
         activity.record_fast_failure_at(first);
         activity.record_fast_failure_at(second);
         activity.record_fast_failure_at(now);
@@ -708,6 +713,7 @@ mod tests {
         assert!(pending.waiting_since.is_none());
         let check = health.due(&activity).expect("fast fail yields check");
         assert!(check.warm.is_none());
+        assert!(check.fast_fail);
         assert_eq!(check.due, now);
         assert!(
             check.cold_deadline >= now + PRODUCTION.cold_limit - PRODUCTION.stall,
@@ -733,7 +739,7 @@ mod tests {
             last_verified: past,
             timing: PRODUCTION,
         };
-        let activity = Activity::new(Arc::new(Notify::new()));
+        let activity = Activity::new(Arc::new(Notify::new()), PRODUCTION.stall);
         for _ in 0..crate::activity::FAST_FAIL_THRESHOLD {
             activity.record_fast_failure();
         }
@@ -772,6 +778,17 @@ mod tests {
         assert!(
             round2_cold >= Duration::from_millis(14_500),
             "round 2 cold budget too tight: {round2_cold:?}"
+        );
+        // Cold-only path (!has_warm) after stall preserves full connect + cold_query
+        // budget and keeps >=14.5s even after a recheck throttle interval.
+        assert!(
+            PRODUCTION.cold_limit - PRODUCTION.stall >= PRODUCTION.connect + PRODUCTION.cold_query,
+            "cold-only path budget too tight"
+        );
+        assert!(
+            PRODUCTION.cold_limit - PRODUCTION.stall - PRODUCTION.recheck
+                >= Duration::from_millis(14_500),
+            "post-recheck cold budget too tight"
         );
     }
 

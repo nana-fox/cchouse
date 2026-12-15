@@ -1572,7 +1572,7 @@ async fn unseeded_dns_pool_keeps_time_for_slow_port_443_after_port_53_failures()
             endpoint: proxy.endpoint,
             auth: None,
         };
-        let activity = Activity::new(Arc::new(tokio::sync::Notify::new()));
+        let activity = Activity::new(Arc::new(tokio::sync::Notify::new()), PRODUCTION.stall);
         let pool = Pool::default();
         let response = timeout(
             Duration::from_secs(8),
