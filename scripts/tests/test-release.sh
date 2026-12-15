@@ -574,10 +574,14 @@ echo "PASS packaged runtime smoke"
             "dry-run-with-sparkle-ok": "9",
         }.get(case, "8")
         plist_data = dict(info, CFBundleShortVersionString=source_version, CFBundleVersion=source_build)
-        if case in ("success", "dry-run-with-sparkle", "dry-run-with-sparkle-ok"):
-            plist_data["SUPublicEDKey"] = ed_pub_b64
-        elif case == "wrong-bundle-pub-key":
+        if case == "wrong-bundle-pub-key":
             plist_data["SUPublicEDKey"] = other_ed_pub_b64
+        elif case == "missing-bundle-pub-key":
+            plist_data.pop("SUPublicEDKey", None)
+        elif case == "empty-bundle-pub-key":
+            plist_data["SUPublicEDKey"] = ""
+        elif publish or case in ("dry-run-with-sparkle", "dry-run-with-sparkle-ok"):
+            plist_data["SUPublicEDKey"] = ed_pub_b64
         (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(plist_data))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
@@ -801,12 +805,14 @@ echo "PASS packaged runtime smoke"
         "bad-nested-team": "app signature gate: unexpected TeamIdentifier (got 'WRONGTEAM1', expected 'LTLULSL8A2'): Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater",
         "bad-sparkle-archive": "Sparkle archive SHA-256 mismatch",
         "wrong-bundle-pub-key": "EdDSA signature does not match --dmg and --public-key",
+        "missing-bundle-pub-key": "DMG Info.plist is missing SUPublicEDKey",
+        "empty-bundle-pub-key": "DMG Info.plist is missing SUPublicEDKey",
     }
     for case in ci_field_cases:
         assert_ci_field(case)
 
     for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-no-runtime", "bad-nested-timestamp", "bad-nested-team",
-                 "bad-sparkle-archive", "wrong-bundle-pub-key",
+                 "bad-sparkle-archive", "wrong-bundle-pub-key", "missing-bundle-pub-key", "empty-bundle-pub-key",
                  "no-ticket", "gatekeeper-fails",
                  "stale-commit", "wrong-bundle", "smoke-fails", "invalid-runtime", "missing-musl", *evidence_refusals):
         kwargs = {"receipt_mode": "layout-only"} if case == "heavy-layout-only-smoke" else {}
@@ -1142,12 +1148,24 @@ echo "PASS packaged runtime smoke"
     sign_tools.mkdir()
     sign_dispatch = sign_tools / "dispatch"
     sign_dispatch.write_text(r'''#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, shutil, subprocess, sys
 from pathlib import Path
 
 tool, *args = [Path(sys.argv[0]).name, *sys.argv[1:]]
-if tool == "shasum":
-    if args[-1] == os.environ["MOCK_XRAY_ZIP"]:
+if tool == "curl":
+    assert "--proto" in args and args[args.index("--proto") + 1] == "=https", args
+    assert "--proto-redir" in args and args[args.index("--proto-redir") + 1] == "=https", args
+    assert "--tlsv1.2" in args, args
+    out_path = Path(args[args.index("-o") + 1])
+    if os.environ.get("MOCK_XRAY_BAD_DOWNLOAD") == "1":
+        out_path.write_bytes(b"corrupted xray archive")
+    else:
+        shutil.copyfile(os.environ["MOCK_XRAY_ZIP"], out_path)
+    sys.exit(0)
+elif tool == "shasum":
+    if args[-1] == os.environ.get("MOCK_XRAY_ZIP") or (
+        os.environ.get("MOCK_XRAY_BAD_DOWNLOAD") != "1" and Path(args[-1]).read_bytes() == Path(os.environ["MOCK_XRAY_ZIP"]).read_bytes()
+    ):
         print("233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26  " + args[-1])
         sys.exit(0)
     sys.exit(subprocess.call(["/usr/bin/shasum", *args]))
@@ -1185,7 +1203,7 @@ elif tool == "codesign":
     sys.exit(0)
 ''')
     sign_dispatch.chmod(0o755)
-    for t in ("shasum", "git", "swift", "xcrun", "otool", "install_name_tool", "security", "codesign"):
+    for t in ("curl", "shasum", "git", "swift", "xcrun", "otool", "install_name_tool", "security", "codesign"):
         (sign_tools / t).symlink_to(sign_dispatch)
 
     def run_build_app(label, cli_args, team_id="not set", apple_anchor="0", identities="", extra_env=None):
@@ -1263,4 +1281,43 @@ elif tool == "codesign":
     ], final_seven
     assert all("--options" in c and "runtime" in c for c in final_seven), final_seven
     print("PASS build-app signs with --options runtime only for Apple-issued identities with a Team ID")
+
+    # 5. build-app.sh Xray download must enforce --proto-redir '=https' and verify SHA-256 BEFORE moving into cache.
+    xray_cache_dir = sign_repo / "app/.cache/xray/v26.11.9"
+    shutil.rmtree(sign_repo / "app/.cache", ignore_errors=True)
+    bad_dl_env = dict(
+        os.environ,
+        PATH=f"{sign_tools}:{os.environ['PATH']}",
+        CCH_GATEWAY_LIB_DIR=str(sign_lib),
+        CCH_GUESTD_DIR=str(sign_guest),
+        MOCK_XRAY_ZIP=str(xray_zip),
+        MOCK_XRAY_BAD_DOWNLOAD="1",
+        MOCK_SWIFT_BIN=str(swift_bin),
+        MOCK_CS_LOG=str(sign_repo / "bad-xray.codesign.jsonl"),
+        MOCK_TEAM_ID="not set",
+        MOCK_APPLE_ANCHOR="0",
+    )
+    bad_dl_env.pop("CCH_XRAY_ZIP", None)
+    bad_dl = subprocess.run(
+        ["bash", str(sign_repo / "app/scripts/build-app.sh")],
+        env=bad_dl_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert bad_dl.returncode != 0 and "xray archive SHA-256 mismatch" in bad_dl.stderr, (bad_dl.stdout, bad_dl.stderr)
+    assert not (xray_cache_dir / "Xray-macos-arm64-v8a.zip").exists(), list(xray_cache_dir.glob("*")) if xray_cache_dir.exists() else []
+    assert not list(xray_cache_dir.glob("*")), list(xray_cache_dir.glob("*"))
+
+    good_dl_env = dict(bad_dl_env, MOCK_XRAY_BAD_DOWNLOAD="0")
+    good_dl = subprocess.run(
+        ["bash", str(sign_repo / "app/scripts/build-app.sh")],
+        env=good_dl_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert good_dl.returncode == 0, (good_dl.stdout, good_dl.stderr)
+    assert (xray_cache_dir / "Xray-macos-arm64-v8a.zip").is_file()
+    print("PASS build-app enforces --proto-redir '=https' and verifies Xray SHA-256 before caching")
 PY

@@ -61,6 +61,7 @@ enum BackupLinkReadResult: Equatable, Sendable {
 
 struct BackupLinkStore: Sendable {
     let paths: CCHPaths
+    private static let maxRecordBytes = 64 * 1024
 
     private static func makeEncoder() -> JSONEncoder {
         let enc = JSONEncoder()
@@ -75,23 +76,40 @@ struct BackupLinkStore: Sendable {
         return dec
     }
 
+    private func openLinksDirectory(create: Bool) throws -> FileOps.PrivateDirectory? {
+        guard let rootDir = try FileOps.PrivateDirectory.openTrustedRoot(paths.root, create: create) else {
+            return nil
+        }
+        if create {
+            let secretsDir = try rootDir.ensureDirectory("secrets", mode: 0o700)
+            let linksDir = try secretsDir.ensureDirectory("backup-links", mode: 0o700)
+            linksDir.excludeFromBackup()
+            return linksDir
+        }
+        guard let secretsDir = try rootDir.openDirectory("secrets", mode: 0o700) else {
+            return nil
+        }
+        return try secretsDir.openDirectory("backup-links", mode: 0o700)
+    }
+
+    private func fileName(_ id: AccountID) -> String { "\(id.rawValue).json" }
+
     /// Distinguishes three outcomes (P1-A):
     /// - `.missing`: file is absent (`ENOENT`), or belongs to a different account instance (`machineIdB64` mismatch).
     /// - `.loaded(record)`: valid v1 record for this account instance.
-    /// - `.unreadable`: I/O / permission / non-regular-file error, or JSON decode failure / unknown version.
+    /// - `.unreadable`: I/O / permission / symlink / non-regular-file / size error, or JSON decode failure / unknown version.
     func read(_ id: AccountID, expectedMachineIDB64: String? = nil) -> BackupLinkReadResult {
-        let url = paths.backupLinkSecret(id)
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        if fd < 0 {
-            return errno == ENOENT ? .missing : .unreadable
-        }
-        defer { close(fd) }
-        var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        let data: Data
+        do {
+            guard let dir = try openLinksDirectory(create: false),
+                  let raw = try dir.readPrivate(fileName(id), limit: Self.maxRecordBytes, mode: 0o600) else {
+                return .missing
+            }
+            data = raw
+        } catch {
             return .unreadable
         }
-        guard let data = try? Data(contentsOf: url),
-              let rec = try? Self.makeDecoder().decode(BackupLinkRecord.self, from: data),
+        guard let rec = try? Self.makeDecoder().decode(BackupLinkRecord.self, from: data),
               rec.version == BackupLinkRecord.currentVersion else {
             return .unreadable
         }
@@ -115,79 +133,60 @@ struct BackupLinkStore: Sendable {
             try unlinkRaw(id)
             return
         }
-        var dir = paths.backupLinkSecretsDir
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard chmod(dir.path, 0o700) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        guard let dir = try openLinksDirectory(create: true) else {
+            throw POSIXError(.EIO)
         }
-        var rv = URLResourceValues()
-        rv.isExcludedFromBackup = true
-        try? dir.setResourceValues(rv)
-
         let data = try Self.makeEncoder().encode(record)
-        let dest = paths.backupLinkSecret(id)
-        try FileOps.writeAtomically(data, to: dest, mode: 0o600)
+        try dir.writePrivate(data, to: fileName(id), mode: 0o600)
     }
 
     func unlinkRaw(_ id: AccountID) throws {
-        let dest = paths.backupLinkSecret(id)
-        if unlink(dest.path) != 0, errno != ENOENT {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+        guard let dir = try openLinksDirectory(create: false) else { return }
+        try dir.unlinkEntry(fileName(id))
     }
 
     /// Used by `AccountStore.settleDelete`: removes the link secret only when its recorded
-    /// stable `accountMachineIDB64` matches the deleted account instance. Propagates I/O errors
-    /// so the delete transaction retries cleanly.
+    /// stable `accountMachineIDB64` matches the deleted account instance. Propagates I/O and
+    /// permission errors so the delete transaction retries cleanly without blindly deleting.
     func deleteIfMatches(_ id: AccountID, machineIdB64: String) throws {
-        let dest = paths.backupLinkSecret(id)
-        let fd = Darwin.open(dest.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        if fd < 0 {
-            if errno == ENOENT { return }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        var st = stat()
-        guard fstat(fd, &st) == 0 else {
-            let err = errno
-            close(fd)
-            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG else {
-            close(fd)
+        guard let dir = try openLinksDirectory(create: false) else { return }
+        let name = fileName(id)
+        guard let data = try dir.readPrivate(name, limit: Self.maxRecordBytes, mode: 0o600) else {
             return
         }
-        close(fd)
-        let data = try Data(contentsOf: dest)
         guard let rec = try? Self.makeDecoder().decode(BackupLinkRecord.self, from: data),
               rec.version == BackupLinkRecord.currentVersion else {
             // Unreadable or unknown version: keep intact rather than blindly deleting.
             return
         }
         guard rec.accountMachineIDB64 == machineIdB64 else { return }
-        try unlinkRaw(id)
+        try dir.unlinkEntry(name)
     }
 
     /// Removes expired `active` entries on startup. Never clears `activationPending`
     /// before server reconciliation (P1-D). Never deletes on read/decode failure.
     func sweepExpired(now: Date = Date()) {
         guard DataLayout.check(paths.root) == nil,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: paths.backupLinkSecretsDir.path) else {
+              let dir = try? openLinksDirectory(create: false),
+              let names = try? dir.entries() else {
             return
         }
         for name in names where name.hasSuffix(".json") {
             let rawID = String(name.dropLast(".json".count))
-            guard let id = AccountID(rawID), var rec = load(id) else { continue }
+            guard AccountID(rawID) != nil,
+                  let data = try? dir.readPrivate(name, limit: Self.maxRecordBytes, mode: 0o600),
+                  var rec = try? Self.makeDecoder().decode(BackupLinkRecord.self, from: data),
+                  rec.version == BackupLinkRecord.currentVersion else { continue }
             var changed = false
             if let active = rec.active, now >= active.expiresAt {
                 rec.active = nil
                 changed = true
             }
             if !changed { continue }
-            let dest = paths.backupLinkSecret(id)
             if rec.active == nil && rec.activationPending == nil {
-                _ = unlink(dest.path)
-            } else if let data = try? Self.makeEncoder().encode(rec) {
-                try? FileOps.writeAtomically(data, to: dest, mode: 0o600)
+                try? dir.unlinkEntry(name)
+            } else if let encoded = try? Self.makeEncoder().encode(rec) {
+                try? dir.writePrivate(encoded, to: name, mode: 0o600)
             }
         }
     }
@@ -335,15 +334,35 @@ struct BackupLinkDownloadStore: Sendable {
     }
 
     private func loadStateThrowing(at url: URL) throws -> DownloadState? {
-        switch probeFile(at: url) {
-        case .missing:
-            return nil
-        case .unreadable:
-            throw POSIXError(.EACCES)
-        case .regular:
-            let data = try Data(contentsOf: url)
-            return try Self.makeDecoder().decode(DownloadState.self, from: data)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
         }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              (st.st_mode & 0o077) == 0,
+              st.st_size >= 0,
+              st.st_size <= 64 * 1024 else {
+            throw POSIXError(.EACCES)
+        }
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress!, raw.count)
+            }
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if n == 0 { break }
+            if data.count + n > 64 * 1024 { throw POSIXError(.EIO) }
+            data.append(buf, count: n)
+        }
+        return try Self.makeDecoder().decode(DownloadState.self, from: data)
     }
 
     func saveState(_ state: DownloadState) throws {
