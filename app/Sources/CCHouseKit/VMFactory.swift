@@ -257,10 +257,14 @@ enum VMFactory {
         } else {
             FileManager.default.createFile(atPath: i.consoleLog.path, contents: nil, attributes: [.posixPermissions: 0o600])
             if let out = try? FileHandle(forWritingTo: i.consoleLog) {
-                out.truncateFile(atOffset: 0)
-                let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
-                serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
-                c.serialPorts = [serial]
+                do {
+                    try out.truncate(atOffset: 0)
+                    let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+                    serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
+                    c.serialPorts = [serial]
+                } catch {
+                    try? out.close()
+                }
             }
         }
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).

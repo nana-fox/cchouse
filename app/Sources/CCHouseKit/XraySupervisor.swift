@@ -244,6 +244,7 @@ final class XraySupervisor: @unchecked Sendable {
     /// stdin, and an exit that `stop()` did not cause reports `onUnexpectedExit`. Tests launch stand-ins.
     func launch(_ p: Process, config: Data, onUnexpectedExit: ((Int32) -> Void)? = nil) throws {
         let stdin = Pipe()
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         p.standardInput = stdin
         // Xray may echo config fragments (UUIDs, keys, passwords in any escaping) on errors: its output
         // is read through a Pipe and only fixed category labels are logged (XrayDiagnosticLog).
@@ -263,9 +264,15 @@ final class XraySupervisor: @unchecked Sendable {
         p.standardOutput = output; p.standardError = output
         let drained = DispatchSemaphore(value: 0)
         output.fileHandleForReading.readabilityHandler = { h in
-            let d = h.availableData
-            if d.isEmpty { h.readabilityHandler = nil; drained.signal(); return }
-            diag.feed(d)
+            var buf = [UInt8](repeating: 0, count: 16_384)
+            var n: Int
+            repeat { n = Darwin.read(h.fileDescriptor, &buf, buf.count) } while n < 0 && errno == EINTR
+            if n > 0 {
+                diag.feed(Data(buf.prefix(n)))
+            } else if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+                h.readabilityHandler = nil
+                drained.signal()
+            }
         }
         let finishing = finishing
         p.terminationHandler = { [weak self] proc in
@@ -298,8 +305,33 @@ final class XraySupervisor: @unchecked Sendable {
         Self.track(p.processIdentifier)
         writePidfile(p)
         if !p.isRunning { Self.untrack(p.processIdentifier) } // died before it was tracked
-        stdin.fileHandleForWriting.write(config)
+        var stdinWriteError: Error?
+        if !config.isEmpty {
+            do {
+                try stdin.fileHandleForWriting.write(contentsOf: config)
+            } catch {
+                stdinWriteError = error
+            }
+        }
         try? stdin.fileHandleForWriting.close()
+        if let stdinWriteError {
+            // The kernel tears down a fast-exiting child's fds slightly before Foundation flips
+            // `p.isRunning` to false; wait briefly so EPIPE maps cleanly to `Failure.exited`.
+            if p.isRunning {
+                let deadline = Date().addingTimeInterval(0.5)
+                while p.isRunning && Date() < deadline { usleep(5_000) }
+            }
+            if !p.isRunning {
+                Self.untrack(p.processIdentifier)
+                removePidfile(for: p.processIdentifier)
+                lock.withLock { if child?.process === p { child = nil; _endpoint = nil } }
+                throw Failure.exited(p.terminationStatus)
+            }
+            // The child stayed alive without reading its config: halt it so no orphan leaks.
+            lock.withLock { if child?.process === p { child = nil; _endpoint = nil } }
+            halt(p)
+            throw stdinWriteError
+        }
         launchHook?(.afterRun)
         // A stop() that took `p` before run() had nothing to terminate: halt the late start here.
         if lock.withLock({ child?.process !== p }) { halt(p) }

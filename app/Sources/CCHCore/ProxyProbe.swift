@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Node checks through a SOCKS5 upstream (the gateway's numeric IPv4 proxy: local Xray or a direct node).
@@ -118,6 +119,7 @@ public struct ProxyProbe: Sendable {
         p.arguments = args
         p.environment = ["PATH": "/usr/bin:/bin"]
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
         do { try p.run() } catch { throw ProbeError.helper("无法运行 cch-nethelper：\(error.localizedDescription)") }
         let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
@@ -127,8 +129,18 @@ public struct ProxyProbe: Sendable {
         try? inPipe.fileHandleForWriting.close()
         var err = Data()
         let errDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async { err = errPipe.fileHandleForReading.readDataToEndOfFile(); errDone.signal() }
-        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
+        DispatchQueue.global().async {
+            err = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            errDone.signal()
+        }
+        let out: Data
+        do {
+            out = try outPipe.fileHandleForReading.readToEnd() ?? Data()
+        } catch {
+            errDone.wait()
+            p.waitUntilExit()
+            throw error
+        }
         errDone.wait()
         p.waitUntilExit()
         if p.terminationReason == .uncaughtSignal { throw ProbeError.timeout }

@@ -151,7 +151,7 @@ struct DiagnosticsExporter {
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return "" }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
         p.waitUntilExit()
         return String(decoding: data.prefix(256 * 1024), as: UTF8.self)
     }
