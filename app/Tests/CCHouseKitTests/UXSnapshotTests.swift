@@ -2062,6 +2062,7 @@ final class UXSnapshotTests: XCTestCase {
         var registration = try DesktopAppRegistration.admitDevice(in: directory, root: root, disk: DesktopDiskIdentity(disk: disk))
         registration.apps = [.init(version: "1.0.0", digest: String(repeating: "a", count: 64))]
         try registration.write(in: directory, root: root)
+        rt.desktopApps.refreshRegistration()
         model.setTab(.application)
         XCTAssertEqual(model.visibleTab, .application)
         XCTAssertEqual(rt.vmState, .stopped, "Selecting the app workspace must not boot the VM")
@@ -2074,6 +2075,7 @@ final class UXSnapshotTests: XCTestCase {
         model.selectedID = rt.id
         model.setTab(.application)
         try Data(count: 8192).write(to: disk, options: .atomic)
+        rt.desktopApps.refreshRegistration()
         XCTAssertTrue(rt.desktopApps.presentation.diskMismatch)
         XCTAssertFalse(rt.desktopApps.presentation.recordUnreadable)
         XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, DesktopAppUX.diskMismatch)
@@ -2082,6 +2084,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(model.visibleTab, .overview)
         XCTAssertFalse(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: model.visibleTabs))
         try Data("{corrupt".utf8).write(to: directory.appendingPathComponent(CCHPaths.accountDesktopAppsName), options: .atomic)
+        rt.desktopApps.refreshRegistration()
         XCTAssertFalse(rt.desktopApps.presentation.diskMismatch)
         XCTAssertTrue(rt.desktopApps.presentation.recordUnreadable)
         XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "应用状态无法读取")

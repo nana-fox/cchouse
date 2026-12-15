@@ -129,6 +129,7 @@ final class DesktopDiskMismatchTests: XCTestCase {
         // 3. Corrupt JSON still maps to .unreadable (not .diskMismatch).
         try Data("{corrupt".utf8).write(to: regURL, options: .atomic)
         XCTAssertEqual(DesktopAppRegistration.inspect(in: directory, disk: diskURL, root: root), .unreadable)
+        rt.desktopApps.refreshRegistration()
         let corruptPresentation = rt.desktopApps.presentation
         XCTAssertFalse(corruptPresentation.diskMismatch)
         XCTAssertTrue(corruptPresentation.recordUnreadable)
