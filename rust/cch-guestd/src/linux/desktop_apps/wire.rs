@@ -52,16 +52,19 @@ mod tests {
 
     #[tokio::test]
     async fn old_boot_is_rejected_and_unavailable_oauth_is_not_negotiated() {
-        use super::super::{Connection, GuestUser, Runtime, Supervisor};
+        use super::super::{ChromiumPauseController, Connection, GuestUser, Runtime, Supervisor};
         use std::{path::PathBuf, sync::Arc};
 
         let hello = payload("hello").as_bytes();
         let boot = parse(hello).unwrap().guestd_boot_id;
+        let user = Arc::new(GuestUser::current(PathBuf::from("/nonexistent")));
+        let chromium = ChromiumPauseController::new(Arc::clone(&user));
         let runtime = Runtime::new(
-            Arc::new(GuestUser::current(PathBuf::from("/nonexistent"))),
+            user,
             boot.clone(),
             true,
             Arc::new(Supervisor::new(boot, None)),
+            chromium,
         );
         let mut ping = json!({"id":"0","ok":true,"capabilities":[]});
         runtime.ping(&mut ping);

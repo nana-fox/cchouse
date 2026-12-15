@@ -1,7 +1,22 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    net::Shutdown,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{FileTypeExt, MetadataExt},
+            net::UnixStream as SyncUnixStream,
+        },
+    },
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{
+    process::Command,
     sync::{Mutex, broadcast, oneshot, watch},
     time::{interval, sleep, timeout},
 };
@@ -11,7 +26,10 @@ use super::{
     user::{GuestUser, Spawn, bounded_output},
     x11::{Clipboard, Owner},
 };
-use crate::protocol::{MAX_CLIPBOARD, MAX_LINE, MAX_PASTE, line, validate_url};
+use crate::{
+    chromium_meta::{CHROMIUM_FALLBACK_ARGS, is_chromium_exe},
+    protocol::{MAX_CLIPBOARD, MAX_LINE, MAX_PASTE, line, validate_url},
+};
 
 const COMMAND: Duration = Duration::from_secs(2);
 const WINDOW_POLL: Duration = Duration::from_millis(400);
@@ -120,17 +138,27 @@ impl Desktop {
         paste
     }
 
-    pub(crate) fn open_url(&self, url: &str) -> io::Result<()> {
-        if self.chromium_pause.is_paused() {
-            return Err(io::Error::other("browser_paused"));
-        }
-        validate_url(url)?;
-        let mut browser = self.user.command("/usr/bin/chromium", Spawn::default())?;
-        let mut child = browser.arg(url).spawn()?;
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        Ok(())
+    pub(crate) async fn open_url(&self, url: &str) -> io::Result<()> {
+        let user = Arc::clone(&self.user);
+        let target = url.to_owned();
+        open_url_with(
+            || self.chromium_pause.is_paused(),
+            url,
+            async move {
+                tokio::task::spawn_blocking(move || open_via_singleton(&user, &target))
+                    .await
+                    .map_err(io::Error::other)?
+            },
+            || {
+                let mut browser = build_chromium_fallback_command(&self.user, url)?;
+                let mut child = browser.spawn()?;
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn read_clipboard(&self) -> io::Result<String> {
@@ -392,6 +420,135 @@ impl ClipboardReader {
             }
         }
     }
+}
+
+/// Hands a validated URL to a running Chromium instance over its verified `SingletonSocket`,
+/// accepting sockets under either `$XDG_RUNTIME_DIR/cch-desktop/tmp` or `/tmp`.
+pub(crate) fn open_via_singleton(user: &GuestUser, url: &str) -> io::Result<()> {
+    let profile = user.home.join(".config/chromium");
+    let allowed_roots = [
+        PathBuf::from(format!("/run/user/{}/cch-desktop/tmp", user.uid())),
+        PathBuf::from("/tmp"),
+    ];
+    open_via_singleton_with(&profile, &allowed_roots, user.uid(), url, |pid| {
+        fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| is_chromium_exe(&exe))
+    })
+}
+
+fn invalid_singleton() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "unverified Chromium singleton")
+}
+
+fn open_via_singleton_with(
+    profile: &Path,
+    allowed_roots: &[PathBuf],
+    expected_uid: u32,
+    url: &str,
+    verify_peer_exe: impl Fn(i32) -> bool,
+) -> io::Result<()> {
+    validate_url(url)?;
+    if url.bytes().any(|byte| byte == 0) {
+        return Err(invalid_singleton());
+    }
+    let profile_meta = profile.symlink_metadata()?;
+    if !profile_meta.is_dir() || profile_meta.uid() != expected_uid {
+        return Err(invalid_singleton());
+    }
+    let path = fs::read_link(profile.join("SingletonSocket"))?;
+    if !path.is_absolute()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+        || path
+            .file_name()
+            .is_none_or(|name| name != "SingletonSocket")
+    {
+        return Err(invalid_singleton());
+    }
+    let parent = path.parent().ok_or_else(invalid_singleton)?;
+    if !allowed_roots
+        .iter()
+        .any(|root| parent.parent() == Some(root.as_path()))
+    {
+        return Err(invalid_singleton());
+    }
+    let parent_meta = parent.symlink_metadata()?;
+    if !parent_meta.is_dir()
+        || parent_meta.uid() != expected_uid
+        || parent_meta.mode() & 0o7777 != 0o700
+    {
+        return Err(invalid_singleton());
+    }
+    let parent_cookie = fs::read_link(parent.join("SingletonCookie"))?;
+    let profile_cookie = fs::read_link(profile.join("SingletonCookie"))?;
+    if parent_cookie.as_os_str().is_empty() || parent_cookie != profile_cookie {
+        return Err(invalid_singleton());
+    }
+    let socket_meta = path.symlink_metadata()?;
+    if !socket_meta.file_type().is_socket() || socket_meta.uid() != expected_uid {
+        return Err(invalid_singleton());
+    }
+    let mut socket = SyncUnixStream::connect(&path)?;
+    // SAFETY: zeroed ucred is a valid output buffer for SO_PEERCRED.
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: socket fd is open and len matches size_of::<libc::ucred>().
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &mut len,
+        )
+    };
+    if status != 0
+        || credentials.uid != expected_uid
+        || credentials.pid <= 0
+        || !verify_peer_exe(credentials.pid)
+    {
+        return Err(invalid_singleton());
+    }
+    socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+    socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+    // Chromium's POSIX singleton handshake, over its authenticated path socket.
+    let frame = format!("START\0/\0chromium\0{url}");
+    socket.write_all(frame.as_bytes())?;
+    socket.shutdown(Shutdown::Write)?;
+    let mut ack = [0; 3];
+    socket.read_exact(&mut ack)?;
+    if &ack != b"ACK" {
+        return Err(invalid_singleton());
+    }
+    Ok(())
+}
+
+async fn open_url_with<S>(
+    is_paused: impl Fn() -> bool,
+    url: &str,
+    try_singleton: S,
+    cold_spawn: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()>
+where
+    S: Future<Output = io::Result<()>>,
+{
+    if is_paused() {
+        return Err(io::Error::other("browser_paused"));
+    }
+    validate_url(url)?;
+    if try_singleton.await.is_ok() {
+        return Ok(());
+    }
+    if is_paused() {
+        return Err(io::Error::other("browser_paused"));
+    }
+    cold_spawn()
+}
+
+fn build_chromium_fallback_command(user: &GuestUser, url: &str) -> io::Result<Command> {
+    let mut browser = user.command("/usr/bin/chromium", Spawn::default())?;
+    browser.args(CHROMIUM_FALLBACK_ARGS).arg(url);
+    Ok(browser)
 }
 
 #[cfg(test)]
@@ -852,5 +1009,248 @@ mod tests {
             () = drive => {}
         }
         assert_eq!(host.emitted(), ["copied before ready"]);
+    }
+
+    struct SingletonFixture {
+        base: PathBuf,
+        profile: PathBuf,
+        root: PathBuf,
+        socket_dir: PathBuf,
+        socket_path: PathBuf,
+    }
+
+    impl SingletonFixture {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!(
+                "cch-guestd-singleton-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let profile = base.join("profile");
+            let root = base.join("allowed-tmp");
+            let socket_dir = root.join(".org.chromium.Chromium.abc123");
+            fs::create_dir_all(&profile).unwrap();
+            fs::create_dir_all(&socket_dir).unwrap();
+            fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let socket_path = socket_dir.join("SingletonSocket");
+            symlink(&socket_path, profile.join("SingletonSocket")).unwrap();
+            symlink("cookie-12345", socket_dir.join("SingletonCookie")).unwrap();
+            symlink("cookie-12345", profile.join("SingletonCookie")).unwrap();
+            Self {
+                base,
+                profile,
+                root,
+                socket_dir,
+                socket_path,
+            }
+        }
+    }
+
+    impl Drop for SingletonFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn current_uid() -> u32 {
+        // SAFETY: getuid() has no preconditions.
+        unsafe { libc::getuid() }
+    }
+
+    #[test]
+    fn singleton_handoff_succeeds_for_either_allowed_root_and_sends_start_frame() {
+        use std::os::unix::net::UnixListener as SyncUnixListener;
+
+        let fixture = SingletonFixture::new("ok");
+        let listener = SyncUnixListener::bind(&fixture.socket_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).unwrap();
+            peer.write_all(b"ACK").unwrap();
+            received
+        });
+
+        let allowed = [fixture.base.join("other-runtime-tmp"), fixture.root.clone()];
+        let url = "https://example.com/auth?code=123";
+        open_via_singleton_with(&fixture.profile, &allowed, current_uid(), url, |_| true)
+            .unwrap();
+
+        let received = server.join().unwrap();
+        assert_eq!(received, format!("START\0/\0chromium\0{url}").into_bytes());
+    }
+
+    #[test]
+    fn singleton_handoff_rejects_untrusted_root_bad_perms_mismatched_cookie_and_bad_peer() {
+        use std::os::unix::{
+            fs::{PermissionsExt, symlink},
+            net::UnixListener as SyncUnixListener,
+        };
+
+        let url = "https://example.com/test";
+        let uid = current_uid();
+
+        // Wrong allowed root
+        {
+            let fixture = SingletonFixture::new("wrong-root");
+            let _listener = SyncUnixListener::bind(&fixture.socket_path).unwrap();
+            let err = open_via_singleton_with(
+                &fixture.profile,
+                &[fixture.base.join("different-root")],
+                uid,
+                url,
+                |_| true,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Permissive socket directory (0755 instead of 0700)
+        {
+            let fixture = SingletonFixture::new("bad-mode");
+            let _listener = SyncUnixListener::bind(&fixture.socket_path).unwrap();
+            fs::set_permissions(&fixture.socket_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                open_via_singleton_with(
+                    &fixture.profile,
+                    std::slice::from_ref(&fixture.root),
+                    uid,
+                    url,
+                    |_| true,
+                )
+                .is_err()
+            );
+        }
+
+        // Mismatched SingletonCookie
+        {
+            let fixture = SingletonFixture::new("bad-cookie");
+            let _listener = SyncUnixListener::bind(&fixture.socket_path).unwrap();
+            fs::remove_file(fixture.profile.join("SingletonCookie")).unwrap();
+            symlink("wrong-cookie", fixture.profile.join("SingletonCookie")).unwrap();
+            assert!(
+                open_via_singleton_with(
+                    &fixture.profile,
+                    std::slice::from_ref(&fixture.root),
+                    uid,
+                    url,
+                    |_| true,
+                )
+                .is_err()
+            );
+        }
+
+        // Peer executable check rejects non-Chromium peer
+        {
+            let fixture = SingletonFixture::new("bad-peer");
+            let listener = SyncUnixListener::bind(&fixture.socket_path).unwrap();
+            let server = std::thread::spawn(move || {
+                let _ = listener.accept();
+            });
+            assert!(
+                open_via_singleton_with(
+                    &fixture.profile,
+                    std::slice::from_ref(&fixture.root),
+                    uid,
+                    url,
+                    |_| false,
+                )
+                .is_err()
+            );
+            let _ = server.join();
+        }
+
+        // Non-ACK response rejected
+        {
+            let fixture = SingletonFixture::new("bad-ack");
+            let listener = SyncUnixListener::bind(&fixture.socket_path).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let _ = peer.read_to_end(&mut buf);
+                let _ = peer.write_all(b"ERR");
+            });
+            assert!(
+                open_via_singleton_with(
+                    &fixture.profile,
+                    std::slice::from_ref(&fixture.root),
+                    uid,
+                    url,
+                    |_| true,
+                )
+                .is_err()
+            );
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    fn fallback_command_includes_basic_password_store_and_hardening_flags() {
+        let user = GuestUser::current(PathBuf::from("/nonexistent"));
+        let url = "https://example.com/fallback";
+        let command = build_chromium_fallback_command(&user, url).unwrap();
+        let std_cmd = command.as_std();
+        assert_eq!(std_cmd.get_program(), "/usr/bin/chromium");
+        let args: Vec<&str> = std_cmd
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--password-store=basic"));
+        assert!(args.contains(&"--no-first-run"));
+        assert!(args.contains(&"--disable-background-networking"));
+        assert!(args.contains(&"--disable-sync"));
+        assert_eq!(args.last().copied(), Some(url));
+    }
+
+    #[tokio::test]
+    async fn open_url_prefers_singleton_handoff_and_respects_pause_before_fallback() {
+        let fallback_calls = Cell::new(0usize);
+        open_url_with(
+            || false,
+            "https://example.com/ok",
+            async { Ok(()) },
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_calls.get(), 0);
+
+        // Falls back to safe cold spawn only when singleton handoff fails.
+        open_url_with(
+            || false,
+            "https://example.com/cold",
+            async { Err(io::Error::new(io::ErrorKind::NotFound, "no socket")) },
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_calls.get(), 1);
+
+        // If browser becomes paused while singleton handoff fails, never cold-spawn.
+        let paused = Cell::new(false);
+        let err = open_url_with(
+            || paused.get(),
+            "https://example.com/raced",
+            async {
+                paused.set(true);
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "stopping"))
+            },
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "browser_paused");
+        assert_eq!(fallback_calls.get(), 1);
     }
 }

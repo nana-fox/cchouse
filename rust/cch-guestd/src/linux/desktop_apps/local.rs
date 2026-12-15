@@ -1,8 +1,8 @@
 use std::{
-    fs,
-    io::{self, Read, Write},
-    net::Shutdown,
-    os::fd::AsRawFd,
+    collections::BTreeSet,
+    fmt, fs,
+    future::Future,
+    io,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt, chown},
         net::UnixStream as SyncStream,
@@ -22,8 +22,8 @@ use tokio::{
 };
 use url::Url;
 
-use super::{APP, Event, OAuth, Runtime, process, session, store};
-use crate::protocol::read_line;
+use super::{APP, Event, OAuth, Runtime, process, session, store, window};
+use crate::{linux::desktop::open_via_singleton, protocol::read_line};
 
 pub(super) fn listen(runtime: &Arc<Runtime>) -> io::Result<()> {
     let path = Path::new(session::RUNTIME);
@@ -74,14 +74,19 @@ pub(super) fn listen(runtime: &Arc<Runtime>) -> io::Result<()> {
             {
                 continue;
             }
-            let instance = Arc::clone(&instance);
-            let result = tokio::task::spawn_blocking(move || instance.shutdown()).await;
+            let desktop_instance = Arc::clone(&instance);
+            let chromium_instance = Arc::clone(&instance);
+            let clear = run_parallel_shutdown(
+                async move {
+                    tokio::task::spawn_blocking(move || desktop_instance.shutdown())
+                        .await
+                        .map_err(|_| "stop_unverified")?
+                },
+                async move { chromium_instance.shutdown_chromium().await },
+            )
+            .await;
             let _ = stream
-                .write_all(if result.is_ok_and(|result| result.is_ok()) {
-                    b"clear\n"
-                } else {
-                    b"unknown\n"
-                })
+                .write_all(if clear { b"clear\n" } else { b"unknown\n" })
                 .await;
         }
     });
@@ -226,7 +231,11 @@ impl Runtime {
                 if !url.bytes().all(|byte| matches!(byte, b'!'..=b'~')) {
                     return Err(store::invalid());
                 }
-                browser_open(&self.user, &url)?;
+                open_via_singleton(&self.user, &url).map_err(|_| store::invalid())?;
+                // Best-effort raise/focus Chromium so Openbox focus does not stay stuck on the
+                // desktop app if the browser window is already mapped.
+                let activation = window::activate(&self.user, &BTreeSet::new(), false);
+                self.apply_browser_activation(&mut inner, &id, activation);
                 if let Some(key) = oauth_state(&url, true) {
                     inner.oauth = Some(OAuth {
                         key,
@@ -292,6 +301,20 @@ impl Runtime {
             }
         }
         Ok(None)
+    }
+    fn apply_browser_activation(
+        &self,
+        inner: &mut super::Inner,
+        instance_id: &str,
+        activation: io::Result<Option<window::Snapshot>>,
+    ) {
+        if let Ok(Some(snapshot)) = activation {
+            let focus = snapshot.focus(Some(instance_id));
+            if focus["target"] == "browser" && inner.last_focus.as_ref() != Some(&focus) {
+                self.emit(inner, Event::Focus, json!({"focus": focus}));
+                inner.last_focus = Some(focus);
+            }
+        }
     }
 }
 
@@ -368,59 +391,17 @@ fn browser_ancestor(mut pid: i32, uid: u32) -> bool {
     false
 }
 
-fn browser_open(user: &crate::linux::user::GuestUser, url: &str) -> io::Result<()> {
-    let profile = user.home.join(".config/chromium");
-    let path = fs::read_link(profile.join("SingletonSocket"))?;
-    let runtime = session::user_runtime(user).join("cch-desktop/tmp");
-    if !path.starts_with(&runtime)
-        || path
-            .file_name()
-            .is_none_or(|name| name != "SingletonSocket")
-    {
-        return Err(store::invalid());
+async fn run_parallel_shutdown<D, C, E1, E2>(desktop: D, chromium: C) -> bool
+where
+    D: Future<Output = Result<(), E1>>,
+    C: Future<Output = Result<(), E2>>,
+    E2: fmt::Display,
+{
+    let (desktop_result, chromium_result) = tokio::join!(desktop, chromium);
+    if let Err(error) = &chromium_result {
+        eprintln!("cch-guestd: chromium poweroff shutdown failed: {error}");
     }
-    let parent = path.parent().ok_or_else(store::invalid)?;
-    let metadata = parent.symlink_metadata()?;
-    if !metadata.is_dir()
-        || metadata.uid() != user.uid()
-        || metadata.mode() & 0o7777 != 0o700
-        || fs::read_link(parent.join("SingletonCookie"))?
-            != fs::read_link(profile.join("SingletonCookie"))?
-    {
-        return Err(store::invalid());
-    }
-    let mut socket = SyncStream::connect(path)?;
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    let status = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut credentials).cast(),
-            &mut len,
-        )
-    };
-    if status != 0
-        || credentials.uid != user.uid()
-        || credentials.pid <= 0
-        || !fs::read_link(format!("/proc/{}/exe", credentials.pid))
-            .is_ok_and(|path| path.starts_with("/usr/lib/chromium"))
-    {
-        return Err(store::invalid());
-    }
-    socket.set_read_timeout(Some(Duration::from_millis(500)))?;
-    socket.set_write_timeout(Some(Duration::from_millis(500)))?;
-    // Chromium's POSIX singleton handshake, over its authenticated path socket.
-    let frame = format!("START\0/\0chromium\0{url}");
-    socket.write_all(frame.as_bytes())?;
-    socket.shutdown(Shutdown::Write)?;
-    let mut ack = [0; 3];
-    socket.read_exact(&mut ack)?;
-    if &ack != b"ACK" {
-        return Err(store::invalid());
-    }
-    Ok(())
+    desktop_result.is_ok() && chromium_result.is_ok()
 }
 
 #[cfg(test)]
@@ -446,5 +427,114 @@ mod tests {
             .is_none()
         );
         assert!(oauth_state("claude://callback?state=fixture\n", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn parallel_shutdown_runs_desktop_and_chromium_concurrently() {
+        let started = Instant::now();
+        let clear = run_parallel_shutdown(
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok::<(), &'static str>(())
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok::<(), io::Error>(())
+            },
+        )
+        .await;
+        assert!(clear);
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "desktop and chromium shutdown must run in parallel, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_shutdown_still_stops_chromium_when_desktop_is_absent_and_reports_errors() {
+        let chromium_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&chromium_ran);
+        let clear = run_parallel_shutdown(
+            async { Ok::<(), &'static str>(()) },
+            async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<(), io::Error>(())
+            },
+        )
+        .await;
+        assert!(clear);
+        assert!(chromium_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Failure in either arm still lets the other finish and reports unverified (false).
+        let chromium_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&chromium_finished);
+        let clear = run_parallel_shutdown(
+            async { Err::<(), &'static str>("stop_unverified") },
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<(), io::Error>(())
+            },
+        )
+        .await;
+        assert!(!clear);
+        assert!(chromium_finished.load(std::sync::atomic::Ordering::SeqCst));
+
+        let clear = run_parallel_shutdown(
+            async { Ok::<(), &'static str>(()) },
+            async { Err::<(), io::Error>(io::Error::other("chromium processes did not exit")) },
+        )
+        .await;
+        assert!(!clear);
+    }
+
+    #[tokio::test]
+    async fn browser_activation_is_best_effort_and_emits_focus_when_mapped() {
+        use super::super::{ChromiumPauseController, Connection, GuestUser, Link, Supervisor};
+
+        let boot = "1".repeat(32);
+        let client = "2".repeat(32);
+        let user = Arc::new(GuestUser::current(PathBuf::from("/nonexistent")));
+        let chromium = ChromiumPauseController::new(Arc::clone(&user));
+        let runtime = Runtime::new(
+            user,
+            boot.clone(),
+            true,
+            Arc::new(Supervisor::new(boot, None)),
+            chromium,
+        );
+        let conn = Connection::new(Arc::clone(&runtime)).unwrap();
+        let mut events = conn.receiver();
+
+        let mut inner = runtime.inner.lock().unwrap();
+        inner.session = Some("sess".into());
+        inner.generation = 1;
+        inner.link = Some(Link {
+            token: "tok".into(),
+            client,
+            events: vec![Event::Focus],
+        });
+
+        // Unmapped or failing X11 activation is non-fatal and emits nothing.
+        runtime.apply_browser_activation(&mut inner, "inst", Ok(None));
+        runtime.apply_browser_activation(
+            &mut inner,
+            "inst",
+            Err(io::Error::other("x11 unavailable")),
+        );
+        assert!(inner.last_focus.is_none());
+        assert!(events.try_recv().is_err());
+
+        // Mapped browser activation updates last_focus and emits Event::Focus once.
+        runtime.apply_browser_activation(&mut inner, "inst", Ok(Some(window::Snapshot::test_browser())));
+        assert_eq!(inner.last_focus, Some(json!({"target": "browser"})));
+        let (_, event) = events.try_recv().unwrap();
+        assert_eq!(event["event"], "desktop_focus");
+        assert_eq!(event["focus"], json!({"target": "browser"}));
+
+        // Duplicate activation does not re-emit focus.
+        runtime.apply_browser_activation(&mut inner, "inst", Ok(Some(window::Snapshot::test_browser())));
+        assert!(events.try_recv().is_err());
     }
 }

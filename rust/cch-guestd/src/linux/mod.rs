@@ -3,6 +3,7 @@ mod binds;
 mod browser_session;
 mod cgroup;
 mod chromium_pause;
+mod chromium_policy;
 mod clipboard_image;
 mod control;
 mod desktop;
@@ -47,6 +48,7 @@ pub fn run() -> io::Result<()> {
         .block_on(async {
             let maintenance = desktop_apps::maintenance();
             if !maintenance {
+                chromium_policy::ensure_managed_policy();
                 let share_user = Arc::clone(&user);
                 tokio::spawn(async move { share::mount_on_start(&share_user).await });
                 state.plugins.start(user.home.clone());

@@ -62,13 +62,14 @@ impl Control {
             },
             user.uid(),
         ));
+        let desktop = Desktop::new(user)?;
         let apps = desktop_apps::Runtime::new(
-            Arc::clone(&user),
+            Arc::clone(&desktop.user),
             state.boot_id().into(),
             maintenance,
             Arc::clone(&state.plugins),
+            Arc::clone(&desktop.chromium_pause),
         );
-        let desktop = Desktop::new(user)?;
         Ok(Self {
             appearance: Appearance::new(Arc::clone(&desktop.user), desktop.ready.subscribe()),
             desktop,
@@ -294,7 +295,7 @@ impl Control {
             }
             Operation::ClipboardSet { text } => self.desktop.set(text).await?,
             Operation::PasteText { text } => Arc::clone(&self.desktop).paste(text).await?,
-            Operation::OpenUrl { url } => self.desktop.open_url(&url)?,
+            Operation::OpenUrl { url } => self.desktop.open_url(&url).await?,
             Operation::Scroll { dx, dy } => {
                 let mut device = self
                     .scroll
@@ -410,7 +411,7 @@ impl Control {
         )
         .await?
             && match serde_json::from_slice::<OpenUrl>(&bytes) {
-                Ok(request) if self.desktop.open_url(&request.url).is_ok() => {
+                Ok(request) if self.desktop.open_url(&request.url).await.is_ok() => {
                     let _ = self
                         .desktop
                         .events
@@ -850,7 +851,9 @@ mod tests {
         let user = Arc::new(GuestUser::current(scratch.0.clone()));
         let boot = state::tests::BOOT;
         let plugins = Arc::new(Supervisor::new(boot.into(), None));
-        let runtime = desktop_apps::Runtime::new(user, boot.into(), true, plugins);
+        let chromium =
+            crate::linux::chromium_pause::ChromiumPauseController::new(Arc::clone(&user));
+        let runtime = desktop_apps::Runtime::new(user, boot.into(), true, plugins, chromium);
         let desktop = desktop_apps::Connection::new(runtime.clone()).unwrap();
         let mut connection = Connection::with_desktop(
             Arc::new(Semaphore::new(1)),
