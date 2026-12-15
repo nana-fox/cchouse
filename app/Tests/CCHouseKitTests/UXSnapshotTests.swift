@@ -2991,13 +2991,8 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(runtime.vmState, .stopped)
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         let disconnected = AccountRuntime(config: fixed, store: model.store)
-        disconnected.lastError = "TLS/REALITY 握手失败"
+        disconnected.lastError = AccountRuntime.gatewayProbeFailure
         try shot("banner-disconnect", DisconnectBanner(rt: disconnected).frame(width: 720), model: model)
-        let baselineBannerSize = fitting(DisconnectBanner(rt: runtime).frame(width: 460), model: model)
-        disconnected.lastError = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
-        let narrowBannerSize = fitting(DisconnectBanner(rt: disconnected).frame(width: 460), model: model)
-        XCTAssertEqual(narrowBannerSize.height, baselineBannerSize.height, accuracy: 2,
-                       "DisconnectBanner keeps single-line height with a long inline reason at narrow widths")
         let running = AccountRuntime(config: fixed, store: model.store)
         running.setVMStateForTesting(.running)
         XCTAssertEqual(running.vmState, .running)

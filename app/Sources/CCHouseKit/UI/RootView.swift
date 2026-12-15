@@ -504,11 +504,21 @@ struct DisconnectBanner: View {
     }
 
     /// Concise single-line failure reason extracted from `lastError`, or `nil` when empty.
+    /// Deduplicates redundant phrases already stated by the banner title.
     static func inlineReason(from lastError: String?) -> String? {
         guard let lastError else { return nil }
+        let pausedMarker = "，" + AccountPhase.pausedDisconnected.label
         for line in lastError.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
+            guard !trimmed.isEmpty else { continue }
+            if trimmed == AccountRuntime.gatewayProbeFailure {
+                return "代理连接超时或无响应"
+            }
+            if let range = trimmed.range(of: pausedMarker) {
+                let prefix = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                return prefix.isEmpty ? nil : prefix
+            }
+            return trimmed
         }
         return nil
     }

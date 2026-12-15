@@ -18,6 +18,15 @@ final class DisconnectBannerTests: XCTestCase {
             DisconnectBanner.inlineReason(from: "\n  上游认证失败 \r\n第二行"),
             "上游认证失败"
         )
+        XCTAssertEqual(
+            DisconnectBanner.inlineReason(from: AccountRuntime.gatewayProbeFailure),
+            "代理连接超时或无响应"
+        )
+        XCTAssertEqual(
+            DisconnectBanner.inlineReason(from: "出口 IP 已变化（198.51.100.1 → 203.0.113.2），已暂停联网。确认无误后点「重试」。"),
+            "出口 IP 已变化（198.51.100.1 → 203.0.113.2）"
+        )
+        XCTAssertNil(DisconnectBanner.inlineReason(from: "，已暂停联网。"))
     }
 
     func testDetailTextCombinesRetryAndReason() {
@@ -46,6 +55,10 @@ final class DisconnectBannerTests: XCTestCase {
             DisconnectBanner.detailText(reconnecting: true, retryCount: 2, lastError: "连接上游失败\n详细堆栈"),
             " · 重试中（2） · 连接上游失败"
         )
+        XCTAssertEqual(
+            DisconnectBanner.detailText(reconnecting: true, retryCount: 2, lastError: AccountRuntime.gatewayProbeFailure),
+            " · 重试中（2） · 代理连接超时或无响应"
+        )
     }
 
     func testNarrowWidthKeepsSingleLineWithoutClippingButtons() throws {
@@ -70,7 +83,7 @@ final class DisconnectBannerTests: XCTestCase {
         baselineHost.layoutSubtreeIfNeeded()
         let baselineHeight = baselineHost.fittingSize.height
 
-        rt.lastError = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
+        rt.lastError = "TLS/REALITY 握手失败：无法验证上游服务器证书链，请检查网络配置或更换出口后重试。"
 
         let longErrorHost = NSHostingView(rootView: DisconnectBanner(rt: rt).frame(width: 460).environmentObject(model))
         longErrorHost.layoutSubtreeIfNeeded()
