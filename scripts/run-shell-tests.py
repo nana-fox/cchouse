@@ -3,20 +3,87 @@
 
 from __future__ import annotations
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import signal
 import subprocess
 import sys
 import threading
 import time
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TEST_DIRS = ("scripts/tests", "guest-image/tests")
+VALID_LANES = ("all", "linux", "macos")
+# Tests verified to run hermetically on ubuntu-latest without macOS-specific tools.
+# Any test not listed here defaults to the macos lane so new tests are never silently skipped.
+LINUX_LANE_TESTS = frozenset({
+    "scripts/tests/test-ci-workflows.sh",
+    "scripts/tests/test-m1-gate-doh.sh",
+    "scripts/tests/test-m1-gate-secrets.sh",
+    "scripts/tests/test-m1-gate-timeout.sh",
+    "scripts/tests/test-pre-commit-hook.sh",
+    "scripts/tests/test-privacy-audit.sh",
+    "scripts/tests/test-release-network.sh",
+    "scripts/tests/test-release-readme.sh",
+    "scripts/tests/test-release-review-evidence.sh",
+    "scripts/tests/test-release-tier.sh",
+    "scripts/tests/test-run-shell-tests.sh",
+    "guest-image/tests/test-color-scheme.sh",
+    "guest-image/tests/test-desktop-package.sh",
+    "guest-image/tests/test-display-scale.sh",
+    "guest-image/tests/test-guest-scripts.sh",
+    "guest-image/tests/test-ime-bridge.sh",
+    "guest-image/tests/test-initramfs-fsck.sh",
+})
 HEAVY_TESTS = {
     "test-release.sh": 0,
     "test-install-sh.sh": 2,
 }
 M1_GATE_MARKERS = ("m1-gate.sh", "m1-gate-kit.py", "cch-m1-gate")
+
+
+def normalize_repo_path(path: str, root: Path = REPO_ROOT) -> str:
+    resolved_root = root.resolve()
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = (Path.cwd() / candidate).resolve()
+    else:
+        candidate = candidate.resolve()
+    try:
+        return candidate.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return PurePosixPath(path).as_posix()
+
+
+def lane_for_test(path: str, root: Path = REPO_ROOT) -> str:
+    if normalize_repo_path(path, root) in LINUX_LANE_TESTS:
+        return "linux"
+    return "macos"
+
+
+def discover_default_tests(root: Path = REPO_ROOT) -> list[str]:
+    resolved_root = root.resolve()
+    use_relative = Path.cwd().resolve() == resolved_root
+    discovered: list[str] = []
+    for rel_dir in DEFAULT_TEST_DIRS:
+        directory = resolved_root / rel_dir
+        if not directory.is_dir():
+            continue
+        for entry in sorted(directory.glob("test-*.sh")):
+            if entry.is_file():
+                discovered.append(
+                    entry.relative_to(resolved_root).as_posix() if use_relative else str(entry)
+                )
+    return discovered
+
+
+def filter_by_lane(paths: list[str], lane: str, root: Path = REPO_ROOT) -> list[str]:
+    if lane == "all":
+        return list(paths)
+    return [path for path in paths if lane_for_test(path, root) == lane]
 
 
 def worker_count() -> int:
@@ -63,23 +130,81 @@ def build_lanes(paths: list[str]) -> list[list[str]]:
     return [lane for _, _, lane in lanes]
 
 
-def run_script(path: str) -> tuple[str, int, float, str]:
+class _SignalExit(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _signal_proc_group(proc: subprocess.Popen[str], signum: int) -> None:
+    try:
+        os.killpg(proc.pid, signum)
+    except OSError:
+        pass
+
+
+def terminate_active_procs(
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+    grace_seconds: float = 2.0,
+) -> None:
+    with proc_lock:
+        procs = list(active_procs)
+    for proc in procs:
+        _signal_proc_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc in procs):
+            return
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None:
+            _signal_proc_group(proc, signal.SIGKILL)
+
+
+def run_script(
+    path: str,
+    cancel_event: threading.Event,
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+) -> tuple[str, int, float, str]:
+    if cancel_event.is_set():
+        return path, 143, 0.0, ""
     started = time.monotonic()
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         ["bash", path],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         errors="replace",
+        start_new_session=True,
     )
+    with proc_lock:
+        active_procs.add(proc)
+        should_abort = cancel_event.is_set()
+    if should_abort:
+        _signal_proc_group(proc, signal.SIGTERM)
+    try:
+        output, _ = proc.communicate()
+    finally:
+        with proc_lock:
+            active_procs.discard(proc)
     elapsed = time.monotonic() - started
-    return path, proc.returncode, elapsed, proc.stdout
+    return path, proc.returncode, elapsed, output
 
 
-def run_lane(lane: list[str], print_lock: threading.Lock) -> list[tuple[str, int, float]]:
+def run_lane(
+    lane: list[str],
+    print_lock: threading.Lock,
+    cancel_event: threading.Event,
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+) -> list[tuple[str, int, float]]:
     results: list[tuple[str, int, float]] = []
     for path in lane:
-        _, code, elapsed, output = run_script(path)
+        if cancel_event.is_set():
+            break
+        _, code, elapsed, output = run_script(path, cancel_event, active_procs, proc_lock)
         results.append((path, code, elapsed))
         status = "PASS" if code == 0 else f"FAIL({code})"
         with print_lock:
@@ -89,10 +214,43 @@ def run_lane(lane: list[str], print_lock: threading.Lock) -> list[tuple[str, int
     return results
 
 
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="run-shell-tests.py",
+        description=__doc__,
+    )
+    parser.add_argument(
+        "--lane",
+        choices=VALID_LANES,
+        default=None,
+        help="restrict execution to a lane (all, linux, or macos); defaults to all",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="print selected test scripts (sorted) without running them",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help="test scripts to run (auto-discovered when --lane or --list is set)",
+    )
+    return parser.parse_args(argv)
+
+
 def main(argv: list[str]) -> int:
-    paths = [arg for arg in argv if arg]
-    if not paths:
-        print("usage: run-shell-tests.py <test.sh>...", file=sys.stderr)
+    args = parse_args(argv)
+    lane = args.lane or "all"
+    explicit_paths = [arg for arg in args.paths if arg]
+    if explicit_paths:
+        paths = explicit_paths
+    elif args.lane is not None or args.list:
+        paths = discover_default_tests()
+        if not paths:
+            print("no shell test scripts discovered", file=sys.stderr)
+            return 2
+    else:
+        print("usage: run-shell-tests.py [--lane all|linux|macos] [--list] <test.sh>...", file=sys.stderr)
         return 2
 
     missing = [path for path in paths if not os.path.isfile(path)]
@@ -101,22 +259,64 @@ def main(argv: list[str]) -> int:
             print(f"missing test script: {path}", file=sys.stderr)
         return 2
 
-    lanes = build_lanes(paths)
+    selected = filter_by_lane(paths, lane)
+    if args.list:
+        for path in sorted(selected):
+            print(path)
+        return 0
+
+    if not selected:
+        if not explicit_paths:
+            print(f"no shell test scripts matched lane {lane!r}", file=sys.stderr)
+            return 2
+        print(f"Running 0 shell test(s) (lane: {lane})", flush=True)
+        print("Summary: 0/0 passed in 0.0s", flush=True)
+        return 0
+
+    lanes = build_lanes(selected)
     jobs = min(worker_count(), len(lanes))
-    m1_count = sum(len(lane) for lane in lanes if len(lane) > 1 or is_m1_gate_test(lane[0]))
+    m1_count = sum(len(group) for group in lanes if len(group) > 1 or is_m1_gate_test(group[0]))
+    lane_note = "" if lane == "all" else f" [lane={lane}]"
     print(
-        f"Running {len(paths)} shell test(s) across {jobs} worker(s) "
+        f"Running {len(selected)} shell test(s){lane_note} across {jobs} worker(s) "
         f"({m1_count} M1-gate cleanup test(s) serialized)",
         flush=True,
     )
 
     all_results: list[tuple[str, int, float]] = []
     print_lock = threading.Lock()
+    proc_lock = threading.Lock()
+    active_procs: set[subprocess.Popen[str]] = set()
+    cancel_event = threading.Event()
     started_all = time.monotonic()
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(run_lane, lane, print_lock) for lane in lanes]
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        cancel_event.set()
+        raise _SignalExit(signum)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+    prev_sigint = signal.signal(signal.SIGINT, handle_signal)
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
+        futures = [
+            pool.submit(run_lane, group, print_lock, cancel_event, active_procs, proc_lock)
+            for group in lanes
+        ]
         for future in as_completed(futures):
             all_results.extend(future.result())
+    except _SignalExit as exc:
+        cancel_event.set()
+        # Ignore further termination signals while reaping child process groups.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        terminate_active_procs(active_procs, proc_lock)
+        pool.shutdown(wait=True, cancel_futures=True)
+        print(f"Interrupted by signal {exc.signum}; terminated active test process groups", file=sys.stderr, flush=True)
+        return 128 + exc.signum
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
 
     failed = [item for item in all_results if item[1] != 0]
     total_elapsed = time.monotonic() - started_all
