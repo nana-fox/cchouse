@@ -54,8 +54,12 @@ elif tool == 'nice':
 elif tool == 'python3':
     if any('run-shell-tests.py' in arg for arg in sys.argv[1:]):
         assert os.environ.get('CCH_HOSTILE') == '1', 'macOS shell runner must run with CCH_HOSTILE=1'
-        for leaked in ('CCH_CI_MAC_SHELL', 'CCH_CI_NATIVE_MODE', 'CARGO_ENCODED_RUSTFLAGS', 'CCH_NETHELPER', 'RUSTFLAGS'):
+        for leaked in ('CCH_CI_MAC_SHELL', 'CCH_CI_NATIVE_MODE', 'CCH_SWIFT_PARALLEL', 'CCH_SWIFT_PARALLEL_WORKERS', 'CARGO_ENCODED_RUSTFLAGS', 'CCH_NETHELPER', 'RUSTFLAGS'):
             assert leaked not in os.environ, f'leaked env var into macOS shell runner: {{leaked}}'
+        if os.environ.get('TEST_EXPECT_DEVNULL_STDIN') == '1':
+            null_stat = os.stat('/dev/null')
+            stdin_stat = os.fstat(0)
+            assert (stdin_stat.st_dev, stdin_stat.st_ino) == (null_stat.st_dev, null_stat.st_ino), 'background macOS shell runner must detach stdin to /dev/null'
         record(['python3', *sys.argv[1:]])
         if os.environ.get('TEST_HANG_DIR'):
             hdir = Path(os.environ['TEST_HANG_DIR'])
@@ -122,7 +126,7 @@ elif tool in ('cargo', 'rustup', 'swift'):
     env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_CALLS=str(log), TEST_MOUNTS=str(mounts),
                CARGO_ENCODED_RUSTFLAGS='ignored', CCH_APP_CACHE_HIT='', CCH_CLI_CACHE_HIT='',
                TEST_COMMIT=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip())
-    for key in ('CCH_GATEWAY_LIB_DIR', 'CCH_NETHELPER', 'CCH_CASE_SENSITIVE_ROOT', 'CCH_CI_MAC_SHELL', 'CCH_CI_NATIVE_MODE'):
+    for key in ('CCH_GATEWAY_LIB_DIR', 'CCH_NETHELPER', 'CCH_CASE_SENSITIVE_ROOT', 'CCH_CI_MAC_SHELL', 'CCH_CI_NATIVE_MODE', 'CCH_SWIFT_PARALLEL', 'CCH_SWIFT_PARALLEL_WORKERS'):
         env.pop(key, None)
 
     def run_raw(mode, expected=0, **extra):
@@ -132,7 +136,7 @@ elif tool in ('cargo', 'rustup', 'swift'):
         result = subprocess.run(cmd, env=dict(env, **extra), capture_output=True, text=True)
         assert result.returncode == expected, f'expected {expected}, got {result.returncode}: stdout={result.stdout!r} stderr={result.stderr!r}'
         volume_paths = mounts.read_text().splitlines()
-        if mode in ('test', 'swift') and expected in (0, 7, 9) and extra.get('CCH_CI_NATIVE_MODE') != 'mac-shell-only':
+        if mode in ('test', 'swift', 'all') and expected in (0, 7, 9) and extra.get('CCH_CI_NATIVE_MODE') != 'mac-shell-only':
             assert len(volume_paths) == 1, 'App tests need one isolated APFS volume'
         elif mode == '--mac-shell-only' or extra.get('CCH_CI_NATIVE_MODE') == 'mac-shell-only':
             assert volume_paths == [], 'mac-shell-only must not mount an APFS volume'
@@ -151,23 +155,37 @@ elif tool in ('cargo', 'rustup', 'swift'):
     rustup = [['rustup', 'component', 'add', 'clippy'], ['rustup', 'target', 'add', 'aarch64-unknown-linux-musl']]
     assert cold[:2] == rustup
     assert [call[:2] for call in cold[2:]] == [['cargo', 'build'], ['cargo', 'clippy'], ['cargo', 'test'],
-                                             ['cargo', 'clippy'], ['cargo', 'build'], ['swift', 'test'], ['swift', 'test']]
-    assert all('--locked' in call for call in cold[2:7])
-    assert all('--release' in cold[index] for index in (2, 4, 6))
-    assert all('--all-targets' in cold[index] and cold[index][-2:] == ['-D', 'warnings'] for index in (3, 5))
+                                             ['cargo', 'build'], ['swift', 'test'], ['swift', 'test']]
+    assert all('--locked' in call for call in cold[2:6])
+    assert all('--release' in cold[index] for index in (2, 4, 5))
+    assert '--all-targets' in cold[3] and cold[3][-2:] == ['-D', 'warnings']
+    assert '--exclude' in cold[4] and cold[4][cold[4].index('--exclude') + 1] == 'cch-guestd', 'host cargo test must exclude cch-guestd (tested on Linux)'
+    assert 'aarch64-unknown-linux-musl' in cold[5] and '--bins' in cold[5], 'musl release cross-compile must be preserved'
     assert_swift(cold[-2], 'app')
     assert_swift(cold[-1], 'cli')
     assert all('--skip-build' not in call for call in cold)
+    assert all('--parallel' not in call for call in cold), 'CCH_SWIFT_PARALLEL must default to off'
     warm = run('test', CCH_APP_CACHE_HIT='true', CCH_CLI_CACHE_HIT='false')
     assert '--skip-build' in warm[-2] and '--skip-build' not in warm[-1]
-    latest = run('build', CCH_APP_CACHE_HIT='true', CCH_CI_MAC_SHELL='1')
+    latest = run('build', CCH_APP_CACHE_HIT='true', CCH_CI_MAC_SHELL='1', CCH_SWIFT_PARALLEL='1')
     assert latest[:2] == rustup
-    assert [call[:2] for call in latest[2:]] == [['cargo', 'build'], ['cargo', 'clippy'], ['cargo', 'build'],
+    assert [call[:2] for call in latest[2:]] == [['cargo', 'build'], ['cargo', 'build'],
                                                ['swift', 'build'], ['swift', 'build']]
-    assert all('--configuration' in call and 'release' in call and '--skip-build' not in call for call in latest[-2:])
+    assert 'aarch64-unknown-linux-musl' in latest[3] and '--release' in latest[3] and '--bins' in latest[3]
+    assert all('--configuration' in call and 'release' in call and '--skip-build' not in call and '--parallel' not in call for call in latest[-2:])
     assert run('app-base', expected=2) == []
     assert run('test', expected=1, TEST_ARCH='x86_64') == []
     assert run('test', expected=9, TEST_SWIFT_FAIL='1') == cold[:-1]
+
+    # Opt-in CCH_SWIFT_PARALLEL toggle passes --parallel --num-workers to swift test only.
+    par_default = run('swift', CCH_SWIFT_PARALLEL='1')
+    for call in par_default[-2:]:
+        assert '--parallel' in call and call[call.index('--num-workers') + 1] == '2'
+    par_custom = run('swift', CCH_SWIFT_PARALLEL='1', CCH_SWIFT_PARALLEL_WORKERS='3')
+    for call in par_custom[-2:]:
+        assert '--parallel' in call and call[call.index('--num-workers') + 1] == '3'
+    run('swift', expected=2, CCH_SWIFT_PARALLEL='1', CCH_SWIFT_PARALLEL_WORKERS='0')
+    run('swift', expected=2, CCH_SWIFT_PARALLEL='1', CCH_SWIFT_PARALLEL_WORKERS='abc')
 
     # Swift-only mode: host Rust build with --exclude cch-guestd and --features tokio/process, no clippy/cargo-test/musl.
     swift_only = run('swift')
@@ -177,10 +195,10 @@ elif tool in ('cargo', 'rustup', 'swift'):
     assert_swift(swift_only[1], 'app')
     assert_swift(swift_only[2], 'cli')
 
-    # CCH_CI_MAC_SHELL=1: compile Swift tests first, then overlap nice -n 10 --lane macos with swift test --skip-build.
+    # CCH_CI_MAC_SHELL=1 (and 'all' mode): compile Swift tests first, detach stdin to /dev/null, overlap --lane macos.
     conc_dir = work / 'conc'
     conc_dir.mkdir()
-    overlap_calls, overlap_res = run_raw('test', CCH_CI_MAC_SHELL='1', TEST_CONCURRENCY_DIR=str(conc_dir))
+    overlap_calls, overlap_res = run_raw('test', CCH_CI_MAC_SHELL='1', TEST_CONCURRENCY_DIR=str(conc_dir), TEST_EXPECT_DEVNULL_STDIN='1')
     assert 'stub-mac-shell-output' in overlap_res.stdout
     swift_builds = [i for i, c in enumerate(overlap_calls) if c[:3] == ['swift', 'build', '--build-tests']]
     assert len(swift_builds) == 2, f'expected app and cli build-tests: {overlap_calls}'
@@ -193,6 +211,11 @@ elif tool in ('cargo', 'rustup', 'swift'):
     assert overlap_calls[py_idx][-2:] == ['--lane', 'macos']
     swift_tests = [c for c in overlap_calls if c[:2] == ['swift', 'test']]
     assert len(swift_tests) == 2 and all('--skip-build' in c for c in swift_tests)
+
+    # 'all' mode defaults CCH_CI_MAC_SHELL=1 to run full native + macOS shell lane on local M4.
+    all_calls, all_res = run_raw('all', TEST_EXPECT_DEVNULL_STDIN='1')
+    assert 'stub-mac-shell-output' in all_res.stdout
+    assert any(c[0] == 'python3' and c[-2:] == ['--lane', 'macos'] for c in all_calls)
 
     # CCH_CI_MAC_SHELL=1 with exact caches skips swift build --build-tests.
     warm_overlap = run('test', CCH_CI_MAC_SHELL='1', CCH_APP_CACHE_HIT='true', CCH_CLI_CACHE_HIT='true')

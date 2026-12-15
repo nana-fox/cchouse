@@ -60,8 +60,9 @@ LINUX_GUEST_SHELL_TESTS = frozenset({
 })
 
 REQUIRED_FULL_STEPS = (
+    ("Preflight & privacy", "Audit the worktree"),
+    ("Preflight & privacy", "Audit commit history"),
     ("Shell checks (Linux)", "Run Linux shell tests"),
-    ("Rust, App and CLI", "Build and test from the checked-in lockfiles"),
     ("Linux guest daemon", "Test Linux guestd with systemd cgroup delegation"),
     ("Linux guest daemon", "Lint Linux guestd and its tests"),
 )

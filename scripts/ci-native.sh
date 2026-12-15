@@ -4,13 +4,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mode="${1:-}"
-if [ "${CCH_CI_NATIVE_MODE:-}" = "mac-shell-only" ] && { [ -z "$mode" ] || [ "$mode" = "test" ]; }; then
+if [ "${CCH_CI_NATIVE_MODE:-}" = "mac-shell-only" ] && { [ -z "$mode" ] || [ "$mode" = "test" ] || [ "$mode" = "all" ]; }; then
   mode="--mac-shell-only"
 fi
 case "$mode" in
-  test|build|swift|--mac-shell-only) ;;
-  *) echo 'usage: ci-native.sh test|build|swift|--mac-shell-only' >&2; exit 2 ;;
+  test|build|swift|all|--mac-shell-only) ;;
+  *) echo 'usage: ci-native.sh test|build|swift|all|--mac-shell-only' >&2; exit 2 ;;
 esac
+if [ "$mode" = "all" ]; then
+  mode="test"
+  export CCH_CI_MAC_SHELL="${CCH_CI_MAC_SHELL:-1}"
+fi
 if [ "$(uname -m)" != arm64 ]; then
   echo 'ci-native: an Apple Silicon arm64 runner is required' >&2
   exit 1
@@ -24,6 +28,8 @@ mac_shell_clean_env=(
   -u CCH_NETHELPER
   -u CCH_CI_MAC_SHELL
   -u CCH_CI_NATIVE_MODE
+  -u CCH_SWIFT_PARALLEL
+  -u CCH_SWIFT_PARALLEL_WORKERS
   -u CCH_APP_CACHE_HIT
   -u CCH_CLI_CACHE_HIT
   -u RUSTFLAGS
@@ -54,7 +60,8 @@ else
   cargo build --manifest-path rust/Cargo.toml --workspace --locked --release
   if [ "$mode" = test ]; then
     cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
-    cargo test --manifest-path rust/Cargo.toml --workspace --locked --release
+    # cch-guestd is tested under real delegated Linux cgroups in guestd-linux.
+    cargo test --manifest-path rust/Cargo.toml --workspace --exclude cch-guestd --locked --release
   fi
 
   (
@@ -64,7 +71,6 @@ else
     export CARGO_ENCODED_RUSTFLAGS
     guest_target=(--manifest-path rust/Cargo.toml --locked -p cch-guestd
                   --target aarch64-unknown-linux-musl --target-dir rust/target/linux)
-    cargo clippy "${guest_target[@]}" --all-targets -- -D warnings
     cargo build "${guest_target[@]}" --release --bins
   )
 fi
@@ -103,6 +109,16 @@ run_swift() {
     # Exact cache hits and pre-built test bundles skip recompilation during test execution.
     options+=(--skip-build)
   fi
+  if [ "$action" = test ] && [ "${CCH_SWIFT_PARALLEL:-0}" = "1" ]; then
+    local workers="${CCH_SWIFT_PARALLEL_WORKERS:-2}"
+    case "$workers" in
+      ''|*[!0-9]*|0*)
+        echo "ci-native: invalid CCH_SWIFT_PARALLEL_WORKERS: $workers" >&2
+        return 2
+        ;;
+    esac
+    options+=(--parallel --num-workers "$workers")
+  fi
   if [ "$action" = test ] && [ "$package" = app ]; then
     runner=(bash "$ROOT/scripts/with-case-sensitive-apfs.sh" swift)
   fi
@@ -129,12 +145,13 @@ elif [ "${CCH_CI_MAC_SHELL:-0}" = "1" ]; then
   cleanup_mac_shell() {
     if [ -n "$mac_shell_pid" ]; then
       kill -TERM -- "-$mac_shell_pid" 2>/dev/null || kill -TERM "$mac_shell_pid" 2>/dev/null || true
-      local attempt
-      for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      local attempt=0
+      while [ "$attempt" -lt 50 ]; do
         if ! kill -0 -- "-$mac_shell_pid" 2>/dev/null && ! kill -0 "$mac_shell_pid" 2>/dev/null; then
           break
         fi
         sleep 0.1
+        attempt=$((attempt + 1))
       done
       if kill -0 -- "-$mac_shell_pid" 2>/dev/null || kill -0 "$mac_shell_pid" 2>/dev/null; then
         kill -KILL -- "-$mac_shell_pid" 2>/dev/null || kill -KILL "$mac_shell_pid" 2>/dev/null || true
@@ -156,9 +173,9 @@ elif [ "${CCH_CI_MAC_SHELL:-0}" = "1" ]; then
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  # Launch directly (no wrapper subshell) in its own process group so signals clean up the entire tree.
+  # Launch directly (no wrapper subshell) in its own process group with stdin detached.
   set -m
-  "${mac_shell_clean_env[@]}" nice -n 10 python3 -I "$ROOT/scripts/run-shell-tests.py" --lane macos >"$mac_shell_log" 2>&1 &
+  "${mac_shell_clean_env[@]}" nice -n 10 python3 -I "$ROOT/scripts/run-shell-tests.py" --lane macos </dev/null >"$mac_shell_log" 2>&1 &
   mac_shell_pid=$!
   set +m
 

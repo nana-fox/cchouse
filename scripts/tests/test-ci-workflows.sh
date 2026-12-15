@@ -6,9 +6,9 @@ root = ARGV.fetch(0)
 def require_check(condition, message)
   abort("RED CI: #{message}") unless condition
 end
-paths = %w[ci scheduled-verify].map { |file| File.join(root, '.github', 'workflows', "#{file}.yml") }
+paths = %w[ci macos-verify scheduled-verify].map { |file| File.join(root, '.github', 'workflows', "#{file}.yml") }
 paths.each { |path| require_check(File.file?(path), "missing #{File.basename(path)}") }
-daily, scheduled = paths.map { |path| YAML.safe_load(File.read(path), aliases: true) }
+daily, macos_verify, scheduled = paths.map { |path| YAML.safe_load(File.read(path), aliases: true) }
 require_check(daily.fetch('on') == {'push' => {'branches' => ['main']}, 'pull_request' => nil},
               'required checks must run for all PRs and main pushes')
 require_check(daily.fetch('permissions') == {'contents' => 'read', 'actions' => 'read'},
@@ -17,27 +17,23 @@ daily_jobs = daily.fetch('jobs')
 require_check(daily_jobs.transform_values { |job| job.values_at('name', 'runs-on') } == {
                 'preflight' => ['Preflight & privacy', 'ubuntu-latest'],
                 'shell-linux' => ['Shell checks (Linux)', 'ubuntu-latest'],
-                'native' => ['Rust, App and CLI', 'macos-15'],
                 'guestd-linux' => ['Linux guest daemon', 'ubuntu-latest'],
                 'gate' => ['CI gate', 'ubuntu-latest'],
               }, 'required check names or runners changed')
-require_check(daily_jobs.count { |_id, job| job['runs-on'].to_s.start_with?('macos') } == 1,
-              'CI must request at most one macOS runner per run')
+require_check(daily_jobs.none? { |_id, job| job['runs-on'].to_s.start_with?('macos') },
+              'ci.yml must stay Linux-only with zero macOS runners')
 preflight = daily_jobs.fetch('preflight')
 require_check(!preflight.key?('if') && !preflight.key?('needs') && preflight['timeout-minutes'] == 5,
               'preflight must start unconditionally with a five-minute timeout')
 # Each exact job condition defines which scopes can request its runner.
 {
   'shell-linux' => "needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'swift'",
-  'native' => "needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && (needs.preflight.outputs.kind != 'scripts' || needs.preflight.outputs.mac_shell != 'false')",
   'guestd-linux' => "needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'scripts' && needs.preflight.outputs.kind != 'swift'",
 }.each do |job_id, condition|
   job = daily_jobs.fetch(job_id)
   require_check(job['needs'] == 'preflight' && job['if'] == condition,
                 "#{job_id} must require successful preflight with exact condition #{condition}")
 end
-require_check(daily_jobs.fetch('native')['timeout-minutes'] == 25,
-              'native job must allow 25 minutes when macOS shell tests overlap Swift tests')
 gate = daily_jobs.fetch('gate')
 other_job_ids = daily_jobs.keys - ['gate']
 require_check(gate['if'] == '${{ always() }}' &&
@@ -68,8 +64,7 @@ all_success = other_job_ids.to_h { |id| [id, 'success'] }
 {
   'all success' => [all_success, true],
   'docs/version-bump skip all conditional jobs' => [all_success.merge(conditional_jobs.to_h { |id| [id, 'skipped'] }), true],
-  'linux-only scripts skips native and guestd-linux' => [all_success.merge('native' => 'skipped', 'guestd-linux' => 'skipped'), true],
-  'macOS scripts skips guestd-linux' => [all_success.merge('guestd-linux' => 'skipped'), true],
+  'scripts skips guestd-linux' => [all_success.merge('guestd-linux' => 'skipped'), true],
   'swift-only skips shell-linux and guestd-linux' => [all_success.merge('shell-linux' => 'skipped', 'guestd-linux' => 'skipped'), true],
   'preflight failure' => [all_success.merge(conditional_jobs.to_h { |id| [id, 'skipped'] }).merge('preflight' => 'failure'), false],
   'preflight cancelled' => [all_success.merge(conditional_jobs.to_h { |id| [id, 'skipped'] }).merge('preflight' => 'cancelled'), false],
@@ -126,29 +121,6 @@ validate_plist = preflight_steps.find { |step| step['name'] == 'Validate Info.pl
 require_check(validate_plist && validate_plist['if'] == "steps.scope.outputs.kind == 'version-bump'" &&
               validate_plist.fetch('run').start_with?('python3 -I '),
               'version-bump Info.plist validation must run with isolated Python on Ubuntu')
-native_steps = daily_jobs.fetch('native').fetch('steps')
-mac_shell_only = native_steps.find { |step| step['name'] == 'Run macOS shell tests' }
-require_check(mac_shell_only && mac_shell_only['if'] == "needs.preflight.outputs.kind == 'scripts'" &&
-              mac_shell_only.dig('env', 'CCH_HOSTILE') == '1' &&
-              mac_shell_only.fetch('run').include?('bash scripts/ci-native.sh --mac-shell-only'),
-              'scripts scope with mac_shell=true must run only the macOS shell lane without Rust/Swift setup')
-mac_shell_env = "${{ needs.preflight.outputs.mac_shell != 'false' && '1' || '0' }}"
-full = native_steps.find { |step| step['name'] == 'Build and test from the checked-in lockfiles' }
-require_check(full && full['if'] == "needs.preflight.outputs.kind != 'scripts' && needs.preflight.outputs.kind != 'swift'" &&
-              full.dig('env', 'CCH_CI_MAC_SHELL') == mac_shell_env &&
-              full.dig('env', 'CCH_HOSTILE') == '1' &&
-              full.fetch('run').include?('bash scripts/ci-native.sh test'),
-              'full scope must run locked native tests and forward CCH_CI_MAC_SHELL')
-[
-  'Select toolchains and fingerprint their build identities',
-  'Cache Rust dependencies and workspace artifacts',
-  'Cache App SwiftPM',
-  'Cache CLI SwiftPM',
-].each do |step_name|
-  step = native_steps.find { |item| item['name'] == step_name }
-  require_check(step && step['if'] == "needs.preflight.outputs.kind != 'scripts'",
-                "#{step_name} must run on full and swift scopes and skip scripts-only macOS shell runs")
-end
 linux_steps = daily_jobs.fetch('guestd-linux').fetch('steps')
 linux_test = linux_steps.find { |step| step['name'] == 'Test Linux guestd with systemd cgroup delegation' }
 require_check(linux_test && !linux_test.key?('if') &&
@@ -160,27 +132,62 @@ linux_lint = linux_steps.find { |step| step['name'] == 'Lint Linux guestd and it
 require_check(linux_lint && !linux_lint.key?('if') &&
               linux_lint.fetch('run').include?('clippy --manifest-path rust/Cargo.toml -p cch-guestd --all-targets --locked -- -D warnings'),
               'Linux guestd must run locked Clippy on all targets outside fast scopes')
-swift = native_steps.find { |step| step['name'] == 'Build the host Rust libraries and run Swift tests' }
-require_check(swift && swift['if'] == "needs.preflight.outputs.kind == 'swift'" &&
-              swift.dig('env', 'CCH_CI_MAC_SHELL') == mac_shell_env &&
-              swift.dig('env', 'CCH_HOSTILE') == '1' &&
-              swift.fetch('run').include?('bash scripts/ci-native.sh swift'),
-              'Swift-only checks must delegate to ci-native.sh swift and forward CCH_CI_MAC_SHELL')
 shell_tests = daily_jobs.fetch('shell-linux').fetch('steps').find { |step| step['name'] == 'Run Linux shell tests' }
 require_check(shell_tests && !shell_tests.key?('if') &&
               shell_tests.dig('env', 'CCH_HOSTILE') == '1' &&
               shell_tests.fetch('run').include?('zstd') &&
               shell_tests.fetch('run').include?('python3 -I scripts/run-shell-tests.py --lane linux'),
               'shell-linux must ensure zstd and run the Linux shell test lane')
-require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('Swatinem/rust-cache@') }, 'Rust cache is missing')
-%w[app cli].each do |package|
-  require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('actions/cache@') && step.dig('with', 'path') == "#{package}/.build" }, "#{package}/.build has no cache")
-end
-app_cache = daily_steps.find { |step| step.dig('with', 'path') == 'app/.build' }.fetch('with')
-require_check(app_cache.fetch('restore-keys').include?('rust/Cargo.lock'),
-              'App prefix restore could reuse a test bundle linked against different Rust inputs')
 require_check(!daily_commands.include?('soak-disk.sh'), 'the real VM disk soak reached push CI')
 require_check(!daily_commands.match?(/verify-release-base|build-dmg|build-app/), 'heavy release work reached the push workflow')
+
+# Non-blocking macos-verify.yml: schedule + workflow_dispatch only, pinned actions, isolated SwiftPM repo cache.
+require_check(macos_verify.fetch('on').keys.sort == %w[schedule workflow_dispatch],
+              'macos-verify.yml must only trigger on schedule and workflow_dispatch, never pull_request or push')
+require_check(macos_verify.dig('on', 'schedule') == [{'cron' => '17 19 * * *'}],
+              'macos-verify.yml schedule cron changed')
+require_check(macos_verify.fetch('permissions') == {'contents' => 'read'},
+              'macos-verify.yml must keep least-privilege contents: read permissions')
+require_check(macos_verify.dig('concurrency', 'cancel-in-progress') == false,
+              'macos-verify.yml concurrency must not cancel in-progress runs')
+macos_jobs = macos_verify.fetch('jobs')
+require_check(macos_jobs.transform_values { |job| job.values_at('name', 'runs-on') } == {
+                'native' => ['Rust, App and CLI', 'macos-15'],
+              }, 'macos-verify.yml must define a single macos-15 native job')
+macos_native = macos_jobs.fetch('native')
+require_check(macos_native['timeout-minutes'] == 25,
+              'macos-verify.yml native job must have a 25-minute timeout')
+macos_steps = macos_native.fetch('steps')
+macos_commands = macos_steps.map { |step| step['run'] }.compact.join("\n")
+require_check(macos_steps.all? { |step| !step.key?('uses') || step['uses'].to_s.match?(/@[0-9a-f]{40}\z/) },
+              'all actions in macos-verify.yml must be pinned to 40-char commit SHAs')
+require_check(macos_steps.any? { |step| step['uses'].to_s.start_with?('Swatinem/rust-cache@') },
+              'Rust cache is missing from macos-verify.yml')
+repo_cache = macos_steps.find { |step| step['name'] == 'Cache SwiftPM dependency repositories' }
+require_check(repo_cache && repo_cache['uses'].to_s.start_with?('actions/cache@') &&
+              repo_cache.dig('with', 'path').to_s.include?('~/Library/Caches/org.swift.swiftpm') &&
+              repo_cache.dig('with', 'path').to_s.include?('app/.build/repositories') &&
+              repo_cache.dig('with', 'path').to_s.include?('cli/.build/repositories') &&
+              repo_cache.dig('with', 'key').to_s.include?('Package.resolved') &&
+              !repo_cache.dig('with', 'key').to_s.include?('rust/*/src/**'),
+              'macos-verify.yml must cache SwiftPM dependency repositories keyed only on Package.resolved')
+%w[app cli].each do |package|
+  require_check(macos_steps.any? { |step| step['uses'].to_s.start_with?('actions/cache@') && step.dig('with', 'path') == "#{package}/.build" },
+                "#{package}/.build cache is missing from macos-verify.yml")
+end
+app_cache = macos_steps.find { |step| step.dig('with', 'path') == 'app/.build' }.fetch('with')
+require_check(app_cache.fetch('key').include?('rust/*/src/**') &&
+              app_cache.fetch('restore-keys').include?('rust/Cargo.lock') &&
+              app_cache.fetch('restore-keys').include?('rust/*/src/**'),
+              'App .build cache key and restore-keys must remain bound to Rust sources and lockfiles')
+macos_test = macos_steps.find { |step| step['name'] == 'Build and test from the checked-in lockfiles' }
+require_check(macos_test && !macos_test.key?('if') &&
+              macos_test.dig('env', 'CCH_CI_MAC_SHELL') == '1' &&
+              macos_test.dig('env', 'CCH_HOSTILE') == '1' &&
+              macos_test.fetch('run').include?('bash scripts/ci-native.sh test'),
+              'macos-verify.yml must run ci-native.sh test with CCH_CI_MAC_SHELL=1 and CCH_HOSTILE=1')
+require_check(!macos_commands.include?('soak-disk.sh'), 'the real VM disk soak reached macos-verify.yml')
+require_check(!macos_commands.match?(/verify-release-base|build-dmg|build-app/), 'heavy release work reached macos-verify.yml')
 require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch], 'weekly/manual triggers are missing')
 require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode-27', 'latest job is not on the Xcode runner')
 scheduled_commands = scheduled.fetch('jobs').values.flat_map { |job| job.fetch('steps') }.map { |step| step['run'] }.compact.join("\n")
@@ -287,7 +294,7 @@ Dir.mktmpdir do |repo|
     api_port = api_io.gets&.strip
     require_check(api_port && api_port.match?(/\A[0-9]+\z/), 'failed to start mock GitHub API server')
 
-    def make_ci_state(anchor_sha, status: 'completed', conclusion: 'success', shell_job: 'Shell checks (Linux)', shell_step: 'Run Linux shell tests', shell_conc: 'success', native_conc: 'success', linux_test_conc: 'success', linux_lint_conc: 'success', branch: 'main', event: 'push')
+    def make_ci_state(anchor_sha, status: 'completed', conclusion: 'success', worktree_conc: 'success', history_conc: 'success', shell_job: 'Shell checks (Linux)', shell_step: 'Run Linux shell tests', shell_conc: 'success', linux_test_conc: 'success', linux_lint_conc: 'success', branch: 'main', event: 'push')
       {
         'runs' => {
           anchor_sha => {
@@ -300,10 +307,13 @@ Dir.mktmpdir do |repo|
         'jobs' => {
           '9001' => {
             'jobs' => [
+              {'name' => 'Preflight & privacy', 'status' => 'completed', 'conclusion' => 'success',
+               'steps' => [
+                 {'name' => 'Audit the worktree', 'status' => 'completed', 'conclusion' => worktree_conc},
+                 {'name' => 'Audit commit history', 'status' => 'completed', 'conclusion' => history_conc},
+               ]},
               {'name' => shell_job, 'status' => 'completed', 'conclusion' => 'success',
                'steps' => [{'name' => shell_step, 'status' => 'completed', 'conclusion' => shell_conc}]},
-              {'name' => 'Rust, App and CLI', 'status' => 'completed', 'conclusion' => 'success',
-               'steps' => [{'name' => 'Build and test from the checked-in lockfiles', 'status' => 'completed', 'conclusion' => native_conc}]},
               {'name' => 'Linux guest daemon', 'status' => 'completed', 'conclusion' => 'success',
                'steps' => [
                  {'name' => 'Test Linux guestd with systemd cgroup delegation', 'status' => 'completed', 'conclusion' => linux_test_conc},
@@ -554,9 +564,9 @@ Dir.mktmpdir do |repo|
       s_wf = add('.github/workflows/ci.yml')
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => s_wf), 'full', true, 'push workflow yaml stays full')
 
-      # Scripts-scoped CI on anchor cannot authorize further fast-path pushes
-      File.write(api_state_file, JSON.generate(make_ci_state(base, native_conc: 'skipped')))
-      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => s1), 'full', true, 'push anchor with skipped native CI fails closed')
+      # Scripts-scoped CI on anchor (guestd-linux skipped) cannot authorize further fast-path pushes
+      File.write(api_state_file, JSON.generate(make_ci_state(base, linux_test_conc: 'skipped', linux_lint_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => s1), 'full', true, 'push anchor with skipped guestd-linux CI fails closed')
 
       # Cross-commit delete + re-add mode flip across anchor..head fails closed
       git('checkout', '--quiet', '--detach', base)
@@ -586,11 +596,14 @@ Dir.mktmpdir do |repo|
       File.write(api_state_file, JSON.generate(make_ci_state(base, status: 'in_progress', conclusion: nil)))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', true, 'push anchor CI incomplete')
 
+      File.write(api_state_file, JSON.generate(make_ci_state(base, worktree_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', true, 'push anchor worktree audit step skipped')
+
+      File.write(api_state_file, JSON.generate(make_ci_state(base, history_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', true, 'push anchor history audit step skipped')
+
       File.write(api_state_file, JSON.generate(make_ci_state(base, shell_conc: 'skipped')))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', true, 'push anchor shell step skipped')
-
-      File.write(api_state_file, JSON.generate(make_ci_state(base, native_conc: 'skipped')))
-      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', true, 'push anchor native step skipped')
 
       File.write(api_state_file, JSON.generate(make_ci_state(base, linux_test_conc: 'skipped')))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', true, 'push anchor Linux test step skipped')
