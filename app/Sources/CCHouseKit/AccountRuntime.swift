@@ -1723,7 +1723,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         pingEpoch = UUID()
         let stoppedVM = readyVM
         readyVM = nil
-        healthTimer?.invalidate(); statusTimer?.invalidate()
+        healthTimer?.invalidate(); healthTimer = nil
+        statusTimer?.invalidate(); statusTimer = nil
         guest.close()
         terminal.close()
         netGate.close()
@@ -2504,7 +2505,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     private func startTimers() {
-        healthTimer?.invalidate(); statusTimer?.invalidate()
+        healthTimer?.invalidate(); healthTimer = nil
+        statusTimer?.invalidate(); statusTimer = nil
         healthTimer = mainTimer(withTimeInterval: Self.periodicRecheckInterval, repeats: true) { [weak self] _ in
             guard let self, self.netConnected, !self.checking else { return }
             self.recheck(trigger: .periodic)
@@ -2646,6 +2648,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func setFolders(_ folders: [AccountConfig.SharedFolder]) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        var seenIDs: Set<String> = []
+        var seenNames: Set<String> = []
+        for f in folders {
+            guard seenIDs.insert(f.id).inserted else {
+                throw RuntimeError("共享文件夹列表包含重复项")
+            }
+            guard seenNames.insert(f.shareName.lowercased()).inserted else {
+                throw RuntimeError("共享文件夹名称重复：\(f.shareName)")
+            }
+        }
         if config.samePath, let issue = SamePathPolicy.validate(folders: folders) { throw issue }
         // Save-time check for every folder this call introduces (adds and undo-restores).
         let known = Set(config.sharedFolders.map(\.id))

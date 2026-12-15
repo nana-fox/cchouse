@@ -186,6 +186,15 @@ enum ClaudeCacheStorage {
         try ensureDirectory(paths.claudeVersionsDir)
     }
 
+    /// Removes orphaned `.install-*` staging directories left behind by a crashed install.
+    /// Must only be called during startup recovery before any cache install begins.
+    static func cleanOrphanInstalls(in paths: CCHPaths) {
+        guard let entries = try? fm.contentsOfDirectory(at: paths.claudeCacheDir, includingPropertiesForKeys: nil) else { return }
+        for url in entries where url.lastPathComponent.hasPrefix(".install-") {
+            try? fm.removeItem(at: url)
+        }
+    }
+
     static func directory(for version: String, in paths: CCHPaths) -> URL {
         paths.claudeVersionsDir.appendingPathComponent(version, isDirectory: true)
     }

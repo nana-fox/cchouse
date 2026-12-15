@@ -334,11 +334,30 @@ final class AppModel: ObservableObject {
         #endif
     }
 
+    deinit {
+        toastTimer?.invalidate()
+        clipboardTimer?.invalidate()
+        oauthTimer?.invalidate()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    private static func cleanOrphanRunLogs(in runDir: URL) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: runDir.path) else { return }
+        for name in names where name.hasSuffix("-xray.log") {
+            try? fm.removeItem(at: runDir.appendingPathComponent(name))
+        }
+    }
+
     private static func performStartupRecovery(paths: CCHPaths, store: AccountStore) -> AccountStore.Recovery {
         // Before any account starts: kill Xray children orphaned by a crashed previous instance.
         XraySupervisor.reapOrphans(runDir: paths.runDir)
+        cleanOrphanRunLogs(in: paths.runDir)
         BaseSetup.cleanStaging(in: paths)
         store.cleanBackupStaging()
+        ClaudeCacheStorage.cleanOrphanInstalls(in: paths)
         var recovery = store.recoverInterruptedTransactions()
         PluginManager.recoverAtLaunch(store: store, failures: &recovery.cleanupFailures)
         return recovery
@@ -589,6 +608,10 @@ final class AppModel: ObservableObject {
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
         rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
+        rt.terminal.onClipboardWrite = { [weak self, weak rt] changeCount in
+            guard let self, let rt else { return }
+            self.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
+        }
         rt.onBindingRetryConfigChanged = { [weak self] in
             self?.showToast("账号设置已变化，请重新绑定网络，或将此账号关机后再启动。", duration: 6)
         }
@@ -1876,6 +1899,11 @@ final class AppModel: ObservableObject {
                 cleanupError = error
             }
             rt.finishOperation(owner)
+            if self.oauthPending == rt.id {
+                self.oauthPending = nil
+                self.oauthTimer?.invalidate()
+                self.oauthTimer = nil
+            }
             self.runtimes.removeAll { $0.id == rt.id }
             self.baseSetup?.notifyResourceAvailabilityChanged()
             self.bag[rt.id] = nil
@@ -2053,14 +2081,18 @@ final class AppModel: ObservableObject {
         after.remove(at: idx)
         do { try rt.setFolders(after) } catch { dialog = .error("未能移除项目文件夹，请检查授权列表后重试。"); return }
         showToast(samePathFolderChangeNotice(rt) ?? "已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
-            guard let rt else { return }
+            guard let self, let rt, self.runtime(rt.id) === rt else { return }
             var restored = rt.config.sharedFolders
+            guard !restored.contains(where: { $0.id == folder.id || $0.shareName.lowercased() == folder.shareName.lowercased() }) else {
+                self.showToast("已恢复")
+                return
+            }
             restored.insert(folder, at: min(idx, restored.count))
             do {
                 try rt.setFolders(restored)
-                self?.showToast(self?.samePathFolderChangeNotice(rt) ?? "已撤销")
+                self.showToast(self.samePathFolderChangeNotice(rt) ?? "已撤销")
             } catch {
-                self?.dialog = .error("未能恢复项目文件夹，请检查授权列表后重新添加。")
+                self.dialog = .error("未能恢复项目文件夹，请检查授权列表后重新添加。")
             }
         })
     }
@@ -2192,6 +2224,11 @@ final class AppModel: ObservableObject {
         pushHostClipboard(to: rt, completion: nil)
     }
 
+    func recordTerminalClipboardCopy(for rt: AccountRuntime, changeCount: Int) {
+        guard runtime(rt.id) === rt else { return }
+        clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: changeCount)
+    }
+
     private func guestEvent(_ rt: AccountRuntime, _ e: GuestProtocol.Event) {
         switch e {
         case .clipboardChanged(let text):
@@ -2218,8 +2255,12 @@ final class AppModel: ObservableObject {
     private func watchOAuth(_ rt: AccountRuntime) {
         oauthTimer?.invalidate()
         let started = Date()
-        oauthTimer = mainTimer(withTimeInterval: 3, repeats: true) { [weak self] t in
-            guard let self, self.oauthPending == rt.id else { t.invalidate(); return }
+        oauthTimer = mainTimer(withTimeInterval: 3, repeats: true) { [weak self, weak rt] t in
+            guard let self, let rt, self.oauthPending == rt.id, self.runtime(rt.id) === rt else {
+                t.invalidate()
+                if let self, self.oauthTimer === t { self.oauthTimer = nil }
+                return
+            }
             guard Date().timeIntervalSince(started) < 600 else {
                 t.invalidate()
                 self.oauthTimer = nil
@@ -2227,8 +2268,10 @@ final class AppModel: ObservableObject {
                 self.showToast("\(rt.config.displayName) 的登录等待已超时，可在终端重新运行 claude 登录")
                 return
             }
-            rt.guest.send(.claudeStatus) { r in
-                guard self.oauthTimer === t, case .success(let body) = r, ClaudeStatus(body: body).loggedIn else { return }
+            rt.guest.send(.claudeStatus) { [weak self, weak rt] r in
+                guard let self, let rt, self.oauthTimer === t,
+                      self.runtime(rt.id) === rt,
+                      case .success(let body) = r, ClaudeStatus(body: body).loggedIn else { return }
                 self.finishOAuth(rt)
             }
         }

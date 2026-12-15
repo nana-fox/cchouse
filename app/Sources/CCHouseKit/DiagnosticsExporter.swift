@@ -42,7 +42,10 @@ struct DiagnosticsExporter {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: work) }
         try collect(into: dir)
-        let tmpZip = work.appendingPathComponent("out.zip")
+        let destDir = dest.deletingLastPathComponent()
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let tmpZip = destDir.appendingPathComponent(".\(dest.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmpZip) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         p.arguments = ["-c", "-k", "--norsrc", "--keepParent", dir.path, tmpZip.path]
@@ -51,8 +54,10 @@ struct DiagnosticsExporter {
         try p.run()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
-        try? fm.removeItem(at: dest)
-        try fm.moveItem(at: tmpZip, to: dest)
+        _ = chmod(tmpZip.path, 0o600)
+        guard rename(tmpZip.path, dest.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     func collect(into dir: URL) throws {

@@ -210,20 +210,109 @@ enum BackupLinkDownloadPhase: Equatable, Sendable {
 
 // MARK: - Redirect-Blocking Delegate
 
-private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class ChunkedDownloadStream: @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<URLResponse, Error>?
+    private var receivedResponse: URLResponse?
+    private var earlyFailure: Error?
+    private var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var finished = false
+
+    let chunks: AsyncThrowingStream<Data, Error>
+
+    init() {
+        var cont: AsyncThrowingStream<Data, Error>.Continuation!
+        self.chunks = AsyncThrowingStream<Data, Error>(bufferingPolicy: .unbounded) { c in
+            cont = c
+        }
+        self.streamContinuation = cont
+    }
+
+    func awaitResponse() async throws -> URLResponse {
+        try await withCheckedThrowingContinuation { cont in
+            let immediate: Result<URLResponse, Error>? = lock.withLock {
+                if let resp = receivedResponse { return .success(resp) }
+                if let err = earlyFailure { return .failure(err) }
+                responseContinuation = cont
+                return nil
+            }
+            if let immediate { cont.resume(with: immediate) }
+        }
+    }
+
+    func deliver(response: URLResponse) {
+        let cont: CheckedContinuation<URLResponse, Error>? = lock.withLock {
+            guard receivedResponse == nil, earlyFailure == nil else { return nil }
+            receivedResponse = response
+            let c = responseContinuation
+            responseContinuation = nil
+            return c
+        }
+        cont?.resume(returning: response)
+    }
+
+    func yield(_ data: Data) {
+        let cont: AsyncThrowingStream<Data, Error>.Continuation? = lock.withLock {
+            finished ? nil : streamContinuation
+        }
+        cont?.yield(data)
+    }
+
+    func complete(error: Error?) {
+        let (respCont, streamCont): (CheckedContinuation<URLResponse, Error>?, AsyncThrowingStream<Data, Error>.Continuation?) = lock.withLock {
+            let rc: CheckedContinuation<URLResponse, Error>?
+            if receivedResponse == nil && earlyFailure == nil {
+                let err = error ?? URLError(.unknown)
+                earlyFailure = err
+                rc = responseContinuation
+                responseContinuation = nil
+            } else {
+                rc = nil
+            }
+            let sc: AsyncThrowingStream<Data, Error>.Continuation?
+            if !finished {
+                finished = true
+                sc = streamContinuation
+                streamContinuation = nil
+            } else {
+                sc = nil
+            }
+            return (rc, sc)
+        }
+        if let respCont {
+            respCont.resume(throwing: error ?? URLError(.unknown))
+        }
+        if let streamCont {
+            if let error {
+                streamCont.finish(throwing: error)
+            } else {
+                streamCont.finish()
+            }
+        }
+    }
+}
+
+private final class NoRedirectSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var rejectedRedirectTaskIDs: Set<Int> = []
     private var uploadProgressHandlers: [Int: @Sendable (UInt64, UInt64) -> Void] = [:]
+    private var downloadStreams: [Int: ChunkedDownloadStream] = [:]
 
     func registerUploadProgress(taskID: Int, handler: @escaping @Sendable (UInt64, UInt64) -> Void) {
         lock.withLock { uploadProgressHandlers[taskID] = handler }
     }
 
+    func registerDownloadStream(taskID: Int, stream: ChunkedDownloadStream) {
+        lock.withLock { downloadStreams[taskID] = stream }
+    }
+
     func unregister(taskID: Int) {
-        lock.withLock {
+        let stream: ChunkedDownloadStream? = lock.withLock {
             uploadProgressHandlers.removeValue(forKey: taskID)
             rejectedRedirectTaskIDs.remove(taskID)
+            return downloadStreams.removeValue(forKey: taskID)
         }
+        stream?.complete(error: CancellationError())
     }
 
     func urlSession(
@@ -235,6 +324,43 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
     ) {
         lock.withLock { _ = rejectedRedirectTaskIDs.insert(task.taskIdentifier) }
         completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let stream = lock.withLock { downloadStreams[dataTask.taskIdentifier] }
+        guard let stream else {
+            completionHandler(.allow)
+            return
+        }
+        stream.deliver(response: response)
+        if let http = response as? HTTPURLResponse, http.statusCode == 206 {
+            completionHandler(.allow)
+        } else {
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        let stream = lock.withLock { downloadStreams[dataTask.taskIdentifier] }
+        stream?.yield(data)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        let stream = lock.withLock { downloadStreams.removeValue(forKey: task.taskIdentifier) }
+        stream?.complete(error: error)
     }
 
     func urlSession(
@@ -1000,10 +1126,22 @@ final class BackupLinkClient: @unchecked Sendable {
         }
         req.setValue(etag, forHTTPHeaderField: "If-Range")
 
-        let bytesStream: URLSession.AsyncBytes
+        let stream = ChunkedDownloadStream()
+        let dataTask = session.dataTask(with: req)
+        delegate.registerDownloadStream(taskID: dataTask.taskIdentifier, stream: stream)
+        defer {
+            dataTask.cancel()
+            delegate.unregister(taskID: dataTask.taskIdentifier)
+        }
+
         let response: URLResponse
         do {
-            (bytesStream, response) = try await session.bytes(for: req, delegate: delegate)
+            response = try await withTaskCancellationHandler {
+                dataTask.resume()
+                return try await stream.awaitResponse()
+            } onCancel: {
+                dataTask.cancel()
+            }
         } catch {
             // P2-4: Check Task.isCancelled first so cancellation never surfaces as downloadInterrupted.
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -1179,53 +1317,46 @@ final class BackupLinkClient: @unchecked Sendable {
         }
 
         var written: UInt64 = 0
-        var chunkBuf = [UInt8]()
-        chunkBuf.reserveCapacity(65_536)
 
-        func flushBuffer() throws {
-            guard !chunkBuf.isEmpty else { return }
-            var off = 0
-            while off < chunkBuf.count {
-                let n = chunkBuf.withUnsafeBytes { raw in
-                    Darwin.write(fd, raw.baseAddress!.advanced(by: off), chunkBuf.count - off)
+        func writeChunk(_ chunk: Data) throws {
+            guard !chunk.isEmpty else { return }
+            try chunk.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var off = 0
+                while off < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: off), raw.count - off)
+                    if n < 0 && errno == EINTR { continue }
+                    if n < 0 {
+                        if errno == ENOSPC { throw BackupLinkError.diskFull }
+                        throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset + written, totalBytes: totalSize)
+                    }
+                    off += n
+                    written += UInt64(n)
                 }
-                if n < 0 && errno == EINTR { continue }
-                if n < 0 {
-                    if errno == ENOSPC { throw BackupLinkError.diskFull }
-                    throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset + written, totalBytes: totalSize)
-                }
-                off += n
-                written += UInt64(n)
             }
-            chunkBuf.removeAll(keepingCapacity: true)
             if reportProgress {
                 onPhase(.downloading(receivedBytes: startOffset + written, totalBytes: totalSize))
             }
         }
 
         do {
-            for try await byte in bytesStream {
-                try Task.checkCancellation()
-                // P1-5: Never write beyond expectedBytes.
-                if written + UInt64(chunkBuf.count) >= expectedBytes {
-                    throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
+            try await withTaskCancellationHandler {
+                for try await chunk in stream.chunks {
+                    try Task.checkCancellation()
+                    if chunk.isEmpty { continue }
+                    // P1-5: Never write beyond expectedBytes.
+                    guard UInt64(chunk.count) <= expectedBytes - written else {
+                        throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
+                    }
+                    try writeChunk(chunk)
                 }
-                chunkBuf.append(byte)
-                if chunkBuf.count >= 65_536 {
-                    try flushBuffer()
-                }
+            } onCancel: {
+                dataTask.cancel()
             }
-            try flushBuffer()
         } catch let err as BackupLinkError {
             if fsync(fd) != 0 && errno == ENOSPC { throw BackupLinkError.diskFull }
             throw err
         } catch {
-            // P2: Propagate flushBuffer / fsync disk-full errors on stream drop instead of swallowing them.
-            do {
-                try flushBuffer()
-            } catch let flushErr as BackupLinkError where flushErr == .diskFull {
-                throw BackupLinkError.diskFull
-            } catch {}
             if fsync(fd) != 0 && errno == ENOSPC { throw BackupLinkError.diskFull }
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 throw CancellationError()

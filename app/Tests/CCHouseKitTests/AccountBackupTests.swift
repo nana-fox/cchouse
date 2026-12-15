@@ -1323,7 +1323,7 @@ final class AccountBackupTests: XCTestCase {
             let id = try XCTUnwrap(AccountID(variant.id))
             let restored = try await AccountBackupCoordinator.restoreAccount(
                 inspected: inspected,
-                options: .init(displayName: "Restored", targetID: id, allowHostDirect: false, restoreBrowserState: false),
+                options: .init(displayName: "Restored \(variant.id)", targetID: id, allowHostDirect: false, restoreBrowserState: false),
                 store: store,
                 makeRuntime: { FakeBackupHost(config: $0, vmState: .stopped) }
             )

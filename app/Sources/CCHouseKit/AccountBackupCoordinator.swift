@@ -679,10 +679,7 @@ enum AccountBackupCoordinator {
         makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
     ) async throws -> AccountConfig {
-        let displayName = options.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !displayName.isEmpty else {
-            throw BackupError.guestFailed("账号名称不能为空")
-        }
+        let displayName = try store.validateNewDisplayName(options.displayName)
         guard AccountID(options.targetID.rawValue) != nil else {
             throw BackupError.invalidAccountID
         }
