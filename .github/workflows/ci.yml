@@ -206,3 +206,41 @@ jobs:
             cargo +1.93.1 test --manifest-path rust/Cargo.toml -p cch-guestd --locked
       - name: Lint Linux guestd and its tests
         run: cargo +1.93.1 clippy --manifest-path rust/Cargo.toml -p cch-guestd --all-targets --locked -- -D warnings
+
+  gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    needs: [preflight, scripts, native, guestd-linux]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    steps:
+      - name: Verify required CI results
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          SCRIPTS_RESULT: ${{ needs.scripts.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          GUESTD_LINUX_RESULT: ${{ needs.guestd-linux.result }}
+        run: |
+          failed=0
+          preflight_result="${PREFLIGHT_RESULT:-missing}"
+          echo "CI gate: preflight=${preflight_result}"
+          if [ "$preflight_result" != "success" ]; then
+            echo "CI gate failed: preflight=${preflight_result} (expected success)" >&2
+            failed=1
+          fi
+          for entry in \
+            "scripts:${SCRIPTS_RESULT:-missing}" \
+            "native:${NATIVE_RESULT:-missing}" \
+            "guestd-linux:${GUESTD_LINUX_RESULT:-missing}"; do
+            name="${entry%%:*}"
+            result="${entry#*:}"
+            echo "CI gate: ${name}=${result}"
+            case "$result" in
+              success|skipped) ;;
+              *)
+                echo "CI gate failed: ${name}=${result}" >&2
+                failed=1
+                ;;
+            esac
+          done
+          exit "$failed"
