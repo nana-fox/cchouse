@@ -384,7 +384,7 @@ final class GuestDisplayView: VZVirtualMachineView {
                 if let request {
                     rt.guest.send(request) { [weak self] r in
                         if let self, self.inputEpoch == epoch, case .imeCommit = request, case .failure(let e) = r,
-                           let message = GuestIME.commitErrorToast(for: "\(e)") {
+                           let message = GuestIME.commitErrorToast(for: e) {
                             AppModel.shared?.showToast(message)
                         }
                         finish()
@@ -482,13 +482,10 @@ final class GuestDisplayView: VZVirtualMachineView {
     private var flushScheduled = false
     private var inputEpoch = UUID()
     /// Host-side GuestChannel failures (not an answer from guestd): never a reason to fall back for good.
-    private static let transientErrors: Set<String> = [
-        "账号操作期间暂停发送输入",
-        "账号环境尚未就绪",
-        "账号环境响应超时",
-        "账号环境连接已断开",
-        "写入失败",
-    ]
+    static func shouldDegradeScroll(for error: Error) -> Bool {
+        guard let channelError = error as? GuestChannelError else { return true }
+        return !channelError.isTransientScrollError
+    }
 
     /// Precise deltas (trackpad, Magic Mouse, incl. the momentum phase) go to guestd's uinput hi-res
     /// wheel over vsock 1024 (`{"op":"scroll"}`); if that op is unavailable they are accumulated and
@@ -521,7 +518,7 @@ final class GuestDisplayView: VZVirtualMachineView {
                 switch r {
                 case .success: rt.guestScroll = .uinput
                 case .failure(let e):
-                    guard !Self.transientErrors.contains("\(e)") else { return }
+                    guard Self.shouldDegradeScroll(for: e) else { return }
                     if rt.guestScroll != .fallback { NSLog("cchouse: guest scroll unavailable, using wheel-line fallback") }
                     rt.guestScroll = .fallback
                     // Replay this batch so the first gesture on an older guestd isn't lost.

@@ -302,11 +302,48 @@ final class GuestIMETests: XCTestCase {
     }
 
     func testCommitErrorToastMapping() {
-        XCTAssertNil(GuestIME.commitErrorToast(for: "账号操作期间暂停发送输入"))
-        XCTAssertNil(GuestIME.commitErrorToast(for: "账号环境尚未就绪"))
-        XCTAssertNil(GuestIME.commitErrorToast(for: "IME focus changed"))
-        XCTAssertEqual(GuestIME.commitErrorToast(for: "账号环境响应超时"), "输入失败：账号环境响应超时")
-        XCTAssertEqual(GuestIME.commitErrorToast(for: "ibus bridge unavailable"), "输入失败：ibus bridge unavailable")
+        // Silent errors: interactionsPaused, notReady, and guestd "IME focus changed" — independent of Chinese wording.
+        XCTAssertNil(GuestIME.commitErrorToast(for: GuestChannelError(kind: .interactionsPaused, message: "账号操作期间暂停发送输入")))
+        XCTAssertNil(GuestIME.commitErrorToast(for: GuestChannelError(kind: .interactionsPaused, message: "环境操作期间暂停发送输入")))
+        XCTAssertNil(GuestIME.commitErrorToast(for: GuestChannelError(kind: .notReady, message: "账号环境尚未就绪")))
+        XCTAssertNil(GuestIME.commitErrorToast(for: GuestChannelError(kind: .notReady, message: "环境尚未就绪")))
+        XCTAssertNil(GuestIME.commitErrorToast(for: GuestChannelError(kind: .remote, message: "IME focus changed")))
+
+        // Non-silent errors: timeout, disconnect, write failure, and other guestd errors still toast.
+        XCTAssertEqual(
+            GuestIME.commitErrorToast(for: GuestChannelError(kind: .timedOut, message: "账号环境响应超时")),
+            "输入失败：账号环境响应超时"
+        )
+        XCTAssertEqual(
+            GuestIME.commitErrorToast(for: GuestChannelError(kind: .timedOut, message: "环境响应超时")),
+            "输入失败：环境响应超时"
+        )
+        XCTAssertEqual(
+            GuestIME.commitErrorToast(for: GuestChannelError(kind: .disconnected, message: "环境连接已断开")),
+            "输入失败：环境连接已断开"
+        )
+        XCTAssertEqual(
+            GuestIME.commitErrorToast(for: GuestChannelError(kind: .writeFailed, message: "写入失败")),
+            "输入失败：写入失败"
+        )
+        XCTAssertEqual(
+            GuestIME.commitErrorToast(for: GuestChannelError(kind: .remote, message: "ibus bridge unavailable")),
+            "输入失败：ibus bridge unavailable"
+        )
+        // A remote error carrying a lookalike host message must NOT be misclassified as silent.
+        XCTAssertEqual(
+            GuestIME.commitErrorToast(for: GuestChannelError(kind: .remote, message: "账号环境尚未就绪")),
+            "输入失败：账号环境尚未就绪"
+        )
+    }
+
+    func testGuestChannelErrorScrollTransientPolicyIsDecoupledFromCopy() {
+        for kind: GuestChannelError.Kind in [.interactionsPaused, .notReady, .timedOut, .disconnected, .writeFailed] {
+            XCTAssertTrue(GuestChannelError(kind: kind, message: "任意新文案").isTransientScrollError, "\(kind)")
+        }
+        for kind: GuestChannelError.Kind in [.validationFailed, .encodeFailed, .payloadTooLarge, .remote] {
+            XCTAssertFalse(GuestChannelError(kind: kind, message: "账号环境响应超时").isTransientScrollError, "\(kind)")
+        }
     }
 
     func testGuestInputQueueOrderingCoalescingChunkingAndReset() {

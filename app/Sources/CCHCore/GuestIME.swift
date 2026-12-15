@@ -123,11 +123,14 @@ public enum GuestIME {
 
     /// Toast for a failed `ime_commit`; nil while input is paused, the guest is not ready, or guestd refused a request
     /// for a focus that has already moved on (an ordinary race, nothing to tell the user).
-    public static func commitErrorToast(for errorMessage: String) -> String? {
-        if errorMessage == "账号操作期间暂停发送输入" || errorMessage == "账号环境尚未就绪" || errorMessage == "IME focus changed" {
-            return nil
+    public static func commitErrorToast(for error: Error) -> String? {
+        if let channelError = error as? GuestChannelError {
+            if channelError.isSilentIMECommitError { return nil }
+            return "输入失败：\(channelError.message)"
         }
-        return "输入失败：\(errorMessage)"
+        let message = "\(error)"
+        if message == "IME focus changed" { return nil }
+        return "输入失败：\(message)"
     }
 }
 
