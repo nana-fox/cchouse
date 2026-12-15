@@ -36,9 +36,14 @@ public struct ProxyProbe: Sendable {
 
         public var description: String {
             switch self {
-            case .notIPv4: return "代理地址必须是 IPv4"
-            case .timeout: return "超时：代理在限定时间内没有应答"
-            case .helperMissing: return "缺少 cch-nethelper，无法安全检测出口（请用 app/scripts/build-app.sh 构建完整的 cchouse.app）"
+            case .notIPv4: return "网络地址必须是 IPv4"
+            case .timeout: return "连接超时：网络在限定时间内没有应答"
+            case .helperMissing:
+                #if DEBUG
+                return "缺少 cch-nethelper，无法安全检测出口（请用 app/scripts/build-app.sh 构建完整的 cchouse.app）"
+                #else
+                return "应用内置网络组件缺失，请重新安装 cchouse。"
+                #endif
             case .helper(let s): return "出口检测失败：\(s)"
             case .nethelper(let f): return f.description
             }

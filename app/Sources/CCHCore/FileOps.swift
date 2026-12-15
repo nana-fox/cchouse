@@ -279,7 +279,10 @@ public enum Fmt {
         let left = Int(at.timeIntervalSince(now))
         if left <= 0 { return "已重置" }
         if left < 3600 { return "\(max(left / 60, 1)) 分钟后重置" }
-        if left < 24 * 3600 { return "\(left / 3600) 小时 \(left % 3600 / 60) 分后重置" }
+        if left < 24 * 3600 {
+            let hours = left / 3600, minutes = left % 3600 / 60
+            return minutes == 0 ? "\(hours) 小时后重置" : "\(hours) 小时 \(minutes) 分后重置"
+        }
         let c = calendar.dateComponents([.month, .day, .hour, .minute], from: at)
         return String(format: "%d月%d日 %02d:%02d 重置", c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
     }

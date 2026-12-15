@@ -67,7 +67,7 @@ public enum NodeParseError: Error, Equatable, CustomStringConvertible {
         case .badPort: return "端口无效"
         case .malformed(let m): return "链接格式错误：\(m)"
         case .subscriptionOrWebpage:
-            return "这是订阅或网页地址，不能直接使用。请在软件里复制单条网络链接（vless://、trojan://、ss://、socks5://）。"
+            return "这是订阅或网页地址，不能直接使用。请在软件里复制单条网络链接（vless://、vmess://、trojan://、ss://、socks5://）。"
         case .multipleLinks:
             return "一次只能粘贴一条网络链接"
         }

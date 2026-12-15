@@ -192,10 +192,10 @@ public struct PluginHostActivation {
         public var description: String {
             switch self {
             case .unsafeSettings: return "无法安全改写 ~/.claude/settings.json，请检查文件类型、属主、大小和 JSON 格式"
-            case .invalidState: return "无法安全读取宿主扩展激活记录"
+            case .invalidState: return "无法安全读取本机扩展接入记录"
             case .changed: return "~/.claude/settings.json 已发生变化，请核对本机 Claude Code 的设置后重试"
             case .detached: return "旧接入记录已解除，当前连接地址和令牌已保留。请重新发起接入"
-            case .io: return "无法保存或还原宿主扩展设置"
+            case .io: return "无法保存或还原本机扩展设置"
             case .conflict(let name): return "~/.claude/settings.json 中的 \(name) 与扩展冲突，请先移除"
             case .loopbackInUse(let url, _): return "~/.claude/settings.json 已设置 \(Key.baseURL.rawValue)=\(url)"
             case .foreignActivation:

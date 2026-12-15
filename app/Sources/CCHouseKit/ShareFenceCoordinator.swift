@@ -247,7 +247,7 @@ final class ShareFenceCoordinator {
                             needsBindCleanup = false
                         }
                     } else if desired.enabled {
-                        for spec in specs { errors[spec.shareName] = "账号环境不支持 Mac 同路径映射" }
+                        for spec in specs { errors[spec.shareName] = "当前账号环境不支持「保持相同路径」" }
                     }
                     committed = Committed(bootID: boot, generation: tx.generation, names: names,
                                           samePathShares: active, samePathErrors: errors)

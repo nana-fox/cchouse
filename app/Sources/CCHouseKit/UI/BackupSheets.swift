@@ -148,7 +148,7 @@ struct ExportBackupSheet: View {
                         showPassphrase = true
                         passphraseError = nil
                     } catch {
-                        passphraseError = "生成密码失败：\(error)"
+                        passphraseError = UserErrorFormatter.prefixed("生成密码失败", error)
                     }
                 }
                 .buttonStyle(.ccLink)
@@ -234,7 +234,7 @@ struct ExportBackupSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("在其他设备的 cchouse 中选择「从备份恢复」，粘贴链接并输入密码。")
+            Text("在其他设备的 cchouse 中按 ⇧⌘R，或从菜单栏选择「账号 → 从备份恢复账号…」，粘贴链接并输入密码。")
                 .font(.cc(.footnote))
                 .foregroundStyle(Palette.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -435,7 +435,7 @@ struct ExportBackupSheet: View {
         if case .guestFailed("账号环境未返回有效的浏览器暂停令牌") = error as? AccountBackupCoordinator.BackupError {
             return "未能确认浏览器已暂停，请重试导出。"
         }
-        return String(describing: error)
+        return UserErrorFormatter.message(error)
     }
 
     private func cancelExport() {
@@ -943,7 +943,7 @@ final class RestoreFlow: ObservableObject {
                 } catch {
                     if !isDismissed {
                         if Task.isCancelled { phase = .pickFile }
-                        else { phase = .failed("\(error)", nil) }
+                        else { phase = .failed(UserErrorFormatter.message(error), nil) }
                     }
                 }
             }
@@ -978,7 +978,7 @@ final class RestoreFlow: ObservableObject {
                     phase = .pickFile
                 }
             } catch {
-                if !isDismissed { phase = .failed("\(error)", nil) }
+                if !isDismissed { phase = .failed(UserErrorFormatter.message(error), nil) }
             }
         }
     }
@@ -1099,5 +1099,13 @@ extension AccountBackupCoordinator.InspectedBackup {
         AccountBackupCoordinator.resolveRestoreNetwork(manifest: manifest, allowHostDirect: false) == .fixedNode
     }
 
-    var backupDetails: String { "备份于 \(Fmt.relative(createdAt)) · cchouse \(sourceAppVersion)" }
+    static func formatBackupDetails(createdAt: Date, sourceAppVersion: String, now: Date = Date()) -> String {
+        let rel = Fmt.relative(createdAt, now: now)
+        let when = rel == "刚刚" ? "刚刚备份" : "备份于 \(rel)"
+        return "\(when) · cchouse \(sourceAppVersion)"
+    }
+
+    var backupDetails: String {
+        Self.formatBackupDetails(createdAt: createdAt, sourceAppVersion: sourceAppVersion)
+    }
 }

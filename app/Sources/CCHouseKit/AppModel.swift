@@ -288,7 +288,7 @@ final class AppModel: ObservableObject {
                              + recovery.resetFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、"))
         }
         if !recovery.failed.isEmpty {
-            recovered.append("以下账号的事务恢复需要处理，暂不加载：\n"
+            recovered.append("以下账号有未完成的操作需要处理，暂不加载：\n"
                              + recovery.failed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
         }
         // Only what still needs the user (an account that could not be loaded) is a dialog; an
@@ -301,7 +301,7 @@ final class AppModel: ObservableObject {
         if !recovery.cleanupFailures.isEmpty {
             blocking.append("账号清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
         }
-        if let error = loaded.enumerationError { blocking.append("账号列表无法读取：\(error)") }
+        if let error = loaded.enumerationError { blocking.append(UserErrorFormatter.prefixed("账号列表无法读取", error)) }
         recoveryAccountIDs = Set((recovery.failed + recovery.bindingFailed + recovery.resetFailed + loaded.failures).map(\.0))
         if !blocking.isEmpty {
             let message = blocking.joined(separator: "\n\n")
@@ -822,7 +822,7 @@ final class AppModel: ObservableObject {
             showToast("已安装 cch → \(at)")
         } catch {
             refreshCLI()
-            cliError = "启用终端命令失败：\(error)"
+            cliError = UserErrorFormatter.prefixed("启用终端命令失败", error)
         }
     }
 
@@ -837,7 +837,7 @@ final class AppModel: ObservableObject {
             try CLIInstaller.runPrivileged(link: bundled)
             refreshCLI()
             showToast("已安装 cch → \(CLIInstaller.systemLink)")
-        } catch { refreshCLI(); cliError = "启用终端命令失败：\(error)" }
+        } catch { refreshCLI(); cliError = UserErrorFormatter.prefixed("启用终端命令失败", error) }
     }
 
     func uninstallCLI() {
@@ -846,7 +846,7 @@ final class AppModel: ObservableObject {
         if !Set(left).isDisjoint(with: [CLIInstaller.systemLink, CLIInstaller.systemClaudeLink]) {
             do { try CLIInstaller.runPrivileged(link: nil) } catch {
                 refreshCLI()
-                cliError = "移除终端命令失败：\(error)"
+                cliError = UserErrorFormatter.prefixed("移除终端命令失败", error)
                 return
             }
         }
@@ -906,7 +906,7 @@ final class AppModel: ObservableObject {
                     guard let self, let rt, !isQuitting, runtime(rt.id) === rt else { return }
                     if case .failure(let error) = result,
                        rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {
-                        showToast("\(error)")
+                        showToast(UserErrorFormatter.message(error))
                     }
                 }
             }
@@ -1602,7 +1602,7 @@ final class AppModel: ObservableObject {
             case .failure(let error):
                 // Startup errors and guest timeouts already have a persistent workspace banner.
                 if rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {
-                    showToast("\(error)")
+                    showToast(UserErrorFormatter.message(error))
                 }
             }
         }
@@ -1651,7 +1651,7 @@ final class AppModel: ObservableObject {
         let label = "正在重启 \(rt.config.displayName)…"
         let accepted = rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
             guard let self, !self.isQuitting, !(error is CancellationError) else { return }
-            self.dialog = .error("重启失败：\(error)")
+            self.dialog = .error(UserErrorFormatter.prefixed("重启失败", error))
         }) { [weak self, weak rt] _ in
             guard let self, let rt, !self.isQuitting else { return }
             rt.start(bootText: label) { [weak self, weak rt] result in
@@ -1659,7 +1659,7 @@ final class AppModel: ObservableObject {
                 switch result {
                 case .success: self.showToast("\(rt.config.displayName) 已重启")
                 case .failure(is AccountRuntime.GuestStartupTimeout): break
-                case .failure(let error): self.dialog = .error("重启失败：\(error)")
+                case .failure(let error): self.dialog = .error(UserErrorFormatter.prefixed("重启失败", error))
                 }
             }
         }
@@ -1765,7 +1765,7 @@ final class AppModel: ObservableObject {
             try setDefaultAccount(rt)
             if toast { showToast("已将 \(rt.config.displayName) 设为默认账号（cch claude）") }
         } catch {
-            dialog = .error("设为默认账号失败：\(error)")
+            dialog = .error(UserErrorFormatter.prefixed("设为默认账号失败", error))
         }
     }
 
@@ -1825,7 +1825,7 @@ final class AppModel: ObservableObject {
         let name = rt.config.displayName
         rt.runStoppedOperation(.delete, onFailure: { [weak self] error in
             guard let self, !self.isQuitting, !(error is CancellationError) else { return }
-            self.dialog = .error("删除失败：\(error.localizedDescription)")
+            self.dialog = .error(UserErrorFormatter.prefixed("删除失败", error))
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
             var cleanupError: AccountStore.StoreError?
@@ -1858,7 +1858,7 @@ final class AppModel: ObservableObject {
         let hadDesktopApp = desktopPresentation(for: rt).installed != nil
         let reportFailure: (Error) -> Void = { [weak self] error in
             guard let self, !self.isQuitting, !(error is CancellationError) else { return }
-            self.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
+            self.showAccountRecoveryError(rt.id, message: UserErrorFormatter.prefixed("重置失败", error))
         }
         rt.runStoppedOperation(.reset, onFailure: reportFailure) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
@@ -1881,7 +1881,7 @@ final class AppModel: ObservableObject {
                     switch result {
                     case .success, .failure(is AccountRuntime.GuestStartupTimeout):
                         self?.showToast("\(rt.config.displayName) 已重置")
-                    case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
+                    case .failure(let error): self?.dialog = .error(UserErrorFormatter.prefixed("已重置，启动失败", error))
                     }
                 }
             }
@@ -1949,7 +1949,7 @@ final class AppModel: ObservableObject {
                 }
                 completion(snap)
             } catch {
-                self.dialog = .error("\(error)"); completion(nil)
+                self.dialog = .error(UserErrorFormatter.message(error)); completion(nil)
             }
         }
         PanelPresenter.present(panel, over: window, completion: handle)
@@ -1978,7 +1978,7 @@ final class AppModel: ObservableObject {
             if rt.hasActiveTerminalSessions {
                 showToast("同路径设置已更新；已打开的终端会话请重新 cd 或重开会话")
             }
-        } catch { dialog = .error(String(describing: error)) }
+        } catch { dialog = .error(UserErrorFormatter.message(error)) }
     }
 
     private func samePathFolderChangeNotice(_ rt: AccountRuntime) -> String? {
@@ -2001,7 +2001,7 @@ final class AppModel: ObservableObject {
             showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
             return true
         } catch {
-            dialog = .error("添加失败：\(error)")
+            dialog = .error(UserErrorFormatter.prefixed("添加失败", error))
             return false
         }
     }

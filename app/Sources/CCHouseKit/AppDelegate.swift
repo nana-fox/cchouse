@@ -272,7 +272,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if let refusal = error as? DataLayout.Refusal {
             alert.informativeText = refusal.description
         } else {
-            alert.informativeText = "\(error)\n\n数据目录：\(paths.root.path)"
+            alert.informativeText = "\(UserErrorFormatter.message(error))\n\n数据目录：\(paths.root.path)"
         }
         alert.addButton(withTitle: "退出")
         alert.addButton(withTitle: "在访达中显示")
@@ -294,7 +294,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "无法归档旧数据目录"
-        alert.informativeText = "\(error)\n\n原数据目录已保留未被删除：\(paths.root.path)"
+        alert.informativeText = "\(UserErrorFormatter.message(error))\n\n原数据目录已保留未被删除：\(paths.root.path)"
         alert.addButton(withTitle: "退出")
         alert.addButton(withTitle: "在访达中显示")
         return alert

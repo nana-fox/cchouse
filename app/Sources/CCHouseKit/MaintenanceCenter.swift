@@ -135,7 +135,7 @@ final class MaintenanceCenter: ObservableObject {
                     self.exporting = false
                     switch r {
                     case .success: AppModel.shared?.showToast("诊断包已导出")
-                    case .failure(let e): AppModel.shared?.dialog = .error("导出诊断包失败：\(e)")
+                    case .failure(let e): AppModel.shared?.dialog = .error(UserErrorFormatter.prefixed("导出诊断包失败", e))
                     }
                 }
             }
