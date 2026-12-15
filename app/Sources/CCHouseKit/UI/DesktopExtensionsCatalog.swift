@@ -188,8 +188,22 @@ final class DesktopExtensionsCatalog: ObservableObject {
         }.first
         listing = .loaded(index.apps.map { app in
             let block: ExtensionsSheetSpec.IndexItem.Block?
-            if !app.supports(hostVersion: hostVersion) { block = .unsupported(ExtensionsSheetSpec.updateRequired) }
-            else { block = selection == nil ? .unsupported(DesktopAppUX.unsupported) : nil }
+            if !app.supports(hostVersion: hostVersion) {
+                block = .unsupported(ExtensionsSheetSpec.updateRequired)
+            } else if selection != nil {
+                block = nil
+            } else if model.runtimes.isEmpty {
+                let baseSupported = model.baseInfo.flatMap { info in
+                    try? self.catalog.artifacts.selection(index: index, baseDiskID: info.diskID, hostVersion: hostVersion)
+                } != nil
+                block = .unsupported(baseSupported || model.baseInfo == nil
+                                     ? DesktopAppUX.createAccountFirst
+                                     : DesktopAppUX.unsupported)
+            } else if candidateDiskIDs.isEmpty {
+                block = .unsupported(DesktopAppUX.legacyAccountsOnly)
+            } else {
+                block = .unsupported(DesktopAppUX.unsupported)
+            }
             return .init(id: app.id, name: app.name, version: app.version, description: app.description, block: block)
         })
         if selection == nil, !candidateDiskIDs.isEmpty, catalog.allowsBackgroundAutoRefresh {

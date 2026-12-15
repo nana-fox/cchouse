@@ -399,6 +399,7 @@ final class AppModel: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         guard Self.isSafeUIPreviewRoot(store.paths.root, environment: env) else { return }
         isUIPreviewMode = true
+        store.desktopCatalog.autoRefreshEnabled = false
         let artifacts = PluginArtifactStore(paths: store.paths)
         if let lease = try? artifacts.tryLibraryLock() {
             defer { withExtendedLifetime(lease) {} }
@@ -768,6 +769,10 @@ final class AppModel: ObservableObject {
     func retryBackgroundBaseUpdate() {
         guard !isQuitting else { return }
         baseSetup.retryBackgroundUpdate()
+    }
+
+    func openBaseSetup() {
+        sheet = .baseSetup
     }
 
     private func setupFinished(_ ok: Bool, background: Bool) {
@@ -1568,6 +1573,29 @@ final class AppModel: ObservableObject {
         desktopReinstallAccounts.insert(id)
     }
 
+    func performDesktopRemedy(_ remedy: DesktopAppRowSpec.Remedy, for rt: AccountRuntime) {
+        switch remedy {
+        case .bind: presentGlobalSheet(.replaceNode(rt))
+        case .start: powerToggle(rt)
+        case .restart: restart(rt)
+        case .shutdown: shutdown(rt)
+        case .exportBackup: presentGlobalSheet(.exportBackup(rt))
+        case .reload: store.desktopCatalog.reload()
+        case .retryBase: retryBackgroundBaseUpdate()
+        case .recheckCatalog: recheckDesktopCatalog(for: rt)
+        case .retryUpgrade: retryAccountUpgrade(for: rt)
+        case .openBrowser: setTab(.browser)
+        case .revealUpgradeLog: revealUpgradeLog(for: rt)
+        case .catalog: presentGlobalSheet(.extensions)
+        case .checkUpdate:
+            if updater.availability.isAvailable {
+                checkForAppUpdates()
+            } else if presentGlobalSheet(.preferences) {
+                checkForAppUpdates()
+            }
+        }
+    }
+
     func capacityWarning(for rt: AccountRuntime) -> DesktopSpaceFailure? {
         desktopCapacity[ObjectIdentifier(rt)]
     }
@@ -1707,11 +1735,23 @@ final class AppModel: ObservableObject {
             showToast("「\(name)」\(reason.label)，终端仍在原目录")
             return false
         }
-        guard rt.terminal.changeDirectory(projectGuestPath(folder, in: rt)) else {
-            dialog = .error("无法进入「\(name)」，终端仍在原目录")
+        return changeTerminalDirectory(projectGuestPath(folder, in: rt), in: rt, displayName: name)
+    }
+
+    /// Changes the terminal directory while refusing blind `cd` injection into a busy TUI foreground process.
+    @discardableResult
+    func changeTerminalDirectory(_ guestPath: String, in rt: AccountRuntime, displayName: String? = nil) -> Bool {
+        switch rt.terminal.requestChangeDirectory(guestPath) {
+        case .changed:
+            return true
+        case .busy(let command):
+            _ = CCCopyLink.copyText(command)
+            showToast("终端正忙，已复制 cd 命令，退出当前程序后可粘贴")
+            return false
+        case .invalidPath:
+            dialog = .error("无法进入「\(displayName ?? guestPath)」，终端仍在原目录")
             return false
         }
-        return true
     }
 
     #if DEBUG
@@ -1920,8 +1960,8 @@ final class AppModel: ObservableObject {
 
     /// 「＋ 添加」: straight to the native folder chooser; the alias is generated (unique among the account's
     /// folders) and the folder is added — sensitive locations still stop at the confirmation alert.
-    func pickFolder(for rt: AccountRuntime) {
-        chooseFolder(for: rt, in: nil) { [weak self, weak rt] snap in
+    func pickFolder(for rt: AccountRuntime, in window: NSWindow? = nil) {
+        chooseFolder(for: rt, in: window ?? AppDelegate.shared?.window) { [weak self, weak rt] snap in
             guard let self, let rt, let snap else { return }
             let alias = FolderPolicy.shareName(for: snap.realPath, existing: rt.config.sharedFolders.map(\.shareName))
             self.confirmFolder(snap, alias: alias, to: rt)

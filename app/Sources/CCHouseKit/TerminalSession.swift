@@ -44,7 +44,12 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// Bumped by every ensureOpen / close: a connect that completes for an older attempt is discarded.
     private var attempt = 0
     private var decoder = PTYFrameDecoder()
+    private var modeTracker = TerminalModeTracker()
     private var size = (cols: 120, rows: 36)
+    /// Optional test/probe override for foreground busy detection.
+    var foregroundBusyOverride: Bool?
+    /// True when the live PTY appears to be running a fullscreen/interactive TUI rather than an idle shell.
+    var isForegroundBusy: Bool { foregroundBusyOverride ?? modeTracker.isForegroundTUIActive }
     /// Typed into the next session once it opens. Internal for tests.
     private(set) var pendingInput: Data?
     #if DEBUG
@@ -144,6 +149,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         })
         link = l
         decoder = PTYFrameDecoder()
+        modeTracker.reset()
         isLive = true
         write(.open(cols: size.cols, rows: size.rows, cwd: cwd, cmd: []))
         if let pending = pendingInput {
@@ -176,7 +182,9 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     private func handle(_ f: PTYFrame) {
         switch f.kind {
-        case .data: view.feed(byteArray: ArraySlice(f.payload))
+        case .data:
+            modeTracker.feed(f.payload)
+            view.feed(byteArray: ArraySlice(f.payload))
         case .exit: ended(code: f.exitCode)
         case .error: view.feed(text: "\r\n\u{1b}[31m\(f.errorMessage ?? "error")\u{1b}[0m\r\n"); ended(code: nil)
         default: break
@@ -200,22 +208,60 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         isLive = false
         connecting = false
         pendingInput = nil
+        modeTracker.reset()
+    }
+
+    enum ChangeDirectoryOutcome: Equatable {
+        case changed
+        case invalidPath
+        case busy(command: String)
+    }
+
+    nonisolated static func cdCommand(for guestPath: String) -> String? {
+        guard !guestPath.unicodeScalars.contains(where: { ["\0", "\r", "\n"].contains($0) }) else { return nil }
+        if guestPath == "~" { return "cd" }
+        let quoted = "'" + guestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return "cd \(quoted)"
+    }
+
+    /// Parses an OSC 7 working-directory URI (`file://host/path`) or raw absolute path from the guest shell.
+    nonisolated static func parseOSC7Directory(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let path: String
+        if raw.hasPrefix("/") {
+            path = raw
+        } else if let url = URL(string: raw), url.scheme?.lowercased() == "file" {
+            path = url.path
+        } else {
+            return nil
+        }
+        guard !path.isEmpty, path.hasPrefix("/"),
+              !path.unicodeScalars.contains(where: { ["\0", "\r", "\n"].contains($0) }) else { return nil }
+        return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    /// Directory picker with foreground TUI protection: refuses blind stdin injection when an interactive
+    /// program (e.g. Claude Code, vim, less, tmux) owns the PTY, returning the `cd` command for the caller.
+    func requestChangeDirectory(_ guestPath: String) -> ChangeDirectoryOutcome {
+        guard let command = Self.cdCommand(for: guestPath) else { return .invalidPath }
+        if isLive, isForegroundBusy {
+            return .busy(command: command)
+        }
+        let home = guestPath == "~"
+        cwd = home ? nil : guestPath
+        if isLive {
+            write(.data(Data((command + "\r").utf8)))
+        } else {
+            ensureOpen(cwd: cwd)
+        }
+        return .changed
     }
 
     /// Directory picker: change the live shell's directory (or open there). A path with NUL or a line
     /// break is refused (nothing is typed): it would end the `cd` line and run the rest as a command.
     @discardableResult
     func changeDirectory(_ guestPath: String) -> Bool {
-        guard !guestPath.unicodeScalars.contains(where: { ["\0", "\r", "\n"].contains($0) }) else { return false }
-        let home = guestPath == "~"
-        cwd = home ? nil : guestPath
-        if isLive {
-            let quoted = "'" + guestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            write(.data(Data((home ? "cd\r" : "cd \(quoted)\r").utf8)))
-        } else {
-            ensureOpen(cwd: cwd)
-        }
-        return true
+        requestChangeDirectory(guestPath) == .changed
     }
 
     /// Only through the live link's own writer: after close nothing reaches the (possibly reused) fd.
@@ -247,7 +293,10 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {}
-    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        guard let parsed = Self.parseOSC7Directory(directory) else { return }
+        cwd = FolderPolicy.guestDisplay(parsed) == "~" ? nil : parsed
+    }
     func scrolled(source: TerminalView, position: Double) {}
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
     func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
@@ -324,4 +373,104 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         view.feed(text: lines.joined())
     }
     #endif
+}
+
+/// Lightweight streaming parser for PTY output tracking DEC private modes and Kitty keyboard protocol
+/// that interactive TUIs (vim, less, htop, tmux, Claude Code) enable while an idle bash/zsh shell does not.
+private struct TerminalModeTracker {
+    private enum State { case ground, escape, csi }
+    private var state: State = .ground
+    private var csiPrefix: UInt8 = 0
+    private var csiParams: [UInt8] = []
+
+    private var alternateScreenModes: Set<Int> = []
+    private var mouseModes: Set<Int> = []
+    private var focusReporting = false
+    private var applicationCursor = false
+    private var kittyKeyboardDepth = 0
+
+    var isForegroundTUIActive: Bool {
+        !alternateScreenModes.isEmpty || !mouseModes.isEmpty || focusReporting || applicationCursor || kittyKeyboardDepth > 0
+    }
+
+    mutating func reset() {
+        state = .ground
+        csiPrefix = 0
+        csiParams.removeAll(keepingCapacity: true)
+        alternateScreenModes.removeAll()
+        mouseModes.removeAll()
+        focusReporting = false
+        applicationCursor = false
+        kittyKeyboardDepth = 0
+    }
+
+    mutating func feed(_ data: Data) {
+        for byte in data {
+            switch state {
+            case .ground:
+                if byte == 0x1B { state = .escape }
+            case .escape:
+                if byte == 0x5B { // '['
+                    state = .csi
+                    csiPrefix = 0
+                    csiParams.removeAll(keepingCapacity: true)
+                } else if byte == 0x63 { // 'c' (RIS full terminal reset)
+                    reset()
+                } else if byte == 0x1B {
+                    state = .escape
+                } else {
+                    state = .ground
+                }
+            case .csi:
+                if csiPrefix == 0 && csiParams.isEmpty && (byte == 0x3F || byte == 0x3E || byte == 0x3C || byte == 0x3D) {
+                    // '?' '>' '<' '=' private prefix
+                    csiPrefix = byte
+                } else if (byte >= 0x30 && byte <= 0x39) || byte == 0x3B { // '0'...'9' or ';'
+                    if csiParams.count < 64 { csiParams.append(byte) }
+                } else if byte >= 0x40 && byte <= 0x7E { // final byte
+                    applyCSI(finalByte: byte)
+                    state = .ground
+                } else if byte == 0x1B {
+                    state = .escape
+                } else if byte < 0x20 {
+                    // Ignore embedded C0 controls in CSI per ECMA-48.
+                } else {
+                    state = .ground
+                }
+            }
+        }
+    }
+
+    private mutating func applyCSI(finalByte: UInt8) {
+        let params = String(decoding: csiParams, as: UTF8.self)
+            .split(separator: ";")
+            .compactMap { Int($0) }
+
+        if csiPrefix == 0x3F, finalByte == 0x68 || finalByte == 0x6C { // DECSET 'h' / DECRST 'l'
+            let enable = finalByte == 0x68
+            for mode in params {
+                switch mode {
+                case 47, 1047, 1049:
+                    if enable { alternateScreenModes.insert(mode) } else { alternateScreenModes.remove(mode) }
+                case 1000, 1002, 1003, 1005, 1006, 1015:
+                    if enable { mouseModes.insert(mode) } else { mouseModes.remove(mode) }
+                case 1004:
+                    focusReporting = enable
+                case 1:
+                    applicationCursor = enable
+                default:
+                    break
+                }
+            }
+        } else if finalByte == 0x75 { // Kitty keyboard protocol 'u'
+            if csiPrefix == 0x3E { // '>' push
+                kittyKeyboardDepth += 1
+            } else if csiPrefix == 0x3C { // '<' pop
+                let count = max(1, params.first ?? 1)
+                kittyKeyboardDepth = max(0, kittyKeyboardDepth - count)
+            } else if csiPrefix == 0x3D, params.first == 0 { // '=0u' reset
+                kittyKeyboardDepth = 0
+            }
+        }
+    }
 }

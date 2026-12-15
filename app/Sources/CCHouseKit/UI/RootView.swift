@@ -169,13 +169,15 @@ enum WorkspaceBanner: Equatable {
     case startupError(String)
     case error(String)
     case oauth
+    case baseSetup
 
     static func pick(disconnected: Bool, error: String?, oauthPending: Bool,
-                     startupError: String? = nil) -> WorkspaceBanner? {
+                     startupError: String? = nil, baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
         if let startupError { return .startupError(startupError) }
         if disconnected { return .disconnect }
         if let error { return .error(error) }
-        return oauthPending ? .oauth : nil
+        if oauthPending { return .oauth }
+        return baseNeedsSetup ? .baseSetup : nil
     }
 }
 
@@ -191,9 +193,10 @@ struct WorkspaceView: View {
                 DisconnectBanner(rt: rt, restartRequired: true)
             } else {
                 switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
-                                            error: rt.vmState == .stopped ? rt.lastError : nil,
+                                            error: rt.lastError,
                                             oauthPending: model.oauthPending == rt.id,
-                                            startupError: rt.guestStartupError) {
+                                            startupError: rt.guestStartupError,
+                                            baseNeedsSetup: model.baseNeedsSetup) {
                 case .disconnect?:
                     DisconnectBanner(rt: rt)
                 case .startupError(let err)?:
@@ -210,6 +213,20 @@ struct WorkspaceView: View {
                 case .oauth?:
                     // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
                     OAuthBanner(rt: rt)
+                case .baseSetup?:
+                    HStack(spacing: 12) {
+                        Text(model.baseSetup.isWorking ? "正在准备运行环境…" : "运行环境未就绪，暂无法新建、恢复或重置账号。")
+                            .font(.cc(.footnote))
+                            .foregroundStyle(Palette.natText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button(model.baseSetup.isWorking ? "查看进度…" : "准备运行环境…") {
+                            model.openBaseSetup()
+                        }
+                        .buttonStyle(.cc)
+                        .disabled(!model.canPresentGlobalSheet)
+                    }
+                    .workspaceBanner(background: Palette.natBg, divider: Palette.natBorder)
                 case nil:
                     EmptyView()
                 }

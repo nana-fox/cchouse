@@ -308,6 +308,7 @@ final class UXMatrixTests: XCTestCase {
             case .startupError(let error), .error(let error): banner = error
             case .disconnect: banner = DisconnectBanner.title
             case .oauth: banner = "登录中"
+            case .baseSetup: banner = "运行环境未就绪"
             case nil: banner = "—"
             }
             let color = runtime.workspaceStatusDot

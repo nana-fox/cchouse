@@ -44,8 +44,10 @@ final class DesktopExtensionsCatalogTests: XCTestCase {
         guard case .loaded(let items) = applications.listing else {
             return XCTFail("Expected loaded listing")
         }
-        XCTAssertEqual(items.first?.block, .unsupported(DesktopAppUX.unsupported),
-                       "Unused baseInfo.diskID with zero accounts must not be selected for caching")
+        XCTAssertEqual(items.first?.block, .unsupported(DesktopAppUX.createAccountFirst),
+                       "0 accounts with compatible base disk must guide user to create an account rather than caching unused baseInfo.diskID")
+        applications.install()
+        XCTAssertNil(applications.progress, "install() must remain a no-op when zero accounts exist")
     }
 
     func testApplyPrefersRealAccountDiskIDOverUnusedBaseDiskIDAndCachesAccountVariant() async throws {

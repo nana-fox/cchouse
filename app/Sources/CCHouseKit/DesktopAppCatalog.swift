@@ -18,7 +18,14 @@ final class DesktopAppCatalog: ObservableObject {
     var openRefreshTimeout: Duration = .seconds(15)
     var backgroundRefreshCooldown: Duration = .seconds(60)
     var backgroundRefreshInterval: Duration = .seconds(60 * 60)
-    var autoRefreshEnabled: Bool = !SecretStorePolicy.isUnderTest
+    nonisolated static func defaultAutoRefreshEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isUnderTest: Bool = SecretStorePolicy.isUnderTest
+    ) -> Bool {
+        !isUnderTest && environment["CCH_UI_PREVIEW"] != "1"
+    }
+
+    var autoRefreshEnabled: Bool = DesktopAppCatalog.defaultAutoRefreshEnabled()
     var allowsBackgroundAutoRefresh: Bool {
         autoRefreshEnabled || artifacts.https.testProtocol != nil
     }
@@ -43,7 +50,8 @@ final class DesktopAppCatalog: ObservableObject {
         reload()
         startupSweep = Task { @MainActor [weak self] in
             let reclaimed = await Task.detached(priority: .utility) {
-                (try? artifacts.reclaimOrphanBundles()) ?? []
+                let retained = DesktopAppCatalog.startupRetainedDiskIDs(paths: paths)
+                return (try? artifacts.reclaimOrphanBundles(retainingDiskIDs: retained)) ?? []
             }.value
             guard let self, !reclaimed.isEmpty else { return }
             self.reload()
@@ -77,6 +85,71 @@ final class DesktopAppCatalog: ObservableObject {
 
     func activeAccountDiskIDs() -> Set<String> {
         Set(accounts.allObjects.compactMap(\.config.desktopDiskID))
+    }
+
+    /// Upgrade target disk IDs for attached auto-upgradable legacy accounts that still exist on disk.
+    func upgradeTargetDiskIDs() -> Set<String> {
+        var ids = Set<String>()
+        let fm = FileManager.default
+        for rt in accounts.allObjects where rt.isUpgradeEligibleIgnoringSkip {
+            let configPath = artifacts.paths.accountDir(rt.id).appendingPathComponent("config.json").path
+            guard fm.fileExists(atPath: configPath) else { continue }
+            if let target = rt.upgradeManifest()?.diskID {
+                ids.insert(target)
+            }
+        }
+        return ids
+    }
+
+    /// Disk IDs that orphan reclamation must preserve for attached accounts still present on disk:
+    /// their current desktop disk IDs plus upgrade target disk IDs for auto-upgradable legacy accounts.
+    func retainedDiskIDs() -> Set<String> {
+        let fm = FileManager.default
+        var ids = Set<String>()
+        for rt in accounts.allObjects {
+            let configPath = artifacts.paths.accountDir(rt.id).appendingPathComponent("config.json").path
+            guard fm.fileExists(atPath: configPath) else { continue }
+            if let diskID = rt.config.desktopDiskID {
+                ids.insert(diskID)
+            }
+        }
+        ids.formUnion(upgradeTargetDiskIDs())
+        return ids
+    }
+
+    /// Reads persisted account configs plus local `base/manifest.json` (and bundled `runtime-manifest.json`)
+    /// so a pre-cached bundle targeting the upgrade base disk of an auto-upgradable legacy account is not
+    /// reclaimed before accounts attach or before the user clicks 安装并打开.
+    nonisolated static func startupRetainedDiskIDs(paths: CCHPaths) -> Set<String> {
+        var candidates = Set<String>()
+        if let baseData = try? Data(contentsOf: paths.baseManifest),
+           let base = try? BaseManifest.decode(baseData),
+           PluginRules.validDigest(base.diskID) {
+            candidates.insert(base.diskID)
+        }
+        if let bundledURL = Bundle.main.url(forResource: "runtime-manifest", withExtension: "json"),
+           let data = try? Data(contentsOf: bundledURL),
+           let manifest = try? JSONDecoder().decode(RuntimeManifest.self, from: data),
+           (try? manifest.validate()) != nil,
+           AccountUpgrade.supports(manifest),
+           PluginRules.validDigest(manifest.diskID) {
+            candidates.insert(manifest.diskID)
+        }
+        guard !candidates.isEmpty else { return [] }
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: paths.accountsDir, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        var retained = Set<String>()
+        for dir in entries {
+            let configURL = dir.appendingPathComponent("config.json")
+            guard let data = try? Data(contentsOf: configURL),
+                  let config = try? AccountConfig.decode(data) else { continue }
+            for target in candidates where config.needsSystemUpgrade(to: target) {
+                retained.insert(target)
+            }
+        }
+        return retained
     }
 
     func supportsDiskID(_ diskID: String, in index: DesktopAppIndex? = nil) -> Bool {
@@ -216,7 +289,7 @@ final class DesktopAppCatalog: ObservableObject {
     }
 
     func handleObservedDiskIDsChanged(diskIDs: Set<String>? = nil) {
-        let current = diskIDs ?? activeAccountDiskIDs()
+        let current = diskIDs ?? retainedDiskIDs()
         if allowsBackgroundAutoRefresh {
             _ = refreshInBackgroundIfNeeded(forDiskIDs: current)
         }
@@ -276,11 +349,13 @@ final class DesktopAppCatalog: ObservableObject {
             notifyAccounts()
         }
         try await artifacts.cache(selection, replacing: previous, on: accountDisk, progress: progress)
-        let retainDisks = activeCacheDiskIDs.union([selection.variant.baseDiskID])
+        let retainDisks = activeCacheDiskIDs.union(upgradeTargetDiskIDs()).union([selection.variant.baseDiskID])
         let protectDigests = activeCacheDigests.union([selection.variant.manifestDigest])
         let store = artifacts
         _ = await Task.detached(priority: .utility) {
-            try? store.reclaimOrphanBundles(retainingDiskIDs: retainDisks, protectedDigests: protectDigests)
+            let onDiskUpgradeTargets = DesktopAppCatalog.startupRetainedDiskIDs(paths: store.paths)
+            _ = try? store.reclaimOrphanBundles(retainingDiskIDs: retainDisks.union(onDiskUpgradeTargets),
+                                                protectedDigests: protectDigests)
         }.value
     }
 
@@ -288,11 +363,13 @@ final class DesktopAppCatalog: ObservableObject {
     func reclaimOrphanBundles(retainingDiskIDs: Set<String> = [],
                               protectedDigests: Set<String> = []) async -> Set<String> {
         guard !removingInFlight, library?.entries.first?.state != .removing else { return [] }
-        let retainDisks = activeCacheDiskIDs.union(retainingDiskIDs)
+        let retainDisks = activeCacheDiskIDs.union(upgradeTargetDiskIDs()).union(retainingDiskIDs)
         let protect = activeCacheDigests.union(protectedDigests)
         let store = artifacts
         let reclaimed = await Task.detached(priority: .utility) {
-            (try? store.reclaimOrphanBundles(retainingDiskIDs: retainDisks, protectedDigests: protect)) ?? []
+            let onDiskUpgradeTargets = DesktopAppCatalog.startupRetainedDiskIDs(paths: store.paths)
+            return (try? store.reclaimOrphanBundles(retainingDiskIDs: retainDisks.union(onDiskUpgradeTargets),
+                                                    protectedDigests: protect)) ?? []
         }.value
         if !reclaimed.isEmpty {
             reload()
