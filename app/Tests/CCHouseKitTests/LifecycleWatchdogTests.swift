@@ -471,6 +471,15 @@ final class LifecycleWatchdogTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(wedged.canStopChecks, 2)
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
 
+        // Calling stop() again while wedged outside quit must NOT hang on stopWaiters;
+        // it must return false without invoking completion (matching every other `return false` path).
+        var secondCompletionCalled = false
+        let secondAccepted = rt.stop { secondCompletionCalled = true }
+        XCTAssertFalse(secondAccepted, "second stop while wedged outside quit must be rejected")
+        XCTAssertFalse(secondCompletionCalled, "rejected stop must not invoke completion")
+        XCTAssertTrue(rt.stopWedged)
+        XCTAssertEqual(rt.vmState, .stopping)
+
         // When App later quits (`closeAdmission`), forced stop tears down cleanly.
         let quitDone = expectation(description: "quit drains wedged stop")
         rt.closeAdmission()
@@ -478,6 +487,53 @@ final class LifecycleWatchdogTests: XCTestCase {
         wait(for: [quitDone], timeout: 1)
         XCTAssertEqual(rt.vmState, .stopped)
         XCTAssertFalse(rt.stopWedged)
+    }
+
+    func testStopForBackupSecondCallWhileWedgedDoesNotHangOrDoubleResume() async throws {
+        let (store, id) = try makeStore()
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        defer { rt.closeAdmission(); _ = rt.stop(force: true) }
+
+        rt.setVMStateForTesting(.running)
+        rt.stopGraceForTesting = 0.02
+        rt.hardStopRetryLimitForTesting = .milliseconds(80)
+        rt.hardStopRetryIntervalForTesting = 0.02
+
+        final class WedgedMachine {}
+        let wedged = WedgedMachine()
+        rt.stopTargetForTesting = AccountRuntime.StopTarget(
+            id: ObjectIdentifier(wedged),
+            state: { .running },
+            canStop: { false },
+            stop: { _ in }
+        )
+
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        defer { rt.finishOperation(permit) }
+
+        // First stopForBackup triggers the wedged timeout and returns once stopWaiters drains.
+        await rt.stopForBackup(owner: permit)
+        XCTAssertTrue(rt.stopWedged)
+        XCTAssertEqual(rt.vmState, .stopping)
+
+        // Second stopForBackup with the same permit (e.g. cleanup after onCancel) must return
+        // promptly without hanging or double-resuming its continuation.
+        var returned = false
+        let finished = expectation(description: "second stopForBackup returns immediately while wedged")
+        let task = Task { @MainActor in
+            await rt.stopForBackup(owner: permit)
+            returned = true
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 1)
+        if !returned {
+            rt.closeAdmission()
+            _ = rt.stop(force: true)
+        }
+        await task.value
+        XCTAssertTrue(returned)
+        XCTAssertTrue(rt.stopWedged)
+        XCTAssertEqual(rt.vmState, .stopping)
     }
 
     func testWedgedStopDuringQuitForcesTeardown() throws {

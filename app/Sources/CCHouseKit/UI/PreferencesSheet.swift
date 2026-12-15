@@ -278,7 +278,7 @@ struct AppearancePreferenceRows: View {
             let colors = model.global.terminalCustomColors ?? .initial
             let contrastWarning = Self.contrastHint(colors)
             CCSettingsRow(title: "自定义配色", subtitle: contrastWarning,
-                          subtitleColor: contrastWarning == nil ? Palette.ink3 : Palette.amber) {
+                          subtitleColor: contrastWarning == nil ? Palette.ink2 : Palette.amber) {
                 HStack(spacing: 10) {
                     Text("Aa")
                         .font(.cc(.body, design: .monospaced))

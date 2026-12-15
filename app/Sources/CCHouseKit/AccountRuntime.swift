@@ -1273,13 +1273,19 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return true
         }
         if vmState == .stopping {
-            if stopWedged, admissionClosed {
-                if let completion { stopWaiters.append(completion) }
-                teardown(error: nil)
-                return true
+            if stopWedged {
+                if admissionClosed {
+                    if let completion { stopWaiters.append(completion) }
+                    teardown(error: nil)
+                    return true
+                }
+                // Outside quit, a wedged VM cannot stop again until VZ confirms stop or the app
+                // restarts. Reject without invoking `completion`, matching every other `return false`
+                // path so callers handle `!accepted` once and `stopWaiters` never leaks a waiter.
+                return false
             }
             if let completion { stopWaiters.append(completion) }
-            if immediate, !waitingForStartToStop, !stopWedged {
+            if immediate, !waitingForStartToStop {
                 if let machine = vm {
                     finishStopping(machine)
                 } else {
@@ -1485,6 +1491,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private var pluginEdit: (id: String, permit: OperationPermit)?
     var pluginBeingEdited: String? { pluginEdit?.id }
     private var admissionClosed = false { didSet { publishHostRevocation() } }
+    var isAdmissionClosed: Bool { admissionClosed }
 
     func closeAdmission() {
         admissionClosed = true

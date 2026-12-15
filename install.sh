@@ -102,7 +102,7 @@ trap 'exit 143' TERM HUP
 
 download() {
   curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 \
-    --speed-limit 1024 --speed-time 30 --max-time 600 \
+    --speed-limit 1024 --speed-time 30 \
     --proto '=https' --proto-redir '=https' --tlsv1.2 --output "$2" "$1"
 }
 

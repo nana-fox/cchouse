@@ -337,11 +337,11 @@ struct CCGroupDivider: View {
     }
 }
 
-/// One `CCGroupBox` row: 13pt title, optional 12pt `ink3` subtitle, trailing control.
+/// One `CCGroupBox` row: 13pt title, optional 12pt `ink2` subtitle, trailing control.
 struct CCSettingsRow<Trailing: View>: View {
     var title: String
     var subtitle: String? = nil
-    var subtitleColor: Color = Palette.ink3
+    var subtitleColor: Color = Palette.ink2
     var mono = false
     @ViewBuilder var trailing: Trailing
 
