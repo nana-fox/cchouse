@@ -244,6 +244,7 @@ struct WarmCheck {
 #[derive(Clone, Copy)]
 pub(crate) struct Check {
     pub(crate) due: Instant,
+    pub(crate) fast_fail: bool,
     warm: Option<WarmCheck>,
     cold_deadline: Instant,
 }
@@ -325,32 +326,66 @@ impl Health {
     }
 
     pub(crate) fn due(&mut self, activity: &Activity) -> Option<Check> {
-        let Pending { since } = activity.pending()?;
+        let Pending {
+            waiting_since,
+            fast_fail,
+        } = activity.pending()?;
         for path in self.paths.iter_mut().flatten() {
             path.discard_closed();
         }
+        // Reserve the entire confirmation window at the first unanswered request.
+        // Rate-limiter queueing and recheck delays never extend the deadline.
+        let waiting_deadline =
+            waiting_since.map(|since| since.max(self.last_verified) + self.timing.cold_limit);
+        if let Some(fast_fail) = fast_fail {
+            // Consecutive <stall fast failures force a fresh cold confirmation even
+            // when old warm sockets remain open, so a broken new-connection path
+            // (e.g. TLS/REALITY mismatch or refused CONNECT) cannot hide behind them.
+            // Clamp the failure anchor to keep at least (cold_limit - stall) budget
+            // when earlier failures in the streak happened several seconds ago.
+            let anchor = fast_fail
+                .first
+                .max(
+                    fast_fail
+                        .triggered
+                        .checked_sub(self.timing.stall)
+                        .unwrap_or(fast_fail.first),
+                )
+                .max(self.last_verified);
+            let fail_deadline = anchor + self.timing.cold_limit;
+            let cold_deadline =
+                waiting_deadline.map_or(fail_deadline, |deadline| deadline.min(fail_deadline));
+            let due = fast_fail.triggered.max(self.next_round).min(cold_deadline);
+            return Some(Check {
+                due,
+                fast_fail: true,
+                warm: None,
+                cold_deadline,
+            });
+        }
+        let since = waiting_since?;
+        let cold_deadline = waiting_deadline?;
         let has_warm = self
             .paths
             .iter()
             .flatten()
             .any(|path| path.connection.is_some());
-        // Reserve the entire confirmation window at the first unanswered request.
-        // Rate-limiter queueing and recheck delays never extend the deadline.
-        let cold_deadline = since.max(self.last_verified) + self.timing.cold_limit;
+        let due = (since + self.timing.stall)
+            .max(self.next_round)
+            .min(cold_deadline);
         if has_warm {
-            let due = (since + self.timing.stall)
-                .max(self.next_round)
-                .min(cold_deadline);
             let deadline = (due + self.timing.warm_query).min(cold_deadline);
             let hedge = (due + self.timing.warm_head_start).min(deadline);
             Some(Check {
                 due,
+                fast_fail: false,
                 warm: Some(WarmCheck { hedge, deadline }),
                 cold_deadline,
             })
         } else {
             Some(Check {
-                due: since.max(self.next_round).min(cold_deadline),
+                due,
+                fast_fail: false,
                 warm: None,
                 cold_deadline,
             })
@@ -527,10 +562,14 @@ impl Health {
         ];
         let (index, connection, verified) =
             wake_targets(targets, proxy, limiter, self.timing, deadline).await?;
-        self.paths[index]
+        if let Some(old) = self.paths[index]
             .as_mut()
             .expect("verified target")
-            .connection = Some(connection);
+            .connection
+            .replace(connection)
+        {
+            old.close();
+        }
         Some(verified)
     }
 }
@@ -621,6 +660,101 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[test]
+    fn cold_due_respects_stall_window_when_no_warm_sockets() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(10);
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: None,
+                }),
+                None,
+            ],
+            next_round: past,
+            last_verified: past,
+            timing: PRODUCTION,
+        };
+        let activity = Activity::new(Arc::new(Notify::new()), PRODUCTION.stall);
+        let mut tracked = activity.track();
+        tracked.waiting();
+        let pending_since = activity.pending().unwrap().waiting_since.unwrap();
+        let check = health.due(&activity).expect("pending work yields check");
+        assert!(check.warm.is_none());
+        assert!(!check.fast_fail);
+        assert_eq!(check.due, pending_since + PRODUCTION.stall);
+        assert_eq!(check.cold_deadline, pending_since + PRODUCTION.cold_limit);
+    }
+
+    #[test]
+    fn fast_fail_spaced_across_window_preserves_cold_budget_when_no_waiting_flow() {
+        let now = Instant::now();
+        let first = now - Duration::from_secs(25);
+        let second = now - Duration::from_secs(12);
+        let past = now - Duration::from_secs(60);
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: None,
+                }),
+                None,
+            ],
+            next_round: past,
+            last_verified: past,
+            timing: PRODUCTION,
+        };
+        let activity = Activity::new(Arc::new(Notify::new()), PRODUCTION.stall);
+        activity.record_fast_failure_at(first);
+        activity.record_fast_failure_at(second);
+        activity.record_fast_failure_at(now);
+
+        let pending = activity.pending().expect("spaced fast failures trigger");
+        assert!(pending.waiting_since.is_none());
+        let check = health.due(&activity).expect("fast fail yields check");
+        assert!(check.warm.is_none());
+        assert!(check.fast_fail);
+        assert_eq!(check.due, now);
+        assert!(
+            check.cold_deadline >= now + PRODUCTION.cold_limit - PRODUCTION.stall,
+            "spaced fast failures must keep full cold budget: due={:?}, cold_deadline={:?}",
+            check.due,
+            check.cold_deadline
+        );
+    }
+
+    #[test]
+    fn fast_fail_due_forces_cold_check_with_full_high_rtt_budget() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(30);
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: None,
+                }),
+                None,
+            ],
+            next_round: past,
+            last_verified: past,
+            timing: PRODUCTION,
+        };
+        let activity = Activity::new(Arc::new(Notify::new()), PRODUCTION.stall);
+        for _ in 0..crate::activity::FAST_FAIL_THRESHOLD {
+            activity.record_fast_failure();
+        }
+        let fast_fail = activity.pending().unwrap().fast_fail.unwrap();
+        let check = health.due(&activity).expect("fast fail yields check");
+        assert!(check.warm.is_none());
+        assert_eq!(check.due, fast_fail.triggered);
+        assert!(
+            check.cold_deadline.saturating_duration_since(check.due)
+                >= PRODUCTION.cold_limit - PRODUCTION.stall,
+            "cold budget must preserve high-RTT headroom"
+        );
+    }
+
+    #[test]
     fn production_timing_preserves_silent_loss_and_high_rtt_invariants() {
         // Hard #41 silent-loss upper bound (<=20s including revocation flush).
         assert!(PRODUCTION.cold_limit <= Duration::from_millis(19_500));
@@ -644,6 +778,17 @@ mod tests {
         assert!(
             round2_cold >= Duration::from_millis(14_500),
             "round 2 cold budget too tight: {round2_cold:?}"
+        );
+        // Cold-only path (!has_warm) after stall preserves full connect + cold_query
+        // budget and keeps >=14.5s even after a recheck throttle interval.
+        assert!(
+            PRODUCTION.cold_limit - PRODUCTION.stall >= PRODUCTION.connect + PRODUCTION.cold_query,
+            "cold-only path budget too tight"
+        );
+        assert!(
+            PRODUCTION.cold_limit - PRODUCTION.stall - PRODUCTION.recheck
+                >= Duration::from_millis(14_500),
+            "post-recheck cold budget too tight"
         );
     }
 

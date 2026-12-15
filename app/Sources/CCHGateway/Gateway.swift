@@ -100,7 +100,12 @@ public final class Gateway: @unchecked Sendable {
     /// gateway's first probe result (and any later loss) arrives tagged with it.
     @discardableResult
     public func setProxy(ipv4: String, port: UInt16, user: String?, pass: String?) throws -> UInt64 {
-        precondition((user == nil) == (pass == nil), "credentials must be both set or both nil")
+        guard (user == nil) == (pass == nil),
+              !ipv4.utf8.contains(0),
+              !(user?.utf8.contains(0) ?? false),
+              !(pass?.utf8.contains(0) ?? false) else {
+            throw Failure.invalid
+        }
         return try serial.sync {
             guard let h = handle else { throw Failure.stopped }
             // Revoke under a throw-away epoch so the resulting PAUSED callback is never mistaken for

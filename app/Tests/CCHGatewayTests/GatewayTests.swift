@@ -31,4 +31,25 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(getsockopt(gw.guestFD, SOL_SOCKET, SO_TYPE, &type, &len), 0)
         XCTAssertEqual(type, SOCK_DGRAM)
     }
+
+    func testSetProxyRejectsMismatchedCredentialsAndEmbeddedNulWithoutCrashing() throws {
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "t3")) { _ in }
+        defer { gw.stop() }
+
+        XCTAssertThrowsError(try gw.setProxy(ipv4: "127.0.0.1", port: 1080, user: "alice", pass: nil)) {
+            XCTAssertEqual($0 as? Gateway.Failure, .invalid)
+        }
+        XCTAssertThrowsError(try gw.setProxy(ipv4: "127.0.0.1", port: 1080, user: nil, pass: "secret")) {
+            XCTAssertEqual($0 as? Gateway.Failure, .invalid)
+        }
+        XCTAssertThrowsError(try gw.setProxy(ipv4: "127.0.0.1\0bad", port: 1080, user: nil, pass: nil)) {
+            XCTAssertEqual($0 as? Gateway.Failure, .invalid)
+        }
+        XCTAssertThrowsError(try gw.setProxy(ipv4: "127.0.0.1", port: 1080, user: "alice\0x", pass: "secret")) {
+            XCTAssertEqual($0 as? Gateway.Failure, .invalid)
+        }
+        XCTAssertThrowsError(try gw.setProxy(ipv4: "127.0.0.1", port: 1080, user: "alice", pass: "sec\0ret")) {
+            XCTAssertEqual($0 as? Gateway.Failure, .invalid)
+        }
+    }
 }

@@ -53,6 +53,7 @@ enum ProbeResult {
     Confirmation {
         health: Health,
         began: Instant,
+        fast_fail: bool,
         verified: Option<Instant>,
     },
 }
@@ -216,6 +217,7 @@ impl Gateway {
                         ProbeResult::Confirmation {
                             mut health,
                             began,
+                            fast_fail,
                             verified,
                         } if verified.is_some()
                             || upstream.activity.last_received_since(began).is_some() =>
@@ -225,6 +227,7 @@ impl Gateway {
                             {
                                 health.mark_verified(at);
                             }
+                            upstream.activity.on_confirmation_succeeded(fast_fail, began);
                             self.health = Some(health);
                         }
                         _ => {
@@ -256,6 +259,7 @@ impl Gateway {
                                 ProbeResult::Confirmation {
                                     health,
                                     began,
+                                    fast_fail: check.fast_fail,
                                     verified,
                                 }
                             });
@@ -318,7 +322,7 @@ impl Gateway {
             let upstream = Arc::new(Upstream {
                 proxy,
                 dns: dns::Pool::default(),
-                activity: Activity::new(Arc::clone(&self.notify)),
+                activity: Activity::new(Arc::clone(&self.notify), self.timing.stall),
             });
             self.upstream = Some(Arc::clone(&upstream));
             let timing = self.timing;
@@ -420,11 +424,15 @@ impl Gateway {
                     .await;
                 guest.abort();
             } else {
+                let dial_started = Instant::now();
                 let mut dialing = upstream.activity.track();
                 dialing.waiting();
                 let result = socks5::connect(&upstream.proxy, dst).await;
                 drop(dialing);
                 let Ok(socket) = result else {
+                    if dial_started.elapsed() < upstream.activity.fast_fail_max_age() {
+                        upstream.activity.record_fast_failure();
+                    }
                     return Some(flow);
                 };
                 let mut socket = Stream::new(socket, &upstream.activity);

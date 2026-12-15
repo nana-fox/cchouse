@@ -24,6 +24,32 @@ final class PeriodicRecheckTests: XCTestCase {
         XCTAssertEqual(decision, .ignoreTransientFailure)
     }
 
+    func testPeriodicDeterministicTLSHandshakeTriggersReconnect() {
+        let err = ProxyProbe.ProbeError.nethelper(
+            NetHelperFailure(code: "tls_handshake_failed", message: "TLS 握手失败", kind: .tlsHandshake)
+        )
+        let decision = RecheckPolicy.decide(
+            trigger: .periodic,
+            expectedIP: "203.0.113.10",
+            outcome: .failure(err)
+        )
+        XCTAssertEqual(decision, .reconnect(reason: "\(err)"))
+    }
+
+    func testPeriodicNonDeterministicNetHelperFailuresRemainIgnored() {
+        for kind in [NetHelperFailure.Kind.upstreamConnect, .dnsProbe, .exitLookup, .unknown] {
+            let err = ProxyProbe.ProbeError.nethelper(
+                NetHelperFailure(code: nil, message: "transient", kind: kind)
+            )
+            let decision = RecheckPolicy.decide(
+                trigger: .periodic,
+                expectedIP: "203.0.113.10",
+                outcome: .failure(err)
+            )
+            XCTAssertEqual(decision, .ignoreTransientFailure, "expected \(kind) to remain ignored on periodic recheck")
+        }
+    }
+
     func testManualTransientFailureStillReconnects() {
         let decision = RecheckPolicy.decide(
             trigger: .manual,

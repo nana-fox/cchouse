@@ -81,6 +81,7 @@ struct Health {
     reset_connect: AtomicUsize,
     silent_connect: AtomicUsize,
     hold_business: AtomicBool,
+    refuse_business: AtomicBool,
     handshake_delay_ms: AtomicU64,
     alternate_delay_ms: AtomicU64,
     record_dials: AtomicBool,
@@ -100,6 +101,7 @@ impl Default for Health {
             reset_connect: AtomicUsize::new(0),
             silent_connect: AtomicUsize::new(0),
             hold_business: AtomicBool::new(false),
+            refuse_business: AtomicBool::new(false),
             handshake_delay_ms: AtomicU64::new(0),
             alternate_delay_ms: AtomicU64::new(0),
             record_dials: AtomicBool::new(false),
@@ -237,6 +239,9 @@ async fn serve(
         if delay != 0 {
             sleep(Duration::from_millis(delay)).await;
         }
+    } else if health.refuse_business.load(Ordering::SeqCst) {
+        socket.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        return Ok(());
     }
     socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
     let result = if let Some(target) = target {
@@ -1289,6 +1294,7 @@ async fn cold_backup_has_its_own_budget_and_recovers_a_slow_single_flow() {
     proxy.health.alternate_delay_ms.store(50, Ordering::SeqCst);
     let mut timing = fixture_timing();
     timing.connect = Duration::from_millis(650);
+    timing.cold_limit += timing.stall;
     let mut h = Harness::with_timing(Some(timing)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
@@ -1566,7 +1572,7 @@ async fn unseeded_dns_pool_keeps_time_for_slow_port_443_after_port_53_failures()
             endpoint: proxy.endpoint,
             auth: None,
         };
-        let activity = Activity::new(Arc::new(tokio::sync::Notify::new()));
+        let activity = Activity::new(Arc::new(tokio::sync::Notify::new()), PRODUCTION.stall);
         let pool = Pool::default();
         let response = timeout(
             Duration::from_secs(8),
@@ -2501,6 +2507,224 @@ async fn high_rtt_warm_jitter_spike_recovers_on_warm_socket_during_cold_hedge() 
         assert!(
             !matches!(event, ProxyEvent::ColdDial(..)),
             "preserved warm socket should not need a cold dial: {event:?}"
+        );
+    }
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn fast_failing_socks_connect_revokes_even_with_open_warm_sockets() {
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    // Use PRODUCTION timing (stall = 2.5s) to prove <500ms fast failures
+    // are detected without waiting for a 2.5s live flow stall.
+    let mut h = Harness::with_timing(Some(PRODUCTION)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    assert_eq!(proxy.health.replies.load(Ordering::SeqCst), 2);
+
+    // Keep existing warm sockets open and responsive, while rejecting all new
+    // SOCKS5 CONNECT attempts (business and cold DNS dials) immediately.
+    proxy.health.refuse_business.store(true, Ordering::SeqCst);
+    proxy.health.allowed.store(0, Ordering::SeqCst);
+
+    let began = Instant::now();
+    for port in 43100..43103 {
+        assert!(
+            h.try_tcp(port, BUSINESS).await.is_none(),
+            "refused SOCKS5 connect should reset guest SYN on port {port}"
+        );
+    }
+
+    let state = timeout(Duration::from_secs(2), h.states.recv()).await;
+    assert_eq!(
+        state.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "consecutive <500ms SOCKS5 connect failures must revoke even with open warm sockets"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "fast-fail revocation took too long: {:?}",
+        began.elapsed()
+    );
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn fast_zero_byte_eof_after_connect_revokes_even_with_open_warm_sockets() {
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::with_timing(Some(PRODUCTION)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    assert_eq!(proxy.health.replies.load(Ordering::SeqCst), 2);
+
+    // Simulate Xray accepting local SOCKS5 CONNECT then immediately closing with
+    // zero upstream bytes (e.g. outer TLS/REALITY handshake failure) while old
+    // warm health sockets stay open and new cold dials fail.
+    proxy.health.allowed.store(0, Ordering::SeqCst);
+
+    let began = Instant::now();
+    for port in 43110..43113 {
+        let session = h.tcp(port, CLOSE_AFTER_REQUEST).await;
+        finish_server_close(&h, session).await;
+    }
+
+    let state = timeout(Duration::from_secs(2), h.states.recv()).await;
+    assert_eq!(
+        state.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "consecutive <500ms zero-byte EOFs must revoke even with open warm sockets"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "zero-byte EOF fast-fail revocation took too long: {:?}",
+        began.elapsed()
+    );
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn fast_dns_exchange_failures_revoke_even_with_open_warm_sockets() {
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::with_timing(Some(PRODUCTION)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    assert_eq!(proxy.health.replies.load(Ordering::SeqCst), 2);
+
+    // Keep warm health sockets open, reject all new guest DNS & cold health dials.
+    proxy.health.allowed.store(0, Ordering::SeqCst);
+
+    let began = Instant::now();
+    for (idx, port) in (43120..43123).enumerate() {
+        let mut query = QUERY.to_vec();
+        query[0] = 0x55;
+        query[1] = idx as u8;
+        h.send(&udp(guest(port), GUEST_DNS, &query)).await;
+        let reply = timeout(
+            SECOND,
+            h.frames_until(|frame| {
+                let ip = ipv4(frame, IpProtocol::Udp)?;
+                let packet = UdpPacket::new_checked(ip.payload()).ok()?;
+                if packet.dst_port() != port {
+                    return None;
+                }
+                let answer = Message::from_vec(packet.payload()).unwrap();
+                assert_eq!(answer.metadata.message_type, MessageType::Response);
+                assert_eq!(answer.metadata.id.to_be_bytes(), query[..2]);
+                Some(answer)
+            }),
+        )
+        .await
+        .expect("guest received ServFail DNS reply");
+        assert_eq!(
+            reply.metadata.response_code,
+            hickory_proto::op::ResponseCode::ServFail
+        );
+    }
+
+    let state = timeout(Duration::from_secs(2), h.states.recv()).await;
+    assert_eq!(
+        state.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "consecutive fast DNS exchange failures must revoke even with open warm sockets"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "DNS fast-fail revocation took too long: {:?}",
+        began.elapsed()
+    );
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn isolated_fast_failures_do_not_false_disconnect_healthy_proxy() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+
+    // Two isolated zero-byte closes (< threshold) must not trigger any cold dial.
+    for port in 43130..43132 {
+        let session = h.tcp(port, CLOSE_AFTER_REQUEST).await;
+        finish_server_close(&h, session).await;
+    }
+    sleep(Duration::from_millis(120)).await;
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            !matches!(event, ProxyEvent::ColdDial(..)),
+            "two isolated fast failures should not trigger a cold dial: {event:?}"
+        );
+    }
+
+    // A third consecutive zero-byte close triggers cold confirmation, which succeeds
+    // on a healthy proxy without disconnecting or looping while idle.
+    let session = h.tcp(43132, CLOSE_AFTER_REQUEST).await;
+    finish_server_close(&h, session).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::ColdDial(..)))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(300), h.states.recv())
+            .await
+            .is_err(),
+        "healthy proxy must not false-disconnect on isolated host fast failures"
+    );
+
+    // Once idle after healthy confirmation, zero further cold dials occur.
+    while proxy.events.try_recv().is_ok() {}
+    sleep(Duration::from_millis(350)).await;
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            !matches!(event, ProxyEvent::ColdDial(..) | ProxyEvent::Probe(_)),
+            "confirmed healthy proxy must stay silent while idle: {event:?}"
+        );
+    }
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn post_idle_cold_path_respects_stall_window_without_immediate_dial() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.stall = Duration::from_millis(250);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let mut flow = active(&h, 43140).await;
+    // Retire all warm sockets while idle (!has_warm).
+    proxy.health.expire_health.send_modify(|n| *n += 1);
+    sleep(Duration::from_millis(80)).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+
+    // Normal post-idle request stays pending for 80ms (< stall 250ms) then replies -> 0 cold dials.
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+    sleep(Duration::from_millis(80)).await;
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            !matches!(event, ProxyEvent::ColdDial(..)),
+            "post-idle fast business reply must not trigger immediate cold dial: {event:?}"
         );
     }
 
