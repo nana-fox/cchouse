@@ -384,7 +384,60 @@ final class LifecycleWatchdogTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
     }
 
-    func testRetryStoppingConvergesWithinLimitAndForcesTeardown() throws {
+    func testRecheckCompletionDoesNotSelfCancelValidResult() throws {
+        let (store, id) = try makeStore()
+        let gate = NetGate()
+        gate.open()
+        let rt = AccountRuntime(config: try store.load(id), store: store, netGate: gate)
+        rt.setVMStateForTesting(.running)
+        rt.setUpstreamForTesting(UpstreamEndpoint(ipv4: "127.0.0.1", port: 1080))
+
+        let okHelper = try makeScript("ok-nethelper", body: """
+        #!/bin/sh
+        cat >/dev/null
+        printf '{"ip":"198.51.100.10","location":"Tokyo","isp":"Example","latency_ms":12}\\n'
+        """)
+        rt.probeHelperOverrideForTesting = okHelper
+
+        let done = expectation(description: "recheck succeeds without self-cancelling")
+        var message: String? = "not-called"
+        rt.recheck(trigger: .manual) { msg in
+            message = msg
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 3)
+        XCTAssertNil(message)
+        XCTAssertEqual(rt.liveProbe?.ip, "198.51.100.10")
+        XCTAssertFalse(rt.checking)
+    }
+
+    func testStopImmediateDoesNotBypassWaitForStart() throws {
+        let (store, id) = try makeStore()
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.setVMStateForTesting(.starting)
+
+        final class StartingMachine {
+            var stopCalls = 0
+        }
+        let machine = StartingMachine()
+        rt.stopTargetForTesting = AccountRuntime.StopTarget(
+            id: ObjectIdentifier(machine),
+            state: { .starting },
+            canStop: { true },
+            stop: { completion in
+                machine.stopCalls += 1
+                completion(nil)
+            }
+        )
+
+        XCTAssertTrue(rt.stop(immediate: false))
+        XCTAssertEqual(rt.vmState, .stopping)
+        // While waiting for VZ start callback (`.waitForStart`), immediate stop must not call `stop()`.
+        XCTAssertTrue(rt.stop(immediate: true))
+        XCTAssertEqual(machine.stopCalls, 0)
+    }
+
+    func testWedgedStopOutsideQuitBlocksLifecycleWithoutMarkingStopped() throws {
         let (store, id) = try makeStore()
         let rt = AccountRuntime(config: try store.load(id), store: store)
         rt.setVMStateForTesting(.running)
@@ -405,17 +458,83 @@ final class LifecycleWatchdogTests: XCTestCase {
             stop: { _ in XCTFail("stop should not be called when canStop is false") }
         )
 
-        let done = expectation(description: "wedged stop forces teardown after retry limit")
+        let done = expectation(description: "wedged stop notifies waiter and blocks lifecycle")
         let started = ContinuousClock.now
         XCTAssertTrue(rt.stop(immediate: true) { done.fulfill() })
 
         wait(for: [done], timeout: 2)
-        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertTrue(rt.stopWedged, "wedged VM outside quit must set stopWedged")
+        XCTAssertEqual(rt.vmState, .stopping, "wedged VM outside quit must NOT be marked .stopped")
+        XCTAssertEqual(rt.lifecycleRefusal, "账号环境未能停止，请重启 cchouse")
+        XCTAssertNil(rt.beginOperation(.reset), "reset must be refused while VM is wedged")
+        XCTAssertNil(rt.beginOperation(.delete), "delete must be refused while VM is wedged")
         XCTAssertGreaterThanOrEqual(wedged.canStopChecks, 2)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
+
+        // When App later quits (`closeAdmission`), forced stop tears down cleanly.
+        let quitDone = expectation(description: "quit drains wedged stop")
+        rt.closeAdmission()
+        XCTAssertTrue(rt.stop(force: true) { quitDone.fulfill() })
+        wait(for: [quitDone], timeout: 1)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertFalse(rt.stopWedged)
+    }
+
+    func testWedgedStopDuringQuitForcesTeardown() throws {
+        let (store, id) = try makeStore()
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.setVMStateForTesting(.running)
+        rt.hardStopRetryLimitForTesting = .milliseconds(150)
+        rt.hardStopRetryIntervalForTesting = 0.03
+
+        final class WedgedMachine {}
+        let wedged = WedgedMachine()
+        rt.stopTargetForTesting = AccountRuntime.StopTarget(
+            id: ObjectIdentifier(wedged),
+            state: { .running },
+            canStop: { false },
+            stop: { _ in XCTFail("stop should not be called when canStop is false") }
+        )
+
+        rt.closeAdmission()
+        let done = expectation(description: "wedged stop during quit forces teardown")
+        XCTAssertTrue(rt.stop(force: true, immediate: true) { done.fulfill() })
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
+    func testHungStopCallbackConvergesAtHardStopDeadline() throws {
+        let (store, id) = try makeStore()
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.setVMStateForTesting(.running)
+        rt.hardStopRetryLimitForTesting = .milliseconds(150)
+        rt.hardStopRetryIntervalForTesting = 0.05
+
+        final class HungCallbackMachine {
+            var stopCalls = 0
+        }
+        let hung = HungCallbackMachine()
+        rt.stopTargetForTesting = AccountRuntime.StopTarget(
+            id: ObjectIdentifier(hung),
+            state: { .running },
+            canStop: { true },
+            stop: { _ in
+                hung.stopCalls += 1
+                // Intentionally never invoke completion to simulate a wedged VZ stop callback.
+            }
+        )
+
+        let done = expectation(description: "one-shot deadline converges hung stop callback")
+        let started = ContinuousClock.now
+        XCTAssertTrue(rt.stop(immediate: true) { done.fulfill() })
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(hung.stopCalls, 1)
+        XCTAssertTrue(rt.stopWedged)
+        XCTAssertEqual(rt.vmState, .stopping)
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
     }
 
-    func testProvisioningVMAwaitStopIsBoundedWhenWedged() async {
+    func testProvisioningVMAwaitStopIsBoundedWhenWedgedOrHung() async {
         var stopCalls = 0
         let started = ContinuousClock.now
         let wedgedResult = await ProvisioningVM.awaitStop(
@@ -429,6 +548,18 @@ final class LifecycleWatchdogTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stopCalls, 2)
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
 
+        // Hung stop() closure that never returns must still finish at the deadline.
+        let hungStarted = ContinuousClock.now
+        let hungResult = await ProvisioningVM.awaitStop(
+            limit: .milliseconds(120),
+            pollInterval: .milliseconds(25),
+            isTerminal: { false },
+            canStop: { true },
+            stop: { try? await Task.sleep(for: .seconds(30)) }
+        )
+        XCTAssertFalse(hungResult)
+        XCTAssertLessThan(ContinuousClock.now - hungStarted, .seconds(2))
+
         var attempts = 0
         let converged = await ProvisioningVM.awaitStop(
             limit: .seconds(2),
@@ -439,6 +570,14 @@ final class LifecycleWatchdogTests: XCTestCase {
         )
         XCTAssertTrue(converged)
         XCTAssertEqual(attempts, 2)
+    }
+
+    func testQuitGraceCoversFullStopAndDrainBudget() {
+        let minimumBudget = AccountRuntime.gracefulStopGrace
+            + AccountRuntime.hardStopRetrySeconds
+            + AccountRuntime.quitNetworkDrainLimit
+        XCTAssertGreaterThan(AppDelegate.quitGrace, minimumBudget)
+        XCTAssertEqual(AppDelegate.appQuitWatchdogGrace, AppDelegate.quitGrace)
     }
 
     func testAppDelegateQuitWatchdogFiresWhenStalledAndCancelsWhenDrained() throws {

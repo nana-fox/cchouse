@@ -124,6 +124,8 @@ public struct ProxyProbe: Sendable {
         let pid = process.processIdentifier
         guard pid > 0 else { return }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, sigkillGrace)) {
+            // `Process` tracks this child's wait state and clears `isRunning` once reaped, so the
+            // check guards against signalling a recycled PID after the helper has already exited.
             if process.isRunning { kill(pid, SIGKILL) }
         }
     }

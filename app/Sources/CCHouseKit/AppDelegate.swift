@@ -346,9 +346,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     /// The first SIGTERM/SIGINT stops every account gracefully, then quits; a second signal, or the
     /// watchdog after `quitGrace` seconds, kills Xray and exits at once. Both run off the main thread,
     /// so a busy main thread can never keep the process (and its xray / VirtualMachine.xpc) alive.
-    nonisolated static let quitGrace: TimeInterval = 20 // > AccountRuntime.stop's 12 s hard-stop fallback
+    /// Budget: 12 s ACPI grace + 10 s hard-stop retry cap + 2 s shared network drain + 1 s margin = 25 s.
+    nonisolated static let quitGrace: TimeInterval = AccountRuntime.gracefulStopGrace
+        + AccountRuntime.hardStopRetrySeconds
+        + AccountRuntime.quitNetworkDrainLimit
+        + 1
     /// Off-main safety watchdog for ⌘Q (`applicationShouldTerminate`), aligned with `TerminationSignals`.
-    nonisolated static let appQuitWatchdogGrace: TimeInterval = 25
+    nonisolated static let appQuitWatchdogGrace: TimeInterval = quitGrace
 
     private func armQuitWatchdog() {
         guard quitWatchdog == nil else { return }

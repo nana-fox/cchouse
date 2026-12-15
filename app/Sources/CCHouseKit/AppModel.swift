@@ -1629,7 +1629,10 @@ final class AppModel: ObservableObject {
         if let reason = rt.powerControl.refusal(for: action) { showToast(reason); return }
         switch action {
         case .shutdown:
-            let accepted = rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+            let accepted = rt.stop { [weak self] in
+                guard let self, !rt.stopWedged else { return }
+                self.showToast("\(rt.config.displayName) 已关机")
+            }
             if !accepted { showToast(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成") }
         case .restart:
             restartConfirmed(rt)
@@ -2371,7 +2374,14 @@ final class AppModel: ObservableObject {
 
     private func completeQuit() {
         guard !quitFinished else { return }
-        runtimes.forEach { $0.drainNetworkForQuit() }
+        let group = DispatchGroup()
+        var needsDrain = false
+        for rt in runtimes {
+            if rt.enqueueNetworkDrainForQuit(into: group) { needsDrain = true }
+        }
+        if needsDrain {
+            _ = group.wait(timeout: .now() + AccountRuntime.quitNetworkDrainLimit)
+        }
         shutdownControl()
         XraySupervisor.killAllChildren()
         quitFinished = true
