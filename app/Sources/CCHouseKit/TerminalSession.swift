@@ -312,12 +312,21 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
 
+    /// Notified when OSC 52 writes to the host pasteboard so `ClipboardBridge` suppresses echo.
+    var onClipboardWrite: ((Int) -> Void)?
+
     /// OSC 52 from guest programs: only into the host pasteboard while this terminal is in front.
     func clipboardCopy(source: TerminalView, content: Data) {
-        guard NSApp.isActive, source.window?.isKeyWindow == true, runtime?.clipboardSyncEnabled == true,
+        guard NSApp.isActive, source.window?.isKeyWindow == true, let runtime, runtime.clipboardSyncEnabled,
               content.count <= GuestProtocol.clipboardMax, let text = String(data: content, encoding: .utf8) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        if let onClipboardWrite {
+            onClipboardWrite(pb.changeCount)
+        } else {
+            AppModel.shared?.recordTerminalClipboardCopy(for: runtime, changeCount: pb.changeCount)
+        }
     }
 
     /// Guests never read the host pasteboard via OSC 52; paste goes through ⌘V explicitly.

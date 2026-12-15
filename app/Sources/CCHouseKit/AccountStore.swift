@@ -374,6 +374,52 @@ final class AccountStore {
         return nil
     }
 
+    /// Last corrupt `state.json` backup path created by `loadState()`, if any.
+    private(set) var lastStateCorruptionBackup: URL?
+
+    func consumeStateCorruptionBackup() -> URL? {
+        accountLock.withLock {
+            let backup = lastStateCorruptionBackup
+            lastStateCorruptionBackup = nil
+            return backup
+        }
+    }
+
+    private func validateDisplayNameLocked(_ rawDisplayName: String, excluding excludedID: AccountID?) throws -> String {
+        let normalized = Self.normalizedDisplayName(rawDisplayName)
+        guard !normalized.isEmpty else { throw StoreError.emptyDisplayName }
+        guard normalized.count <= Self.maxDisplayNameLength else { throw StoreError.displayNameTooLong(Self.maxDisplayNameLength) }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)) ?? []
+        let aliases = caseAliases(in: names)
+        var existingOthers: [String] = []
+        for otherID in names.compactMap(AccountID.init) where otherID != excludedID && aliases[otherID] == nil {
+            if let other = try? readConfig(otherID, healLock: false, checkLock: false) {
+                existingOthers.append(other.displayName)
+            }
+        }
+        if let pendingNames = try? FileManager.default.contentsOfDirectory(atPath: transactionsDir.path) {
+            for otherID in pendingNames.compactMap(AccountID.init) where otherID != excludedID {
+                if let record = try? journal(otherID) {
+                    for data in [record.before, record.target].compactMap({ $0 }) {
+                        if let other = try? AccountConfig.decode(data) {
+                            existingOthers.append(other.displayName)
+                        }
+                    }
+                }
+            }
+        }
+        if let error = Self.renameDisplayNameError(typed: normalized, existingOthers: existingOthers) {
+            throw error
+        }
+        return normalized
+    }
+
+    func validateNewDisplayName(_ rawDisplayName: String) throws -> String {
+        try accountLock.withLock {
+            try validateDisplayNameLocked(rawDisplayName, excluding: nil)
+        }
+    }
+
     /// Updates only `displayName`, keeping the account ID, directory, network lock, credentials and
     /// CLI commands unchanged. Rejects blank/duplicate names, stale snapshots and conflicting operations.
     @discardableResult
@@ -384,9 +430,6 @@ final class AccountStore {
             try ensureLayout()
             guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
             guard !transactionPending(id) else { throw StoreError.transactionPending(id) }
-            let normalized = Self.normalizedDisplayName(rawDisplayName)
-            guard !normalized.isEmpty else { throw StoreError.emptyDisplayName }
-            guard normalized.count <= Self.maxDisplayNameLength else { throw StoreError.displayNameTooLong(Self.maxDisplayNameLength) }
             guard try !isDefinitelyAbsent(paths.accountDir(id)),
                   try !isDefinitelyAbsent(paths.configFile(id)) else { throw StoreError.notFound(id) }
             let names = try FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)
@@ -397,26 +440,7 @@ final class AccountStore {
                   try current.encoded() == expected.encoded() else {
                 throw StoreError.staleConfig(id)
             }
-            var existingOthers: [String] = []
-            for otherID in names.compactMap(AccountID.init) where otherID != id && aliases[otherID] == nil {
-                if let other = try? readConfig(otherID, healLock: false, checkLock: false) {
-                    existingOthers.append(other.displayName)
-                }
-            }
-            if let pendingNames = try? FileManager.default.contentsOfDirectory(atPath: transactionsDir.path) {
-                for otherID in pendingNames.compactMap(AccountID.init) where otherID != id {
-                    if let record = try? journal(otherID) {
-                        for data in [record.before, record.target].compactMap({ $0 }) {
-                            if let other = try? AccountConfig.decode(data) {
-                                existingOthers.append(other.displayName)
-                            }
-                        }
-                    }
-                }
-            }
-            if let error = Self.renameDisplayNameError(typed: normalized, existingOthers: existingOthers) {
-                throw error
-            }
+            let normalized = try validateDisplayNameLocked(rawDisplayName, excluding: id)
             if current.displayName == normalized { return current }
             var updated = current
             updated.displayName = normalized
@@ -754,7 +778,50 @@ final class AccountStore {
     }
 
     func loadState() -> GlobalState {
-        (try? JSONDecoder().decode(GlobalState.self, from: Data(contentsOf: paths.stateFile))) ?? GlobalState()
+        accountLock.withLock {
+            let stateFile = paths.stateFile
+            let data: Data
+            do {
+                data = try Data(contentsOf: stateFile)
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                return GlobalState()
+            } catch let error as POSIXError where error.code == .ENOENT {
+                return GlobalState()
+            } catch {
+                NSLog("cchouse: failed to read state.json (\(error.localizedDescription)); using defaults")
+                return GlobalState()
+            }
+            do {
+                return try JSONDecoder().decode(GlobalState.self, from: data)
+            } catch {
+                preserveCorruptStateLocked(stateFile)
+                return GlobalState()
+            }
+        }
+    }
+
+    private func preserveCorruptStateLocked(_ stateFile: URL) {
+        let fm = FileManager.default
+        guard DataLayout.check(paths.root) == nil,
+              fm.fileExists(atPath: DataLayout.marker(in: paths.root).path) else { return }
+        let baseBackup = paths.root.appendingPathComponent("state.json.corrupt")
+        let backupURL: URL
+        if !fm.fileExists(atPath: baseBackup.path) {
+            backupURL = baseBackup
+        } else {
+            let stamp = Int(Date().timeIntervalSince1970)
+            backupURL = paths.root.appendingPathComponent("state.json.corrupt-\(stamp)-\(UUID().uuidString.prefix(6))")
+        }
+        if Darwin.rename(stateFile.path, backupURL.path) == 0 {
+            var st = stat()
+            if lstat(backupURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                _ = chmod(backupURL.path, 0o600)
+            }
+            lastStateCorruptionBackup = backupURL
+            NSLog("cchouse: corrupt state.json preserved at \(backupURL.lastPathComponent); falling back to default state")
+        } else {
+            NSLog("cchouse: corrupt state.json could not be archived (errno \(errno)); falling back to default state")
+        }
     }
 
     /// Best-effort for UI state (selection, window); a refusal is already reported via onLayoutRefusal.
@@ -762,9 +829,12 @@ final class AccountStore {
 
     /// Writes state.json or throws (callers whose result is reported, e.g. `cch use`, must not claim success).
     func writeState(_ s: GlobalState) throws {
-        try ensureLayout()
-        let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try FileOps.writeAtomically(try e.encode(s), to: paths.stateFile, mode: 0o600)
+        try accountLock.withLock {
+            try requireWritesOpen()
+            try ensureLayout()
+            let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try FileOps.writeAtomically(try e.encode(s), to: paths.stateFile, mode: 0o600)
+        }
     }
 
     var takenAccountIDs: Set<String> {
@@ -818,6 +888,7 @@ final class AccountStore {
         try verifyLocalBaseForClone()
         return try accountLock.withLock { try baseLock.withLock {
             try ensureLayout()
+            let normalizedDisplayName = try validateDisplayNameLocked(displayName, excluding: nil)
             let proxy: AccountConfig.Proxy?
             switch (network, node, secret) {
             case (.fixedNode, let n?, let s?):
@@ -842,7 +913,7 @@ final class AccountStore {
                 if network != .fixedNode || secret == nil { try secrets.delete(id) }
             }
             let config = AccountConfig(
-                id: id, displayName: displayName,
+                id: id, displayName: normalizedDisplayName,
                 macAddress: VZMACAddress.randomLocallyAdministered().string,
                 cpus: cpus, memoryMiB: memoryMiB,
                 network: network, proxy: proxy,

@@ -1723,7 +1723,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         pingEpoch = UUID()
         let stoppedVM = readyVM
         readyVM = nil
-        healthTimer?.invalidate(); statusTimer?.invalidate()
+        healthTimer?.invalidate(); healthTimer = nil
+        statusTimer?.invalidate(); statusTimer = nil
         guest.close()
         terminal.close()
         netGate.close()
@@ -2505,7 +2506,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     private func startTimers() {
-        healthTimer?.invalidate(); statusTimer?.invalidate()
+        healthTimer?.invalidate(); healthTimer = nil
+        statusTimer?.invalidate(); statusTimer = nil
         healthTimer = mainTimer(withTimeInterval: Self.periodicRecheckInterval, repeats: true) { [weak self] _ in
             guard let self, self.netConnected, !self.checking else { return }
             self.recheck(trigger: .periodic)
@@ -2667,6 +2669,26 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func setFolders(_ folders: [AccountConfig.SharedFolder]) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        let existingByID = Dictionary(config.sharedFolders.map { ($0.id, $0.shareName.lowercased()) },
+                                      uniquingKeysWith: { first, _ in first })
+        var seenIDs: Set<String> = []
+        var seenNames: [String: Bool] = [:]
+        for f in folders {
+            guard seenIDs.insert(f.id).inserted else {
+                throw RuntimeError("共享文件夹列表包含重复项")
+            }
+            let key = f.shareName.lowercased()
+            let isUnchangedExisting = existingByID[f.id] == key
+            if let allExistingSoFar = seenNames[key] {
+                // Keep pre-existing legacy case-duplicate pairs passable so unrelated removals
+                // still succeed, while rejecting duplicates introduced by new or renamed entries.
+                guard allExistingSoFar && isUnchangedExisting else {
+                    throw RuntimeError("共享文件夹名称重复：\(f.shareName)")
+                }
+            } else {
+                seenNames[key] = isUnchangedExisting
+            }
+        }
         if config.samePath, let issue = SamePathPolicy.validate(folders: folders) { throw issue }
         // Save-time check for every folder this call introduces (adds and undo-restores).
         let known = Set(config.sharedFolders.map(\.id))

@@ -3,6 +3,7 @@ import CCHCore
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import Virtualization
 
 /// `run/control.sock` (0600, same-uid peers only) for the `cch` CLI (storage-layout.md §4).
@@ -56,10 +57,19 @@ final class ControlServer {
 
     nonisolated static let defaultHandshakeTimeout: TimeInterval = 70
     nonisolated static let upgradeHandshakeMaxWait: TimeInterval = 660
+    nonisolated static let defaultReadTimeout: TimeInterval = 5
+    nonisolated static let defaultMaxConcurrentReaders = 32
+    private nonisolated let maxConcurrentReaders: Int
+    private nonisolated let activeReaders = OSAllocatedUnfairLock<Int>(initialState: 0)
     #if DEBUG
     var handshakeTimeoutForTesting: TimeInterval?
     var upgradePollIntervalForTesting: TimeInterval?
     var upgradeHandshakeMaxWaitForTesting: TimeInterval?
+    private nonisolated let readTimeoutOverrideLock = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
+    var readTimeoutForTesting: TimeInterval? {
+        get { readTimeoutOverrideLock.withLock { $0 } }
+        set { readTimeoutOverrideLock.withLock { $0 = newValue } }
+    }
     #endif
 
     @MainActor
@@ -98,25 +108,45 @@ final class ControlServer {
 
     nonisolated private static let shutdownResponse = ControlResponse.error("cchouse 正在退出", code: "busy")
 
-    init(path: URL, model: AppModel) {
+    init(path: URL, model: AppModel, maxConcurrentReaders: Int = ControlServer.defaultMaxConcurrentReaders) {
         self.path = path.path
         self.model = model
+        self.maxConcurrentReaders = max(1, maxConcurrentReaders)
     }
 
     func start() throws {
         // Never steal a live socket from another running instance; only clear a stale one.
         if Self.isLive(path) { throw RuntimeError("另一个 cchouse 正在运行（\(path)）") }
+        let parentURL = URL(fileURLWithPath: path).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        var parentStat = stat()
+        if lstat(parentURL.path, &parentStat) == 0,
+           (parentStat.st_mode & S_IFMT) == S_IFDIR,
+           parentStat.st_uid == getuid(),
+           (parentStat.st_mode & S_ISVTX) == 0 {
+            _ = chmod(parentURL.path, 0o700)
+        }
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw RuntimeError("control.sock: socket") }
         guard var addr = Self.address(path) else { close(fd); throw RuntimeError("control.sock 路径过长") }
-        let old = umask(0o177) // socket file created as 0600
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        umask(old)
-        guard rc == 0, listen(fd, 16) == 0 else { close(fd); throw RuntimeError("control.sock: bind/listen 失败（\(String(cString: strerror(errno)))）") }
-        chmod(path, 0o600)
+        guard rc == 0 else { close(fd); throw RuntimeError("control.sock: bind 失败（\(String(cString: strerror(errno)))）") }
+        guard chmod(path, 0o600) == 0 else {
+            let err = errno
+            close(fd)
+            unlink(path)
+            throw RuntimeError("control.sock: chmod 失败（\(String(cString: strerror(err)))）")
+        }
+        guard listen(fd, 16) == 0 else {
+            let err = errno
+            close(fd)
+            unlink(path)
+            throw RuntimeError("control.sock: listen 失败（\(String(cString: strerror(err)))）")
+        }
         listenFD = fd
         Thread.detachNewThread { [weak self] in self?.acceptLoop(fd) }
     }
@@ -169,7 +199,16 @@ final class ControlServer {
             guard getpeereid(c, &uid, &gid) == 0, uid == getuid() else { close(c); continue }
             var one: Int32 = 1
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            // Bound concurrent pre-read threads so stalled local clients cannot exhaust threads.
+            let admitted = activeReaders.withLock { count -> Bool in
+                guard count < maxConcurrentReaders else { return false }
+                count += 1
+                return true
+            }
+            guard admitted else { close(c); continue }
+            let readers = activeReaders
             Thread.detachNewThread { [weak self] in
+                defer { readers.withLock { $0 -= 1 } }
                 guard let self else { close(c); return }
                 self.serve(c)
             }
@@ -177,10 +216,13 @@ final class ControlServer {
     }
 
     /// Reads exactly one request line (≤ 64 KiB) without consuming bytes past `\n`.
-    nonisolated private func readLine(_ fd: Int32) -> Data? {
+    nonisolated private func readLine(_ fd: Int32, deadline: ContinuousClock.Instant) -> Data? {
         var line = Data()
         var byte: UInt8 = 0
         while line.count < 64 * 1024 {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            let remSeconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+            guard remSeconds > 0 else { return nil }
             let n = read(fd, &byte, 1)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { return nil }
@@ -210,8 +252,32 @@ final class ControlServer {
         }
     }
 
+    nonisolated private var effectiveReadTimeout: TimeInterval {
+        #if DEBUG
+        if let override = readTimeoutOverrideLock.withLock({ $0 }) { return max(0.01, override) }
+        #endif
+        return Self.defaultReadTimeout
+    }
+
+    nonisolated private static func setReceiveTimeout(_ fd: Int32, seconds: TimeInterval) {
+        var timeout: timeval
+        if seconds <= 0 {
+            timeout = timeval(tv_sec: 0, tv_usec: 0)
+        } else {
+            let whole = Int(seconds)
+            let fracUsec = __darwin_suseconds_t((seconds - Double(whole)) * 1_000_000)
+            timeout = timeval(tv_sec: whole, tv_usec: whole == 0 ? max(10_000, fracUsec) : fracUsec)
+        }
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    }
+
     nonisolated private func serve(_ fd: Int32) {
-        guard let line = readLine(fd) else { close(fd); return }
+        let timeout = effectiveReadTimeout
+        Self.setReceiveTimeout(fd, seconds: timeout)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(max(10, timeout * 1000))))
+        guard let line = readLine(fd, deadline: deadline) else { close(fd); return }
+        // Clear SO_RCVTIMEO after handshake line so streaming PTY / SSH sessions never time out.
+        Self.setReceiveTimeout(fd, seconds: 0)
         let req: ControlRequest
         switch ControlRequest.parse(line) {
         case .failure(let e): reply(fd, ControlResponse.error(e.description, code: "bad_request")); close(fd); return
