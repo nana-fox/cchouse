@@ -855,60 +855,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         upgradeModifiedPaths = []
     }
 
-    /// Exact 1-based path list matching `cch-upgrade`'s `pending_paths` (`path-1` .. `path-36`).
-    nonisolated static let managedUpgradePaths: [String] = [
-        "/usr/local/bin/cch-chromium",
-        "/usr/local/bin/cch-x-session",
-        "/usr/local/bin/cch-ime-bridge",
-        "/usr/local/bin/cch-desktop-session-probe",
-        "/usr/local/bin/cch-desktop-shutdown",
-        "/usr/local/bin/cch-desktop-package",
-        "/usr/local/bin/cch-desktop-client",
-        "/usr/local/bin/cch-normal-boot",
-        "/etc/systemd/system/cch-desktop-shutdown.service",
-        "/etc/systemd/system/cch-guestd.service",
-        "/etc/systemd/system/getty@tty1.service.d/90-cch-normal.conf",
-        "/etc/systemd/system/ssh.service.d/90-cch-normal.conf",
-        "/etc/systemd/system/cch-ssh-hostkeys.service.d/90-cch-normal.conf",
-        "/etc/systemd/system/cch-desktop-shutdown.service.d/90-cch-normal.conf",
-        "/etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
-        "/etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
-        "/etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
-        "/etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
-        "/etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
-        "/etc/systemd/user/app.slice.d/90-cch-desktop.conf",
-        "/etc/systemd/logind.conf.d/zz-cch-desktop.conf",
-        "/usr/local/share/applications/cch-desktop.desktop",
-        "/etc/xdg/mimeapps.list",
-        "/etc/xdg/xdg-desktop-portal/openbox-portals.conf",
-        "/usr/sbin/policy-rc.d",
-        "/home/claude/.config/openbox-mimeapps.list",
-        "/home/claude/.config/openbox/rc.xml",
-        "/home/claude/.config/openbox/autostart",
-        "/home/claude/.bash_profile",
-        "/home/claude/.xinitrc",
-        "/mnt/cchapps",
-        "/mnt/cchappmeta",
-        "/etc/xdg/autostart",
-        "/usr/local/lib/cchouse/desktop-bin",
-        "/usr/local/bin/cch-desktop-browser",
-        "/usr/local/lib/cchouse/desktop-bin/xdg-open",
-    ]
+    /// Exact 1-based path list forwarded from `AccountUpgrade.managedUpgradePaths`.
+    nonisolated static var managedUpgradePaths: [String] { AccountUpgrade.managedUpgradePaths }
 
     nonisolated static func modifiedUpgradePaths(from steps: [String]) -> [String] {
-        var result: [String] = []
-        var seen = Set<String>()
-        for step in steps {
-            if step.hasPrefix("path-"), let idx = Int(step.dropFirst(5)),
-               idx >= 1, idx <= managedUpgradePaths.count {
-                let path = managedUpgradePaths[idx - 1]
-                if seen.insert(path).inserted { result.append(path) }
-            }
-        }
-        if result.isEmpty, steps.contains(where: { $0 == "chromium" || $0 == "chromium-common" }) {
-            result.append("系统软件包（chromium）")
-        }
-        return result
+        AccountUpgrade.modifiedUpgradePaths(from: steps)
     }
 
     private func isUpgradeLocked(for target: String) -> Bool {
@@ -2974,7 +2925,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             for (name, pin) in pins where replacement[name] != nil {
                 guard let birth = ShareBirth(pin: pin),
                       known[name]?[birth] == nil || known[name]?[birth] == pin.identity else {
-                    lastError = "无法确认同名共享目录的身份，请为新目录使用其他共享名称。"
+                    let message = "无法确认同名共享目录的身份，请为新目录使用其他共享名称。"
+                    lastShareMountError = message
+                    lastError = message
                     return false
                 }
                 known[name, default: [:]][birth] = pin.identity

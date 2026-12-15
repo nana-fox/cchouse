@@ -254,24 +254,42 @@ enum VMFactory {
         // hvc0 → console.log (readiness markers, kernel messages). Output only.
         if let upgrade = i.upgrade {
             try upgrade.isolate(c)
-        } else {
-            FileManager.default.createFile(atPath: i.consoleLog.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            if let out = try? FileHandle(forWritingTo: i.consoleLog) {
-                do {
-                    try out.truncate(atOffset: 0)
-                    let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
-                    serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
-                    c.serialPorts = [serial]
-                } catch {
-                    try? out.close()
-                }
-            }
+        } else if let serial = Self.makeConsoleSerialPort(logURL: i.consoleLog) {
+            c.serialPorts = [serial]
         }
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
 
         return Built(config: c, rejected: folders.rejected, namedPins: folders.namedPins,
                      pluginShareRoot: pluginRoot, pluginDeviceUnavailableReason: pluginDeviceUnavailableReason,
                      desktopShareRoot: desktopShare, desktopMetadata: desktopMetadata, desktopDisk: desktopDisk)
+    }
+
+    /// Creates/truncates `console.log` and wraps it in a virtio serial port. Logs an explicit warning
+    /// instead of silently swallowing failures so boot-diagnosis regressions remain observable.
+    static func makeConsoleSerialPort(
+        logURL: URL,
+        logWarning: (String) -> Void = { NSLog("%@", $0) }
+    ) -> VZVirtioConsoleDeviceSerialPortConfiguration? {
+        guard FileManager.default.createFile(atPath: logURL.path, contents: nil,
+                                             attributes: [.posixPermissions: 0o600]) else {
+            logWarning("cchouse: console serial log could not be created (errno \(errno)); boot diagnostics unavailable")
+            return nil
+        }
+        do {
+            let out = try FileHandle(forWritingTo: logURL)
+            do {
+                try out.truncate(atOffset: 0)
+            } catch {
+                try? out.close()
+                throw error
+            }
+            let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+            serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
+            return serial
+        } catch {
+            logWarning("cchouse: console serial log could not be prepared (\(error.localizedDescription)); boot diagnostics unavailable")
+            return nil
+        }
     }
 
     static func attachesDesktop(config: AccountConfig, mode: NetworkMode) -> Bool {
