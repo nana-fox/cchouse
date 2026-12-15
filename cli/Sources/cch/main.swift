@@ -19,10 +19,13 @@ do {
     invocation = try Command.Invocation(argv: CommandLine.arguments, environment: environment,
                                         stdinIsTTY: stdinTTY, stdoutIsTTY: stdoutTTY)
 } catch {
-    fail("\(error)\n\n\(Command.usage)", code: 2)
+    let isPlugin = CommandLine.arguments.dropFirst().first.map { $0 == "plugin" || $0 == "p" } ?? false
+    fail("\(error)\n\n\(isPlugin ? PluginCommand.usage : Command.usage)", code: 2)
 }
 let command = invocation.command
 if command == .help { print(Command.usage); exit(0) }
+if command == .version { print(CLIVersion.current()); exit(0) }
+if case .plugin(.help) = command { print(PluginCommand.usage); exit(0) }
 
 let socketPaths = SocketLocator.candidates(environment: environment)
 if let refusal = CCHPaths.devRootRefusal(environment: environment) {
@@ -43,7 +46,7 @@ func connect(code: Int32 = 1) -> ControlConnection {
     do {
         return try connectIfRunning()
     } catch ClientError.notRunning {
-        if command == .list || command == .plugin(.list) || expectedPeer != nil { fail("cchouse 未运行。", code: code) }
+        if command == .list || command == .plugin(.list) || expectedPeer != nil { fail("cchouse 未运行，请先打开 cchouse.app。", code: code) }
         if isatty(STDERR_FILENO) == 1 { CLIOutput.diagnostic("正在启动 cchouse…") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -54,12 +57,12 @@ func connect(code: Int32 = 1) -> ControlConnection {
         do {
             try process.run()
             process.waitUntilExit()
-        } catch { fail("无法打开 cchouse", code: code) }
+        } catch { fail("无法打开 cchouse.app", code: code) }
         for _ in 0..<60 {
             usleep(250_000)
             if let connection = try? connectIfRunning() { return connection }
         }
-        fail("无法启动 cchouse（找不到 control.sock）", code: code)
+        fail("无法启动 cchouse，请先手动打开 cchouse.app 后重试。", code: code)
     } catch {
         fail("\(error)", code: code)
     }
@@ -87,7 +90,7 @@ func runAttach(_ account: AccountID) -> Never {
         let connection: ControlConnection
         if session.isVersionProbe {
             do { connection = try connectIfRunning() }
-            catch ClientError.notRunning { cachedVersion() }
+            catch ClientError.notRunning, ClientError.socketPathTooLong { cachedVersion() }
             catch { fail("\(error)", code: 125) }
         } else {
             connection = connect(code: 125)
@@ -154,7 +157,7 @@ case .claude:
             }
             if account.state == .stopped { cachedVersion() }
             runAttach(id)
-        } catch ClientError.notRunning {
+        } catch ClientError.notRunning, ClientError.socketPathTooLong {
             cachedVersion()
         } catch { fail("\(error)", code: 125) }
     }
@@ -169,9 +172,11 @@ case .claude:
 case .attach(let account, _):
     runAttach(account)
 case .plugin(let plugin):
+    var sentRequest: ControlRequest?
     do {
         let request = try plugin.request(cwd: FileManager.default.currentDirectoryPath,
                                          envAccount: invocation.accountOverride?.rawValue)
+        sentRequest = request
         let connection: ControlConnection
         if plugin == .unuse {
             do { connection = try connectIfRunning() }
@@ -190,9 +195,12 @@ case .plugin(let plugin):
         }
         exit(0)
     } catch let error as Command.ParseError {
-        fail("\(error)\n\n\(Command.usage)", code: 2)
+        fail("\(error)\n\n\(PluginCommand.usage)", code: 2)
     } catch let error as ClientError {
         if case .accountAmbiguous = error { fail(error.description, code: 2) }
+        if case .server(let message, let code) = error, case .pluginAdd(let absolute) = sentRequest {
+            fail(PluginCommand.describeAddError(path: absolute, serverMessage: message, code: code))
+        }
         fail(error.description)
     } catch {
         fail("\(error)")
@@ -207,7 +215,11 @@ do { try connection.send(request.line()) } catch { fail("\(error)") }
 
 switch command {
 case .list:
-    do { print(ListFormat.render(try connection.readResponse().accounts)) } catch { fail("\(error)") }
+    do {
+        let accounts = try connection.readResponse().accounts
+        let defaultAccount = accounts.isEmpty ? nil : (try? connectIfRunning().request(.getDefault, timeout: 1.5).account)
+        print(ListFormat.render(accounts, defaultAccount: defaultAccount))
+    } catch { fail("\(error)") }
 case .start(let id):
     if isatty(STDERR_FILENO) == 1 { CLIOutput.diagnostic("正在开机 \(id.rawValue)…") }
     do { let r = try connection.readResponse(); print(StartFormat.render(id: id, state: r.state)) } catch { fail("\(error)") }
@@ -229,9 +241,10 @@ case .use(let id):
             if id == nil { print(DefaultAccountHint.forUse(accountCount: response.accountCount)); exit(0) }
             fail("设置失败")
         }
-        let name = (response.displayName ?? account) == account ? "" : "（\(response.displayName ?? "")）"
-        print(id == nil ? "默认账号：\(account)\(name)" : "已将 \(account)\(name) 设为默认账号（cch claude）")
+        print(id == nil
+              ? UseFormat.show(account: account, displayName: response.displayName)
+              : UseFormat.set(account: account, displayName: response.displayName))
     } catch { fail("\(error)") }
-case .help, .attach, .claude, .plugin:
+case .help, .version, .attach, .claude, .plugin:
     break
 }

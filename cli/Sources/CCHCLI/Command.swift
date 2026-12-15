@@ -4,13 +4,14 @@ import Foundation
 /// `cch` command line → control.sock request.
 public enum Command: Equatable {
     case help
+    case version
     case list
     case start(AccountID)
     case stop(AccountID)
     case sshProxy(AccountID)
     /// `cch <account> [-- cmd args…]`; also `cch attach <account>` for names that collide with subcommands.
     case attach(AccountID, exec: [String])
-    /// `cch use` prints the default account; `cch use <账号>` sets it (state.json `default_account`).
+    /// `cch use` prints the default account; `cch use <账号 ID>` sets it (state.json `default_account`).
     case use(AccountID?)
     /// `cch claude [args…]`: claude in the default account's VM, in the current (shared) directory.
     case claude([String])
@@ -18,40 +19,42 @@ public enum Command: Equatable {
 
     public static let usage = """
     用法：
-      cch <账号> [-- 命令 参数…]   打开该账号的终端（未开机会自动开机），在当前目录运行
-      cch claude [参数…]           在默认账号里运行 claude（参数与退出码原样透传）
-      cch-claude [参数…]           直接运行 claude，可用 CCH_ACCOUNT 按次选号
+      cch <账号 ID> [-- 命令 参数…]  打开该账号的终端（未开机会自动开机），在当前目录运行
+      cch claude [参数…]             在默认账号里运行 claude（参数与退出码原样透传）
+      cch-claude [参数…]             直接运行 claude，可用 CCH_ACCOUNT 按次选号
 
     会话选项放在子命令前：-t 强制终端，-T 强制管道，--stdin=pipe 或 --stdin=null，
-    --guest-cwd <环境内目录>，--require-cgroup-reap。CCH_TTY=0 或 1 可设置默认模式。
+    --guest-cwd <环境内目录>。CCH_TTY=0 或 1 可设置默认模式。
 
-    当前目录还没共享给该账号时，cch 会先问「共享当前目录？[Y/n]」：选 Y 记住并进入，
+    当前目录还没共享给该账号时，cch 会先问「共享并在这里运行？[Y/n]」：选 Y 记住并进入，
     选 n 则在账号环境的家目录（~）运行。家目录本身与存放密钥的目录不会从终端共享。
 
-      cch use [<账号>]             查看 / 设置默认账号（cch claude 的目标）
-      cch list                     列出账号与状态
-      cch start <账号>             开机
-      cch stop <账号>              关机
-      cch ssh-proxy <账号>         供 ssh ProxyCommand 使用的裸字节通道
-      cch attach <账号>            同 cch <账号>（账号名与子命令重名时用，如 claude / use）
+      cch use [<账号 ID>]            查看 / 设置默认账号（cch claude 的目标）
+      cch list                       列出账号 ID 与状态
+      cch start <账号 ID>            开机
+      cch stop <账号 ID>             关机
+      cch ssh-proxy <账号 ID>        供 ssh ProxyCommand 使用的裸字节通道
+      cch attach <账号 ID>           同 cch <账号 ID>（账号 ID 与子命令重名时用，如 plugin / claude / use）
+      cch --version                  显示版本号（别名 -v）
+      cch --help                     显示帮助（别名 -h / help；也支持 <子命令> --help）
 
-      cch plugin ls               列出已安装扩展与各账号状态（别名 cch p）
-      cch plugin on <扩展> [-a <账号>]   启用扩展并显示回环地址
-      cch plugin off <扩展> [-a <账号>]  停用扩展
-      cch plugin use <扩展> [-a <账号>] [--force]  为宿主 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
-      cch plugin unuse             还原宿主 Claude Code 设置
-      cch plugin add <本地包路径>  安装本地扩展包（.tar.gz）
-      cch plugin rm <扩展>         从扩展库卸载
+      cch plugin ls                  列出已安装扩展与各账号状态（别名 cch p）
+      cch plugin on <扩展> [-a <账号 ID>]   启用扩展并显示回环地址
+      cch plugin off <扩展> [-a <账号 ID>]  停用扩展
+      cch plugin use <扩展> [-a <账号 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
+      cch plugin unuse               还原本机 Claude Code 设置
+      cch plugin add <本地包路径>    安装本地扩展包（.tar.gz）
+      cch plugin rm <扩展>           从扩展库卸载
 
-    SSH：ssh -o ProxyCommand='cch ssh-proxy <账号>' -o StrictHostKeyChecking=accept-new claude@cch-<账号>
+    SSH：ssh -o ProxyCommand='cch ssh-proxy <账号 ID>' -o StrictHostKeyChecking=accept-new claude@cch-<账号 ID>
     """
 
     public enum ParseError: Error, Equatable, CustomStringConvertible {
         case missingAccount(String), badAccount(String), unexpected(String), invalidOption(String)
         public var description: String {
             switch self {
-            case .missingAccount(let c): return "cch \(c) 需要账号名"
-            case .badAccount(let a): return "无效的账号名：\(a)（小写字母、数字或 -，最多 32 位）"
+            case .missingAccount(let c): return "cch \(c) 需要账号 ID（运行 cch list 查看）"
+            case .badAccount(let a): return "无效的账号 ID：\(a)（小写字母、数字或 -，最多 32 位；运行 cch list 查看）"
             case .unexpected(let a): return "多余的参数：\(a)"
             case .invalidOption(let m): return m
             }
@@ -62,38 +65,71 @@ public enum Command: Equatable {
         guard let first = args.first else { return .success(.help) }
         let rest = Array(args.dropFirst())
 
+        func isHelpFlag(_ arg: String) -> Bool { arg == "-h" || arg == "--help" }
+        func rejectExtra(_ arg: String) -> Result<Command, ParseError> {
+            arg.hasPrefix("-") ? .failure(.invalidOption("未知选项：\(arg)")) : .failure(.unexpected(arg))
+        }
+
         func account(_ cmd: String) -> Result<AccountID, ParseError> {
             guard let raw = rest.first else { return .failure(.missingAccount(cmd)) }
+            if raw.hasPrefix("-") { return .failure(.invalidOption("未知选项：\(raw)")) }
             guard let id = AccountID(raw) else { return .failure(.badAccount(raw)) }
-            if rest.count > 1 { return .failure(.unexpected(rest[1])) }
+            if rest.count > 1 {
+                return rest[1].hasPrefix("-") ? .failure(.invalidOption("未知选项：\(rest[1])")) : .failure(.unexpected(rest[1]))
+            }
             return .success(id)
         }
 
         switch first {
-        case "-h", "--help", "help": return .success(.help)
+        case "-h", "--help":
+            return .success(.help)
+        case "help":
+            if rest.first == "plugin" || rest.first == "p" {
+                return rest.count == 1 ? .success(.plugin(.help)) : rejectExtra(rest[1])
+            }
+            return .success(.help)
+        case "-v", "--version":
+            if rest.first.map(isHelpFlag) == true && rest.count == 1 { return .success(.help) }
+            return rest.isEmpty ? .success(.version) : rejectExtra(rest[0])
         case "list", "ls":
-            return rest.isEmpty ? .success(.list) : .failure(.unexpected(rest[0]))
-        case "start": return account(first).map(Command.start)
-        case "stop": return account(first).map(Command.stop)
-        case "ssh-proxy": return account(first).map(Command.sshProxy)
-        case "attach": return attach(rest, cmd: first)
+            if rest.first.map(isHelpFlag) == true && rest.count == 1 { return .success(.help) }
+            return rest.isEmpty ? .success(.list) : rejectExtra(rest[0])
+        case "start":
+            if rest.first.map(isHelpFlag) == true && rest.count == 1 { return .success(.help) }
+            return account(first).map(Command.start)
+        case "stop":
+            if rest.first.map(isHelpFlag) == true && rest.count == 1 { return .success(.help) }
+            return account(first).map(Command.stop)
+        case "ssh-proxy":
+            if rest.first.map(isHelpFlag) == true && rest.count == 1 { return .success(.help) }
+            return account(first).map(Command.sshProxy)
+        case "attach":
+            if rest.first.map(isHelpFlag) == true && rest.count == 1 { return .success(.help) }
+            return attach(rest, cmd: first)
         case "use":
+            if rest.first.map(isHelpFlag) == true && rest.count == 1 { return .success(.help) }
             guard let raw = rest.first else { return .success(.use(nil)) }
+            if raw.hasPrefix("-") { return .failure(.invalidOption("未知选项：\(raw)")) }
             guard let id = AccountID(raw) else { return .failure(.badAccount(raw)) }
-            return rest.count > 1 ? .failure(.unexpected(rest[1])) : .success(.use(id))
+            return rest.count > 1 ? rejectExtra(rest[1]) : .success(.use(id))
         case "claude":
             return .success(.claude(rest))
         case "plugin", "p":
-            return PluginCommand.parse(rest)?.map(Command.plugin) ?? attach(args, cmd: "attach")
-        default: return attach(args, cmd: "attach")
+            return PluginCommand.parse(rest).map(Command.plugin)
+        default:
+            if first.hasPrefix("-") { return .failure(.invalidOption("未知选项：\(first)")) }
+            return attach(args, cmd: "attach")
         }
     }
 
     private static func attach(_ args: [String], cmd: String) -> Result<Command, ParseError> {
         guard let raw = args.first else { return .failure(.missingAccount(cmd)) }
+        if raw.hasPrefix("-") { return .failure(.invalidOption("未知选项：\(raw)")) }
         guard let id = AccountID(raw) else { return .failure(.badAccount(raw)) }
         var rest = Array(args.dropFirst())
-        if rest.first == "--" { rest.removeFirst() } else if let x = rest.first { return .failure(.unexpected(x)) }
+        if rest.first == "--" { rest.removeFirst() } else if let x = rest.first {
+            return x.hasPrefix("-") ? .failure(.invalidOption("未知选项：\(x)")) : .failure(.unexpected(x))
+        }
         return .success(.attach(id, exec: rest))
     }
 
@@ -101,7 +137,7 @@ public enum Command: Equatable {
     /// with the caller's working directory and account selection.
     public func request(cols: Int, rows: Int, cwd: String?, share: AttachShare = .ask) -> ControlRequest? {
         switch self {
-        case .help, .plugin: return nil
+        case .help, .version, .plugin: return nil
         case .list: return .list
         case .start(let a): return .start(a)
         case .stop(let a): return .stop(a)
@@ -135,8 +171,27 @@ public enum SocketLocator {
     }
 }
 
+public enum CLIVersion {
+    public static func current(executablePath: String? = Bundle.main.executableURL?.resolvingSymlinksInPath().path) -> String {
+        resolve(executablePath: executablePath)
+    }
+
+    public static func resolve(executablePath: String?) -> String {
+        if let app = executablePath.flatMap(DevBuild.hostApp(ofExecutable:)),
+           let data = FileManager.default.contents(atPath: app + "/Contents/Info.plist"),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let short = plist["CFBundleShortVersionString"] as? String, !short.isEmpty {
+            if let build = plist["CFBundleVersion"] as? String, !build.isEmpty {
+                return "cch \(short) (\(build))"
+            }
+            return "cch \(short)"
+        }
+        return "cch dev"
+    }
+}
+
 public enum ListFormat {
-    public static func render(_ accounts: [AccountSummary]) -> String {
+    public static func render(_ accounts: [AccountSummary], defaultAccount: String? = nil) -> String {
         if accounts.isEmpty { return "还没有账号。在 cchouse 里新建一个。" }
         let w = max(accounts.map { $0.id.count }.max() ?? 0, 2)
         return accounts.map { a in
@@ -146,8 +201,23 @@ public enum ListFormat {
             case "stopping": "关机中"
             default: a.state.label
             }
-            return a.id.padding(toLength: w, withPad: " ", startingAt: 0) + "  " + label + name
+            let mark = a.id == defaultAccount ? "（默认）" : ""
+            return a.id.padding(toLength: w, withPad: " ", startingAt: 0) + "  " + label + name + mark
         }.joined(separator: "\n")
+    }
+}
+
+public enum UseFormat {
+    public static func show(account: String, displayName: String?) -> String {
+        let suffix = (displayName ?? account) == account ? "" : "（\(displayName ?? "")）"
+        return "默认账号：\(account)\(suffix)"
+    }
+
+    public static func set(account: String, displayName: String?) -> String {
+        if let displayName, displayName != account {
+            return "已将 \(account)（\(displayName)）设为默认账号（cch claude）"
+        }
+        return "已将 \(account) 设为默认账号（cch claude）"
     }
 }
 
@@ -157,21 +227,21 @@ public enum DefaultAccountHint {
 
     public static func forClaude(accountCount: Int?) -> String {
         if accountCount == 0 { return noAccounts }
-        return "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 账号菜单点「设为命令行默认账号」。"
+        return "尚未设置默认账号：先运行 cch use <账号 ID>（运行 cch list 查看），或在 cchouse 账号菜单点「设为命令行默认账号」。"
     }
 
     public static func forUse(accountCount: Int?) -> String {
         if accountCount == 0 { return noAccounts }
-        return "尚未设置默认账号。用 cch use <账号> 设置。"
+        return "尚未设置默认账号。用 cch use <账号 ID> 设置（运行 cch list 查看）。"
     }
 }
 
-/// Output line for `cch start <账号>` (Issue #27: offline accounts must not be reported as 「在线」).
+/// Output line for `cch start <账号 ID>` (Issue #27: offline accounts must not be reported as 「在线」).
 public enum StartFormat {
     public static func render(id: AccountID, state: AccountPhase?) -> String {
         switch state {
         case .online: return "\(id.rawValue) 在线"
-        case .offline: return "\(id.rawValue) 已启动 · 未联网"
+        case .offline: return "\(id.rawValue) 已启动 · \(AccountPhase.offline.label)"
         case .pausedDisconnected: return "\(id.rawValue) \(AccountPhase.pausedDisconnected.label)"
         case .stopped, nil: return "\(id.rawValue) 已开机"
         }
