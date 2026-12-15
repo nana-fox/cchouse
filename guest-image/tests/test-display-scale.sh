@@ -52,7 +52,14 @@ cat "$2" >> "$TEST_LOG"
     environment = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}', HOME=str(home), TEST_LOG=str(log), TEST_RESIZE=str(root / 'resize'))
     subprocess.run(['/bin/sh', files / 'cch-resize-watch'], env=environment, timeout=5, check=True)
     assert log.read_text().splitlines() == ['--output Virtual-2 --auto', '--output Virtual-1 --auto']
-    subprocess.run(['/bin/sh', files / 'cch-chromium'], env=environment, timeout=5)
+    cch_chromium_test = root / 'cch-chromium-test'
+    cch_chromium_test.write_text(
+        (files / 'cch-chromium').read_text()
+        .replace('/usr/lib/chromium/chromium', str(root / 'chromium'))
+        .replace('/etc/chromium.d/apikeys', str(root / 'missing-apikeys'))
+    )
+    cch_chromium_test.chmod(0o755)
+    subprocess.run(['/bin/sh', cch_chromium_test], env=environment, timeout=5)
     flags = log.read_text().splitlines()
     assert '--start-maximized' in flags and '--enable-smooth-scrolling' in flags
     assert all(not flag.startswith('--force-device-scale-factor') for flag in flags)

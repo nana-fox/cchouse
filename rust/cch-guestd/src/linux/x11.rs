@@ -215,6 +215,25 @@ async fn await_reply<T>(reply: oneshot::Receiver<io::Result<T>>) -> io::Result<T
         .map_err(|_| unavailable())?
 }
 
+fn is_browser_window_role(raw: &[u8]) -> bool {
+    raw.split(|&byte| byte == 0)
+        .next()
+        .is_some_and(|role| role.eq_ignore_ascii_case(b"browser"))
+}
+
+fn pick_chromium_geometry_window(candidates: impl IntoIterator<Item = (Window, bool)>) -> Option<Window> {
+    let mut fallback = None;
+    for (window, is_browser) in candidates {
+        if is_browser {
+            return Some(window);
+        }
+        if fallback.is_none() {
+            fallback = Some(window);
+        }
+    }
+    fallback
+}
+
 fn unavailable() -> io::Error {
     io::Error::other("X11 clipboard unavailable")
 }
@@ -443,6 +462,7 @@ struct X11 {
     window: Window,
     wm_check: Atom,
     wm_name: Atom,
+    wm_window_role: Atom,
     client_list: Atom,
     clipboard: Atom,
     selection_events: bool,
@@ -549,6 +569,7 @@ impl X11 {
             window,
             wm_check: intern(b"_NET_SUPPORTING_WM_CHECK")?,
             wm_name: intern(b"_NET_WM_NAME")?,
+            wm_window_role: intern(b"WM_WINDOW_ROLE")?,
             client_list: intern(b"_NET_CLIENT_LIST")?,
             clipboard,
             selection_events,
@@ -584,6 +605,7 @@ impl X11 {
             return Err(unavailable());
         }
         let clients = self.property(self.root, self.client_list, AtomEnum::WINDOW, 1024)?;
+        let mut candidates = Vec::new();
         for window in clients.value32().ok_or_else(unavailable)? {
             let Ok(class) = self.property(window, AtomEnum::WM_CLASS, AtomEnum::STRING, 64) else {
                 continue;
@@ -603,18 +625,25 @@ impl X11 {
             if !geometry.is_ok_and(|reply| reply.map_state == MapState::VIEWABLE) {
                 continue;
             }
-            let layout = self
-                .conn
-                .get_geometry(window)
-                .map_err(io::Error::other)?
-                .reply()
-                .map_err(io::Error::other)?;
-            return Ok(Geometry {
-                width: layout.width,
-                height: layout.height,
-            });
+            let is_browser = self
+                .property(window, self.wm_window_role, AtomEnum::STRING, 64)
+                .is_ok_and(|role| is_browser_window_role(&role.value));
+            candidates.push((window, is_browser));
+            if is_browser {
+                break;
+            }
         }
-        Err(unavailable())
+        let target = pick_chromium_geometry_window(candidates).ok_or_else(unavailable)?;
+        let layout = self
+            .conn
+            .get_geometry(target)
+            .map_err(io::Error::other)?
+            .reply()
+            .map_err(io::Error::other)?;
+        Ok(Geometry {
+            width: layout.width,
+            height: layout.height,
+        })
     }
 
     fn property(
@@ -1761,5 +1790,25 @@ mod tests {
         let mut changes = clipboard.changes();
         assert_eq!(next_change(&mut changes).await, 1);
         assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn geometry_window_selection_prefers_browser_role_over_popup() {
+        assert!(is_browser_window_role(b"browser"));
+        assert!(is_browser_window_role(b"browser\0"));
+        assert!(!is_browser_window_role(b"pop-up"));
+        assert!(!is_browser_window_role(b""));
+
+        // Floating OAuth pop-up preceding the main browser window must not hijack geometry.
+        assert_eq!(
+            pick_chromium_geometry_window([(10, false), (20, true), (30, true)]),
+            Some(20)
+        );
+        // Falls back to the first viewable Chromium window if no browser-role window exists.
+        assert_eq!(
+            pick_chromium_geometry_window([(10, false), (20, false)]),
+            Some(10)
+        );
+        assert_eq!(pick_chromium_geometry_window([]), None);
     }
 }

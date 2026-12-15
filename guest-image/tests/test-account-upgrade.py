@@ -136,6 +136,186 @@ LEGACY_SHARED_FILES = {
     "/home/claude/.xinitrc": b"exec openbox-session\n",
 }
 
+LEGACY_V0121_FILES = {
+    "/usr/local/bin/cch-chromium": (
+        b"#!/bin/sh\n"
+        b"# Keep one maximized Chromium alive (\xe2\x8c\x98W on the last tab exits it). Profile stays on the local ext4 disk.\n"
+        b"while true; do\n"
+        b'  if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&\n'
+        b'    [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then\n'
+        b"    exit 0\n"
+        b"  fi\n"
+        b"  chromium --no-first-run --no-default-browser-check \\\n"
+        b"    --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \\\n"
+        b"    --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync \\\n"
+        b"    --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \\\n"
+        b"    --disable-features=Translate,MediaRouter --lang=zh-CN about:blank\n"
+        b"  sleep 1\n"
+        b"done\n"
+    ),
+    "/home/claude/.config/openbox/rc.xml": (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<openbox_config xmlns="http://openbox.org/3.4/rc">\n'
+        b"  <desktops><number>1</number></desktops>\n"
+        b"  <applications>\n"
+        b'    <application class="Chromium" type="normal"><decor>no</decor><maximized>yes</maximized></application>\n'
+        b'    <application class="com.anthropic.Claude" type="normal"><decor>no</decor><maximized>yes</maximized></application>\n'
+        b'    <application type="dialog"><decor>yes</decor><position><x>center</x><y>center</y></position></application>\n'
+        b'    <application type="utility"><decor>yes</decor><position><x>center</x><y>center</y></position></application>\n'
+        b"  </applications>\n"
+        b"</openbox_config>\n"
+    ),
+    "/usr/local/bin/cch-desktop-session-probe": (
+        b"#!/usr/bin/python3 -I\n"
+        b'"""Use Secret Service directly so a locked collection cannot show a prompt."""\n'
+        b"\n"
+        b"import json\n"
+        b"import fcntl\n"
+        b"import os\n"
+        b"import secrets\n"
+        b"import stat\n"
+        b"import socket\n"
+        b"import struct\n"
+        b"import subprocess\n"
+        b"import tempfile\n"
+        b"import time\n"
+        b"from pathlib import Path\n"
+        b"\n"
+        b"from gi.repository import Gio, GLib\n"
+        b"\n"
+        b'BUS = "org.freedesktop.secrets"\n'
+        b'SERVICE = "org.freedesktop.Secret.Service"\n'
+        b'INTERNAL = "org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface"\n'
+        b'ROOT = "/org/freedesktop/secrets"\n'
+        b"\n"
+        b"\n"
+        b"def keyring(connection):\n"
+        b"    def call(path, interface, method, signature, args):\n"
+        b"        return connection.call_sync(BUS, path, interface, method, GLib.Variant(signature, args),\n"
+        b"                                    None, Gio.DBusCallFlags.NONE, 1500, None).unpack()\n"
+        b"\n"
+        b'    _, session = call(ROOT, SERVICE, "OpenSession", "(sv)", ("plain", GLib.Variant("s", "")))\n'
+        b"    try:\n"
+        b'        collection = call(ROOT, SERVICE, "ReadAlias", "(s)", ("default",))[0]\n'
+        b'        store = Path(os.environ["HOME"]) / ".local/share/keyrings"\n'
+        b"        if store.is_symlink():\n"
+        b"            return False\n"
+        b'        master = session, b"", b"", "text/plain"\n'
+        b'        if collection == "/":\n'
+        b"            # Only the empty seed creates a collection, and the GNOME-specific\n"
+        b"            # method supplies the empty password without invoking a prompt.\n"
+        b"            if store.exists() and any(store.iterdir()):\n"
+        b"                return False\n"
+        b'            properties = {"org.freedesktop.Secret.Collection.Label": GLib.Variant("s", "Default")}\n'
+        b'            collection = call(ROOT, INTERNAL, "CreateWithMasterPassword",\n'
+        b'                              "(a{sv}(oayays))", (properties, master))[0]\n'
+        b'            if collection == "/":\n'
+        b"                return False\n"
+        b'            call(ROOT, SERVICE, "SetAlias", "(so)", ("default", collection))\n'
+        b'        locked = call(collection, "org.freedesktop.DBus.Properties", "Get",\n'
+        b'                      "(ss)", ("org.freedesktop.Secret.Collection", "Locked"))[0]\n'
+        b"        if locked:\n"
+        b'            call(ROOT, INTERNAL, "UnlockWithMasterPassword", "(o(oayays))", (collection, master))\n'
+        b'        material = list(store.glob("*.keyring"))\n'
+        b"        if not material or not all(\n"
+        b"            stat.S_ISREG((info := path.lstat()).st_mode)\n"
+        b"            and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600\n"
+        b"            for path in material\n"
+        b"        ):\n"
+        b"            return False\n"
+        b"        nonce = secrets.token_hex(24)\n"
+        b"        secret = secrets.token_bytes(32)\n"
+        b"        properties = {\n"
+        b'            "org.freedesktop.Secret.Item.Label": GLib.Variant("s", "cchouse readiness probe"),\n'
+        b'            "org.freedesktop.Secret.Item.Attributes": GLib.Variant("a{ss}", {"cchouse-probe": nonce}),\n'
+        b"        }\n"
+        b'        item, prompt = call(collection, "org.freedesktop.Secret.Collection", "CreateItem",\n'
+        b'                            "(a{sv}(oayays)b)", (properties, (session, b"", secret, "application/octet-stream"), False))\n'
+        b'        if prompt != "/" or item == "/":\n'
+        b"            return False\n"
+        b"        try:\n"
+        b'            observed = call(item, "org.freedesktop.Secret.Item", "GetSecret", "(o)", (session,))[0]\n'
+        b"        finally:\n"
+        b'            if call(item, "org.freedesktop.Secret.Item", "Delete", "()", ())[0] != "/":\n'
+        b"                return False\n"
+        b"        return bytes(observed[2]) == secret\n"
+        b"    finally:\n"
+        b'        call(session, "org.freedesktop.Secret.Session", "Close", "()", ())\n'
+        b"\n"
+        b"\n"
+        b"def main():\n"
+        b"    if subprocess.check_output(\n"
+        b'        ["/usr/bin/xdg-mime", "query", "default", "x-scheme-handler/claude"],\n'
+        b"        timeout=2\n"
+        b'    ).strip() != b"cch-desktop.desktop":\n'
+        b"        return\n"
+        b'    runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "cch-desktop"\n'
+        b'    token = (runtime / "session-token").read_text().strip()\n'
+        b'    lock = (runtime / "probe.lock").open("a")\n'
+        b"    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        b'    address = f"unix:path={runtime.parent}/bus"\n'
+        b'    if os.environ["DBUS_SESSION_BUS_ADDRESS"] != address:\n'
+        b"        return\n"
+        b"    for _ in range(40):\n"
+        b'        if (runtime / "ready").is_file() and (runtime / "ime.sock").is_socket():\n'
+        b"            break\n"
+        b"        time.sleep(0.1)\n"
+        b"    else:\n"
+        b"        return\n"
+        b"    connection = Gio.DBusConnection.new_for_address_sync(\n"
+        b"        address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |\n"
+        b"        Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)\n"
+        b'    if not Path("/usr/bin/gnome-keyring-daemon").is_file():\n'
+        b"        return\n"
+        b'    subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], timeout=2, check=True)\n'
+        b'    subprocess.run(["/usr/bin/systemctl", "--user", "start", "gnome-keyring-daemon.service"],\n'
+        b"                   timeout=3, check=True)\n"
+        b"    with socket.socket(socket.AF_UNIX) as ibus_socket:\n"
+        b'        ibus_socket.connect(str(runtime / "ibus.sock"))\n'
+        b'        raw = ibus_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))\n'
+        b'        ibus, uid, _ = struct.unpack("3i", raw)\n'
+        b"        if uid != os.getuid():\n"
+        b"            return\n"
+        b"\n"
+        b"    def owner(name):\n"
+        b"        return connection.call_sync(\n"
+        b'            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",\n'
+        b'            "GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)), None,\n'
+        b"            Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]\n"
+        b"\n"
+        b'    for name in ("org.freedesktop.portal.Desktop", "org.freedesktop.impl.portal.desktop.gtk"):\n'
+        b"        connection.call_sync(\n"
+        b'            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",\n'
+        b'            "StartServiceByName", GLib.Variant("(su)", (name, 0)), None,\n'
+        b"            Gio.DBusCallFlags.NONE, 1600, None)\n"
+        b"    try:\n"
+        b"        ready = keyring(connection)\n"
+        b"    except (GLib.Error, OSError, subprocess.SubprocessError):\n"
+        b"        ready = False\n"
+        b"    record = {\n"
+        b'        "token": token,\n'
+        b'        "keyring": ready,\n'
+        b'        "portal": owner("org.freedesktop.portal.Desktop"),\n'
+        b'        "gtk": owner("org.freedesktop.impl.portal.desktop.gtk"),\n'
+        b'        "secret": owner(BUS) if ready else 0,\n'
+        b'        "dbus": owner("org.freedesktop.DBus"),\n'
+        b'        "ibus": ibus,\n'
+        b"    }\n"
+        b'    fd, name = tempfile.mkstemp(dir=runtime, prefix=".session.")\n'
+        b"    try:\n"
+        b'        with os.fdopen(fd, "w") as file:\n'
+        b"            json.dump(record, file)\n"
+        b'        if (runtime / "session-token").read_text().strip() == token:\n'
+        b'            os.replace(name, runtime / "session.json")\n'
+        b"    finally:\n"
+        b"        Path(name).unlink(missing_ok=True)\n"
+        b"\n"
+        b"\n"
+        b'if __name__ == "__main__":\n'
+        b"    main()\n"
+    ),
+}
+
 CLAUDE_USER = SimpleNamespace(pw_uid=1000, pw_gid=1000)
 
 
@@ -231,7 +411,15 @@ class UpgradeTests(unittest.TestCase):
         legacy = upgrade["LEGACY"]
         self.assertEqual(
             set(legacy),
-            {"cch-chromium", "cch-guestd.service", "openbox-rc.xml", "openbox-autostart", "bash_profile", "xinitrc"},
+            {
+                "cch-chromium",
+                "cch-desktop-session-probe",
+                "cch-guestd.service",
+                "openbox-rc.xml",
+                "openbox-autostart",
+                "bash_profile",
+                "xinitrc",
+            },
         )
         for name, hashes in legacy.items():
             self.assertIsInstance(hashes, (tuple, frozenset), name)
@@ -261,6 +449,61 @@ class UpgradeTests(unittest.TestCase):
         )
         self.assertNotIn(hashlib.sha256(UNRELEASED_GUESTD_REQUIRES).hexdigest(), legacy["cch-guestd.service"])
         self.assertNotIn(hashlib.sha256(LAYOUT12_GUESTD).hexdigest(), legacy["cch-guestd.service"])
+        # v0.1.21-v0.1.35 stock hashes must stay registered alongside v0.1.9-v0.1.20 legacy hashes.
+        self.assertEqual(
+            hashlib.sha256(LEGACY_V0121_FILES["/usr/local/bin/cch-chromium"]).hexdigest(),
+            "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
+        )
+        self.assertEqual(
+            hashlib.sha256(LEGACY_V0121_FILES["/home/claude/.config/openbox/rc.xml"]).hexdigest(),
+            "01b499ba32efe861a85b64be6471bee8960a5d1ccc4dd9b96746126d5f7ed1a8",
+        )
+        self.assertEqual(
+            hashlib.sha256(LEGACY_V0121_FILES["/usr/local/bin/cch-desktop-session-probe"]).hexdigest(),
+            "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
+        )
+        self.assertIn(
+            "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
+            legacy["cch-chromium"],
+        )
+        self.assertIn(
+            "01b499ba32efe861a85b64be6471bee8960a5d1ccc4dd9b96746126d5f7ed1a8",
+            legacy["openbox-rc.xml"],
+        )
+        self.assertIn(
+            "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
+            legacy["cch-desktop-session-probe"],
+        )
+
+    def test_v0121_historical_stock_files_pass_pending_paths_and_reject_user_edits(self):
+        pending_paths = upgrade["pending_paths"]
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root).resolve()
+            files, directories, links = remap_managed_state(base)
+            populate_rootfs(base, files, directories, links, generation="v0.1.21")
+            for rel, historical_bytes in LEGACY_V0121_FILES.items():
+                target = base / Path(rel).relative_to("/")
+                target.write_bytes(historical_bytes)
+                target.chmod(files[target][1])
+            with patch.dict(pending_paths.__globals__, DIRECTORIES=directories, LINKS=links), \
+                    patch.object(Path, "lstat", emulated_lstat(base)):
+                result = pending_paths(files)
+            expected = [
+                base / "usr/local/bin/cch-chromium",
+                base / "usr/local/bin/cch-desktop-session-probe",
+                base / "home/claude/.config/openbox/rc.xml",
+            ]
+            self.assertEqual(result, expected)
+
+            # A user-edited session probe must still fail closed with exit 78.
+            probe_path = base / "usr/local/bin/cch-desktop-session-probe"
+            probe_path.write_bytes(LEGACY_V0121_FILES["/usr/local/bin/cch-desktop-session-probe"] + b"# custom\n")
+            with patch.dict(pending_paths.__globals__, DIRECTORIES=directories, LINKS=links), \
+                    patch.object(Path, "lstat", emulated_lstat(base)):
+                with self.assertRaises(ValueError):
+                    pending_paths(files)
+            verified, _steps = run_update_through_paths(base, files, directories, links)
+            self.assertFalse(verified)
 
     def test_three_generation_rootfs_pass_pending_paths(self):
         pending_paths = upgrade["pending_paths"]

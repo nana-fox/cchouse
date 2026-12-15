@@ -20,7 +20,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
         },
     },
     path::Path,
@@ -41,6 +41,8 @@ const DIR_OPEN_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 #[cfg(target_os = "linux")]
 const OPENBOX_RECONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const SYSTEMD_USER_RELOAD_TIMEOUT: Duration = Duration::from_secs(2);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -54,6 +56,7 @@ pub(crate) enum Ownership {
 pub(crate) enum PostRefresh {
     None,
     OpenboxReconfigure,
+    SystemdUserReload,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +104,7 @@ pub(crate) struct RefreshSummary {
     pub(crate) missing: usize,
     pub(crate) errors: usize,
     pub(crate) openbox_reconfigure: bool,
+    pub(crate) systemd_user_reload: bool,
 }
 
 const CCH_CHROMIUM_BYTES: &[u8] = include_bytes!("../../../../guest-image/files/cch-chromium");
@@ -124,7 +128,9 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         mode: 0o755,
         target_bytes: CCH_CHROMIUM_BYTES,
         known_stock_sha256: &[
+            "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
             "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
+            "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -135,6 +141,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         target_bytes: CCH_DESKTOP_SESSION_PROBE_BYTES,
         known_stock_sha256: &[
             "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
+            "871064f1746b11a71506d249d07ba79dafd913f5432941e91e6c80cca8a2cced",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -146,7 +153,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         known_stock_sha256: &[
             "5694aa15a021026a63e9ca52fb851c9875d08b555a1313d63b7c592f549a1af6",
         ],
-        post_refresh: PostRefresh::None,
+        post_refresh: PostRefresh::SystemdUserReload,
     },
     ManagedFile {
         rel_path: "etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
@@ -154,7 +161,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         mode: 0o644,
         target_bytes: CCH_SESSION_SLICE_CONF_BYTES,
         known_stock_sha256: SESSION_SLICE_STOCK_SHA256,
-        post_refresh: PostRefresh::None,
+        post_refresh: PostRefresh::SystemdUserReload,
     },
     ManagedFile {
         rel_path: "etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
@@ -162,7 +169,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         mode: 0o644,
         target_bytes: CCH_SESSION_SLICE_CONF_BYTES,
         known_stock_sha256: SESSION_SLICE_STOCK_SHA256,
-        post_refresh: PostRefresh::None,
+        post_refresh: PostRefresh::SystemdUserReload,
     },
     ManagedFile {
         rel_path: "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
@@ -170,7 +177,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         mode: 0o644,
         target_bytes: CCH_SESSION_SLICE_CONF_BYTES,
         known_stock_sha256: SESSION_SLICE_STOCK_SHA256,
-        post_refresh: PostRefresh::None,
+        post_refresh: PostRefresh::SystemdUserReload,
     },
     ManagedFile {
         rel_path: "etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
@@ -178,7 +185,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         mode: 0o644,
         target_bytes: CCH_SESSION_SLICE_CONF_BYTES,
         known_stock_sha256: SESSION_SLICE_STOCK_SHA256,
-        post_refresh: PostRefresh::None,
+        post_refresh: PostRefresh::SystemdUserReload,
     },
     ManagedFile {
         rel_path: "etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
@@ -186,7 +193,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         mode: 0o644,
         target_bytes: CCH_SESSION_SLICE_CONF_BYTES,
         known_stock_sha256: SESSION_SLICE_STOCK_SHA256,
-        post_refresh: PostRefresh::None,
+        post_refresh: PostRefresh::SystemdUserReload,
     },
     ManagedFile {
         rel_path: ".config/openbox/rc.xml",
@@ -194,7 +201,9 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         mode: 0o644,
         target_bytes: OPENBOX_RC_XML_BYTES,
         known_stock_sha256: &[
+            "c79cb7ffb1dd586990647a89e153e0c5530aada7e869fcbf5fc10a1bd4b34bdc",
             "01b499ba32efe861a85b64be6471bee8960a5d1ccc4dd9b96746126d5f7ed1a8",
+            "730b648ffdba21b56993a18e59c634b74b09a22f4ecdb12e8e35dc614e2e3a8d",
         ],
         post_refresh: PostRefresh::OpenboxReconfigure,
     },
@@ -243,6 +252,12 @@ pub(super) fn refresh_stock_files(user: &Arc<GuestUser>) {
             reconfigure_openbox(user).await;
         });
     }
+    if summary.systemd_user_reload {
+        let user = Arc::clone(user);
+        tokio::spawn(async move {
+            reload_systemd_user(user).await;
+        });
+    }
 }
 
 /// Runs all managed entries under `fs_root`, isolating errors per entry so a failing entry never
@@ -279,8 +294,10 @@ where
             Ok(RefreshOutcome::Refreshed) => {
                 summary.refreshed += 1;
                 eprintln!("cch-guestd: refreshed stock file {}", entry.display_path());
-                if entry.post_refresh == PostRefresh::OpenboxReconfigure {
-                    summary.openbox_reconfigure = true;
+                match entry.post_refresh {
+                    PostRefresh::None => {}
+                    PostRefresh::OpenboxReconfigure => summary.openbox_reconfigure = true,
+                    PostRefresh::SystemdUserReload => summary.systemd_user_reload = true,
                 }
             }
             Ok(RefreshOutcome::UserModified) => {
@@ -777,6 +794,47 @@ async fn reconfigure_openbox(user: Arc<GuestUser>) {
     }
 }
 
+/// Returns true when `<run_user_root>/<expected_uid>/bus` is a Unix socket owned by `expected_uid`.
+pub(crate) fn is_user_bus_ready_in(run_user_root: &Path, expected_uid: u32) -> bool {
+    let bus_path = run_user_root.join(expected_uid.to_string()).join("bus");
+    let Ok(meta) = fs::symlink_metadata(&bus_path) else {
+        return false;
+    };
+    meta.file_type().is_socket() && meta.uid() == expected_uid
+}
+
+#[cfg(target_os = "linux")]
+async fn reload_systemd_user(user: Arc<GuestUser>) {
+    if !is_user_bus_ready_in(Path::new("/run/user"), user.uid()) {
+        return;
+    }
+    let runtime_dir = format!("/run/user/{}", user.uid());
+    let bus = format!("unix:path={runtime_dir}/bus");
+    match user.command("/usr/bin/systemctl", Spawn::default()) {
+        Ok(mut cmd) => {
+            cmd.env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+                .args(["--user", "daemon-reload"]);
+            match bounded_output(cmd, 1024, SYSTEMD_USER_RELOAD_TIMEOUT).await {
+                Ok((status, _)) if status.success() => {}
+                Ok((status, _)) => {
+                    eprintln!(
+                        "cch-guestd: warning: systemctl --user daemon-reload exited with {status}"
+                    );
+                }
+                Err(error) => {
+                    eprintln!("cch-guestd: warning: systemctl --user daemon-reload failed: {error}");
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "cch-guestd: warning: could not prepare systemctl --user daemon-reload: {error}"
+            );
+        }
+    }
+}
+
 /// Pure-Rust FIPS 180-4 SHA-256 returning a lowercase 64-character hex digest.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const INIT: [u32; 8] = [
@@ -987,6 +1045,39 @@ mod tests {
         );
     }
 
+    const MANAGED_SOURCES: &[(&str, &str)] = &[
+        ("usr/local/bin/cch-chromium", "cch-chromium"),
+        (
+            "usr/local/bin/cch-desktop-session-probe",
+            "cch-desktop-session-probe",
+        ),
+        (
+            "etc/systemd/user/app.slice.d/90-cch-desktop.conf",
+            "cch-desktop-memory.conf",
+        ),
+        (
+            "etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (".config/openbox/rc.xml", "openbox-rc.xml"),
+    ];
+
     #[test]
     fn managed_manifest_matches_repo_guest_image_files_byte_for_byte() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -995,42 +1086,10 @@ mod tests {
             .parent()
             .unwrap();
         let files_dir = repo_root.join("guest-image/files");
-        let expected_sources: &[(&str, &str)] = &[
-            ("usr/local/bin/cch-chromium", "cch-chromium"),
-            (
-                "usr/local/bin/cch-desktop-session-probe",
-                "cch-desktop-session-probe",
-            ),
-            (
-                "etc/systemd/user/app.slice.d/90-cch-desktop.conf",
-                "cch-desktop-memory.conf",
-            ),
-            (
-                "etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (".config/openbox/rc.xml", "openbox-rc.xml"),
-        ];
 
-        assert_eq!(MANAGED_FILES.len(), expected_sources.len());
+        assert_eq!(MANAGED_FILES.len(), MANAGED_SOURCES.len());
         let mut seen = BTreeSet::new();
-        for (entry, (rel_path, source_name)) in MANAGED_FILES.iter().zip(expected_sources) {
+        for (entry, (rel_path, source_name)) in MANAGED_FILES.iter().zip(MANAGED_SOURCES) {
             assert_eq!(entry.rel_path, *rel_path);
             assert!(seen.insert((entry.ownership as u8, entry.rel_path)));
             assert_eq!(entry.mode & !0o0777, 0);
@@ -1538,9 +1597,201 @@ mod tests {
         assert_eq!(summary.missing, 0);
         assert_eq!(summary.errors, 0);
         assert!(!summary.openbox_reconfigure);
+        assert!(!summary.systemd_user_reload);
 
         for (path, ino) in before_inodes {
             assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), ino);
         }
+    }
+
+    #[test]
+    fn systemd_user_dropin_refresh_sets_systemd_user_reload_flag() {
+        let root = TempRoot::new("systemd-reload");
+        let ids = current_ids();
+        let old_conf = b"[Service]\nSlice=old.slice\n";
+        let new_conf = b"[Service]\nSlice=session.slice\n";
+        let old_hash = Box::leak(sha256_hex(old_conf).into_boxed_str());
+        let known: &'static [&'static str] = Box::leak(vec![&*old_hash].into_boxed_slice());
+
+        let dropin_rel = "etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf";
+        let target = root.write_file(dropin_rel, old_conf, 0o644);
+        let entry = ManagedFile {
+            rel_path: dropin_rel,
+            ownership: Ownership::Root,
+            mode: 0o644,
+            target_bytes: new_conf,
+            known_stock_sha256: known,
+            post_refresh: PostRefresh::SystemdUserReload,
+        };
+
+        let summary = refresh_all_with(
+            &root.0,
+            Path::new("home/claude"),
+            &[entry],
+            ids,
+            |_, _, work| work(),
+        );
+        assert_eq!(summary.refreshed, 1);
+        assert_eq!(summary.errors, 0);
+        assert!(summary.systemd_user_reload);
+        assert!(!summary.openbox_reconfigure);
+        assert_eq!(fs::read(&target).unwrap(), new_conf);
+
+        // Second pass is up-to-date and does not request another reload.
+        let second = refresh_all_with(
+            &root.0,
+            Path::new("home/claude"),
+            &[entry],
+            ids,
+            |_, _, work| work(),
+        );
+        assert_eq!(second.up_to_date, 1);
+        assert!(!second.systemd_user_reload);
+
+        // Every /etc/systemd/user/** entry in MANAGED_FILES must trigger SystemdUserReload.
+        for managed in MANAGED_FILES {
+            if managed.rel_path.starts_with("etc/systemd/user/") {
+                assert_eq!(
+                    managed.post_refresh,
+                    PostRefresh::SystemdUserReload,
+                    "systemd user drop-in {} must request SystemdUserReload",
+                    managed.rel_path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detects_user_bus_socket_owned_by_guest_uid() {
+        use std::os::unix::net::UnixListener;
+
+        let run_root = TempRoot::new("run-user");
+        let ids = current_ids();
+        let uid_dir = run_root.mkdir(&ids.user_uid.to_string(), 0o700);
+        assert!(!is_user_bus_ready_in(&run_root.0, ids.user_uid));
+
+        // Regular file named `bus` must not be accepted as a D-Bus socket.
+        let bus_path = uid_dir.join("bus");
+        fs::write(&bus_path, b"not-a-socket").unwrap();
+        assert!(!is_user_bus_ready_in(&run_root.0, ids.user_uid));
+        fs::remove_file(&bus_path).unwrap();
+
+        // Bound Unix socket owned by current UID must be accepted.
+        let _listener = UnixListener::bind(&bus_path).unwrap();
+        assert!(is_user_bus_ready_in(&run_root.0, ids.user_uid));
+        assert!(!is_user_bus_ready_in(
+            &run_root.0,
+            ids.user_uid.saturating_add(1)
+        ));
+    }
+
+    #[test]
+    fn known_stock_hashes_stay_in_sync_with_cch_upgrade_legacy_table() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let upgrade_src = fs::read_to_string(repo_root.join("guest-image/cchbin/cch-upgrade"))
+            .expect("read guest-image/cchbin/cch-upgrade");
+
+        // Extract `LEGACY = { ... }` entries without requiring a Python subprocess.
+        let start = upgrade_src
+            .find("LEGACY = {")
+            .expect("LEGACY table missing from cch-upgrade");
+        let rest = &upgrade_src[start..];
+        let mut depth = 0usize;
+        let mut end = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &rest[..end.expect("unterminated LEGACY dict in cch-upgrade")];
+
+        let mut legacy_map: std::collections::BTreeMap<String, BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        let mut current_key: Option<String> = None;
+        for line in body.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((lhs, rhs)) = trimmed.split_once(':') {
+                let key = lhs.trim().trim_matches('"').to_owned();
+                let set = legacy_map.entry(key.clone()).or_default();
+                for token in rhs.split('"') {
+                    if token.len() == 64 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                        set.insert(token.to_owned());
+                    }
+                }
+                current_key = if rhs.contains(')') { None } else { Some(key) };
+            } else if let Some(ref key) = current_key {
+                let set = legacy_map.entry(key.clone()).or_default();
+                for token in trimmed.split('"') {
+                    if token.len() == 64 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                        set.insert(token.to_owned());
+                    }
+                }
+                if trimmed.contains(')') {
+                    current_key = None;
+                }
+            }
+        }
+
+        // Cross-check EVERY MANAGED_FILES entry that also appears in cch-upgrade managed_files:
+        // any file with historical (non-current) stock hashes in refresh.rs OR an entry in
+        // cch-upgrade LEGACY must match bidirectionally with exact hash equality.
+        assert_eq!(MANAGED_FILES.len(), MANAGED_SOURCES.len());
+        let mut checked_legacy = 0usize;
+        for (entry, (rel_path, source_name)) in MANAGED_FILES.iter().zip(MANAGED_SOURCES) {
+            assert_eq!(entry.rel_path, *rel_path);
+            assert!(
+                upgrade_src.contains(source_name),
+                "managed source {source_name} expected in cch-upgrade"
+            );
+
+            // Deduplication check on known_stock_sha256.
+            let known_set: BTreeSet<String> =
+                entry.known_stock_sha256.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                known_set.len(),
+                entry.known_stock_sha256.len(),
+                "duplicate hash in known_stock_sha256 for {rel_path}"
+            );
+
+            let current_hash = sha256_hex(entry.target_bytes);
+            let historical_hashes: BTreeSet<String> = known_set
+                .iter()
+                .filter(|hash| *hash != &current_hash)
+                .cloned()
+                .collect();
+            let legacy_hashes = legacy_map.get(*source_name);
+
+            if !historical_hashes.is_empty() || legacy_hashes.is_some() {
+                checked_legacy += 1;
+                let legacy_hashes = legacy_hashes.unwrap_or_else(|| {
+                    panic!(
+                        "refresh.rs has historical stock hashes for {source_name} ({historical_hashes:?}) missing from cch-upgrade LEGACY"
+                    )
+                });
+                assert_eq!(
+                    legacy_hashes, &historical_hashes,
+                    "cch-upgrade LEGACY and refresh.rs historical hashes diverged for {source_name}"
+                );
+            }
+        }
+        assert!(
+            checked_legacy >= 3,
+            "expected at least cch-chromium, cch-desktop-session-probe, and openbox-rc.xml in LEGACY cross-check"
+        );
     }
 }

@@ -27,7 +27,10 @@ use super::{
     x11::{Clipboard, Owner},
 };
 use crate::{
-    chromium_meta::{CHROMIUM_FALLBACK_ARGS, is_chromium_exe},
+    chromium_meta::{
+        CHROMIUM_APIKEYS_PATH, CHROMIUM_BINARY, CHROMIUM_DESKTOP_ID, CHROMIUM_FALLBACK_ARGS,
+        CHROMIUM_WRAPPER_PATH, is_chromium_exe, load_chromium_apikeys,
+    },
     protocol::{MAX_CLIPBOARD, MAX_LINE, MAX_PASTE, line, validate_url},
 };
 
@@ -546,7 +549,13 @@ where
 }
 
 fn build_chromium_fallback_command(user: &GuestUser, url: &str) -> io::Result<Command> {
-    let mut browser = user.command("/usr/bin/chromium", Spawn::default())?;
+    let mut browser = user.command(CHROMIUM_BINARY, Spawn::default())?;
+    browser
+        .env("CHROME_DESKTOP", CHROMIUM_DESKTOP_ID)
+        .env("CHROME_WRAPPER", CHROMIUM_WRAPPER_PATH);
+    for (key, value) in load_chromium_apikeys(Path::new(CHROMIUM_APIKEYS_PATH)) {
+        browser.env(key, value);
+    }
     browser.args(CHROMIUM_FALLBACK_ARGS).arg(url);
     Ok(browser)
 }
@@ -1192,15 +1201,30 @@ mod tests {
         let url = "https://example.com/fallback";
         let command = build_chromium_fallback_command(&user, url).unwrap();
         let std_cmd = command.as_std();
-        assert_eq!(std_cmd.get_program(), "/usr/bin/chromium");
+        assert_eq!(std_cmd.get_program(), CHROMIUM_BINARY);
+        let envs: Vec<(&str, Option<&str>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|val| val.to_str())))
+            .collect();
+        assert!(envs.contains(&("CHROME_DESKTOP", Some(CHROMIUM_DESKTOP_ID))));
+        assert!(envs.contains(&("CHROME_WRAPPER", Some(CHROMIUM_WRAPPER_PATH))));
         let args: Vec<&str> = std_cmd
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect();
         assert!(args.contains(&"--password-store=basic"));
         assert!(args.contains(&"--no-first-run"));
-        assert!(args.contains(&"--disable-background-networking"));
         assert!(args.contains(&"--disable-sync"));
+        assert!(!args.contains(&"--disable-dev-shm-usage"));
+        assert!(!args.contains(&"--disable-background-networking"));
+        assert!(!args.contains(&"--disable-component-update"));
+        assert!(!args.contains(&"--lang=zh-CN"));
+        assert!(!args.iter().any(|arg| {
+            arg.starts_with("--use-gl")
+                || arg.starts_with("--use-angle")
+                || *arg == "--enable-unsafe-swiftshader"
+                || *arg == "--disable-gpu-rasterization"
+        }));
         assert_eq!(args.last().copied(), Some(url));
     }
 
