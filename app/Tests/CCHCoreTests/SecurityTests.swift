@@ -168,6 +168,78 @@ final class XrayDiagnosticsTests: XCTestCase {
         XCTAssertEqual(XrayDiagnostics.category(of: "[Error] \(nasty)"), "其他错误")
     }
 
+    func testWarningPackagePathsAndMarkersAreClassifiedAccurately() throws {
+        // Real Xray 26.x deprecation warnings carry Go package path `common/errors:` and must stay 警告.
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Warning] common/errors: WebSocket transport is deprecated and will be removed in a future release"),
+            "警告"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Warning] app/proxyman/outbound: outbound tag is deprecated"),
+            "警告"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Warning] app/error: deprecated option"),
+            "警告"
+        )
+        // Routine Info lines mentioning package paths stay unclassified.
+        XCTAssertNil(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Info] common/errors: initialized")
+        )
+        XCTAssertNil(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Info] [99] transport/internet/tcp: dialing TCP to tcp:192.0.2.9:443")
+        )
+        // Warning lines carrying a known failure cause still map to that failure cause.
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Warning] common/errors: dial tcp 192.0.2.1:443: connection refused"),
+            "连接上游失败"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Warning] common/errors: tls handshake rejected"),
+            "TLS/REALITY 握手失败"
+        )
+        // Genuine errors, dial failures, panics, and fatals are still classified as failures.
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Error] common/errors: unknown thing"),
+            "其他错误"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "failed to dial tcp 192.0.2.1:443"),
+            "连接上游失败"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "panic: runtime error: invalid memory address"),
+            "其他错误"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "fatal error: all goroutines are asleep"),
+            "其他错误"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Warning] common/errors: panic: unexpected nil"),
+            "其他错误"
+        )
+        XCTAssertEqual(
+            XrayDiagnostics.category(of: "2026/12/14 14:21:05.123456 [Info] common/errors: unexpected error: broken stream"),
+            "其他错误"
+        )
+
+        // Harmless deprecation warnings must not pollute XrayDiagnosticLog.failures.
+        let url = dir.appendingPathComponent("warn-only.log")
+        let log = try XrayDiagnosticLog(url: url)
+        log.feed(Data("""
+        Xray 26.11.9 started
+        2026/12/14 14:21:05.123456 [Warning] common/errors: WebSocket transport is deprecated
+        2026/12/14 14:21:05.123457 [Info] transport/internet/tcp: dialing TCP to tcp:192.0.2.7:443
+        """.utf8))
+        log.finish(status: 0)
+        XCTAssertEqual(log.failures, [])
+        let logged = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(logged.contains("WebSocket"))
+        XCTAssertFalse(logged.contains("common/errors"))
+        XCTAssertTrue(logged.contains("xray: 警告"))
+    }
+
     /// Raw Xray text never reaches disk: zero bytes of any spelling, and every line is a fixed label.
     func testLogContainsOnlyLabelsEvenWithEscapedSecrets() throws {
         let url = dir.appendingPathComponent("xray.log")

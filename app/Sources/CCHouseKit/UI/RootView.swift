@@ -471,27 +471,68 @@ struct DisconnectBanner: View {
             if restartRequired {
                 Text(Self.restartMessage)
                     .foregroundStyle(Palette.dangerStrong)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             } else {
-                (Text(Self.title).bold().foregroundColor(Palette.dangerStrong)
-                 + Text(rt.reconnecting ? " · 重试中（\(max(rt.retryCount, 1))）" : ""))
+                let detail = Self.detailText(reconnecting: rt.reconnecting,
+                                             retryCount: rt.retryCount,
+                                             lastError: rt.lastError)
+                (Text(Self.title).bold().foregroundStyle(Palette.dangerStrong)
+                 + Text(detail).foregroundStyle(Palette.dangerText))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .help(rt.lastError ?? "")
             }
-            Spacer()
+            Spacer(minLength: 0)
             if restartRequired {
                 let refusal = rt.powerControl.restartRefusal
                 Button("重启") { model.restart(rt) }.buttonStyle(.cc)
+                    .fixedSize()
                     .disabled(refusal != nil)
                     .help(refusal ?? "重启账号")
             } else {
                 HStack(spacing: 7) {
-                    Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
-                    Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
+                    Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc).fixedSize()
+                    Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary).fixedSize()
                 }
+                .fixedSize()
             }
         }
         .font(.cc(.footnote))
         .foregroundStyle(Palette.dangerText)
         .workspaceBanner(background: Palette.dangerBg, divider: Palette.dangerBorder)
+    }
+
+    /// Concise single-line failure reason extracted from `lastError`, or `nil` when empty.
+    /// Deduplicates redundant phrases already stated by the banner title.
+    static func inlineReason(from lastError: String?) -> String? {
+        guard let lastError else { return nil }
+        let pausedMarker = "，" + AccountPhase.pausedDisconnected.label
+        for line in lastError.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed == AccountRuntime.gatewayProbeFailure {
+                return "代理连接超时或无响应"
+            }
+            if let range = trimmed.range(of: pausedMarker) {
+                let prefix = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                return prefix.isEmpty ? nil : prefix
+            }
+            return trimmed
+        }
+        return nil
+    }
+
+    /// Trailing status suffix appended after `title` (retrying count and/or concise failure reason).
+    static func detailText(reconnecting: Bool, retryCount: Int, lastError: String?) -> String {
+        var parts: [String] = []
+        if reconnecting {
+            parts.append("重试中（\(max(retryCount, 1))）")
+        }
+        if let reason = inlineReason(from: lastError) {
+            parts.append(reason)
+        }
+        return parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
     }
 
     /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).

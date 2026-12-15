@@ -18,7 +18,7 @@ public enum XrayDiagnostics {
           "failed to dial", "failed to open connection", "connection reset", "eof"], "连接上游失败"),
         (["dns", "lookup"], "域名解析失败"),
     ]
-    static let errorMarkers = ["[error]", "error", "failed", "panic", "fatal"]
+    static let errorMarkers = ["error", "failed", "panic", "fatal"]
 
     /// Every label this type can ever write (tests assert the log contains nothing else).
     public static var allLabels: Set<String> { Set(causes.map(\.label)).union(["其他错误", "警告", "已启动", "已退出"]) }
@@ -29,10 +29,34 @@ public enum XrayDiagnostics {
     public static func category(of line: String) -> String? {
         let l = line.lowercased()
         let cause = causes.first { $0.needles.contains(where: l.contains) }?.label
-        if errorMarkers.contains(where: l.contains) { return cause ?? "其他错误" }
+        if hasErrorMarker(in: l) { return cause ?? "其他错误" }
         if l.contains(" started") { return "已启动" }
         if l.contains("[warning]") { return cause ?? "警告" }
         return nil
+    }
+
+    /// True when `l` contains an explicit `[error]` tag or a standalone error/failure/panic/fatal
+    /// token (excluding package paths like `common/errors:` or compound identifiers).
+    private static func hasErrorMarker(in l: String) -> Bool {
+        if l.contains("[error]") { return true }
+        return errorMarkers.contains { containsStandaloneToken($0, in: l) }
+    }
+
+    private static func containsStandaloneToken(_ token: String, in text: String) -> Bool {
+        var searchStart = text.startIndex
+        while let range = text.range(of: token, range: searchStart..<text.endIndex) {
+            let beforeOK = range.lowerBound == text.startIndex
+                || !isTokenOrPathCharacter(text[text.index(before: range.lowerBound)])
+            let afterOK = range.upperBound == text.endIndex
+                || !isTokenOrPathCharacter(text[range.upperBound])
+            if beforeOK && afterOK { return true }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func isTokenOrPathCharacter(_ c: Character) -> Bool {
+        c.isLetter || c.isNumber || c == "_" || c == "/"
     }
 }
 

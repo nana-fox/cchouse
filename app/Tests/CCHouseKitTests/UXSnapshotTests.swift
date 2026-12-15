@@ -2990,7 +2990,9 @@ final class UXSnapshotTests: XCTestCase {
         let runtime = try XCTUnwrap(model.selected)
         XCTAssertEqual(runtime.vmState, .stopped)
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
-        try shot("banner-disconnect", DisconnectBanner(rt: runtime).frame(width: 720), model: model)
+        let disconnected = AccountRuntime(config: fixed, store: model.store)
+        disconnected.lastError = AccountRuntime.gatewayProbeFailure
+        try shot("banner-disconnect", DisconnectBanner(rt: disconnected).frame(width: 720), model: model)
         let running = AccountRuntime(config: fixed, store: model.store)
         running.setVMStateForTesting(.running)
         XCTAssertEqual(running.vmState, .running)
