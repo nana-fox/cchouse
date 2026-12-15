@@ -76,6 +76,10 @@ final class AccountDesktopApps {
     private var knownActiveVersion: String?
     private var knownInstance: String?
     private var focusRequest: (id: String, current: @Sendable () -> Bool)?
+    private var cachedInspection: DesktopAppRegistration.Inspection?
+    #if DEBUG
+    var registrationInspectorForTesting: ((URL, URL, URL?) -> DesktopAppRegistration.Inspection)?
+    #endif
     /// The same runtime can outlive both the VM and the instance targeted by Exit.
     var onExitInvalidated: ((_ stillUnverified: Bool) -> Void)?
     var onFocus: ((DesktopGuest.Focus) -> Void)?
@@ -108,15 +112,15 @@ final class AccountDesktopApps {
 
     /// The persisted record is bound to the current disk, including while the VM is off.
     /// Losing the control socket does not prove that the previous instance stopped.
+    /// Uses a cached `DesktopAppRegistration.Inspection` refreshed on VM lifecycle transitions,
+    /// package writes, disk resets, and explicit refreshes so repeated renders / 0.5 s ticks stay off disk.
     var presentation: Presentation {
         var result = Presentation(knownActiveVersion: knownActiveVersion)
-        guard let runtime else { return result }
+        guard runtime != nil else { return result }
         result.hasControl = hasControl
         result.canExit = result.hasControl && knownInstance != nil
         result.legacy = legacy
-        switch DesktopAppRegistration.inspect(in: runtime.paths.accountDir(runtime.id),
-                                              disk: runtime.paths.disk(runtime.id),
-                                              root: runtime.paths.root) {
+        switch currentInspection() {
         case .absent:
             break
         case .matched(let record):
@@ -130,12 +134,55 @@ final class AccountDesktopApps {
         return result
     }
 
+    private func inspectRegistration(in directory: URL, disk: URL, root: URL) -> DesktopAppRegistration.Inspection {
+        #if DEBUG
+        if let override = registrationInspectorForTesting {
+            return override(directory, disk, root)
+        }
+        #endif
+        return DesktopAppRegistration.inspect(in: directory, disk: disk, root: root)
+    }
+
+    private func currentInspection() -> DesktopAppRegistration.Inspection {
+        if let cachedInspection { return cachedInspection }
+        guard let runtime else { return .absent }
+        let inspected = inspectRegistration(in: runtime.paths.accountDir(runtime.id),
+                                            disk: runtime.paths.disk(runtime.id),
+                                            root: runtime.paths.root)
+        cachedInspection = inspected
+        return inspected
+    }
+
+    func refreshRegistration(notify: Bool = true) {
+        guard let runtime else {
+            cachedInspection = nil
+            return
+        }
+        let previous = cachedInspection
+        let fresh = inspectRegistration(in: runtime.paths.accountDir(runtime.id),
+                                        disk: runtime.paths.disk(runtime.id),
+                                        root: runtime.paths.root)
+        cachedInspection = fresh
+        if notify, previous != fresh {
+            runtime.objectWillChange.send()
+        }
+    }
+
+    private func recordWrittenRegistration(_ record: DesktopAppRegistration) {
+        let previous = cachedInspection
+        cachedInspection = .matched(record)
+        if previous != cachedInspection {
+            runtime?.objectWillChange.send()
+        }
+    }
+
     func beginVM(_ vm: UUID, disk: DesktopDiskIdentity?, registration: DesktopAppRegistration?,
                  share: DesktopArtifactStore.ShareRoot?, metadata: DesktopAppMetadataShare?,
                  cpus: Int = VMResourcePlan.desktopCPUs, memoryMiB: UInt64) {
         disconnected()
         binding = Binding(vm: vm, disk: disk, registration: registration, share: share,
                           metadata: metadata, cpus: cpus, memoryMiB: memoryMiB)
+        refreshRegistration(notify: true)
         publish()
     }
 
@@ -155,6 +202,7 @@ final class AccountDesktopApps {
         revocationTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
+        refreshRegistration(notify: true)
         disconnected()
     }
 
@@ -882,6 +930,7 @@ final class AccountDesktopApps {
                     var record = try registration(allowHistorical: true)
                     record.apps = []
                     try record.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
+                    recordWrittenRegistration(record)
                 case .incomplete, .unknown: throw DesktopAppError.packageFailed
                 }
             }
@@ -938,6 +987,7 @@ final class AccountDesktopApps {
             fresh.neverAdmitted = false
             fresh.pending = .init(jobID: id, kind: kind)
             try fresh.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
+            recordWrittenRegistration(fresh)
             record = fresh
         } catch {
             // No package request has reached the writer yet.
@@ -1077,6 +1127,7 @@ final class AccountDesktopApps {
         if let apps { current.apps = apps }
         current.pending = nil
         try current.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
+        recordWrittenRegistration(current)
     }
 
     private func releasePackageLease(renew: Bool = true) async throws {

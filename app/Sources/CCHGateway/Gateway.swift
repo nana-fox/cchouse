@@ -1,6 +1,7 @@
 import CCHGatewayC
 import Darwin
 import Foundation
+import os
 
 /// Swift owner of one `CchGateway` handle (docs/contracts/gateway-ffi.md).
 ///
@@ -36,17 +37,26 @@ public final class Gateway: @unchecked Sendable {
         }
     }
 
+    private final class FlushLatch: @unchecked Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: false)
+        var failed: Bool { state.withLock { $0 } }
+        func markFailed() { state.withLock { $0 = true } }
+    }
+
     /// Boxed callback context; kept alive until `cch_gateway_stop` returns.
     private final class Context {
         let queue: DispatchQueue
         let handler: (State, UInt64) -> Void
         let onFlushFailure: (() -> Void)?
+        let flushLatch: FlushLatch
         private let lock = NSLock()
         private var _epoch: UInt64 = 0
-        init(queue: DispatchQueue, handler: @escaping (State, UInt64) -> Void, onFlushFailure: (() -> Void)?) {
+        init(queue: DispatchQueue, handler: @escaping (State, UInt64) -> Void, onFlushFailure: (() -> Void)?,
+             flushLatch: FlushLatch) {
             self.queue = queue
             self.handler = handler
             self.onFlushFailure = onFlushFailure
+            self.flushLatch = flushLatch
         }
         var epoch: UInt64 { lock.withLock { _epoch } }
         func advance() -> UInt64 { lock.withLock { _epoch &+= 1; return _epoch } }
@@ -55,7 +65,11 @@ public final class Gateway: @unchecked Sendable {
     public let guestFD: Int32
     private var handle: OpaquePointer?
     private let serial = DispatchQueue(label: "cchouse.gateway")
+    private let flushLatch = FlushLatch()
     private let context: Unmanaged<Context>
+
+    /// Non-blocking snapshot of whether this gateway handle has permanently failed a guest reset flush.
+    public var hasFlushFailed: Bool { flushLatch.failed }
 
     /// Creates the socketpair and starts the gateway (PAUSED_DISCONNECTED).
     public convenience init(callbackQueue: DispatchQueue = .main, onState: @escaping (State) -> Void) throws {
@@ -69,14 +83,19 @@ public final class Gateway: @unchecked Sendable {
         var fds: [Int32] = [-1, -1]
         let rc = fds.withUnsafeMutableBufferPointer { cch_gateway_socketpair($0.baseAddress) }
         guard rc == Int32(CCH_GATEWAY_OK) else { throw Failure(rc) }
-        let ctx = Unmanaged.passRetained(Context(queue: callbackQueue, handler: onStateEpoch, onFlushFailure: onFlushFailure))
+        let latch = self.flushLatch
+        let ctx = Unmanaged.passRetained(Context(queue: callbackQueue, handler: onStateEpoch,
+                                                 onFlushFailure: onFlushFailure, flushLatch: latch))
         var out: OpaquePointer?
         let callback: CchGatewayStateCallback = { state, raw in
             guard let raw else { return }
             let ctx = Unmanaged<Context>.fromOpaque(raw).takeUnretainedValue()
-            if state == Int32(CCH_GATEWAY_FLUSH_FAILED), let failed = ctx.onFlushFailure {
-                ctx.queue.async { failed() }
-                return
+            if state == Int32(CCH_GATEWAY_FLUSH_FAILED) {
+                ctx.flushLatch.markFailed()
+                if let failed = ctx.onFlushFailure {
+                    ctx.queue.async { failed() }
+                    return
+                }
             }
             let s = State(rawValue: state) ?? .pausedDisconnected
             let epoch = ctx.epoch // read on the Rust thread, at emission time
@@ -108,10 +127,12 @@ public final class Gateway: @unchecked Sendable {
         }
         return try serial.sync {
             guard let h = handle else { throw Failure.stopped }
+            guard !flushLatch.failed else { throw Failure.flushFailed }
             // Revoke under a throw-away epoch so the resulting PAUSED callback is never mistaken for
             // this arming's probe failure; set_proxy then starts from paused and emits nothing itself.
             _ = context.takeUnretainedValue().advance()
             let paused = cch_gateway_pause(h)
+            if paused == Int32(CCH_GATEWAY_FLUSH_FAILED) { flushLatch.markFailed() }
             guard paused == Int32(CCH_GATEWAY_OK) else { throw Failure(paused) }
             let epoch = context.takeUnretainedValue().advance()
             let rc: Int32
@@ -120,6 +141,7 @@ public final class Gateway: @unchecked Sendable {
             } else {
                 rc = cch_gateway_set_proxy(h, ipv4, port, nil, nil)
             }
+            if rc == Int32(CCH_GATEWAY_FLUSH_FAILED) { flushLatch.markFailed() }
             guard rc == Int32(CCH_GATEWAY_OK) else { throw Failure(rc) }
             return epoch
         }
@@ -132,6 +154,7 @@ public final class Gateway: @unchecked Sendable {
             guard let h = handle else { return nil }
             _ = context.takeUnretainedValue().advance()
             let rc = cch_gateway_pause(h)
+            if rc == Int32(CCH_GATEWAY_FLUSH_FAILED) { flushLatch.markFailed() }
             return rc == Int32(CCH_GATEWAY_OK) ? nil : Failure(rc)
         }
     }

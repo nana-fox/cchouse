@@ -371,12 +371,17 @@ final class AppModel: ObservableObject {
         let server = ControlServer(path: paths.controlSocket, model: self)
         do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
         clipboardTimer = mainTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.clipboardTick() }
-        // A VM that slept with the Mac resumes with a stale clock: re-sync every running guest on wake.
+        // A VM that slept with the Mac resumes with a stale clock and potentially dead/drifted proxy paths:
+        // retry guest clock sync and recheck running same-network fixed-node accounts on wake.
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                                          object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.runtimes.forEach { $0.syncGuestClock() } }
+            MainActor.assumeIsolated { self?.handleSystemWake() }
         }
         netWatcher.start()
+    }
+
+    func handleSystemWake() {
+        runtimes.forEach { $0.handleHostWake() }
     }
 
     #if DEBUG
