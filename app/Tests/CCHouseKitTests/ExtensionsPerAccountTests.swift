@@ -132,6 +132,71 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(paths.pluginArtifact(entry.sha256)).path))
     }
 
+    func testRemoveFromAccountWithoutKeyIsNoOpAndPreservesFileBytes() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let acct1 = try XCTUnwrap(AccountID("acct1"))
+        let (archive1, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let (archive2, _) = try makePluginArchive(id: Self.otherPluginID, in: paths)
+        _ = try await model.plugins.addLocal(archive1.path)
+        _ = try await model.plugins.addLocal(archive2.path)
+
+        let settingsFile = paths.accountPluginsFile(acct1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: settingsFile.path))
+
+        // 1. Missing plugins.json: remove(_:from:) must not create the file.
+        _ = try await model.plugins.remove(Self.pluginID, from: .init(accountFlag: acct1.rawValue))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: settingsFile.path),
+                       "remove(_:from:) without key must not create plugins.json")
+
+        // 2. Existing plugins.json with another key: remove(_:from:) of missing key must leave exact bytes untouched.
+        _ = try await model.plugins.enable(Self.otherPluginID, selection: .init(accountFlag: acct1.rawValue))
+        let bytesBefore = try Data(contentsOf: settingsFile)
+        _ = try await model.plugins.remove(Self.pluginID, from: .init(accountFlag: acct1.rawValue))
+        let bytesAfter = try Data(contentsOf: settingsFile)
+        XCTAssertEqual(bytesAfter, bytesBefore, "remove(_:from:) without key must preserve exact plugins.json bytes")
+        if case .available(let settings) = AccountPluginSettings.read(acct1, in: paths) {
+            XCTAssertNil(settings.plugins[Self.pluginID])
+            XCTAssertEqual(settings.plugins[Self.otherPluginID]?.enabled, true)
+        } else {
+            XCTFail("Expected readable settings")
+        }
+    }
+
+    func testRemoveFromAccountDeletesKeyEvenWhenHostRestoreFails() async throws {
+        let home = makeTempDir(prefix: "cch-home-restore-fail")
+        let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)], home: home)
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let acct1 = try XCTUnwrap(AccountID("acct1"))
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths, hostEligible: true)
+        let entry = try await model.plugins.addLocal(archive.path)
+
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: acct1.rawValue))
+        _ = try model.plugins.use(entry.id, selection: .init(accountFlag: acct1.rawValue))
+
+        // Tamper host Claude Code settings.json so automatic restore refuses to overwrite it.
+        let settingsURL = home.appendingPathComponent(".claude/settings.json")
+        let corruptHostBytes = Data("{".utf8)
+        try FileOps.writeAtomically(corruptHostBytes, to: settingsURL, mode: 0o600)
+
+        do {
+            _ = try await model.plugins.remove(entry.id, from: .init(accountFlag: acct1.rawValue))
+            XCTFail("Expected remove(_:from:) to surface host restore failure")
+        } catch {
+            XCTAssertEqual(PluginManager.errorCode(error), .writeFailed)
+            XCTAssertTrue(PluginManager.errorMessage(error).contains("扩展已停止，原设置未恢复"),
+                          "Unexpected error message: \(PluginManager.errorMessage(error))")
+        }
+
+        // The account key must already be deleted from plugins.json despite the host restore failure.
+        if case .available(let s1) = AccountPluginSettings.read(acct1, in: paths) {
+            XCTAssertNil(s1.plugins[entry.id], "remove(_:from:) must delete the account key even when host restore fails")
+        } else {
+            XCTFail("Expected readable settings for acct1")
+        }
+        XCTAssertEqual(try Data(contentsOf: settingsURL), corruptHostBytes)
+    }
+
     func testEnableDisallowedAccountThrowsAndWritesNoFile() async throws {
         let (model, paths, _) = try makeModel(accounts: [
             ("offline1", .offline, Self.diskA),
@@ -372,29 +437,63 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
         try await seedCachedDesktopApp(model: model, paths: paths, diskIDs: [Self.diskA])
 
-        // 1. Eligible (.firstInstall) account: handoff closes sheet, switches to overview, opens .desktopOpen dialog.
+        // 1. Eligible (.firstInstall) account: handoff queues post-dismiss callback, closes sheet,
+        // does NOT set dialog before dismiss finishes; invoking dismiss switches to overview and opens .desktopOpen.
         model.selectedID = fixed.id
         model.setTab(.terminal, byUser: false)
         XCTAssertTrue(model.presentGlobalSheet(.extensions))
         XCTAssertTrue(model.extensionsCatalog.applications.handoffFirstInstall(for: fixed))
         XCTAssertNil(model.sheet)
+        XCTAssertNil(model.dialog, "Must wait for sheet onDismiss before presenting .desktopOpen alert")
+        XCTAssertEqual(model.tab, .terminal, "Tab switch happens in onDismiss callback")
+        XCTAssertNotNil(model.pendingAfterSheetDismiss)
+
+        model.runPendingAfterSheetDismiss()
+        XCTAssertNil(model.pendingAfterSheetDismiss)
         XCTAssertEqual(model.tab, .overview)
         if case .desktopOpen(let prompt)? = model.dialog {
             XCTAssertEqual(prompt.runtime.id, fixed.id)
             XCTAssertEqual(prompt.kind, .firstInstall)
         } else {
-            XCTFail("Expected .desktopOpen dialog")
+            XCTFail("Expected .desktopOpen dialog after sheet onDismiss")
         }
 
-        // 2. Non-.firstInstall account (offline): handoff returns false and does NOT close sheet.
+        // 2. Non-.firstInstall account (offline): handoff returns false, keeps sheet open and queues no callback.
         model.dialog = nil
         model.selectedID = offline.id
         model.setTab(.browser, byUser: false)
         XCTAssertTrue(model.presentGlobalSheet(.extensions))
         XCTAssertFalse(model.extensionsCatalog.applications.handoffFirstInstall(for: offline))
         XCTAssertNotNil(model.sheet, "Non-.firstInstall account must not close the extensions sheet")
+        XCTAssertNil(model.pendingAfterSheetDismiss)
         XCTAssertEqual(model.tab, .browser)
         XCTAssertNil(model.dialog)
+
+        // 3. Stopped account with startRefusal (e.g. concurrent operation): must not close sheet or queue callback.
+        model.sheet = nil
+        model.selectedID = fixed.id
+        model.setTab(.terminal, byUser: false)
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        let busyPermit = try XCTUnwrap(fixed.beginOperation(.exportBackup))
+        XCTAssertNotNil(fixed.powerControl.startRefusal)
+        XCTAssertFalse(model.extensionsCatalog.applications.handoffFirstInstall(for: fixed))
+        XCTAssertNotNil(model.sheet, "Account with startRefusal must not close the extensions sheet")
+        XCTAssertNil(model.pendingAfterSheetDismiss)
+        XCTAssertNil(model.dialog)
+        fixed.finishOperation(busyPermit)
+
+        // 4. Missing valid DesktopArtifactStore.Selection (e.g. incompatible host version): must not close sheet.
+        model.desktopHostVersion = { "dev" }
+        XCTAssertNil(model.desktopFirstInstallTarget(for: fixed))
+        XCTAssertFalse(model.extensionsCatalog.applications.handoffFirstInstall(for: fixed))
+        XCTAssertNotNil(model.sheet, "Missing selection must not close the extensions sheet")
+        XCTAssertNil(model.pendingAfterSheetDismiss)
+        model.desktopHostVersion = { "0.1.36" }
+
+        // 5. No open extensions sheet: must return false and queue no callback.
+        model.sheet = nil
+        XCTAssertFalse(model.extensionsCatalog.applications.handoffFirstInstall(for: fixed))
+        XCTAssertNil(model.pendingAfterSheetDismiss)
     }
 
     func testDesktopDownloadAutoHandoffOnlyWhileSheetOpenAndTargetUnchanged() async throws {
@@ -458,14 +557,17 @@ final class ExtensionsPerAccountTests: XCTestCase {
         await model2.store.desktopCatalog.backgroundRefreshTask?.value
         model2.extensionsCatalog.applications.apply(index: accepted2, hostVersion: "0.1.36")
         model2.extensionsCatalog.applications.install(target: fixed2, sessionID: model2.extensionsCatalog.sheetSessionID)
-        try await waitUntil { model2.extensionsCatalog.applications.progress == nil && model2.dialog != nil }
-        XCTAssertNil(model2.sheet)
+        try await waitUntil { model2.extensionsCatalog.applications.progress == nil && model2.sheet == nil }
+        XCTAssertNil(model2.dialog, "Auto-handoff must defer .desktopOpen until sheet onDismiss")
+        XCTAssertNotNil(model2.pendingAfterSheetDismiss)
+        model2.runPendingAfterSheetDismiss()
+        XCTAssertNil(model2.pendingAfterSheetDismiss)
         XCTAssertEqual(model2.tab, .overview)
         if case .desktopOpen(let prompt)? = model2.dialog {
             XCTAssertEqual(prompt.runtime.id, fixed2.id)
             XCTAssertEqual(prompt.kind, .firstInstall)
         } else {
-            XCTFail("Expected .desktopOpen dialog after download finished while sheet open")
+            XCTFail("Expected .desktopOpen dialog after download finished and sheet dismissed")
         }
     }
 

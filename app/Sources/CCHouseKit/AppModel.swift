@@ -115,6 +115,9 @@ final class AppModel: ObservableObject {
     @Published private var desktopReinstallAccounts: Set<AccountID> = []
     @Published var sheet: Sheet? {
         didSet {
+            if oldValue == nil, sheet != nil {
+                pendingAfterSheetDismiss = nil
+            }
             if case .extensions? = sheet, oldValue?.id != Sheet.extensions.id {
                 extensionsCatalog.beginSheetSession(target: selected)
             }
@@ -125,6 +128,19 @@ final class AppModel: ObservableObject {
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
             if case .renameAccount(let rt)? = sheet, rt.powerControl.renameRefusal != nil { sheet = nil }
         }
+    }
+    /// Action queued to run after the currently presented sheet finishes dismissing
+    /// (so macOS SwiftUI does not swallow a follow-up `.alert`).
+    private(set) var pendingAfterSheetDismiss: (() -> Void)?
+
+    func scheduleAfterSheetDismiss(_ action: @escaping () -> Void) {
+        pendingAfterSheetDismiss = action
+    }
+
+    func runPendingAfterSheetDismiss() {
+        let action = pendingAfterSheetDismiss
+        pendingAfterSheetDismiss = nil
+        action?()
     }
     /// A global command must never replace an open sheet or interrupt a dialog.
     var canPresentGlobalSheet: Bool { sheet == nil && dialog == nil }
@@ -1347,6 +1363,28 @@ final class AppModel: ObservableObject {
         }
     }
 
+    struct DesktopFirstInstallTarget {
+        let name: String
+        let selection: DesktopArtifactStore.Selection
+        let needsSystemUpgrade: Bool
+    }
+
+    /// Read-only precondition check shared by `requestDesktopOpen` and `DesktopExtensionsCatalog.handoffFirstInstall`.
+    /// Does not check `sheet == nil` so the extensions sheet can validate before closing itself.
+    func desktopFirstInstallTarget(for rt: AccountRuntime) -> DesktopFirstInstallTarget? {
+        guard selected === rt, dialog == nil, !isQuitting,
+              let row = desktopRow(for: rt), row.spec.open == .firstInstall else { return nil }
+        if rt.vmState != .running {
+            guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return nil }
+        }
+        let needsSystemUpgrade = rt.canAutoUpgradeSystem && desktopSelection(for: rt) == nil
+        let selection = needsSystemUpgrade
+            ? desktopSelection(forDiskID: rt.upgradeManifest()?.diskID)
+            : desktopSelection(for: rt)
+        guard let selection else { return nil }
+        return DesktopFirstInstallTarget(name: row.name, selection: selection, needsSystemUpgrade: needsSystemUpgrade)
+    }
+
     func requestDesktopOpen(_ rt: AccountRuntime) {
         guard selected === rt, sheet == nil, dialog == nil, !isQuitting,
               let row = desktopRow(for: rt) else { return }
@@ -1360,24 +1398,32 @@ final class AppModel: ObservableObject {
             if desktopActions[key]?.work == .opening { desktopActions[key] = nil }
             rt.desktopApps.retryHandshake()
         case .current: openDesktop(rt, replacing: nil)
-        case .firstInstall, .chooseUpdate:
-            let needsSystemUpgrade = row.spec.open == .firstInstall && rt.canAutoUpgradeSystem && desktopSelection(for: rt) == nil
-            let targetSelection = needsSystemUpgrade
-                ? desktopSelection(forDiskID: rt.upgradeManifest()?.diskID)
-                : desktopSelection(for: rt)
-            guard let selection = targetSelection else { return }
+        case .firstInstall:
+            guard let target = desktopFirstInstallTarget(for: rt) else { return }
             let version = desktopPresentation(for: rt).installed?.version
             let allowCurrent = version.map { version in
                 store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
             } ?? false
-            let needsRestartForMemory = row.spec.open == .firstInstall && rt.needsRestartForDesktopResources
-            let needsRestartForOther = row.spec.open == .firstInstall && rt.vmState == .running &&
+            let needsRestartForMemory = rt.needsRestartForDesktopResources
+            let needsRestartForOther = rt.vmState == .running &&
                 (rt.desktopAppProjection.admission == .restartRequired || (rt.bootedMode == .offline && rt.mode != .offline))
-            dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
-                                        kind: row.spec.open, currentVersion: version, allowCurrent: allowCurrent,
+            dialog = .desktopOpen(.init(runtime: rt, name: target.name, selection: target.selection,
+                                        kind: .firstInstall, currentVersion: version, allowCurrent: allowCurrent,
                                         needsRestartForMemory: needsRestartForMemory,
-                                        needsSystemUpgrade: needsSystemUpgrade,
+                                        needsSystemUpgrade: target.needsSystemUpgrade,
                                         needsRestartForOther: needsRestartForOther,
+                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
+        case .chooseUpdate:
+            guard let selection = desktopSelection(for: rt) else { return }
+            let version = desktopPresentation(for: rt).installed?.version
+            let allowCurrent = version.map { version in
+                store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
+            } ?? false
+            dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
+                                        kind: .chooseUpdate, currentVersion: version, allowCurrent: allowCurrent,
+                                        needsRestartForMemory: false,
+                                        needsSystemUpgrade: false,
+                                        needsRestartForOther: false,
                                         sourceVM: rt.vmState == .running ? rt.readyVM : nil))
         }
     }

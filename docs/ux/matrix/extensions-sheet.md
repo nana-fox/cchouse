@@ -20,5 +20,5 @@
 | account-mixed | 安装到「工作账号」 | — | 0 | Hello HTTP · 版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展 · 移除 / 更新<br>Hello HTTP Cached · 版本 0.1.0 · 本机已缓存 · 安装<br>Hello HTTP Next · 版本 0.3.0 · 安装<br>Hello HTTP Pro · 需要更新 cchouse · 检查更新<br>Hello HTTP Legacy〔已下架〕 · 版本 0.0.9 · 移除<br>Hello HTTP Dev〔本地〕 · 版本 0.1.0-dev · 本地开发包 · 安装 |
 | account-removing | 安装到「工作账号」 | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · [正在移除…] |
 | account-settings-unreadable | 安装到「工作账号」 | — | 0 | Hello HTTP · 此账号扩展设置无法读取 · —<br>Hello HTTP Next · 此账号扩展设置无法读取 · — |
-| account-disallowed | 安装到「离线账号」 | — | 0 | Hello HTTP · 版本 0.1.0 · 需要独立网络 · [安装]<br>Hello HTTP Next · 版本 0.3.0 · 需要独立网络 · [安装]<br>Hello HTTP Pro · 需要更新 cchouse · 检查更新 |
+| account-disallowed | 安装到「离线账号」 | — | 0 | Hello HTTP · 版本 0.1.0 · 需要独立网络 · [移除]<br>Hello HTTP Cached · 版本 0.1.0 · 需要独立网络 · [安装]<br>Hello HTTP Next · 版本 0.3.0 · 需要独立网络 · [安装]<br>Hello HTTP Pro · 需要更新 cchouse · 检查更新 |
 | account-library-unreadable | 安装到「工作账号」 | 无法读取已安装的扩展 | 1 | — |

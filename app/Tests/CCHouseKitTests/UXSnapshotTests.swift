@@ -2920,8 +2920,11 @@ final class UXSnapshotTests: XCTestCase {
                                      applicationPreview: accountReadyApp), model: empty, dark: dark)
         }
         let accountDisallowedServices = ExtensionsSheetSpec.derive(
-            listing: .loaded([official]), library: [installed],
-            account: .init(name: "离线账号", access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp), installedPluginIDs: []))
+            listing: .loaded([official,
+                              .init(id: "hello-http-new", name: "Hello HTTP New", version: "0.3.0", description: "尚未下载")]),
+            library: [installed],
+            account: .init(name: "离线账号", access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp),
+                           installedPluginIDs: [official.id]))
         let accountBlockedApp = DesktopExtensionsCatalog.spec(
             listing: .loaded([desktopAppItem]), library: [desktopCached],
             account: .init(state: .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false)))

@@ -773,7 +773,7 @@ final class UXMatrixTests: XCTestCase {
                                                                    installedPluginIDs: [])
         let accountDisallowed = ExtensionsSheetSpec.AccountContext(name: "离线账号",
                                                                    access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp),
-                                                                   installedPluginIDs: [])
+                                                                   installedPluginIDs: [official.id])
         let cases: [(String, ExtensionsSheetSpec)] = [
             ("loading", .derive(listing: .loading, library: [installed])),
             ("official", .derive(listing: .loaded([official, next, newer]), library: [installed])),
@@ -799,7 +799,8 @@ final class UXMatrixTests: XCTestCase {
             ("account-removing", .derive(listing: .loaded([official]), library: [removing], account: accountAllowed)),
             ("account-settings-unreadable", .derive(listing: .loaded([official, next]), library: [installed],
                                                     account: accountUnreadable)),
-            ("account-disallowed", .derive(listing: .loaded([official, next, newer]), library: [installed],
+            ("account-disallowed", .derive(listing: .loaded([official, cachedIndex, next, newer]),
+                                           library: [installed, installedCached],
                                            account: accountDisallowed)),
             ("account-library-unreadable", .derive(listing: .loaded([official]), library: nil,
                                                    account: accountAllowed)),
@@ -871,11 +872,14 @@ final class UXMatrixTests: XCTestCase {
         let accountDisallowedSpec = try XCTUnwrap(byID["account-disallowed"])
         XCTAssertEqual(accountDisallowedSpec.subtitle, "安装到「离线账号」")
         XCTAssertEqual(accountDisallowedSpec.rows.map(\.action), [
+            .removeDisabled(ExtensionsSheetSpec.networkRequiredHelp),
             .installDisabled(ExtensionsSheetSpec.networkRequiredHelp),
             .installDisabled(ExtensionsSheetSpec.networkRequiredHelp),
             .updateRequired,
         ])
-        XCTAssertTrue(accountDisallowedSpec.rows.prefix(2).allSatisfy { $0.detail.contains("需要独立网络") && !$0.actionEnabled })
+        XCTAssertEqual(accountDisallowedSpec.rows.first?.actionTitle, "移除")
+        XCTAssertEqual(accountDisallowedSpec.rows.first?.actionHelp, ExtensionsSheetSpec.networkRequiredHelp)
+        XCTAssertTrue(accountDisallowedSpec.rows.prefix(3).allSatisfy { $0.detail.contains("需要独立网络") && !$0.actionEnabled })
         XCTAssertEqual(byID["account-library-unreadable"]?.subtitle, "安装到「工作账号」")
         XCTAssertEqual(byID["account-library-unreadable"]?.status, "无法读取已安装的扩展")
 
@@ -1587,6 +1591,10 @@ final class UXMatrixTests: XCTestCase {
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
                                               account: .init(state: .hasRecord(detail: DesktopAppUX.diskMismatch, isError: true))),
                 available),
+            row("account-app-record-uncached",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
+                                              account: .init(state: .hasRecord(detail: DesktopAppUX.diskMismatch, isError: true))),
+                available),
             row("account-app-cached-ready",
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
                                               account: .init(state: .readyToInstall)),
@@ -1625,6 +1633,9 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["account-app-installed"]?.application.first?.detail, "版本 1.0.0 · 已装入此账号")
         XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.action, .remove)
         XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.detailIsError, true)
+        XCTAssertEqual(byID["account-app-record-uncached"]?.application.first?.action, .install)
+        XCTAssertEqual(byID["account-app-record-uncached"]?.application.first?.detail, DesktopAppUX.diskMismatch)
+        XCTAssertEqual(byID["account-app-record-uncached"]?.application.first?.detailIsError, true)
         XCTAssertEqual(byID["account-app-cached-ready"]?.application.first?.action, .install)
         XCTAssertEqual(byID["account-app-cached-blocked"]?.application.first?.action, .installDisabled(DesktopAppUX.binding))
         XCTAssertEqual(byID["account-app-cached-blocked"]?.application.first?.detail, DesktopAppUX.binding)

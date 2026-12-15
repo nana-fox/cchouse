@@ -27,6 +27,7 @@
 | apps-notice | 1 |  | — | 0 | 0 | Hello HTTP | — | 0 |
 | account-app-installed | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | account-app-mismatch | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| account-app-record-uncached | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | account-app-cached-ready | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | account-app-cached-blocked | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | account-app-not-cached | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |

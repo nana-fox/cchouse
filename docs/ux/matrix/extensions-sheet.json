@@ -376,12 +376,20 @@
       "retry" : false,
       "rows" : [
         {
-          "action" : "安装",
+          "action" : "移除",
           "actionEnabled" : false,
           "actionHelp" : "此扩展需要独立网络",
           "detail" : "版本 0.1.0 · 需要独立网络",
           "id" : "hello-http",
           "name" : "Hello HTTP"
+        },
+        {
+          "action" : "安装",
+          "actionEnabled" : false,
+          "actionHelp" : "此扩展需要独立网络",
+          "detail" : "版本 0.1.0 · 需要独立网络",
+          "id" : "hello-http-cached",
+          "name" : "Hello HTTP Cached"
         },
         {
           "action" : "安装",

@@ -241,11 +241,16 @@ final class DesktopExtensionsCatalog: ObservableObject {
 
     @discardableResult
     func handoffFirstInstall(for rt: AccountRuntime) -> Bool {
-        guard model.selected === rt, model.dialog == nil,
-              model.desktopRow(for: rt)?.spec.open == .firstInstall else { return false }
+        guard case .extensions? = model.sheet,
+              model.desktopFirstInstallTarget(for: rt) != nil else { return false }
+        model.scheduleAfterSheetDismiss { [weak model, weak rt] in
+            guard let model, let rt,
+                  model.sheet == nil,
+                  model.desktopFirstInstallTarget(for: rt) != nil else { return }
+            model.setTab(.overview, byUser: false)
+            model.requestDesktopOpen(rt)
+        }
         model.sheet = nil
-        model.setTab(.overview, byUser: false)
-        model.requestDesktopOpen(rt)
         return true
     }
 
@@ -303,6 +308,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 if let target, let sessionID,
                    self.model.extensionsCatalog.isActiveSession(sessionID, target: target),
                    self.handoffFirstInstall(for: target) {
+                    reloadAfterDownload = false
                     return
                 }
                 if reloadAfterDownload {
@@ -434,8 +440,11 @@ final class DesktopExtensionsCatalog: ObservableObject {
             }
             switch account.state {
             case .hasRecord(let detail, let isError):
+                let action: ExtensionsSheetSpec.Action = (cachedIDs.contains(row.id) || row.action == .remove)
+                    ? .remove
+                    : row.action
                 return .init(id: row.id, name: row.name, detail: detail, detailIsError: isError,
-                             badge: row.badge, action: .remove)
+                             badge: row.badge, action: action)
             case .readyToInstall:
                 guard cachedIDs.contains(row.id) else { return row }
                 return .init(id: row.id, name: row.name, detail: row.detail, badge: row.badge, action: .install)

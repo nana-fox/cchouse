@@ -628,6 +628,11 @@ private struct ExtensionsSheetRow: View {
                 .help(reason)
         case .remove, .resumeRemoval:
             Button(row.actionTitle, action: remove).buttonStyle(.cc)
+        case .removeDisabled(let reason):
+            Button("移除") {}
+                .buttonStyle(.cc)
+                .disabled(true)
+                .help(reason)
         case .update:
             CCActionMenu("操作", accessibilityLabel: "\(row.name) 操作") {
                 Button(row.actionTitle, action: update)

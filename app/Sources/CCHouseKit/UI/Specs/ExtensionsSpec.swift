@@ -76,6 +76,8 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         /// 已下载 / 总量 MB in the button's place.
         case installing(String)
         case remove
+        /// Disabled 「移除」 button with hover reason.
+        case removeDisabled(String)
         case removing
         case resumeRemoval
         case update
@@ -113,7 +115,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             switch action {
             case .install, .installDisabled: return "安装"
             case .installing(let progress): return progress
-            case .remove: return "移除"
+            case .remove, .removeDisabled: return "移除"
             case .removing: return ExtensionsSheetSpec.removing
             case .resumeRemoval: return "继续移除"
             case .update: return "更新"
@@ -124,8 +126,10 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         }
 
         var actionHelp: String? {
-            if case .installDisabled(let reason) = action { return reason }
-            return nil
+            switch action {
+            case .installDisabled(let reason), .removeDisabled(let reason): return reason
+            default: return nil
+            }
         }
 
         var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update || action == .updateRequired }
@@ -222,6 +226,11 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             }
             // Rule 3: account disallowed (offline / pending / hostDirect / boot override).
             if case .disallowed(let reason) = account.access {
+                if let installed, account.installedPluginIDs.contains(id) {
+                    return Row(id: id, name: name,
+                               detail: detail(installed.version, networkRequired),
+                               badge: badge, action: .removeDisabled(reason))
+                }
                 return Row(id: id, name: name,
                            detail: detail(installed?.version ?? version, networkRequired),
                            badge: badge, action: .installDisabled(reason))
