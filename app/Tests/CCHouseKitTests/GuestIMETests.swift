@@ -16,10 +16,19 @@ final class GuestDisplayViewIMETests: XCTestCase {
 
         /// Next `count` `ime_*` requests (other ops such as clipboard pushes are skipped).
         func imeRequests(_ count: Int, timeout: TimeInterval = 2) -> [[String: Any]] {
+            requests(count, timeout: timeout) { ($0["op"] as? String)?.hasPrefix("ime_") == true }
+        }
+
+        /// Next `count` `scroll` requests.
+        func scrollRequests(_ count: Int, timeout: TimeInterval = 2) -> [[String: Any]] {
+            requests(count, timeout: timeout) { ($0["op"] as? String) == "scroll" }
+        }
+
+        private func requests(_ count: Int, timeout: TimeInterval, matching: ([String: Any]) -> Bool) -> [[String: Any]] {
             var out: [[String: Any]] = []
             let deadline = Date().addingTimeInterval(timeout)
             while out.count < count, Date() < deadline {
-                out += takeLines()
+                out += takeLines(matching: matching)
                 if out.count >= count { break }
                 var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                 if poll(&ready, 1, 50) == 1 {
@@ -33,13 +42,13 @@ final class GuestDisplayViewIMETests: XCTestCase {
 
         func noMoreIMERequests() -> Bool { imeRequests(1, timeout: 0.2).isEmpty }
 
-        private func takeLines() -> [[String: Any]] {
+        private func takeLines(matching: ([String: Any]) -> Bool) -> [[String: Any]] {
             var out: [[String: Any]] = []
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let line = buffer[buffer.startIndex..<nl]
                 buffer.removeSubrange(buffer.startIndex...nl)
                 if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                   (obj["op"] as? String)?.hasPrefix("ime_") == true {
+                   matching(obj) {
                     out.append(obj)
                 }
             }
@@ -885,6 +894,203 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 1)
         h.answer(try XCTUnwrap(reset.first))
         XCTAssertTrue(h.guestd.noMoreIMERequests(), "no oversized ime_preedit")
+    }
+
+    // MARK: Issue #438 — IME partial candidate selection, pause scroll, ⌘⇧V & detach DPI
+
+    func testIMEPartialCandidateCommitPrecedesRemainingPreedit() throws {
+        let h = try makeHarness()
+        var field = editable
+        field.generation = 7
+        h.rt.applyIMEState(field)
+
+        // Start a multi-syllable composition; keep its preedit in flight to verify queue ordering too.
+        h.view.setMarkedText("womendeshijie", selectedRange: NSRange(location: 13, length: 0), replacementRange: none)
+        let initialPreedit = try XCTUnwrap(h.guestd.imeRequests(1).first)
+        XCTAssertEqual(initialPreedit["op"] as? String, "ime_preedit")
+
+        // User picks candidate `1` ("我们"): macOS IME calls insertText then setMarkedText in one handleEvent.
+        h.view.imeEventHandler = { [weak view = h.view, none = self.none] _ in
+            view?.insertText("我们", replacementRange: none)
+            view?.setMarkedText("de shi jie", selectedRange: NSRange(location: 10, length: 0), replacementRange: none)
+            return true
+        }
+        h.view.keyDown(with: key(.keyDown, 18, "1"))
+        h.view.keyUp(with: key(.keyUp, 18, "1"))
+        XCTAssertTrue(h.view.hasMarkedText())
+        XCTAssertEqual(h.view.markedRange(), NSRange(location: 0, length: 10))
+        XCTAssertTrue(h.hid.isEmpty, "partial selection key press stays off HID")
+
+        // Answer initial preedit, then verify commit arrives strictly BEFORE the remaining preedit.
+        h.answer(initialPreedit)
+        var seen: [(String, String, UInt64?)] = []
+        while let r = h.guestd.imeRequests(1, timeout: 0.5).first {
+            seen.append((
+                r["op"] as? String ?? "?",
+                r["text"] as? String ?? "",
+                (r["generation"] as? NSNumber)?.uint64Value
+            ))
+            XCTAssertTrue(h.guestd.noMoreIMERequests(), "one ime_* request in flight at a time")
+            h.answer(r)
+            if seen.count > 4 { break }
+        }
+        XCTAssertEqual(seen.map { "\($0.0):\($0.1)" }, ["ime_commit:我们", "ime_preedit:de shi jie"])
+        XCTAssertEqual(seen.map(\.2), [7, 7])
+    }
+
+    func testIMECommitFollowedByEmptyPreeditStillForwardsDirectASCII() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.imeEventHandler = { [weak view = h.view, none = self.none] _ in
+            view?.insertText("a", replacementRange: none)
+            view?.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: none)
+            return true
+        }
+        h.view.keyDown(with: key(.keyDown, 0, "a"))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown])
+        XCTAssertEqual(h.hid.map(\.1), [0])
+        XCTAssertTrue(h.guestd.noMoreIMERequests())
+    }
+
+    func testIMEPartialCommitThenPreeditThenUnmarkInsideSingleKeyDownNeverFallsBackToHID() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.imeEventHandler = { [weak view = h.view, none = self.none] _ in
+            view?.insertText("我们", replacementRange: none)
+            view?.setMarkedText("de", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+            view?.unmarkText()
+            return true
+        }
+        h.view.keyDown(with: key(.keyDown, 18, "1"))
+        h.view.keyUp(with: key(.keyUp, 18, "1"))
+        XCTAssertTrue(h.hid.isEmpty)
+
+        var seen: [String] = []
+        while let r = h.guestd.imeRequests(1, timeout: 0.5).first {
+            seen.append("\(r["op"] as? String ?? "?"):\(r["text"] as? String ?? "")")
+            h.answer(r)
+            if seen.count > 5 { break }
+        }
+        XCTAssertEqual(seen, ["ime_commit:我们", "ime_preedit:de", "ime_reset:"])
+    }
+
+    private func preciseScrollEvent(dy: Int32) -> NSEvent {
+        let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: 0, wheel3: 0)!
+        return NSEvent(cgEvent: cg)!
+    }
+
+    func testScrollDuringInteractionPauseDoesNotPermanentlyDegradeToFallback() throws {
+        let h = try makeHarness()
+        XCTAssertEqual(h.rt.guestScroll, .unknown)
+        h.rt.guest.setInteractionsAllowed(false)
+
+        let event = preciseScrollEvent(dy: 40)
+        XCTAssertTrue(event.hasPreciseScrollingDeltas)
+        h.view.scrollWheel(with: event)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(h.rt.guestScroll, .unknown, "pause error before first scroll must not degrade to fallback")
+        XCTAssertTrue(h.guestd.scrollRequests(1, timeout: 0.1).isEmpty)
+
+        // Once the operation completes, trackpad scrolling succeeds over uinput.
+        h.rt.guest.setInteractionsAllowed(true)
+        h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let scrollReq = try XCTUnwrap(h.guestd.scrollRequests(1, timeout: 1).first)
+        XCTAssertEqual(scrollReq["op"] as? String, "scroll")
+        h.answer(scrollReq)
+        XCTAssertEqual(h.rt.guestScroll, .uinput)
+
+        // Another pause after uinput is established also preserves .uinput.
+        h.rt.guest.setInteractionsAllowed(false)
+        h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(h.rt.guestScroll, .uinput, "pause error must not permanently degrade hi-res scroll to fallback")
+        h.rt.guest.setInteractionsAllowed(true)
+
+        // A real guestd rejection still falls back to wheel-line emulation.
+        h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let unsupported = try XCTUnwrap(h.guestd.scrollRequests(1, timeout: 1).first)
+        h.answer(unsupported, error: "unknown op")
+        XCTAssertEqual(h.rt.guestScroll, .fallback)
+    }
+
+    func testDetachingFromWindowDoesNotNotifyScreenChangedWithNil() throws {
+        let h = try makeHarness()
+        var reported: [NSScreen] = []
+        h.view.reportScreenChanged = { _, screen in reported.append(screen) }
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        if let screen = window.screen {
+            XCTAssertTrue(reported.contains { $0 === screen }, "attaching to a window with a screen notifies screenChanged")
+        }
+        reported.removeAll()
+
+        h.view.removeFromSuperview()
+        XCTAssertTrue(reported.isEmpty, "detaching (window == nil) must not call screenChanged(nil)")
+
+        let beforeInvalidations = h.view.caretInvalidations
+        h.view.viewDidChangeBackingProperties()
+        XCTAssertTrue(reported.isEmpty, "backing change while detached must not call screenChanged(nil)")
+        XCTAssertEqual(h.view.caretInvalidations, beforeInvalidations + 1)
+    }
+
+    func testShiftCommandVOnKeyDownPushesTheClipboardBeforeThePaste() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        var hidEvents: [(NSEvent.EventType, UInt16, NSEvent.ModifierFlags)] = []
+        h.view.hidEventSink = {
+            hidEvents.append(($0.type, $0.keyCode, $0.modifierFlags.intersection([.command, .shift, .option, .control])))
+        }
+        h.view.pushClipboard = { rt, done in
+            XCTAssertTrue(rt === h.rt)
+            XCTAssertTrue(hidEvents.isEmpty, "the clipboard push starts before the guest sees ⌘⇧V")
+            pushes.append(done)
+        }
+
+        h.view.keyDown(with: cmdKey(9, shift: true))
+        XCTAssertEqual(pushes.count, 1)
+        XCTAssertTrue(hidEvents.isEmpty)
+
+        // Releasing ⇧ and V while the push is in flight stays queued behind ⌘⇧V.
+        let shiftUp = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: false)!
+        shiftUp.type = .flagsChanged
+        shiftUp.flags = .maskCommand
+        h.view.flagsChanged(with: NSEvent(cgEvent: shiftUp)!)
+        h.view.keyUp(with: cmdKey(9, shift: true, down: false))
+        XCTAssertTrue(hidEvents.isEmpty)
+
+        try XCTUnwrap(pushes.first, "no clipboard push for ⌘⇧V")()
+        XCTAssertEqual(hidEvents.map(\.0), [.keyDown, .flagsChanged, .keyUp])
+        XCTAssertEqual(hidEvents.map(\.1), [9, 56, 9])
+        XCTAssertEqual(hidEvents.first?.2, [.command, .shift])
+
+        // Repeats of held ⌘⇧V go out as HID without triggering another push.
+        hidEvents.removeAll()
+        h.view.keyDown(with: cmdKey(9, shift: true))
+        XCTAssertEqual(pushes.count, 2)
+        try XCTUnwrap(pushes.last)()
+        h.view.keyDown(with: cmdKey(9, shift: true, repeat: true))
+        XCTAssertEqual(pushes.count, 2, "auto-repeat must not re-push clipboard")
+        h.view.keyUp(with: cmdKey(9, shift: true, down: false))
+        XCTAssertEqual(hidEvents.map(\.0), [.keyDown, .keyDown, .keyUp])
+
+        // AppKit performKeyEquivalent delivery of ⌘⇧V routes through the same clipboard push.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        defer { h.view.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(h.view))
+        hidEvents.removeAll()
+        XCTAssertTrue(h.view.performKeyEquivalent(with: cmdKey(9, shift: true)))
+        XCTAssertEqual(pushes.count, 3)
+        XCTAssertTrue(hidEvents.isEmpty)
+        try XCTUnwrap(pushes.last)()
+        XCTAssertEqual(hidEvents.map(\.0), [.keyDown])
+        XCTAssertEqual(hidEvents.first?.2, [.command, .shift])
     }
 }
 
