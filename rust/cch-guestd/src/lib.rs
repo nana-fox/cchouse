@@ -12,6 +12,9 @@ mod clock;
 #[cfg(all(test, unix, not(target_os = "linux")))]
 #[path = "linux/ime.rs"]
 mod ime;
+#[cfg(all(test, unix, not(target_os = "linux")))]
+#[path = "linux/refresh.rs"]
+mod refresh;
 #[cfg(target_os = "linux")]
 mod linux;
 

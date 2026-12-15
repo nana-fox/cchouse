@@ -16,3 +16,6 @@ libc.workspace = true
 nix = { version = "0.31", default-features = false, features = ["user"] }
 tokio-vsock = "0.7"
 x11rb = { version = "0.13", features = ["xfixes"] }
+
+[target.'cfg(all(unix, not(target_os = "linux")))'.dev-dependencies]
+libc.workspace = true

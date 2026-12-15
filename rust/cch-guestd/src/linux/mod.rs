@@ -13,6 +13,7 @@ mod ime;
 mod open2;
 mod plugins;
 mod pty;
+mod refresh;
 mod scroll;
 mod share;
 mod state;
@@ -49,6 +50,7 @@ pub fn run() -> io::Result<()> {
             let maintenance = desktop_apps::maintenance();
             if !maintenance {
                 chromium_policy::ensure_managed_policy();
+                refresh::refresh_stock_files(&user);
                 let share_user = Arc::clone(&user);
                 tokio::spawn(async move { share::mount_on_start(&share_user).await });
                 state.plugins.start(user.home.clone());
