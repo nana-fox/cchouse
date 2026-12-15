@@ -241,6 +241,9 @@ struct PluginIconView: View {
     var fallback: PluginIcon.Fallback? = nil
     var contrastOverride: ColorSchemeContrast? = nil
     var indexIcon: PluginIcon.IndexIconSource? = nil
+    /// When true (e.g. 48pt HostConnectConfirmationSheet endpoint), service icon & fallback fill the full
+    /// `size × size` slot with continuous corners and a hairline border instead of insetting to `81.25%`.
+    var fillSlot: Bool = false
 
     @State private var loaded: (request: PluginIcon.Request, image: CGImage)?
     @State private var cacheRevision: UInt64 = 0
@@ -259,7 +262,7 @@ struct PluginIconView: View {
     }
 
     var tileSize: CGFloat {
-        ExtensionRowMetrics.tileSize(for: size)
+        fillSlot ? size : ExtensionRowMetrics.tileSize(for: size)
     }
 
     var tileCornerRadius: CGFloat {

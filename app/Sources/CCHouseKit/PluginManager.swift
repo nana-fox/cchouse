@@ -45,34 +45,34 @@ final class PluginManager {
         }
     }
 
-    /// Refreshes the official plugin index once in the background at startup when an installed
-    /// plugin lacks a sealed artifact `icon.png` and has no valid cached index-v2 icon yet.
-    func needsStartupIndexRefresh() -> Bool {
-        guard let installed = library?.plugins.filter({ $0.state == .installed }),
-              !installed.isEmpty else { return false }
-        let paths = model.store.paths
-        let missingArtifactIcon = installed.filter { !PluginIcon.hasArtifactIcon(paths: paths, sha256: $0.sha256) }
-        guard !missingArtifactIcon.isEmpty else { return false }
-        guard let index = cachedIndex, !artifacts.isExpired(index) else { return true }
-        return missingArtifactIcon.contains { entry in
-            guard let ref = index.plugins.first(where: { $0.id == entry.id })?.icon,
-                  ref.isValid(for: .plugin) else { return true }
-            return !PluginIcon.hasValidCachedIndexIcon(paths: paths, category: .plugin,
-                                                       sha256: ref.sha256, expectedSize: ref.size)
-        }
+    /// Fast in-memory pre-check (zero disk I/O on MainActor): a startup index refresh is only considered
+    /// when at least one installed plugin exists and `cachedIndex` is missing or expired.
+    /// Once a fresh non-expired index is cached on disk, subsequent launches do not re-fetch `index-v2.json`
+    /// even if a local/delisted plugin has no icon ref in that index.
+    func shouldCheckStartupIndexRefresh() -> Bool {
+        let hasInstalled = library?.plugins.contains(where: { $0.state == .installed }) ?? false
+        guard hasInstalled else { return false }
+        guard let index = cachedIndex else { return true }
+        return artifacts.isExpired(index)
     }
 
     @discardableResult
     func scheduleStartupIndexRefreshIfNeeded() -> Task<Void, Never>? {
         guard allowsStartupIndexRefresh,
               startupIndexRefreshTask == nil,
-              needsStartupIndexRefresh() else { return startupIndexRefreshTask }
+              shouldCheckStartupIndexRefresh() else { return startupIndexRefreshTask }
+        let installedSHAs = (library?.plugins ?? [])
+            .filter { $0.state == .installed }
+            .map(\.sha256)
         let store = artifacts
+        let paths = model.store.paths
         let task = Task { @MainActor [weak self, weak weakModel = self.model] in
             defer { self?.startupIndexRefreshTask = nil }
             guard !Task.isCancelled, weakModel?.isQuitting == false else { return }
             let fetched: PluginIndex? = await Task.detached(priority: .utility) {
-                try? await store.fetchOfficialIndex()
+                let needsIcon = installedSHAs.contains { !PluginIcon.hasArtifactIcon(paths: paths, sha256: $0) }
+                guard needsIcon, !Task.isCancelled else { return nil }
+                return try? await store.fetchOfficialIndex()
             }.value
             guard !Task.isCancelled, let self, let model = weakModel, !model.isQuitting, let fetched else { return }
             self.didAcceptIndex(fetched)

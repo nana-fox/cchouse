@@ -422,11 +422,9 @@ extension ButtonStyle where Self == CCButtonStyle {
 }
 
 /// Secondary action menu harmonized with `.cc` buttons (26pt capsule on macOS 26+, continuous rounded rect on earlier macOS).
-/// Renders the capsule chrome in SwiftUI and overlays a native `Menu` so AppKit never flattens the capsule fill,
-/// hairline border, or trailing chevron while preserving a genuine native `NSMenu`.
+/// Uses `.menuStyle(.button)` + `.buttonStyle(.cc)` so the entire capsule shares exact hover/press chrome,
+/// full-capsule hit testing, and a genuine native `NSMenu`.
 struct CCActionMenu<Content: View>: View {
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovered = false
     let title: String
     var accessibilityLabel: String?
     let content: Content
@@ -438,51 +436,21 @@ struct CCActionMenu<Content: View>: View {
     }
 
     var body: some View {
-        let activeHover = hovered && isEnabled
-        let bg = activeHover ? Palette.controlSurface : Palette.cardSurface
-        let label = HStack(spacing: 5) {
-            Text(title)
-                .font(.cc(.footnote, weight: .medium))
-                .foregroundStyle(Palette.ink)
-                .lineLimit(1)
-            Image(systemName: "chevron.down")
-                .font(.cc(.inline, weight: .semibold))
-                .foregroundStyle(Palette.ink2)
-        }
-        .frame(height: 26)
-
-        Group {
-            if #available(macOS 26.0, *) {
-                label
-                    .padding(.leading, 13).padding(.trailing, 10)
-                    .background(Capsule().fill(bg))
-                    .hairlineBorder(Capsule(), Palette.hairline2)
-                    .contentShape(Capsule())
-            } else {
-                label
-                    .padding(.leading, 11).padding(.trailing, 9)
-                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(bg))
-                    .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous), Palette.hairline2)
-                    .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+        Menu {
+            content
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                Image(systemName: "chevron.down")
+                    .font(.cc(.inline, weight: .semibold))
+                    .foregroundStyle(Palette.ink2)
             }
         }
-        .accessibilityHidden(true)
-        .overlay {
-            Menu {
-                content
-            } label: {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel(accessibilityLabel ?? title)
-        }
+        .menuStyle(.button)
+        .buttonStyle(.cc)
+        .menuIndicator(.hidden)
         .fixedSize()
-        .opacity(isEnabled ? 1.0 : 0.42)
-        .onHover { hovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovered)
+        .accessibilityLabel(accessibilityLabel ?? title)
     }
 }
 

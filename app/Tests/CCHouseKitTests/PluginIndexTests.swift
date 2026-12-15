@@ -191,11 +191,12 @@ final class PluginIndexTests: XCTestCase {
         // 1. No plugins installed -> no-op, zero network requests.
         model.store.pluginLibrary = PluginLibrary()
         let emptyManager = PluginManager(model: model, artifacts: store)
-        XCTAssertFalse(emptyManager.needsStartupIndexRefresh())
+        XCTAssertFalse(emptyManager.shouldCheckStartupIndexRefresh())
         XCTAssertNil(emptyManager.startupIndexRefreshTask)
         XCTAssertTrue(requests.withLock { $0.isEmpty })
 
         // 2. Installed plugin missing artifact icon.png and missing index.json -> background refresh + icon cache.
+        //    Works for both official and locally installed plugins whose ID appears in index-v2.
         let entry = try makeLibraryEntry(id: "magpie", name: "Magpie", sha256: Self.archiveDigest)
         var library = PluginLibrary()
         library.plugins = [entry]
@@ -214,15 +215,51 @@ final class PluginIndexTests: XCTestCase {
         XCTAssertTrue(requests.withLock { $0.contains(where: { $0.absoluteString == iconRef.url }) })
         XCTAssertNil(model.dialog)
 
-        // 3. Subsequent startup with valid cached v2 index and cached icon -> zero network requests.
+        // 3. Subsequent startup with valid cached v2 index -> zero network requests.
         requests.withLock { $0.removeAll() }
         let warmManager = PluginManager(model: model, artifacts: store)
-        XCTAssertFalse(warmManager.needsStartupIndexRefresh())
+        XCTAssertFalse(warmManager.shouldCheckStartupIndexRefresh())
         XCTAssertNil(warmManager.startupIndexRefreshTask)
         await warmManager.iconPrefetchTask?.value
         XCTAssertTrue(requests.withLock { $0.isEmpty })
 
-        // 4. Installed plugin WITH sealed artifact icon.png -> no startup index refresh needed.
+        // 3b. Fresh non-expired index without an icon ref for an installed or local plugin -> 0 network fetches on startup.
+        let freshNoIconRoot = try makeRoot()
+        let freshNoIconStore = PluginArtifactStore(paths: freshNoIconRoot, keys: [signingKey.publicKey],
+                                                   https: PluginHTTPS(testProtocol: StubProtocol.self),
+                                                   now: { Self.fixedNow })
+        _ = try await freshNoIconStore.acceptSignedIndex(try signedIndex(version: 2, domainVersion: 2, serial: 6, icon: nil))
+        let freshNoIconModel = try AppModel(paths: freshNoIconRoot, secrets: MemorySecretStore())
+        defer { freshNoIconModel.shutdownControl() }
+        let localEntry = try makeLibraryEntry(id: "local-dev", name: "Local Dev", sha256: Self.archiveDigest, source: "local")
+        var freshLib = PluginLibrary()
+        freshLib.plugins = [entry, localEntry]
+        freshNoIconModel.store.pluginLibrary = freshLib
+        requests.withLock { $0.removeAll() }
+        let freshNoIconManager = PluginManager(model: freshNoIconModel, artifacts: freshNoIconStore)
+        XCTAssertFalse(freshNoIconManager.shouldCheckStartupIndexRefresh())
+        XCTAssertNil(freshNoIconManager.startupIndexRefreshTask)
+        XCTAssertTrue(requests.withLock { $0.isEmpty })
+
+        // 3c. Locally installed plugin with an official ID ("magpie") when cachedIndex is missing -> fetches once & caches icon.
+        let localRoot = try makeRoot()
+        let localStore = PluginArtifactStore(paths: localRoot, keys: [signingKey.publicKey],
+                                             https: PluginHTTPS(testProtocol: StubProtocol.self),
+                                             now: { Self.fixedNow })
+        let localModel = try AppModel(paths: localRoot, secrets: MemorySecretStore())
+        defer { localModel.shutdownControl() }
+        var localMagpieLib = PluginLibrary()
+        localMagpieLib.plugins = [try makeLibraryEntry(id: "magpie", name: "Magpie", sha256: Self.archiveDigest, source: "local")]
+        localModel.store.pluginLibrary = localMagpieLib
+        requests.withLock { $0.removeAll() }
+        let localMagpieManager = PluginManager(model: localModel, artifacts: localStore)
+        let localRefresh = try XCTUnwrap(localMagpieManager.startupIndexRefreshTask)
+        await localRefresh.value
+        await localMagpieManager.iconPrefetchTask?.value
+        XCTAssertEqual(localMagpieManager.indexIcon(for: "magpie"), iconRef)
+        XCTAssertTrue(requests.withLock { $0.contains(PluginIndex.officialV2URL) })
+
+        // 4. Installed official plugin WITH sealed artifact icon.png -> background check finds icon.png and makes zero network requests.
         let sealedRoot = try makeRoot()
         let sealedModel = try AppModel(paths: sealedRoot, secrets: MemorySecretStore())
         defer { sealedModel.shutdownControl() }
@@ -240,9 +277,10 @@ final class PluginIndexTests: XCTestCase {
         let sealedStore = PluginArtifactStore(paths: sealedRoot, keys: [signingKey.publicKey],
                                               https: PluginHTTPS(testProtocol: StubProtocol.self),
                                               now: { Self.fixedNow })
+        requests.withLock { $0.removeAll() }
         let sealedManager = PluginManager(model: sealedModel, artifacts: sealedStore)
-        XCTAssertFalse(sealedManager.needsStartupIndexRefresh())
-        XCTAssertNil(sealedManager.startupIndexRefreshTask)
+        await sealedManager.startupIndexRefreshTask?.value
+        XCTAssertNil(sealedManager.cachedIndex)
         XCTAssertTrue(requests.withLock { $0.isEmpty })
     }
 
@@ -270,9 +308,9 @@ final class PluginIndexTests: XCTestCase {
         XCTAssertNil(model.dialog, "Offline startup icon refresh must never show an error alert")
     }
 
-    private func makeLibraryEntry(id: String, name: String, sha256: String) throws -> PluginLibrary.Entry {
+    private func makeLibraryEntry(id: String, name: String, sha256: String, source: String = "official") throws -> PluginLibrary.Entry {
         let raw = Data("""
-        {"id":"\(id)","version":"0.1.0","name":"\(name)","sha256":"\(sha256)","tree_sha256":"\(String(repeating: "c", count: 64))","entry":"bin/\(id)","source":"official","state":"installed","installed_at":"\(Self.issued)"}
+        {"id":"\(id)","version":"0.1.0","name":"\(name)","sha256":"\(sha256)","tree_sha256":"\(String(repeating: "c", count: 64))","entry":"bin/\(id)","source":"\(source)","state":"installed","installed_at":"\(Self.issued)"}
         """.utf8)
         return try JSONDecoder().decode(PluginLibrary.Entry.self, from: raw)
     }

@@ -90,6 +90,12 @@ final class PluginIconTests: XCTestCase {
         XCTAssertEqual(heroIcon.tileSize, 39)
         XCTAssertEqual(heroIcon.tileCornerRadius, 9)
         XCTAssertFalse(heroIcon.usesFullSlotDesktopAppRendering)
+
+        let fullSlotHero = PluginIconView(name: "Magpie", artifact: entry, paths: paths, size: 48, fillSlot: true)
+        XCTAssertEqual(fullSlotHero.thumbnailSize, .hero)
+        XCTAssertEqual(fullSlotHero.tileSize, 48)
+        XCTAssertEqual(fullSlotHero.tileCornerRadius, 11)
+        XCTAssertFalse(fullSlotHero.usesFullSlotDesktopAppRendering)
     }
 
     func testInvalidPNGsFallBack() async throws {
