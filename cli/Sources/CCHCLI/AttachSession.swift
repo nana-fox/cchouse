@@ -81,7 +81,8 @@ public final class AttachSession {
     private let stdin: AttachStdin?
     private let limits: Limits
     private let rawTTY: RawTTY
-    private let signals = SessionSignals()
+    internal let signals = SessionSignals()
+    internal private(set) var pollIterations = 0
     private var decoder = PTYFrameDecoder()
     private var filter = TerminalEscapeFilter()
     private var received: PTYFrame?
@@ -133,6 +134,7 @@ public final class AttachSession {
             rawTTY.restore()
             if let diagnostic { CLIOutput.diagnostic(diagnostic, to: errorOutput) }
             watches.forEach { $0.stop() }
+            signals.close()
         }
         if tty { rawTTY.enable() }
         do {
@@ -190,9 +192,11 @@ public final class AttachSession {
                 pollfd(fd: stderrQueue.count == 0 ? -1 : errorOutput, events: Int16(POLLOUT), revents: 0),
                 pollfd(fd: terminal == nil && heldPasteKey != nil ? pasteWake?.readFD ?? -1 : -1,
                        events: Int16(POLLIN), revents: 0),
+                pollfd(fd: signals.wakeFD, events: Int16(POLLIN), revents: 0),
             ]
-            let timeout = escapeDeadline.map { min(20, Int32(($0 - now + 999_999) / 1_000_000)) } ?? 20
+            let timeout = pollTimeout(now: now)
             let count = nfds_t(fds.count)
+            pollIterations += 1
             let rc = poll(&fds, count, timeout)
             if rc < 0 && errno == EINTR { continue }
             guard rc >= 0 else { throw Failure("无法等待会话 I/O") }
@@ -363,10 +367,41 @@ public final class AttachSession {
         scanInput(now: now)
     }
 
+    private func pollTimeout(now: UInt64) -> Int32 {
+        var next: UInt64?
+        func consider(_ deadline: UInt64?) {
+            guard let deadline else { return }
+            next = next.map { min($0, deadline) } ?? deadline
+        }
+        consider(escapeDeadline)
+        consider(terminationDeadline)
+        switch terminal {
+        case .exit:
+            if stdoutQueue.count > 0 { consider(stdoutQueue.progressed &+ nanos(limits.noProgress)) }
+            if stderrQueue.count > 0 { consider(stderrQueue.progressed &+ nanos(limits.noProgress)) }
+        case .error(_, let deadline):
+            consider(deadline)
+        case nil:
+            if let blockedSince {
+                let progress = max(blockedSince, stdoutQueue.progressed, stderrQueue.progressed)
+                consider(progress &+ nanos(limits.noProgress))
+            }
+            for frame in controls { consider(frame.deadline) }
+            consider(outgoing?.deadline)
+        }
+        if signals.wakeFD < 0 {
+            consider(now &+ 20_000_000)
+        }
+        guard let deadline = next else { return -1 }
+        if deadline <= now { return 0 }
+        let ms = (deadline - now + 999_999) / 1_000_000
+        return Int32(min(ms, UInt64(Int32.max)))
+    }
+
     private func nanos(_ seconds: TimeInterval) -> UInt64 { UInt64(seconds * 1_000_000_000) }
 }
 
-private final class SessionSignals: @unchecked Sendable {
+final class SessionSignals: @unchecked Sendable {
     struct Watch {
         let number: Int32
         let previous: sig_t?
@@ -381,6 +416,49 @@ private final class SessionSignals: @unchecked Sendable {
     static let names: [Int32: PTYFrame.Signal] = [SIGINT: .interrupt, SIGTERM: .terminate, SIGHUP: .hangup, SIGQUIT: .quit]
     private let lock = NSLock()
     private var pending: [Int32: UInt] = [:]
+    private var readFD: Int32 = -1
+    private var writeFD: Int32 = -1
+
+    var wakeFD: Int32 { readFD }
+
+    init() {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return }
+        for fd in fds {
+            guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+                fds.forEach { Darwin.close($0) }
+                return
+            }
+        }
+        readFD = fds[0]
+        writeFD = fds[1]
+    }
+
+    deinit {
+        close()
+    }
+
+    func close() {
+        let pair = lock.withLock { () -> (Int32, Int32) in
+            let current = (readFD, writeFD)
+            readFD = -1
+            writeFD = -1
+            return current
+        }
+        if pair.1 >= 0 { Darwin.close(pair.1) }
+        if pair.0 >= 0 { Darwin.close(pair.0) }
+    }
+
+    func deliver(_ number: Int32, count: UInt = 1) {
+        guard count > 0 else { return }
+        lock.withLock {
+            pending[number, default: 0] += count
+            if writeFD >= 0 {
+                var byte: UInt8 = 1
+                while Darwin.write(writeFD, &byte, 1) < 0 && errno == EINTR {}
+            }
+        }
+    }
 
     func watch(resize: Bool) -> [Watch] {
         let signals = Self.names.keys.sorted() + (resize ? [SIGWINCH] : [])
@@ -389,8 +467,7 @@ private final class SessionSignals: @unchecked Sendable {
             let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInitiated))
             source.setEventHandler { [weak self, weak source] in
                 guard let self, let source else { return }
-                let count = source.data
-                self.lock.withLock { self.pending[number, default: 0] += count }
+                self.deliver(number, count: source.data)
             }
             source.resume()
             return Watch(number: number, previous: previous, source: source)
@@ -398,9 +475,21 @@ private final class SessionSignals: @unchecked Sendable {
     }
 
     func take() -> [Int32: UInt] {
-        lock.withLock {
+        drainWakePipe()
+        return lock.withLock {
             defer { pending.removeAll(keepingCapacity: true) }
             return pending
+        }
+    }
+
+    private func drainWakePipe() {
+        guard readFD >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 64)
+        while true {
+            let n = Darwin.read(readFD, &buf, buf.count)
+            if n > 0 { continue }
+            if n < 0 && errno == EINTR { continue }
+            break
         }
     }
 }

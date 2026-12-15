@@ -253,6 +253,70 @@ final class ControlSocketTests: XCTestCase {
         }
     }
 
+    func testWaitUntilRunningRetriesNotRunningAndFailsFastOnFatalError() throws {
+        var attempts = 0
+        var slept: [useconds_t] = []
+        let connected = try ControlConnection.waitUntilRunning(
+            attempts: 10,
+            intervalMicroseconds: 1000,
+            sleep: { slept.append($0) }
+        ) {
+            attempts += 1
+            if attempts < 3 { throw ClientError.notRunning }
+            return "ok"
+        }
+        XCTAssertEqual(connected, "ok")
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(slept, [1000, 1000, 1000])
+
+        var exhausted = 0
+        let timedOut: String? = try ControlConnection.waitUntilRunning(
+            attempts: 4,
+            intervalMicroseconds: 500,
+            sleep: { _ in }
+        ) {
+            exhausted += 1
+            throw ClientError.notRunning
+        }
+        XCTAssertNil(timedOut)
+        XCTAssertEqual(exhausted, 4)
+
+        var fatalAttempts = 0
+        XCTAssertThrowsError(try ControlConnection.waitUntilRunning(
+            attempts: 60,
+            intervalMicroseconds: 250_000,
+            sleep: { _ in }
+        ) { () -> String in
+            fatalAttempts += 1
+            throw ClientError.io("permission denied")
+        }) { error in
+            guard case ClientError.io(let message) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertEqual(message, "permission denied")
+        }
+        XCTAssertEqual(fatalAttempts, 1)
+    }
+
+    func testCLIFastFailsOnIncompatibleDataLayoutWithoutWaiting() throws {
+        try withSocketRoot { root in
+            try Data("99\n".utf8).write(to: root.appendingPathComponent(DataLayout.markerName))
+            let proc = Process()
+            proc.executableURL = executable
+            proc.arguments = ["start", "demo"]
+            proc.currentDirectoryURL = root
+            proc.environment = ["CCHOUSE_HOME": root.path, "CCH_BACKGROUND": "1"]
+            proc.standardInput = FileHandle.nullDevice
+
+            let started = DispatchTime.now().uptimeNanoseconds
+            let result = try capture(proc)
+            let elapsed = DispatchTime.now().uptimeNanoseconds - started
+
+            XCTAssertEqual(result.status, 1)
+            XCTAssertLessThan(elapsed, 3_000_000_000, "CLI waited instead of fast-failing on incompatible layout")
+            XCTAssertTrue(result.error.contains("布局版本"), result.error)
+            XCTAssertTrue(result.error.contains("99"), result.error)
+        }
+    }
+
     func testPluginHelpVersionAndCCHTTYBypassEndToEnd() throws {
         try withSocketRoot { root in
             for args in [["plugin"], ["p"], ["plugin", "--help"], ["plugin", "-h"], ["plugin", "help"],

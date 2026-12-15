@@ -397,4 +397,58 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertNil(LogicalStateScripts.parseChromiumMajor("invalid"))
         XCTAssertNil(LogicalStateScripts.parseChromiumMajor("0.1.0"))
     }
+
+    func testInstallStagedClaudeHandlesShortOsWritesWithoutTruncation() throws {
+        let restoreScript = LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false)[2]
+        let marker = "install_staged_claude() {\n  python3 -I - \"$1\" \"$2\" <<'PY'\n"
+        guard let startRange = restoreScript.range(of: marker),
+              let endRange = restoreScript.range(of: "\nPY\n}", range: startRange.upperBound..<restoreScript.endIndex) else {
+            return XCTFail("Could not locate install_staged_claude Python block")
+        }
+        let embeddedPython = String(restoreScript[startRange.upperBound..<endRange.lowerBound])
+
+        let staged = tmpRoot.appendingPathComponent("short-write-stage", isDirectory: true)
+        let dest = tmpRoot.appendingPathComponent("short-write-dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: staged.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+
+        // >128 KiB payload to cover both multi-chunk reads and short writes within each chunk.
+        let largePayload = Data(repeating: 0x41, count: 140_000)
+        let smallPayload = Data("{\"shortWrite\":true,\"seq\":\"0123456789abcdef\"}\n".utf8)
+        try smallPayload.write(to: staged.appendingPathComponent(".claude.json"))
+        try largePayload.write(to: staged.appendingPathComponent(".claude/blob.bin"))
+
+        let scriptFile = tmpRoot.appendingPathComponent("install_staged.py")
+        try embeddedPython.write(to: scriptFile, atomically: true, encoding: .utf8)
+
+        try runPython("""
+        import os, runpy, sys
+        real_write = os.write
+        calls = [0]
+        def short_write(fd, data):
+            calls[0] += 1
+            chunk = memoryview(data)[:4096] if len(data) > 4096 else memoryview(data)[:7]
+            return real_write(fd, chunk)
+        os.write = short_write
+        script, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+        sys.argv = [script, src, dst]
+        runpy.run_path(script, run_name='__main__')
+        assert calls[0] > 35, f'expected many short writes, got {calls[0]}'
+        """, args: [scriptFile.path, staged.path, dest.path])
+
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent(".claude.json")), smallPayload)
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent(".claude/blob.bin")), largePayload)
+
+        // Zero-byte os.write must fail with verifyFailed instead of looping forever.
+        let zeroDest = tmpRoot.appendingPathComponent("zero-write-dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: zeroDest, withIntermediateDirectories: true)
+        let zeroRes = try runShell(["/usr/bin/env", "python3", "-I", "-c", """
+        import os, runpy, sys
+        os.write = lambda fd, data: 0
+        script, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+        sys.argv = [script, src, dst]
+        runpy.run_path(script, run_name='__main__')
+        """, scriptFile.path, staged.path, zeroDest.path])
+        XCTAssertEqual(zeroRes.code, LogicalStateScripts.verifyFailed)
+    }
 }

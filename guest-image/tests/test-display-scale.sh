@@ -210,5 +210,63 @@ cat "$2" >> "$TEST_LOG"
     assert observed[b'Net/ThemeName'] == b'"cchouse-dark"'
     for invalid in ('0', '02', '3'):
         assert apply(['light', invalid]) == 2
+
+    # cch-set-display-scale must preserve unrelated keys (e.g. Net/ThemeName) when updating Xft/DPI.
+    config.write_text('Xft/Antialias 1\nNet/ThemeName "cchouse-dark"\nXft/DPI 98304\nXft/DPI_Extra 7\n')
+    assert scale('2') == 0
+    lines = config.read_text().splitlines()
+    assert 'Xft/Antialias 1' in lines, lines
+    assert 'Net/ThemeName "cchouse-dark"' in lines, lines
+    assert 'Xft/DPI_Extra 7' in lines, lines
+    assert lines.count('Xft/DPI 196608') == 1, lines
+    assert all(not l.startswith('Xft/DPI ') or l == 'Xft/DPI 196608' for l in lines), lines
+
+    # --serve must preserve an existing Net/ThemeName while ensuring Xft/DPI exists.
+    config.write_text('Net/ThemeName "cchouse-dark"\n')
+    log.write_text('')
+    assert scale('--serve') == 0
+    served = config.read_text().splitlines()
+    assert 'Net/ThemeName "cchouse-dark"' in served, served
+    assert 'Xft/DPI 98304' in served, served
+
+    # Real concurrent execution of cch-set-color-scheme and cch-set-display-scale with kernel flock
+    # must succeed cleanly and preserve both Net/ThemeName and Xft/DPI.
+    real_flock_dir = root / 'real-flock-bin'
+    real_flock_dir.mkdir()
+    (real_flock_dir / 'flock').write_text(f'''#!{sys.executable} -I
+import fcntl, sys, time
+args = sys.argv[1:]
+timeout = None
+i = 0
+while i < len(args):
+    if args[i] == '-w':
+        timeout = float(args[i + 1])
+        i += 2
+    else:
+        fd = int(args[i])
+        i += 1
+deadline = None if timeout is None else time.monotonic() + timeout
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        if deadline is not None and time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.005)
+''')
+    (real_flock_dir / 'flock').chmod(0o755)
+    concurrent_env = dict(environment, PATH=f'{real_flock_dir}:{environment["PATH"]}', DISPLAY='')
+    (config.parent / 'xsettingsd.pid').unlink(missing_ok=True)
+    for idx in range(8):
+        scheme_arg = 'dark' if idx % 2 == 0 else 'light'
+        scale_arg = '2' if idx % 2 == 0 else '1'
+        p_scale = subprocess.Popen(['/bin/sh', files / 'cch-set-display-scale', scale_arg], env=concurrent_env)
+        p_scheme = subprocess.Popen([sys.executable, '-I', helper, scheme_arg], env=concurrent_env)
+        assert p_scale.wait(timeout=5) == 0, f'cch-set-display-scale failed on iter {idx}'
+        assert p_scheme.wait(timeout=5) == 0, f'cch-set-color-scheme failed on iter {idx}'
+        final_lines = config.read_text().splitlines()
+        assert f'Xft/DPI {98304 * int(scale_arg)}' in final_lines, final_lines
+        assert f'Net/ThemeName "cchouse-{scheme_arg}"' in final_lines, final_lines
 print('guest display: DRM updates, native scale, startup, merged Xft and XSettings in either order')
 PY

@@ -265,5 +265,51 @@ exit "${TEST_DCONF_EXIT:-0}"
     directory.rmdir()
     directory.symlink_to(dotfiles)
     assert run('light') != 0 and not (dotfiles / 'gtk-3.0').exists()
+
+    # Contention on display-scale.lock must block up to ~1s instead of failing immediately (LOCK_NB).
+    lock_path = state / 'display-scale.lock'
+    conf.write_text('Xft/DPI 196608\n')
+    holder = subprocess.Popen(
+        [sys.executable, '-I', '-c',
+         'import fcntl, os, sys, time\n'
+         'fd = os.open(sys.argv[1], os.O_CREAT | os.O_WRONLY, 0o600)\n'
+         'fcntl.flock(fd, fcntl.LOCK_EX)\n'
+         'sys.stdout.write("locked\\n"); sys.stdout.flush()\n'
+         'time.sleep(float(sys.argv[2]))\n',
+         str(lock_path), '0.2'],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == 'locked'
+        started = time.monotonic()
+        scope['merge']({b'Net/ThemeName': b'"cchouse-dark"'})
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.15, f'merge did not wait for lock ({elapsed:.3f}s)'
+        assert conf.read_text() == 'Xft/DPI 196608\nNet/ThemeName "cchouse-dark"\n'
+    finally:
+        holder.wait(timeout=5)
+
+    # A permanently held lock must time out around 1s rather than failing immediately or hanging.
+    holder = subprocess.Popen(
+        [sys.executable, '-I', '-c',
+         'import fcntl, os, sys, time\n'
+         'fd = os.open(sys.argv[1], os.O_CREAT | os.O_WRONLY, 0o600)\n'
+         'fcntl.flock(fd, fcntl.LOCK_EX)\n'
+         'sys.stdout.write("locked\\n"); sys.stdout.flush()\n'
+         'time.sleep(3)\n',
+         str(lock_path)],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == 'locked'
+        started = time.monotonic()
+        try:
+            scope['merge']({b'Net/ThemeName': b'"cchouse-light"'})
+            raise AssertionError('merge succeeded while lock was held')
+        except OSError:
+            elapsed = time.monotonic() - started
+            assert 0.8 <= elapsed < 2.5, f'unexpected lock timeout duration: {elapsed:.3f}s'
+        assert conf.read_text() == 'Xft/DPI 196608\nNet/ThemeName "cchouse-dark"\n'
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
 print('guest color scheme: GTK merge, CSS ownership, bounded dconf, verified XSettings reload and repair')
 PY
