@@ -262,28 +262,27 @@ private final class ChunkedDownloadStream: @unchecked Sendable {
     }
 
     func yield(_ data: Data) {
-        let (cont, taskToSuspend): (AsyncThrowingStream<Data, Error>.Continuation?, URLSessionDataTask?) = lock.withLock {
-            guard !finished else { return (nil, nil) }
+        let cont: AsyncThrowingStream<Data, Error>.Continuation? = lock.withLock {
+            guard !finished else { return nil }
             bufferedBytes += data.count
-            var suspendTask: URLSessionDataTask?
             if !isSuspended && bufferedBytes >= Self.highWaterBytes {
                 isSuspended = true
-                suspendTask = dataTask
+                // Call suspend() under lock before yielding so noteConsumed()'s resume()
+                // can never overtake suspend() and leave dataTask permanently suspended.
+                dataTask?.suspend()
             }
-            return (streamContinuation, suspendTask)
+            return streamContinuation
         }
         cont?.yield(data)
-        taskToSuspend?.suspend()
     }
 
     func noteConsumed(_ byteCount: Int) {
-        let taskToResume: URLSessionDataTask? = lock.withLock {
+        lock.withLock {
             bufferedBytes = max(0, bufferedBytes - byteCount)
-            guard !finished && isSuspended && bufferedBytes <= Self.lowWaterBytes else { return nil }
+            guard !finished && isSuspended && bufferedBytes <= Self.lowWaterBytes else { return }
             isSuspended = false
-            return dataTask
+            dataTask?.resume()
         }
-        taskToResume?.resume()
     }
 
     func complete(error: Error?) {
