@@ -29,7 +29,7 @@ require_check(!preflight.key?('if') && !preflight.key?('needs') && preflight['ti
 # Each exact job condition defines which scopes can request its runner.
 {
   'shell-linux' => "needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'swift'",
-  'native' => "needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && (needs.preflight.outputs.kind != 'scripts' || needs.preflight.outputs.mac_shell == 'true')",
+  'native' => "needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && (needs.preflight.outputs.kind != 'scripts' || needs.preflight.outputs.mac_shell != 'false')",
   'guestd-linux' => "needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'scripts' && needs.preflight.outputs.kind != 'swift'",
 }.each do |job_id, condition|
   job = daily_jobs.fetch(job_id)
@@ -132,7 +132,7 @@ require_check(mac_shell_only && mac_shell_only['if'] == "needs.preflight.outputs
               mac_shell_only.dig('env', 'CCH_HOSTILE') == '1' &&
               mac_shell_only.fetch('run').include?('bash scripts/ci-native.sh --mac-shell-only'),
               'scripts scope with mac_shell=true must run only the macOS shell lane without Rust/Swift setup')
-mac_shell_env = "${{ needs.preflight.outputs.mac_shell == 'true' && '1' || '0' }}"
+mac_shell_env = "${{ needs.preflight.outputs.mac_shell != 'false' && '1' || '0' }}"
 full = native_steps.find { |step| step['name'] == 'Build and test from the checked-in lockfiles' }
 require_check(full && full['if'] == "needs.preflight.outputs.kind != 'scripts' && needs.preflight.outputs.kind != 'swift'" &&
               full.dig('env', 'CCH_CI_MAC_SHELL') == mac_shell_env &&

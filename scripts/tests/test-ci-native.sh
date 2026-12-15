@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 root = Path(sys.argv[1])
 native = root / 'scripts/ci-native.sh'
@@ -35,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix='cch-ci-native-') as name:
     real_python = sys.executable
     stub = tools / 'dispatch'
     stub.write_text(f'''#!{real_python}
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 tool = Path(sys.argv[0]).name
 def record(entry):
@@ -55,6 +57,15 @@ elif tool == 'python3':
         for leaked in ('CCH_CI_MAC_SHELL', 'CCH_CI_NATIVE_MODE', 'CARGO_ENCODED_RUSTFLAGS', 'CCH_NETHELPER', 'RUSTFLAGS'):
             assert leaked not in os.environ, f'leaked env var into macOS shell runner: {{leaked}}'
         record(['python3', *sys.argv[1:]])
+        if os.environ.get('TEST_HANG_DIR'):
+            hdir = Path(os.environ['TEST_HANG_DIR'])
+            sleeper = subprocess.Popen(['sleep', '60'])
+            (hdir / 'stub.pid').write_text(str(os.getpid()))
+            (hdir / 'child.pid').write_text(str(sleeper.pid))
+            print('stub-mac-shell-progress-before-term', flush=True)
+            (hdir / 'ready').write_text('1')
+            sleeper.wait()
+            sys.exit(0)
         if os.environ.get('TEST_CONCURRENCY_DIR'):
             cdir = Path(os.environ['TEST_CONCURRENCY_DIR'])
             (cdir / 'shell-started').write_text('1')
@@ -100,6 +111,8 @@ elif tool in ('cargo', 'rustup', 'swift'):
                 while time.monotonic() < deadline and not (cdir / 'shell-started').exists():
                     time.sleep(0.02)
                 assert (cdir / 'shell-started').exists(), 'swift test did not overlap with macOS shell runner'
+        if sys.argv[1] == 'test' and sys.argv[sys.argv.index('--package-path') + 1] == 'cli' and os.environ.get('TEST_HANG_DIR'):
+            (Path(os.environ['TEST_HANG_DIR']) / 'swift-done').write_text('1')
         if os.environ.get('TEST_SWIFT_FAIL') == '1' and sys.argv[1] == 'test':
             sys.exit(9)
 ''')
@@ -209,5 +222,40 @@ elif tool in ('cargo', 'rustup', 'swift'):
     assert len(mac_only_env) == 1 and mac_only_env[0][0] == 'python3' and mac_only_env[0][-2:] == ['--lane', 'macos']
     run('--mac-shell-only', expected=7, TEST_MAC_SHELL_FAIL='1')
     assert run('--mac-shell-only', expected=1, TEST_ARCH='x86_64') == []
-print('ci-native: lockfiles, strict warnings, exact cache hit, macOS shell overlap, release builds, failures and numeric Xcode selection passed')
+
+    # SIGTERM while background macOS shell runner is still active must kill stub + descendants and flush progress log.
+    hang_dir = work / 'hang'
+    hang_dir.mkdir()
+    log.write_text('')
+    mounts.write_text('')
+    hang_proc = subprocess.Popen(
+        ['bash', native, 'test'],
+        env=dict(env, CCH_CI_MAC_SHELL='1', TEST_HANG_DIR=str(hang_dir)),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline and not ((hang_dir / 'ready').exists() and (hang_dir / 'swift-done').exists()):
+        time.sleep(0.05)
+    assert (hang_dir / 'ready').exists() and (hang_dir / 'swift-done').exists(), 'background stub or swift test did not reach wait state'
+    stub_pid = int((hang_dir / 'stub.pid').read_text().strip())
+    child_pid = int((hang_dir / 'child.pid').read_text().strip())
+    hang_proc.send_signal(signal.SIGTERM)
+    hang_out, hang_err = hang_proc.communicate(timeout=10)
+    assert hang_proc.returncode == 143, f'expected 143 on SIGTERM, got {hang_proc.returncode}: stdout={hang_out!r} stderr={hang_err!r}'
+    assert 'stub-mac-shell-progress-before-term' in hang_out, f'interrupted macOS shell log was not flushed: {hang_out!r}'
+    for label, pid in (('stub', stub_pid), ('sleep child', child_pid)):
+        dead = False
+        for _ in range(40):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                dead = True
+                break
+            time.sleep(0.05)
+        assert dead, f'orphan {label} process {pid} survived SIGTERM'
+    for volume in mounts.read_text().splitlines():
+        assert not Path(volume).parent.exists(), 'Temporary APFS mount was not cleaned after SIGTERM'
+print('ci-native: lockfiles, strict warnings, exact cache hit, macOS shell overlap, signal cleanup, release builds, failures and numeric Xcode selection passed')
 PY

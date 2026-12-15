@@ -95,7 +95,7 @@ jobs:
     name: Rust, App and CLI
     runs-on: macos-15
     needs: preflight
-    if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && (needs.preflight.outputs.kind != 'scripts' || needs.preflight.outputs.mac_shell == 'true')
+    if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && (needs.preflight.outputs.kind != 'scripts' || needs.preflight.outputs.mac_shell != 'false')
     timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -162,7 +162,7 @@ jobs:
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
-          CCH_CI_MAC_SHELL: ${{ needs.preflight.outputs.mac_shell == 'true' && '1' || '0' }}
+          CCH_CI_MAC_SHELL: ${{ needs.preflight.outputs.mac_shell != 'false' && '1' || '0' }}
           CCH_HOSTILE: '1'
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -176,7 +176,7 @@ jobs:
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
-          CCH_CI_MAC_SHELL: ${{ needs.preflight.outputs.mac_shell == 'true' && '1' || '0' }}
+          CCH_CI_MAC_SHELL: ${{ needs.preflight.outputs.mac_shell != 'false' && '1' || '0' }}
           CCH_HOSTILE: '1'
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'

@@ -180,11 +180,13 @@ for expected_macos in (
     "scripts/tests/test-release.sh",
     "scripts/tests/test-install-sh.sh",
     "scripts/tests/test-ci-native.sh",
+    "scripts/tests/test-m1-gate-hostile.sh",
     "guest-image/tests/test-data-root-guard.sh",
     "guest-image/tests/test-first-use-claude.sh",
     "guest-image/tests/test-write-manifest.sh",
 ):
     assert expected_macos in macos_set, f"{expected_macos} missing from macos lane"
+    assert expected_macos not in linux_set, f"{expected_macos} must not be in linux lane"
 
 # Any unlisted/new test script defaults to the macos lane (never silently skipped).
 unlisted = work / "scripts/test-new-unlisted.sh"
@@ -205,6 +207,46 @@ zero = subprocess.run(
 )
 assert zero.returncode == 0, zero.stderr
 assert "Summary: 0/0 passed" in zero.stdout
+
+# SIGTERM must terminate active test scripts and their descendant processes (no orphans).
+import os, signal, time
+hang_dir = work / "sigterm"
+hang_dir.mkdir()
+hang_script = hang_dir / "test-hang.sh"
+hang_script.write_text(f"""#!/usr/bin/env bash
+set -euo pipefail
+sleep 60 &
+child_pid=$!
+printf '%s\\n' "$$" > "{hang_dir}/bash.pid"
+printf '%s\\n' "$child_pid" > "{hang_dir}/sleep.pid"
+touch "{hang_dir}/ready"
+wait "$child_pid"
+""")
+proc = subprocess.Popen(
+    ["python3", "-I", str(runner), str(hang_script)],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline and not (hang_dir / "ready").exists():
+    time.sleep(0.05)
+assert (hang_dir / "ready").exists(), "hang script did not start in time"
+bash_pid = int((hang_dir / "bash.pid").read_text().strip())
+sleep_pid = int((hang_dir / "sleep.pid").read_text().strip())
+proc.send_signal(signal.SIGTERM)
+_, err = proc.communicate(timeout=10)
+assert proc.returncode == 143, f"expected 143 on SIGTERM, got {proc.returncode}: {err!r}"
+for label, pid in (("bash", bash_pid), ("sleep", sleep_pid)):
+    dead = False
+    for _ in range(40):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            dead = True
+            break
+        time.sleep(0.05)
+    assert dead, f"orphan {label} process {pid} survived SIGTERM"
 PY
 
 echo "PASS: run-shell-tests parallel execution, M1 serialization, lane partition, and exit propagation"

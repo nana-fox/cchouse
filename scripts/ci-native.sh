@@ -16,24 +16,22 @@ if [ "$(uname -m)" != arm64 ]; then
   exit 1
 fi
 
-run_mac_shell_clean() {
-  local use_nice="${1:-0}"
-  (
-    unset CARGO_ENCODED_RUSTFLAGS CARGO_TERM_COLOR CARGO_PROFILE_RELEASE_STRIP \
-      CCH_NETHELPER CCH_CI_MAC_SHELL CCH_CI_NATIVE_MODE CCH_APP_CACHE_HIT CCH_CLI_CACHE_HIT \
-      RUSTFLAGS
-    export CCH_HOSTILE="${CCH_HOSTILE:-1}"
-    if [ "$use_nice" = "1" ]; then
-      exec nice -n 10 python3 -I "$ROOT/scripts/run-shell-tests.py" --lane macos
-    else
-      exec python3 -I "$ROOT/scripts/run-shell-tests.py" --lane macos
-    fi
-  )
-}
+mac_shell_clean_env=(
+  env
+  -u CARGO_ENCODED_RUSTFLAGS
+  -u CARGO_TERM_COLOR
+  -u CARGO_PROFILE_RELEASE_STRIP
+  -u CCH_NETHELPER
+  -u CCH_CI_MAC_SHELL
+  -u CCH_CI_NATIVE_MODE
+  -u CCH_APP_CACHE_HIT
+  -u CCH_CLI_CACHE_HIT
+  -u RUSTFLAGS
+  "CCH_HOSTILE=${CCH_HOSTILE:-1}"
+)
 
 if [ "$mode" = "--mac-shell-only" ]; then
-  run_mac_shell_clean 0
-  exit $?
+  exec "${mac_shell_clean_env[@]}" python3 -I "$ROOT/scripts/run-shell-tests.py" --lane macos
 fi
 
 unset RUSTFLAGS
@@ -126,20 +124,43 @@ elif [ "${CCH_CI_MAC_SHELL:-0}" = "1" ]; then
 
   mac_shell_pid=""
   mac_shell_log="$(mktemp "${TMPDIR:-/tmp}/cch-ci-mac-shell.XXXXXX")"
+  mac_shell_log_flushed=0
+  mac_shell_start="$SECONDS"
   cleanup_mac_shell() {
-    if [ -n "$mac_shell_pid" ] && kill -0 "$mac_shell_pid" 2>/dev/null; then
-      kill "$mac_shell_pid" 2>/dev/null || true
+    if [ -n "$mac_shell_pid" ]; then
+      kill -TERM -- "-$mac_shell_pid" 2>/dev/null || kill -TERM "$mac_shell_pid" 2>/dev/null || true
+      local attempt
+      for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if ! kill -0 -- "-$mac_shell_pid" 2>/dev/null && ! kill -0 "$mac_shell_pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 -- "-$mac_shell_pid" 2>/dev/null || kill -0 "$mac_shell_pid" 2>/dev/null; then
+        kill -KILL -- "-$mac_shell_pid" 2>/dev/null || kill -KILL "$mac_shell_pid" 2>/dev/null || true
+      fi
       wait "$mac_shell_pid" 2>/dev/null || true
+      mac_shell_pid=""
+    fi
+    if [ "$mac_shell_log_flushed" -eq 0 ] && [ -n "$mac_shell_log" ] && [ -s "$mac_shell_log" ]; then
+      printf '=== macOS shell tests (lane: macos, interrupted after %s s) ===\n' "$((SECONDS - mac_shell_start))"
+      cat "$mac_shell_log"
+      mac_shell_log_flushed=1
     fi
     if [ -n "$mac_shell_log" ]; then
       rm -f -- "$mac_shell_log"
+      mac_shell_log=""
     fi
   }
   trap cleanup_mac_shell EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-  mac_shell_start="$SECONDS"
-  run_mac_shell_clean 1 >"$mac_shell_log" 2>&1 &
+  # Launch directly (no wrapper subshell) in its own process group so signals clean up the entire tree.
+  set -m
+  "${mac_shell_clean_env[@]}" nice -n 10 python3 -I "$ROOT/scripts/run-shell-tests.py" --lane macos >"$mac_shell_log" 2>&1 &
   mac_shell_pid=$!
+  set +m
 
   swift_status=0
   run_swift app "${CCH_APP_CACHE_HIT:-false}" test true || swift_status=$?
@@ -152,6 +173,7 @@ elif [ "${CCH_CI_MAC_SHELL:-0}" = "1" ]; then
   mac_shell_pid=""
   printf '=== macOS shell tests (lane: macos, %s s, exit %s) ===\n' "$((SECONDS - mac_shell_start))" "$mac_shell_status"
   cat "$mac_shell_log"
+  mac_shell_log_flushed=1
   rm -f -- "$mac_shell_log"
   mac_shell_log=""
 

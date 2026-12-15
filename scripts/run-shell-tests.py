@@ -7,6 +7,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path, PurePosixPath
+import signal
 import subprocess
 import sys
 import threading
@@ -21,7 +22,6 @@ VALID_LANES = ("all", "linux", "macos")
 LINUX_LANE_TESTS = frozenset({
     "scripts/tests/test-ci-workflows.sh",
     "scripts/tests/test-m1-gate-doh.sh",
-    "scripts/tests/test-m1-gate-hostile.sh",
     "scripts/tests/test-m1-gate-secrets.sh",
     "scripts/tests/test-m1-gate-timeout.sh",
     "scripts/tests/test-pre-commit-hook.sh",
@@ -130,23 +130,81 @@ def build_lanes(paths: list[str]) -> list[list[str]]:
     return [lane for _, _, lane in lanes]
 
 
-def run_script(path: str) -> tuple[str, int, float, str]:
+class _SignalExit(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _signal_proc_group(proc: subprocess.Popen[str], signum: int) -> None:
+    try:
+        os.killpg(proc.pid, signum)
+    except OSError:
+        pass
+
+
+def terminate_active_procs(
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+    grace_seconds: float = 2.0,
+) -> None:
+    with proc_lock:
+        procs = list(active_procs)
+    for proc in procs:
+        _signal_proc_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc in procs):
+            return
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None:
+            _signal_proc_group(proc, signal.SIGKILL)
+
+
+def run_script(
+    path: str,
+    cancel_event: threading.Event,
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+) -> tuple[str, int, float, str]:
+    if cancel_event.is_set():
+        return path, 143, 0.0, ""
     started = time.monotonic()
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         ["bash", path],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         errors="replace",
+        start_new_session=True,
     )
+    with proc_lock:
+        active_procs.add(proc)
+        should_abort = cancel_event.is_set()
+    if should_abort:
+        _signal_proc_group(proc, signal.SIGTERM)
+    try:
+        output, _ = proc.communicate()
+    finally:
+        with proc_lock:
+            active_procs.discard(proc)
     elapsed = time.monotonic() - started
-    return path, proc.returncode, elapsed, proc.stdout
+    return path, proc.returncode, elapsed, output
 
 
-def run_lane(lane: list[str], print_lock: threading.Lock) -> list[tuple[str, int, float]]:
+def run_lane(
+    lane: list[str],
+    print_lock: threading.Lock,
+    cancel_event: threading.Event,
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+) -> list[tuple[str, int, float]]:
     results: list[tuple[str, int, float]] = []
     for path in lane:
-        _, code, elapsed, output = run_script(path)
+        if cancel_event.is_set():
+            break
+        _, code, elapsed, output = run_script(path, cancel_event, active_procs, proc_lock)
         results.append((path, code, elapsed))
         status = "PASS" if code == 0 else f"FAIL({code})"
         with print_lock:
@@ -227,11 +285,38 @@ def main(argv: list[str]) -> int:
 
     all_results: list[tuple[str, int, float]] = []
     print_lock = threading.Lock()
+    proc_lock = threading.Lock()
+    active_procs: set[subprocess.Popen[str]] = set()
+    cancel_event = threading.Event()
     started_all = time.monotonic()
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(run_lane, lane, print_lock) for lane in lanes]
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        cancel_event.set()
+        raise _SignalExit(signum)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+    prev_sigint = signal.signal(signal.SIGINT, handle_signal)
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
+        futures = [
+            pool.submit(run_lane, group, print_lock, cancel_event, active_procs, proc_lock)
+            for group in lanes
+        ]
         for future in as_completed(futures):
             all_results.extend(future.result())
+    except _SignalExit as exc:
+        cancel_event.set()
+        # Ignore further termination signals while reaping child process groups.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        terminate_active_procs(active_procs, proc_lock)
+        pool.shutdown(wait=True, cancel_futures=True)
+        print(f"Interrupted by signal {exc.signum}; terminated active test process groups", file=sys.stderr, flush=True)
+        return 128 + exc.signum
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
 
     failed = [item for item in all_results if item[1] != 0]
     total_elapsed = time.monotonic() - started_all
