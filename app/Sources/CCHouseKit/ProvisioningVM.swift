@@ -126,23 +126,98 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
             outcome = .failure(error)
         }
 
-        // Cancellation must still wait for Virtualization.framework to release writable storage.
-        // stop() can race the guest's own shutdown. Inspect the terminal state in either case.
-        while vm.state != .stopped && vm.state != .error {
-            if vm.canStop { try? await vm.stop() }
-            if vm.state != .stopped && vm.state != .error {
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { continuation.resume() }
-                }
-            }
-        }
+        // Cancellation must still wait for Virtualization.framework to release writable storage,
+        // but stay bounded so a wedged VM cannot loop forever.
+        let reachedTerminal = await Self.awaitStop(
+            isTerminal: { vm.state == .stopped || vm.state == .error },
+            canStop: { vm.canStop },
+            stop: { try await vm.stop() }
+        )
         try? pipe.fileHandleForWriting.close()
         drain.begin()
         let events = await serial.result
+        // Report unstopped storage before Task cancellation so callers never treat a still-mounted
+        // disk as cleanly released.
+        guard reachedTerminal else { throw ProvisioningError.timedOut }
         try Task.checkCancellation()
         try outcome.get()
         let cleanShutdown = if case .success? = stopped { true } else { false }
         return try events.get().result(didShutDownCleanly: cleanShutdown)
+    }
+
+    nonisolated static let stopTimeout: Duration = .seconds(10)
+
+    private final class StopAttemptBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        private var settled = false
+
+        func install(_ continuation: CheckedContinuation<Bool, Never>) {
+            lock.withLock { self.continuation = continuation }
+        }
+
+        func finish(_ completed: Bool) {
+            let cont: CheckedContinuation<Bool, Never>? = lock.withLock {
+                guard !settled else { return nil }
+                settled = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(returning: completed)
+        }
+    }
+
+    /// Bounded stop convergence: retries `stop()` until terminal state or `limit` elapses,
+    /// racing each `stop()` invocation against the remaining deadline so a wedged callback cannot hang.
+    @discardableResult
+    static func awaitStop(limit: Duration = stopTimeout,
+                          pollInterval: Duration = .milliseconds(50),
+                          isTerminal: @MainActor () -> Bool,
+                          canStop: @MainActor () -> Bool,
+                          stop: @escaping @MainActor () async throws -> Void) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + limit
+        func milliseconds(_ d: Duration) -> Int {
+            max(1, Int(d.components.seconds * 1_000) + Int(d.components.attoseconds / 1_000_000_000_000_000))
+        }
+        while !isTerminal() {
+            if clock.now >= deadline {
+                NSLog("cchouse: ProvisioningVM stop timed out after \(limit); forcing cleanup")
+                return false
+            }
+            if canStop() {
+                let remaining = deadline - clock.now
+                let remainingMs = milliseconds(remaining)
+                let box = StopAttemptBox()
+                let completedBeforeDeadline = await withCheckedContinuation { continuation in
+                    box.install(continuation)
+                    Task { @MainActor in
+                        try? await stop()
+                        box.finish(true)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(remainingMs)) {
+                        box.finish(false)
+                    }
+                }
+                if !completedBeforeDeadline {
+                    NSLog("cchouse: ProvisioningVM stop() hung past \(limit); forcing cleanup")
+                    return false
+                }
+            }
+            if isTerminal() { return true }
+            if clock.now >= deadline {
+                NSLog("cchouse: ProvisioningVM stop timed out after \(limit); forcing cleanup")
+                return false
+            }
+            let remaining = deadline - clock.now
+            let step = min(pollInterval, max(remaining, .milliseconds(1)))
+            let ms = milliseconds(step)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { continuation.resume() }
+            }
+        }
+        return true
     }
 
     private final class SerialDrain: @unchecked Sendable {

@@ -330,6 +330,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     #if DEBUG
     var onStartVMForTesting: ((VMResourcePlan, VMBootPurpose, ((Result<Void, Error>) -> Void)?) -> Bool)?
     var onStopForTesting: ((@escaping () -> Void) -> Void)?
+    var stopTargetForTesting: StopTarget?
+    var stopGraceForTesting: TimeInterval?
+    var hardStopRetryLimitForTesting: Duration?
+    var hardStopRetryIntervalForTesting: TimeInterval?
+    var probeHelperOverrideForTesting: URL?
+    var probeSigkillGraceForTesting: TimeInterval?
+    func setUpstreamForTesting(_ ep: UpstreamEndpoint?) { upstream = ep }
+    func runOnNetQueueForTesting(_ work: @escaping @Sendable () -> Void) {
+        hasNetworkActivity = true
+        netQueue.async(execute: work)
+    }
     #endif
 
     /// True when the account is currently running with fewer resources than required by Claude Desktop.
@@ -376,8 +387,124 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var gateway: Gateway? { didSet { publishHostRevocation() } }
     private var xray: XraySupervisor
     private let networkLog: NetworkEventLog
+    /// Thread-safe registry of active `ProxyProbe` cancellation handles for this account.
+    final class ActiveProbeTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [UUID: ProxyProbe.Cancellation] = [:]
+
+        func register(_ token: ProxyProbe.Cancellation) -> UUID {
+            let id = UUID()
+            lock.withLock { entries[id] = token }
+            return id
+        }
+
+        func unregister(_ id: UUID) {
+            _ = lock.withLock { entries.removeValue(forKey: id) }
+        }
+
+        func cancel(_ id: UUID) {
+            let token = lock.withLock { entries.removeValue(forKey: id) }
+            token?.cancel()
+        }
+
+        func cancelAll() {
+            let tokens = lock.withLock { () -> [ProxyProbe.Cancellation] in
+                let all = Array(entries.values)
+                entries.removeAll()
+                return all
+            }
+            for token in tokens { token.cancel() }
+        }
+    }
+
+    /// Single-shot continuation box so Task cancellation can immediately unblock a VM start wait.
+    final class StartContinuationBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var settled = false
+        private var succeeded = false
+
+        var wasCompletedSuccessfully: Bool { lock.withLock { succeeded } }
+
+        func install(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+            lock.withLock {
+                guard !settled else { return false }
+                self.continuation = continuation
+                return true
+            }
+        }
+
+        func resume(with result: Result<Void, Error>) {
+            let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+                guard !settled else { return nil }
+                settled = true
+                if case .success = result { succeeded = true }
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(with: result)
+        }
+
+        func cancel() {
+            let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+                guard !settled else { return nil }
+                settled = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    struct StopTarget {
+        let id: ObjectIdentifier
+        let state: @MainActor () -> VZVirtualMachine.State
+        let canStop: @MainActor () -> Bool
+        let stop: @MainActor (@escaping @Sendable (Error?) -> Void) -> Void
+
+        init(id: ObjectIdentifier,
+             state: @escaping @MainActor () -> VZVirtualMachine.State,
+             canStop: @escaping @MainActor () -> Bool,
+             stop: @escaping @MainActor (@escaping @Sendable (Error?) -> Void) -> Void) {
+            self.id = id
+            self.state = state
+            self.canStop = canStop
+            self.stop = stop
+        }
+
+        init(_ machine: VZVirtualMachine) {
+            nonisolated(unsafe) let target = machine
+            self.id = ObjectIdentifier(machine)
+            self.state = { target.state }
+            self.canStop = { target.canStop }
+            self.stop = { completion in
+                target.stop { error in completion(error) }
+            }
+        }
+    }
+
+    nonisolated static let gracefulStopGrace: TimeInterval = 12
+    nonisolated static let hardStopRetrySeconds: TimeInterval = 10
+    nonisolated static let hardStopRetryLimit: Duration = .seconds(10)
+    nonisolated static let quitNetworkDrainLimit: TimeInterval = 2
+
     private var upstream: UpstreamEndpoint?
+    /// Serializes fast Xray child lifecycle (`start` / `stop`); slow exit probes run on `probeQueue`.
     private let netQueue = DispatchQueue(label: "cchouse.net")
+    private let probeQueue = DispatchQueue(label: "cchouse.probe", attributes: .concurrent)
+    nonisolated let probeTracker = ActiveProbeTracker()
+    private var recheckProbeID: UUID?
+    private var hasNetworkActivity = false
+    private var waitingForStartToStop = false
+    private var hardStopInFlight = false
+    private var hardStopRetryScheduled = false
+    private var hardStopDeadline: ContinuousClock.Instant?
+    /// Set when a VM fails to stop within `hardStopRetryLimit` outside App quit. While set, the VM
+    /// reference is retained and all disk/lifecycle actions are refused until the VM actually stops
+    /// or cchouse quits, preventing double-mounting or mutating a live ext4 disk.
+    @Published private(set) var stopWedged = false
     /// Host path changes revoke through this from the network watcher queue.
     nonisolated let hostRevocation: HostRevocationHandle
     // Gateway commands cannot wait behind a potentially slow Xray launch or exit probe.
@@ -459,6 +586,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         self.restorePending = store.isRestorePending(config.id)
         self.restoredFolderNames = store.restoredFolderNames(config.id)
         super.init()
+        _ = plugins // wire NetGate revocation → probe cancellation from construction
         store.desktopCatalog.attach(self)
     }
 
@@ -1095,6 +1223,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                         self.startTimers()
                     }
                 case .finishStop:
+                    self?.waitingForStartToStop = false
                     self?.finishStopping(machine)
                 case .startFailed:
                     if case .failure(let e) = r { self?.teardown(error: e.localizedDescription) }
@@ -1139,8 +1268,52 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             completion?()
             return true
         }
-        if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return true }
+        if vmState == .stopping {
+            if stopWedged, admissionClosed {
+                if let completion { stopWaiters.append(completion) }
+                teardown(error: nil)
+                return true
+            }
+            if let completion { stopWaiters.append(completion) }
+            if immediate, !waitingForStartToStop, !stopWedged {
+                if let machine = vm {
+                    finishStopping(machine)
+                } else {
+                    #if DEBUG
+                    if let target = stopTargetForTesting {
+                        finishStoppingTarget(target)
+                    }
+                    #endif
+                }
+            }
+            return true
+        }
         #if DEBUG
+        if vm == nil, let target = stopTargetForTesting {
+            var next = vmState
+            guard let disposition = Self.beginStopping(&next) else { completion?(); return true }
+            if let completion { stopWaiters.append(completion) }
+            plugins.proxy.closeAll()
+            vmState = next
+            shareFence.stopped()
+            netGate.close()
+            cancelAllProbes()
+            pauseNetwork()
+            terminal.close()
+            if disposition == .waitForStart {
+                waitingForStartToStop = true
+                return true
+            }
+            if immediate {
+                finishStoppingTarget(target)
+                return true
+            }
+            let grace = stopGraceForTesting ?? Self.gracefulStopGrace
+            DispatchQueue.main.asyncAfter(deadline: .now() + grace) { [weak self] in
+                self?.finishStoppingTarget(target)
+            }
+            return true
+        }
         if vm == nil, vmState == .running || vmState == .starting, let onStopForTesting {
             vmState = .stopping
             onStopForTesting { [weak self] in
@@ -1159,11 +1332,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         // Close admission, then wait for the ordered pause to revoke any command already admitted.
         // Nothing re-arms during the grace period.
         netGate.close()
+        cancelAllProbes()
         pauseNetwork()
         terminal.close()
         // VZ cannot stop a machine during its start operation. The start callback above owns its
         // cancellation and retains the instance until it can stop or has failed to start.
-        if disposition == .waitForStart { return true }
+        if disposition == .waitForStart {
+            waitingForStartToStop = true
+            return true
+        }
         if immediate {
             finishStopping(machine)
             return true
@@ -1171,41 +1348,128 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         if machine.canRequestStop {
             try? machine.requestStop()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.gracefulStopGrace) { [weak self] in
             self?.finishStopping(machine)
         }
         return true
     }
 
+    private func isCurrentStopTarget(_ target: StopTarget) -> Bool {
+        if vm.map(ObjectIdentifier.init) == target.id { return true }
+        #if DEBUG
+        if let testTarget = stopTargetForTesting, testTarget.id == target.id { return true }
+        #endif
+        return false
+    }
+
+    private var effectiveHardStopRetryLimit: Duration {
+        #if DEBUG
+        if let override = hardStopRetryLimitForTesting { return override }
+        #endif
+        return Self.hardStopRetryLimit
+    }
+
+    private var effectiveHardStopRetryInterval: TimeInterval {
+        #if DEBUG
+        if let override = hardStopRetryIntervalForTesting { return override }
+        #endif
+        return 1
+    }
+
+    private static func timeInterval(for duration: Duration) -> TimeInterval {
+        let c = duration.components
+        return TimeInterval(c.seconds) + TimeInterval(c.attoseconds) / 1e18
+    }
+
     private func finishStopping(_ machine: VZVirtualMachine) {
-        guard vm === machine, vmState == .stopping else { return }
-        switch machine.state {
+        finishStoppingTarget(StopTarget(machine))
+    }
+
+    private func finishStoppingTarget(_ target: StopTarget) {
+        guard isCurrentStopTarget(target), vmState == .stopping, !stopWedged else { return }
+        switch target.state() {
         case .stopped, .error:
             teardown(error: nil)
         default:
-            if machine.canStop {
-                nonisolated(unsafe) let target = machine
-                machine.stop { [weak self] error in
+            let now = ContinuousClock.now
+            if let deadline = hardStopDeadline, now >= deadline {
+                handleHardStopTimeout(for: target)
+                return
+            }
+            if hardStopDeadline == nil {
+                let limit = effectiveHardStopRetryLimit
+                let deadline = now.advanced(by: limit)
+                hardStopDeadline = deadline
+                // One-shot watchdog guarantees convergence even if `target.stop` never invokes its callback.
+                let delay = max(0, Self.timeInterval(for: limit))
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.vmState == .stopping, self.isCurrentStopTarget(target),
+                          self.hardStopDeadline == deadline, !self.stopWedged else { return }
+                    self.handleHardStopTimeout(for: target)
+                }
+            }
+            if hardStopInFlight { return }
+            if target.canStop() {
+                hardStopInFlight = true
+                target.stop { [weak self] error in
                     let failed = error != nil
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let self, self.vm === target, self.vmState == .stopping else { return }
-                            if !failed && (target.state == .stopped || target.state == .error) {
+                            guard let self, self.isCurrentStopTarget(target), self.vmState == .stopping else { return }
+                            self.hardStopInFlight = false
+                            if self.stopWedged {
+                                if !failed && (target.state() == .stopped || target.state() == .error) {
+                                    self.teardown(error: nil)
+                                }
+                                return
+                            }
+                            if !failed && (target.state() == .stopped || target.state() == .error) {
                                 self.teardown(error: nil)
                             } else {
-                                self.retryStopping(target)
+                                self.retryStoppingTarget(target)
                             }
                         }
                     }
                 }
             } else {
-                retryStopping(machine)
+                retryStoppingTarget(target)
             }
         }
     }
 
-    private func retryStopping(_ machine: VZVirtualMachine) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.finishStopping(machine) }
+    private func retryStoppingTarget(_ target: StopTarget) {
+        guard !stopWedged else { return }
+        if let deadline = hardStopDeadline, ContinuousClock.now >= deadline {
+            handleHardStopTimeout(for: target)
+            return
+        }
+        guard !hardStopRetryScheduled else { return }
+        hardStopRetryScheduled = true
+        let delay = effectiveHardStopRetryInterval
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.hardStopRetryScheduled = false
+            self.finishStoppingTarget(target)
+        }
+    }
+
+    private func handleHardStopTimeout(for target: StopTarget) {
+        guard isCurrentStopTarget(target), vmState == .stopping, !stopWedged else { return }
+        if admissionClosed {
+            NSLog("cchouse: VM hard stop timed out during quit for \(id.rawValue); forcing teardown")
+            teardown(error: nil)
+            return
+        }
+        // Outside quit, VZ may still hold the writable ext4 disk open. Never mark `.stopped` or
+        // clear `vm`; fail into a blocked wedged state so start/reset/delete/restart are refused
+        // until VZ confirms stop or cchouse restarts.
+        NSLog("cchouse: VM hard stop timed out for \(id.rawValue); blocking lifecycle until restart")
+        stopWedged = true
+        hardStopRetryScheduled = false
+        lastError = "账号环境未能停止，请重启 cchouse"
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        waiters.forEach { $0() }
     }
     /// Callers of `stop` waiting for the teardown of the current VM.
     private var stopWaiters: [() -> Void] = []
@@ -1228,6 +1492,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         if let operation { finishOperation(operation) }
         if let pluginEdit { finishPluginEdit(pluginEdit.permit) }
         netGate.close()
+        cancelAllProbes()
         pauseNetwork()
         guest.setInteractionsAllowed(false)
         terminal.close()
@@ -1277,10 +1542,26 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func startDesktopMaintenance(owner: OperationPermit) async throws {
+        try Task.checkCancellation()
         try requireStopped(owner)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            start(bootText: "正在离线卸载桌面应用…", owner: owner, bootNetworkOverride: .offline,
-                  desktopMaintenance: true) { continuation.resume(with: $0) }
+        let box = StartContinuationBox()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard box.install(continuation) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                start(bootText: "正在离线卸载桌面应用…", owner: owner, bootNetworkOverride: .offline,
+                      desktopMaintenance: true) { result in
+                    box.resume(with: result)
+                }
+            }
+        } onCancel: {
+            box.cancel()
+            Task { @MainActor [weak self] in
+                guard let self, !box.wasCompletedSuccessfully else { return }
+                self.stop(owner: owner)
+            }
         }
     }
 
@@ -1344,22 +1625,35 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func requireStopped(_ permit: OperationPermit) throws {
-        guard operation == permit, vm == nil, vmState == .stopped else {
+        guard !stopWedged, operation == permit, vm == nil, vmState == .stopped else {
             throw RuntimeError("账号环境尚未停止，磁盘未更改")
         }
     }
 
     /// Holds the account from the stop request through the caller's final start callback or error.
-    /// A callback cancelled by app quit has no authority even if a new operation starts later.
+    /// A callback cancelled by app quit or force-stop fires `onFailure(CancellationError())` once
+    /// so async callers awaiting this operation never leak a continuation.
     @discardableResult
     func runStoppedOperation(_ kind: OperationKind, requestStop: ((@escaping () -> Void) -> Void)? = nil,
                              onFailure: @escaping (Error) -> Void,
                              perform: @escaping (OperationPermit) throws -> Void) -> Bool {
         guard let permit = beginOperation(kind) else { return false }
-        var awaitingStop = true
+        var settled = false
+        registerOperationCancel { [weak self] in
+            guard !settled else { return }
+            settled = true
+            self?.finishOperation(permit)
+            onFailure(CancellationError())
+        }
         let stopped = { [weak self] in
-            guard let self, awaitingStop, self.operation == permit else { return }
-            awaitingStop = false
+            guard let self, !settled else { return }
+            guard self.operation == permit else {
+                settled = true
+                onFailure(CancellationError())
+                return
+            }
+            settled = true
+            self.registerOperationCancel(nil)
             do {
                 try self.requireStopped(permit)
                 if kind == .restart { self.finishOperation(permit) }
@@ -1378,6 +1672,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
         if admissionClosed { return "cchouse 正在退出" }
+        if stopWedged { return "账号环境未能停止，请重启 cchouse" }
         if upgradeTask != nil, owner != operation { return operationStatus }
         switch store.state(of: id, owner: owner) {
         case .absent: return "账号不存在"
@@ -1430,8 +1725,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guest.close()
         terminal.close()
         netGate.close()
+        cancelAllProbes()
         bindingRetry = nil
         vm = nil
+        waitingForStartToStop = false
+        hardStopInFlight = false
+        hardStopRetryScheduled = false
+        hardStopDeadline = nil
+        stopWedged = false
+        #if DEBUG
+        stopTargetForTesting = nil
+        #endif
         pluginShareRoot = nil
         pluginStoreUnavailable = false
         folderPins = [:]
@@ -1442,6 +1746,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let gw = gateway, x = xray
         gateway = nil
         upstream = nil
+        if gw != nil { hasNetworkActivity = true }
+        if x.isRunning { hasNetworkActivity = true }
         gatewayQueue.async { gw?.stop() }
         netQueue.async { x.stop() }
         vmState = .stopped
@@ -1678,6 +1984,44 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         reconnecting = false
     }
 
+    func cancelAllProbes() {
+        recheckProbeID = nil
+        probeTracker.cancelAll()
+    }
+
+    /// Enqueues Xray / gateway teardown barriers into a shared `DispatchGroup` during App quit.
+    /// Returns `false` synchronously when no network work was queued for this runtime.
+    @discardableResult
+    func enqueueNetworkDrainForQuit(into group: DispatchGroup) -> Bool {
+        cancelAllProbes()
+        guard hasNetworkActivity || xray.isRunning else { return false }
+        let x = xray
+        group.enter()
+        netQueue.async {
+            x.stop()
+            group.leave()
+        }
+        group.enter()
+        gatewayQueue.async {
+            group.leave()
+        }
+        return true
+    }
+
+    private var resolvedProbeHelper: URL? {
+        #if DEBUG
+        if let override = probeHelperOverrideForTesting { return override }
+        #endif
+        return Helpers.nethelper
+    }
+
+    private var resolvedProbeSigkillGrace: TimeInterval {
+        #if DEBUG
+        if let override = probeSigkillGraceForTesting { return override }
+        #endif
+        return 1.0
+    }
+
     /// Immediately revokes all guest flows. Never routes elsewhere.
     private func pauseNetwork(waitForGateway: Bool = true, pauseGateway: Bool = true) {
         plugins.networkChanged(generation: nil)
@@ -1685,8 +2029,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         arming.reset()
         cancelReconnectStability()
         netConnected = false
+        cancelAllProbes()
         clearRecheck()
         guard pauseGateway, !gatewayFlushFailed, let gateway else { return }
+        hasNetworkActivity = true
         if waitForGateway {
             if gatewayQueue.sync(execute: { gateway.pause() }) == .flushFailed {
                 recordGatewayFlushFailure(for: readyVM)
@@ -1707,12 +2053,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
             return
         }
+        hasNetworkActivity = true
+        cancelAllProbes()
         let gate = netGate
         let revocation = hostRevocation
         let commands = gatewayQueue
+        let probes = probeQueue
+        let tracker = probeTracker
         let x = xray
         let vmID = readyVM
-        let helper = Helpers.nethelper
+        let helper = resolvedProbeHelper
+        let sigkillGrace = resolvedProbeSigkillGrace
         reconnecting = true
         if userInitiated { acceptIPChange = true; holdForUser = false }
         let expectedIP = config.lastProbe?.ip
@@ -1734,17 +2085,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 }
             }
         }
-        netQueue.async { [weak self] in
-            guard gate.current == gen else { return }
-            let outcome = Result { () throws -> (UpstreamEndpoint, ProxyProbe.Result) in
-                let ep = try x.start(secret: secret, onUnexpectedExit: onUnexpectedExit)
-                // Probe the exit (HTTPS via nethelper) and the gateway's DNS path through the same
-                // upstream before any guest traffic flows.
-                return (ep, try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper))
-            }
+        let finishConnect: @Sendable (Result<(UpstreamEndpoint, ProxyProbe.Result), Error>) -> Void = { [weak self] outcome in
             DispatchQueue.main.async {
                 guard let self, self.netGeneration == gen else { return }
                 switch outcome {
+                case .failure(is CancellationError):
+                    return
                 case .failure(let e):
                     self.networkLog.record(.connectProbeFailed)
                     self.lastError = "\(e)"
@@ -1795,6 +2141,38 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                         }
                     }
                 }
+            }
+        }
+        netQueue.async {
+            guard gate.current == gen else { return }
+            let ep: UpstreamEndpoint
+            do {
+                ep = try x.start(secret: secret, onUnexpectedExit: onUnexpectedExit)
+            } catch {
+                finishConnect(.failure(error))
+                return
+            }
+            guard gate.current == gen else {
+                if !gate.acceptsTraffic { x.stop() }
+                return
+            }
+            // Decouple blocking ProxyProbe from serial `netQueue` so retry / switch / stop never stall behind a 25 s probe.
+            let token = ProxyProbe.Cancellation(sigkillGrace: sigkillGrace)
+            let probeID = tracker.register(token)
+            guard gate.current == gen else {
+                tracker.cancel(probeID)
+                if !gate.acceptsTraffic { x.stop() }
+                return
+            }
+            probes.async {
+                defer { tracker.unregister(probeID) }
+                let outcome = Result { () throws -> (UpstreamEndpoint, ProxyProbe.Result) in
+                    // Probe the exit (HTTPS via nethelper) and the gateway's DNS path through the same
+                    // upstream before any guest traffic flows.
+                    return (ep, try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper, cancellation: token))
+                }
+                if token.isCancelled || gate.current != gen { return }
+                finishConnect(outcome)
             }
         }
     }
@@ -1967,6 +2345,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         // The new binding connects only if the host path is still the one it was confirmed on.
         let hostEpoch = hostRevocation.currentHostEpoch
         netGate.close()
+        cancelAllProbes()
         pauseNetwork()
         upstream = nil
         reconnecting = false
@@ -2060,18 +2439,32 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// 检测 button and periodic exit-IP check: probe through the live upstream.
     func recheck(trigger: RecheckTrigger = .manual, completion: ((String?) -> Void)? = nil) {
         guard let ep = upstream, vmState == .running else { completion?("未联网"); return }
+        hasNetworkActivity = true
+        if let previous = recheckProbeID {
+            recheckProbeID = nil
+            probeTracker.cancel(previous)
+        }
         let gen = netGeneration, expected = config.lastProbe?.ip
-        let helper = Helpers.nethelper
+        let helper = resolvedProbeHelper
+        let token = ProxyProbe.Cancellation(sigkillGrace: resolvedProbeSigkillGrace)
+        let probeID = probeTracker.register(token)
+        recheckProbeID = probeID
+        let tracker = probeTracker
         let request = UUID()
         recheckRequest = request
         checking = true
-        netQueue.async { [weak self] in
-            let r = Result { try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper) }
+        probeQueue.async { [weak self] in
+            let r = Result { try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper, cancellation: token) }
+            // Unregister and snapshot cancellation before hopping to main so `clearRecheck()` cannot
+            // retroactively cancel our already-completed probe token and discard a valid result.
+            tracker.unregister(probeID)
+            let wasCancelled = token.isCancelled
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard self.recheckRequest == request else { completion?("检测已取消"); return }
+                self.recheckProbeID = nil
                 self.clearRecheck()
-                guard self.netGeneration == gen else { completion?("检测已取消"); return }
+                guard self.netGeneration == gen, !wasCancelled else { completion?("检测已取消"); return }
                 switch RecheckPolicy.decide(trigger: trigger, expectedIP: expected, outcome: r) {
                 case .record(let p):
                     self.recordProbe(p)
@@ -2101,6 +2494,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     private func clearRecheck() {
         recheckRequest = nil
+        if let id = recheckProbeID {
+            recheckProbeID = nil
+            probeTracker.cancel(id)
+        }
         if checking { checking = false }
     }
 

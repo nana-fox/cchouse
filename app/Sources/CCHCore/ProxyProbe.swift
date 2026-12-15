@@ -75,14 +75,75 @@ public struct ProxyProbe: Sendable {
         self.timeoutOverride = timeout
     }
 
+    /// Thread-safe external cancellation handle for `runHelper` / `ProxyProbe` operations.
+    /// Calling `cancel()` immediately sends `SIGTERM` to the active helper process and escalates
+    /// to `SIGKILL` after `sigkillGrace` seconds if it is still running.
+    public final class Cancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var activeProcess: Process?
+        public let sigkillGrace: TimeInterval
+
+        public init(sigkillGrace: TimeInterval = 1.0) {
+            self.sigkillGrace = max(0, sigkillGrace)
+        }
+
+        public var isCancelled: Bool { lock.withLock { cancelled } }
+
+        fileprivate func attach(_ process: Process) -> Bool {
+            lock.withLock {
+                guard !cancelled else { return false }
+                activeProcess = process
+                return true
+            }
+        }
+
+        fileprivate func detach(_ process: Process) {
+            lock.withLock {
+                if activeProcess === process { activeProcess = nil }
+            }
+        }
+
+        public func cancel() {
+            let process: Process? = lock.withLock {
+                cancelled = true
+                let p = activeProcess
+                activeProcess = nil
+                return p
+            }
+            if let process {
+                ProxyProbe.terminateProcess(process, sigkillGrace: sigkillGrace)
+            }
+        }
+    }
+
+    /// Sends `SIGTERM` to `process` and escalates to `SIGKILL` after `sigkillGrace` seconds.
+    static func terminateProcess(_ process: Process, sigkillGrace: TimeInterval = 1.0) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, sigkillGrace)) {
+            // `Process` tracks this child's wait state and clears `isRunning` once reaped, so the
+            // check guards against signalling a recycled PID after the helper has already exited.
+            if process.isRunning { kill(pid, SIGKILL) }
+        }
+    }
+
     /// Runtime health check: DNS path + exit IP (`probe`).
-    public func run(helper: URL?) throws -> Result { try parse(call(.full, helper: helper)) }
+    public func run(helper: URL?, cancellation: Cancellation? = nil) throws -> Result {
+        try parse(call(.full, helper: helper, cancellation: cancellation))
+    }
 
     /// Wizard steps 1–2: full TLS through the chain + exit IP (`probe-exit`).
-    public func exitIP(helper: URL?) throws -> Result { try parse(call(.exit, helper: helper)) }
+    public func exitIP(helper: URL?, cancellation: Cancellation? = nil) throws -> Result {
+        try parse(call(.exit, helper: helper, cancellation: cancellation))
+    }
 
     /// Wizard step 3: guest DNS path through the upstream (`probe-dns`).
-    public func dnsCheck(helper: URL?) throws { _ = try call(.dns, helper: helper) }
+    public func dnsCheck(helper: URL?, cancellation: Cancellation? = nil) throws {
+        _ = try call(.dns, helper: helper, cancellation: cancellation)
+    }
 
     /// JSON request for nethelper (stdin only — credentials never reach argv).
     private func request(timeout: TimeInterval) throws -> Data {
@@ -91,14 +152,15 @@ public struct ProxyProbe: Sendable {
         return try JSONSerialization.data(withJSONObject: req)
     }
 
-    private func call(_ command: Command, helper: URL?) throws -> Data {
+    private func call(_ command: Command, helper: URL?, cancellation: Cancellation? = nil) throws -> Data {
         guard IPv4.isLiteral(proxy.ipv4) else { throw ProbeError.notIPv4 }
         guard let helper else { throw ProbeError.helperMissing }
         let defaultTime: TimeInterval = command == .full ? 20 : 10
         let maximum: TimeInterval = command == .full ? 30 : 15
         let budget = min(max(timeoutOverride ?? defaultTime, 1), maximum)
         let (status, out, err) = try Self.runHelper(
-            helper, args: [command.rawValue], stdin: request(timeout: budget), timeout: budget + 5
+            helper, args: [command.rawValue], stdin: request(timeout: budget), timeout: budget + 5,
+            sigkillGrace: cancellation?.sigkillGrace ?? 1.0, cancellation: cancellation
         )
         // nethelper prints fixed messages only (never request fields); classified, capped.
         guard status == 0 else { throw ProbeError.nethelper(NetHelperFailure(stderr: err, status: status)) }
@@ -112,8 +174,12 @@ public struct ProxyProbe: Sendable {
         return Result(ip: ip, location: (o["location"] as? String) ?? "", isp: (o["isp"] as? String) ?? "", latencyMs: latency)
     }
 
-    /// Runs `binary args…` with `stdin`, a minimal environment and a hard wall-clock limit.
-    public static func runHelper(_ binary: URL, args: [String], stdin: Data, timeout: TimeInterval) throws -> (Int32, Data, Data) {
+    /// Runs `binary args…` with `stdin`, a minimal environment, a hard wall-clock limit, and
+    /// optional external cancellation (`SIGTERM` escalating to `SIGKILL` after `sigkillGrace`).
+    public static func runHelper(_ binary: URL, args: [String], stdin: Data, timeout: TimeInterval,
+                                 sigkillGrace: TimeInterval = 1.0,
+                                 cancellation: Cancellation? = nil) throws -> (Int32, Data, Data) {
+        if cancellation?.isCancelled == true { throw CancellationError() }
         let p = Process()
         p.executableURL = binary
         p.arguments = args
@@ -122,7 +188,14 @@ public struct ProxyProbe: Sendable {
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
         do { try p.run() } catch { throw ProbeError.helper("无法运行 cch-nethelper：\(error.localizedDescription)") }
-        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        if let cancellation, !cancellation.attach(p) {
+            Self.terminateProcess(p, sigkillGrace: sigkillGrace)
+            try? inPipe.fileHandleForWriting.close()
+            p.waitUntilExit()
+            throw CancellationError()
+        }
+        defer { cancellation?.detach(p) }
+        let killer = DispatchWorkItem { Self.terminateProcess(p, sigkillGrace: sigkillGrace) }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
         defer { killer.cancel() }
         try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
@@ -139,10 +212,12 @@ public struct ProxyProbe: Sendable {
         } catch {
             errDone.wait()
             p.waitUntilExit()
+            if cancellation?.isCancelled == true { throw CancellationError() }
             throw error
         }
         errDone.wait()
         p.waitUntilExit()
+        if cancellation?.isCancelled == true { throw CancellationError() }
         if p.terminationReason == .uncaughtSignal { throw ProbeError.timeout }
         return (p.terminationStatus, out, err)
     }

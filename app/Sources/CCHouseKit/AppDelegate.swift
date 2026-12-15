@@ -18,6 +18,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var quitDrained = false
     private var appKitQuitPending = false
     private var signals: TerminationSignals?
+    private let quitWatchdogQueue = DispatchQueue(label: "cchouse.quit-watchdog")
+    private var quitWatchdog: DispatchWorkItem?
+    #if DEBUG
+    var quitWatchdogGraceForTesting: TimeInterval?
+    var onForceQuitForTesting: (@Sendable () -> Void)?
+    #endif
     private var quitHUD: NSPanel?
     private let updater: any AppUpdating
     private var relaunchCoordinator: AppUpdateRelaunchCoordinator?
@@ -329,13 +335,50 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
     }
 
-    public func applicationWillTerminate(_ notification: Notification) { model?.shutdownControl() }
+    public func applicationWillTerminate(_ notification: Notification) {
+        cancelQuitWatchdog()
+        model?.cancelAllNetworkProbes()
+        model?.shutdownControl()
+        XraySupervisor.killAllChildren()
+    }
 
     /// `kill`, logout and launchd send SIGTERM; by default that kills the process with VMs mid-write.
     /// The first SIGTERM/SIGINT stops every account gracefully, then quits; a second signal, or the
     /// watchdog after `quitGrace` seconds, kills Xray and exits at once. Both run off the main thread,
     /// so a busy main thread can never keep the process (and its xray / VirtualMachine.xpc) alive.
-    nonisolated static let quitGrace: TimeInterval = 20 // > AccountRuntime.stop's 12 s hard-stop fallback
+    /// Budget: 12 s ACPI grace + 10 s hard-stop retry cap + 2 s shared network drain + 1 s margin = 25 s.
+    nonisolated static let quitGrace: TimeInterval = AccountRuntime.gracefulStopGrace
+        + AccountRuntime.hardStopRetrySeconds
+        + AccountRuntime.quitNetworkDrainLimit
+        + 1
+    /// Off-main safety watchdog for ⌘Q (`applicationShouldTerminate`), aligned with `TerminationSignals`.
+    nonisolated static let appQuitWatchdogGrace: TimeInterval = quitGrace
+
+    private func armQuitWatchdog() {
+        guard quitWatchdog == nil else { return }
+        #if DEBUG
+        let grace = quitWatchdogGraceForTesting ?? Self.appQuitWatchdogGrace
+        let forceQuit = onForceQuitForTesting
+        #else
+        let grace = Self.appQuitWatchdogGrace
+        let forceQuit: (@Sendable () -> Void)? = nil
+        #endif
+        let item = DispatchWorkItem {
+            NSLog("cchouse: forced exit (graceful quit exceeded %.1f s)", grace)
+            if let forceQuit {
+                forceQuit()
+            } else {
+                TerminationSignals.forceExit()
+            }
+        }
+        quitWatchdog = item
+        quitWatchdogQueue.asyncAfter(deadline: .now() + grace, execute: item)
+    }
+
+    private func cancelQuitWatchdog() {
+        quitWatchdog?.cancel()
+        quitWatchdog = nil
+    }
 
     private func installTerminationSignals() {
         let grace = Self.quitGrace
@@ -378,6 +421,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         quitting = true
         guard let model else { NSApp.terminate(nil); return }
         model.stopAll { [self] in
+            cancelQuitWatchdog()
             quitDrained = true
             if appKitQuitPending {
                 NSApp.reply(toApplicationShouldTerminate: true)
@@ -403,12 +447,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let running = model.runtimes.filter { $0.vmState != .stopped }.count
             if running > 0 { showQuitHUD(running: running) }
             model.stopAll { [self] in
+                cancelQuitWatchdog()
                 quitDrained = true
                 if appKitQuitPending { NSApp.reply(toApplicationShouldTerminate: true) }
             }
         }
         // A second Quit never bypasses the drain. A synchronous drain need not start a nested loop.
         if quitDrained { return .terminateNow }
+        armQuitWatchdog()
         appKitQuitPending = true
         return .terminateLater
     }

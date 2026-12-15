@@ -41,6 +41,7 @@ final class AccountPlugins {
         self.proxy = proxy
         gate.onRevocation { [weak proxy, weak runtime] in
             proxy?.setNetwork(nil)
+            runtime?.probeTracker.cancelAll()
             Task { @MainActor [weak runtime] in runtime?.objectWillChange.send() }
         }
     }
@@ -287,30 +288,50 @@ final class AccountPlugins {
         let connection = attachment
         let authorization = commands.current
         let commands = self.commands
-        return try await withCheckedThrowingContinuation { continuation in
-            runtime.guest.send(.pluginSync(command), timeout: timeout, admit: { commands.current == authorization }) { [weak self] result in
-                guard let self, self.attachment == connection, self.peer?.bootID == peer.bootID else {
-                    continuation.resume(throwing: PluginControlError.busy)
+        try Task.checkCancellation()
+        let box = GuestChannel.PendingRequestBox()
+        let guest = runtime.guest
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
                     return
                 }
-                switch result {
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                case .success(let body):
-                    guard let reply = command.response(body) else {
-                        self.snapshot = nil
-                        self.refreshForwarding()
+                let id = guest.send(.pluginSync(command), timeout: timeout, admit: { commands.current == authorization }) { [weak self] result in
+                    if case .failure(let error as CancellationError) = result {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let self, self.attachment == connection, self.peer?.bootID == peer.bootID else {
                         continuation.resume(throwing: PluginControlError.busy)
                         return
                     }
-                    if reply.generation > (self.snapshot?.generation ?? 0) {
-                        self.snapshot = reply
-                        self.admittedItems = Set(items.map(\.id))
-                        self.refreshForwarding()
-                        self.runtime?.objectWillChange.send()
+                    switch result {
+                    case .failure(let error):
+                        continuation.resume(throwing: error)
+                    case .success(let body):
+                        guard let reply = command.response(body) else {
+                            self.snapshot = nil
+                            self.refreshForwarding()
+                            continuation.resume(throwing: PluginControlError.busy)
+                            return
+                        }
+                        if reply.generation > (self.snapshot?.generation ?? 0) {
+                            self.snapshot = reply
+                            self.admittedItems = Set(items.map(\.id))
+                            self.refreshForwarding()
+                            self.runtime?.objectWillChange.send()
+                        }
+                        continuation.resume(returning: reply)
                     }
-                    continuation.resume(returning: reply)
                 }
+                if let id, !box.attach(id) {
+                    guest.cancelPending(id)
+                }
+            }
+        } onCancel: {
+            if let id = box.cancel() {
+                Task { @MainActor [weak guest] in guest?.cancelPending(id) }
             }
         }
     }

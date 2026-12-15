@@ -1629,7 +1629,10 @@ final class AppModel: ObservableObject {
         if let reason = rt.powerControl.refusal(for: action) { showToast(reason); return }
         switch action {
         case .shutdown:
-            let accepted = rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+            let accepted = rt.stop { [weak self] in
+                guard let self, !rt.stopWedged else { return }
+                self.showToast("\(rt.config.displayName) 已关机")
+            }
             if !accepted { showToast(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成") }
         case .restart:
             restartConfirmed(rt)
@@ -1639,7 +1642,8 @@ final class AppModel: ObservableObject {
     private func restartConfirmed(_ rt: AccountRuntime) {
         let label = "正在重启 \(rt.config.displayName)…"
         let accepted = rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
-            self?.dialog = .error("重启失败：\(error)")
+            guard let self, !self.isQuitting, !(error is CancellationError) else { return }
+            self.dialog = .error("重启失败：\(error)")
         }) { [weak self, weak rt] _ in
             guard let self, let rt, !self.isQuitting else { return }
             rt.start(bootText: label) { [weak self, weak rt] result in
@@ -1812,7 +1816,8 @@ final class AppModel: ObservableObject {
         }
         let name = rt.config.displayName
         rt.runStoppedOperation(.delete, onFailure: { [weak self] error in
-            self?.dialog = .error("删除失败：\(error.localizedDescription)")
+            guard let self, !self.isQuitting, !(error is CancellationError) else { return }
+            self.dialog = .error("删除失败：\(error.localizedDescription)")
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
             var cleanupError: AccountStore.StoreError?
@@ -1844,7 +1849,8 @@ final class AppModel: ObservableObject {
         guard lifecycleAllowed(rt), baseAvailable, !baseBlocksAccountActions else { return }
         let hadDesktopApp = desktopPresentation(for: rt).installed != nil
         let reportFailure: (Error) -> Void = { [weak self] error in
-            self?.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
+            guard let self, !self.isQuitting, !(error is CancellationError) else { return }
+            self.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
         }
         rt.runStoppedOperation(.reset, onFailure: reportFailure) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
@@ -2362,9 +2368,22 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func cancelAllNetworkProbes() {
+        runtimes.forEach { $0.cancelAllProbes() }
+    }
+
     private func completeQuit() {
         guard !quitFinished else { return }
+        let group = DispatchGroup()
+        var needsDrain = false
+        for rt in runtimes {
+            if rt.enqueueNetworkDrainForQuit(into: group) { needsDrain = true }
+        }
+        if needsDrain {
+            _ = group.wait(timeout: .now() + AccountRuntime.quitNetworkDrainLimit)
+        }
         shutdownControl()
+        XraySupervisor.killAllChildren()
         quitFinished = true
         let waiters = quitWaiters
         quitWaiters.removeAll()
