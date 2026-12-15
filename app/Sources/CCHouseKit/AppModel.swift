@@ -294,7 +294,10 @@ final class AppModel: ObservableObject {
         // Only what still needs the user (an account that could not be loaded) is a dialog; an
         // automatic recovery that worked is a toast once the window is up.
         var blocking = recovered.filter { $0.hasPrefix("以下账号") }
-        let informational = recovered.filter { !$0.hasPrefix("以下账号") }
+        var informational = recovered.filter { !$0.hasPrefix("以下账号") }
+        if store.consumeStateCorruptionBackup() != nil {
+            informational.append("检测到状态文件损坏，已保留备份并恢复默认状态")
+        }
         if !loaded.failures.isEmpty {
             blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
         }
@@ -2083,8 +2086,12 @@ final class AppModel: ObservableObject {
         showToast(samePathFolderChangeNotice(rt) ?? "已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
             guard let self, let rt, self.runtime(rt.id) === rt else { return }
             var restored = rt.config.sharedFolders
-            guard !restored.contains(where: { $0.id == folder.id || $0.shareName.lowercased() == folder.shareName.lowercased() }) else {
+            if restored.contains(where: { $0.id == folder.id }) {
                 self.showToast("已恢复")
+                return
+            }
+            if restored.contains(where: { $0.shareName.lowercased() == folder.shareName.lowercased() }) {
+                self.showToast("已有同名项目文件夹，未能恢复")
                 return
             }
             restored.insert(folder, at: min(idx, restored.count))

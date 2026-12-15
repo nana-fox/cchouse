@@ -377,6 +377,14 @@ final class AccountStore {
     /// Last corrupt `state.json` backup path created by `loadState()`, if any.
     private(set) var lastStateCorruptionBackup: URL?
 
+    func consumeStateCorruptionBackup() -> URL? {
+        accountLock.withLock {
+            let backup = lastStateCorruptionBackup
+            lastStateCorruptionBackup = nil
+            return backup
+        }
+    }
+
     private func validateDisplayNameLocked(_ rawDisplayName: String, excluding excludedID: AccountID?) throws -> String {
         let normalized = Self.normalizedDisplayName(rawDisplayName)
         guard !normalized.isEmpty else { throw StoreError.emptyDisplayName }

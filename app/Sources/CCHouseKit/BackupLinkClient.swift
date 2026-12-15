@@ -211,11 +211,17 @@ enum BackupLinkDownloadPhase: Equatable, Sendable {
 // MARK: - Redirect-Blocking Delegate
 
 private final class ChunkedDownloadStream: @unchecked Sendable {
+    private static let highWaterBytes = 8 * 1024 * 1024
+    private static let lowWaterBytes = 2 * 1024 * 1024
+
     private let lock = NSLock()
+    private weak var dataTask: URLSessionDataTask?
     private var responseContinuation: CheckedContinuation<URLResponse, Error>?
     private var receivedResponse: URLResponse?
     private var earlyFailure: Error?
     private var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var bufferedBytes = 0
+    private var isSuspended = false
     private var finished = false
 
     let chunks: AsyncThrowingStream<Data, Error>
@@ -226,6 +232,10 @@ private final class ChunkedDownloadStream: @unchecked Sendable {
             cont = c
         }
         self.streamContinuation = cont
+    }
+
+    func attach(task: URLSessionDataTask) {
+        lock.withLock { dataTask = task }
     }
 
     func awaitResponse() async throws -> URLResponse {
@@ -252,14 +262,33 @@ private final class ChunkedDownloadStream: @unchecked Sendable {
     }
 
     func yield(_ data: Data) {
-        let cont: AsyncThrowingStream<Data, Error>.Continuation? = lock.withLock {
-            finished ? nil : streamContinuation
+        let (cont, taskToSuspend): (AsyncThrowingStream<Data, Error>.Continuation?, URLSessionDataTask?) = lock.withLock {
+            guard !finished else { return (nil, nil) }
+            bufferedBytes += data.count
+            var suspendTask: URLSessionDataTask?
+            if !isSuspended && bufferedBytes >= Self.highWaterBytes {
+                isSuspended = true
+                suspendTask = dataTask
+            }
+            return (streamContinuation, suspendTask)
         }
         cont?.yield(data)
+        taskToSuspend?.suspend()
+    }
+
+    func noteConsumed(_ byteCount: Int) {
+        let taskToResume: URLSessionDataTask? = lock.withLock {
+            bufferedBytes = max(0, bufferedBytes - byteCount)
+            guard !finished && isSuspended && bufferedBytes <= Self.lowWaterBytes else { return nil }
+            isSuspended = false
+            return dataTask
+        }
+        taskToResume?.resume()
     }
 
     func complete(error: Error?) {
         let (respCont, streamCont): (CheckedContinuation<URLResponse, Error>?, AsyncThrowingStream<Data, Error>.Continuation?) = lock.withLock {
+            isSuspended = false
             let rc: CheckedContinuation<URLResponse, Error>?
             if receivedResponse == nil && earlyFailure == nil {
                 let err = error ?? URLError(.unknown)
@@ -1128,6 +1157,7 @@ final class BackupLinkClient: @unchecked Sendable {
 
         let stream = ChunkedDownloadStream()
         let dataTask = session.dataTask(with: req)
+        stream.attach(task: dataTask)
         delegate.registerDownloadStream(taskID: dataTask.taskIdentifier, stream: stream)
         defer {
             dataTask.cancel()
@@ -1317,6 +1347,20 @@ final class BackupLinkClient: @unchecked Sendable {
         }
 
         var written: UInt64 = 0
+        var lastReportedWritten: UInt64 = 0
+        var nextProgressReport = ContinuousClock.now
+        let progressByteStep: UInt64 = 262_144
+        let progressInterval: Duration = .milliseconds(100)
+
+        func emitProgressIfNeeded(force: Bool = false) {
+            guard reportProgress else { return }
+            let now = ContinuousClock.now
+            if force || (written - lastReportedWritten) >= progressByteStep || now >= nextProgressReport {
+                lastReportedWritten = written
+                nextProgressReport = now.advanced(by: progressInterval)
+                onPhase(.downloading(receivedBytes: startOffset + written, totalBytes: totalSize))
+            }
+        }
 
         func writeChunk(_ chunk: Data) throws {
             guard !chunk.isEmpty else { return }
@@ -1334,14 +1378,13 @@ final class BackupLinkClient: @unchecked Sendable {
                     written += UInt64(n)
                 }
             }
-            if reportProgress {
-                onPhase(.downloading(receivedBytes: startOffset + written, totalBytes: totalSize))
-            }
+            emitProgressIfNeeded(force: written == expectedBytes)
         }
 
         do {
             try await withTaskCancellationHandler {
                 for try await chunk in stream.chunks {
+                    defer { stream.noteConsumed(chunk.count) }
                     try Task.checkCancellation()
                     if chunk.isEmpty { continue }
                     // P1-5: Never write beyond expectedBytes.
@@ -1352,6 +1395,9 @@ final class BackupLinkClient: @unchecked Sendable {
                 }
             } onCancel: {
                 dataTask.cancel()
+            }
+            if written > lastReportedWritten {
+                emitProgressIfNeeded(force: true)
             }
         } catch let err as BackupLinkError {
             if fsync(fd) != 0 && errno == ENOSPC { throw BackupLinkError.diskFull }

@@ -2648,14 +2648,24 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func setFolders(_ folders: [AccountConfig.SharedFolder]) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        let existingByID = Dictionary(config.sharedFolders.map { ($0.id, $0.shareName.lowercased()) },
+                                      uniquingKeysWith: { first, _ in first })
         var seenIDs: Set<String> = []
-        var seenNames: Set<String> = []
+        var seenNames: [String: Bool] = [:]
         for f in folders {
             guard seenIDs.insert(f.id).inserted else {
                 throw RuntimeError("共享文件夹列表包含重复项")
             }
-            guard seenNames.insert(f.shareName.lowercased()).inserted else {
-                throw RuntimeError("共享文件夹名称重复：\(f.shareName)")
+            let key = f.shareName.lowercased()
+            let isUnchangedExisting = existingByID[f.id] == key
+            if let allExistingSoFar = seenNames[key] {
+                // Keep pre-existing legacy case-duplicate pairs passable so unrelated removals
+                // still succeed, while rejecting duplicates introduced by new or renamed entries.
+                guard allExistingSoFar && isUnchangedExisting else {
+                    throw RuntimeError("共享文件夹名称重复：\(f.shareName)")
+                }
+            } else {
+                seenNames[key] = isUnchangedExisting
             }
         }
         if config.samePath, let issue = SamePathPolicy.validate(folders: folders) { throw issue }

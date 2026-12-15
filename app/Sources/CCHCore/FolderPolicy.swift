@@ -99,7 +99,7 @@ public enum FolderPolicy {
         let ok = alias.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || "._-".unicodeScalars.contains($0) }
         if !ok || alias.utf8.count > aliasByteLimit { return .invalidChars }
         if !AttachCwd.validComponent(alias) { return .reserved }
-        if existing.contains(alias) { return .taken(alias) }
+        if existing.contains(where: { $0.lowercased() == alias.lowercased() }) { return .taken(alias) }
         return nil
     }
 
@@ -321,8 +321,8 @@ public enum FolderPolicy {
         base = String(base.prefix(aliasByteLimit))
         var name = base
         var n = 2
-        let taken = Set(existing)
-        while taken.contains(name) {
+        let taken = Set(existing.map { $0.lowercased() })
+        while taken.contains(name.lowercased()) {
             let suffix = "-\(n)"
             name = base.prefix(aliasByteLimit - suffix.utf8.count) + suffix
             n += 1

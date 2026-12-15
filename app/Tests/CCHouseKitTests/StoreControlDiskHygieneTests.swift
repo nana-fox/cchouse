@@ -109,6 +109,18 @@ final class StoreControlDiskHygieneTests: XCTestCase {
                 return XCTFail("expected quitting, got \(error)")
             }
         }
+
+        // Negative branch: unverified/unmarked layout must NEVER rename or mutate state.json.
+        let unmarkedRoot = root.appendingPathComponent("unmarked-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: unmarkedRoot, withIntermediateDirectories: true)
+        let unmarkedPaths = CCHPaths(root: unmarkedRoot)
+        try corruptPayload.write(to: unmarkedPaths.stateFile)
+        let unmarkedStore = AccountStore(paths: unmarkedPaths, secrets: MemorySecretStore())
+        XCTAssertEqual(unmarkedStore.loadState(), GlobalState())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unmarkedPaths.stateFile.path),
+                      "loadState must not rename state.json in an unverified data root")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unmarkedRoot.appendingPathComponent("state.json.corrupt").path))
+        XCTAssertNil(unmarkedStore.lastStateCorruptionBackup)
     }
 
     // MARK: - M-41: setFolders duplicate id / shareName guard & removeFolder undo deleted-runtime guard
@@ -135,6 +147,28 @@ final class StoreControlDiskHygieneTests: XCTestCase {
 
         let f3DupName = AccountConfig.SharedFolder(id: "other-id", hostPath: snapB.realPath, guestMount: FolderPolicy.guestShareRoot + "/PROJ-A", readOnly: false, identity: snapB.identity)
         XCTAssertThrowsError(try rt.setFolders([f1, f3DupName]), "setFolders must reject duplicate shareNames")
+
+        // FolderPolicy.shareName & validateAlias deduplicate case-insensitively (/a/Web + /b/web -> web-2).
+        XCTAssertEqual(FolderPolicy.shareName(for: "/b/web", existing: ["Web"]), "web-2")
+        XCTAssertNotNil(FolderPolicy.validateAlias("web", existing: ["Web"]))
+
+        // Legacy configs with pre-existing case-duplicate pairs must still allow unrelated removals,
+        // while rejecting newly introduced collisions.
+        let dirC = extRoot.appendingPathComponent("proj-c", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirC, withIntermediateDirectories: true)
+        let snapC = try FolderPolicy.inspect(dirC.path)
+        let legacyUpper = AccountConfig.SharedFolder(id: "leg-1", hostPath: snapA.realPath, guestMount: FolderPolicy.guestShareRoot + "/Web", readOnly: false, identity: snapA.identity)
+        let legacyLower = AccountConfig.SharedFolder(id: "leg-2", hostPath: snapB.realPath, guestMount: FolderPolicy.guestShareRoot + "/web", readOnly: false, identity: snapB.identity)
+        let unrelated = AccountConfig.SharedFolder(id: "leg-3", hostPath: snapC.realPath, guestMount: FolderPolicy.guestShareRoot + "/other", readOnly: false, identity: snapC.identity)
+        var legacyCfg = try store.load(cfg.id)
+        legacyCfg.sharedFolders = [legacyUpper, legacyLower, unrelated]
+        try store.save(legacyCfg)
+        let legacyRT = AccountRuntime(config: try store.load(cfg.id), store: store)
+        XCTAssertNoThrow(try legacyRT.setFolders([legacyUpper, legacyLower]),
+                         "removing an unrelated folder from a legacy case-duplicate config must succeed")
+        let newClash = AccountConfig.SharedFolder(id: "new-4", hostPath: snapC.realPath, guestMount: FolderPolicy.guestShareRoot + "/WEB", readOnly: false, identity: snapC.identity)
+        XCTAssertThrowsError(try legacyRT.setFolders([legacyUpper, legacyLower, newClash]),
+                             "introducing a new colliding shareName must still be rejected")
     }
 
     // MARK: - M-37: delete clears oauthPending and releases runtime
@@ -323,19 +357,26 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         }.value
         XCTAssertTrue(capEnforced, "excess concurrent readers beyond cap must be rejected immediately")
 
-        // After silent readers close and slots free up, a normal request succeeds.
-        try await Task.sleep(for: .milliseconds(320))
-        let listOK = try await Task.detached { () -> Bool in
-            let fd = try Self.connectRaw(sock.path)
-            defer { close(fd) }
-            let line = ControlRequest.list.line()
-            _ = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
-            var buf = [UInt8](repeating: 0, count: 4096)
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            guard poll(&pfd, 1, 2000) > 0 else { return false }
-            let n = Darwin.read(fd, &buf, buf.count)
-            guard n > 0, let parsed = ControlResponse.parse(Data(buf.prefix(n))) else { return false }
-            return parsed.ok
+        // After silent readers close and slots free up, a normal request succeeds (bounded poll avoids CI jitter).
+        let listOK = await Task.detached { () -> Bool in
+            let deadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < deadline {
+                if let fd = try? Self.connectRaw(sock.path) {
+                    defer { close(fd) }
+                    let line = ControlRequest.list.line()
+                    _ = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    if poll(&pfd, 1, 500) > 0 {
+                        let n = Darwin.read(fd, &buf, buf.count)
+                        if n > 0, let parsed = ControlResponse.parse(Data(buf.prefix(n))), parsed.ok {
+                            return true
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            return false
         }.value
         XCTAssertTrue(listOK, "server must continue serving after reader slots drain")
     }
@@ -377,6 +418,8 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         let (paths, store) = try makeStoreWithBase()
         _ = try store.create(id: AccountID("undo-del")!, displayName: "UndoDel",
                              network: .offline, node: nil, secret: nil, probe: nil)
+        _ = try store.create(id: AccountID("undo-clash")!, displayName: "UndoClash",
+                             network: .offline, node: nil, secret: nil, probe: nil)
         let model = try AppModel(paths: paths, secrets: MemorySecretStore())
         defer { model.shutdownControl() }
 
@@ -400,6 +443,23 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         undoAction()
         XCTAssertTrue(rt.config.sharedFolders.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.configFile(rt.id).path))
+
+        // Undo when a different folder now holds the same shareName shows a distinct clash notice.
+        let rt2 = try XCTUnwrap(model.runtime(AccountID("undo-clash")!))
+        let dir2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cch-undo2-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir2, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir2) }
+        let snap2 = try FolderPolicy.inspect(dir2.path)
+        let origFolder = AccountConfig.SharedFolder(id: "orig-id", hostPath: snap.realPath, guestMount: FolderPolicy.guestShareRoot + "/shared", readOnly: false, identity: snap.identity)
+        let replacementFolder = AccountConfig.SharedFolder(id: "other-id", hostPath: snap2.realPath, guestMount: FolderPolicy.guestShareRoot + "/SHARED", readOnly: false, identity: snap2.identity)
+        try rt2.setFolders([origFolder])
+        model.removeFolder(origFolder, from: rt2)
+        let clashUndo = try XCTUnwrap(model.toast?.undo)
+        try rt2.setFolders([replacementFolder])
+        clashUndo()
+        XCTAssertEqual(model.toast?.message, "已有同名项目文件夹，未能恢复")
+        XCTAssertEqual(rt2.config.sharedFolders, [replacementFolder])
     }
 
     // MARK: - M-72: Terminal OSC 52 callback notifies AppModel clipboard echo suppression
