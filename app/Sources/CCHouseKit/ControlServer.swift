@@ -54,6 +54,14 @@ final class ControlServer {
         func close() { release() }
     }
 
+    nonisolated static let defaultHandshakeTimeout: TimeInterval = 70
+    nonisolated static let upgradeHandshakeMaxWait: TimeInterval = 660
+    #if DEBUG
+    var handshakeTimeoutForTesting: TimeInterval?
+    var upgradePollIntervalForTesting: TimeInterval?
+    var upgradeHandshakeMaxWaitForTesting: TimeInterval?
+    #endif
+
     @MainActor
     final class PendingHandshake {
         let fd: Int32
@@ -61,6 +69,9 @@ final class ControlServer {
         var connection: GuestSocket?
         var task: Task<Void, Never>?
         var clientWatch: DispatchSourceRead?
+        /// True while waiting on `rt.start` inside `withRunningVM`; allows start's own error
+        /// callback to report `start_failed` instead of being preempted by `teardown`'s revocation.
+        var awaitingStart = false
 
         init(fd: Int32, runtime: AccountRuntime) {
             self.fd = fd
@@ -317,9 +328,20 @@ final class ControlServer {
                 }
             }
         case .stop:
-            let accepted = rt.stop { self.finish(fd, ControlResponse.ok(["state": "stopped"])) }
+            let accepted = rt.stop {
+                if rt.stopWedged || rt.vmState != .stopped {
+                    self.finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? rt.lastError ?? "账号环境未能停止，请重启 cchouse",
+                                                          code: "stop_failed"))
+                } else {
+                    self.finish(fd, ControlResponse.ok(["state": "stopped"]))
+                }
+            }
             if !accepted { finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成", code: "busy")) }
         case .attach(_, let cols, let rows, let cwd, let exec, let share):
+            if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
+                finish(fd, ControlResponse.error(refusal, code: "start_failed"))
+                return
+            }
             let guestCwd: String?, notice: String?
             switch resolveCwd(cwd, share: share, rt: rt, model: model) {
             case .success(let r): (guestCwd, notice) = r
@@ -345,6 +367,10 @@ final class ControlServer {
         case .attachV2(_, let session):
             attachV2(session, account: rt, model: model, fd: fd)
         case .sshProxy:
+            if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
+                finish(fd, ControlResponse.error(refusal, code: "start_failed"))
+                return
+            }
             let pending = reserveSession(fd, rt)
             connectGuest(pending, port: VsockPort.ssh) { _, _ in
                 self.bridge(pending, response: ControlResponse.ok())
@@ -546,8 +572,17 @@ final class ControlServer {
     }
 
     private func attachV2(_ session: AttachV2, account rt: AccountRuntime, model: AppModel, fd: Int32) {
-        if session.isVersionProbe && rt.vmState != .running {
-            finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
+        if session.isVersionProbe {
+            if rt.vmState != .running {
+                finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
+                return
+            }
+            if let startupError = rt.guestStartupError {
+                finish(fd, ControlResponse.error(startupError, code: "start_failed"))
+                return
+            }
+        } else if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
+            finish(fd, ControlResponse.error(refusal, code: "start_failed"))
             return
         }
         let intent = strictCwd(session, rt: rt, model: model)
@@ -563,18 +598,28 @@ final class ControlServer {
         case .home, .guestPath, .mounted, .share: break
         }
         let pending = reserveSession(fd, rt, strict: true)
-        let open: (VZVirtualMachine?) -> Void = { vm in
+        let open: (Result<VZVirtualMachine, Error>) -> Void = { result in
             guard self.checkSession(pending) else { return }
-            guard let vm else {
-                self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed"))
-                return
-            }
-            pending.task = Task {
-                await self.openStrictSession(pending, vm: vm, session: session, intent: intent, model: model)
+            switch result {
+            case .failure(let error):
+                self.finish(fd, ControlResponse.error("\(error)", code: "start_failed"))
+            case .success(let vm):
+                pending.task = Task {
+                    await self.openStrictSession(pending, vm: vm, session: session, intent: intent, model: model)
+                }
             }
         }
-        if session.isVersionProbe { open(rt.vm) }
-        else { withRunningVM(rt, open) }
+        if session.isVersionProbe {
+            if let startupError = rt.guestStartupError {
+                open(.failure(RuntimeError(startupError)))
+            } else if let vm = rt.vm {
+                open(.success(vm))
+            } else {
+                open(.failure(RuntimeError(rt.lastError ?? "账号环境未运行")))
+            }
+        } else {
+            withRunningVM(rt, pending: pending, open)
+        }
     }
 
     private func openStrictSession(_ pending: PendingHandshake, vm: VZVirtualMachine, session: AttachV2,
@@ -621,9 +666,15 @@ final class ControlServer {
                     finish(fd, Self.cwdUnavailable); return
                 }
             }
-            let settled = await fence.wait(timeout: 11) { fence.committed != nil || fence.peer?.supportsFence == false }
+            let settled = await fence.wait(timeout: 11) {
+                fence.committed != nil || fence.peer?.supportsFence == false || fence.hasFailedCurrentRevision
+            }
             guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
             if fence.peer?.supportsFence == false { finish(fd, Self.handshakeError(.unsupported)); return }
+            if fence.hasFailedCurrentRevision {
+                finish(fd, ControlResponse.error(rt.lastError ?? fence.failureReason ?? "共享目录挂载失败", code: "cwd_unavailable"))
+                return
+            }
             guard settled, let snapshot = fence.committed else { finish(fd, Self.sessionRefusal); return }
             guard case .mounted(let name, let parts, let display, let root) = strictCwd(session, rt: rt, model: model),
                   snapshot.names.contains(name), rt.isMountedShare(name, matching: root) else {
@@ -742,12 +793,132 @@ final class ControlServer {
         }
     }
 
-    private func withRunningVM(_ rt: AccountRuntime, _ body: @escaping (VZVirtualMachine?) -> Void) {
-        if rt.vmState == .running, let vm = rt.vm { body(vm); return }
-        rt.start { _ in body(rt.vmState == .running ? rt.vm : nil) }
+    private func withRunningVM(_ rt: AccountRuntime, pending: PendingHandshake? = nil,
+                               _ body: @escaping (Result<VZVirtualMachine, Error>) -> Void) {
+        if let startupError = rt.guestStartupError {
+            body(.failure(RuntimeError(startupError)))
+            return
+        }
+        if rt.vmState == .running, let vm = rt.vm {
+            body(.success(vm))
+            return
+        }
+        if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
+            body(.failure(RuntimeError(refusal)))
+            return
+        }
+        pending?.awaitingStart = true
+        rt.start { result in
+            pending?.awaitingStart = false
+            switch result {
+            case .success:
+                if let startupError = rt.guestStartupError {
+                    body(.failure(RuntimeError(startupError)))
+                } else if rt.vmState == .running, let vm = rt.vm {
+                    body(.success(vm))
+                } else {
+                    body(.failure(RuntimeError(rt.lastError ?? "启动失败")))
+                }
+            case .failure(let error):
+                body(.failure(error))
+            }
+        }
     }
 
     private static let sessionRefusal = ControlResponse.error("账号环境终端已取消或暂时不可用", code: "busy")
+    private static let upgradeTimeoutRefusal = ControlResponse.error("账号正在更新系统组件，等待超时，请稍后重试", code: "timeout")
+
+    private var effectiveHandshakeTimeout: TimeInterval {
+        #if DEBUG
+        if let override = handshakeTimeoutForTesting { return override }
+        #endif
+        return Self.defaultHandshakeTimeout
+    }
+
+    private var effectiveUpgradeMaxWait: TimeInterval {
+        #if DEBUG
+        if let override = upgradeHandshakeMaxWaitForTesting { return override }
+        #endif
+        return Self.upgradeHandshakeMaxWait
+    }
+
+    private var effectiveUpgradePollInterval: TimeInterval {
+        #if DEBUG
+        if let override = upgradePollIntervalForTesting { return override }
+        #endif
+        return min(effectiveHandshakeTimeout, 1.0)
+    }
+
+    private func scheduleHandshakeTimeout(for pending: PendingHandshake) {
+        let now = ContinuousClock.now
+        let baseTimeout = effectiveHandshakeTimeout
+        let upgradeDeadline = now.advanced(by: .milliseconds(Int64(max(1, effectiveUpgradeMaxWait * 1000))))
+        let pollInterval = max(0.01, effectiveUpgradePollInterval)
+        scheduleHandshakeTimeoutTick(
+            for: pending,
+            remainingNormal: baseTimeout,
+            baseTimeout: baseTimeout,
+            wasUpgrading: pending.runtime.isUpgrading,
+            lastTick: now,
+            upgradeDeadline: upgradeDeadline,
+            pollInterval: pollInterval
+        )
+    }
+
+    private func scheduleHandshakeTimeoutTick(
+        for pending: PendingHandshake,
+        remainingNormal: TimeInterval,
+        baseTimeout: TimeInterval,
+        wasUpgrading: Bool,
+        lastTick: ContinuousClock.Instant,
+        upgradeDeadline: ContinuousClock.Instant,
+        pollInterval: TimeInterval
+    ) {
+        let fd = pending.fd
+        let step = min(max(0.01, remainingNormal), pollInterval)
+        DispatchQueue.main.asyncAfter(deadline: .now() + step) { [weak self, weak pending] in
+            guard let self, let pending, self.pendingHandshakes[fd] === pending else { return }
+            let now = ContinuousClock.now
+            if pending.runtime.isUpgrading {
+                if now >= upgradeDeadline {
+                    self.finish(fd, Self.upgradeTimeoutRefusal)
+                    return
+                }
+                self.scheduleHandshakeTimeoutTick(
+                    for: pending,
+                    remainingNormal: baseTimeout,
+                    baseTimeout: baseTimeout,
+                    wasUpgrading: true,
+                    lastTick: now,
+                    upgradeDeadline: upgradeDeadline,
+                    pollInterval: pollInterval
+                )
+                return
+            }
+            let nextRemaining: TimeInterval
+            if wasUpgrading {
+                // Upgrade finished: grant a fresh normal boot/handshake window.
+                nextRemaining = baseTimeout
+            } else {
+                let elapsed = lastTick.duration(to: now)
+                let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                nextRemaining = remainingNormal - elapsedSeconds
+            }
+            if nextRemaining <= 0 {
+                self.finish(fd, Self.sessionRefusal)
+                return
+            }
+            self.scheduleHandshakeTimeoutTick(
+                for: pending,
+                remainingNormal: nextRemaining,
+                baseTimeout: baseTimeout,
+                wasUpgrading: false,
+                lastTick: now,
+                upgradeDeadline: upgradeDeadline,
+                pollInterval: pollInterval
+            )
+        }
+    }
 
     func reserveSession(_ fd: Int32, _ rt: AccountRuntime, strict: Bool = false) -> PendingHandshake {
         let pending = PendingHandshake(fd: fd, runtime: rt)
@@ -774,15 +945,16 @@ final class ControlServer {
             pending.clientWatch = watch
             watch.resume()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 70) { [weak self, weak pending] in
-            guard let self, let pending, self.pendingHandshakes[fd] === pending else { return }
-            self.finish(fd, Self.sessionRefusal)
-        }
+        scheduleHandshakeTimeout(for: pending)
         return pending
     }
 
     private func cancelSessions(_ account: AccountID) {
         for (fd, pending) in Array(pendingHandshakes) where pending.runtime.id == account {
+            // If `withRunningVM` is awaiting `rt.start`'s completion and no lifecycle refusal blocked
+            // the account, let `rt.start` deliver its specific `start_failed` error instead of
+            // preempting it with a generic `busy` refusal during start's error teardown.
+            if pending.awaitingStart && pending.runtime.lifecycleRefusal == nil { continue }
             finish(fd, Self.sessionRefusal)
         }
         for item in live.values where item.account == account {
@@ -807,13 +979,14 @@ final class ControlServer {
     private func connectGuest(_ pending: PendingHandshake, port: UInt32,
                               ready: @escaping (VZVirtualMachine, VZVirtioSocketConnection) -> Void) {
         let rt = pending.runtime
-        withRunningVM(rt) { vm in
+        withRunningVM(rt, pending: pending) { result in
             guard self.checkSession(pending) else { return }
-            guard let vm else {
-                self.finish(pending.fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed"))
-                return
+            switch result {
+            case .failure(let error):
+                self.finish(pending.fd, ControlResponse.error("\(error)", code: "start_failed"))
+            case .success(let vm):
+                self.dialGuest(pending, vm: vm, port: port, attempts: 60, ready: ready)
             }
-            self.dialGuest(pending, vm: vm, port: port, attempts: 60, ready: ready)
         }
     }
 

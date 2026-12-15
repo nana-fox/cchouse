@@ -9,6 +9,9 @@ final class AccountPlugins {
     private weak var runtime: AccountRuntime?
     private let gate: NetGate
     private let probeWindow: Duration
+    private let baseRetryDelay: Duration
+    private let maxRetryDelay: Duration
+    private let maxConsecutiveFailures: Int
     let proxy: PluginLoopbackProxy
     private var settings: AccountPluginSettings.ReadResult = .missing
     private var peer: GuestPluginProtocol.Peer?
@@ -18,6 +21,11 @@ final class AccountPlugins {
     private var attachment = UUID()
     private var probeDeadline: ContinuousClock.Instant?
     private var reconcileTask: Task<Void, Never>?
+    private var consecutiveReconcileFailures = 0
+    private(set) var reconcileExhausted = false
+    #if DEBUG
+    private(set) var recordedRetryDelaysForTesting: [Duration] = []
+    #endif
     private let commands = PluginCommandGeneration()
     private var portFailures: Set<String> = []
     private var artifactFailures: Set<String> = []
@@ -27,10 +35,16 @@ final class AccountPlugins {
     // Set before queuing any enabled item. A disconnect or guestd restart never erases it.
     private var mayHaveStarted = false
 
-    init(runtime: AccountRuntime, gate: NetGate, probeWindow: Duration = .seconds(6)) {
+    init(runtime: AccountRuntime, gate: NetGate, probeWindow: Duration = .seconds(6),
+         baseRetryDelay: Duration = .milliseconds(500),
+         maxRetryDelay: Duration = .seconds(8),
+         maxConsecutiveFailures: Int = 6) {
         self.runtime = runtime
         self.gate = gate
         self.probeWindow = probeWindow
+        self.baseRetryDelay = baseRetryDelay
+        self.maxRetryDelay = maxRetryDelay
+        self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
         let proxy = PluginLoopbackProxy { [weak runtime] complete in
             guard let vm = runtime?.vm else { complete(nil); return }
             Vsock.connect(vm, port: VsockPort.plugin) { result in
@@ -68,7 +82,28 @@ final class AccountPlugins {
             .sorted { $0.id < $1.id }
     }
 
+    private func resetReconcileBackoff() {
+        consecutiveReconcileFailures = 0
+        reconcileExhausted = false
+    }
+
+    private func nextReconcileBackoff() -> Duration? {
+        consecutiveReconcileFailures += 1
+        guard consecutiveReconcileFailures < maxConsecutiveFailures else {
+            reconcileExhausted = true
+            return nil
+        }
+        let factor = 1 << min(consecutiveReconcileFailures - 1, 6)
+        let delay = baseRetryDelay * factor
+        let bounded = delay < maxRetryDelay ? delay : maxRetryDelay
+        #if DEBUG
+        recordedRetryDelaysForTesting.append(bounded)
+        #endif
+        return bounded
+    }
+
     func configurationChanged() {
+        resetReconcileBackoff()
         cancelUnsent()
         refreshListeners()
         queueReconcile()
@@ -78,6 +113,7 @@ final class AccountPlugins {
         if !canStart { proxy.closeAll() }
         refreshForwarding()
         if startupBanned {
+            resetReconcileBackoff()
             cancelUnsent()
         } else {
             configurationChanged()
@@ -92,6 +128,7 @@ final class AccountPlugins {
     }
 
     func pluginEditBegan() {
+        resetReconcileBackoff()
         cancelUnsent()
         refreshForwarding()
         runtime?.objectWillChange.send()
@@ -185,6 +222,7 @@ final class AccountPlugins {
         snapshot = nil
         probeDeadline = nil
         admittedItems = []
+        resetReconcileBackoff()
         cancelUnsent()
         proxy.setGuests([:])
         runtime?.objectWillChange.send()
@@ -197,6 +235,7 @@ final class AccountPlugins {
             generationBoot = next.bootID
             sent = 0
             probeDeadline = .now.advanced(by: probeWindow)
+            resetReconcileBackoff()
         }
         if next.host || next.sweep == .unknown || next.sweep == .residual
             || probeDeadline.map({ .now >= $0 }) == true {
@@ -252,12 +291,18 @@ final class AccountPlugins {
                 receivePing(body)
             }
             guard commands.current == revision, canStart else { return nil }
-            guard body != nil else { return .milliseconds(500) }
+            guard body != nil else { return nextReconcileBackoff() }
             if peer?.host != true, probeDeadline.map({ .now < $0 }) == true { return .milliseconds(200) }
         }
         do {
             let response = try await sync(stop: nil, empty: startupBanned, timeout: 10)
-            return response.results.values.contains(where: { $0.code == "stop_timeout" }) ? .seconds(1) : nil
+            if response.results.values.contains(where: { $0.code == "stop_timeout" }) {
+                return nextReconcileBackoff()
+            }
+            resetReconcileBackoff()
+            return nil
+        } catch is CancellationError {
+            return nil
         } catch {
             guard commands.current == revision else { return nil }
             if let guestError = error as? GuestChannel.GuestError,
@@ -266,7 +311,7 @@ final class AccountPlugins {
                 refreshForwarding()
                 try? await reping(deadline: .now.advanced(by: .seconds(2)), scheduleReconcile: true)
             }
-            return .milliseconds(500)
+            return nextReconcileBackoff()
         }
     }
 

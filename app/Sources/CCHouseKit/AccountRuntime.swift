@@ -2670,8 +2670,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             throw RuntimeError("账号环境未运行，无法挂载备份目录")
         }
         let wanted = shareFence.remount()
-        let settled = await shareFence.wait { self.shareFence.settledRevision == wanted }
-        guard settled else { throw RuntimeError("备份共享目录未就绪") }
+        let settled = await shareFence.wait {
+            self.shareFence.settledRevision == wanted || self.shareFence.failedRevision == wanted
+        }
+        guard settled, shareFence.settledRevision == wanted else { throw RuntimeError("备份共享目录未就绪") }
     }
 
     /// Runs on the same actor as the fence, between begin acknowledgement and commit.
@@ -2704,7 +2706,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return nil
         }
         if shareFence.peer?.supportsFence != true { return [] }
-        return Self.expectedShares(for: folderPins, replaced: replace)
+        guard let expected = Self.expectedShares(for: folderPins, replaced: replace) else {
+            lastError = "当前共享目录所在文件系统不支持安全共享校验（缺少文件创建时间），请改用 APFS 本地目录。"
+            return nil
+        }
+        return expected
     }
 
     private struct ShareBirth: Hashable {
