@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
-use crate::linux::{plugins::Supervisor, state::boot_id, user::GuestUser};
+use crate::linux::{
+    chromium_pause::ChromiumPauseController, plugins::Supervisor, state::boot_id, user::GuestUser,
+};
 use wire::{APP, Event, Kind, Operation, Purpose, Request};
 
 const STALE: &str = "stale_generation";
@@ -34,16 +36,85 @@ const DENIED: &str = "not_allowed";
 const UNVERIFIED: &str = "stop_unverified";
 const OAUTH_CAPABILITY: u8 = 1;
 const APPS_CAPABILITY: u8 = 2;
+const REPROBE_DELAYS: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+    Duration::from_secs(60),
+];
 
 pub(super) struct Runtime {
     user: Arc<GuestUser>,
     boot: String,
     maintenance: bool,
     services: Arc<Supervisor>,
+    chromium: Arc<ChromiumPauseController>,
     inner: Mutex<Inner>,
+    reprobe: Mutex<SessionProbeBackoff>,
+    reprobe_seq: AtomicU64,
     events: broadcast::Sender<(String, Value)>,
     event_owner: watch::Sender<Option<String>>,
     capabilities: AtomicU8,
+}
+
+#[derive(Default)]
+struct SessionProbeBackoff {
+    session_token: Option<String>,
+    in_flight: bool,
+    attempts: usize,
+    next_at: Option<Instant>,
+}
+
+impl SessionProbeBackoff {
+    fn observe(
+        &mut self,
+        token: Option<&str>,
+        base_ready: bool,
+        session_ready: bool,
+        now: Instant,
+    ) -> bool {
+        if self.session_token.as_deref() != token {
+            self.session_token = token.map(str::to_owned);
+            self.attempts = 0;
+            self.next_at = None;
+        }
+        if token.is_none() || !base_ready || session_ready {
+            if session_ready {
+                self.attempts = 0;
+                self.next_at = None;
+            }
+            return false;
+        }
+        if self.in_flight {
+            return false;
+        }
+        let Some(&delay) = REPROBE_DELAYS.get(self.attempts) else {
+            return false;
+        };
+        match self.next_at {
+            None => {
+                // Wait one bounded window before the first re-probe so we do not race
+                // the initial probe launched by `cch-x-session` on cold boot.
+                self.next_at = Some(now + delay);
+                false
+            }
+            Some(due) if now < due => false,
+            Some(_) => {
+                self.in_flight = true;
+                self.attempts += 1;
+                self.next_at = None;
+                true
+            }
+        }
+    }
+
+    fn finish(&mut self, now: Instant) {
+        self.in_flight = false;
+        if let Some(&delay) = REPROBE_DELAYS.get(self.attempts) {
+            self.next_at = Some(now + delay);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +190,7 @@ struct PlatformProbe {
     package: PackageProbe,
     at: Instant,
     job: Option<String>,
+    reprobe_seq: u64,
 }
 
 struct PackageProbe {
@@ -305,6 +377,7 @@ impl Runtime {
         boot: String,
         maintenance: bool,
         services: Arc<Supervisor>,
+        chromium: Arc<ChromiumPauseController>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(32);
         let runtime = Arc::new(Self {
@@ -312,10 +385,13 @@ impl Runtime {
             boot,
             maintenance,
             services,
+            chromium,
             events,
             event_owner: watch::channel(None).0,
             capabilities: AtomicU8::new(0),
             inner: Mutex::new(Inner::default()),
+            reprobe: Mutex::new(SessionProbeBackoff::default()),
+            reprobe_seq: AtomicU64::new(0),
         });
         if Path::new(session::SEED).is_file() {
             let worker = Arc::clone(&runtime);
@@ -372,6 +448,10 @@ impl Runtime {
             });
         }
         runtime
+    }
+
+    pub(super) async fn shutdown_chromium(&self) -> io::Result<()> {
+        self.chromium.shutdown_for_poweroff().await
     }
 
     pub fn ping(&self, response: &mut Value) {
@@ -646,10 +726,14 @@ impl Runtime {
             )
         };
         let token = session::token(&self.user).ok();
+        let reprobe_seq = self.reprobe_seq.load(AtomicOrdering::Acquire);
         // Package state and the underlying device/resource checks change much
         // less often than the EWMH focus. Never sample either with inner held.
         if cached.as_ref().is_none_or(|probe| {
-            probe.at.elapsed() >= Duration::from_secs(2) || probe.token != token || probe.job != job
+            probe.at.elapsed() >= Duration::from_secs(2)
+                || probe.token != token
+                || probe.job != job
+                || probe.reprobe_seq != reprobe_seq
         }) {
             let device = self.device();
             let resource = session::resource(&self.user);
@@ -668,6 +752,7 @@ impl Runtime {
                 package: PackageProbe::read(),
                 at: Instant::now(),
                 job: job.clone(),
+                reprobe_seq,
             });
         }
         let probe = cached.as_ref().expect("platform sampled");
@@ -710,6 +795,40 @@ impl Runtime {
         }
         self.capabilities
             .store(capabilities, AtomicOrdering::Release);
+        if !self.maintenance
+            && !inner.shutdown
+            && Path::new("/usr/bin/gnome-keyring-daemon").is_file()
+            && Path::new("/usr/local/bin/cch-desktop-session-probe").is_file()
+        {
+            let should_reprobe = self
+                .reprobe
+                .lock()
+                .map(|mut backoff| {
+                    backoff.observe(
+                        probe.token.as_deref(),
+                        probe.base_ready,
+                        probe.session == "ready",
+                        Instant::now(),
+                    )
+                })
+                .unwrap_or(false);
+            if should_reprobe {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let runtime = Arc::clone(self);
+                    handle.spawn_blocking(move || {
+                        if session::mime_verified(&runtime.user) {
+                            session::probe_dependencies(&runtime.user);
+                        }
+                        if let Ok(mut backoff) = runtime.reprobe.lock() {
+                            backoff.finish(Instant::now());
+                        }
+                        runtime.reprobe_seq.fetch_add(1, AtomicOrdering::Release);
+                    });
+                } else if let Ok(mut backoff) = self.reprobe.lock() {
+                    backoff.finish(Instant::now());
+                }
+            }
+        }
         if inner.link.is_none() && inner.instance.is_none() {
             return;
         }
@@ -1654,11 +1773,14 @@ mod tests {
     #[tokio::test]
     async fn ping_keeps_desktop_capabilities_during_state_contention() {
         let (boot, _, _) = connection_ids();
+        let user = Arc::new(GuestUser::current(PathBuf::from("/nonexistent")));
+        let chromium = ChromiumPauseController::new(Arc::clone(&user));
         let runtime = Runtime::new(
-            Arc::new(GuestUser::current(PathBuf::from("/nonexistent"))),
+            user,
             boot.clone(),
             true,
             Arc::new(Supervisor::new(boot, None)),
+            chromium,
         );
         runtime
             .capabilities
@@ -1674,11 +1796,13 @@ mod tests {
     async fn oauth_uses_the_frozen_typed_projection_and_rejects_old_connection() {
         let (boot, client, _) = connection_ids();
         let user = Arc::new(GuestUser::current(PathBuf::from("/nonexistent")));
+        let chromium = ChromiumPauseController::new(Arc::clone(&user));
         let runtime = Runtime::new(
             user,
             boot.clone(),
             true,
             Arc::new(Supervisor::new(boot, None)),
+            chromium,
         );
         let old = Connection::new(runtime.clone()).unwrap();
         let new = Connection::new(runtime.clone()).unwrap();
@@ -1704,5 +1828,54 @@ mod tests {
         assert!(!old.matches(&token));
         let raw = wire::vector("oauth");
         assert_eq!(event, serde_json::from_str::<Value>(raw).unwrap());
+    }
+
+    #[test]
+    fn session_reprobe_backoff_is_rate_limited_bounded_and_resets_on_recovery_or_new_session() {
+        let mut backoff = SessionProbeBackoff::default();
+        let t0 = Instant::now();
+
+        // Not base_ready -> never arms or triggers.
+        assert!(!backoff.observe(Some("tok1"), false, false, t0));
+        assert!(!backoff.observe(Some("tok1"), false, false, t0 + Duration::from_secs(60)));
+
+        // First base_ready observation with missing session.json arms the initial 5s delay.
+        assert!(!backoff.observe(Some("tok1"), true, false, t0));
+        assert!(!backoff.observe(Some("tok1"), true, false, t0 + Duration::from_secs(4)));
+
+        // After 5s, attempt 1 triggers and blocks concurrent probes while in flight.
+        let t1 = t0 + REPROBE_DELAYS[0];
+        assert!(backoff.observe(Some("tok1"), true, false, t1));
+        assert!(!backoff.observe(Some("tok1"), true, false, t1 + Duration::from_secs(100)));
+
+        // Finishing attempt 1 arms attempt 2 after REPROBE_DELAYS[1] (10s).
+        let mut cursor = t1 + Duration::from_secs(1);
+        backoff.finish(cursor);
+        for &delay in &REPROBE_DELAYS[1..] {
+            assert!(!backoff.observe(Some("tok1"), true, false, cursor + delay - Duration::from_secs(1)));
+            cursor += delay;
+            assert!(backoff.observe(Some("tok1"), true, false, cursor));
+            backoff.finish(cursor);
+        }
+
+        // Budget exhausted for tok1 -> stops probing even much later.
+        assert!(!backoff.observe(Some("tok1"), true, false, cursor + Duration::from_secs(600)));
+
+        // Recovery resets budget so a later failure in the same session can self-heal again.
+        let t_recover = cursor + Duration::from_secs(601);
+        assert!(!backoff.observe(Some("tok1"), true, true, t_recover));
+        assert!(!backoff.observe(Some("tok1"), true, false, t_recover + Duration::from_secs(1)));
+        assert!(backoff.observe(
+            Some("tok1"),
+            true,
+            false,
+            t_recover + Duration::from_secs(1) + REPROBE_DELAYS[0]
+        ));
+        backoff.finish(t_recover + Duration::from_secs(10));
+
+        // New session token resets attempt budget cleanly.
+        let t_new = t_recover + Duration::from_secs(11);
+        assert!(!backoff.observe(Some("tok2"), true, false, t_new));
+        assert!(backoff.observe(Some("tok2"), true, false, t_new + REPROBE_DELAYS[0]));
     }
 }

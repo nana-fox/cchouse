@@ -36,6 +36,14 @@ impl Snapshot {
     pub(super) fn active_app(&self) -> bool {
         self.active == Some(Target::App)
     }
+
+    #[cfg(test)]
+    pub(super) fn test_browser() -> Self {
+        Self {
+            active: Some(Target::Browser),
+            has_window: false,
+        }
+    }
 }
 
 pub(super) fn sample(user: &GuestUser, pids: &BTreeSet<i32>) -> io::Result<Snapshot> {
