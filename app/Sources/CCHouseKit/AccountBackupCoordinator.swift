@@ -611,7 +611,7 @@ enum AccountBackupCoordinator {
         }
         let result = try await NodeProbeRunner(pidfileOwner: "restore-probe").run(secret: secret, runDir: store.paths.runDir)
         return AccountConfig.Probe(ip: result.ip, location: result.location, isp: result.isp,
-                                   latencyMs: result.latencyMs, checkedAt: Date())
+                                   latencyMs: result.latencyMs, checkedAt: Date(), timezone: result.timezone)
     }
 
     @MainActor

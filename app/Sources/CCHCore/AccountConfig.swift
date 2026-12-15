@@ -50,13 +50,36 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         public var isp: String
         public var latencyMs: Int
         public var checkedAt: Date
+        public var timezone: String?
 
-        public init(ip: String, location: String, isp: String, latencyMs: Int, checkedAt: Date) {
+        public init(ip: String, location: String, isp: String, latencyMs: Int, checkedAt: Date,
+                    timezone: String? = nil) {
             self.ip = ip; self.location = location; self.isp = isp; self.latencyMs = latencyMs; self.checkedAt = checkedAt
+            self.timezone = GeoTimeZone.validated(timezone)
         }
 
         enum CodingKeys: String, CodingKey {
-            case ip, location, isp, latencyMs = "latency_ms", checkedAt = "checked_at"
+            case ip, location, isp, latencyMs = "latency_ms", checkedAt = "checked_at", timezone
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ip = try c.decode(String.self, forKey: .ip)
+            location = try c.decode(String.self, forKey: .location)
+            isp = try c.decode(String.self, forKey: .isp)
+            latencyMs = try c.decode(Int.self, forKey: .latencyMs)
+            checkedAt = try c.decode(Date.self, forKey: .checkedAt)
+            timezone = GeoTimeZone.validated((try? c.decodeIfPresent(String.self, forKey: .timezone)) ?? nil)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(ip, forKey: .ip)
+            try c.encode(location, forKey: .location)
+            try c.encode(isp, forKey: .isp)
+            try c.encode(latencyMs, forKey: .latencyMs)
+            try c.encode(checkedAt, forKey: .checkedAt)
+            try c.encodeIfPresent(GeoTimeZone.validated(timezone), forKey: .timezone)
         }
     }
 

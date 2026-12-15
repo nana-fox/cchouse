@@ -10,6 +10,9 @@ mod bounded;
 #[cfg(any(test, target_os = "linux"))]
 mod clock;
 #[cfg(all(test, unix, not(target_os = "linux")))]
+#[path = "linux/geo.rs"]
+mod geo;
+#[cfg(all(test, unix, not(target_os = "linux")))]
 #[path = "linux/ime.rs"]
 mod ime;
 #[cfg(all(test, unix, not(target_os = "linux")))]

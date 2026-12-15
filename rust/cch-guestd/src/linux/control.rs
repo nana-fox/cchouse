@@ -22,6 +22,7 @@ use super::{
     clipboard_image::Images,
     desktop::{Desktop, Geometry},
     desktop_apps,
+    geo,
     ime::{ImeBridge, ImeState},
     plugins::{Supervisor, Sync as PluginSync},
     scroll::ScrollDevice,
@@ -310,6 +311,13 @@ impl Control {
             Operation::ColorScheme { scheme } => self.appearance.set(scheme)?,
             Operation::SyncTime { unix_secs } => {
                 return Ok(json!({"adjusted": clock::sync_time(unix_secs)?}));
+            }
+            Operation::SyncGeo(request) => {
+                let result = geo::sync_timezone(&request.timezone)?;
+                return Ok(json!({
+                    "timezone": request.timezone,
+                    "changed": result.changed,
+                }));
             }
             Operation::DropCaches => state::drop_caches().await?,
             Operation::ClaudeStatus => return Ok(claude_status(&self.desktop.user).await),

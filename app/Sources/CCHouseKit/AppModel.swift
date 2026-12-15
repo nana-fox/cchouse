@@ -210,6 +210,7 @@ final class AppModel: ObservableObject {
     private var clipboardSessions: [AccountID: ClipboardSession] = [:]
     private var oauthTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var timeZoneObserver: NSObjectProtocol?
     /// Fires whenever any runtime changes (menu bar extra, sidebar dots).
     let anyChange = PassthroughSubject<Void, Never>()
 
@@ -348,6 +349,9 @@ final class AppModel: ObservableObject {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
+        if let timeZoneObserver {
+            NotificationCenter.default.removeObserver(timeZoneObserver)
+        }
     }
 
     private static func cleanOrphanRunLogs(in runDir: URL) {
@@ -381,11 +385,19 @@ final class AppModel: ObservableObject {
                                                                          object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleSystemWake() }
         }
+        timeZoneObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange,
+                                                                  object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleSystemTimeZoneDidChange() }
+        }
         netWatcher.start()
     }
 
     func handleSystemWake() {
         runtimes.forEach { $0.handleHostWake() }
+    }
+
+    func handleSystemTimeZoneDidChange() {
+        runtimes.forEach { $0.handleHostTimeZoneChanged() }
     }
 
     #if DEBUG

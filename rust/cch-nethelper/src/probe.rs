@@ -41,24 +41,35 @@ impl Lookup {
                 if !result.success {
                     return Err(Error::Probe);
                 }
+                let tz = result
+                    .timezone
+                    .as_ref()
+                    .and_then(|value| value.get("id"))
+                    .and_then(serde_json::Value::as_str);
                 result_from_parts(
                     result.ip,
                     result.city,
                     result.country,
                     &result.country_code,
                     result.connection.isp,
+                    tz,
                     latency_ms,
                 )
             }
             Self::IpInfo => {
                 let result: IpInfoResponse =
                     serde_json::from_slice(payload).map_err(|_| Error::Probe)?;
+                let tz = result
+                    .timezone
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str);
                 result_from_parts(
                     result.ip,
                     result.city,
                     result.country.clone(),
                     &result.country,
                     result.org,
+                    tz,
                     latency_ms,
                 )
             }
@@ -77,13 +88,17 @@ pub struct ProbeRequest {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProbeResult {
     pub ip: IpAddr,
     pub location: String,
     pub country: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
     pub city: String,
     pub isp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     pub latency_ms: u64,
 }
 
@@ -95,6 +110,8 @@ struct LookupResponse {
     country: String,
     country_code: String,
     connection: Network,
+    #[serde(default)]
+    timezone: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +126,8 @@ struct IpInfoResponse {
     city: String,
     country: String,
     org: String,
+    #[serde(default)]
+    timezone: Option<serde_json::Value>,
 }
 
 /// The proxy is a literal and the target is resolved on the other end of SOCKS5.
@@ -302,12 +321,125 @@ fn classify_request_error(error: &reqwest::Error) -> Error {
     }
 }
 
+const MAX_IANA_TIMEZONE_LEN: usize = 64;
+const MAX_IANA_SEGMENT_LEN: usize = 32;
+const MAX_IANA_SEGMENTS: usize = 3;
+
+/// Strict IANA timezone allowlist matching host and guest validation:
+/// `^[A-Z][A-Za-z0-9_+-]{0,31}(/[A-Za-z][A-Za-z0-9_+-]{0,31}){0,2}$`, 1..=64 ASCII bytes.
+pub(crate) fn is_valid_iana_timezone(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_IANA_TIMEZONE_LEN || !value.is_ascii() {
+        return false;
+    }
+    let mut segments = 0usize;
+    for (idx, segment) in value.split('/').enumerate() {
+        segments += 1;
+        if segments > MAX_IANA_SEGMENTS
+            || segment.is_empty()
+            || segment.len() > MAX_IANA_SEGMENT_LEN
+        {
+            return false;
+        }
+        let bytes = segment.as_bytes();
+        let valid_first = if idx == 0 {
+            bytes[0].is_ascii_uppercase()
+        } else {
+            bytes[0].is_ascii_alphabetic()
+        };
+        if !valid_first {
+            return false;
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        {
+            return false;
+        }
+    }
+    segments >= 1
+}
+
+fn validate_iana_timezone(raw: Option<&str>) -> Option<String> {
+    raw.filter(|tz| is_valid_iana_timezone(tz))
+        .map(str::to_owned)
+}
+
+fn normalize_country_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(trimmed.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Resolves the timezone across two lookup results for an agreed/selected `country_code`.
+/// When both sources disagree on `timezone`, prefers the provider whose `country_code` matches
+/// `selected_country`, and validates against the strict IANA allowlist before emitting.
+pub(crate) fn resolve_dual_timezone(
+    selected_country: Option<&str>,
+    primary: &ProbeResult,
+    secondary: &ProbeResult,
+) -> Option<String> {
+    let agreed = selected_country.and_then(normalize_country_code);
+    let primary_tz = validate_iana_timezone(primary.timezone.as_deref());
+    let secondary_tz = validate_iana_timezone(secondary.timezone.as_deref());
+
+    if primary_tz == secondary_tz {
+        return primary_tz;
+    }
+
+    let matches_agreed = |result: &ProbeResult| -> bool {
+        match (&agreed, &result.country_code) {
+            (Some(target), Some(code)) => code.eq_ignore_ascii_case(target),
+            _ => false,
+        }
+    };
+
+    let primary_matches = primary_tz.is_some() && matches_agreed(primary);
+    let secondary_matches = secondary_tz.is_some() && matches_agreed(secondary);
+
+    match (primary_matches, secondary_matches) {
+        (true, false) => primary_tz,
+        (false, true) => secondary_tz,
+        (true, true) => primary_tz,
+        (false, false) => {
+            if agreed.is_some() {
+                None
+            } else {
+                primary_tz.or(secondary_tz)
+            }
+        }
+    }
+}
+
+/// Reconciles `selected`'s timezone with an already-completed peer result when both providers
+/// report the same exit IP. Never mixes IP, location, or ISP across providers.
+pub(crate) fn merge_dual_probe_results(
+    mut selected: ProbeResult,
+    peer: &ProbeResult,
+) -> ProbeResult {
+    if selected.ip != peer.ip {
+        return selected;
+    }
+    let agreed_country = selected
+        .country_code
+        .as_deref()
+        .or(peer.country_code.as_deref());
+    selected.timezone = resolve_dual_timezone(agreed_country, &selected, peer);
+    if selected.country_code.is_none() {
+        selected.country_code = peer.country_code.clone();
+    }
+    selected
+}
+
 fn result_from_parts(
     ip: IpAddr,
     city: String,
     country: String,
     country_code: &str,
     isp: String,
+    timezone: Option<&str>,
     latency_ms: u64,
 ) -> Result<ProbeResult> {
     dns_probe::check_address(ip)?;
@@ -323,8 +455,10 @@ fn result_from_parts(
         ip,
         location,
         country,
+        country_code: normalize_country_code(country_code),
         city,
         isp,
+        timezone: validate_iana_timezone(timezone),
         latency_ms,
     })
 }
@@ -1368,5 +1502,208 @@ mod tests {
             start.elapsed()
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parses_country_code_and_timezone_from_both_providers() {
+        let ipwho = json!({
+            "success": true,
+            "ip": "8.8.8.8",
+            "city": "Tokyo",
+            "country": "Japan",
+            "country_code": "jp",
+            "connection": {"isp": "Synthetic JP ISP"},
+            "timezone": {"id": "Asia/Tokyo", "abbr": "JST"}
+        });
+        let parsed_who = Lookup::IpWho
+            .parse(ipwho.to_string().as_bytes(), 30)
+            .unwrap();
+        assert_eq!(parsed_who.country_code.as_deref(), Some("JP"));
+        assert_eq!(parsed_who.timezone.as_deref(), Some("Asia/Tokyo"));
+        let serialized_who = serde_json::to_value(&parsed_who).unwrap();
+        assert_eq!(serialized_who["country_code"], "JP");
+        assert_eq!(serialized_who["timezone"], "Asia/Tokyo");
+
+        let ipinfo = json!({
+            "ip": "1.1.1.1",
+            "city": "Istanbul",
+            "country": "TR",
+            "org": "AS1 Synthetic TR ISP",
+            "timezone": "Europe/Istanbul"
+        });
+        let parsed_info = Lookup::IpInfo
+            .parse(ipinfo.to_string().as_bytes(), 25)
+            .unwrap();
+        assert_eq!(parsed_info.country_code.as_deref(), Some("TR"));
+        assert_eq!(parsed_info.timezone.as_deref(), Some("Europe/Istanbul"));
+
+        // Missing or null timezone keeps the exit probe working and omits timezone in JSON.
+        let minimal = br#"{"ip":"1.1.1.1","city":"Portland","country":"US","org":"AS1 ISP","timezone":null}"#;
+        let parsed_minimal = Lookup::IpInfo.parse(minimal, 12).unwrap();
+        assert_eq!(parsed_minimal.country_code.as_deref(), Some("US"));
+        assert_eq!(parsed_minimal.timezone, None);
+        let serialized_min = serde_json::to_value(&parsed_minimal).unwrap();
+        assert!(serialized_min.get("timezone").is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_and_traversal_timezones() {
+        for valid in [
+            "Etc/UTC",
+            "UTC",
+            "Asia/Tokyo",
+            "Europe/Istanbul",
+            "America/Los_Angeles",
+            "America/Argentina/Buenos_Aires",
+            "America/Port-au-Prince",
+            "Etc/GMT+8",
+            "Etc/GMT-14",
+        ] {
+            assert!(
+                is_valid_iana_timezone(valid),
+                "expected valid IANA timezone: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "/Etc/UTC",
+            "Etc/UTC/",
+            "Etc//UTC",
+            "../etc/passwd",
+            "Asia/../Etc/UTC",
+            "Asia/.",
+            "Asia/..",
+            "Asia/Tokyo\n",
+            "Asia/Tokyo\0",
+            "Asia/Tokyo ",
+            " Asia/Tokyo",
+            "posix/Asia/Tokyo",
+            "right/UTC",
+            "localtime",
+            "zone.tab",
+            "+VERSION",
+            "-Etc/UTC",
+            "America/Argentina/Buenos_Aires/Extra",
+            "Asia/東京",
+            &format!("Asia/{}", "a".repeat(33)),
+            &format!("A/{}/{}", "b".repeat(32), "c".repeat(32)),
+        ] {
+            assert!(
+                !is_valid_iana_timezone(invalid),
+                "expected invalid IANA timezone to be rejected: {invalid:?}"
+            );
+            let ipinfo = json!({
+                "ip": "8.8.8.8",
+                "city": "Tokyo",
+                "country": "JP",
+                "org": "AS1 ISP",
+                "timezone": invalid
+            });
+            let parsed_info = Lookup::IpInfo
+                .parse(ipinfo.to_string().as_bytes(), 10)
+                .unwrap();
+            assert_eq!(
+                parsed_info.timezone, None,
+                "ipinfo must strip invalid timezone {invalid:?}"
+            );
+
+            let ipwho = json!({
+                "success": true,
+                "ip": "8.8.8.8",
+                "city": "Tokyo",
+                "country": "Japan",
+                "country_code": "JP",
+                "connection": {"isp": "ISP"},
+                "timezone": {"id": invalid}
+            });
+            let parsed_who = Lookup::IpWho
+                .parse(ipwho.to_string().as_bytes(), 10)
+                .unwrap();
+            assert_eq!(
+                parsed_who.timezone, None,
+                "ipwho must strip invalid timezone {invalid:?}"
+            );
+        }
+
+        // Unexpected JSON shapes for timezone do not fail exit lookup.
+        let weird_who = json!({
+            "success": true,
+            "ip": "8.8.8.8",
+            "city": "Tokyo",
+            "country": "Japan",
+            "country_code": "JP",
+            "connection": {"isp": "ISP"},
+            "timezone": 12345
+        });
+        assert_eq!(
+            Lookup::IpWho
+                .parse(weird_who.to_string().as_bytes(), 10)
+                .unwrap()
+                .timezone,
+            None
+        );
+    }
+
+    #[test]
+    fn dual_source_timezone_resolution_prefers_country_matching_provider() {
+        let make = |ip: &str, cc: Option<&str>, tz: Option<&str>| ProbeResult {
+            ip: ip.parse().unwrap(),
+            location: format!("City, {}", cc.unwrap_or("")),
+            country: cc.unwrap_or("").to_owned(),
+            country_code: cc.map(str::to_owned),
+            city: "City".to_owned(),
+            isp: "ISP".to_owned(),
+            timezone: tz.map(str::to_owned),
+            latency_ms: 20,
+        };
+
+        // Providers disagree on timezone; secondary matches agreed country JP -> choose Asia/Tokyo.
+        let wrong_primary = make("8.8.8.8", Some("US"), Some("America/Los_Angeles"));
+        let right_secondary = make("8.8.8.8", Some("JP"), Some("Asia/Tokyo"));
+        assert_eq!(
+            resolve_dual_timezone(Some("JP"), &wrong_primary, &right_secondary).as_deref(),
+            Some("Asia/Tokyo")
+        );
+        // Primary matches agreed country US -> choose America/Los_Angeles.
+        assert_eq!(
+            resolve_dual_timezone(Some("US"), &wrong_primary, &right_secondary).as_deref(),
+            Some("America/Los_Angeles")
+        );
+        // Neither matches agreed country DE -> emit None rather than guessing.
+        assert_eq!(
+            resolve_dual_timezone(Some("DE"), &wrong_primary, &right_secondary),
+            None
+        );
+
+        // Both match agreed country US with different zones -> keep primary.
+        let us_east = make("8.8.8.8", Some("US"), Some("America/New_York"));
+        let us_west = make("8.8.8.8", Some("US"), Some("America/Los_Angeles"));
+        assert_eq!(
+            resolve_dual_timezone(Some("US"), &us_east, &us_west).as_deref(),
+            Some("America/New_York")
+        );
+
+        // Primary has malformed timezone -> secondary with matching country wins.
+        let malformed_primary = make("8.8.8.8", Some("JP"), Some("../etc/passwd"));
+        assert_eq!(
+            resolve_dual_timezone(Some("JP"), &malformed_primary, &right_secondary).as_deref(),
+            Some("Asia/Tokyo")
+        );
+
+        // Backfill missing timezone from peer on same IP + same country.
+        let missing_tz = make("8.8.8.8", Some("JP"), None);
+        let merged = merge_dual_probe_results(missing_tz, &right_secondary);
+        assert_eq!(merged.timezone.as_deref(), Some("Asia/Tokyo"));
+
+        // Never borrow timezone from peer when country disagrees.
+        let missing_jp = make("8.8.8.8", Some("JP"), None);
+        let merged_mismatch = merge_dual_probe_results(missing_jp, &wrong_primary);
+        assert_eq!(merged_mismatch.timezone, None);
+
+        // Never borrow timezone from peer when exit IP differs.
+        let diff_ip_peer = make("1.1.1.1", Some("JP"), Some("Asia/Tokyo"));
+        let merged_diff_ip = merge_dual_probe_results(make("8.8.8.8", Some("JP"), None), &diff_ip_peer);
+        assert_eq!(merged_diff_ip.timezone, None);
     }
 }

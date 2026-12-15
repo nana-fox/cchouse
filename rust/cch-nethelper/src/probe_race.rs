@@ -39,7 +39,15 @@ where
             Err(_) => Err(Error::Probe),
         };
         match outcome {
-            result @ (Ok(_) | Err(Error::ProxyAuth | Error::DnsHijackFakeIp(_))) => {
+            Ok(first) => {
+                let merged = match tasks.try_join_next() {
+                    Some(Ok(Ok(second))) => crate::probe::merge_dual_probe_results(first, &second),
+                    _ => first,
+                };
+                abort_and_drain(&mut tasks).await;
+                return Ok(merged);
+            }
+            result @ Err(Error::ProxyAuth | Error::DnsHijackFakeIp(_)) => {
                 abort_and_drain(&mut tasks).await;
                 return result;
             }
@@ -631,6 +639,41 @@ mod tests {
             assert!(matches!(error2, Error::TlsHandshake), "{error2:?}");
             assert_eq!(dropped2.load(Ordering::SeqCst), 2);
             s3.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn dual_ready_same_ip_reconciles_timezone_by_selected_country() {
+        run_async(async {
+            // Primary has valid JP country_code but missing timezone; backup has matching JP + Asia/Tokyo.
+            const PRIMARY_NO_TZ: &[u8] = br#"{"success":true,"ip":"8.8.4.4","city":"Tokyo","country":"Japan","country_code":"JP","connection":{"isp":"Primary JP ISP"}}"#;
+            const BACKUP_WITH_TZ: &[u8] = br#"{"ip":"8.8.4.4","city":"Tokyo","country":"JP","org":"Backup JP ISP","timezone":"Asia/Tokyo"}"#;
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_NO_TZ,
+                BACKUP_WITH_TZ,
+                ReleaseOrder::PrimaryThenBackup,
+            )
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(submitted, 2);
+            assert_eq!(dropped, 2);
+            assert_eq!(result.isp, "Primary JP ISP");
+            assert_eq!(result.country_code.as_deref(), Some("JP"));
+            assert_eq!(result.timezone.as_deref(), Some("Asia/Tokyo"));
+
+            // Primary has JP + Asia/Tokyo; backup reports US + America/Los_Angeles for same IP.
+            // Selected primary's JP country keeps Asia/Tokyo.
+            const PRIMARY_JP_TZ: &[u8] = br#"{"success":true,"ip":"8.8.4.4","city":"Tokyo","country":"Japan","country_code":"JP","connection":{"isp":"Primary JP ISP"},"timezone":{"id":"Asia/Tokyo"}}"#;
+            const BACKUP_US_TZ: &[u8] = br#"{"ip":"8.8.4.4","city":"Portland","country":"US","org":"Backup US ISP","timezone":"America/Los_Angeles"}"#;
+            let (outcome, _, _) = run_scripted_race(
+                PRIMARY_JP_TZ,
+                BACKUP_US_TZ,
+                ReleaseOrder::PrimaryThenBackup,
+            )
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(result.country_code.as_deref(), Some("JP"));
+            assert_eq!(result.timezone.as_deref(), Some("Asia/Tokyo"));
         });
     }
 }
