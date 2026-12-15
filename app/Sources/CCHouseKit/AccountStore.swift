@@ -1386,6 +1386,12 @@ final class AccountStore {
         } catch {
             // Desktop registration is an optional domain. The reset journal still settles its media.
         }
+        // A fresh base disk supersedes any incomplete restore markers from the old disk.
+        for marker in [restorePendingFile(id), restoredFoldersFile(id)] {
+            if unlink(marker.path) != 0, errno != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
         return try finishMedia(record, config: target, committed: true)
     }
 

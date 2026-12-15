@@ -37,7 +37,7 @@ struct PluginCredential: Codable, Equatable, Sendable {
         hostPort = try fields.decode(UInt16.self, forKey: .hostPort)
         token = try fields.decode(String.self, forKey: .token)
         tokenVersion = try fields.decode(UInt64.self, forKey: .tokenVersion)
-        guard version == 1, AccountID.isValid(pluginID), hostPort != 0, tokenVersion > 0, PluginHTTP.validToken(token)
+        guard version == 1, PluginRules.validID(pluginID), hostPort != 0, tokenVersion > 0, PluginHTTP.validToken(token)
         else { throw PluginJSON.Invalid.document }
     }
 
@@ -65,7 +65,7 @@ struct PluginSecrets {
     }
 
     private func load(_ plugin: String, in directory: PluginDirectory) throws -> PluginCredential? {
-        guard AccountID.isValid(plugin) else { throw PluginControlError.invalid }
+        guard PluginRules.validID(plugin) else { throw PluginControlError.invalid }
         guard let data = try directory.readPrivate("\(plugin).json", limit: 1024) else { return nil }
         let credential = try PluginJSON.decode(PluginCredential.self, from: data, limit: 1024)
         guard credential.pluginID == plugin else { throw PluginJSON.Invalid.document }
@@ -85,7 +85,7 @@ struct PluginSecrets {
         try directory.names(limit: 65_536).compactMap {
             guard let name = String(data: $0, encoding: .utf8), name.hasSuffix(".json") else { return nil }
             let plugin = String(name.dropLast(5))
-            return AccountID.isValid(plugin) ? plugin : nil
+            return PluginRules.validID(plugin) ? plugin : nil
         }
     }
 

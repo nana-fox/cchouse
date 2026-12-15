@@ -147,6 +147,45 @@ final class DesktopArtifactStoreTests: XCTestCase {
         XCTAssertEqual(try store.library().entries.first?.state, .removing)
     }
 
+    /// SU-6: Pre-desktop legacy accounts without `desktop-apps.json` must not wedge `finishRemoval()`
+    /// or `sweepOrphans()`, while corrupt `desktop-apps.json` must still fail closed.
+    func testFinishRemovalAndSweepOrphansHandlePreDesktopLegacyAccountWithoutRegistration() async throws {
+        let (store, _) = try await cachedStore()
+        let legacyID = try XCTUnwrap(AccountID("legacy"))
+        let legacyDir = store.paths.accountDir(legacyID)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try Data(count: 4096).write(to: store.paths.disk(legacyID))
+
+        // Orphan bundle directory under apps/sha256/ should be swept even though `legacy` lacks desktop-apps.json.
+        let orphanDigest = String(repeating: "f", count: 64)
+        let orphanDir = store.paths.appSHA256Dir.appendingPathComponent(orphanDigest, isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanDir, withIntermediateDirectories: false)
+        try Data("{}".utf8).write(to: orphanDir.appendingPathComponent("manifest.json"))
+        XCTAssertEqual(chmod(orphanDir.path, 0o555), 0)
+
+        try store.sweepOrphans()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanDir.path),
+                       "sweepOrphans must reclaim orphan bundle when a legacy account has no desktop-apps.json")
+
+        XCTAssertEqual(try store.beginRemoval(), [legacyID])
+        try store.settledRemoval(legacyID)
+        try store.finishRemoval()
+        XCTAssertTrue(try store.library().entries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest).path))
+
+        // Corrupt desktop-apps.json must still fail closed in finishRemoval().
+        let (store2, _) = try await cachedStore()
+        let corruptID = try XCTUnwrap(AccountID("corrupt"))
+        let corruptDir = store2.paths.accountDir(corruptID)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        try Data("not-json".utf8).write(to: corruptDir.appendingPathComponent(CCHPaths.accountDesktopAppsName))
+        XCTAssertEqual(chmod(corruptDir.appendingPathComponent(CCHPaths.accountDesktopAppsName).path, 0o600), 0)
+        XCTAssertEqual(try store2.beginRemoval(), [corruptID])
+        try store2.settledRemoval(corruptID)
+        XCTAssertThrowsError(try store2.finishRemoval()) { XCTAssertEqual($0 as? DesktopAppError, .busy) }
+    }
+
     @MainActor
     func testResumeRemovalAfterPartialUnlinkHonorsLeaseAndAllowsReinstall() async throws {
         _ = NSApplication.shared

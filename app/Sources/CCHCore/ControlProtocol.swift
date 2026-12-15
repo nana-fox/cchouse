@@ -204,7 +204,7 @@ public enum ControlRequest: Equatable, Sendable {
                   !path.utf8.contains(0), path.utf8.count < 4096 else { return invalid }
             return .success(.pluginAdd(path: path))
         default:
-            guard let id = obj["plugin"] as? String, AccountID.isValid(id) else { return invalid }
+            guard let id = obj["plugin"] as? String, PluginRules.validID(id) else { return invalid }
             if cmd == "plugin_rm" { return obj.count == 2 ? .success(.pluginRemove(id)) : invalid }
             var keys: Set<String> = ["cmd", "plugin", "account_flag", "env_account"]
             if cmd == "plugin_use" { keys.insert("replace_loopback") }

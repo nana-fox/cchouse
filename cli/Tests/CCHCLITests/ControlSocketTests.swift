@@ -695,6 +695,58 @@ final class ControlSocketTests: XCTestCase {
         }
     }
 
+    /// HR-1: `--version` falls back to `cachedVersion()` when the server replies `not_running` or `busy`.
+    func testVersionProbeFallsBackToCachedVersionOnBusyAndNotRunning() throws {
+        for code in ["not_running", "busy"] {
+            try withSocketRoot { root in
+                let paths = CCHPaths(root: root)
+                let version = "2.1.439"
+                let dir = paths.claudeVersionsDir.appendingPathComponent(version)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try Data((version + "\n").utf8).write(to: paths.claudeCurrentFile)
+                let binary = dir.appendingPathComponent("claude")
+                let receipt = dir.appendingPathComponent("manifest.json")
+                let payload = Data([9, 8, 7])
+                let checksum = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+                try payload.write(to: binary)
+                try JSONEncoder().encode(ClaudeCacheReceipt(checksum: checksum, size: 3)).write(to: receipt)
+
+                try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+                let listener = try bindSocket(paths.controlSocket.path)
+                defer { close(listener) }
+                XCTAssertEqual(listen(listener, 2), 0)
+
+                let p = process(root, ["claude", "--version"], environment: ["CCH_ACCOUNT": "chosen"])
+                let output = Pipe()
+                p.standardOutput = output
+                let ended = observe(p)
+                try p.run()
+                defer { killIfRunning(p) }
+
+                let query = try acceptPeer(listener)
+                XCTAssertEqual(try receiveRequest(query), .list)
+                let accounts = [AccountSummary(id: "chosen", displayName: "fixture", state: .pausedDisconnected)]
+                XCTAssertTrue(IO.writeAll(query, ControlResponse.list(accounts)))
+                close(query)
+
+                let peer = try acceptPeer(listener)
+                defer { close(peer) }
+                guard case .attachV2(_, let session) = try receiveRequest(peer) else {
+                    return XCTFail("Missing version attach")
+                }
+                XCTAssertTrue(session.isVersionProbe)
+                XCTAssertTrue(IO.writeAll(peer, ControlResponse.error("账号环境正忙", code: code)))
+
+                wait(for: [ended], timeout: 3)
+                if !p.isRunning {
+                    XCTAssertEqual(p.terminationStatus, 0, "Expected cachedVersion fallback for code=\(code)")
+                    XCTAssertEqual(output.fileHandleForReading.readDataToEndOfFile(),
+                                   Data("\(version) (Claude Code)\n".utf8), "code=\(code)")
+                }
+            }
+        }
+    }
+
     func testPtyCtrlCIsDataAndSignalsInterruptAnEmptyWindow() throws {
         try withSocketRoot { root in
             let paths = CCHPaths(root: root)

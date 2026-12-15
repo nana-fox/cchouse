@@ -431,4 +431,99 @@ final class ControlShareUpgradeTests: XCTestCase {
             "CLI attachV2 timeout must exceed server upgrade ceiling + normal handshake window + slack"
         )
     }
+
+    /// HR-1: While a VM is running but still awaiting guest startup (`guestStartup == .waiting`),
+    /// `isVersionProbe` must return `not_running` immediately (not `start_failed`/`guest_unavailable`),
+    /// and `attachV2` must wait on `rt.start` rather than short-circuiting.
+    func testControlServerHandlesAwaitingGuestStartupForVersionProbeAndAttach() async throws {
+        let (model, rt, socket) = try makeModel(network: .offline)
+        defer { rt.teardown(error: nil); model.shutdownControl() }
+
+        let consoleLog = model.store.paths.logsDir(id).appendingPathComponent("console.log")
+        try FileManager.default.createDirectory(at: consoleLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("mount: mounting /dev/vda1 on /root failed: Structure needs cleaning\n(initramfs) ".utf8).write(to: consoleLog)
+
+        let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        var deadline: (@MainActor () -> Void)?
+        rt.didStartMachine(for: instance, consoleSince: .distantPast, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        XCTAssertEqual(rt.vmState, .running)
+        XCTAssertTrue(rt.awaitingGuestStartup)
+        XCTAssertNil(rt.guestStartupError)
+        XCTAssertFalse(ControlServer.isGuestReadyForDirectAttach(rt),
+                       "withRunningVM must not short-circuit while guestStartup is waiting")
+
+        // Version probe during guest startup must return `not_running` immediately so CLI falls back to cache.
+        let versionSession = AttachV2(cols: 80, rows: 24, tty: false, stdin: .null, cwd: .guestHome, exec: ["claude", "--version"])
+        let versionResp = try await Self.sendControl(.attachV2(id, versionSession), socket: socket)
+        XCTAssertEqual(versionResp.code, "not_running")
+
+        // Normal attach waits on rt.start's waiter instead of short-circuiting; when startup later times out,
+        // it receives the real `start_failed` diagnostic.
+        let attachSession = AttachV2(cols: 80, rows: 24, tty: true, stdin: nil, cwd: .guestHome, exec: ["claude"])
+        let pendingAttach = Task {
+            try await Self.sendControl(.attachV2(id, attachSession), socket: socket, timeout: 3)
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        try XCTUnwrap(deadline)()
+        let attachResp = try await pendingAttach.value
+        XCTAssertEqual(attachResp.code, "start_failed")
+        XCTAssertEqual(attachResp.error, "账号磁盘文件系统损坏，无法正常启动。")
+    }
+
+    /// HR-2: When `samePath` is enabled and `sync_binds` transiently fails / times out (`!acknowledged`),
+    /// `ShareFenceCoordinator` must NOT commit empty `samePathShares: []`; it must retry with bounded
+    /// backoff and commit the real binds once acknowledged.
+    func testShareFenceRetriesUnacknowledgedSyncBindsWhenSamePathEnabled() async throws {
+        var syncAttempts = 0
+        var shouldAckSync = false
+        let spec = GuestProtocol.BindSpec(shareName: "repo", hostPath: "/Users/example/repo", readOnly: false)
+        let fence = ShareFenceCoordinator(
+            retryDelay: 5_000_000,
+            maxRetryDelay: 20_000_000,
+            maxTransientRetries: 4,
+            send: { req, _ in
+                switch req {
+                case .shareFenceBegin(let boot, let tx, let gen):
+                    return ["ok": .bool(true), "guestd_boot_id": .string(boot), "tx_id": .string(tx), "generation": .unsigned(gen)]
+                case .shareFenceCommit(let boot, let tx, let gen, _):
+                    return ["ok": .bool(true), "guestd_boot_id": .string(boot), "tx_id": .string(tx), "generation": .unsigned(gen)]
+                case .syncBinds(let boot, let tx, let gen, _):
+                    syncAttempts += 1
+                    if !shouldAckSync {
+                        if syncAttempts == 1 {
+                            shouldAckSync = true
+                        }
+                        throw RuntimeError("transient sync_binds timeout")
+                    }
+                    return [
+                        "ok": .bool(true),
+                        "guestd_boot_id": .string(boot),
+                        "tx_id": .string(tx),
+                        "generation": .unsigned(gen),
+                        "results": .array([.object([
+                            "share_name": .string(spec.shareName),
+                            "host_path": .string(spec.hostPath),
+                            "ok": .bool(true),
+                        ])])
+                    ]
+                default:
+                    throw RuntimeError("unexpected")
+                }
+            },
+            binds: { (enabled: true, specs: [spec]) },
+            mount: { _ in [.init(shareName: "repo", requireNewInode: false, expectedBirthSeconds: 10, expectedBirthNanoseconds: 1)] }
+        )
+        defer { fence.stopped() }
+
+        let body: GuestChannel.Body = [
+            "guestd_boot_id": .string("boot-hr2"),
+            "capabilities": .array([.string("share_fence"), .string("same_path")]),
+        ]
+        fence.connected(.init(body))
+        let settled = await fence.wait(timeout: 2) { fence.committed != nil }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(syncAttempts, 2, "unacknowledged sync_binds must retry instead of committing empty samePathShares")
+        XCTAssertEqual(fence.committed?.samePathShares, ["repo"])
+        XCTAssertTrue(fence.committed?.samePathErrors.isEmpty == true)
+    }
 }

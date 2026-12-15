@@ -50,7 +50,7 @@ public enum GuestPluginProtocol {
         }
 
         var valid: Bool {
-            AccountID.isValid(id) && PluginRules.validVersion(version) && PluginRules.validDigest(sha256)
+            PluginRules.validID(id) && PluginRules.validVersion(version) && PluginRules.validDigest(sha256)
                 && PluginRules.validDigest(treeSHA256) && PluginRules.pathComponents(entry) != nil
         }
     }
@@ -70,7 +70,7 @@ public enum GuestPluginProtocol {
 
         var valid: Bool {
             Peer.validInstance(bootID) && generation > 0 && items.count <= 32 && stopIDs.count <= 256
-                && items.allSatisfy(\.valid) && stopIDs.allSatisfy(AccountID.isValid)
+                && items.allSatisfy(\.valid) && stopIDs.allSatisfy(PluginRules.validID)
                 && Set(items.map(\.id)).count == items.count && Set(stopIDs).count == stopIDs.count
                 && Set(stopIDs).isDisjoint(with: items.filter(\.enabled).map(\.id))
         }
@@ -99,7 +99,7 @@ public enum GuestPluginProtocol {
         public let code: String?
 
         init?(_ fields: [String: SendableJSON]) {
-            guard let id = fields["id"]?.string, AccountID.isValid(id),
+            guard let id = fields["id"]?.string, PluginRules.validID(id),
                   let value = fields["state"]?.string, let state = State(rawValue: value) else { return nil }
             let instance = fields["instance_id"]?.string
             guard instance.map(Peer.validInstance) ?? (state != .running),
@@ -157,7 +157,7 @@ public enum GuestPluginProtocol {
 
         public func line() throws -> Data {
             guard Peer.validInstance(bootID), Peer.validInstance(instanceID), generation > 0,
-                  AccountID.isValid(pluginID) else { throw PluginJSON.Invalid.document }
+                  PluginRules.validID(pluginID) else { throw PluginJSON.Invalid.document }
             var bytes = try JSONSerialization.data(withJSONObject: [
                 "v": 1, "guestd_boot_id": bootID, "sync_generation": generation,
                 "plugin_id": pluginID, "instance_id": instanceID

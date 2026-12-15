@@ -666,6 +666,42 @@ enum AccountBackupCoordinator {
         return first
     }
 
+    /// Clamps backup manifest CPU/memory settings to the target Mac's Virtualization.framework
+    /// bounds so cross-machine restores onto a smaller Mac never create an unbootable account,
+    /// while preserving valid in-bounds values.
+    static func resolveRestoreResources(
+        cpus: Int,
+        memoryMiB: Int,
+        limits: VMResourcePlan.FrameworkLimits = .current
+    ) -> (cpus: Int, memoryMiB: Int) {
+        let minCPU = max(1, limits.minCPUCount)
+        let maxCPU = max(minCPU, limits.maxCPUCount)
+        let minMiB64 = (limits.minMemoryBytes + (1024 * 1024 - 1)) / (1024 * 1024)
+        let maxMiB64 = limits.maxMemoryBytes / (1024 * 1024)
+        let minMiB = Int(min(max(1, minMiB64), UInt64(Int.max)))
+        let maxMiB = Int(min(max(UInt64(minMiB), maxMiB64), UInt64(Int.max)))
+
+        let resolvedCPUs: Int
+        if (minCPU...maxCPU).contains(cpus) {
+            resolvedCPUs = cpus
+        } else if cpus <= 0 {
+            resolvedCPUs = min(max(VMResourcePlan.standardCPUs, minCPU), maxCPU)
+        } else {
+            resolvedCPUs = min(max(cpus, minCPU), maxCPU)
+        }
+
+        let resolvedMemoryMiB: Int
+        if (minMiB...maxMiB).contains(memoryMiB) {
+            resolvedMemoryMiB = memoryMiB
+        } else if memoryMiB <= 0 {
+            resolvedMemoryMiB = min(max(VMResourcePlan.standardMemoryMiB, minMiB), maxMiB)
+        } else {
+            resolvedMemoryMiB = min(max(memoryMiB, minMiB), maxMiB)
+        }
+
+        return (resolvedCPUs, resolvedMemoryMiB)
+    }
+
     @MainActor
     static func restoreAccount(
         inspected: InspectedBackup,
@@ -676,6 +712,7 @@ enum AccountBackupCoordinator {
         targetBaseChromiumMajor: Int? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
         linkIDsToCleanOnSuccess: Set<String> = [],
+        resourceLimits: VMResourcePlan.FrameworkLimits = .current,
         makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
     ) async throws -> AccountConfig {
@@ -709,6 +746,11 @@ enum AccountBackupCoordinator {
         }
 
         let needsGuestRestore = restoreClaude || restoreBrowser
+        let resolvedResources = resolveRestoreResources(
+            cpus: inspected.manifest.account.cpus,
+            memoryMiB: inspected.manifest.account.memoryMiB,
+            limits: resourceLimits
+        )
 
         try Task.checkCancellation()
         onProgress(.init(stage: .creatingAccount))
@@ -722,8 +764,8 @@ enum AccountBackupCoordinator {
                 node: parsedNode,
                 secret: restoredSecret,
                 probe: restoredSecret == nil ? nil : probe,
-                cpus: inspected.manifest.account.cpus,
-                memoryMiB: inspected.manifest.account.memoryMiB,
+                cpus: resolvedResources.cpus,
+                memoryMiB: resolvedResources.memoryMiB,
                 clipboardSync: inspected.manifest.account.clipboardSync,
                 samePath: inspected.manifest.account.samePath,
                 allowPendingFixedNode: targetNetwork == .fixedNode && restoredSecret == nil,

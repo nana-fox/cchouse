@@ -123,8 +123,15 @@ public struct PluginManifest: Equatable, Sendable {
 }
 
 public enum PluginRules {
+    /// Guest system users are named `cchp-<id>` and Linux caps usernames at 32 bytes (`5 + 27 = 32`).
+    public static let maxIDLength = 27
+
+    public static func validID(_ raw: String) -> Bool {
+        raw.utf8.count <= maxIDLength && AccountID.isValid(raw)
+    }
+
     public static func validMetadata(id: String, name: String, version: String, description: String?) -> Bool {
-        AccountID.isValid(id) && displayText(name, length: 1...64) && validVersion(version)
+        validID(id) && displayText(name, length: 1...64) && validVersion(version)
             && (description.map { displayText($0, length: 0...200) } ?? true)
     }
 

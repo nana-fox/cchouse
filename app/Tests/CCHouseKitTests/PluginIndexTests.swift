@@ -165,6 +165,57 @@ final class PluginIndexTests: XCTestCase {
         XCTAssertEqual(next.serial, 4)
     }
 
+    /// XR-1: After accepting v2 at serial S, a v2 transport failure that falls back to same-serial v1
+    /// must surface the original v2 network error rather than misleading `.indexRollback`.
+    func testV2TransportErrorWithSameSerialV1FallbackSurfacesOriginalNetworkError() async throws {
+        let paths = try makeRoot()
+        let clock = OSAllocatedUnfairLock(initialState: Self.fixedNow)
+        let store = PluginArtifactStore(paths: paths, keys: [signingKey.publicKey],
+                                        https: PluginHTTPS(testProtocol: StubProtocol.self),
+                                        now: { clock.withLock { $0 } },
+                                        downloadRetryDelays: [.zero])
+        let icon = IndexIconRef(url: "https://cchouse.app/plugins/icons/\(String(repeating: "a", count: 64)).png",
+                                sha256: String(repeating: "a", count: 64), size: 128)
+        let v2s4 = try signedIndex(version: 2, domainVersion: 2, serial: 4, icon: icon, expiresAt: "2026-12-11T00:00:00Z")
+        let v1s4 = try signedIndex(version: 1, domainVersion: 1, serial: 4, icon: nil, expiresAt: "2026-12-15T00:00:00Z")
+        let v1s3 = try signedIndex(version: 1, domainVersion: 1, serial: 3, icon: nil, expiresAt: "2026-12-15T00:00:00Z")
+        _ = try await store.acceptSignedIndex(v2s4)
+
+        StubProtocol.set { request in
+            if request.url == PluginIndex.officialV2URL { throw URLError(.networkConnectionLost) }
+            if request.url == PluginIndex.officialURL { return (200, v1s4) }
+            return (404, Data())
+        }
+        do {
+            _ = try await store.fetchOfficialIndex()
+            XCTFail("Expected original v2 transport error")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost, "Expected v2 URLError, got \(error)")
+        }
+
+        // Still surfaces v2 transport error even after cached v2 expires.
+        clock.withLock { $0 = PluginIndex.date("2026-12-12T00:00:00Z")! }
+        do {
+            _ = try await store.fetchOfficialIndex()
+            XCTFail("Expected original v2 transport error after expiry")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost, "Expected v2 URLError, got \(error)")
+        }
+
+        // Genuine lower-serial rollback still reports `.indexRollback`.
+        StubProtocol.set { request in
+            if request.url == PluginIndex.officialV2URL { throw URLError(.networkConnectionLost) }
+            if request.url == PluginIndex.officialURL { return (200, v1s3) }
+            return (404, Data())
+        }
+        do {
+            _ = try await store.fetchOfficialIndex()
+            XCTFail("Expected indexRollback for lower serial")
+        } catch {
+            XCTAssertEqual(error as? PluginStoreError, .indexRollback)
+        }
+    }
+
     @MainActor
     func testStartupBackgroundRefreshFetchesIndexAndCachesIconForInstalledPluginMissingArtifactIcon() async throws {
         let paths = try makeRoot()
@@ -337,7 +388,8 @@ final class PluginIndexTests: XCTestCase {
     }
 
     private func signedIndex(version: Int, domainVersion: Int, serial: UInt64,
-                             icon: IndexIconRef? = nil, rawIconJSON: String? = nil) throws -> Data {
+                             icon: IndexIconRef? = nil, rawIconJSON: String? = nil,
+                             expiresAt: String? = nil) throws -> Data {
         let iconFragment: String
         if let rawIconJSON {
             iconFragment = #","icon":\#(rawIconJSON)"#
@@ -347,7 +399,7 @@ final class PluginIndexTests: XCTestCase {
             iconFragment = ""
         }
         let raw = Data("""
-        {"format":"cchouse-plugin-index","version":\(version),"serial":\(serial),"issued_at":"\(Self.issued)","expires_at":"\(Self.expires)","plugins":[{"id":"magpie","name":"Magpie","version":"0.1.0","sha256":"\(Self.archiveDigest)","size":1024,"url":"\(Self.archiveURL)"\(iconFragment)}]}
+        {"format":"cchouse-plugin-index","version":\(version),"serial":\(serial),"issued_at":"\(Self.issued)","expires_at":"\(expiresAt ?? Self.expires)","plugins":[{"id":"magpie","name":"Magpie","version":"0.1.0","sha256":"\(Self.archiveDigest)","size":1024,"url":"\(Self.archiveURL)"\(iconFragment)}]}
         """.utf8)
         let domain = "cchouse-plugin-index-v\(domainVersion)\0"
         let sig = try signingKey.signature(for: Data(domain.utf8) + raw)
@@ -358,9 +410,9 @@ final class PluginIndexTests: XCTestCase {
     }
 
     private final class StubProtocol: URLProtocol {
-        private static let handler = OSAllocatedUnfairLock<(@Sendable (URLRequest) -> (Int, Data))?>(initialState: nil)
+        private static let handler = OSAllocatedUnfairLock<(@Sendable (URLRequest) throws -> (Int, Data))?>(initialState: nil)
 
-        static func set(_ block: (@Sendable (URLRequest) -> (Int, Data))?) {
+        static func set(_ block: (@Sendable (URLRequest) throws -> (Int, Data))?) {
             handler.withLock { $0 = block }
         }
 
@@ -372,12 +424,16 @@ final class PluginIndexTests: XCTestCase {
                 client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
                 return
             }
-            let (status, body) = block(request)
-            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
-                                           headerFields: ["Content-Length": "\(body.count)"])!
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            if !body.isEmpty { client?.urlProtocol(self, didLoad: body) }
-            client?.urlProtocolDidFinishLoading(self)
+            do {
+                let (status, body) = try block(request)
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                               headerFields: ["Content-Length": "\(body.count)"])!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                if !body.isEmpty { client?.urlProtocol(self, didLoad: body) }
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
         }
 
         override func stopLoading() {}

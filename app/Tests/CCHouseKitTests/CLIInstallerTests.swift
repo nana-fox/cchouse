@@ -1,4 +1,7 @@
 @testable import CCHouseKit
+import AppKit
+import CCHCore
+import os
 import XCTest
 
 final class CLIInstallerTests: XCTestCase {
@@ -184,5 +187,111 @@ final class CLIInstallerTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
+    }
+
+    /// HR-4: `runOsascript` executes `/usr/bin/osascript` via stdin off `@MainActor` and parses `-128` cancellation.
+    func testRunOsascriptExecutesViaStdinOffMainThreadAndDetectsCancel() async throws {
+        let ok = try await CLIInstaller.runOsascript(#"return "ok""#)
+        XCTAssertEqual(ok.exitCode, 0)
+
+        let canceled = try await CLIInstaller.runOsascript(#"error "User canceled." number -128"#)
+        XCTAssertNotEqual(canceled.exitCode, 0)
+        XCTAssertTrue(CLIInstaller.isUserCanceled(stderr: canceled.stderr), canceled.stderr)
+    }
+
+    /// HR-4: `runPrivileged` propagates cancel (`-128`), re-checks foreign conflict on non-zero exit,
+    /// and reports generic stderr failures cleanly.
+    func testRunPrivilegedMapsCancelConflictAndErrorFromAsyncRunner() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-cli-priv-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("cchouse.app/Contents/Resources/bin/cch").path
+        try writeFile(bundled)
+        let bin = root.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let sysLink = bin.appendingPathComponent("cch").path
+
+        let capturedSource = OSAllocatedUnfairLock<String?>(initialState: nil)
+        try await CLIInstaller.runPrivileged(link: bundled, systemLink: sysLink) { source in
+            XCTAssertFalse(Thread.isMainThread, "privileged script runner should be invocable off main thread")
+            capturedSource.withLock { $0 = source }
+            return .init(exitCode: 0, stderr: "")
+        }
+        XCTAssertTrue(capturedSource.withLock { $0 }?.contains("with administrator privileges") == true)
+
+        do {
+            try await CLIInstaller.runPrivileged(link: bundled, systemLink: sysLink) { _ in
+                .init(exitCode: 1, stderr: "0:42: execution error: User canceled. (-128)")
+            }
+            XCTFail("Expected user cancel error")
+        } catch {
+            XCTAssertEqual((error as? CLIInstaller.Failure)?.description, "已取消")
+        }
+
+        do {
+            try await CLIInstaller.runPrivileged(link: bundled, systemLink: sysLink) { _ in
+                try Data("foreign".utf8).write(to: URL(fileURLWithPath: sysLink))
+                return .init(exitCode: 1, stderr: "0:25: execution error: nonzero (17)")
+            }
+            XCTFail("Expected foreign conflict error")
+        } catch {
+            XCTAssertTrue((error as? CLIInstaller.Failure)?.description.contains(sysLink) == true, "\(error)")
+        }
+
+        do {
+            try await CLIInstaller.runPrivileged(link: nil, systemLink: sysLink) { _ in
+                .init(exitCode: 1, stderr: "execution error: boom")
+            }
+            XCTFail("Expected generic privileged failure")
+        } catch {
+            XCTAssertTrue((error as? CLIInstaller.Failure)?.description.contains("boom") == true, "\(error)")
+        }
+    }
+
+    /// HR-4: `AppModel.installCLIAsAdmin()` / `uninstallCLI()` run asynchronously off main thread
+    /// and enforce `cliBusy` in-flight guard against overlapping invocations.
+    @MainActor
+    func testAppModelCLIPrivilegedOperationsAreAsyncAndGuardedByInFlightState() async throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp/cch-cli-model-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("accounts"), withIntermediateDirectories: true)
+        try Data("3\n".utf8).write(to: root.appendingPathComponent("layout-version"))
+        let paths = CCHPaths(root: root)
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore())
+        defer { model.shutdownControl() }
+
+        let bundled = root.appendingPathComponent("cchouse.app/Contents/Resources/bin/cch").path
+        try writeFile(bundled)
+        let bin = root.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let link = bin.appendingPathComponent("cch").path
+        model.cliInstallerProvider = { CLIInstaller(bundled: bundled, links: [link]) }
+
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        var resumeGate: CheckedContinuation<Void, Never>?
+        model.cliPrivilegedRunner = { _ in
+            calls.withLock { $0 += 1 }
+            await withCheckedContinuation { cont in
+                Task { @MainActor in resumeGate = cont }
+            }
+        }
+
+        XCTAssertFalse(model.cliBusy)
+        model.installCLIAsAdmin()
+        XCTAssertTrue(model.cliBusy)
+        // Overlapping calls must be ignored while in flight.
+        model.installCLIAsAdmin()
+        model.installCLI()
+        model.uninstallCLI()
+
+        // Wait until runner reaches suspension point.
+        for _ in 0..<50 where resumeGate == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(calls.withLock { $0 }, 1, "In-flight cliBusy guard must block duplicate privileged prompts")
+        resumeGate?.resume()
+        await model.cliTask?.value
+        XCTAssertFalse(model.cliBusy)
+        XCTAssertNil(model.cliError)
     }
 }

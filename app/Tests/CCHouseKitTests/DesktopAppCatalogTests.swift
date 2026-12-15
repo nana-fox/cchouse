@@ -320,6 +320,65 @@ final class DesktopAppCatalogTests: XCTestCase {
         XCTAssertEqual(image?.width, 48)
     }
 
+    /// XR-1: After accepting v2 at serial S, if a subsequent v2 fetch fails with a transport error
+    /// and fallback to same-serial v1 fails with `.rollback`, surface the original v2 network error
+    /// (even after v2 has expired), while preserving `.rollback` for genuinely lower-serial v1.
+    func testRefreshV2TransportFailureWithSameSerialV1FallbackSurfacesNetworkErrorNotRollback() async throws {
+        let paths = try makeRoot()
+        let iconPNG = try makePNG(width: 48, height: 48)
+        let iconDigest = DesktopAppRules.digest(iconPNG)
+        let iconRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(iconDigest).png",
+                                   sha256: iconDigest, size: Int64(iconPNG.count))
+        let v2s4 = try signedIndex(serial: 4, diskIDs: [Self.diskA], expiresAt: "2026-12-11T00:00:00Z", version: 2, icon: iconRef)
+        let v1s4 = try signedIndex(serial: 4, diskIDs: [Self.diskA], expiresAt: "2026-12-15T00:00:00Z", version: 1, icon: nil)
+        let v1s3 = try signedIndex(serial: 3, diskIDs: [Self.diskA], expiresAt: "2026-12-15T00:00:00Z", version: 1, icon: nil)
+
+        let clock = OSAllocatedUnfairLock(initialState: Self.now)
+        let store = DesktopArtifactStore(
+            paths: paths,
+            https: PluginHTTPS(testProtocol: Origin.self),
+            keys: [signer.publicKey],
+            now: { clock.withLock { $0 } },
+            downloadRetryDelays: [.zero]
+        )
+        _ = try store.accept(v2s4)
+
+        // 1. Fresh v2 accepted; v2 fetch times out and fallback fetches same-serial v1 -> must throw URLError(.timedOut), not .rollback.
+        Origin.set { request in
+            if request.url == DesktopAppIndex.officialV2URL { throw URLError(.timedOut) }
+            if request.url == DesktopAppIndex.officialURL { return (200, [:], v1s4) }
+            return (404, [:], Data())
+        }
+        do {
+            _ = try await store.fetchPreferredIndex(deadline: ContinuousClock.now.advanced(by: .seconds(5)))
+            XCTFail("Expected v2 transport error")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut, "Expected original v2 URLError, got \(error)")
+        }
+
+        // 2. Even after cached v2 has expired, same-serial v1 fallback must still surface v2 error rather than .rollback.
+        clock.withLock { $0 = DesktopAppRules.date("2026-12-12T00:00:00Z")! }
+        do {
+            _ = try await store.fetchPreferredIndex(deadline: ContinuousClock.now.advanced(by: .seconds(5)))
+            XCTFail("Expected v2 transport error after expiry")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut, "Expected original v2 URLError after expiry, got \(error)")
+        }
+
+        // 3. Genuine rollback (strictly lower-serial v1) must still be reported as `.rollback`.
+        Origin.set { request in
+            if request.url == DesktopAppIndex.officialV2URL { throw URLError(.timedOut) }
+            if request.url == DesktopAppIndex.officialURL { return (200, [:], v1s3) }
+            return (404, [:], Data())
+        }
+        do {
+            _ = try await store.fetchPreferredIndex(deadline: ContinuousClock.now.advanced(by: .seconds(5)))
+            XCTFail("Expected rollback for lower-serial v1")
+        } catch {
+            XCTAssertEqual(error as? DesktopAppError, .rollback)
+        }
+    }
+
     private func makePNG(width: Int, height: Int) throws -> Data {
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                               bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),

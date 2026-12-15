@@ -177,6 +177,10 @@ final class AppModel: ObservableObject {
     /// 偏好设置 → cch 命令行工具.
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
     @Published private(set) var cliError: String?
+    @Published private(set) var cliBusy = false
+    private(set) var cliTask: Task<Void, Never>?
+    var cliInstallerProvider: () -> CLIInstaller = { CLIInstaller.current }
+    var cliPrivilegedRunner: @Sendable (String?) async throws -> Void = { try await CLIInstaller.runPrivileged(link: $0) }
 
     let store: AccountStore
     lazy var plugins = PluginManager(model: self)
@@ -841,13 +845,14 @@ final class AppModel: ObservableObject {
 
     // MARK: cch CLI
 
-    func refreshCLI() { cliStatus = CLIInstaller.current.status }
+    func refreshCLI() { cliStatus = cliInstallerProvider().status }
     func clearCLIError() { cliError = nil }
 
     /// Installs both CLI links and repairs administrator installs in place.
     func installCLI() {
+        guard !cliBusy else { return }
         cliError = nil
-        let inst = CLIInstaller.current
+        let inst = cliInstallerProvider()
         if case .stale(let at) = inst.status, at == CLIInstaller.systemLink,
            access("/usr/local/bin", W_OK) != 0 {
             installCLIAsAdmin()
@@ -865,27 +870,56 @@ final class AppModel: ObservableObject {
 
     /// /usr/local/bin through the administrator prompt (when it is not writable for this user).
     func installCLIAsAdmin() {
+        guard !cliBusy else { return }
         cliError = nil
-        guard let bundled = CLIInstaller.current.bundled else {
+        guard let bundled = cliInstallerProvider().bundled else {
             cliError = "请在 cchouse 应用内启用终端命令。"
             return
         }
-        do {
-            try CLIInstaller.runPrivileged(link: bundled)
-            refreshCLI()
-            showToast("已安装 cch → \(CLIInstaller.systemLink)")
-        } catch { refreshCLI(); cliError = UserErrorFormatter.prefixed("启用终端命令失败", error) }
+        cliBusy = true
+        let runner = cliPrivilegedRunner
+        cliTask = Task { @MainActor [weak self] in
+            defer {
+                self?.cliBusy = false
+                self?.cliTask = nil
+            }
+            do {
+                try await runner(bundled)
+                guard let self else { return }
+                self.refreshCLI()
+                self.showToast("已安装 cch → \(CLIInstaller.systemLink)")
+            } catch {
+                guard let self else { return }
+                self.refreshCLI()
+                self.cliError = UserErrorFormatter.prefixed("启用终端命令失败", error)
+            }
+        }
     }
 
     func uninstallCLI() {
+        guard !cliBusy else { return }
         cliError = nil
-        let left = CLIInstaller.current.uninstall()
+        let left = cliInstallerProvider().uninstall()
         if !Set(left).isDisjoint(with: [CLIInstaller.systemLink, CLIInstaller.systemClaudeLink]) {
-            do { try CLIInstaller.runPrivileged(link: nil) } catch {
-                refreshCLI()
-                cliError = UserErrorFormatter.prefixed("移除终端命令失败", error)
-                return
+            cliBusy = true
+            let runner = cliPrivilegedRunner
+            cliTask = Task { @MainActor [weak self] in
+                defer {
+                    self?.cliBusy = false
+                    self?.cliTask = nil
+                }
+                do {
+                    try await runner(nil)
+                    guard let self else { return }
+                    self.refreshCLI()
+                    self.showToast("已移除 cch 命令行工具")
+                } catch {
+                    guard let self else { return }
+                    self.refreshCLI()
+                    self.cliError = UserErrorFormatter.prefixed("移除终端命令失败", error)
+                }
             }
+            return
         }
         refreshCLI()
         showToast("已移除 cch 命令行工具")

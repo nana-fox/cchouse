@@ -133,7 +133,7 @@ func runAttach(_ account: AccountID) -> Never {
                 fail("无法显示共享确认", code: 125)
             }
             session.share = SharePrompt.reply(readLine(strippingNewline: true), identity: identity)
-        } catch ClientError.server(_, code: "not_running") where session.isVersionProbe {
+        } catch ClientError.server(_, code: let code) where session.isVersionProbe && (code == "not_running" || code == "busy") {
             cachedVersion()
         } catch ClientError.server(let message, let code) {
             if code == "unsupported" || (code == "bad_request" && message == "unknown cmd attach_v2") {
