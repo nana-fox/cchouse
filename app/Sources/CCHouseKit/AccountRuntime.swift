@@ -73,7 +73,7 @@ final class HostRevocationHandle: @unchecked Sendable {
     func markFlushFailed(vm: UUID?) {
         lock.withLock {
             guard let vm else {
-                netGate.close()
+                if activeVM == nil { netGate.close() }
                 return
             }
             if activeVM == nil || activeVM == vm {
@@ -566,9 +566,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
     private var wakeClockSyncTask: Task<Void, Never>?
     private var wakeClockSyncID: UUID?
+    private var wakeRecheckTask: Task<Void, Never>?
+    private var wakeRecheckID: UUID?
     static let defaultWakeClockSyncDelays: [Duration] = [.zero, .seconds(1), .seconds(3)]
-    var wakeClockSyncDelays: [Duration] = AccountRuntime.defaultWakeClockSyncDelays
-    var guestClockSyncAttempt: (@MainActor () async -> Bool)?
+    static let defaultWakeRecheckDelay: Duration = .seconds(3)
+    #if DEBUG
+    var wakeClockSyncDelaysForTesting: [Duration]?
+    var guestClockSyncAttemptForTesting: (@MainActor () async -> Bool)?
+    var wakeRecheckDelayForTesting: Duration?
+    #endif
     private var startWaiters: [UUID: [(Result<Void, Error>) -> Void]] = [:]
     var pendingStartCount: Int { readyVM.flatMap { startWaiters[$0]?.count } ?? 0 }
     private var transferShare: (url: URL, readOnly: Bool)?
@@ -976,6 +982,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 do {
                     if let settled = try store.recoverAccount(id, owner: owner) { config = settled }
                 } catch { failure = error }
+                desktopApps.refreshRegistration()
             }
             let waiters = upgradeWaiters
             upgradeWaiters.removeAll()
@@ -1531,6 +1538,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func closeAdmission() {
         admissionClosed = true
         cancelWakeClockSync()
+        cancelWakeRecheck()
         cancelPendingStartYield(error: RuntimeError("cchouse 正在退出"))
         plugins.configurationChanged()
         desktopApps.permissionChanged()
@@ -1768,6 +1776,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         lastGuestdBootID = nil
         pingEpoch = UUID()
         cancelWakeClockSync()
+        cancelWakeRecheck()
         let stoppedVM = readyVM
         readyVM = nil
         healthTimer?.invalidate(); healthTimer = nil
@@ -1843,10 +1852,32 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         wakeClockSyncTask = nil
     }
 
+    private func cancelWakeRecheck() {
+        wakeRecheckID = nil
+        wakeRecheckTask?.cancel()
+        wakeRecheckTask = nil
+    }
+
+    private var resolvedWakeClockSyncDelays: [Duration] {
+        #if DEBUG
+        if let override = wakeClockSyncDelaysForTesting { return override }
+        #endif
+        return Self.defaultWakeClockSyncDelays
+    }
+
+    private var resolvedWakeRecheckDelay: Duration {
+        #if DEBUG
+        if let override = wakeRecheckDelayForTesting { return override }
+        #endif
+        return Self.defaultWakeRecheckDelay
+    }
+
     private func performGuestClockSyncAttempt() async -> Bool {
-        if let guestClockSyncAttempt {
-            return await guestClockSyncAttempt()
+        #if DEBUG
+        if let override = guestClockSyncAttemptForTesting {
+            return await override()
         }
+        #endif
         do {
             _ = try await guest.sendAsync(.syncTime(unixSecs: Int(Date().timeIntervalSince1970)), timeout: 3)
             return true
@@ -1861,7 +1892,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         cancelWakeClockSync()
         guard vmState == .running || vmState == .starting else { return }
         let targetVM = readyVM
-        let delays = wakeClockSyncDelays
+        let delays = resolvedWakeClockSyncDelays
         let wakeID = UUID()
         wakeClockSyncID = wakeID
         wakeClockSyncTask = Task { [weak self] in
@@ -1885,21 +1916,49 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
+    private func canRunWakeRecheck(for targetVM: UUID?) -> Bool {
+        hasLiveFixedNetwork &&
+            vmState == .running &&
+            readyVM == targetVM &&
+            netConnected &&
+            netGate.acceptsTraffic &&
+            pendingHostPath == nil &&
+            !holdForUser &&
+            !gatewayFlushFailed &&
+            !hostRevocation.isFlushFailed(for: readyVM) &&
+            gateway?.hasFlushFailed != true &&
+            !checking &&
+            upstream != nil
+    }
+
     /// Mac sleep/wake recovery: retries guest clock sync until confirmed, and on same-network wake
-    /// triggers a one-shot path + exit-IP recheck for running fixed-node accounts (zero idle heartbeats).
+    /// schedules a one-shot path + exit-IP recheck after a brief settle delay (zero idle heartbeats).
     func handleHostWake() {
         guard vmState == .running || vmState == .starting else { return }
         syncGuestClockWithRetry()
-        guard hasLiveFixedNetwork,
-              vmState == .running,
-              netConnected,
-              netGate.acceptsTraffic,
-              pendingHostPath == nil,
-              !holdForUser,
-              !gatewayFlushFailed,
-              !checking,
-              upstream != nil else { return }
-        recheck(trigger: .wake)
+        cancelWakeRecheck()
+        let targetVM = readyVM
+        guard canRunWakeRecheck(for: targetVM) else { return }
+        let delay = resolvedWakeRecheckDelay
+        if delay <= .zero {
+            recheck(trigger: .wake)
+            return
+        }
+        let recheckID = UUID()
+        wakeRecheckID = recheckID
+        wakeRecheckTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.wakeRecheckID == recheckID {
+                    self.wakeRecheckID = nil
+                    self.wakeRecheckTask = nil
+                }
+            }
+            do { try await ContinuousClock().sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, self.wakeRecheckID == recheckID,
+                  self.canRunWakeRecheck(for: targetVM) else { return }
+            self.recheck(trigger: .wake)
+        }
     }
 
     // MARK: display scale (1x / 2x)
@@ -2142,6 +2201,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Never routes elsewhere.
     private func pauseNetwork(revokeGate: Bool = true, pauseGateway: Bool = true) {
         if revokeGate && netGate.acceptsTraffic { _ = netGate.advance() }
+        cancelWakeRecheck()
         plugins.networkChanged(generation: nil)
         armedGeneration = nil
         arming.reset()
@@ -2198,6 +2258,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             commands.async { [weak self] in
                 do { try gate.admit(revoked) } catch { return }
                 let failure = gw.pause()
+                if failure == .flushFailed { revocation.markFlushFailed(vm: vmID) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     if failure == .flushFailed {
@@ -2242,6 +2303,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                             // Validation is ordered with pause/stop. A command already admitted here
                             // finishes before the corresponding pause. The gate lock never spans FFI.
                             try revocation.admit(gen, hostEpoch: admittedEpoch)
+                            guard !gw.hasFlushFailed else { throw HostRevocationHandle.FlushFailed() }
                             let epoch = try gw.setProxy(ipv4: ep.ipv4, port: ep.port, user: ep.user, pass: ep.pass)
                             if let vmID { revocation.recordGatewayArming(vm: vmID, epoch: epoch, generation: gen) }
                             DispatchQueue.main.async {
@@ -2254,6 +2316,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                             return
                         } catch {
                             let flushFailed = (error as? Gateway.Failure) == .flushFailed || gw.pause() == .flushFailed
+                            if flushFailed { revocation.markFlushFailed(vm: vmID) }
                             DispatchQueue.main.async {
                                 if flushFailed {
                                     self.recordGatewayFlushFailure(for: vmID)
@@ -2307,7 +2370,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func scheduleReconnect(reason: String) {
         guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, !holdForUser else { return }
         pauseNetwork()
-        guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM) else { return }
+        guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return }
         reconnecting = true
         let delay = reconnectBackoff.failed()
         retryCount = reconnectBackoff.attempts
@@ -2333,7 +2396,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func networkRetrySecret(userInitiated: Bool) -> ProxySecret? {
-        guard !gatewayFlushFailed else { return nil }
+        guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return nil }
         if let pendingHostPath {
             guard userInitiated else { return nil }
             guard pendingHostPath.satisfied else {
@@ -2465,7 +2528,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
 
-        // Revoke authorization and finish the ordered gateway pause before the first transaction write.
+        // Revoke authorization and queue the ordered gateway pause before the first transaction write.
         // On error the old generation stays revoked even if a probe that was already queued returns.
         let priorGeneration = netGeneration
         let captureOriginal = mode == .fixedNode && netGate.acceptsTraffic
@@ -2486,7 +2549,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         try persistNodeBinding(secret: secret, node: node, probe: probe, owner: permit)
         guard vmState == .running || vmState == .starting else { return }
         if bootedMode == .offline { bootedMode = .fixedNode }
-        guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM) else { return }
+        guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return }
         netGate.open()
         resetReconnectBackoff()
         holdForUser = false
@@ -2607,7 +2670,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     self.pauseNetwork()
                     completion?(self.lastError)
                 case .reconnect(let reason):
-                    self.networkLog.record(trigger == .manual ? .manualRecheckFailed : .periodicRecheckFailed)
+                    switch trigger {
+                    case .manual: self.networkLog.record(.manualRecheckFailed)
+                    case .periodic: self.networkLog.record(.periodicRecheckFailed)
+                    case .wake: break
+                    }
                     self.lastError = "检测失败：\(reason)"
                     self.scheduleReconnect(reason: reason)
                     completion?(self.lastError)
@@ -2987,12 +3054,12 @@ extension AccountRuntime {
             }
         }.value
         try requireStopped(owner)
+        desktopApps.refreshRegistration()
         if let updated = result.0 {
             config = updated
             systemUpgradeSkip = nil
             upgradeRetryLock = nil
             upgradeModifiedPaths = []
-            desktopApps.refreshRegistration()
         }
         if let error = result.1 { throw error }
     }

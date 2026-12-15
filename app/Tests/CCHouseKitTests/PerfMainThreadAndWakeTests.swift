@@ -52,6 +52,15 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         return (runtime, gate, store, instance)
     }
 
+    private func waitUntil(timeout: Duration = .seconds(2), _ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        return condition()
+    }
+
     private func writeFakeProbeHelper(in root: URL, script: String) throws -> URL {
         let url = root.appendingPathComponent("fake-nethelper-\(UUID().uuidString.prefix(6)).sh")
         try Data(script.utf8).write(to: url)
@@ -88,7 +97,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         try reg.write(in: dir, root: store.paths.root)
 
         var inspectCalls = 0
-        rt.desktopApps.registrationInspector = { directory, diskURL, root in
+        rt.desktopApps.registrationInspectorForTesting = { directory, diskURL, root in
             inspectCalls += 1
             return DesktopAppRegistration.inspect(in: directory, disk: diskURL, root: root)
         }
@@ -141,14 +150,14 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
             fixtures.append(f)
         }
 
-        // Hold each account's serial gatewayQueue busy for 250 ms to simulate a slow gateway FFI flush.
+        // Hold each account's serial gatewayQueue busy for up to 2 s (signaled immediately after the assertion).
         let entered = DispatchGroup()
         let release = DispatchSemaphore(value: 0)
         for (rt, _, _, _) in fixtures {
             entered.enter()
             rt.hostRevocation.gatewayQueue.async {
                 entered.leave()
-                _ = release.wait(timeout: .now() + .milliseconds(250))
+                _ = release.wait(timeout: .now() + .seconds(2))
             }
         }
         XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
@@ -159,7 +168,8 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         }
         let mainElapsed = ContinuousClock.now - started
 
-        XCTAssertLessThan(mainElapsed, .milliseconds(120),
+        // With gatewayQueue.sync this would block @MainActor for >= 2 s; async dispatch returns immediately.
+        XCTAssertLessThan(mainElapsed, .milliseconds(500),
                           "pauseNetwork blocked @MainActor for \(mainElapsed)")
         for (rt, gate, _, _) in fixtures {
             XCTAssertFalse(gate.acceptsTraffic, "NetGate must be closed synchronously before returning")
@@ -174,8 +184,8 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         XCTAssertEqual(drain.wait(timeout: .now() + 3), .success)
     }
 
-    /// M-36b T3 safety: async `pauseNetwork()` must still propagate `.flushFailed` into
-    /// `HostRevocationHandle` + `recordGatewayFlushFailure`, preventing any later `applyNewNode` re-arm.
+    /// M-36b T3 safety: async `pauseNetwork()` must still propagate `.flushFailed` into `Gateway.hasFlushFailed`,
+    /// `HostRevocationHandle`, and `recordGatewayFlushFailure`, blocking `setProxy` and `applyNewNode` re-arm.
     func testAsyncPauseNetworkDetectsGatewayFlushFailureAndBlocksRearm() throws {
         let (rt, gate, store, instance) = try makeFixture(id: "flush-fail")
         defer { rt.teardown(error: nil) }
@@ -186,12 +196,10 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
 
         backpressureGateway(gw)
         let armed = gate.current
-        // Trigger pauseNetwork() via requireExitConfirmation (does not block main thread).
         rt.requireExitConfirmation(expected: "203.0.113.10", observed: "198.51.100.20")
         XCTAssertNotEqual(gate.current, armed, "NetGate must advance synchronously before async pause")
         XCTAssertFalse(rt.netConnected)
 
-        // Drive until gateway.pause() hits flush failure and settles on main actor.
         let settled = expectation(description: "flush failure propagated to main actor")
         let deadline = ContinuousClock.now + .seconds(2)
         func pollUntilSettled() {
@@ -211,7 +219,11 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
 
         XCTAssertEqual(rt.lastError, AccountRuntime.gatewayFlushFailure)
         XCTAssertFalse(gate.acceptsTraffic)
+        XCTAssertTrue(gw.hasFlushFailed)
         XCTAssertTrue(rt.hostRevocation.isFlushFailed(for: instance))
+        XCTAssertThrowsError(try gw.setProxy(ipv4: "127.0.0.1", port: 1080, user: nil, pass: nil)) { error in
+            XCTAssertEqual(error as? Gateway.Failure, .flushFailed)
+        }
 
         // applyNewNode must not re-open NetGate once flush has failed for this VM.
         let replacement = ProxySecret(exit: "socks5://192.0.2.2:1080")
@@ -224,54 +236,59 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
     /// stops immediately on confirmation, stops at the retry cap on repeated failures, and cancels on teardown.
     func testWakeRetriesGuestClockSyncUntilConfirmedAndCancelsOnTeardown() async throws {
         XCTAssertEqual(AccountRuntime.defaultWakeClockSyncDelays, [.zero, .seconds(1), .seconds(3)])
+        XCTAssertEqual(AccountRuntime.defaultWakeRecheckDelay, .seconds(3))
 
         let (rt, _, _, _) = try makeFixture(id: "wake-clock", network: .hostDirect)
         defer { rt.teardown(error: nil) }
-        rt.wakeClockSyncDelays = [.zero, .milliseconds(25), .milliseconds(60)]
+        rt.wakeClockSyncDelaysForTesting = [.zero, .milliseconds(25), .milliseconds(50)]
 
         // 1. Fails first attempt, confirms on second -> third attempt must never run.
         var attempts = 0
-        rt.guestClockSyncAttempt = {
+        rt.guestClockSyncAttemptForTesting = {
             attempts += 1
             return attempts >= 2
         }
         rt.handleHostWake()
-        try await Task.sleep(for: .milliseconds(160))
+        let reachedTwo = await waitUntil { attempts == 2 }
+        XCTAssertTrue(reachedTwo)
+        try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(attempts, 2, "Must stop retrying immediately once guestd confirms sync_time")
 
         // 2. Always fails -> bounded to exactly 3 attempts (no infinite loop).
         attempts = 0
-        rt.guestClockSyncAttempt = {
+        rt.guestClockSyncAttemptForTesting = {
             attempts += 1
             return false
         }
         rt.handleHostWake()
-        try await Task.sleep(for: .milliseconds(180))
+        let reachedThree = await waitUntil { attempts == 3 }
+        XCTAssertTrue(reachedThree)
+        try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(attempts, 3, "Must stop after bounded 3-attempt schedule")
 
-        // 3. Teardown cancels pending retry before attempt 2 fires.
+        // 3. Teardown cancels pending retry before attempt 2 fires (generous 400ms delay avoids CI jitter).
         attempts = 0
-        rt.wakeClockSyncDelays = [.zero, .milliseconds(80), .milliseconds(160)]
-        rt.guestClockSyncAttempt = {
+        rt.wakeClockSyncDelaysForTesting = [.zero, .milliseconds(400), .milliseconds(400)]
+        rt.guestClockSyncAttemptForTesting = {
             attempts += 1
             return false
         }
         rt.handleHostWake()
-        try await Task.sleep(for: .milliseconds(25))
-        XCTAssertEqual(attempts, 1)
+        let reachedFirst = await waitUntil { attempts == 1 }
+        XCTAssertTrue(reachedFirst)
         rt.teardown(error: nil)
-        try await Task.sleep(for: .milliseconds(150))
+        try await Task.sleep(for: .milliseconds(500))
         XCTAssertEqual(attempts, 1, "teardown must cancel pending wake clock sync retries")
 
         // 4. Stopped account does not attempt clock sync on wake.
         rt.handleHostWake()
-        try await Task.sleep(for: .milliseconds(40))
+        try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(attempts, 1)
     }
 
-    /// M-38b: Same-network Mac wake triggers path/exit-IP recheck on running fixed-node accounts
-    /// (catching exit-IP drift or dead half-open proxies immediately) while respecting host-outage
-    /// and holdForUser guards and skipping non-fixed-node accounts.
+    /// M-38b: Same-network Mac wake triggers path/exit-IP recheck on running fixed-node accounts after
+    /// the settle delay (catching exit-IP drift or dead proxies), cancels pending wake rechecks if host
+    /// invalidation fires during the settle window, and skips ineligible accounts.
     func testSameNetworkWakeTriggersFixedNodeRecheckAndRespectsGuards() async throws {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp/cch-wake-model-\(UUID().uuidString.prefix(8))")
@@ -303,6 +320,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         }
 
         let liveID = try addAccount("fixed-live", mode: .fixedNode)
+        let settleCancelID = try addAccount("fixed-settle-cancel", mode: .fixedNode)
         let outageID = try addAccount("fixed-outage", mode: .fixedNode)
         let heldID = try addAccount("fixed-held", mode: .fixedNode)
         let directID = try addAccount("host-direct", mode: .hostDirect)
@@ -314,6 +332,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         }
 
         let liveRT = try XCTUnwrap(model.runtime(liveID))
+        let settleCancelRT = try XCTUnwrap(model.runtime(settleCancelID))
         let outageRT = try XCTUnwrap(model.runtime(outageID))
         let heldRT = try XCTUnwrap(model.runtime(heldID))
         let directRT = try XCTUnwrap(model.runtime(directID))
@@ -328,11 +347,18 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         let ep = UpstreamEndpoint(ipv4: "127.0.0.1", port: 1080, user: nil, pass: nil)
         var clockSyncIDs: Set<AccountID> = []
 
-        for (rt, mode) in [(liveRT, NetworkMode.fixedNode), (outageRT, .fixedNode), (heldRT, .fixedNode), (directRT, .hostDirect)] {
+        for (rt, mode) in [
+            (liveRT, NetworkMode.fixedNode),
+            (settleCancelRT, .fixedNode),
+            (outageRT, .fixedNode),
+            (heldRT, .fixedNode),
+            (directRT, .hostDirect),
+        ] {
             let instance = rt.beginStartAttempt(mode: mode, bootLabel: nil, completion: nil)
             rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
-            rt.wakeClockSyncDelays = [.zero]
-            rt.guestClockSyncAttempt = {
+            rt.wakeClockSyncDelaysForTesting = [.zero]
+            rt.wakeRecheckDelayForTesting = rt.id == settleCancelID ? .milliseconds(300) : .milliseconds(20)
+            rt.guestClockSyncAttemptForTesting = {
                 clockSyncIDs.insert(rt.id)
                 return true
             }
@@ -346,7 +372,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
             }
         }
 
-        // Put outageRT into host outage and heldRT into user confirmation hold.
+        // Put outageRT into host outage and heldRT into user confirmation hold before wake.
         outageRT.hostNetworkInvalidated(.init(satisfied: false, interfaces: []))
         heldRT.requireExitConfirmation(expected: "203.0.113.10", observed: "198.51.100.50")
         let heldOriginalError = heldRT.lastError
@@ -354,24 +380,28 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         // Fire Mac wake handler across all accounts.
         model.handleSystemWake()
 
-        // Wait for liveRT's wake probe to finish and detect the drifted exit IP.
-        let deadline = ContinuousClock.now + .seconds(4)
-        while ContinuousClock.now < deadline {
-            if !liveRT.netConnected && liveRT.lastError?.contains("198.51.100.99") == true && clockSyncIDs.count == 4 { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        // Host network switch arrives during settleCancelRT's settle window -> cancels its wake recheck.
+        settleCancelRT.hostNetworkInvalidated(.init(satisfied: true, interfaces: ["en7"]))
 
-        XCTAssertEqual(clockSyncIDs, [liveID, outageID, heldID, directID],
+        let settled = await waitUntil(timeout: .seconds(4)) {
+            !liveRT.netConnected && liveRT.lastError?.contains("198.51.100.99") == true && clockSyncIDs.count == 5
+        }
+        XCTAssertTrue(settled)
+        // Wait past settleCancelRT's 300 ms window to ensure its cancelled wake recheck never fires.
+        try await Task.sleep(for: .milliseconds(350))
+
+        XCTAssertEqual(clockSyncIDs, [liveID, settleCancelID, outageID, heldID, directID],
                        "Every running account must receive wake guest clock sync")
         XCTAssertFalse(liveRT.netConnected, "Same-network wake recheck must pause on exit IP drift")
         XCTAssertTrue(liveRT.pluginNetworkPaused)
         XCTAssertTrue(liveRT.lastError?.contains("198.51.100.99") == true, String(describing: liveRT.lastError))
 
-        // Only liveRT should have invoked the probe helper (outageRT, heldRT, directRT skipped).
+        // Only liveRT should have invoked the probe helper (settleCancelRT, outageRT, heldRT, directRT skipped).
         let invocations = (try? String(contentsOf: markerLog, encoding: .utf8))?
             .split(separator: "\n").count ?? 0
         XCTAssertEqual(invocations, 1, "Only eligible live same-network fixed-node account should probe on wake")
         XCTAssertEqual(heldRT.lastError, heldOriginalError, "Held account must remain undisturbed")
+        XCTAssertFalse(settleCancelRT.checking)
         XCTAssertFalse(outageRT.checking)
         XCTAssertFalse(directRT.checking)
     }

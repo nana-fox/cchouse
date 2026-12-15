@@ -127,6 +127,7 @@ public final class Gateway: @unchecked Sendable {
         }
         return try serial.sync {
             guard let h = handle else { throw Failure.stopped }
+            guard !flushLatch.failed else { throw Failure.flushFailed }
             // Revoke under a throw-away epoch so the resulting PAUSED callback is never mistaken for
             // this arming's probe failure; set_proxy then starts from paused and emits nothing itself.
             _ = context.takeUnretainedValue().advance()

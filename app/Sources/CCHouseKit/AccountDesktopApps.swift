@@ -77,9 +77,9 @@ final class AccountDesktopApps {
     private var knownInstance: String?
     private var focusRequest: (id: String, current: @Sendable () -> Bool)?
     private var cachedInspection: DesktopAppRegistration.Inspection?
-    var registrationInspector: (URL, URL, URL?) -> DesktopAppRegistration.Inspection = {
-        DesktopAppRegistration.inspect(in: $0, disk: $1, root: $2)
-    }
+    #if DEBUG
+    var registrationInspectorForTesting: ((URL, URL, URL?) -> DesktopAppRegistration.Inspection)?
+    #endif
     /// The same runtime can outlive both the VM and the instance targeted by Exit.
     var onExitInvalidated: ((_ stillUnverified: Bool) -> Void)?
     var onFocus: ((DesktopGuest.Focus) -> Void)?
@@ -134,12 +134,21 @@ final class AccountDesktopApps {
         return result
     }
 
+    private func inspectRegistration(in directory: URL, disk: URL, root: URL) -> DesktopAppRegistration.Inspection {
+        #if DEBUG
+        if let override = registrationInspectorForTesting {
+            return override(directory, disk, root)
+        }
+        #endif
+        return DesktopAppRegistration.inspect(in: directory, disk: disk, root: root)
+    }
+
     private func currentInspection() -> DesktopAppRegistration.Inspection {
         if let cachedInspection { return cachedInspection }
         guard let runtime else { return .absent }
-        let inspected = registrationInspector(runtime.paths.accountDir(runtime.id),
-                                              runtime.paths.disk(runtime.id),
-                                              runtime.paths.root)
+        let inspected = inspectRegistration(in: runtime.paths.accountDir(runtime.id),
+                                            disk: runtime.paths.disk(runtime.id),
+                                            root: runtime.paths.root)
         cachedInspection = inspected
         return inspected
     }
@@ -150,9 +159,9 @@ final class AccountDesktopApps {
             return
         }
         let previous = cachedInspection
-        let fresh = registrationInspector(runtime.paths.accountDir(runtime.id),
-                                          runtime.paths.disk(runtime.id),
-                                          runtime.paths.root)
+        let fresh = inspectRegistration(in: runtime.paths.accountDir(runtime.id),
+                                        disk: runtime.paths.disk(runtime.id),
+                                        root: runtime.paths.root)
         cachedInspection = fresh
         if notify, previous != fresh {
             runtime.objectWillChange.send()
