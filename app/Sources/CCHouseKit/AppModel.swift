@@ -1001,7 +1001,7 @@ final class AppModel: ObservableObject {
         let entry = guest?.entry
         let diskMismatch = presentation.diskMismatch
         let recordUnreadable = presentation.recordUnreadable || (!diskMismatch && entry?.install == .unknown)
-        guard cached != nil || listed != nil || installed != nil || presentation.knownActiveVersion != nil ||
+        guard cached != nil || installed != nil || presentation.knownActiveVersion != nil ||
               presentation.pending != nil || diskMismatch || recordUnreadable
         else { return nil }
         let selection = desktopSelection(for: rt)

@@ -10,8 +10,8 @@ import UniformTypeIdentifiers
 /// File access, validation, and decoding run off the main actor.
 actor PluginIcon {
     enum ThumbnailSize: Int, Hashable, Sendable {
-        case sheet = 48
-        case card = 40
+        case list = 64
+        case hero = 96
     }
 
     struct ArtifactSource: Equatable, Hashable, Sendable {
@@ -58,13 +58,13 @@ actor PluginIcon {
 
     private static let maxBytes = Int(IndexIconRef.maxBytes)
     private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-    private let sheetCache = makeCache()
-    private let cardCache = makeCache()
+    private let listCache = makeCache()
+    private let heroCache = makeCache()
     private var inFlight: [String: Task<Bool, Never>] = [:]
 
     func image(for request: Request) -> CGImage? {
         guard !Task.isCancelled else { return nil }
-        let cache = request.size == .sheet ? sheetCache : cardCache
+        let cache = request.size == .hero ? heroCache : listCache
 
         if let artifact = request.artifact,
            PluginRules.validDigest(artifact.sha256), PluginRules.validDigest(artifact.treeSHA256) {
@@ -110,7 +110,7 @@ actor PluginIcon {
                       (Self.pngSignature.count...Self.maxBytes).contains(data.count),
                       data.starts(with: Self.pngSignature),
                       PluginTreeDigest.hex(SHA256.hash(data: data)) == ref.sha256,
-                      Self.thumbnail(from: data, size: .sheet) != nil else {
+                      Self.thumbnail(from: data, size: .hero) != nil else {
                     return false
                 }
                 try Self.storeCachedIndexIcon(data, category: category, sha256: ref.sha256, in: paths)
@@ -186,11 +186,16 @@ actor PluginIcon {
         return bytes
     }
 
-    private static func hasValidCachedIndexIcon(paths: CCHPaths, category: IndexIconCategory,
-                                                sha256: String, expectedSize: Int64) -> Bool {
+    static func hasArtifactIcon(paths: CCHPaths, sha256: String) -> Bool {
+        guard PluginRules.validDigest(sha256) else { return false }
+        return (try? readArtifactIcon(paths: paths, sha256: sha256)) != nil
+    }
+
+    static func hasValidCachedIndexIcon(paths: CCHPaths, category: IndexIconCategory,
+                                        sha256: String, expectedSize: Int64) -> Bool {
         guard let data = try? readCachedIndexIcon(paths: paths, category: category, sha256: sha256),
               Int64(data.count) == expectedSize,
-              thumbnail(from: data, size: .sheet) != nil else { return false }
+              thumbnail(from: data, size: .hero) != nil else { return false }
         return true
     }
 
@@ -249,6 +254,24 @@ struct PluginIconView: View {
         fallback ?? .monogram(PluginIcon.monogram(for: name))
     }
 
+    var thumbnailSize: PluginIcon.ThumbnailSize {
+        size <= ExtensionRowMetrics.iconSlot ? .list : .hero
+    }
+
+    var tileSize: CGFloat {
+        ExtensionRowMetrics.tileSize(for: size)
+    }
+
+    var tileCornerRadius: CGFloat {
+        ExtensionRowMetrics.cornerRadius(forTile: tileSize)
+    }
+
+    /// Desktop app PNGs already carry macOS's 81.25% visual grid margin and shadow,
+    /// so they fill the full slot unclipped and without an extra hairline border.
+    var usesFullSlotDesktopAppRendering: Bool {
+        indexIcon?.category == .app && artifact == nil
+    }
+
     private var increasedContrast: Bool {
         (contrastOverride ?? contrast) == .increased
     }
@@ -257,38 +280,48 @@ struct PluginIconView: View {
         let artifactSource = artifact.map { PluginIcon.ArtifactSource(sha256: $0.sha256, treeSHA256: $0.treeSHA256) }
         let request: PluginIcon.Request? = (artifactSource != nil || indexIcon != nil)
             ? PluginIcon.Request(paths: paths, artifact: artifactSource, indexIcon: indexIcon,
-                                 size: size <= 20 ? .card : .sheet)
+                                 size: thumbnailSize)
             : nil
-        let shape = RoundedRectangle(cornerRadius: size / 5)
+        let tile = tileSize
+        let shape = RoundedRectangle(cornerRadius: tileCornerRadius, style: .continuous)
         let foreground = increasedContrast ? Palette.ink : Palette.ink2
+        let borderColor = increasedContrast ? Palette.hairline2 : Palette.hairline
+        let borderWidth: CGFloat = increasedContrast ? 1 : 0.5
         Group {
             if let loaded, loaded.request == request {
-                Image(decorative: loaded.image, scale: 2)
-                    .resizable()
-                    .scaledToFit()
-                    .clipShape(shape)
+                if usesFullSlotDesktopAppRendering {
+                    Image(decorative: loaded.image, scale: 2)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                } else {
+                    Image(decorative: loaded.image, scale: 2)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: tile, height: tile)
+                        .clipShape(shape)
+                        .hairlineBorder(shape, borderColor, width: borderWidth)
+                }
             } else {
                 shape.fill(Palette.controlSurface)
                     .overlay {
                         switch resolvedFallback {
                         case .monogram(let glyph):
                             Text(verbatim: glyph)
-                                .font(.system(size: size / 2, weight: .semibold))
+                                .font(.system(size: tile * 0.5, weight: .semibold))
                                 .foregroundStyle(foreground)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.5)
                                 .padding(2)
                         case .symbol(let systemName):
                             Image(systemName: systemName)
-                                .font(.system(size: size * 0.52, weight: .medium))
+                                .font(.system(size: tile * 0.52, weight: .medium))
                                 .foregroundStyle(foreground)
                         }
                     }
-                    .overlay {
-                        if increasedContrast {
-                            shape.strokeBorder(Palette.hairline2, lineWidth: 1)
-                        }
-                    }
+                    .hairlineBorder(shape, borderColor, width: borderWidth)
+                    .frame(width: tile, height: tile)
             }
         }
         .frame(width: size, height: size)

@@ -925,7 +925,12 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(specs.filter { $0.address != nil }.map(\.row), [19], "only a running row can copy the address")
         XCTAssertEqual(byRow[19]?.menu, [.copyAddress, .copyToken])
         XCTAssertNil(byRow[19]?.hostCheckbox, "an ineligible extension still offers copy actions while running")
-        XCTAssertEqual(ExtensionsCardSpec.wrapWidth, 480)
+        XCTAssertEqual(ExtensionsCardSpec.manageTitle, "管理…")
+        XCTAssertEqual(ExtensionRowMetrics.iconSlot, 32)
+        XCTAssertEqual(ExtensionRowMetrics.iconSpacing, 12)
+        XCTAssertEqual(ExtensionRowMetrics.textLeading, 44)
+        XCTAssertEqual(ExtensionRowMetrics.tileSize(for: ExtensionRowMetrics.iconSlot), 26)
+        XCTAssertEqual(ExtensionRowMetrics.cornerRadius(forTile: 26), 6)
 
         typealias Checkbox = PluginRowSpec.HostCheckbox
         let hostCases: [(String, F, Checkbox?, [PluginRowSpec.MenuItem])] = [

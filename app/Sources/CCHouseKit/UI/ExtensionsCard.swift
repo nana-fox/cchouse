@@ -11,7 +11,6 @@ struct ExtensionsCard: View {
     /// Snapshot tests pin the rows instead of projecting a live VM.
     var preview: Preview?
     var application: (name: String, spec: DesktopAppRowSpec)?
-    @State private var wrap = false
     @StateObject private var reads = ActivationReads()
     private var activation: HostActivationSnapshot? { reads.snapshot(for: rt.id) }
 
@@ -100,7 +99,10 @@ struct ExtensionsCard: View {
     var body: some View {
         let account = preview == nil && content == .rows ? rt.id : nil
         Card(label: ExtensionsCardSpec.title) {
-            EmptyView()
+            Button(ExtensionsCardSpec.manageTitle) { _ = model.presentGlobalSheet(.extensions) }
+                .buttonStyle(.ccLink)
+                .disabled(!model.canOpenExtensions)
+                .accessibilityLabel(ExtensionsEntrySpec.title)
         } content: {
             VStack(spacing: 0) {
                 switch content {
@@ -113,8 +115,11 @@ struct ExtensionsCard: View {
                     }
                 case .rows:
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
-                        ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec, wrap: wrap,
+                        if index > 0 {
+                            Rectangle().fill(Palette.hairline).frame(height: 0.5)
+                                .padding(.leading, ExtensionRowMetrics.textLeading)
+                        }
+                        ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec,
                                      activation: activation ?? .unknown, refresh: reads.refresh)
                     }
                 case .hidden:
@@ -123,13 +128,12 @@ struct ExtensionsCard: View {
                 if let application {
                     if content == .unreadable || (content == .rows && !rows.isEmpty) {
                         Rectangle().fill(Palette.hairline).frame(height: 0.5)
+                            .padding(.leading, content == .unreadable ? 0 : ExtensionRowMetrics.textLeading)
                     }
-                    DesktopExtensionRow(rt: rt, name: application.name, spec: application.spec,
-                                        wrap: wrap)
+                    DesktopExtensionRow(rt: rt, name: application.name, spec: application.spec)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: Bool.self) { $0.size.width < ExtensionsCardSpec.wrapWidth } action: { wrap = $0 }
         }
         .task(id: account) {
             guard !Task.isCancelled else { return }
@@ -267,49 +271,51 @@ private struct DesktopExtensionRow: View {
     let rt: AccountRuntime
     let name: String
     let spec: DesktopAppRowSpec
-    let wrap: Bool
 
     var body: some View {
-        HStack(alignment: spec.note == nil ? .center : .top, spacing: 10) {
-            PluginIconView(name: name, artifact: nil, paths: rt.paths, size: 20, fallback: .desktopApp,
-                           indexIcon: .init(category: .app, ref: model.store.desktopCatalog.index?.apps.first(where: { $0.id == DesktopAppRules.appID })?.icon))
-            let stacked = wrap || spec.note != nil
-            let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: spec.note == nil ? 6 : 4))
-                                 : AnyLayout(HStackLayout(spacing: 12))
-            layout {
-                Text(name).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !spec.text.isEmpty {
-                    Text(spec.text).font(.cc(.footnote)).monospacedDigit()
-                        .foregroundStyle(spec.red ? Palette.red : Palette.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help(spec.help ?? "")
+        VStack(alignment: .leading, spacing: ExtensionRowMetrics.detailSpacing) {
+            HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
+                PluginIconView(name: name, artifact: nil, paths: rt.paths, size: ExtensionRowMetrics.iconSlot,
+                               fallback: .desktopApp,
+                               indexIcon: .init(category: .app, ref: model.store.desktopCatalog.index?.apps.first(where: { $0.id == DesktopAppRules.appID })?.icon))
+                VStack(alignment: .leading, spacing: ExtensionRowMetrics.titleSpacing) {
+                    Text(name)
+                        .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
+                        .lineLimit(1).truncationMode(.tail)
+                    if !spec.text.isEmpty {
+                        Text(spec.text).font(.cc(.footnote)).monospacedDigit()
+                            .foregroundStyle(spec.red ? Palette.red : Palette.ink2)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(spec.help ?? "")
+                    }
                 }
-                if let note = spec.note {
-                    Text(note).font(.cc(.caption)).foregroundStyle(Palette.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-            HStack(spacing: 8) {
-                if spec.exit == .available, spec.remedy != nil || (spec.open != .disabled && spec.open != .progress) {
-                    Menu("操作") {
+                .frame(minHeight: ExtensionRowMetrics.iconSlot)
+                Spacer(minLength: ExtensionRowMetrics.iconSpacing)
+                HStack(spacing: 8) {
+                    if spec.exit == .available, spec.remedy != nil || (spec.open != .disabled && spec.open != .progress) {
+                        CCActionMenu("操作", accessibilityLabel: "\(name) 操作") {
+                            actions
+                            exitButton
+                        }
+                    } else {
                         actions
-                        exitButton
-                    }
-                    .accessibilityLabel("\(name) 操作")
-                } else {
-                    actions
-                    if spec.exit == .available {
-                        exitButton
-                    } else if spec.exit == .progress {
-                        ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
+                        if spec.exit == .available {
+                            exitButton
+                        } else if spec.exit == .progress {
+                            ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
+                        }
                     }
                 }
+                .fixedSize()
             }
-            .fixedSize()
+            if let note = spec.note {
+                Text(note).font(.cc(.caption)).foregroundStyle(Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, ExtensionRowMetrics.textLeading)
+            }
         }
-        .padding(.vertical, 9)
+        .padding(.vertical, ExtensionRowMetrics.verticalPadding)
         .accessibilityElement(children: .contain)
     }
 
@@ -392,7 +398,6 @@ private struct ExtensionRow: View {
     let name: String
     let entry: PluginLibrary.Entry?
     let spec: PluginRowSpec
-    let wrap: Bool
     let activation: HostActivationSnapshot
     let refresh: () -> Void
     @State private var feedback: String?
@@ -401,23 +406,25 @@ private struct ExtensionRow: View {
     @State private var checkboxRevision = 0
 
     var body: some View {
-        let textLayout = wrap ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                              : AnyLayout(HStackLayout(spacing: 10))
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20,
+        let statusText = feedback ?? spec.text
+        VStack(alignment: .leading, spacing: ExtensionRowMetrics.detailSpacing) {
+            HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
+                PluginIconView(name: name, artifact: entry, paths: rt.paths, size: ExtensionRowMetrics.iconSlot,
                                indexIcon: entry.flatMap { .init(category: .plugin, ref: model.plugins.indexIcon(for: $0.id)) })
-                textLayout {
+                VStack(alignment: .leading, spacing: ExtensionRowMetrics.titleSpacing) {
                     Text(name)
                         .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
-                    Text(feedback ?? spec.text)
-                        .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                        .help(spec.help ?? "")
+                    if !statusText.isEmpty {
+                        Text(statusText)
+                            .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(spec.help ?? "")
+                    }
                 }
-                Spacer(minLength: 0)
+                .frame(minHeight: ExtensionRowMetrics.iconSlot)
+                Spacer(minLength: ExtensionRowMetrics.iconSpacing)
                 HStack(spacing: 8) {
                     switch spec.remedy {
                     case .bind: BindNetworkButton(rt: rt)
@@ -437,15 +444,14 @@ private struct ExtensionRow: View {
                     if !spec.menu.isEmpty { overflow }
                     power
                 }
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize()
             }
-            .frame(minHeight: 24)
             if let checkbox = spec.hostCheckbox {
                 hostAction(checkbox)
-                    .padding(.leading, 30)
+                    .padding(.leading, ExtensionRowMetrics.textLeading)
             }
         }
-        .padding(.vertical, 9)
+        .padding(.vertical, ExtensionRowMetrics.verticalPadding)
         .onDisappear { feedbackReset?.cancel() }
         .alert(manualConfiguration?.title ?? DialogsModifier.errorTitle, isPresented: Binding(
             get: { manualConfiguration != nil },
@@ -461,14 +467,17 @@ private struct ExtensionRow: View {
     private func hostAction(_ checkbox: PluginRowSpec.HostCheckbox) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Toggle(PluginRowSpec.HostCheckbox.title, isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { checkbox.isOn },
                     set: { isOn in
                         let changed = isOn ? use() : stopUse()
                         // Reset the native control when no confirmed change will drive a new projection.
                         if !changed { checkboxRevision += 1 }
                     }
-                ))
+                )) {
+                    Text(PluginRowSpec.HostCheckbox.title)
+                        .font(.cc(.footnote))
+                }
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
                 .disabled(!checkbox.isEnabled)

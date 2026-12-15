@@ -10,13 +10,17 @@ final class PluginManager {
     private var recoveryTask: Task<Void, Never>?
     private(set) var cachedIndex: PluginIndex?
     private(set) var iconPrefetchTask: Task<Void, Never>?
+    private(set) var startupIndexRefreshTask: Task<Void, Never>?
+    private let allowsStartupIndexRefresh: Bool
 
-    init(model: AppModel, artifacts: PluginArtifactStore? = nil) {
+    init(model: AppModel, artifacts: PluginArtifactStore? = nil, autoRefreshIndex: Bool? = nil) {
         self.model = model
         let store = artifacts ?? PluginArtifactStore(paths: model.store.paths)
         self.artifacts = store
+        self.allowsStartupIndexRefresh = autoRefreshIndex ?? (!SecretStorePolicy.isUnderTest || store.hasTestProtocol)
         cachedIndex = try? store.acceptedIndex()
         scheduleIconPrefetch(for: cachedIndex)
+        scheduleStartupIndexRefreshIfNeeded()
     }
 
     var library: PluginLibrary? { model.store.pluginLibrary }
@@ -39,6 +43,42 @@ final class PluginManager {
         iconPrefetchTask = Task.detached(priority: .utility) {
             await store.prefetchIcons(for: index)
         }
+    }
+
+    /// Refreshes the official plugin index once in the background at startup when an installed
+    /// plugin lacks a sealed artifact `icon.png` and has no valid cached index-v2 icon yet.
+    func needsStartupIndexRefresh() -> Bool {
+        guard let installed = library?.plugins.filter({ $0.state == .installed }),
+              !installed.isEmpty else { return false }
+        let paths = model.store.paths
+        let missingArtifactIcon = installed.filter { !PluginIcon.hasArtifactIcon(paths: paths, sha256: $0.sha256) }
+        guard !missingArtifactIcon.isEmpty else { return false }
+        guard let index = cachedIndex, !artifacts.isExpired(index) else { return true }
+        return missingArtifactIcon.contains { entry in
+            guard let ref = index.plugins.first(where: { $0.id == entry.id })?.icon,
+                  ref.isValid(for: .plugin) else { return true }
+            return !PluginIcon.hasValidCachedIndexIcon(paths: paths, category: .plugin,
+                                                       sha256: ref.sha256, expectedSize: ref.size)
+        }
+    }
+
+    @discardableResult
+    func scheduleStartupIndexRefreshIfNeeded() -> Task<Void, Never>? {
+        guard allowsStartupIndexRefresh,
+              startupIndexRefreshTask == nil,
+              needsStartupIndexRefresh() else { return startupIndexRefreshTask }
+        let store = artifacts
+        let task = Task { @MainActor [weak self, weak weakModel = self.model] in
+            defer { self?.startupIndexRefreshTask = nil }
+            guard !Task.isCancelled, weakModel?.isQuitting == false else { return }
+            let fetched: PluginIndex? = await Task.detached(priority: .utility) {
+                try? await store.fetchOfficialIndex()
+            }.value
+            guard !Task.isCancelled, let self, let model = weakModel, !model.isQuitting, let fetched else { return }
+            self.didAcceptIndex(fetched)
+        }
+        startupIndexRefreshTask = task
+        return task
     }
 
     private func publish(_ library: PluginLibrary?) {
@@ -393,10 +433,10 @@ final class PluginManager {
     func startRemovalRecovery() {
         guard recoveryTask == nil, !model.isQuitting,
               library?.plugins.contains(where: { $0.pendingAccounts?.isEmpty == false }) == true else { return }
-        recoveryTask = Task { [weak self] in
+        recoveryTask = Task { [weak self, weak model = self.model] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
-                guard let self, !self.model.isQuitting,
+                guard let self, let model, !model.isQuitting,
                       self.library?.plugins.contains(where: { $0.pendingAccounts?.isEmpty == false }) == true else { break }
                 await self.resumePendingRemovals()
             }
@@ -407,6 +447,7 @@ final class PluginManager {
     func cancelRecovery() {
         recoveryTask?.cancel()
         iconPrefetchTask?.cancel()
+        startupIndexRefreshTask?.cancel()
     }
 
     func resumePendingRemovals() async {

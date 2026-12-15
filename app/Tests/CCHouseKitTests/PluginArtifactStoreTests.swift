@@ -593,7 +593,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
         let model = try updateModel(in: paths)
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let account = try XCTUnwrap(AccountID(Self.pluginID))
         _ = try await manager.enable(old.id, selection: .init(accountFlag: account.rawValue))
         let settings = AccountPluginSettings.read(account, in: paths)
@@ -646,7 +646,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: original), to: settingsURL, mode: 0o600)
         let model = try updateModel(in: paths, hostActivation: PluginHostActivation(paths: paths, home: home))
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let selection = PluginAccountSelection(accountFlag: Self.pluginID)
         func settings() throws -> NSDictionary? {
             try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? NSDictionary
@@ -728,7 +728,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let activation = PluginHostActivation(paths: paths, home: home)
         let model = try updateModel(in: paths, hostActivation: activation)
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let account = try XCTUnwrap(AccountID(Self.pluginID))
         let selection = PluginAccountSelection(accountFlag: account.rawValue)
         _ = try manager.use(old.id, selection: selection)
@@ -784,7 +784,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let proposed = try XCTUnwrap(index.plugins.first)
         let model = try updateModel(in: paths)
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let library = try Data(contentsOf: paths.pluginLibraryFile)
 
         FixtureProtocol.handle = { _ in .init(status: 503, body: Data()) }
@@ -810,7 +810,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let proposed = try XCTUnwrap(index.plugins.first)
         let model = try updateModel(in: paths)
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let account = try XCTUnwrap(AccountID(Self.pluginID))
         _ = try await manager.enable(old.id, selection: .init(accountFlag: account.rawValue))
         let runtime = try XCTUnwrap(model.runtime(account))
@@ -838,7 +838,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
         let model = try updateModel(in: paths)
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let first = try XCTUnwrap(model.runtimes.min { $0.id < $1.id })
         let last = try XCTUnwrap(model.runtimes.max { $0.id < $1.id })
         XCTAssertNotEqual(first.id, last.id)
@@ -865,7 +865,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
         let model = try updateModel(in: paths)
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let library = try Data(contentsOf: paths.pluginLibraryFile)
         defer { _ = chmod(paths.pluginsDir.path, 0o700) }
 
@@ -954,7 +954,7 @@ final class PluginArtifactStoreTests: XCTestCase {
 
         let model = try updateModel(in: paths)
         defer { model.shutdownControl() }
-        let manager = PluginManager(model: model, artifacts: artifacts)
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         FixtureProtocol.handle = { _ in
             XCTFail("Incompatible extensions must never be downloaded")
             return .init(status: 503, body: Data())

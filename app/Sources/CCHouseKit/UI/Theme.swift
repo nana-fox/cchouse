@@ -421,6 +421,71 @@ extension ButtonStyle where Self == CCButtonStyle {
     static var ccPrimary: CCButtonStyle { CCButtonStyle(kind: .primary) }
 }
 
+/// Secondary action menu harmonized with `.cc` buttons (26pt capsule on macOS 26+, continuous rounded rect on earlier macOS).
+/// Renders the capsule chrome in SwiftUI and overlays a native `Menu` so AppKit never flattens the capsule fill,
+/// hairline border, or trailing chevron while preserving a genuine native `NSMenu`.
+struct CCActionMenu<Content: View>: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovered = false
+    let title: String
+    var accessibilityLabel: String?
+    let content: Content
+
+    init(_ title: String, accessibilityLabel: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.accessibilityLabel = accessibilityLabel
+        self.content = content()
+    }
+
+    var body: some View {
+        let activeHover = hovered && isEnabled
+        let bg = activeHover ? Palette.controlSurface : Palette.cardSurface
+        let label = HStack(spacing: 5) {
+            Text(title)
+                .font(.cc(.footnote, weight: .medium))
+                .foregroundStyle(Palette.ink)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.cc(.inline, weight: .semibold))
+                .foregroundStyle(Palette.ink2)
+        }
+        .frame(height: 26)
+
+        Group {
+            if #available(macOS 26.0, *) {
+                label
+                    .padding(.leading, 13).padding(.trailing, 10)
+                    .background(Capsule().fill(bg))
+                    .hairlineBorder(Capsule(), Palette.hairline2)
+                    .contentShape(Capsule())
+            } else {
+                label
+                    .padding(.leading, 11).padding(.trailing, 9)
+                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(bg))
+                    .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous), Palette.hairline2)
+                    .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            }
+        }
+        .accessibilityHidden(true)
+        .overlay {
+            Menu {
+                content
+            } label: {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel(accessibilityLabel ?? title)
+        }
+        .fixedSize()
+        .opacity(isEnabled ? 1.0 : 0.42)
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
 extension ButtonStyle where Self == CCLinkButtonStyle {
     static var ccLink: CCLinkButtonStyle { CCLinkButtonStyle() }
     /// Neutral gray link for quiet, rarely needed actions (e.g. 移除 beside 更新).

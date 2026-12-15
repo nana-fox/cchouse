@@ -330,8 +330,10 @@ struct CCGroupBox<Content: View>: View {
 
 /// Hairline between two rows of a `CCGroupBox`, inset from the leading edge.
 struct CCGroupDivider: View {
+    var inset: CGFloat = 12
+
     var body: some View {
-        Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
+        Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, inset)
     }
 }
 

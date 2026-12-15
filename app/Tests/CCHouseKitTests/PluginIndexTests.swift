@@ -1,8 +1,11 @@
 import CCHCore
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 import os
+import UniformTypeIdentifiers
 import XCTest
 @testable import CCHouseKit
 
@@ -160,6 +163,131 @@ final class PluginIndexTests: XCTestCase {
         let next = try await store.fetchOfficialIndex()
         XCTAssertEqual(next.version, 1)
         XCTAssertEqual(next.serial, 4)
+    }
+
+    @MainActor
+    func testStartupBackgroundRefreshFetchesIndexAndCachesIconForInstalledPluginMissingArtifactIcon() async throws {
+        let paths = try makeRoot()
+        let iconPNG = try makePNG(width: 64, height: 64)
+        let iconDigest = PluginTreeDigest.hex(SHA256.hash(data: iconPNG))
+        let iconRef = IndexIconRef(url: "https://cchouse.app/plugins/icons/\(iconDigest).png",
+                                   sha256: iconDigest, size: Int64(iconPNG.count))
+        let v2 = try signedIndex(version: 2, domainVersion: 2, serial: 5, icon: iconRef)
+
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore())
+        defer { model.shutdownControl() }
+
+        let requests = OSAllocatedUnfairLock(initialState: [URL]())
+        StubProtocol.set { request in
+            if let url = request.url { requests.withLock { $0.append(url) } }
+            if request.url == PluginIndex.officialV2URL { return (200, v2) }
+            if request.url?.absoluteString == iconRef.url { return (200, iconPNG) }
+            return (404, Data())
+        }
+        let store = PluginArtifactStore(paths: paths, keys: [signingKey.publicKey],
+                                        https: PluginHTTPS(testProtocol: StubProtocol.self),
+                                        now: { Self.fixedNow })
+
+        // 1. No plugins installed -> no-op, zero network requests.
+        model.store.pluginLibrary = PluginLibrary()
+        let emptyManager = PluginManager(model: model, artifacts: store)
+        XCTAssertFalse(emptyManager.needsStartupIndexRefresh())
+        XCTAssertNil(emptyManager.startupIndexRefreshTask)
+        XCTAssertTrue(requests.withLock { $0.isEmpty })
+
+        // 2. Installed plugin missing artifact icon.png and missing index.json -> background refresh + icon cache.
+        let entry = try makeLibraryEntry(id: "magpie", name: "Magpie", sha256: Self.archiveDigest)
+        var library = PluginLibrary()
+        library.plugins = [entry]
+        model.store.pluginLibrary = library
+
+        let manager = PluginManager(model: model, artifacts: store)
+        let refreshTask = try XCTUnwrap(manager.startupIndexRefreshTask)
+        await refreshTask.value
+        await manager.iconPrefetchTask?.value
+
+        XCTAssertEqual(manager.cachedIndex?.version, 2)
+        XCTAssertEqual(manager.indexIcon(for: "magpie"), iconRef)
+        let cachedFile = paths.pluginIconsDir.appendingPathComponent("\(iconDigest).png")
+        XCTAssertEqual(try Data(contentsOf: cachedFile), iconPNG)
+        XCTAssertTrue(requests.withLock { $0.contains(PluginIndex.officialV2URL) })
+        XCTAssertTrue(requests.withLock { $0.contains(where: { $0.absoluteString == iconRef.url }) })
+        XCTAssertNil(model.dialog)
+
+        // 3. Subsequent startup with valid cached v2 index and cached icon -> zero network requests.
+        requests.withLock { $0.removeAll() }
+        let warmManager = PluginManager(model: model, artifacts: store)
+        XCTAssertFalse(warmManager.needsStartupIndexRefresh())
+        XCTAssertNil(warmManager.startupIndexRefreshTask)
+        await warmManager.iconPrefetchTask?.value
+        XCTAssertTrue(requests.withLock { $0.isEmpty })
+
+        // 4. Installed plugin WITH sealed artifact icon.png -> no startup index refresh needed.
+        let sealedRoot = try makeRoot()
+        let sealedModel = try AppModel(paths: sealedRoot, secrets: MemorySecretStore())
+        defer { sealedModel.shutdownControl() }
+        let sealedArtifact = try XCTUnwrap(sealedRoot.pluginArtifact(Self.archiveDigest))
+        try FileManager.default.createDirectory(at: sealedArtifact, withIntermediateDirectories: true)
+        let artifactIcon = sealedArtifact.appendingPathComponent("icon.png")
+        try iconPNG.write(to: artifactIcon)
+        for (url, mode) in [(sealedRoot.pluginsDir, 0o700), (sealedRoot.pluginSHA256Dir, 0o755),
+                            (artifactIcon, 0o444), (sealedArtifact, 0o555)] {
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+        }
+        var sealedLib = PluginLibrary()
+        sealedLib.plugins = [entry]
+        sealedModel.store.pluginLibrary = sealedLib
+        let sealedStore = PluginArtifactStore(paths: sealedRoot, keys: [signingKey.publicKey],
+                                              https: PluginHTTPS(testProtocol: StubProtocol.self),
+                                              now: { Self.fixedNow })
+        let sealedManager = PluginManager(model: sealedModel, artifacts: sealedStore)
+        XCTAssertFalse(sealedManager.needsStartupIndexRefresh())
+        XCTAssertNil(sealedManager.startupIndexRefreshTask)
+        XCTAssertTrue(requests.withLock { $0.isEmpty })
+    }
+
+    @MainActor
+    func testStartupBackgroundRefreshStaysSilentWhenOffline() async throws {
+        let paths = try makeRoot()
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore())
+        defer { model.shutdownControl() }
+
+        let entry = try makeLibraryEntry(id: "magpie", name: "Magpie", sha256: Self.archiveDigest)
+        var library = PluginLibrary()
+        library.plugins = [entry]
+        model.store.pluginLibrary = library
+
+        // Unset StubProtocol handler so requests fail with URLError(.cannotConnectToHost).
+        StubProtocol.set(nil)
+        let store = PluginArtifactStore(paths: paths, keys: [signingKey.publicKey],
+                                        https: PluginHTTPS(testProtocol: StubProtocol.self),
+                                        now: { Self.fixedNow })
+        let manager = PluginManager(model: model, artifacts: store)
+        let task = try XCTUnwrap(manager.startupIndexRefreshTask)
+        await task.value
+
+        XCTAssertNil(manager.cachedIndex)
+        XCTAssertNil(model.dialog, "Offline startup icon refresh must never show an error alert")
+    }
+
+    private func makeLibraryEntry(id: String, name: String, sha256: String) throws -> PluginLibrary.Entry {
+        let raw = Data("""
+        {"id":"\(id)","version":"0.1.0","name":"\(name)","sha256":"\(sha256)","tree_sha256":"\(String(repeating: "c", count: 64))","entry":"bin/\(id)","source":"official","state":"installed","installed_at":"\(Self.issued)"}
+        """.utf8)
+        return try JSONDecoder().decode(PluginLibrary.Entry.self, from: raw)
+    }
+
+    private func makePNG(width: Int, height: Int) throws -> Data {
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(red: 0.25, green: 0.45, blue: 0.75, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let data = NSMutableData()
+        let encoder = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(encoder, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(encoder))
+        return data as Data
     }
 
     private func makeRoot() throws -> CCHPaths {

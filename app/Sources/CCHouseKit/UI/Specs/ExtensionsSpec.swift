@@ -218,12 +218,32 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     static let updateMessage = "正在运行的扩展会短暂重启，数据与连接信息保留。"
 }
 
+/// Shared row geometry for 概览「扩展」card and 「扩展」sheet (docs/ux/README.md §11.2, §11.3).
+enum ExtensionRowMetrics {
+    static let iconSlot: CGFloat = 32
+    static let iconTileRatio: CGFloat = 0.8125
+    static let iconSpacing: CGFloat = 12
+    static let textLeading: CGFloat = iconSlot + iconSpacing
+    static let titleSpacing: CGFloat = 2
+    static let detailSpacing: CGFloat = 8
+    static let verticalPadding: CGFloat = 10
+
+    /// Visible tile edge inside a square icon slot (`26pt` in 32pt slot; `39pt` in 48pt slot).
+    static func tileSize(for slot: CGFloat) -> CGFloat {
+        (slot * iconTileRatio).rounded()
+    }
+
+    /// Continuous corner radius snapped to 0.5pt (`6pt` for 26pt tile; `9pt` for 39pt tile).
+    static func cornerRadius(forTile tile: CGFloat) -> CGFloat {
+        ((tile * 0.225) * 2).rounded() / 2
+    }
+}
+
 /// 概览「扩展」 card (docs/ux/README.md §11.3, docs/contracts/plugin.md §8.3).
 enum ExtensionsCardSpec {
     static let title = "扩展"
+    static let manageTitle = "管理…"
     static let libraryUnreadable = "无法读取已安装的扩展"
-    /// Below this card content width, status moves under the name.
-    static let wrapWidth: CGFloat = 480
 
     enum Content: String, Encodable {
         /// No extension installed: the overview is unchanged.

@@ -38,18 +38,58 @@ final class PluginIconTests: XCTestCase {
         let directory = try makeArtifact(in: paths, sha256: archiveSHA256)
         try writeIcon(makePNG(width: 512, height: 512), in: directory)
 
-        let sheet = await icons.image(for: request(paths, size: .sheet))
-        XCTAssertEqual(sheet?.width, 48)
-        XCTAssertEqual(sheet?.height, 48)
-        let card = await icons.image(for: request(paths, size: .card))
-        XCTAssertEqual(card?.width, 40)
-        XCTAssertEqual(card?.height, 40)
+        let hero = await icons.image(for: request(paths, size: .hero))
+        XCTAssertEqual(hero?.width, 96)
+        XCTAssertEqual(hero?.height, 96)
+        let list = await icons.image(for: request(paths, size: .list))
+        XCTAssertEqual(list?.width, 64)
+        XCTAssertEqual(list?.height, 64)
 
         // NSCache may discard its entries. Check the image after the artifact tree changes.
         try writeIcon(makePNG(width: 16, height: 16), in: directory)
-        let newTree = await icons.image(for: request(paths, tree: String(repeating: "d", count: 64), size: .sheet))
+        let newTree = await icons.image(for: request(paths, tree: String(repeating: "d", count: 64), size: .hero))
         XCTAssertEqual(newTree?.width, 16)
         XCTAssertEqual(newTree?.height, 16)
+    }
+
+    @MainActor func testIconGeometryTiersAndCategoryRenderingModes() throws {
+        let paths = CCHPaths(root: root)
+        XCTAssertEqual(ExtensionRowMetrics.iconSlot, 32)
+        XCTAssertEqual(ExtensionRowMetrics.iconSpacing, 12)
+        XCTAssertEqual(ExtensionRowMetrics.textLeading, 44)
+        XCTAssertEqual(ExtensionRowMetrics.tileSize(for: 32), 26)
+        XCTAssertEqual(ExtensionRowMetrics.cornerRadius(forTile: 26), 6)
+        XCTAssertEqual(ExtensionRowMetrics.tileSize(for: 48), 39)
+        XCTAssertEqual(ExtensionRowMetrics.cornerRadius(forTile: 39), 9)
+
+        let appIndex = PluginIcon.IndexIconSource(category: .app, sha256: archiveSHA256)
+        let pluginIndex = PluginIcon.IndexIconSource(category: .plugin, sha256: archiveSHA256)
+        let entry = try ExtensionsUXFixture.entry()
+
+        let appListIcon = PluginIconView(name: "Claude Desktop", artifact: nil, paths: paths,
+                                         size: ExtensionRowMetrics.iconSlot, fallback: .desktopApp,
+                                         indexIcon: appIndex)
+        XCTAssertEqual(appListIcon.thumbnailSize, .list)
+        XCTAssertEqual(appListIcon.tileSize, 26)
+        XCTAssertEqual(appListIcon.tileCornerRadius, 6)
+        XCTAssertTrue(appListIcon.usesFullSlotDesktopAppRendering)
+
+        let serviceListIcon = PluginIconView(name: "Magpie", artifact: entry, paths: paths,
+                                             size: ExtensionRowMetrics.iconSlot, indexIcon: pluginIndex)
+        XCTAssertEqual(serviceListIcon.thumbnailSize, .list)
+        XCTAssertEqual(serviceListIcon.tileSize, 26)
+        XCTAssertEqual(serviceListIcon.tileCornerRadius, 6)
+        XCTAssertFalse(serviceListIcon.usesFullSlotDesktopAppRendering)
+
+        let serviceIndexOnlyIcon = PluginIconView(name: "Magpie", artifact: nil, paths: paths,
+                                                  size: ExtensionRowMetrics.iconSlot, indexIcon: pluginIndex)
+        XCTAssertFalse(serviceIndexOnlyIcon.usesFullSlotDesktopAppRendering)
+
+        let heroIcon = PluginIconView(name: "Magpie", artifact: entry, paths: paths, size: 48)
+        XCTAssertEqual(heroIcon.thumbnailSize, .hero)
+        XCTAssertEqual(heroIcon.tileSize, 39)
+        XCTAssertEqual(heroIcon.tileCornerRadius, 9)
+        XCTAssertFalse(heroIcon.usesFullSlotDesktopAppRendering)
     }
 
     func testInvalidPNGsFallBack() async throws {
@@ -65,7 +105,7 @@ final class PluginIconTests: XCTestCase {
             let paths = CCHPaths(root: root.appendingPathComponent(String(index), isDirectory: true))
             let directory = try makeArtifact(in: paths, sha256: archiveSHA256)
             try writeIcon(fixture.1, in: directory)
-            let image = await icons.image(for: request(paths, size: .sheet))
+            let image = await icons.image(for: request(paths, size: .list))
             XCTAssertNil(image, fixture.0)
         }
     }
@@ -78,20 +118,20 @@ final class PluginIconTests: XCTestCase {
         try makePNG(width: 64, height: 64).write(to: target)
         try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: target.path)
 
-        let missing = await icons.image(for: request(paths, size: .sheet))
+        let missing = await icons.image(for: request(paths, size: .list))
         XCTAssertNil(missing)
 
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         try FileManager.default.createSymbolicLink(at: icon, withDestinationURL: target)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
-        let symlink = await icons.image(for: request(paths, size: .sheet))
+        let symlink = await icons.image(for: request(paths, size: .list))
         XCTAssertNil(symlink)
 
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         try FileManager.default.removeItem(at: icon)
         XCTAssertEqual(mkfifo(icon.path, 0o444), 0)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
-        let fifo = await icons.image(for: request(paths, size: .sheet))
+        let fifo = await icons.image(for: request(paths, size: .list))
         XCTAssertNil(fifo)
     }
 
@@ -102,7 +142,7 @@ final class PluginIconTests: XCTestCase {
         let otherSHA256 = String(repeating: "c", count: 64)
         let alias = try XCTUnwrap(paths.pluginArtifact(otherSHA256))
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
-        let image = await icons.image(for: request(paths, sha256: otherSHA256, size: .sheet))
+        let image = await icons.image(for: request(paths, sha256: otherSHA256, size: .list))
         XCTAssertNil(image)
     }
 
@@ -149,8 +189,8 @@ final class PluginIconTests: XCTestCase {
         }
         nodes.append(.init("bin", contents: .directory))
         XCTAssertEqual(installed.treeSHA256, PluginTreeDigest.digest(nodes))
-        let image = await icons.image(for: request(paths, sha256: installed.sha256, tree: installed.treeSHA256, size: .sheet))
-        XCTAssertEqual(image?.width, 48)
+        let image = await icons.image(for: request(paths, sha256: installed.sha256, tree: installed.treeSHA256, size: .list))
+        XCTAssertEqual(image?.width, 64)
     }
 
     func testMonogramUsesFirstGraphemeAndUppercasesOnlyASCII() {
@@ -176,7 +216,7 @@ final class PluginIconTests: XCTestCase {
 
     func testPrefetchValidatesCachesNotifiesAndReusesOnDiskCache() async throws {
         let paths = CCHPaths(root: root)
-        let appPNG = try makePNG(width: 64, height: 64)
+        let appPNG = try makePNG(width: 128, height: 128)
         let appDigest = PluginTreeDigest.hex(SHA256.hash(data: appPNG))
         let appRef = IndexIconRef(url: "https://cchouse.app/apps/icons/\(appDigest).png",
                                   sha256: appDigest, size: Int64(appPNG.count))
@@ -229,12 +269,12 @@ final class PluginIconTests: XCTestCase {
         XCTAssertTrue(received.contains(.init(category: .plugin, sha256: pluginDigest)))
 
         // Both thumbnail sizes load cleanly from the verified local icon cache.
-        let appSheet = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .app, sha256: appDigest), size: .sheet))
-        let appCard = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .app, sha256: appDigest), size: .card))
-        XCTAssertEqual(appSheet?.width, 48)
-        XCTAssertEqual(appCard?.width, 40)
-        let pluginSheet = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .plugin, sha256: pluginDigest), size: .sheet))
-        XCTAssertEqual(pluginSheet?.width, 32)
+        let appHero = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .app, sha256: appDigest), size: .hero))
+        let appList = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .app, sha256: appDigest), size: .list))
+        XCTAssertEqual(appHero?.width, 96)
+        XCTAssertEqual(appList?.width, 64)
+        let pluginList = await icons.image(for: .init(paths: paths, indexIcon: .init(category: .plugin, sha256: pluginDigest), size: .list))
+        XCTAssertEqual(pluginList?.width, 32)
     }
 
     func testPrefetchRejectsRedirectsWrongDigestNonPNGAndBadDimensions() async throws {
@@ -302,7 +342,7 @@ final class PluginIconTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.appIconsDir.path)
 
         let iconFile = paths.appIconsDir.appendingPathComponent("\(digest).png")
-        let req = PluginIcon.Request(paths: paths, indexIcon: .init(category: .app, sha256: digest), size: .sheet)
+        let req = PluginIcon.Request(paths: paths, indexIcon: .init(category: .app, sha256: digest), size: .list)
 
         // Wrong mode (0o644) rejected.
         try png.write(to: iconFile)
@@ -344,16 +384,16 @@ final class PluginIconTests: XCTestCase {
         let artifactSource = PluginIcon.ArtifactSource(sha256: archiveSHA256, treeSHA256: treeSHA256)
 
         // 1. Installed plugin WITHOUT artifact icon.png -> falls back to verified cached index-v2 icon (32x32).
-        let fromIndex = await icons.image(for: .init(paths: paths, artifact: artifactSource, indexIcon: indexSource, size: .sheet))
+        let fromIndex = await icons.image(for: .init(paths: paths, artifact: artifactSource, indexIcon: indexSource, size: .list))
         XCTAssertEqual(fromIndex?.width, 32)
 
         // 2. Installed plugin WITH artifact icon.png (16x16) -> prefers artifact icon.png over index-v2 icon!
         try writeIcon(makePNG(width: 16, height: 16), in: directory)
-        let fromArtifact = await icons.image(for: .init(paths: paths, artifact: artifactSource, indexIcon: indexSource, size: .sheet))
+        let fromArtifact = await icons.image(for: .init(paths: paths, artifact: artifactSource, indexIcon: indexSource, size: .list))
         XCTAssertEqual(fromArtifact?.width, 16)
 
         // 3. Uninstalled plugin (artifact: nil) -> uses verified cached index-v2 icon (32x32).
-        let uninstalled = await icons.image(for: .init(paths: paths, artifact: nil, indexIcon: indexSource, size: .sheet))
+        let uninstalled = await icons.image(for: .init(paths: paths, artifact: nil, indexIcon: indexSource, size: .list))
         XCTAssertEqual(uninstalled?.width, 32)
     }
 

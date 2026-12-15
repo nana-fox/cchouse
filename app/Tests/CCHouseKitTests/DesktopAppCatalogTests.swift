@@ -315,9 +315,9 @@ final class DesktopAppCatalogTests: XCTestCase {
         let image = await PluginIcon.shared.image(for: .init(
             paths: paths,
             indexIcon: .init(category: .app, ref: offlineCatalog.index?.apps.first?.icon),
-            size: .card
+            size: .list
         ))
-        XCTAssertEqual(image?.width, 40)
+        XCTAssertEqual(image?.width, 48)
     }
 
     private func makePNG(width: Int, height: Int) throws -> Data {
