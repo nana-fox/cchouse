@@ -591,6 +591,7 @@ private struct ExtensionRow: View {
             .toggleStyle(.switch)
             .controlSize(.small)
             .labelsHidden()
+            .lightSwitchOutline(isOn: spec.toggleOn)
             .accessibilityLabel("启动 \(name)")
             .disabled(!spec.toggleEnabled)
             .help(spec.toggleEnabled ? "在 \(rt.config.displayName) 中运行 \(name)" : (spec.help ?? spec.text))

@@ -58,10 +58,19 @@ struct RootView: View {
             BaseSetupView(setup: model.baseSetup)
                 .navigationTitle("cchouse")
                 .navigationSubtitle("")
+                .toolbar { emptyStateToolbar }
         } else {
             WelcomeView()
                 .navigationTitle("cchouse")
                 .navigationSubtitle("")
+                .toolbar { emptyStateToolbar }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var emptyStateToolbar: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            EmptyStateMoreMenu()
         }
     }
 }
@@ -82,7 +91,7 @@ struct SidebarView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Button { model.newAccount() } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "plus").font(.cc(.control, weight: .medium))
+                    Image(systemName: "plus").font(.cc(.control, weight: .medium)).accessibilityHidden(true)
                     Text("新建账号")
                 }
             }
@@ -123,6 +132,7 @@ struct SidebarRow: View {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 3)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: rt.workspaceSidebarStatus))
         .accessibilityAddTraits(Self.accessibilityTraits(active: active))
         .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
@@ -290,6 +300,7 @@ private struct WorkspacePowerSwitch: View {
                     .controlSize(.small)
                     .tint(Palette.green)
                     .labelsHidden()
+                    .lightSwitchOutline(isOn: isOn)
                     .accessibilityLabel(title)
                     .allowsHitTesting(false)
             }
@@ -638,7 +649,7 @@ struct WelcomeView: View {
                     model.newAccount()
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "plus").font(.cc(.control, weight: .semibold))
+                        Image(systemName: "plus").font(.cc(.control, weight: .semibold)).accessibilityHidden(true)
                         Text(OnboardingSpec.newAccountTitle)
                     }
                 }
@@ -648,5 +659,29 @@ struct WelcomeView: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
+    }
+}
+
+/// Trailing "…" utility menu shown on the 0-account Welcome and first-run Setup pages.
+struct EmptyStateMoreMenu: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Menu {
+            Button("偏好设置…") { model.presentGlobalSheet(.preferences) }
+                .disabled(!model.canPresentGlobalSheet)
+            Button(ExtensionsEntrySpec.title) { model.presentGlobalSheet(.extensions) }
+                .disabled(!model.canPresentGlobalSheet)
+            Divider()
+            Button("使用说明") { model.presentGlobalSheet(.guide) }
+                .disabled(!model.canPresentGlobalSheet)
+            Button("导出诊断包…") { model.exportDiagnostics() }
+                .disabled(!model.canPresentGlobalSheet)
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuIndicator(.hidden)
+        .help("更多")
+        .accessibilityLabel("更多")
     }
 }

@@ -145,8 +145,12 @@ final class PowerEntryTests: XCTestCase {
         let item = try XCTUnwrap(menu.items.first { $0.representedObject as? String == other.id.rawValue })
         let open = try XCTUnwrap(item.action)
         _ = delegate.perform(open, with: item)
-        XCTAssertTrue(model.selected === other)
+        // Status-bar openAccount is guarded while a modal sheet is open.
+        XCTAssertTrue(model.selected === created)
         guard case .accountEntry? = model.sheet else { return XCTFail() }
+        // Even if selection moved away by another path, 添加文件夹… reselects the created account.
+        model.selectedID = other.id
+        XCTAssertTrue(model.selected === other)
 
         var pending: [() -> Void] = []
         var opened: [AccountRuntime] = []

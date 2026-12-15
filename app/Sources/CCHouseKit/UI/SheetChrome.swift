@@ -482,8 +482,8 @@ struct CCTextField: View {
         }
     }
 
-    /// Explicit soft gray: an inherited foreground style would draw the prompt as dark as typed text.
-    private var prompt: Text { Text(placeholder).foregroundStyle(Palette.ink3) }
+    /// Explicit placeholder ink: an inherited foreground style would draw the prompt as dark as typed text.
+    private var prompt: Text { Text(placeholder).foregroundStyle(Palette.placeholder) }
 
     private var font: Font {
         switch style {
