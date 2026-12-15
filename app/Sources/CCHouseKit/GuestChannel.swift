@@ -334,15 +334,48 @@ final class GuestChannel {
         writer.afterPendingWrites { DispatchQueue.main.async { completion() } }
     }
 
+    /// Thread-safe handle binding an async Task's cancellation callback to a pending request ID.
+    final class PendingRequestBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var id: String?
+        private var cancelled = false
+
+        var isCancelled: Bool { lock.withLock { cancelled } }
+
+        func attach(_ id: String) -> Bool {
+            lock.withLock {
+                guard !cancelled else { return false }
+                self.id = id
+                return true
+            }
+        }
+
+        func cancel() -> String? {
+            lock.withLock {
+                cancelled = true
+                let current = id
+                id = nil
+                return current
+            }
+        }
+    }
+
+    func cancelPending(_ id: String) {
+        desktopResponses.removeValue(forKey: id)
+        pending.removeValue(forKey: id)?(.failure(CancellationError()))
+    }
+
     /// Sends a request; completion on main. Fails fast when not connected or over limits.
-    func send(_ req: GuestProtocol.Request, timeout: TimeInterval = 10, completion: ((Result<Body, Error>) -> Void)? = nil) {
+    @discardableResult
+    func send(_ req: GuestProtocol.Request, timeout: TimeInterval = 10, completion: ((Result<Body, Error>) -> Void)? = nil) -> String? {
         send(req, timeout: timeout, admit: nil, completion: completion)
     }
 
+    @discardableResult
     func send(_ req: GuestProtocol.Request, timeout: TimeInterval, admit: (@Sendable () -> Bool)?,
-              completion: ((Result<Body, Error>) -> Void)? = nil) {
+              completion: ((Result<Body, Error>) -> Void)? = nil) -> String? {
         let cb = completion ?? { _ in }
-        if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
+        if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return nil }
         let interaction: Bool
         switch req {
         case .desktop(let request): interaction = request.interaction
@@ -355,13 +388,13 @@ final class GuestChannel {
         }
         guard !interaction || interactionsAllowed else {
             cb(.failure(GuestError(message: "账号操作期间暂停发送输入")))
-            return
+            return nil
         }
-        guard let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "账号环境尚未就绪"))); return }
+        guard let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "账号环境尚未就绪"))); return nil }
         let id = String(nextID); nextID += 1
-        guard let line = try? req.line(id: id) else { cb(.failure(GuestError(message: "encode"))); return }
+        guard let line = try? req.line(id: id) else { cb(.failure(GuestError(message: "encode"))); return nil }
         // Last line of defense: never hand guestd a line it would drop (vsock 1024 NDJSON limit).
-        guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(message: "请求编码后过大，未发送"))); return }
+        guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(message: "请求编码后过大，未发送"))); return nil }
         if case .desktop(let request) = req {
             desktopResponses[id] = request
             pending[id] = { [weak self] result in
@@ -381,12 +414,28 @@ final class GuestChannel {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             self?.pending.removeValue(forKey: id)?(.failure(GuestError(message: "账号环境响应超时")))
         }
+        return id
     }
 
     func sendAsync(_ req: GuestProtocol.Request, timeout: TimeInterval = 15) async throws -> Body {
-        try await withCheckedThrowingContinuation { continuation in
-            send(req, timeout: timeout) { result in
-                continuation.resume(with: result)
+        try Task.checkCancellation()
+        let box = PendingRequestBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let id = send(req, timeout: timeout) { result in
+                    continuation.resume(with: result)
+                }
+                if let id, !box.attach(id) {
+                    cancelPending(id)
+                }
+            }
+        } onCancel: {
+            if let id = box.cancel() {
+                Task { @MainActor [weak self] in self?.cancelPending(id) }
             }
         }
     }
@@ -395,27 +444,51 @@ final class GuestChannel {
     func desktop(_ request: DesktopGuest.Request, timeout: TimeInterval = 10,
                  admit: (@Sendable () -> Bool)? = nil,
                  onReply: (@MainActor (DesktopGuest.Reply) throws -> Void)? = nil) async throws -> DesktopGuest.Reply {
+        try Task.checkCancellation()
         let delivery = DesktopDelivery()
-        return try await withCheckedThrowingContinuation { continuation in
-            send(.desktop(request), timeout: timeout, admit: {
-                admit?() != false && delivery.commit()
-            }) { result in
-                switch result {
-                case .success(let body):
-                    continuation.resume(with: Result {
-                        let reply = try request.reply(body)
-                        try onReply?(reply)
-                        return reply
-                    })
-                case .failure(let code as DesktopGuest.Code):
-                    continuation.resume(throwing: DesktopRequestFailure.rejected(code))
-                case .failure(let error):
-                    if delivery.cancelBeforeCommit() {
-                        continuation.resume(throwing: DesktopRequestFailure.notSent)
-                    } else {
+        let box = PendingRequestBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    _ = delivery.cancelBeforeCommit()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let id = send(.desktop(request), timeout: timeout, admit: {
+                    admit?() != false && delivery.commit()
+                }) { result in
+                    switch result {
+                    case .success(let body):
+                        continuation.resume(with: Result {
+                            let reply = try request.reply(body)
+                            try onReply?(reply)
+                            return reply
+                        })
+                    case .failure(let code as DesktopGuest.Code):
+                        continuation.resume(throwing: DesktopRequestFailure.rejected(code))
+                    case .failure(let error as CancellationError):
+                        _ = delivery.cancelBeforeCommit()
                         continuation.resume(throwing: error)
+                    case .failure(let error):
+                        if box.isCancelled {
+                            _ = delivery.cancelBeforeCommit()
+                            continuation.resume(throwing: CancellationError())
+                        } else if delivery.cancelBeforeCommit() {
+                            continuation.resume(throwing: DesktopRequestFailure.notSent)
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
                     }
                 }
+                if let id, !box.attach(id) {
+                    _ = delivery.cancelBeforeCommit()
+                    cancelPending(id)
+                }
+            }
+        } onCancel: {
+            _ = delivery.cancelBeforeCommit()
+            if let id = box.cancel() {
+                Task { @MainActor [weak self] in self?.cancelPending(id) }
             }
         }
     }

@@ -1639,7 +1639,8 @@ final class AppModel: ObservableObject {
     private func restartConfirmed(_ rt: AccountRuntime) {
         let label = "正在重启 \(rt.config.displayName)…"
         let accepted = rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
-            self?.dialog = .error("重启失败：\(error)")
+            guard let self, !self.isQuitting, !(error is CancellationError) else { return }
+            self.dialog = .error("重启失败：\(error)")
         }) { [weak self, weak rt] _ in
             guard let self, let rt, !self.isQuitting else { return }
             rt.start(bootText: label) { [weak self, weak rt] result in
@@ -1812,7 +1813,8 @@ final class AppModel: ObservableObject {
         }
         let name = rt.config.displayName
         rt.runStoppedOperation(.delete, onFailure: { [weak self] error in
-            self?.dialog = .error("删除失败：\(error.localizedDescription)")
+            guard let self, !self.isQuitting, !(error is CancellationError) else { return }
+            self.dialog = .error("删除失败：\(error.localizedDescription)")
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
             var cleanupError: AccountStore.StoreError?
@@ -1844,7 +1846,8 @@ final class AppModel: ObservableObject {
         guard lifecycleAllowed(rt), baseAvailable, !baseBlocksAccountActions else { return }
         let hadDesktopApp = desktopPresentation(for: rt).installed != nil
         let reportFailure: (Error) -> Void = { [weak self] error in
-            self?.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
+            guard let self, !self.isQuitting, !(error is CancellationError) else { return }
+            self.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
         }
         rt.runStoppedOperation(.reset, onFailure: reportFailure) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
@@ -2362,9 +2365,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func cancelAllNetworkProbes() {
+        runtimes.forEach { $0.cancelAllProbes() }
+    }
+
     private func completeQuit() {
         guard !quitFinished else { return }
+        runtimes.forEach { $0.drainNetworkForQuit() }
         shutdownControl()
+        XraySupervisor.killAllChildren()
         quitFinished = true
         let waiters = quitWaiters
         quitWaiters.removeAll()

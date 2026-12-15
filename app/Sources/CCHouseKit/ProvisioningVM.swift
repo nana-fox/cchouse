@@ -126,23 +126,50 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
             outcome = .failure(error)
         }
 
-        // Cancellation must still wait for Virtualization.framework to release writable storage.
-        // stop() can race the guest's own shutdown. Inspect the terminal state in either case.
-        while vm.state != .stopped && vm.state != .error {
-            if vm.canStop { try? await vm.stop() }
-            if vm.state != .stopped && vm.state != .error {
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { continuation.resume() }
-                }
-            }
-        }
+        // Cancellation must still wait for Virtualization.framework to release writable storage,
+        // but stay bounded so a wedged VM cannot loop forever.
+        let reachedTerminal = await Self.awaitStop(
+            isTerminal: { vm.state == .stopped || vm.state == .error },
+            canStop: { vm.canStop },
+            stop: { try await vm.stop() }
+        )
         try? pipe.fileHandleForWriting.close()
         drain.begin()
         let events = await serial.result
         try Task.checkCancellation()
+        guard reachedTerminal else { throw ProvisioningError.timedOut }
         try outcome.get()
         let cleanShutdown = if case .success? = stopped { true } else { false }
         return try events.get().result(didShutDownCleanly: cleanShutdown)
+    }
+
+    nonisolated static let stopTimeout: Duration = .seconds(10)
+
+    /// Bounded stop convergence: retries `stop()` until terminal state or `limit` elapses.
+    /// Returns `true` when the VM reaches a terminal state, or `false` if the hard deadline expires.
+    @discardableResult
+    static func awaitStop(limit: Duration = stopTimeout,
+                          pollInterval: Duration = .milliseconds(50),
+                          isTerminal: @MainActor () -> Bool,
+                          canStop: @MainActor () -> Bool,
+                          stop: @MainActor () async throws -> Void) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + limit
+        while !isTerminal() {
+            if canStop() { try? await stop() }
+            if isTerminal() { return true }
+            if clock.now >= deadline {
+                NSLog("cchouse: ProvisioningVM stop timed out after \(limit); forcing cleanup")
+                return false
+            }
+            let remaining = deadline - clock.now
+            let step = min(pollInterval, max(remaining, .milliseconds(1)))
+            let ms = max(1, Int(step.components.seconds * 1_000) + Int(step.components.attoseconds / 1_000_000_000_000_000))
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { continuation.resume() }
+            }
+        }
+        return true
     }
 
     private final class SerialDrain: @unchecked Sendable {

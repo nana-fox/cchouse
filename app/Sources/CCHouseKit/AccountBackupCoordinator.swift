@@ -980,10 +980,20 @@ extension AccountRuntime: BackupAccountHost {
     }
 
     func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            start(bootText: bootText, owner: owner, bootNetworkOverride: bootNetworkOverride) { result in
-                continuation.resume(with: result)
+        try Task.checkCancellation()
+        let box = StartContinuationBox()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard box.install(continuation) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                start(bootText: bootText, owner: owner, bootNetworkOverride: bootNetworkOverride) { result in
+                    box.resume(with: result)
+                }
             }
+        } onCancel: {
+            box.cancel()
         }
     }
 
