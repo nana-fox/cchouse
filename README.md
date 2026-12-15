@@ -17,7 +17,7 @@
 也可在终端运行安装脚本。脚本校验安装包并尝试安装 `cch` 和 `cch-claude` 命令。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
+curl -fsSL https://cchouse.app/install.sh | bash
 ```
 
 正式版默认每天自动检查一次应用更新，也可通过菜单栏「cchouse → 检查更新…」或在「偏好设置」手动检查、随时关闭「自动检查更新」，或按需开启「自动下载，退出时安装」。发现新版本时采用温和提醒（在菜单栏和偏好设置中提示，不打断运行中的账号）；更新包经 Apple 公证与 EdDSA 签名双重校验，重启更新前会先安全关闭运行中的账号环境，若有备份、升级或安装任务正在进行则自动推迟至完成后再更新。
