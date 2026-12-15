@@ -1280,9 +1280,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     return true
                 }
                 // Outside quit, a wedged VM cannot stop again until VZ confirms stop or the app
-                // restarts. Invoke completion immediately and reject instead of enqueueing onto
-                // `stopWaiters` (already drained on timeout), which would hang forever.
-                completion?()
+                // restarts. Reject without invoking `completion`, matching every other `return false`
+                // path so callers handle `!accepted` once and `stopWaiters` never leaks a waiter.
                 return false
             }
             if let completion { stopWaiters.append(completion) }
@@ -1492,6 +1491,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private var pluginEdit: (id: String, permit: OperationPermit)?
     var pluginBeingEdited: String? { pluginEdit?.id }
     private var admissionClosed = false { didSet { publishHostRevocation() } }
+    var isAdmissionClosed: Bool { admissionClosed }
 
     func closeAdmission() {
         admissionClosed = true

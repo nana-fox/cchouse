@@ -472,11 +472,11 @@ final class LifecycleWatchdogTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
 
         // Calling stop() again while wedged outside quit must NOT hang on stopWaiters;
-        // it must invoke completion immediately and return false.
+        // it must return false without invoking completion (matching every other `return false` path).
         var secondCompletionCalled = false
         let secondAccepted = rt.stop { secondCompletionCalled = true }
         XCTAssertFalse(secondAccepted, "second stop while wedged outside quit must be rejected")
-        XCTAssertTrue(secondCompletionCalled, "second stop while wedged must invoke completion immediately")
+        XCTAssertFalse(secondCompletionCalled, "rejected stop must not invoke completion")
         XCTAssertTrue(rt.stopWedged)
         XCTAssertEqual(rt.vmState, .stopping)
 

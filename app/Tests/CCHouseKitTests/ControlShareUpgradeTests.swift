@@ -228,11 +228,18 @@ final class ControlShareUpgradeTests: XCTestCase {
         XCTAssertEqual(resp.code, "stop_failed")
         XCTAssertEqual(resp.error, "账号环境未能停止，请重启 cchouse")
 
-        // Subsequent stop attempt while wedged is refused immediately via lifecycleRefusal.
+        // Subsequent stop attempt while wedged must return `stop_failed` immediately via the
+        // `!accepted` branch without hanging or double-finishing the control socket.
         let second = try await Self.sendControl(.stop(id), socket: socket)
         XCTAssertFalse(second.ok)
-        XCTAssertEqual(second.code, "busy")
+        XCTAssertEqual(second.code, "stop_failed")
         XCTAssertEqual(second.error, "账号环境未能停止，请重启 cchouse")
+
+        // Non-stop lifecycle requests (e.g. start) remain refused with `busy` while wedged.
+        let blockedStart = try await Self.sendControl(.start(id), socket: socket)
+        XCTAssertFalse(blockedStart.ok)
+        XCTAssertEqual(blockedStart.code, "busy")
+        XCTAssertEqual(blockedStart.error, "账号环境未能停止，请重启 cchouse")
     }
 
     // MARK: - M-05: Bounded ShareFenceCoordinator & AccountPlugins reconciliation

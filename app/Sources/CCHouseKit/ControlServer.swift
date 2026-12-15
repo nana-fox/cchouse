@@ -375,7 +375,8 @@ final class ControlServer {
             case .attachV2(_, let session): !session.isVersionProbe
             default: false
             }
-            guard waitsForStart, rt.canJoinUpgrade else {
+            let routesWedgedStop: Bool = if case .stop = req { rt.stopWedged && !rt.isAdmissionClosed } else { false }
+            guard (waitsForStart && rt.canJoinUpgrade) || routesWedgedStop else {
                 finish(fd, ControlResponse.error(refusal, code: "busy"))
                 return
             }
@@ -403,8 +404,12 @@ final class ControlServer {
                 }
             }
             if !accepted {
-                let code = rt.stopWedged ? "stop_failed" : "busy"
-                finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成", code: code))
+                if rt.stopWedged {
+                    finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? rt.lastError ?? "账号环境未能停止，请重启 cchouse",
+                                                     code: "stop_failed"))
+                } else {
+                    finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成", code: "busy"))
+                }
             }
         case .attach(_, let cols, let rows, let cwd, let exec, let share):
             if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
