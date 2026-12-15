@@ -1065,23 +1065,26 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertEqual(failedRunningRow.spec.secondaryRemedy, .revealUpgradeLog)
         }
 
-        // 5b: truly un-upgradeable old account (very old baseVersion)
+        // 5b: truly un-upgradeable old account (very old baseVersion) offers export backup migration path.
         try await withOverviewRowFixture(accountBaseVersion: "13.20261101.1", accountBaseDiskSHA256: nil) { ancientFixture in
             let ancientStopped = try XCTUnwrap(ancientFixture.model.desktopRow(for: ancientFixture.runtime))
             XCTAssertEqual(ancientStopped.spec.text, "这个账号建得较早，暂时装不了")
-            XCTAssertNil(ancientStopped.spec.remedy)
+            XCTAssertEqual(ancientStopped.spec.note, DesktopAppUX.legacyNote)
+            XCTAssertEqual(ancientStopped.spec.remedy, .exportBackup)
 
             self.simulateRunning(ancientFixture.runtime, cpus: 4, memoryMiB: 6144)
             let ancientRunning = try XCTUnwrap(ancientFixture.model.desktopRow(for: ancientFixture.runtime))
             XCTAssertEqual(ancientRunning.spec.text, "这个账号建得较早，暂时装不了")
-            XCTAssertNil(ancientRunning.spec.remedy)
+            XCTAssertEqual(ancientRunning.spec.note, DesktopAppUX.legacyNote)
+            XCTAssertEqual(ancientRunning.spec.remedy, .exportBackup)
         }
 
         // Restore-pending old account cannot auto-upgrade either.
         try await withOverviewRowFixture(restorePending: true) { restoreFixture in
             let restoreRow = try XCTUnwrap(restoreFixture.model.desktopRow(for: restoreFixture.runtime))
             XCTAssertEqual(restoreRow.spec.text, "这个账号建得较早，暂时装不了")
-            XCTAssertNil(restoreRow.spec.remedy)
+            XCTAssertEqual(restoreRow.spec.note, DesktopAppUX.legacyNote)
+            XCTAssertEqual(restoreRow.spec.remedy, .exportBackup)
         }
     }
 

@@ -61,13 +61,17 @@ struct DesktopAppWorkspace: View {
     @ObservedObject var rt: AccountRuntime
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            let projection = rt.desktopAppProjection
-            if rt.vmState == .running, projection.installed?.hasWindow == true,
-               case .app = projection.focus {
+        let projection = rt.desktopAppProjection
+        let isAppFocused: Bool = {
+            if case .app = projection.focus { return true }
+            return false
+        }()
+        let showingGuestDisplay = rt.vmState == .running && projection.installed?.hasWindow == true && isAppFocused
+        GuestSurfaceOverlay(rt: rt, showsInteractiveChrome: showingGuestDisplay) {
+            if showingGuestDisplay {
                 GuestDisplayRepresentable(rt: rt)
-                if model.imeVisible { IMEBar().padding(.bottom, 70) }
             } else if let row = model.desktopRow(for: rt) {
+                let showsReason = rt.vmState != .stopped || row.spec.open == .disabled
                 VStack(spacing: 14) {
                     if rt.vmState == .stopped {
                         Image(systemName: "power.circle")
@@ -76,10 +80,13 @@ struct DesktopAppWorkspace: View {
                     }
                     Text(rt.vmState == .stopped ? StoppedPage.title : row.name)
                         .font(.cc(.title, weight: .semibold)).foregroundStyle(Palette.ink)
-                    if rt.vmState != .stopped {
-                        Text(row.spec.text).font(.cc(.footnote))
-                            .foregroundStyle(row.spec.red ? Palette.red : Palette.ink2)
-                            .multilineTextAlignment(.center)
+                    if showsReason {
+                        if !(rt.vmState == .stopped && row.spec.text == StoppedPage.title) {
+                            Text(row.spec.text).font(.cc(.footnote))
+                                .foregroundStyle(row.spec.red ? Palette.red : Palette.ink2)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
+                        }
                         if let note = row.spec.note {
                             Text(note).font(.cc(.caption))
                                 .foregroundStyle(Palette.ink2)
@@ -87,7 +94,21 @@ struct DesktopAppWorkspace: View {
                                 .frame(maxWidth: 420)
                         }
                     }
-                    if rt.vmState == .stopped {
+                    if row.spec.open == .disabled, let remedy = row.spec.remedy {
+                        HStack(spacing: 10) {
+                            if let secondary = row.spec.secondaryRemedy {
+                                Button(secondary.title) { model.performDesktopRemedy(secondary, for: rt) }
+                                    .buttonStyle(.cc)
+                            }
+                            if rt.vmState == .stopped {
+                                Button(remedy.title) { model.performDesktopRemedy(remedy, for: rt) }
+                                    .buttonStyle(.ccPrimary)
+                            } else {
+                                Button(remedy.title) { model.performDesktopRemedy(remedy, for: rt) }
+                                    .buttonStyle(.cc)
+                            }
+                        }
+                    } else if rt.vmState == .stopped {
                         DesktopAppOpenButton(name: row.name, spec: row.spec, primary: true, stoppedTitle: "启动并打开") {
                             model.requestDesktopOpen(rt)
                         }
@@ -99,7 +120,6 @@ struct DesktopAppWorkspace: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Palette.canvas)
     }
 }
 

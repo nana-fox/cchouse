@@ -17,7 +17,10 @@ struct PreferencesSheet: View {
         CCSheet("偏好设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
             CCGroupBox { AppearancePreferenceRows() }
             CCGroupBox {
-                if !model.baseNeedsSetup {
+                if model.baseNeedsSetup {
+                    baseSetupRow
+                    CCGroupDivider()
+                } else {
                     claudeRow
                     CCGroupDivider()
                 }
@@ -67,6 +70,16 @@ struct PreferencesSheet: View {
         case .working(let title, let detail, _): return detail.map { "\(title) · \($0)" } ?? title
         case .failed(let msg, _): return msg
         case .idle: return installed.map { "当前版本 \($0)" } ?? "未下载"
+        }
+    }
+
+    @ViewBuilder private var baseSetupRow: some View {
+        CCSettingsRow(title: "运行环境",
+                      subtitle: setup.isWorking ? "正在准备…" : "缺少运行环境，暂无法新建、恢复或重置账号") {
+            Button(setup.isWorking ? "查看进度…" : "准备运行环境…") {
+                model.openBaseSetup()
+            }
+            .buttonStyle(.cc)
         }
     }
 

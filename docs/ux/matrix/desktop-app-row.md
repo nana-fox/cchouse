@@ -36,7 +36,7 @@
 | legacy-upgrade-modified | 账号内系统文件被改过，已跳过自动更新 | 使用浏览器 / 重试 | disabled | hidden | 0 |
 | legacy-upgrade-modified-paths | 账号内系统文件被改过，已跳过自动更新 | 使用浏览器 / 重试 | disabled | hidden | 0 |
 | legacy-upgrade-failed | 自动更新未完成，暂无法安装 | 查看日志 / 重试 | disabled | hidden | 1 |
-| legacy | 这个账号建得较早，暂时装不了 | — | disabled | hidden | 0 |
+| legacy | 这个账号建得较早，暂时装不了 | 导出备份… | disabled | hidden | 0 |
 | keyring | 登录钥匙环不可用 | 重启 | disabled | hidden | 0 |
 | resource-unverified | 应用暂不可用 | 重启 | disabled | hidden | 0 |
 | reconnect | 无法连接到应用 | — | reconnect | hidden | 1 |

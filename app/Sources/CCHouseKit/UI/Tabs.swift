@@ -677,38 +677,32 @@ private struct StoppedPageAction: ViewModifier {
     }
 }
 
-struct BrowserView: View {
+/// Shared overlay for guest display workspaces (`BrowserView` and `DesktopAppWorkspace`):
+/// disconnect scrim, clipboard-paused hint, floating IME bar, and bottom-trailing 中文输入 pill.
+struct GuestSurfaceOverlay<Content: View>: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    var showsInteractiveChrome: Bool
+    @ViewBuilder var content: () -> Content
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            if rt.vmState == .stopped {
-                Image(systemName: "power.circle")
-                    .font(.cc(.hero, weight: .light))
-                    .foregroundStyle(Palette.ink3)
-                    .accessibilityHidden(true)
-                    .stoppedPageAction(rt, model: model, titleColor: Palette.ink)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Palette.canvas)
-            } else if case .app = rt.desktopAppProjection.focus {
-                BootOverlay(text: "正在准备…")
-            } else {
-                GuestDisplayRepresentable(rt: rt)
+            content()
+            if showsInteractiveChrome, model.imeVisible, !rt.showsDisconnect, rt.vmState == .running {
+                IMEBar().padding(.bottom, 70)
             }
-            if model.imeVisible, !rt.showsDisconnect, rt.vmState == .running { IMEBar().padding(.bottom, 70) }
             if rt.showsDisconnect {
                 Text(AccountPhase.pausedDisconnected.label).font(.cc(.title, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(.ultraThinMaterial.opacity(0.6))
-                .background(Palette.displayVeil)
-                .allowsHitTesting(true)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.ultraThinMaterial.opacity(0.6))
+                    .background(Palette.displayVeil)
+                    .allowsHitTesting(true)
             }
         }
         .background(Palette.canvas)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if model.clipboardPaused.contains(rt.id), !rt.showsDisconnect {
+            if showsInteractiveChrome, model.clipboardPaused.contains(rt.id), !rt.showsDisconnect {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.tap")
                     Text("点击页面后可粘贴")
@@ -724,7 +718,8 @@ struct BrowserView: View {
             // The pill sits above the ZStack, so it must go away with the 已暂停联网 scrim (UX-1):
             // nothing on the paused page may stay clickable except the banner's 重试 / 更换.
             // Placed at bottom-trailing (14pt inset) to stay clear of Chromium's top tab bar & window buttons.
-            if BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsDisconnect) {
+            if showsInteractiveChrome,
+               BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsDisconnect) {
                 Button { model.toggleIME() } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "keyboard").font(.cc(.control))
@@ -739,6 +734,29 @@ struct BrowserView: View {
                 .padding(.horizontal, 12).padding(.vertical, 5)
                 .modifier(BrowserControlsPillModifier())
                 .padding(.bottom, 14).padding(.trailing, 14)
+            }
+        }
+    }
+}
+
+struct BrowserView: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    var body: some View {
+        GuestSurfaceOverlay(rt: rt, showsInteractiveChrome: rt.vmState == .running) {
+            if rt.vmState == .stopped {
+                Image(systemName: "power.circle")
+                    .font(.cc(.hero, weight: .light))
+                    .foregroundStyle(Palette.ink3)
+                    .accessibilityHidden(true)
+                    .stoppedPageAction(rt, model: model, titleColor: Palette.ink)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Palette.canvas)
+            } else if case .app = rt.desktopAppProjection.focus {
+                BootOverlay(text: "正在准备…")
+            } else {
+                GuestDisplayRepresentable(rt: rt)
             }
         }
     }
@@ -949,7 +967,7 @@ private struct TerminalDirectoryMenu: View {
                 if !rt.config.sharedFolders.isEmpty {
                     TerminalDirRow(chrome: chrome, label: FolderPolicy.guestDisplay(rt.config.shareRoot), selected: currentPath == rt.config.shareRoot) {
                         open = false
-                        terminal.changeDirectory(rt.config.shareRoot)
+                        model.changeTerminalDirectory(rt.config.shareRoot, in: rt)
                     }
                     // Mac folder name first (aliases like ~/share/----- are hard to tell apart), guest path below.
                     ForEach(model.terminalProjects(in: rt)) { project in
@@ -965,7 +983,7 @@ private struct TerminalDirectoryMenu: View {
                 }
                 TerminalDirRow(chrome: chrome, label: "~", selected: currentPath == "~") {
                     open = false
-                    terminal.changeDirectory("~")
+                    model.changeTerminalDirectory("~", in: rt)
                 }
             }
             .padding(5)

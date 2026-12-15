@@ -74,6 +74,10 @@ final class NodeWizard: ObservableObject {
     private var resolveGen = 0
     private var checkTask: Task<Void, Never>?
     private var checkGeneration = 0
+    /// Injectable resolver for tests; production calls `cch-nethelper resolve-dial-ip`.
+    var resolveDialIP: @Sendable (String) throws -> DialIP.Resolved = { host in
+        try DialIP.resolve(host: host, helper: Helpers.nethelper)
+    }
 
     init(model: AppModel, kind: Kind, prefill: String?, result: ProxyProbe.Result? = nil) {
         self.model = model
@@ -195,6 +199,12 @@ final class NodeWizard: ObservableObject {
         dial.isReady(for: firstHop)
     }
 
+    /// Whether the user can start checking immediately from the edit form (unresolved domains are
+    /// resolved inline during Step 1 instead of silently disabling the 检测 button).
+    var canRunCheck: Bool {
+        phase == .edit && validationError == nil && firstHop != nil && (isReplace || model.canCreateAccount)
+    }
+
     /// Another account already exits via this IP (literal host now, probed IP after checking).
     var duplicateOf: AccountRuntime? {
         let ip = result?.ip ?? (try? NodeURI.parse(exit).get())?.ipv4Host
@@ -236,9 +246,9 @@ final class NodeWizard: ObservableObject {
         resolveGen += 1
         let gen = resolveGen
         dial = .resolving(host: host)
-        let helper = Helpers.nethelper
+        let resolver = resolveDialIP
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let r = Result { try DialIP.resolve(host: host, helper: helper) }
+            let r = Result { try resolver(host) }
             DispatchQueue.main.async {
                 guard let self, self.resolveGen == gen else { return }
                 guard self.firstHopDomain == host else { self.dial = .notNeeded; return }
@@ -253,26 +263,45 @@ final class NodeWizard: ObservableObject {
     func retryDial() { resolveGen += 1; dial = .notNeeded; refreshDial() }
 
     func runCheck() {
-        guard phase == .edit, validationError == nil, dialReady else { return }
+        guard canRunCheck else { return }
+        let unresolvedHost: String? = if let host = firstHopDomain, !dialReady { host } else { nil }
+        if unresolvedHost != nil { resolveGen += 1 }
         phase = .checking
         steps = [.running, .waiting, .waiting]
         result = nil
-        let secret = self.secret
         let runDir = model.store.paths.runDir
+        let resolver = resolveDialIP
         checkGeneration += 1
         let generation = checkGeneration
         checkTask = Task(priority: .userInitiated) { [weak self] in
             defer { if self?.checkGeneration == generation { self?.checkTask = nil } }
+            guard let self else { return }
+            if let host = unresolvedHost {
+                let resolved = await Task.detached(priority: .userInitiated) {
+                    Result { try resolver(host) }
+                }.value
+                guard self.checkGeneration == generation, !Task.isCancelled else { return }
+                switch resolved {
+                case .success(let v):
+                    self.dial = .resolved(host: host, ip: v.ip, source: v.source)
+                case .failure(let error):
+                    self.dial = .failed(host: host, message: "\(error)")
+                    self.steps = NodeCheckReport.states(self.steps, failedAt: .connectivity, label: "找不到服务器")
+                    self.phase = .failed("找不到服务器 \(host)")
+                    return
+                }
+            }
+            let secret = self.secret
             do {
                 let result = try await NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir, onStep: { [weak self] step, state in
                     guard let self, self.checkGeneration == generation else { return }
                     self.steps[step.rawValue] = state
                 })
-                guard let self, self.checkGeneration == generation else { return }
+                guard self.checkGeneration == generation else { return }
                 self.result = result
                 self.phase = .passed
             } catch {
-                guard let self, self.checkGeneration == generation else { return }
+                guard self.checkGeneration == generation else { return }
                 if let failure = error as? NodeProbeRunner.Failure {
                     self.steps = NodeCheckReport.states(self.steps, failedAt: failure.step, label: failure.label)
                 }
@@ -576,7 +605,7 @@ struct NodeSheetPage {
                 wizard.createWithoutNode()
             })
         case .edit:
-            let disabled = wizard.validationError != nil || !wizard.dialReady || (!wizard.isReplace && !model.canCreateAccount)
+            let disabled = !wizard.canRunCheck
             return CCSheetFooter(leading: leading, secondary: cancel,
                                  primary: .init(title: wizard.spec.checkTitle ?? "检测", disabled: disabled) {
                 wizard.runCheck()
@@ -671,9 +700,15 @@ private struct DialIPBox: View {
 
     var body: some View {
         switch dial {
-        // Resolving and pinning the entry IP is silent: it only speaks up when it fails.
-        case .notNeeded, .resolving, .resolved:
+        case .notNeeded, .resolved:
             EmptyView()
+        case .resolving:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在解析服务器地址…")
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.ink3)
+            }
         case .failed(let host, let message):
             HStack(alignment: .top, spacing: 8) {
                 Text("找不到服务器 \(host)")

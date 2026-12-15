@@ -312,8 +312,10 @@
     "id" : "legacy",
     "spec" : {
       "exit" : "hidden",
+      "note" : "可先导出备份，再恢复到新账号以使用桌面应用。",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "导出备份…",
       "text" : "这个账号建得较早，暂时装不了"
     }
   },

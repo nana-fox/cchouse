@@ -194,7 +194,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         }
         switch status {
         case DesktopAppUX.legacy:
-            return row(status, .disabled, false, nil, nil, nil, nil)
+            return row(status, .disabled, false, nil, DesktopAppUX.legacyNote, .exportBackup, nil)
         case DesktopAppUX.baseUpdating:
             return row(status, .disabled, false, nil, nil, f.stopped ? nil : .shutdown, nil)
         case DesktopAppUX.autoUpgradeStopped:
@@ -217,6 +217,9 @@ enum DesktopAppUX {
     static let name = "Claude Desktop"
     static let binding = "需绑定独立网络"
     static let legacy = "这个账号建得较早，暂时装不了"
+    static let legacyNote = "可先导出备份，再恢复到新账号以使用桌面应用。"
+    static let createAccountFirst = "新建账号后可安装"
+    static let legacyAccountsOnly = "现有账号建得较早，新建或恢复账号后可安装"
     static let baseUpdating = "运行环境更新中，关闭所有账号后自动完成"
     static let baseUpdateFailed = "运行环境更新失败，请重试"
     static let baseUpdateInsufficientSpacePrefix = "Mac 空间不足，运行环境更新已暂停"
