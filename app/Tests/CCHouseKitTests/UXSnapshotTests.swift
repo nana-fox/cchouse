@@ -922,16 +922,16 @@ final class UXSnapshotTests: XCTestCase {
 
     private func compareMountedSteps(_ name: String, host: NSView, baseline: NSBitmapImageRep) throws {
         let expected = try rgba(baseline)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while true {
             // SwiftUI can start a row transition on the first update after a slow layout.
             // Advance both the run loop and layout until the exact final frame is visible.
-            settle(host)
-            let png = try XCTUnwrap(try renderBitmap(host).representation(using: .png, properties: [:]))
-            let rendered = try XCTUnwrap(NSBitmapImageRep(data: png))
+            settle(host, seconds: 0.1)
+            let rendered = try renderBitmap(host)
             if baseline.pixelsWide == rendered.pixelsWide, baseline.pixelsHigh == rendered.pixelsHigh,
                try rgba(rendered) == expected { return }
             if ContinuousClock.now >= deadline {
+                let png = try XCTUnwrap(rendered.representation(using: .png, properties: [:]))
                 try compareShot(name, baseline: baseline, renderedPNG: png)
                 return
             }
