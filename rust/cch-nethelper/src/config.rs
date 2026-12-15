@@ -230,14 +230,14 @@ fn outbound(
     chained: bool,
     first_hop_interface: &impl Fn(IpAddr) -> Result<Option<String>>,
 ) -> Result<Value> {
-    let address = match (node.address.parse::<IpAddr>(), node.dial_ip) {
-        (Ok(ip), None) if valid_ip(ip) => ip.to_string(),
-        (Ok(ip), Some(bootstrap)) if ip == bootstrap && valid_ip(ip) => ip.to_string(),
+    let (address, pinned_domain) = match (node.address.parse::<IpAddr>(), node.dial_ip) {
+        (Ok(ip), None) if valid_ip(ip) => (ip.to_string(), None),
+        (Ok(ip), Some(bootstrap)) if ip == bootstrap && valid_ip(ip) => (ip.to_string(), None),
         (Err(_), Some(bootstrap)) if valid_dns_name(&node.address) && valid_ip(bootstrap) => {
-            bootstrap.to_string()
+            (bootstrap.to_string(), Some(node.address.as_str()))
         }
         // A named exit is passed to the front outbound and resolved there.
-        (Err(_), None) if chained && valid_dns_name(&node.address) => node.address.clone(),
+        (Err(_), None) if chained && valid_dns_name(&node.address) => (node.address.clone(), None),
         _ => {
             return Err(Error::Config(
                 "invalid node endpoint or missing first-hop dial_ip",
@@ -247,7 +247,7 @@ fn outbound(
     if node.port == 0 {
         return Err(Error::Config("invalid node endpoint"));
     }
-    let mut stream = transport_settings(node.transport)?;
+    let mut stream = transport_settings(node.transport, pinned_domain)?;
     let mut settings = json!({"address": address, "port": node.port});
     let protocol = match node.protocol {
         Protocol::Socks5 { auth } => {
@@ -354,21 +354,21 @@ fn supports_interface_binding(protocol: &str) -> bool {
     )
 }
 
-fn transport_settings(transport: Transport) -> Result<Value> {
+fn transport_settings(transport: Transport, default_host: Option<&str>) -> Result<Value> {
     let settings = match transport {
         Transport::Raw => json!({"network": "raw"}),
         Transport::Websocket { path, host } => {
-            json!({"network": "ws", "wsSettings": web_settings(path, host)?})
+            json!({"network": "ws", "wsSettings": web_settings(path, host, default_host)?})
         }
         Transport::Grpc { service_name } => {
             validate_secret(&service_name)?;
             json!({"network": "grpc", "grpcSettings": {"serviceName": service_name}})
         }
         Transport::HttpUpgrade { path, host } => {
-            json!({"network": "httpupgrade", "httpupgradeSettings": web_settings(path, host)?})
+            json!({"network": "httpupgrade", "httpupgradeSettings": web_settings(path, host, default_host)?})
         }
         Transport::Xhttp { path, host, mode } => {
-            let mut settings = web_settings(path, host)?;
+            let mut settings = web_settings(path, host, default_host)?;
             let mode = mode.as_deref().unwrap_or("auto");
             if !matches!(mode, "auto" | "packet-up" | "stream-up" | "stream-one") {
                 return Err(Error::Config("invalid XHTTP mode"));
@@ -380,13 +380,13 @@ fn transport_settings(transport: Transport) -> Result<Value> {
     Ok(settings)
 }
 
-fn web_settings(path: String, host: Option<String>) -> Result<Value> {
+fn web_settings(path: String, host: Option<String>, default_host: Option<&str>) -> Result<Value> {
     if !path.starts_with('/') || path.len() > 2048 || path.chars().any(char::is_control) {
         return Err(Error::Config("invalid transport path"));
     }
     let mut settings = json!({"path": path});
-    if let Some(host) = host {
-        if !valid_dns_name(&host) {
+    if let Some(host) = host.as_deref().or(default_host) {
+        if !valid_dns_name(host) {
             return Err(Error::Config("invalid transport host"));
         }
         settings["host"] = json!(host);
@@ -862,5 +862,124 @@ mod tests {
             .unwrap()
             .remove("sockopt");
         assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn pinned_domain_defaults_web_transport_host_without_overwriting_explicit_host() {
+        for (transport_type, settings_key) in [
+            ("ws", "wsSettings"),
+            ("httpupgrade", "httpupgradeSettings"),
+            ("xhttp", "xhttpSettings"),
+        ] {
+            for security in [json!({"type": "none"}), json!({"type": "tls"})] {
+                let mut req = request();
+                req["exit"] = json!({
+                    "address": "ws.example.invalid",
+                    "port": 443,
+                    "dial_ip": "198.51.100.10",
+                    "protocol": "vless",
+                    "id": "11111111-2222-3333-4444-555555555555",
+                    "transport": {"type": transport_type, "path": "/ray"},
+                    "security": security,
+                });
+                let rendered =
+                    render_with_first_hop(serde_json::from_value(req.clone()).unwrap(), |_| {
+                        Ok(None)
+                    })
+                    .expect("pinned domain web transport renders cleanly");
+                assert_eq!(
+                    rendered["outbounds"][1]["settings"]["address"],
+                    "198.51.100.10"
+                );
+                assert_eq!(
+                    rendered["outbounds"][1]["streamSettings"][settings_key]["host"],
+                    "ws.example.invalid",
+                    "{transport_type} without explicit host must default to node.address"
+                );
+
+                // Explicit host must never be overwritten by node.address.
+                req["exit"]["transport"]["host"] = json!("cdn.example.invalid");
+                let explicit =
+                    render_with_first_hop(serde_json::from_value(req).unwrap(), |_| Ok(None))
+                        .unwrap();
+                assert_eq!(
+                    explicit["outbounds"][1]["streamSettings"][settings_key]["host"],
+                    "cdn.example.invalid"
+                );
+            }
+        }
+
+        // IP-based nodes (with or without matching dial_ip) must not inject an IP as Host.
+        for dial_ip in [Value::Null, json!("198.51.100.10")] {
+            let mut req = request();
+            req["exit"] = json!({
+                "address": "198.51.100.10",
+                "port": 80,
+                "protocol": "vless",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "transport": {"type": "ws", "path": "/ray"},
+                "security": {"type": "none"},
+            });
+            if !dial_ip.is_null() {
+                req["exit"]["dial_ip"] = dial_ip;
+            }
+            let rendered =
+                render_with_first_hop(serde_json::from_value(req).unwrap(), |_| Ok(None)).unwrap();
+            assert!(
+                rendered["outbounds"][1]["streamSettings"]["wsSettings"]
+                    .get("host")
+                    .is_none()
+            );
+        }
+
+        // Chained domain exit without dial_ip already keeps domain in settings.address.
+        let mut chained = request();
+        chained["front"] = node();
+        chained["exit"] = json!({
+            "address": "ws.example.invalid",
+            "port": 80,
+            "protocol": "vless",
+            "id": "11111111-2222-3333-4444-555555555555",
+            "transport": {"type": "ws", "path": "/ray"},
+            "security": {"type": "none"},
+        });
+        let rendered =
+            render_with_first_hop(serde_json::from_value(chained).unwrap(), |_| Ok(None)).unwrap();
+        assert_eq!(
+            rendered["outbounds"][1]["settings"]["address"],
+            "ws.example.invalid"
+        );
+        assert!(
+            rendered["outbounds"][1]["streamSettings"]["wsSettings"]
+                .get("host")
+                .is_none()
+        );
+
+        // End-to-end URI -> Xray JSON verification for non-TLS WS with dial_ip.
+        let uri_node = crate::parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@ws.example.invalid:80?type=ws&path=/ray&dial_ip=198.51.100.10",
+        )
+        .unwrap();
+        let rendered = render_with_first_hop(
+            RenderRequest {
+                listen_port: 10808,
+                exit: uri_node,
+                front: None,
+                local_auth: Some(Auth {
+                    username: "fixture-user".into(),
+                    password: "fixture-password".into(),
+                }),
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(
+            rendered["outbounds"][1]["settings"]["address"],
+            "198.51.100.10"
+        );
+        assert_eq!(
+            rendered["outbounds"][1]["streamSettings"]["wsSettings"]["host"],
+            "ws.example.invalid"
+        );
     }
 }

@@ -3,6 +3,7 @@ use std::{future::pending, io, sync::Arc, time::Duration};
 use parking_lot::Mutex;
 use smoltcp::wire::Icmpv4DstUnreachable;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::{Notify, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until, timeout},
@@ -418,11 +419,20 @@ impl Gateway {
         let task = self.tasks.spawn(async move {
             let mut guest = SmolTcpStream::new(Arc::clone(&link), flow, Arc::clone(&notify));
             if dns {
-                let _ = upstream
+                if upstream
                     .dns
                     .tcp(&upstream.proxy, &mut guest, &upstream.activity)
-                    .await;
-                guest.abort();
+                    .await
+                    .is_ok()
+                {
+                    let _ = guest.shutdown().await;
+                    // Allow an idle keep-alive guest to reply with FIN so `core.finished`
+                    // does not abort a `FinWait1`/`FinWait2` socket. Half-closing guests
+                    // (already in `LastAck`) return `Ok(0)` immediately.
+                    let _ = timeout(Duration::from_secs(1), guest.read(&mut [0u8; 1])).await;
+                } else {
+                    guest.abort();
+                }
             } else {
                 let dial_started = Instant::now();
                 let mut dialing = upstream.activity.track();
@@ -437,6 +447,7 @@ impl Gateway {
                 };
                 let mut socket = Stream::new(socket, &upstream.activity);
                 if !link.lock().activate(flow) {
+                    socks5::clear_linger(socket.inner());
                     return Some(flow);
                 }
                 notify.notify_one();
@@ -446,6 +457,9 @@ impl Gateway {
                 {
                     guest.abort();
                 }
+                // Ordinary teardown restores FIN semantics; revocation aborts this task
+                // while suspended and drops `socket` with SO_LINGER(0) intact.
+                socks5::clear_linger(socket.inner());
             }
             Some(flow)
         });

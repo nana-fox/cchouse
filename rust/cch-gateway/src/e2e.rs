@@ -42,6 +42,7 @@ const SECOND: Duration = Duration::from_secs(1);
 const BUSINESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38471);
 const PENDING: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38472);
 const CLOSE_AFTER_REQUEST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38473);
+const CLEAN_CLOSE_TAIL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38474);
 const DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
 const BACKUP_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
 const THIRD_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53);
@@ -66,6 +67,11 @@ enum ProxyEvent {
     BlackholedProbeClosed(Instant),
     // EOF or RST as seen by a live proxy peer, independent of the guest reset.
     Closed(SocketAddrV4),
+    PeerClose {
+        dst: SocketAddrV4,
+        tail: Vec<u8>,
+        reset: bool,
+    },
 }
 
 struct Proxy {
@@ -85,6 +91,7 @@ struct Health {
     handshake_delay_ms: AtomicU64,
     alternate_delay_ms: AtomicU64,
     record_dials: AtomicBool,
+    record_peer_close: AtomicBool,
     blackhole: AtomicBool,
     skip_next: AtomicBool,
     skip_probes: AtomicUsize,
@@ -105,6 +112,7 @@ impl Default for Health {
             handshake_delay_ms: AtomicU64::new(0),
             alternate_delay_ms: AtomicU64::new(0),
             record_dials: AtomicBool::new(false),
+            record_peer_close: AtomicBool::new(false),
             blackhole: AtomicBool::new(false),
             skip_next: AtomicBool::new(false),
             skip_probes: AtomicUsize::new(0),
@@ -208,7 +216,7 @@ async fn serve(
     }
     let target = TEST_TARGETS.iter().position(|candidate| *candidate == dst);
     assert!(
-        target.is_some() || matches!(dst, BUSINESS | CLOSE_AFTER_REQUEST),
+        target.is_some() || matches!(dst, BUSINESS | CLOSE_AFTER_REQUEST | CLEAN_CLOSE_TAIL),
         "unexpected proxy destination {dst}"
     );
     if let Some(target) = target {
@@ -248,14 +256,49 @@ async fn serve(
         let mut guest_dns = false;
         let result = respond_dns(&mut socket, &events, &health, &mut guest_dns, target).await;
         if guest_dns {
+            if health.record_peer_close.load(Ordering::SeqCst) {
+                let reset =
+                    matches!(result, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset);
+                let _ = events.send(ProxyEvent::PeerClose {
+                    dst,
+                    tail: Vec::new(),
+                    reset,
+                });
+            }
             let _ = events.send(ProxyEvent::Closed(dst));
         }
         result
     } else if dst == CLOSE_AFTER_REQUEST {
         socket.read_u8().await?;
         socket.shutdown().await
+    } else if dst == CLEAN_CLOSE_TAIL {
+        socket.read_u8().await?;
+        socket.write_all(b"ok").await?;
+        socket.shutdown().await?;
+        // Give the gateway time to complete copy_bidirectional and drop its TcpStream
+        // before we drain the remaining buffered bytes and EOF/RST.
+        sleep(Duration::from_millis(50)).await;
+        let mut tail = Vec::new();
+        let read_result = socket.read_to_end(&mut tail).await;
+        if health.record_peer_close.load(Ordering::SeqCst) {
+            let reset = matches!(
+                read_result,
+                Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset
+            );
+            let _ = events.send(ProxyEvent::PeerClose { dst, tail, reset });
+        }
+        read_result.map(|_| ())
     } else {
-        echo(&mut socket, &events, &health).await
+        let result = echo(&mut socket, &events, &health).await;
+        if health.record_peer_close.load(Ordering::SeqCst) {
+            let reset = matches!(result, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset);
+            let _ = events.send(ProxyEvent::PeerClose {
+                dst,
+                tail: Vec::new(),
+                reset,
+            });
+        }
+        result
     };
     if target.is_none() {
         let _ = events.send(ProxyEvent::Closed(dst));
@@ -2727,6 +2770,213 @@ async fn post_idle_cold_path_respects_stall_window_without_immediate_dial() {
             "post-idle fast business reply must not trigger immediate cold dial: {event:?}"
         );
     }
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn clean_close_sends_fin_while_revocation_sends_rst() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.record_peer_close.store(true, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    // Part 1a: Ordinary bidirectional FIN/FIN close delivers buffered tail bytes and EOF (FIN).
+    let mut clean = h.tcp(43150, CLEAN_CLOSE_TAIL).await;
+    clean.write(&h, b"q").await;
+    let mut reply: Vec<u8> = Vec::new();
+    let mut saw_fin = false;
+    timeout(SECOND, async {
+        while !saw_fin || reply.len() < 2 {
+            let expected = clean.ack;
+            let (payload, fin) = h
+                .until(|frame| {
+                    let t = get_tcp(frame, clean.local_port)?;
+                    assert!(!t.rst(), "clean upstream half-close must not RST guest");
+                    if t.seq_number().0 == expected && (!t.payload().is_empty() || t.fin()) {
+                        Some((t.payload().to_vec(), t.fin()))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+            reply.extend(&payload);
+            clean.ack = clean
+                .ack
+                .wrapping_add((payload.len() + usize::from(fin)).try_into().unwrap());
+            clean.send(&h, &[]).await;
+            if fin {
+                saw_fin = true;
+            }
+        }
+    })
+    .await
+    .expect("upstream reply and FIN");
+    assert_eq!(reply, b"ok");
+    let tail = b"final-tail-bytes";
+    clean.write(&h, tail).await;
+    h.send(&tcp_segment(
+        guest(clean.local_port),
+        clean.remote,
+        TcpControl::Fin,
+        clean.seq,
+        Some(clean.ack),
+        &[],
+    ))
+    .await;
+    let close_event = timeout(SECOND, async {
+        while let Some(event) = proxy.events.recv().await {
+            if matches!(event, ProxyEvent::PeerClose { dst, .. } if dst == CLEAN_CLOSE_TAIL) {
+                return event;
+            }
+        }
+        panic!("proxy event channel closed");
+    })
+    .await
+    .expect("clean close peer event");
+    assert_eq!(
+        close_event,
+        ProxyEvent::PeerClose {
+            dst: CLEAN_CLOSE_TAIL,
+            tail: tail.to_vec(),
+            reset: false,
+        },
+        "ordinary TCP teardown must deliver tail bytes and FIN, not RST"
+    );
+
+    // Part 1b: Ordinary flow teardown while the upstream proxy socket is still ESTABLISHED
+    // (e.g. guest resets a single flow without gateway revocation) must clear SO_LINGER(0)
+    // and send FIN to the local proxy instead of RST (`connection reset by peer`).
+    let single = active(&h, 43153).await;
+    while proxy.events.try_recv().is_ok() {}
+    h.send(&tcp_segment(
+        guest(single.local_port),
+        single.remote,
+        TcpControl::Rst,
+        single.seq,
+        Some(single.ack),
+        &[],
+    ))
+    .await;
+    let single_close = timeout(SECOND, async {
+        while let Some(event) = proxy.events.recv().await {
+            if matches!(event, ProxyEvent::PeerClose { dst, .. } if dst == BUSINESS) {
+                return event;
+            }
+        }
+        panic!("proxy event channel closed");
+    })
+    .await
+    .expect("ordinary flow close peer event");
+    assert_eq!(
+        single_close,
+        ProxyEvent::PeerClose {
+            dst: BUSINESS,
+            tail: Vec::new(),
+            reset: false,
+        },
+        "ordinary non-revoked flow close must send FIN (EOF) to local proxy, not RST"
+    );
+
+    // Part 2: Revocation must keep SO_LINGER(0) and send instant RST to both
+    // active TCP flows and idle pooled DNS sockets.
+    let business = active(&h, 43151).await;
+    let mut q = QUERY.to_vec();
+    q[..2].copy_from_slice(&[0x44, 0x01]);
+    udp_dns_round_trip(&h, 43152, &q).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::GuestDnsOpened))
+        .await;
+    while proxy.events.try_recv().is_ok() {}
+
+    h.command(Change::Pause).await;
+    resets(&h, &[&business], None).await;
+    let mut saw_business_rst = false;
+    let mut saw_dns_rst = false;
+    timeout(SECOND, async {
+        while !(saw_business_rst && saw_dns_rst) {
+            let Some(event) = proxy.events.recv().await else {
+                panic!("proxy event channel closed");
+            };
+            if let ProxyEvent::PeerClose { dst, reset, .. } = event {
+                if dst == BUSINESS {
+                    assert!(reset, "revocation must RST active TCP upstream");
+                    saw_business_rst = true;
+                } else if dst == DNS {
+                    assert!(reset, "revocation must RST pooled DNS upstream");
+                    saw_dns_rst = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("revocation RSTs on both business TCP and pooled DNS");
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn half_closing_tcp_dns_client_receives_full_reply_without_rst() {
+    let proxy = Proxy::start().await;
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let mut tcp_dns = h.tcp(43160, GUEST_DNS).await;
+    let wire = dns_wire(QUERY);
+    // Send TCP DNS query and immediately half-close (FIN) before reading the reply,
+    // matching `dig +tcp` / one-shot stub resolvers.
+    h.send(&tcp_segment(
+        guest(tcp_dns.local_port),
+        tcp_dns.remote,
+        TcpControl::Fin,
+        tcp_dns.seq,
+        Some(tcp_dns.ack),
+        &wire,
+    ))
+    .await;
+    tcp_dns.seq = tcp_dns
+        .seq
+        .wrapping_add((wire.len() + 1).try_into().unwrap());
+
+    let mut received = Vec::new();
+    let mut saw_fin = false;
+    timeout(SECOND, async {
+        while !saw_fin {
+            let expected = tcp_dns.ack;
+            let (payload, fin) = h
+                .until(|frame| {
+                    let t = get_tcp(frame, tcp_dns.local_port)?;
+                    assert!(!t.rst(), "half-closing TCP DNS client must not receive RST");
+                    if t.seq_number().0 == expected && (!t.payload().is_empty() || t.fin()) {
+                        Some((t.payload().to_vec(), t.fin()))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+            received.extend(&payload);
+            tcp_dns.ack = tcp_dns
+                .ack
+                .wrapping_add((payload.len() + usize::from(fin)).try_into().unwrap());
+            tcp_dns.send(&h, &[]).await;
+            if fin {
+                saw_fin = true;
+            }
+        }
+    })
+    .await
+    .expect("complete TCP DNS reply and FIN");
+
+    assert!(received.len() >= 2, "missing TCP DNS length prefix");
+    let reply_len = usize::from(u16::from_be_bytes([received[0], received[1]]));
+    assert_eq!(received.len(), reply_len + 2);
+    let reply = Message::from_vec(&received[2..]).expect("valid DNS reply");
+    assert_eq!(reply.metadata.message_type, MessageType::Response);
+    assert_eq!(reply.metadata.id, u16::from_be_bytes([QUERY[0], QUERY[1]]));
 
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
