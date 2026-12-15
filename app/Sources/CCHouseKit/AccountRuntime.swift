@@ -365,6 +365,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var bootedResources: VMResourcePlan?
     var hostMemoryPressure: () -> HostMemoryPressureLevel = { HostMemoryPressureMonitor.shared.currentLevel }
     var vmResourceLimits: () -> VMResourcePlan.FrameworkLimits = { .current }
+    var hostTimeZoneIdentifier: () -> String = { TimeZone.autoupdatingCurrent.identifier }
+    private(set) var lastSyncedGuestTimeZone: String?
+    private var geoSyncGeneration: UInt64 = 0
     #if DEBUG
     var onStartVMForTesting: ((VMResourcePlan, VMBootPurpose, ((Result<Void, Error>) -> Void)?) -> Bool)?
     var onStopForTesting: ((@escaping () -> Void) -> Void)?
@@ -665,6 +668,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.pingEpoch = UUID()
+            self.lastSyncedGuestTimeZone = nil
+            self.geoSyncGeneration &+= 1
             self.plugins.disconnected()
             self.desktopApps.disconnected()
             if self.operation?.kind == .exportBackup, self.activeBootNetworkOverride == nil {
@@ -681,6 +686,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             self.claudeRetry = 0
             self.shareFence.awaitingPing()
             self.syncGuestClock()
+            self.syncGuestGeo(force: true)
             self.sendDisplayScale()
             self.sendColorScheme()
             self.refreshClaudeStatus()
@@ -1732,6 +1738,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         shareFence.stopped()
         lastShareMountError = nil
         lastGuestdBootID = nil
+        lastSyncedGuestTimeZone = nil
+        geoSyncGeneration &+= 1
         pingEpoch = UUID()
         cancelWakeClockSync()
         cancelWakeRecheck()
@@ -1953,6 +1961,66 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func sendColorScheme() {
         guard guest.isConnected else { return }
         guest.send(.colorScheme(colorScheme))
+    }
+
+    // MARK: timezone sync (#453)
+
+    /// Effective network mode for timezone policy: any fixed-node account (configured or booted)
+    /// must never fall back to or observe the macOS host timezone.
+    private var geoTimeZoneMode: NetworkMode {
+        (config.network == .fixedNode || bootedMode == .fixedNode) ? .fixedNode : (bootedMode ?? config.network)
+    }
+
+    /// Resolves the IANA timezone for this guest while enforcing the anti-host-leak invariant.
+    func resolvedGuestTimeZone() -> String {
+        GeoTimeZone.resolve(
+            mode: geoTimeZoneMode,
+            liveProbeTimezone: liveProbe?.timezone,
+            persistedProbeTimezone: config.lastProbe?.timezone,
+            hostTimezone: self.hostTimeZoneIdentifier()
+        )
+    }
+
+    /// Best effort: an older guestd answers `ok: false` for the unknown op, which changes nothing here.
+    /// `lastSyncedGuestTimeZone` is recorded only after guestd confirms `ok: true` for the current
+    /// request generation. In `fixed_node` mode, a guest rejection of a non-`Etc/UTC` timezone
+    /// immediately falls back to `Etc/UTC` so a prior host timezone can never linger on the guest.
+    func syncGuestGeo(force: Bool = false) {
+        guard vmState == .running || vmState == .starting, guest.isConnected else { return }
+        let timezone = resolvedGuestTimeZone()
+        if !force, lastSyncedGuestTimeZone == timezone { return }
+        if force { lastSyncedGuestTimeZone = nil }
+        geoSyncGeneration &+= 1
+        let generation = geoSyncGeneration
+        sendGuestGeo(timezone,
+                     generation: generation,
+                     allowFallback: geoTimeZoneMode == .fixedNode && timezone != GeoTimeZone.fallback)
+    }
+
+    private func sendGuestGeo(_ timezone: String, generation: UInt64, allowFallback: Bool) {
+        guest.send(.syncGeo(timezone: timezone)) { [weak self] result in
+            guard let self, self.geoSyncGeneration == generation,
+                  self.vmState == .running || self.vmState == .starting,
+                  self.guest.isConnected else { return }
+            switch result {
+            case .success:
+                self.lastSyncedGuestTimeZone = timezone
+            case .failure(let error):
+                if allowFallback,
+                   self.geoTimeZoneMode == .fixedNode,
+                   timezone != GeoTimeZone.fallback,
+                   !(error is CancellationError) {
+                    self.sendGuestGeo(GeoTimeZone.fallback, generation: generation, allowFallback: false)
+                }
+            }
+        }
+    }
+
+    /// Forwarded by AppModel on `NSSystemTimeZoneDidChange`.
+    /// Only `host_direct` and `offline` VMs follow the host timezone; `fixed_node` is strictly ignored.
+    func handleHostTimeZoneChanged() {
+        guard geoTimeZoneMode != .fixedNode else { return }
+        syncGuestGeo()
     }
 
     // MARK: host network changes
@@ -2507,6 +2575,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         try persistNodeBinding(secret: secret, node: node, probe: probe, owner: permit)
         guard vmState == .running || vmState == .starting else { return }
         if bootedMode == .offline { bootedMode = .fixedNode }
+        syncGuestGeo()
         guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return }
         netGate.open()
         resetReconnectBackoff()
@@ -2548,7 +2617,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         var updated = config
         updated.network = .fixedNode
         updated.proxy = AccountStore.proxyBlock(id: id, node: node, secret: secret)
-        updated.lastProbe = probe.map { .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
+        updated.lastProbe = probe.map {
+            .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date(),
+                  timezone: $0.timezone)
+        }
         let committed: AccountConfig
         do {
             committed = try store.bindFixedNode(updated, secret: secret, owner: owner)
@@ -2563,6 +2635,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             store.cleanupStaleNATMarker(id)
         }
         bindingRetry = nil
+        liveProbe = nil
         config = committed
     }
 
@@ -2573,15 +2646,27 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func recordProbe(_ p: ProxyProbe.Result) {
         guard !admissionClosed else { return }
-        let next = AccountConfig.Probe(ip: p.ip, location: p.location, isp: p.isp, latencyMs: p.latencyMs, checkedAt: Date())
+        let persistedForSameIP = config.lastProbe?.ip == p.ip ? config.lastProbe?.timezone : nil
+        let effectiveTimezone = GeoTimeZone.validated(p.timezone) ?? persistedForSameIP
+        let next = AccountConfig.Probe(
+            ip: p.ip,
+            location: p.location,
+            isp: p.isp,
+            latencyMs: p.latencyMs,
+            checkedAt: Date(),
+            timezone: effectiveTimezone
+        )
         liveProbe = next
         let metadataChanged = config.lastProbe?.ip != next.ip
             || config.lastProbe?.location != next.location
             || config.lastProbe?.isp != next.isp
-        guard metadataChanged else { return }
-        var updated = config
-        updated.lastProbe = next
-        if let saved = try? store.save(updated, owner: operation) { config = saved }
+            || config.lastProbe?.timezone != next.timezone
+        if metadataChanged {
+            var updated = config
+            updated.lastProbe = next
+            if let saved = try? store.save(updated, owner: operation) { config = saved }
+        }
+        syncGuestGeo()
     }
 
     /// 检测 button and periodic exit-IP check: probe through the live upstream.

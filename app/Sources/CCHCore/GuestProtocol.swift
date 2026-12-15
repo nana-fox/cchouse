@@ -132,6 +132,9 @@ public enum GuestProtocol {
         /// Sets the guest wall clock to the host's (after connect and host wake). An older guestd
         /// ignores unknown ops, so this is always safe to send.
         case syncTime(unixSecs: Int)
+        /// #453: updates guest `/etc/localtime` and `/etc/timezone` to a validated IANA timezone
+        /// (exit timezone for `fixed_node`, host timezone for `host_direct`/`offline`).
+        case syncGeo(timezone: String)
         /// v0.1.1: the Mac display's backing scale (1 = standard, 2 = Retina) for Xft.dpi / Chromium.
         /// Sent after connect and whenever the window moves to a screen with another scale; an older
         /// guestd ignores unknown ops.
@@ -170,6 +173,7 @@ public enum GuestProtocol {
             case .claudeStatus: return "claude_status"
             case .scroll: return "scroll"
             case .syncTime: return "sync_time"
+            case .syncGeo: return "sync_geo"
             case .displayScale: return "display_scale"
             case .colorScheme: return "color_scheme"
             case .imePreedit: return "ime_preedit"
@@ -191,6 +195,7 @@ public enum GuestProtocol {
             case .scroll(let dx, let dy) where abs(dx) > Request.scrollMax || abs(dy) > Request.scrollMax || (dx == 0 && dy == 0):
                 return "滚动量无效"
             case .syncTime(let t) where t <= 0: return "时间无效"
+            case .syncGeo(let tz) where !GeoTimeZone.isValidIANA(tz): return "时区格式无效"
             case .displayScale(let s) where s != 1 && s != 2: return "缩放比例只能是 1 或 2"
             case .imePreedit(let t, let b, let e, let g):
                 if g == 0 { return "输入焦点无效" }
@@ -265,6 +270,7 @@ public enum GuestProtocol {
             case .openURL(let u): obj["url"] = u
             case .scroll(let dx, let dy): obj["dx"] = dx; obj["dy"] = dy
             case .syncTime(let t): obj["unix_secs"] = t
+            case .syncGeo(let tz): obj["timezone"] = tz
             case .displayScale(let s): obj["scale"] = s
             case .colorScheme(let scheme): obj["scheme"] = scheme.rawValue
             case .imePreedit(let t, let b, let e, let g):

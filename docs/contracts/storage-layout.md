@@ -135,7 +135,8 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
     "location": "Los Angeles, US",
     "isp": "AT&T Residential",
     "latency_ms": 148,
-    "checked_at": "2026-12-01T18:00:00Z"
+    "checked_at": "2026-12-01T18:00:00Z",
+    "timezone": "America/Los_Angeles"
   },
   "shared_folders": [
     {
@@ -153,6 +154,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
   "created_at": "2026-12-01T18:00:00Z"
 }
 ```
+- **出口时区字段兼容**：`last_probe.timezone` 为可选的 IANA 时区标识（经白名单校验，如 `"America/Los_Angeles"`、`"Asia/Tokyo"`）；旧版配置不含该字段或含非法值时均正常解码为缺省，旧版 App 亦忽略该新增字段，不升级 `layout-version`。
 - **资源基线与兼容**：`cpus` 与 `memory_mib` 保留为兼容字段（新账号默认写入 `2` / `3072`）。实际开机资源在每次启动前按用途计算（普通用途 2 核 / 3072 MiB，桌面应用用途 4 核 / 6144 MiB，不回写 `config.json`），若旧账号配置高于目标值则按 `max` 保留不降配。`state.json` 不再读写旧 `default_tier` 字段，读取旧文件时自动忽略。
 - **目录身份防替换（TOCTOU）**：每个共享目录在授权与保存时必须记录规范化后的 `host_dev` 与 `host_ino`（选敏感目录且用户显式确认时写入 `sensitive_ack: true`）；开机与热挂载前必须重新校验目录身份与敏感路径，不匹配即拒绝挂载并要求重新授权。
 - **Mac 同路径**：`same_path` 缺省为 `false`。启用时只接受互不重叠的个人目录子文件夹及外置卷路径。宿主每次提交共享代次后重新确认同路径绑定，严格工作目录只使用已确认的绑定。见 [guest-vsock §2.3](guest-vsock.md#23-同路径挂载与图片剪贴板)。

@@ -349,7 +349,10 @@ final class NodeWizard: ObservableObject {
             }
         case .new:
             guard let id = accountID, nameError == nil, model.canCreateAccount else { return }
-            let probe = result.map { AccountConfig.Probe(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
+            let probe = result.map {
+                AccountConfig.Probe(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs,
+                                    checkedAt: Date(), timezone: $0.timezone)
+            }
             create(id: id, network: .fixedNode, node: node, secret: secret, probe: probe)
         }
     }

@@ -59,6 +59,7 @@ pub enum Operation {
     SyncTime {
         unix_secs: NonZeroU64,
     },
+    SyncGeo(SyncGeo),
     DropCaches,
     ClaudeStatus,
     ImePreedit {
@@ -116,6 +117,59 @@ impl ColorScheme {
             ColorScheme::Light => "light",
             ColorScheme::Dark => "dark",
         }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SyncGeo {
+    pub timezone: String,
+}
+
+const MAX_IANA_TIMEZONE_LEN: usize = 64;
+const MAX_IANA_SEGMENT_LEN: usize = 32;
+const MAX_IANA_SEGMENTS: usize = 3;
+
+/// Strict IANA timezone allowlist matching host and nethelper validation:
+/// `^[A-Z][A-Za-z0-9_+-]{0,31}(/[A-Za-z][A-Za-z0-9_+-]{0,31}){0,2}$`, 1..=64 ASCII bytes.
+pub fn is_valid_iana_timezone(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_IANA_TIMEZONE_LEN || !value.is_ascii() {
+        return false;
+    }
+    let mut segments = 0usize;
+    for (idx, segment) in value.split('/').enumerate() {
+        segments += 1;
+        if segments > MAX_IANA_SEGMENTS
+            || segment.is_empty()
+            || segment.len() > MAX_IANA_SEGMENT_LEN
+        {
+            return false;
+        }
+        let bytes = segment.as_bytes();
+        let valid_first = if idx == 0 {
+            bytes[0].is_ascii_uppercase()
+        } else {
+            bytes[0].is_ascii_alphabetic()
+        };
+        if !valid_first {
+            return false;
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        {
+            return false;
+        }
+    }
+    segments >= 1
+}
+
+impl SyncGeo {
+    pub fn validate(&self) -> io::Result<()> {
+        if !is_valid_iana_timezone(&self.timezone) {
+            return Err(invalid("invalid IANA timezone"));
+        }
+        Ok(())
     }
 }
 
@@ -252,6 +306,7 @@ impl Operation {
             Operation::ShareFenceCommit {
                 expected_shares, ..
             } => validate_expected_shares(expected_shares),
+            Operation::SyncGeo(request) => request.validate(),
             Operation::ClipboardImageBegin(request) => request.validate(),
             _ => Ok(()),
         }
@@ -1396,6 +1451,91 @@ mod tests {
             let wire = json!({"id": "3", "op": "share_fence_begin", "guestd_boot_id": "b",
                 "tx_id": tx, "generation": 1});
             assert!(serde_json::from_value::<Request>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn sync_geo_enforces_strict_iana_allowlist_and_denies_unknown_fields() {
+        for tz in [
+            "Etc/UTC",
+            "UTC",
+            "Asia/Tokyo",
+            "Europe/Istanbul",
+            "America/Los_Angeles",
+            "America/Argentina/Buenos_Aires",
+            "America/Port-au-Prince",
+            "Etc/GMT+8",
+            "Etc/GMT-14",
+        ] {
+            let request: Request = serde_json::from_value(json!({
+                "id": "9",
+                "op": "sync_geo",
+                "timezone": tz,
+            }))
+            .unwrap();
+            assert!(
+                request.operation.validate().is_ok(),
+                "expected valid timezone: {tz}"
+            );
+            assert!(matches!(
+                request.operation,
+                Operation::SyncGeo(SyncGeo { ref timezone }) if timezone == tz
+            ));
+        }
+
+        // Reject unknown fields and wrong types at deserialization time.
+        assert!(serde_json::from_value::<Request>(json!({
+            "id": "9",
+            "op": "sync_geo",
+            "timezone": "Etc/UTC",
+            "extra": true,
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<Request>(json!({
+            "id": "9",
+            "op": "sync_geo",
+            "timezone": 123,
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<Request>(json!({
+            "id": "9",
+            "op": "sync_geo",
+        }))
+        .is_err());
+
+        // Reject path traversal, absolute paths, control chars, non-zone files, overly deep/long names.
+        for bad in [
+            "",
+            "/Etc/UTC",
+            "Etc/UTC/",
+            "Etc//UTC",
+            "../etc/passwd",
+            "Asia/../Etc/UTC",
+            "Asia/.",
+            "Asia/..",
+            "Asia/Tokyo\n",
+            "Asia/Tokyo\0",
+            "Asia/Tokyo ",
+            "posix/Asia/Tokyo",
+            "right/UTC",
+            "localtime",
+            "zone.tab",
+            "+VERSION",
+            "America/Argentina/Buenos_Aires/Extra",
+            "Asia/東京",
+            &format!("Asia/{}", "a".repeat(33)),
+            &format!("A/{}/{}", "b".repeat(32), "c".repeat(32)),
+        ] {
+            let request: Request = serde_json::from_value(json!({
+                "id": "9",
+                "op": "sync_geo",
+                "timezone": bad,
+            }))
+            .unwrap();
+            assert!(
+                request.operation.validate().is_err(),
+                "expected invalid timezone to be rejected: {bad:?}"
+            );
         }
     }
 }

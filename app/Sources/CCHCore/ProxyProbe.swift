@@ -23,8 +23,13 @@ public struct ProxyProbe: Sendable {
 
     public struct Result: Sendable, Equatable {
         public var ip: String, location: String, isp: String, latencyMs: Int
-        public init(ip: String, location: String, isp: String, latencyMs: Int) {
+        public var countryCode: String?
+        public var timezone: String?
+        public init(ip: String, location: String, isp: String, latencyMs: Int,
+                    countryCode: String? = nil, timezone: String? = nil) {
             self.ip = ip; self.location = location; self.isp = isp; self.latencyMs = latencyMs
+            self.countryCode = countryCode
+            self.timezone = GeoTimeZone.validated(timezone)
         }
     }
 
@@ -176,7 +181,13 @@ public struct ProxyProbe: Sendable {
         guard let o = try? JSONSerialization.jsonObject(with: out) as? [String: Any],
               let ip = o["ip"] as? String, !ip.isEmpty else { throw ProbeError.helper("输出格式错误") }
         let latency = (o["latency_ms"] as? NSNumber)?.intValue ?? 0
-        return Result(ip: ip, location: (o["location"] as? String) ?? "", isp: (o["isp"] as? String) ?? "", latencyMs: latency)
+        let rawCC = (o["country_code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let countryCode = rawCC.flatMap { cc -> String? in
+            cc.utf8.count == 2 && cc.utf8.allSatisfy({ (65...90).contains($0) }) ? cc : nil
+        }
+        let timezone = GeoTimeZone.validated(o["timezone"] as? String)
+        return Result(ip: ip, location: (o["location"] as? String) ?? "", isp: (o["isp"] as? String) ?? "",
+                      latencyMs: latency, countryCode: countryCode, timezone: timezone)
     }
 
     /// Runs `binary args…` with `stdin`, a minimal environment, a hard wall-clock limit, and

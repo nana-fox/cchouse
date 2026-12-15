@@ -8,6 +8,7 @@ mod clipboard_image;
 mod control;
 mod desktop;
 mod desktop_apps;
+mod geo;
 mod gitconfig;
 mod ime;
 mod open2;
