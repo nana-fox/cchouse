@@ -28,6 +28,23 @@ jobs:
           fetch-depth: 0
       - name: Audit the worktree
         run: scripts/privacy-audit.sh
+      - name: Audit commit history
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test -n "$PR_BASE" && test -n "$PR_HEAD"
+            scripts/privacy-audit.sh --git-history "${PR_BASE}..${PR_HEAD}"
+          elif [ "$EVENT_NAME" = push ] && [ -n "$PUSH_BEFORE" ] && [ -n "$PUSH_AFTER" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git merge-base --is-ancestor "$PUSH_BEFORE" "$PUSH_AFTER" 2>/dev/null; then
+            scripts/privacy-audit.sh --git-history "${PUSH_BEFORE}..${PUSH_AFTER}"
+          else
+            test -n "$PUSH_AFTER"
+            scripts/privacy-audit.sh --git-history "${PUSH_AFTER}^!"
+          fi
       - name: Determine test scope
         id: scope
         env:

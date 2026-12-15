@@ -116,7 +116,7 @@ def version_only(base: str, head: str) -> bool:
 def is_doc(path: str) -> bool:
     return (
         not PurePosixPath(path).name.startswith("README")
-        and not path.startswith("docs/ux/")
+        and not path.startswith(("docs/ux/", "docs/contracts/"))
         and (
             path.startswith("docs/")
             and path.endswith((".md", ".html", ".png"))
@@ -131,7 +131,7 @@ def is_readme_doc(path: str) -> bool:
     return (
         name.startswith("README")
         and path.endswith(".md")
-        and not path.startswith("docs/ux/")
+        and not path.startswith(("docs/ux/", "docs/contracts/"))
         and ("/" not in path or path.startswith("docs/"))
     )
 

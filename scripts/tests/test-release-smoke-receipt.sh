@@ -40,6 +40,7 @@ cat >fixture.app/Contents/MacOS/cchouse <<'STUB'
 import hashlib, json, os, signal, subprocess, sys, time
 from pathlib import Path
 home = Path(os.environ["CCHOUSE_HOME"])
+assert os.environ.get("CCH_BACKGROUND") == "1", f"expected CCH_BACKGROUND=1, got {os.environ.get('CCH_BACKGROUND')!r}"
 fixture = Path(os.environ["FIXTURE"])
 with (fixture / "events").open("a") as stream:
     print(home.name, file=stream)
@@ -103,8 +104,8 @@ expect_fail() {
     exit 1
   fi
 }
-# Omitting --mode runs the full smoke so standalone calls stay safe.
-smoke --dmg candidate.dmg --receipt evidence/release-smoke.json >full.out
+# Omitting --mode runs the full smoke so standalone calls stay safe, and forces CCH_BACKGROUND=1 even if caller set 0.
+CCH_BACKGROUND=0 smoke --dmg candidate.dmg --receipt evidence/release-smoke.json >full.out
 [ "$(paste -sd ' ' events)" = 'old fresh' ]
 [ "$(sort -u attached)" = candidate.dmg ]
 grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' full.out
