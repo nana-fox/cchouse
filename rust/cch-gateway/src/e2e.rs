@@ -33,7 +33,7 @@ use tokio::{
 use crate::{
     config::{LinkSpec, ProxyConfig},
     gateway::{self, Change, Command, State},
-    health::{DialLimiter, Timing},
+    health::{DialLimiter, PRODUCTION, Timing},
     link::{Frame, FrameLink, FrameSink, socket_pair},
     testing::*,
 };
@@ -378,6 +378,7 @@ fn fixture_timing() -> Timing {
         cold_query: Duration::from_millis(200),
         cold_limit: Duration::from_millis(550),
         stall: Duration::from_millis(90),
+        warm_head_start: Duration::from_millis(220),
         warm_query: Duration::from_millis(300),
         recheck: Duration::from_millis(150),
     }
@@ -2218,6 +2219,291 @@ async fn cold_rescue_by_early_business_reply_still_detects_following_blackhole_w
         next_request.elapsed()
     );
     resets(&h, &[&flow], None).await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+fn scaled_production(divisor: u32) -> Timing {
+    Timing {
+        connect: PRODUCTION.connect / divisor,
+        cold_query: PRODUCTION.cold_query / divisor,
+        cold_limit: PRODUCTION.cold_limit / divisor,
+        stall: PRODUCTION.stall / divisor,
+        warm_head_start: PRODUCTION.warm_head_start / divisor,
+        warm_query: PRODUCTION.warm_query / divisor,
+        recheck: PRODUCTION.recheck / divisor,
+    }
+}
+
+#[tokio::test]
+async fn high_rtt_silently_dropped_warm_sockets_recover_via_cold_dial_without_false_revoke() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let timing = scaled_production(10);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let admitted = proxy.health.replies.load(Ordering::SeqCst);
+    assert_eq!(admitted, 2);
+
+    let mut flow = active(&h, 42610).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    // Simulate a 2.2s RTT chain (at 1/10 scale) where both warm sockets were
+    // silently dropped (no FIN/RST) and a fresh cold dial takes 13.8s total
+    // (11.5s handshake + 2.3s DNS query).
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.skip_probes.store(2, Ordering::SeqCst);
+    proxy
+        .health
+        .handshake_delay_ms
+        .store(1150, Ordering::SeqCst);
+    proxy.health.delay_ms.store(230, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+
+    let began = Instant::now();
+    flow.write(&h, ECHO).await;
+
+    timeout(timing.cold_limit + Duration::from_millis(300), async {
+        loop {
+            tokio::select! {
+                state = h.states.recv() => {
+                    panic!(
+                        "healthy high-RTT cold fallback falsely revoked at {:?}: {state:?}",
+                        began.elapsed()
+                    );
+                }
+                () = sleep(Duration::from_millis(20)) => {
+                    if proxy.health.replies.load(Ordering::SeqCst) > admitted {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("high-RTT cold fallback did not recover within cold_limit");
+
+    assert!(
+        began.elapsed() <= timing.cold_limit + Duration::from_millis(50),
+        "recovery exceeded cold_limit: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        h.states.try_recv().is_err(),
+        "unexpected state change after cold recovery"
+    );
+
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn high_rtt_round_two_after_dead_warm_sibling_preserves_cold_budget() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let timing = scaled_production(10);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let admitted = proxy.health.replies.load(Ordering::SeqCst);
+    assert_eq!(admitted, 2);
+
+    let mut flow = active(&h, 42611).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    // Round 1: primary warm socket replies at 2.1s RTT (210ms scaled) while
+    // the backup warm socket is silently dropped.
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.blocked.store(2, Ordering::SeqCst);
+    proxy.health.delay_ms.store(210, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    timeout(Duration::from_secs(1), async {
+        while proxy.health.replies.load(Ordering::SeqCst) < admitted + 1 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("round 1 primary warm reply");
+
+    // Before round 2, the remaining primary warm socket is also silently
+    // dropped and cold fallback takes 13.2s real-time (1320ms scaled).
+    proxy.health.blocked.store(0, Ordering::SeqCst);
+    proxy.health.skip_probes.store(1, Ordering::SeqCst);
+    proxy
+        .health
+        .handshake_delay_ms
+        .store(1100, Ordering::SeqCst);
+    proxy.health.delay_ms.store(220, Ordering::SeqCst);
+
+    let round2_wait = Instant::now();
+    timeout(timing.cold_limit + Duration::from_millis(500), async {
+        loop {
+            tokio::select! {
+                state = h.states.recv() => {
+                    panic!(
+                        "round 2 after dead warm sibling falsely revoked at {:?}: {state:?}",
+                        round2_wait.elapsed()
+                    );
+                }
+                () = sleep(Duration::from_millis(20)) => {
+                    if proxy.health.replies.load(Ordering::SeqCst) >= admitted + 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("round 2 cold fallback did not recover");
+
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn high_rtt_normal_turn_and_healthy_warm_probe_avoid_premature_probes_and_cold_dials() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let timing = scaled_production(10);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let admitted = proxy.health.replies.load(Ordering::SeqCst);
+    while proxy.events.try_recv().is_ok() {}
+
+    // 1. Idle period (4.0s scaled): 0 probes and 0 cold dials.
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        proxy.health.replies.load(Ordering::SeqCst),
+        admitted,
+        "idle gateway sent a probe"
+    );
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            !matches!(event, ProxyEvent::Probe(_) | ProxyEvent::ColdDial(..)),
+            "unexpected idle probe/dial: {event:?}"
+        );
+    }
+
+    // 2. Normal 2.2s RTT business turn (220ms scaled): finishes before stall
+    // without triggering any warm probe or cold dial.
+    let mut flow = active(&h, 42612).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    sleep(Duration::from_millis(220)).await;
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            !matches!(event, ProxyEvent::Probe(_) | ProxyEvent::ColdDial(..)),
+            "normal 2.2s turn triggered premature probe/dial: {event:?}"
+        );
+    }
+
+    // 3. Stalled business turn with healthy 2.1s RTT warm sockets (210ms scaled):
+    // warm probes confirm health with 0 cold dials.
+    proxy.health.delay_ms.store(210, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    timeout(Duration::from_secs(1), async {
+        while proxy.health.replies.load(Ordering::SeqCst) < admitted + 2 {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("healthy high-RTT warm probes replied");
+    assert!(
+        h.states.try_recv().is_err(),
+        "healthy warm probes caused state change"
+    );
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            !matches!(event, ProxyEvent::ColdDial(..)),
+            "healthy warm reply triggered unnecessary cold dial: {event:?}"
+        );
+    }
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn high_rtt_warm_jitter_spike_recovers_on_warm_socket_during_cold_hedge() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let timing = scaled_production(10);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let admitted = proxy.health.replies.load(Ordering::SeqCst);
+
+    let mut flow = active(&h, 42613).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    // Warm probe suffers a 3.5s jitter spike (350ms scaled: past warm_head_start
+    // 250ms, within warm_query 500ms) while cold dial takes 11s (1100ms scaled).
+    // The warm socket stays alive during cold hedging, wins at 350ms, and is
+    // preserved so the following round replies with 0 cold dials.
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.delay_ms.store(350, Ordering::SeqCst);
+    proxy
+        .health
+        .handshake_delay_ms
+        .store(1100, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+
+    let began = Instant::now();
+    flow.write(&h, ECHO).await;
+
+    timeout(Duration::from_secs(1), async {
+        while proxy.health.replies.load(Ordering::SeqCst) < admitted + 1 {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("jittered warm probe succeeded during hedge");
+    assert!(
+        began.elapsed() < Duration::from_millis(900),
+        "warm probe should win well before the 1.1s cold dial: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        h.states.try_recv().is_err(),
+        "warm jitter spike caused unexpected state change"
+    );
+
+    // Drop delay back to steady 1.8s RTT (180ms scaled) and verify the preserved
+    // warm socket handles the next round with 0 cold dials.
+    proxy.health.delay_ms.store(180, Ordering::SeqCst);
+    sleep(Duration::from_millis(20)).await;
+    while proxy.events.try_recv().is_ok() {}
+    let after_spike = proxy.health.replies.load(Ordering::SeqCst);
+    timeout(Duration::from_secs(1), async {
+        while proxy.health.replies.load(Ordering::SeqCst) < after_spike + 1 {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("preserved warm socket handled next round");
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            !matches!(event, ProxyEvent::ColdDial(..)),
+            "preserved warm socket should not need a cold dial: {event:?}"
+        );
+    }
+
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
 }
