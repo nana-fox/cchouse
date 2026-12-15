@@ -100,5 +100,111 @@ if CCH_SHELL_TEST_JOBS=4 python3 -I "$RUNNER" "$work"/scripts/test-*.sh >"$work/
 fi
 grep -q "Summary: 5/6 passed" "$work/fail2.out"
 grep -q "FAILED: $work/scripts/test-standalone-fail.sh (exit 3" "$work/fail2.out"
+rm -f "$work/scripts/test-standalone-fail.sh"
 
-echo "PASS: run-shell-tests parallel execution, M1 serialization, and exit propagation"
+# Verify invalid --lane is rejected.
+if python3 -I "$RUNNER" --lane invalid --list >/dev/null 2>&1; then
+  echo "FAIL: expected non-zero for invalid --lane" >&2
+  exit 1
+fi
+
+# Verify lane partitioning: disjoint, exhaustive over all repo shell tests,
+# no stale LINUX_LANE_TESTS entries, and unlisted tests default to macos.
+python3 -I - "$ROOT" "$RUNNER" "$work" <<'PY'
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(sys.argv[1]).resolve()
+runner = Path(sys.argv[2]).resolve()
+work = Path(sys.argv[3]).resolve()
+
+spec = importlib.util.spec_from_file_location("run_shell_tests", runner)
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+def list_lane(lane, cwd=root, extra=()):
+    out = subprocess.check_output(
+        ["python3", "-I", str(runner), "--lane", lane, "--list", *extra],
+        cwd=cwd,
+        text=True,
+    )
+    return [line for line in out.splitlines() if line]
+
+disk_all = sorted(
+    p.relative_to(root).as_posix()
+    for rel_dir in ("scripts/tests", "guest-image/tests")
+    for p in (root / rel_dir).glob("test-*.sh")
+    if p.is_file()
+)
+all_lane = list_lane("all")
+linux_lane = list_lane("linux")
+macos_lane = list_lane("macos")
+
+assert all_lane == disk_all, f"all lane mismatch: {set(all_lane) ^ set(disk_all)}"
+linux_set = set(linux_lane)
+macos_set = set(macos_lane)
+all_set = set(disk_all)
+
+assert len(linux_lane) == len(linux_set), "duplicate entries in linux lane"
+assert len(macos_lane) == len(macos_set), "duplicate entries in macos lane"
+assert linux_set.isdisjoint(macos_set), f"overlap between linux and macos: {linux_set & macos_set}"
+assert (linux_set | macos_set) == all_set, f"union mismatch: {(linux_set | macos_set) ^ all_set}"
+assert mod.LINUX_LANE_TESTS <= all_set, f"stale LINUX_LANE_TESTS entries: {mod.LINUX_LANE_TESTS - all_set}"
+assert linux_set == mod.LINUX_LANE_TESTS
+
+# Ensure ci-scope.py's guest-image Linux-lane list stays in sync with run-shell-tests.py.
+scope_spec = importlib.util.spec_from_file_location("ci_scope", root / "scripts/ci-scope.py")
+assert scope_spec and scope_spec.loader
+scope_mod = importlib.util.module_from_spec(scope_spec)
+scope_spec.loader.exec_module(scope_mod)
+runner_linux_guest = {p for p in mod.LINUX_LANE_TESTS if p.startswith("guest-image/tests/")}
+assert scope_mod.LINUX_GUEST_SHELL_TESTS == runner_linux_guest, (
+    f"ci-scope LINUX_GUEST_SHELL_TESTS mismatch: "
+    f"{scope_mod.LINUX_GUEST_SHELL_TESTS ^ runner_linux_guest}"
+)
+
+# Representative checks across A/B/C classes
+for expected_linux in (
+    "scripts/tests/test-ci-workflows.sh",
+    "scripts/tests/test-m1-gate-secrets.sh",
+    "scripts/tests/test-run-shell-tests.sh",
+    "guest-image/tests/test-color-scheme.sh",
+    "guest-image/tests/test-ime-bridge.sh",
+):
+    assert expected_linux in linux_set, f"{expected_linux} missing from linux lane"
+
+for expected_macos in (
+    "scripts/tests/test-release.sh",
+    "scripts/tests/test-install-sh.sh",
+    "scripts/tests/test-ci-native.sh",
+    "guest-image/tests/test-data-root-guard.sh",
+    "guest-image/tests/test-first-use-claude.sh",
+    "guest-image/tests/test-write-manifest.sh",
+):
+    assert expected_macos in macos_set, f"{expected_macos} missing from macos lane"
+
+# Any unlisted/new test script defaults to the macos lane (never silently skipped).
+unlisted = work / "scripts/test-new-unlisted.sh"
+unlisted.write_text("#!/usr/bin/env bash\necho unlisted-ok\n")
+assert list_lane("linux", extra=(str(unlisted),)) == []
+assert list_lane("macos", extra=(str(unlisted),)) == [str(unlisted)]
+assert list_lane("all", extra=(str(unlisted),)) == [str(unlisted)]
+
+# Discovery also works when invoked from outside the repository root.
+linux_from_outside = list_lane("linux", cwd=work)
+assert sorted(Path(p).resolve().relative_to(root).as_posix() for p in linux_from_outside) == linux_lane
+
+# Explicit filter leaving zero scripts exits 0 cleanly.
+zero = subprocess.run(
+    ["python3", "-I", str(runner), "--lane", "linux", str(unlisted)],
+    capture_output=True,
+    text=True,
+)
+assert zero.returncode == 0, zero.stderr
+assert "Summary: 0/0 passed" in zero.stdout
+PY
+
+echo "PASS: run-shell-tests parallel execution, M1 serialization, lane partition, and exit propagation"

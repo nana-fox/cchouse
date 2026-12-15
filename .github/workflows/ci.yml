@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       kind: ${{ steps.scope.outputs.kind }}
+      mac_shell: ${{ steps.scope.outputs.mac_shell }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -69,34 +70,33 @@ jobs:
         if: steps.scope.outputs.kind == 'version-bump'
         run: python3 -I "${GITHUB_WORKSPACE:-$PWD}/scripts/ci-scope.py" --validate-plist
 
-  scripts:
-    name: Privacy and shell checks
-    runs-on: macos-15
+  shell-linux:
+    name: Shell checks (Linux)
+    runs-on: ubuntu-latest
     needs: preflight
     if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'swift'
-    # Recovery and interruption fixtures exercise the full release script.
     timeout-minutes: 10
     steps:
       - &checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Run shell tests
+      - name: Run Linux shell tests
         env:
           CCH_HOSTILE: '1'
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          test "$(uname -m)" = arm64
-          command -v zstd >/dev/null || brew install zstd
-          python3 -I scripts/run-shell-tests.py scripts/tests/test-*.sh guest-image/tests/test-*.sh
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          python3 -I scripts/run-shell-tests.py --lane linux
 
   native:
     name: Rust, App and CLI
     runs-on: macos-15
     needs: preflight
-    if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'scripts'
-    timeout-minutes: 20
+    if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && (needs.preflight.outputs.kind != 'scripts' || needs.preflight.outputs.mac_shell == 'true')
+    timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       RUSTFLAGS: -D warnings
@@ -104,8 +104,19 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - *checkout
+      - name: Run macOS shell tests
+        if: needs.preflight.outputs.kind == 'scripts'
+        env:
+          CCH_HOSTILE: '1'
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          test "$(uname -m)" = arm64
+          command -v zstd >/dev/null || brew install zstd
+          bash scripts/ci-native.sh --mac-shell-only
       - name: Select toolchains and fingerprint their build identities
         id: toolchain
+        if: needs.preflight.outputs.kind != 'scripts'
         env:
           PR_SCOPE: ${{ needs.preflight.outputs.kind }}
         run: |
@@ -123,6 +134,7 @@ jobs:
           fingerprint="$( { xcodebuild -version; swift --version; sw_vers -buildVersion; rustc -Vv; } | shasum -a 256 )"
           echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
       - name: Cache Rust dependencies and workspace artifacts
+        if: needs.preflight.outputs.kind != 'scripts'
         uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
         with:
           workspaces: rust -> target
@@ -130,6 +142,7 @@ jobs:
           cache-workspace-crates: 'true'
       - name: Cache App SwiftPM
         id: app-cache
+        if: needs.preflight.outputs.kind != 'scripts'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: app/.build
@@ -138,46 +151,40 @@ jobs:
           restore-keys: swift-app-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'rust/Cargo.toml', 'rust/*/Cargo.toml', 'rust/Cargo.lock', 'rust/*/src/**', 'rust/*/build.rs', 'rust/*/include/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}-
       - name: Cache CLI SwiftPM
         id: cli-cache
+        if: needs.preflight.outputs.kind != 'scripts'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: cli/.build
           key: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-${{ hashFiles('app/Sources/CCHCore/**', 'cli/Sources/**', 'cli/Tests/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}
           restore-keys: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-
       - name: Build and test from the checked-in lockfiles
-        if: needs.preflight.outputs.kind != 'swift'
+        if: needs.preflight.outputs.kind != 'scripts' && needs.preflight.outputs.kind != 'swift'
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
-        run: bash scripts/ci-native.sh test
+          CCH_CI_MAC_SHELL: ${{ needs.preflight.outputs.mac_shell == 'true' && '1' || '0' }}
+          CCH_HOSTILE: '1'
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          if [ "$CCH_CI_MAC_SHELL" = '1' ]; then
+            command -v zstd >/dev/null || brew install zstd
+          fi
+          bash scripts/ci-native.sh test
       - name: Build the host Rust libraries and run Swift tests
         if: needs.preflight.outputs.kind == 'swift'
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
+          CCH_CI_MAC_SHELL: ${{ needs.preflight.outputs.mac_shell == 'true' && '1' || '0' }}
+          CCH_HOSTILE: '1'
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          # Match ci-native.sh's host build and Swift test flags so both paths can share caches.
-          unset RUSTFLAGS
-          export CARGO_TERM_COLOR=never
-          CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s\037%s' '-Dwarnings' \
-            "--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$PWD=/src" \
-            "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps")"
-          export CARGO_ENCODED_RUSTFLAGS
-          export CCH_NETHELPER="$PWD/rust/target/release/cch-nethelper"
-          # Keep the host dependency features from the full workspace build, including guestd's tokio/process.
-          cargo build --manifest-path rust/Cargo.toml --workspace --exclude cch-guestd --features tokio/process --locked --release
-          for package in app cli; do
-            before="$(shasum -a 256 "$package/Package.resolved")"
-            options=(--force-resolved-versions --disable-index-store -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)
-            runner=(swift)
-            cache_hit="$CCH_CLI_CACHE_HIT"
-            if [ "$package" = app ]; then
-              runner=(bash scripts/with-case-sensitive-apfs.sh swift)
-              cache_hit="$CCH_APP_CACHE_HIT"
-            fi
-            if [ "$cache_hit" = true ]; then options+=(--skip-build); fi
-            "${runner[@]}" test --package-path "$package" "${options[@]}"
-            test "$(shasum -a 256 "$package/Package.resolved")" = "$before"
-          done
+          if [ "$CCH_CI_MAC_SHELL" = '1' ]; then
+            command -v zstd >/dev/null || brew install zstd
+          fi
+          bash scripts/ci-native.sh swift
 
   guestd-linux:
     name: Linux guest daemon
@@ -210,14 +217,14 @@ jobs:
   gate:
     name: CI gate
     runs-on: ubuntu-latest
-    needs: [preflight, scripts, native, guestd-linux]
+    needs: [preflight, shell-linux, native, guestd-linux]
     if: ${{ always() }}
     timeout-minutes: 5
     steps:
       - name: Verify required CI results
         env:
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
-          SCRIPTS_RESULT: ${{ needs.scripts.result }}
+          SHELL_LINUX_RESULT: ${{ needs.shell-linux.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           GUESTD_LINUX_RESULT: ${{ needs.guestd-linux.result }}
         run: |
@@ -229,7 +236,7 @@ jobs:
             failed=1
           fi
           for entry in \
-            "scripts:${SCRIPTS_RESULT:-missing}" \
+            "shell-linux:${SHELL_LINUX_RESULT:-missing}" \
             "native:${NATIVE_RESULT:-missing}" \
             "guestd-linux:${GUESTD_LINUX_RESULT:-missing}"; do
             name="${entry%%:*}"

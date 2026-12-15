@@ -3,20 +3,87 @@
 
 from __future__ import annotations
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import threading
 import time
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TEST_DIRS = ("scripts/tests", "guest-image/tests")
+VALID_LANES = ("all", "linux", "macos")
+# Tests verified to run hermetically on ubuntu-latest without macOS-specific tools.
+# Any test not listed here defaults to the macos lane so new tests are never silently skipped.
+LINUX_LANE_TESTS = frozenset({
+    "scripts/tests/test-ci-workflows.sh",
+    "scripts/tests/test-m1-gate-doh.sh",
+    "scripts/tests/test-m1-gate-hostile.sh",
+    "scripts/tests/test-m1-gate-secrets.sh",
+    "scripts/tests/test-m1-gate-timeout.sh",
+    "scripts/tests/test-pre-commit-hook.sh",
+    "scripts/tests/test-privacy-audit.sh",
+    "scripts/tests/test-release-network.sh",
+    "scripts/tests/test-release-readme.sh",
+    "scripts/tests/test-release-review-evidence.sh",
+    "scripts/tests/test-release-tier.sh",
+    "scripts/tests/test-run-shell-tests.sh",
+    "guest-image/tests/test-color-scheme.sh",
+    "guest-image/tests/test-desktop-package.sh",
+    "guest-image/tests/test-display-scale.sh",
+    "guest-image/tests/test-guest-scripts.sh",
+    "guest-image/tests/test-ime-bridge.sh",
+    "guest-image/tests/test-initramfs-fsck.sh",
+})
 HEAVY_TESTS = {
     "test-release.sh": 0,
     "test-install-sh.sh": 2,
 }
 M1_GATE_MARKERS = ("m1-gate.sh", "m1-gate-kit.py", "cch-m1-gate")
+
+
+def normalize_repo_path(path: str, root: Path = REPO_ROOT) -> str:
+    resolved_root = root.resolve()
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = (Path.cwd() / candidate).resolve()
+    else:
+        candidate = candidate.resolve()
+    try:
+        return candidate.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return PurePosixPath(path).as_posix()
+
+
+def lane_for_test(path: str, root: Path = REPO_ROOT) -> str:
+    if normalize_repo_path(path, root) in LINUX_LANE_TESTS:
+        return "linux"
+    return "macos"
+
+
+def discover_default_tests(root: Path = REPO_ROOT) -> list[str]:
+    resolved_root = root.resolve()
+    use_relative = Path.cwd().resolve() == resolved_root
+    discovered: list[str] = []
+    for rel_dir in DEFAULT_TEST_DIRS:
+        directory = resolved_root / rel_dir
+        if not directory.is_dir():
+            continue
+        for entry in sorted(directory.glob("test-*.sh")):
+            if entry.is_file():
+                discovered.append(
+                    entry.relative_to(resolved_root).as_posix() if use_relative else str(entry)
+                )
+    return discovered
+
+
+def filter_by_lane(paths: list[str], lane: str, root: Path = REPO_ROOT) -> list[str]:
+    if lane == "all":
+        return list(paths)
+    return [path for path in paths if lane_for_test(path, root) == lane]
 
 
 def worker_count() -> int:
@@ -89,10 +156,43 @@ def run_lane(lane: list[str], print_lock: threading.Lock) -> list[tuple[str, int
     return results
 
 
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="run-shell-tests.py",
+        description=__doc__,
+    )
+    parser.add_argument(
+        "--lane",
+        choices=VALID_LANES,
+        default=None,
+        help="restrict execution to a lane (all, linux, or macos); defaults to all",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="print selected test scripts (sorted) without running them",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help="test scripts to run (auto-discovered when --lane or --list is set)",
+    )
+    return parser.parse_args(argv)
+
+
 def main(argv: list[str]) -> int:
-    paths = [arg for arg in argv if arg]
-    if not paths:
-        print("usage: run-shell-tests.py <test.sh>...", file=sys.stderr)
+    args = parse_args(argv)
+    lane = args.lane or "all"
+    explicit_paths = [arg for arg in args.paths if arg]
+    if explicit_paths:
+        paths = explicit_paths
+    elif args.lane is not None or args.list:
+        paths = discover_default_tests()
+        if not paths:
+            print("no shell test scripts discovered", file=sys.stderr)
+            return 2
+    else:
+        print("usage: run-shell-tests.py [--lane all|linux|macos] [--list] <test.sh>...", file=sys.stderr)
         return 2
 
     missing = [path for path in paths if not os.path.isfile(path)]
@@ -101,11 +201,26 @@ def main(argv: list[str]) -> int:
             print(f"missing test script: {path}", file=sys.stderr)
         return 2
 
-    lanes = build_lanes(paths)
+    selected = filter_by_lane(paths, lane)
+    if args.list:
+        for path in sorted(selected):
+            print(path)
+        return 0
+
+    if not selected:
+        if not explicit_paths:
+            print(f"no shell test scripts matched lane {lane!r}", file=sys.stderr)
+            return 2
+        print(f"Running 0 shell test(s) (lane: {lane})", flush=True)
+        print("Summary: 0/0 passed in 0.0s", flush=True)
+        return 0
+
+    lanes = build_lanes(selected)
     jobs = min(worker_count(), len(lanes))
-    m1_count = sum(len(lane) for lane in lanes if len(lane) > 1 or is_m1_gate_test(lane[0]))
+    m1_count = sum(len(group) for group in lanes if len(group) > 1 or is_m1_gate_test(group[0]))
+    lane_note = "" if lane == "all" else f" [lane={lane}]"
     print(
-        f"Running {len(paths)} shell test(s) across {jobs} worker(s) "
+        f"Running {len(selected)} shell test(s){lane_note} across {jobs} worker(s) "
         f"({m1_count} M1-gate cleanup test(s) serialized)",
         flush=True,
     )

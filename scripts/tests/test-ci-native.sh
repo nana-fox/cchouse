@@ -32,16 +32,44 @@ with tempfile.TemporaryDirectory(prefix='cch-ci-native-') as name:
     tools.mkdir()
     log = work / 'calls'
     mounts = work / 'mounts'
+    real_python = sys.executable
     stub = tools / 'dispatch'
-    stub.write_text('''#!/usr/bin/env python3
-import json, os, sys
+    stub.write_text(f'''#!{real_python}
+import json, os, sys, time
 from pathlib import Path
 tool = Path(sys.argv[0]).name
+def record(entry):
+    with open(os.environ['TEST_CALLS'], 'a') as stream:
+        stream.write(json.dumps(entry) + '\\n')
 if tool == 'uname':
     print(os.environ.get('TEST_ARCH', 'arm64'))
+elif tool == 'nice':
+    record(['nice', *sys.argv[1:]])
+    args = sys.argv[1:]
+    if len(args) >= 2 and args[0] == '-n':
+        args = args[2:]
+    os.execvp(args[0], args)
+elif tool == 'python3':
+    if any('run-shell-tests.py' in arg for arg in sys.argv[1:]):
+        assert os.environ.get('CCH_HOSTILE') == '1', 'macOS shell runner must run with CCH_HOSTILE=1'
+        for leaked in ('CCH_CI_MAC_SHELL', 'CCH_CI_NATIVE_MODE', 'CARGO_ENCODED_RUSTFLAGS', 'CCH_NETHELPER', 'RUSTFLAGS'):
+            assert leaked not in os.environ, f'leaked env var into macOS shell runner: {{leaked}}'
+        record(['python3', *sys.argv[1:]])
+        if os.environ.get('TEST_CONCURRENCY_DIR'):
+            cdir = Path(os.environ['TEST_CONCURRENCY_DIR'])
+            (cdir / 'shell-started').write_text('1')
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not (cdir / 'swift-test-started').exists():
+                time.sleep(0.02)
+            assert (cdir / 'swift-test-started').exists(), 'macOS shell runner did not overlap with swift test'
+        print('stub-mac-shell-output')
+        if os.environ.get('TEST_MAC_SHELL_FAIL') == '1':
+            print('stub-mac-shell-failure', file=sys.stderr)
+            sys.exit(7)
+        sys.exit(0)
+    os.execv({real_python!r}, [{real_python!r}, *sys.argv[1:]])
 elif tool in ('cargo', 'rustup', 'swift'):
-    with open(os.environ['TEST_CALLS'], 'a') as stream:
-        stream.write(json.dumps([tool, *sys.argv[1:]]) + '\\n')
+    record([tool, *sys.argv[1:]])
     if tool == 'cargo':
         assert 'RUSTFLAGS' not in os.environ
         assert os.environ.get('CARGO_PROFILE_RELEASE_STRIP') == 'none'
@@ -65,29 +93,41 @@ elif tool in ('cargo', 'rustup', 'swift'):
             assert (path / 'alias').read_text() == 'lower'
             with open(os.environ['TEST_MOUNTS'], 'a') as stream:
                 stream.write(str(path) + '\\n')
-        if os.environ.get('TEST_SWIFT_FAIL') == '1':
+            if os.environ.get('TEST_CONCURRENCY_DIR'):
+                cdir = Path(os.environ['TEST_CONCURRENCY_DIR'])
+                (cdir / 'swift-test-started').write_text('1')
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not (cdir / 'shell-started').exists():
+                    time.sleep(0.02)
+                assert (cdir / 'shell-started').exists(), 'swift test did not overlap with macOS shell runner'
+        if os.environ.get('TEST_SWIFT_FAIL') == '1' and sys.argv[1] == 'test':
             sys.exit(9)
 ''')
     stub.chmod(0o755)
-    for tool in ('uname', 'cargo', 'rustup', 'swift'):
+    for tool in ('uname', 'cargo', 'rustup', 'swift', 'nice', 'python3'):
         (tools / tool).symlink_to(stub.name)
     env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_CALLS=str(log), TEST_MOUNTS=str(mounts),
                CARGO_ENCODED_RUSTFLAGS='ignored', CCH_APP_CACHE_HIT='', CCH_CLI_CACHE_HIT='',
                TEST_COMMIT=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip())
-    env.pop('CCH_GATEWAY_LIB_DIR', None)
-    env.pop('CCH_NETHELPER', None)
-    env.pop('CCH_CASE_SENSITIVE_ROOT', None)
+    for key in ('CCH_GATEWAY_LIB_DIR', 'CCH_NETHELPER', 'CCH_CASE_SENSITIVE_ROOT', 'CCH_CI_MAC_SHELL', 'CCH_CI_NATIVE_MODE'):
+        env.pop(key, None)
 
-    def run(mode, expected=0, **extra):
+    def run_raw(mode, expected=0, **extra):
         log.write_text('')
         mounts.write_text('')
-        result = subprocess.run(['bash', native, mode], env=dict(env, **extra), capture_output=True, text=True)
-        assert result.returncode == expected, result.stderr
+        cmd = ['bash', native] if mode is None else ['bash', native, mode]
+        result = subprocess.run(cmd, env=dict(env, **extra), capture_output=True, text=True)
+        assert result.returncode == expected, f'expected {expected}, got {result.returncode}: stdout={result.stdout!r} stderr={result.stderr!r}'
         volume_paths = mounts.read_text().splitlines()
-        if mode == 'test' and expected in (0, 9):
+        if mode in ('test', 'swift') and expected in (0, 7, 9) and extra.get('CCH_CI_NATIVE_MODE') != 'mac-shell-only':
             assert len(volume_paths) == 1, 'App tests need one isolated APFS volume'
+        elif mode == '--mac-shell-only' or extra.get('CCH_CI_NATIVE_MODE') == 'mac-shell-only':
+            assert volume_paths == [], 'mac-shell-only must not mount an APFS volume'
         assert all(not Path(volume).parent.exists() for volume in volume_paths), 'Temporary APFS mount was not cleaned'
-        return [json.loads(line) for line in log.read_text().splitlines()]
+        return [json.loads(line) for line in log.read_text().splitlines()], result
+
+    def run(mode, expected=0, **extra):
+        return run_raw(mode, expected=expected, **extra)[0]
 
     def assert_swift(call, package):
         assert call[0] == 'swift' and call[call.index('--package-path') + 1] == package
@@ -107,7 +147,7 @@ elif tool in ('cargo', 'rustup', 'swift'):
     assert all('--skip-build' not in call for call in cold)
     warm = run('test', CCH_APP_CACHE_HIT='true', CCH_CLI_CACHE_HIT='false')
     assert '--skip-build' in warm[-2] and '--skip-build' not in warm[-1]
-    latest = run('build', CCH_APP_CACHE_HIT='true')
+    latest = run('build', CCH_APP_CACHE_HIT='true', CCH_CI_MAC_SHELL='1')
     assert latest[:2] == rustup
     assert [call[:2] for call in latest[2:]] == [['cargo', 'build'], ['cargo', 'clippy'], ['cargo', 'build'],
                                                ['swift', 'build'], ['swift', 'build']]
@@ -115,5 +155,59 @@ elif tool in ('cargo', 'rustup', 'swift'):
     assert run('app-base', expected=2) == []
     assert run('test', expected=1, TEST_ARCH='x86_64') == []
     assert run('test', expected=9, TEST_SWIFT_FAIL='1') == cold[:-1]
-print('ci-native: lockfiles, strict warnings, exact cache hit, release builds, failures and numeric Xcode selection passed')
+
+    # Swift-only mode: host Rust build with --exclude cch-guestd and --features tokio/process, no clippy/cargo-test/musl.
+    swift_only = run('swift')
+    assert [call[:2] for call in swift_only] == [['cargo', 'build'], ['swift', 'test'], ['swift', 'test']]
+    assert '--exclude' in swift_only[0] and 'cch-guestd' in swift_only[0]
+    assert '--features' in swift_only[0] and 'tokio/process' in swift_only[0]
+    assert_swift(swift_only[1], 'app')
+    assert_swift(swift_only[2], 'cli')
+
+    # CCH_CI_MAC_SHELL=1: compile Swift tests first, then overlap nice -n 10 --lane macos with swift test --skip-build.
+    conc_dir = work / 'conc'
+    conc_dir.mkdir()
+    overlap_calls, overlap_res = run_raw('test', CCH_CI_MAC_SHELL='1', TEST_CONCURRENCY_DIR=str(conc_dir))
+    assert 'stub-mac-shell-output' in overlap_res.stdout
+    swift_builds = [i for i, c in enumerate(overlap_calls) if c[:3] == ['swift', 'build', '--build-tests']]
+    assert len(swift_builds) == 2, f'expected app and cli build-tests: {overlap_calls}'
+    assert_swift(overlap_calls[swift_builds[0]], 'app')
+    assert_swift(overlap_calls[swift_builds[1]], 'cli')
+    nice_idx = next(i for i, c in enumerate(overlap_calls) if c[0] == 'nice')
+    py_idx = next(i for i, c in enumerate(overlap_calls) if c[0] == 'python3')
+    assert swift_builds[1] < nice_idx, 'Swift build-tests must finish before background macOS shell runner starts'
+    assert overlap_calls[nice_idx][:3] == ['nice', '-n', '10']
+    assert overlap_calls[py_idx][-2:] == ['--lane', 'macos']
+    swift_tests = [c for c in overlap_calls if c[:2] == ['swift', 'test']]
+    assert len(swift_tests) == 2 and all('--skip-build' in c for c in swift_tests)
+
+    # CCH_CI_MAC_SHELL=1 with exact caches skips swift build --build-tests.
+    warm_overlap = run('test', CCH_CI_MAC_SHELL='1', CCH_APP_CACHE_HIT='true', CCH_CLI_CACHE_HIT='true')
+    assert not any(c[:2] == ['swift', 'build'] for c in warm_overlap)
+    assert any(c[0] == 'python3' and c[-2:] == ['--lane', 'macos'] for c in warm_overlap)
+
+    # CCH_CI_MAC_SHELL=1 in swift mode (e.g. BaseManifest.swift PR) also overlaps macOS shell tests.
+    swift_overlap, swift_overlap_res = run_raw('swift', CCH_CI_MAC_SHELL='1')
+    assert 'stub-mac-shell-output' in swift_overlap_res.stdout
+    assert any(c[:3] == ['swift', 'build', '--build-tests'] for c in swift_overlap)
+    assert any(c[0] == 'python3' and c[-2:] == ['--lane', 'macos'] for c in swift_overlap)
+
+    # Background macOS shell failure propagates even when Swift tests pass.
+    _, bg_fail_res = run_raw('test', expected=7, CCH_CI_MAC_SHELL='1', TEST_MAC_SHELL_FAIL='1')
+    assert 'stub-mac-shell-failure' in bg_fail_res.stdout
+    assert 'macOS shell tests failed (exit 7)' in bg_fail_res.stderr
+
+    # Swift test failure still reaps background macOS shell runner and exits with Swift's code.
+    _, fg_fail_res = run_raw('test', expected=9, CCH_CI_MAC_SHELL='1', TEST_SWIFT_FAIL='1')
+    assert 'stub-mac-shell-output' in fg_fail_res.stdout
+
+    # --mac-shell-only and CCH_CI_NATIVE_MODE=mac-shell-only run only --lane macos without Rust/Swift.
+    mac_only, mac_only_res = run_raw('--mac-shell-only')
+    assert 'stub-mac-shell-output' in mac_only_res.stdout
+    assert len(mac_only) == 1 and mac_only[0][0] == 'python3' and mac_only[0][-2:] == ['--lane', 'macos']
+    mac_only_env = run('test', CCH_CI_NATIVE_MODE='mac-shell-only')
+    assert len(mac_only_env) == 1 and mac_only_env[0][0] == 'python3' and mac_only_env[0][-2:] == ['--lane', 'macos']
+    run('--mac-shell-only', expected=7, TEST_MAC_SHELL_FAIL='1')
+    assert run('--mac-shell-only', expected=1, TEST_ARCH='x86_64') == []
+print('ci-native: lockfiles, strict warnings, exact cache hit, macOS shell overlap, release builds, failures and numeric Xcode selection passed')
 PY
