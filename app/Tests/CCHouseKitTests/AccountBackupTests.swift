@@ -1409,4 +1409,105 @@ final class AccountBackupTests: XCTestCase {
             XCTAssertEqual(reloaded.memoryMiB, item.memoryMiB)
         }
     }
+
+    /// SU-7: Committed disk reset must clear `.restore-pending` and `.restored-folders.json`
+    /// and refresh runtime markers, while a rolled-back reset before commit must preserve them.
+    @MainActor
+    func testResetDisksClearsRestoreMarkersOnCommitAndPreservesOnRollback() async throws {
+        let id = AccountID("resetmark")!
+        let created = try store.create(
+            id: id, displayName: "Reset Markers", network: .offline,
+            node: nil, secret: nil, probe: nil,
+            markRestorePending: true,
+            restoredFolderNames: ["proj-a", "proj-b"]
+        )
+        XCTAssertTrue(store.isRestorePending(id))
+        XCTAssertEqual(store.restoredFolderNames(id), ["proj-a", "proj-b"])
+
+        let rt = AccountRuntime(config: created, store: store)
+        defer { rt.teardown(error: nil) }
+        XCTAssertTrue(rt.restorePending)
+        XCTAssertEqual(rt.restoredFolderNames, ["proj-a", "proj-b"])
+
+        // Rollback before commit must NOT remove restore markers.
+        let abortPermit = try XCTUnwrap(rt.beginOperation(.reset))
+        XCTAssertThrowsError(try store.reset(id, owner: abortPermit) { cp in
+            if cp == .beforeConfig { throw RuntimeError("abort before commit") }
+        })
+        _ = try store.recoverAccount(id, owner: abortPermit)
+        rt.finishOperation(abortPermit)
+        XCTAssertTrue(store.isRestorePending(id))
+        XCTAssertEqual(store.restoredFolderNames(id), ["proj-a", "proj-b"])
+
+        // Committed reset via AccountRuntime.resetDisks must clear both disk files and runtime markers.
+        let resetPermit = try XCTUnwrap(rt.beginOperation(.reset))
+        defer { rt.finishOperation(resetPermit) }
+        try await rt.resetDisks(owner: resetPermit)
+        XCTAssertFalse(store.isRestorePending(id))
+        XCTAssertEqual(store.restoredFolderNames(id), [])
+        XCTAssertFalse(rt.restorePending)
+        XCTAssertEqual(rt.restoredFolderNames, [])
+    }
+
+    /// SU-8: Cross-machine restore onto a smaller Mac clamps manifest CPU and memory to target
+    /// `VMResourcePlan.FrameworkLimits` so the restored account stays bootable.
+    @MainActor
+    func testRestoreClampsOutOfBoundsManifestResourcesToTargetLimits() async throws {
+        let smallLimits = VMResourcePlan.FrameworkLimits(
+            minCPUCount: 2,
+            maxCPUCount: 8,
+            minMemoryBytes: 1024 * 1024 * 1024,
+            maxMemoryBytes: 8192 * 1024 * 1024
+        )
+        XCTAssertEqual(
+            AccountBackupCoordinator.resolveRestoreResources(cpus: 16, memoryMiB: 32768, limits: smallLimits).cpus, 8
+        )
+        XCTAssertEqual(
+            AccountBackupCoordinator.resolveRestoreResources(cpus: 16, memoryMiB: 32768, limits: smallLimits).memoryMiB, 8192
+        )
+        XCTAssertEqual(
+            AccountBackupCoordinator.resolveRestoreResources(cpus: 1, memoryMiB: 256, limits: smallLimits).cpus, 2
+        )
+        XCTAssertEqual(
+            AccountBackupCoordinator.resolveRestoreResources(cpus: 1, memoryMiB: 256, limits: smallLimits).memoryMiB, 1024
+        )
+        XCTAssertEqual(
+            AccountBackupCoordinator.resolveRestoreResources(cpus: 4, memoryMiB: 6144, limits: smallLimits).cpus, 4
+        )
+        XCTAssertEqual(
+            AccountBackupCoordinator.resolveRestoreResources(cpus: 4, memoryMiB: 6144, limits: smallLimits).memoryMiB, 6144
+        )
+
+        let manifest = BackupManifest(
+            source: .init(appVersion: "0.1.34"),
+            account: .init(
+                suggestedID: AccountID("bigmac")!, displayName: "Big Mac",
+                cpus: 16, memoryMiB: 32768,
+                network: .offline, fixedNodeLocked: false, clipboardSync: true
+            ),
+            contents: .init(hasProxySecret: false, hasClaudeState: false, hasBrowserState: false)
+        )
+        let archiveURL = root.appendingPathComponent("bigmac.cchbackup")
+        try BackupContainer.seal(
+            manifest: manifest, secret: nil, claudeArchiveURL: nil, browserArchiveURL: nil,
+            passphrase: "passphrase-clamp", to: archiveURL
+        )
+        let inspected = try await AccountBackupCoordinator.inspectBackup(
+            archiveURL: archiveURL, passphrase: "passphrase-clamp", store: store
+        )
+        defer { inspected.cleanup() }
+        let targetID = AccountID("smallmac")!
+        let restored = try await AccountBackupCoordinator.restoreAccount(
+            inspected: inspected,
+            options: .init(displayName: "Small Mac", targetID: targetID, allowHostDirect: false, restoreBrowserState: false),
+            store: store,
+            resourceLimits: smallLimits,
+            makeRuntime: { FakeBackupHost(config: $0, vmState: .stopped) }
+        )
+        XCTAssertEqual(restored.cpus, 8)
+        XCTAssertEqual(restored.memoryMiB, 8192)
+        let resolvedPlan = try VMResourcePlan.resolve(config: restored, purpose: .standard, limits: smallLimits)
+        XCTAssertEqual(resolvedPlan.cpus, 8)
+        XCTAssertEqual(resolvedPlan.memoryMiB, 8192)
+    }
 }

@@ -63,8 +63,8 @@ public enum PluginCommand: Equatable {
             if parameters.count > 1 { return .failure(.unexpected(parameters[1])) }
             return .success(.add(path: path))
         case .rm:
-            guard let id = parameters.first, AccountID.isValid(id) else {
-                return .failure(.invalidOption("cch plugin \(raw) 需要有效的扩展 ID（小写字母、数字或 -，最多 32 位）"))
+            guard let id = parameters.first, PluginRules.validID(id) else {
+                return .failure(.invalidOption("cch plugin \(raw) 需要有效的扩展 ID（小写字母、数字或 -，最多 27 位）"))
             }
             if parameters.count > 1 { return .failure(.unexpected(parameters[1])) }
             return .success(.remove(id))
@@ -90,13 +90,13 @@ public enum PluginCommand: Equatable {
                     return .failure(.unexpected(token))
                 }
                 guard pluginID == nil else { return .failure(.unexpected(token)) }
-                guard AccountID.isValid(token) else {
-                    return .failure(.invalidOption("cch plugin \(raw) 需要有效的扩展 ID（小写字母、数字或 -，最多 32 位）"))
+                guard PluginRules.validID(token) else {
+                    return .failure(.invalidOption("cch plugin \(raw) 需要有效的扩展 ID（小写字母、数字或 -，最多 27 位）"))
                 }
                 pluginID = token
             }
             guard let id = pluginID else {
-                return .failure(.invalidOption("cch plugin \(raw) 需要有效的扩展 ID（小写字母、数字或 -，最多 32 位）"))
+                return .failure(.invalidOption("cch plugin \(raw) 需要有效的扩展 ID（小写字母、数字或 -，最多 27 位）"))
             }
             if verb == .use { return .success(.use(id, accountFlag: accountFlag, force: force)) }
             return .success(verb == .on ? .on(id, accountFlag: accountFlag) : .off(id, accountFlag: accountFlag))
@@ -174,7 +174,7 @@ public enum PluginCommand: Equatable {
             guard let keptKeys = response.keptHostKeys else { throw invalid }
             return Self.unuseOutput(keptKeys: keptKeys)
         case .add:
-            guard let id = response.plugin, AccountID.isValid(id), let version = response.version else { throw invalid }
+            guard let id = response.plugin, PluginRules.validID(id), let version = response.version else { throw invalid }
             return "已安装本地扩展 \(id) \(version)"
         case .remove(let id):
             guard response.plugin == id else { throw invalid }

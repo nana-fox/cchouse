@@ -138,7 +138,9 @@ public enum LogicalStateScripts {
               python3 -I - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY'
         import os, shutil, sys
         src, dst = sys.argv[1], sys.argv[2]
-        def _fail(_err):
+        def _fail(err):
+            if isinstance(err, FileNotFoundError) and getattr(err, "filename", None) != src:
+                return
             sys.exit(\(verifyFailed))
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
@@ -149,7 +151,15 @@ public enum LogicalStateScripts {
                 sp = os.path.join(root, name)
                 if os.path.islink(sp) or not os.path.isfile(sp):
                     continue
-                shutil.copy2(sp, os.path.join(target_dir, name))
+                dp = os.path.join(target_dir, name)
+                try:
+                    shutil.copy2(sp, dp)
+                except FileNotFoundError:
+                    try:
+                        os.unlink(dp)
+                    except FileNotFoundError:
+                        pass
+                    continue
         PY
             fi
           }
@@ -239,6 +249,7 @@ public enum LogicalStateScripts {
             "Default/Local Extension Settings",
             "Default/Extensions",
         ]
+        forbidden_names = {"SingletonLock", "SingletonSocket", "SingletonCookie", "RunningChromeVersion", "lockfile"}
         copied = False
         def _fail(_err):
             sys.exit(\(verifyFailed))
@@ -258,11 +269,13 @@ public enum LogicalStateScripts {
             if os.path.isdir(sp):
                 dp = os.path.join(dst_root, rel)
                 for root, dirs, files in os.walk(sp, followlinks=False, onerror=_fail):
-                    dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+                    dirs[:] = [d for d in dirs if d not in forbidden_names and not os.path.islink(os.path.join(root, d))]
                     r = os.path.relpath(root, sp)
                     td = dp if r == "." else os.path.join(dp, r)
                     os.makedirs(td, mode=0o700, exist_ok=True)
                     for name in files:
+                        if name in forbidden_names:
+                            continue
                         fp = os.path.join(root, name)
                         if os.path.islink(fp) or not os.path.isfile(fp):
                             continue

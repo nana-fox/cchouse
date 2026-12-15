@@ -704,7 +704,23 @@ final class AccountDesktopApps {
         gate.invalidate()
         // The guest closes deep-link and launch admission on every result of quiesce.
         if peer.capabilities.contains(DesktopGuest.controlCapability) {
+            if context == nil {
+                await helloTask?.value
+                try Task.checkCancellation()
+            }
+            guard let runtime = self.runtime, runtime.operation == permit, permit.kind == .exportBackup,
+                  let binding = self.binding, runtime.readyVM == binding.vm,
+                  let peer = self.peer, peer.capabilities.contains(DesktopGuest.controlCapability),
+                  runtime.guest.isConnected, context != nil
+            else { throw DesktopAppError.stopUnverified }
+            let epoch = connection
+            gate.invalidate()
             try await reconcilePending(owner: permit)
+            guard self.binding?.vm == binding.vm, runtime.readyVM == binding.vm,
+                  runtime.operation == permit, runtime.guest.isConnected,
+                  connection == epoch, context != nil
+            else { throw DesktopAppError.stopUnverified }
+            try Task.checkCancellation()
             backupLeaseID = token
             let reply = try await send(.quiesce(lease: token, .backup), timeout: 10.5)
             guard case .quiescence(let result) = reply.payload,
@@ -870,7 +886,7 @@ final class AccountDesktopApps {
             await helloTask?.value
             try await reconcilePending(owner: permit)
             if context == nil, let peer, binding?.share == nil, Self.knownLegacyGuestBuilds.contains(peer.build ?? ""),
-               try registration().neverAdmitted {
+               try registration(allowHistorical: true).neverAdmitted {
                 // A proven never-admitted golden disk with a known old guest cannot have managed apps.
             } else {
                 let snapshot = try await status(nil)

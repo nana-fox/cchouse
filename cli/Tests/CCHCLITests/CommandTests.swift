@@ -625,4 +625,29 @@ final class CommandTests: XCTestCase {
         }
         wait(for: [served], timeout: 5)
     }
+
+    /// HR-3: Plugin IDs are capped at 27 bytes (`cchp-<id>` <= 32 byte Linux username limit),
+    /// while account IDs passed via `-a` still allow up to 32 bytes.
+    func testPluginIDLengthLimitIs27WhileAccountIDAllows32() throws {
+        let maxPluginID = String(repeating: "a", count: 27)
+        let tooLongPluginID = String(repeating: "a", count: 28)
+        let maxAccountID = String(repeating: "b", count: 32)
+
+        XCTAssertEqual(try Command.parse(["plugin", "on", maxPluginID, "-a", maxAccountID]).get(),
+                       .plugin(.on(maxPluginID, accountFlag: maxAccountID)))
+        XCTAssertEqual(try Command.parse(["plugin", "off", maxPluginID, "-a", maxAccountID]).get(),
+                       .plugin(.off(maxPluginID, accountFlag: maxAccountID)))
+        XCTAssertEqual(try Command.parse(["plugin", "use", maxPluginID, "-a", maxAccountID]).get(),
+                       .plugin(.use(maxPluginID, accountFlag: maxAccountID)))
+        XCTAssertEqual(try Command.parse(["plugin", "rm", maxPluginID]).get(),
+                       .plugin(.remove(maxPluginID)))
+
+        for verb in ["on", "off", "use", "rm"] {
+            let result = Command.parse(["plugin", verb, tooLongPluginID])
+            guard case .failure(.invalidOption(let message)) = result else {
+                return XCTFail("Expected 28-byte plugin ID to be rejected for \(verb): \(result)")
+            }
+            XCTAssertTrue(message.contains("27"), "Expected 27-char limit in message: \(message)")
+        }
+    }
 }

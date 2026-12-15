@@ -146,6 +146,8 @@ struct DesktopArtifactStore: Sendable {
 
     func acceptedIndex() throws -> DesktopAppIndex { try locked { try acceptedIndex(in: $0) } }
 
+    func acceptedIndexState() throws -> DesktopIndexState? { try locked { try indexState(in: $0) } }
+
     func readRevocations() throws -> [DesktopRevocation] {
         try locked { try indexState(in: $0)?.revoked ?? [] }
     }
@@ -366,9 +368,14 @@ struct DesktopArtifactStore: Sendable {
     private func referencedBundles() throws -> Set<String>? {
         var protected: Set<String> = []
         for account in try accountDirectories() {
-            guard let registration = try DesktopAppRegistration.read(in: account) else { return nil }
-            guard registration.pending == nil else { return nil }
-            protected.formUnion(registration.apps.map(\.digest))
+            do {
+                if let registration = try DesktopAppRegistration.read(in: account, root: paths.root) {
+                    guard registration.pending == nil else { return nil }
+                    protected.formUnion(registration.apps.map(\.digest))
+                }
+            } catch {
+                return nil
+            }
         }
         return protected
     }
@@ -390,7 +397,7 @@ struct DesktopArtifactStore: Sendable {
         }
         if try apps.openRegular("index.json", mode: 0o600) != nil { throw DesktopAppError.corruptState }
         for account in try accountDirectories() {
-            if let record = try DesktopAppRegistration.read(in: account),
+            if let record = try DesktopAppRegistration.read(in: account, root: paths.root),
                !record.apps.isEmpty || record.pending != nil { throw DesktopAppError.corruptState }
         }
         return nil

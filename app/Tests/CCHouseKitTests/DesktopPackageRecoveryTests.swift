@@ -718,6 +718,87 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertTrue(retry.isEmpty, "\(retry)")
     }
 
+    /// SU-4: Once desktop control handshake has failed (`context == nil`), `freezeForBackup` must
+    /// fail cleanly without setting `backupLeaseID`, so `releaseBackup` never throws `.stopUnverified`
+    /// and never forces a running VM to shut down.
+    func testFreezeForBackupAfterFailedHandshakeDoesNotSetLeaseOrFailRelease() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        var links: [Link] = []
+        defer { for link in links.reversed() { link.close() } }
+        for attempt in 1...3 {
+            let guest = links.last?.guest ?? fixture.guest
+            fixture.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+            let frame = try await guest.request("desktop_hello")
+            try await guest.reply(frame, ["ok": false, "code": "stale_generation"])
+            if attempt < 3 {
+                try await eventually(timeout: .seconds(4)) { !fixture.channel.isConnected }
+                links.append(try Link(channel: fixture.channel, generation: attempt + 1, boot: fixture.boot))
+            }
+        }
+        try await eventually { fixture.runtime.desktopApps.handshakeFailed }
+        XCTAssertTrue(fixture.runtime.desktopApps.handshakeFailed)
+        XCTAssertFalse(fixture.runtime.desktopApps.hasControl)
+
+        let permit = try XCTUnwrap(fixture.runtime.beginOperation(.exportBackup))
+        defer { fixture.runtime.finishOperation(permit) }
+        do {
+            try await fixture.runtime.desktopApps.freezeForBackup(permit)
+            XCTFail("freezeForBackup must fail when desktop context is nil")
+        } catch {
+            XCTAssertEqual(error as? DesktopAppError, .stopUnverified)
+        }
+        // Critical SU-4 invariant: releaseBackup must succeed without throwing `.stopUnverified`.
+        try await fixture.runtime.desktopApps.releaseBackup(permit)
+        XCTAssertEqual(fixture.runtime.vmState, .running)
+    }
+
+    /// SU-4: When `helloTask` is still in flight, `freezeForBackup` awaits it; if handshake succeeds,
+    /// backup quiesce proceeds cleanly.
+    func testFreezeForBackupAwaitsInFlightHandshakeBeforeQuiesce() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let service = fixture.serve { guest in
+            let hello = try await guest.request("desktop_hello")
+            try await Task.sleep(for: .milliseconds(80))
+            try await guest.reply(hello, ["events": []])
+            let status = try await guest.request("desktop_status")
+            try await guest.reply(status, guest.snapshot())
+            let freeze = try await guest.request("desktop_quiesce")
+            let lease = try XCTUnwrap(freeze["lease_id"]?.string)
+            try await guest.reply(freeze, ["quiescence": ["lease_id": lease, "purpose": "backup", "state": "clear"]])
+            let release = try await guest.request("desktop_release")
+            XCTAssertEqual(release["lease_id"]?.string, lease)
+            try await guest.reply(release, ["lease_id": lease])
+        }
+        defer { service.cancel() }
+
+        let permit = try XCTUnwrap(fixture.runtime.beginOperation(.exportBackup))
+        defer { fixture.runtime.finishOperation(permit) }
+        try await fixture.runtime.desktopApps.freezeForBackup(permit)
+        XCTAssertTrue(fixture.runtime.desktopApps.backupProofStillBound(permit))
+        try await fixture.runtime.desktopApps.releaseBackup(permit)
+        try await service.value
+    }
+
+    /// SU-6: `AccountDesktopApps.uninstall()` on a pre-desktop legacy account lacking `desktop-apps.json`
+    /// must not throw `.corruptState` when checking legacy guest bypass or settling an absent app.
+    func testUninstallHandlesPreDesktopLegacyAccountWithoutRegistrationFile() async throws {
+        let fixture = try Fixture(registration: false)
+        defer { fixture.close() }
+        let service = fixture.serve { guest in
+            try await guest.handshake()
+            let status = try await guest.request("desktop_status")
+            try await guest.reply(status, guest.snapshot(installed: false))
+        }
+        defer { service.cancel() }
+        try await fixture.runtime.desktopApps.uninstall()
+        try await service.value
+        let written = try fixture.record()
+        XCTAssertTrue(written.apps.isEmpty)
+        XCTAssertNil(written.pending)
+    }
+
     private struct Link {
         let fd: Int32
         let peer: PluginSocket

@@ -327,7 +327,7 @@ public struct PluginHostActivation {
     @discardableResult
     public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?,
                     replacingLoopback expected: String? = nil) throws -> Activation {
-        guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
+        guard PluginRules.validID(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
         return try withLock(create: true) { state in
             guard let state else { throw Failure.io }
             let initial = try stateFile(state)
@@ -559,7 +559,7 @@ public struct PluginHostActivation {
         init(_ fields: [String: Any]) throws {
             guard let account = (fields["account"] as? String).flatMap(AccountID.init),
                   let instance = (fields["account_instance_uuid"] as? String).flatMap(UUID.init(uuidString:)),
-                  let plugin = fields["plugin_id"] as? String, AccountID.isValid(plugin),
+                  let plugin = fields["plugin_id"] as? String, PluginRules.validID(plugin),
                   let tokenVersion = fields["token_version"].flatMap({ SendableJSON($0).uint64 }), tokenVersion > 0,
                   let applied = fields["applied"] as? [String: String],
                   Set(applied.keys) == Set(Key.allCases.map(\.rawValue)),

@@ -451,4 +451,87 @@ final class LogicalStateScriptsTests: XCTestCase {
         """, scriptFile.path, staged.path, zeroDest.path])
         XCTAssertEqual(zeroRes.code, LogicalStateScripts.verifyFailed)
     }
+
+    /// SU-5(a): `pack_claude_stage` must gracefully skip transient files unlinked mid-walk
+    /// instead of crashing Python under `set -eu`.
+    func testBackupPackClaudeStageSkipsVanishedTransientFile() throws {
+        let script = LogicalStateScripts.backup(dir: shareDir.path)[2]
+        let marker = "python3 -I - \"$HOME/.claude\" \"$CLAUDE_STAGE/.claude\" <<'PY'\n"
+        guard let start = script.range(of: marker)?.upperBound,
+              let end = script.range(of: "\nPY", range: start..<script.endIndex)?.lowerBound else {
+            return XCTFail("pack_claude_stage embedded python not found")
+        }
+        let embeddedPython = String(script[start..<end])
+        let scriptFile = tmpRoot.appendingPathComponent("pack_claude_stage.py")
+        try embeddedPython.write(to: scriptFile, atomically: true, encoding: .utf8)
+
+        let srcClaude = tmpRoot.appendingPathComponent("src-claude", isDirectory: true)
+        let dstClaude = tmpRoot.appendingPathComponent("dst-claude", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcClaude.appendingPathComponent("projects"), withIntermediateDirectories: true)
+        try Data(#"{"claudeAiOauth":{"accessToken":"ok"}}"#.utf8)
+            .write(to: srcClaude.appendingPathComponent(".credentials.json"))
+        try Data("ephemeral".utf8)
+            .write(to: srcClaude.appendingPathComponent("projects/transient.tmp"))
+        try Data("persisted".utf8)
+            .write(to: srcClaude.appendingPathComponent("projects/keep.json"))
+
+        // Deterministically unlink transient.tmp immediately before shutil.copy2 runs on it,
+        // reproducing an active Claude Code CLI atomically renaming/unlinking a temp file mid-walk.
+        let res = try runShell(["/usr/bin/env", "python3", "-I", "-c", """
+        import os, runpy, shutil, sys
+        real_copy2 = shutil.copy2
+        unlinked = [False]
+        def racing_copy2(src, dst, *args, **kwargs):
+            if os.path.basename(src) == "transient.tmp" and not unlinked[0]:
+                unlinked[0] = True
+                os.unlink(src)
+            return real_copy2(src, dst, *args, **kwargs)
+        shutil.copy2 = racing_copy2
+        script, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+        sys.argv = [script, src, dst]
+        runpy.run_path(script, run_name='__main__')
+        assert unlinked[0], "expected transient.tmp to be visited"
+        """, scriptFile.path, srcClaude.path, dstClaude.path])
+        XCTAssertEqual(res.code, 0, res.stderr)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dstClaude.appendingPathComponent(".credentials.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dstClaude.appendingPathComponent("projects/keep.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dstClaude.appendingPathComponent("projects/transient.tmp").path))
+    }
+
+    /// SU-5(b): `backup()` must skip `forbidden_names` inside browser `plain_dirs` so `restore()`
+    /// never rejects the resulting archive with exit 6 (`unsafeArchive`).
+    func testBackupSkipsForbiddenNamesInsideBrowserPlainDirsForCleanRestore() throws {
+        let prof = guestHome.appendingPathComponent(".config/chromium", isDirectory: true)
+        let idb = prof.appendingPathComponent("Default/IndexedDB/https_example.indexeddb.leveldb", isDirectory: true)
+        let ext = prof.appendingPathComponent("Default/Extensions/abc", isDirectory: true)
+        let nestedForbiddenDir = ext.appendingPathComponent("lockfile", isDirectory: true)
+        try FileManager.default.createDirectory(at: idb, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nestedForbiddenDir, withIntermediateDirectories: true)
+
+        try Data("ok".utf8).write(to: idb.appendingPathComponent("000001.ldb"))
+        for name in ["SingletonLock", "SingletonSocket", "SingletonCookie", "RunningChromeVersion", "lockfile"] {
+            try Data("forbidden".utf8).write(to: idb.appendingPathComponent(name))
+        }
+        try Data("nested".utf8).write(to: nestedForbiddenDir.appendingPathComponent("inside.txt"))
+        try Data("{\"ok\":true}".utf8).write(to: ext.appendingPathComponent("manifest.json"))
+
+        let bRes = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
+        XCTAssertEqual(bRes.code, 0, bRes.stderr)
+
+        let browserArchive = shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName)
+        let entries = try tarEntries(at: browserArchive)
+        for forbidden in ["SingletonLock", "SingletonSocket", "SingletonCookie", "RunningChromeVersion", "lockfile"] {
+            XCTAssertFalse(entries.contains(where: { ($0 as NSString).lastPathComponent == forbidden }),
+                           "Unexpected forbidden entry \(forbidden) in \(entries)")
+        }
+
+        let restoredHome = tmpRoot.appendingPathComponent("restored-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: restoredHome, withIntermediateDirectories: true)
+        let rRes = try runShell(LogicalStateScripts.restore(dir: shareDir.path), home: restoredHome)
+        XCTAssertEqual(rRes.code, 0, "restore failed: \(rRes.stderr)")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: restoredHome.appendingPathComponent(".config/chromium/Default/IndexedDB/https_example.indexeddb.leveldb/000001.ldb").path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: restoredHome.appendingPathComponent(".config/chromium/Default/Extensions/abc/manifest.json").path))
+    }
 }

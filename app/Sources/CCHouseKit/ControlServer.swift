@@ -639,12 +639,12 @@ final class ControlServer {
 
     private func attachV2(_ session: AttachV2, account rt: AccountRuntime, model: AppModel, fd: Int32) {
         if session.isVersionProbe {
-            if rt.vmState != .running {
-                finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
-                return
-            }
             if let startupError = rt.guestStartupError {
                 finish(fd, ControlResponse.error(startupError, code: "start_failed"))
+                return
+            }
+            if !Self.isGuestReadyForDirectAttach(rt) {
+                finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
                 return
             }
         } else if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
@@ -678,10 +678,10 @@ final class ControlServer {
         if session.isVersionProbe {
             if let startupError = rt.guestStartupError {
                 open(.failure(RuntimeError(startupError)))
-            } else if let vm = rt.vm {
+            } else if Self.isGuestReadyForDirectAttach(rt), let vm = rt.vm {
                 open(.success(vm))
             } else {
-                open(.failure(RuntimeError(rt.lastError ?? "账号环境未运行")))
+                finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
             }
         } else {
             withRunningVM(rt, pending: pending, open)
@@ -862,13 +862,17 @@ final class ControlServer {
         }
     }
 
+    static func isGuestReadyForDirectAttach(_ rt: AccountRuntime) -> Bool {
+        rt.vmState == .running && !rt.awaitingGuestStartup && rt.guestStartupError == nil
+    }
+
     private func withRunningVM(_ rt: AccountRuntime, pending: PendingHandshake? = nil,
                                _ body: @escaping (Result<VZVirtualMachine, Error>) -> Void) {
         if let startupError = rt.guestStartupError {
             body(.failure(RuntimeError(startupError)))
             return
         }
-        if rt.vmState == .running, let vm = rt.vm {
+        if Self.isGuestReadyForDirectAttach(rt), let vm = rt.vm {
             body(.success(vm))
             return
         }
@@ -883,7 +887,7 @@ final class ControlServer {
             case .success:
                 if let startupError = rt.guestStartupError {
                     body(.failure(RuntimeError(startupError)))
-                } else if rt.vmState == .running, let vm = rt.vm {
+                } else if Self.isGuestReadyForDirectAttach(rt), let vm = rt.vm {
                     body(.success(vm))
                 } else {
                     body(.failure(RuntimeError(rt.lastError ?? "启动失败")))

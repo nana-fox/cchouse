@@ -161,7 +161,7 @@ struct AccountPluginSettings: Codable, Equatable, Sendable {
         let rawUUID = try fields.decode(String.self, forKey: .accountInstanceUUID)
         plugins = try fields.decode([String: Intent].self, forKey: .plugins)
         guard version == 1, rawUUID.utf8.count == 36, let uuid = UUID(uuidString: rawUUID),
-              plugins.keys.allSatisfy(AccountID.isValid) else { throw PluginStoreError.settingsUnreadable }
+              plugins.keys.allSatisfy(PluginRules.validID) else { throw PluginStoreError.settingsUnreadable }
         accountInstanceUUID = uuid
     }
 

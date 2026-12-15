@@ -1,6 +1,6 @@
-import AppKit
 import CCHCore
 import Foundation
+import os
 
 /// 偏好设置 → 「安装 cch 命令行工具」: two symlinks to the `cch` inside this app bundle, in
 /// `/usr/local/bin` when writable, else `~/.local/bin` (no admin needed; PATH hint shown).
@@ -183,19 +183,125 @@ struct CLIInstaller {
         """
     }
 
-    /// Link or remove both system commands through the standard administrator prompt.
-    static func runPrivileged(link bundled: String?) throws {
+    struct OsascriptResult: Equatable, Sendable {
+        let exitCode: Int32
+        let stderr: String
+    }
+
+    static func isUserCanceled(stderr: String) -> Bool {
+        stderr.contains("(-128)")
+    }
+
+    /// Runs `/usr/bin/osascript` asynchronously off `@MainActor` (and off the Swift cooperative thread pool),
+    /// feeding `source` via stdin so the privileged shell command never appears in process `argv`.
+    static func runOsascript(
+        _ source: String,
+        executableURL: URL = URL(fileURLWithPath: "/usr/bin/osascript")
+    ) async throws -> OsascriptResult {
+        final class ProcessBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var process: Process?
+            private var cancelled = false
+
+            func attach(_ p: Process) -> Bool {
+                lock.withLock {
+                    if cancelled { return false }
+                    process = p
+                    return true
+                }
+            }
+
+            var isCancelled: Bool { lock.withLock { cancelled } }
+
+            func cancel() {
+                let target: Process? = lock.withLock {
+                    cancelled = true
+                    return process
+                }
+                if let target, target.isRunning { target.terminate() }
+            }
+        }
+
+        let box = ProcessBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard !box.isCancelled else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let process = Process()
+                    process.executableURL = executableURL
+                    let inPipe = Pipe()
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    process.standardInput = inPipe
+                    process.standardOutput = outPipe
+                    process.standardError = errPipe
+                    do {
+                        try process.run()
+                    } catch {
+                        try? inPipe.fileHandleForWriting.close()
+                        continuation.resume(throwing: Failure(description: "无法请求管理员权限"))
+                        return
+                    }
+                    guard box.attach(process) else {
+                        if process.isRunning { process.terminate() }
+                        try? inPipe.fileHandleForWriting.close()
+                        process.waitUntilExit()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+
+                    // Drain stdout & stderr concurrently so child output can never fill a pipe buffer and deadlock.
+                    let stderrBox = OSAllocatedUnfairLock(initialState: Data())
+                    let drainGroup = DispatchGroup()
+                    drainGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        defer { drainGroup.leave() }
+                        _ = try? outPipe.fileHandleForReading.readToEnd()
+                    }
+                    drainGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        defer { drainGroup.leave() }
+                        let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                        stderrBox.withLock { $0 = data }
+                    }
+
+                    try? inPipe.fileHandleForWriting.write(contentsOf: Data(source.utf8))
+                    try? inPipe.fileHandleForWriting.close()
+
+                    process.waitUntilExit()
+                    drainGroup.wait()
+                    if box.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let errText = String(data: stderrBox.withLock { $0 }, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    continuation.resume(returning: OsascriptResult(exitCode: process.terminationStatus, stderr: errText))
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    /// Link or remove both system commands through the standard administrator prompt without blocking `@MainActor`.
+    static func runPrivileged(
+        link bundled: String?,
+        systemLink: String = Self.systemLink,
+        runScript: @escaping @Sendable (String) async throws -> OsascriptResult = { try await runOsascript($0) }
+    ) async throws {
         if let bundled, let conflict = conflict(in: [systemLink], bundled: bundled) { throw conflict }
-        let cmd = privilegedShellCommand(link: bundled)
+        let cmd = privilegedShellCommand(link: bundled, systemLinks: [systemLink, claudeLink(for: systemLink)])
         let source = "do shell script \"\(appleScriptEscape(cmd))\" with administrator privileges"
-        var err: NSDictionary?
-        guard let script = NSAppleScript(source: source) else { throw Failure(description: "无法请求管理员权限") }
-        script.executeAndReturnError(&err)
-        if let err {
-            let code = err[NSAppleScript.errorNumber] as? Int
-            if code == -128 { throw Failure(description: "已取消") }
+        let result = try await runScript(source)
+        if result.exitCode != 0 {
+            if isUserCanceled(stderr: result.stderr) { throw Failure(description: "已取消") }
             if let bundled, let conflict = conflict(in: [systemLink], bundled: bundled) { throw conflict }
-            throw Failure(description: "管理员操作失败：\(err[NSAppleScript.errorMessage] as? String ?? "未知错误")")
+            let detail = result.stderr.isEmpty ? "未知错误" : result.stderr
+            throw Failure(description: "管理员操作失败：\(detail)")
         }
     }
 

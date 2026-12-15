@@ -240,10 +240,16 @@ final class ShareFenceCoordinator {
                         guard connection == epoch else { return }
                         active = outcome.active
                         errors = outcome.errors
-                        hadActiveBinds = desired.enabled && !active.isEmpty
+                        if outcome.acknowledged {
+                            hadActiveBinds = desired.enabled && !active.isEmpty
+                        } else if desired.enabled && !specs.isEmpty {
+                            hadActiveBinds = true
+                        }
                         guard revision == target else { continue }
+                        guard outcome.acknowledged else {
+                            throw ReconcileFailure.transient(desired.enabled ? "账号环境未确认同路径挂载" : "未能确认已解除同路径挂载")
+                        }
                         if !desired.enabled {
-                            guard outcome.acknowledged else { throw ReconcileFailure.transient("未能确认已解除同路径挂载") }
                             needsBindCleanup = false
                         }
                     } else if desired.enabled {
@@ -290,7 +296,13 @@ final class ShareFenceCoordinator {
                 transientFailures += 1
                 if transientFailures >= maxTransientRetries {
                     failedRevision = target
-                    failureKind = .transient("共享目录同步失败")
+                    let reason: String
+                    if case ReconcileFailure.transient(let detail) = error {
+                        reason = detail
+                    } else {
+                        reason = "共享目录同步失败"
+                    }
+                    failureKind = .transient(reason)
                     changed()
                     return
                 }

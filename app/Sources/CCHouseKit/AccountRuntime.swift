@@ -2869,6 +2869,7 @@ extension AccountRuntime {
             systemUpgradeSkip = nil
             upgradeRetryLock = nil
             upgradeModifiedPaths = []
+            refreshRestoreMarkers()
         }
         if let error = result.1 { throw error }
     }

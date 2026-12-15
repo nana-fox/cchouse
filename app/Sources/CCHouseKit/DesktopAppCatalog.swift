@@ -446,7 +446,7 @@ extension DesktopArtifactStore {
             throw DownloadTimeout()
         } catch is CancellationError {
             throw CancellationError()
-        } catch {
+        } catch let v2Error {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
             let data = try await https.desktop(url: DesktopAppIndex.officialURL,
@@ -454,7 +454,18 @@ extension DesktopArtifactStore {
                                                deadline: deadline)
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
-            return try accept(data)
+            do {
+                return try accept(data)
+            } catch DesktopAppError.rollback {
+                if let candidate = try? DesktopAppIndex.verify(data, keys: keys, now: now()),
+                   candidate.version == 1,
+                   let previous = try? acceptedIndexState(),
+                   previous.effectiveIndexVersion == 2,
+                   candidate.serial == previous.serial {
+                    throw v2Error
+                }
+                throw DesktopAppError.rollback
+            }
         }
     }
 }

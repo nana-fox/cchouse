@@ -80,9 +80,20 @@ struct PluginArtifactStore: Sendable {
             throw error
         } catch is CancellationError {
             throw CancellationError()
-        } catch {
+        } catch let v2Error {
             let v1 = try await https.index(url: PluginIndex.officialURL)
-            return try await acceptSignedIndex(v1)
+            do {
+                return try await acceptSignedIndex(v1)
+            } catch PluginStoreError.indexRollback {
+                if let candidate = try? PluginIndex.verify(v1, keys: keys, now: now()),
+                   candidate.version == 1,
+                   let previous = try? await withLibraryLock({ try indexState(in: $0) }),
+                   previous.effectiveIndexVersion == 2,
+                   candidate.serial == previous.serial {
+                    throw v2Error
+                }
+                throw PluginStoreError.indexRollback
+            }
         }
     }
 

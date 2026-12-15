@@ -92,4 +92,37 @@ final class PluginWireTests: XCTestCase {
         XCTAssertEqual(generation, 7)
         XCTAssertEqual(status.instanceID, instance)
     }
+
+    /// HR-3: Guest plugin protocol and control protocol enforce 27-byte plugin ID cap while allowing 32-byte account IDs.
+    func testPluginProtocolEnforces27BytePluginIDLimit() throws {
+        let valid27 = String(repeating: "p", count: 27)
+        let invalid28 = String(repeating: "p", count: 28)
+        let account32 = String(repeating: "a", count: 32)
+        let digest = String(repeating: "0", count: 64)
+
+        XCTAssertNoThrow(try GuestPluginProtocol.Handshake(bootID: boot, generation: 1, pluginID: valid27, instanceID: instance).line())
+        XCTAssertThrowsError(try GuestPluginProtocol.Handshake(bootID: boot, generation: 1, pluginID: invalid28, instanceID: instance).line())
+
+        let validSync = GuestPluginProtocol.Sync(
+            bootID: boot, generation: 1,
+            items: [.init(id: valid27, version: "0.1.0", sha256: digest, treeSHA256: digest, entry: "bin/p", enabled: true)],
+            stopIDs: []
+        )
+        XCTAssertNoThrow(try GuestProtocol.Request.pluginSync(validSync).line(id: "1"))
+
+        let badItemSync = GuestPluginProtocol.Sync(
+            bootID: boot, generation: 1,
+            items: [.init(id: invalid28, version: "0.1.0", sha256: digest, treeSHA256: digest, entry: "bin/p", enabled: true)],
+            stopIDs: []
+        )
+        XCTAssertThrowsError(try GuestProtocol.Request.pluginSync(badItemSync).line(id: "1"))
+
+        let badStopSync = GuestPluginProtocol.Sync(bootID: boot, generation: 1, items: [], stopIDs: [invalid28])
+        XCTAssertThrowsError(try GuestProtocol.Request.pluginSync(badStopSync).line(id: "1"))
+
+        let okControl = Data(#"{"cmd":"plugin_on","plugin":"\#(valid27)","account_flag":"\#(account32)"}"#.utf8)
+        XCTAssertNoThrow(try ControlRequest.parse(okControl).get())
+        let badControl = Data(#"{"cmd":"plugin_on","plugin":"\#(invalid28)","account_flag":"\#(account32)"}"#.utf8)
+        XCTAssertThrowsError(try ControlRequest.parse(badControl).get())
+    }
 }

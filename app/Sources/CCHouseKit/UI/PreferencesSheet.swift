@@ -191,14 +191,14 @@ struct PreferencesSheet: View {
             }
         case .notInstalled:
             CCSettingsRow(title: "终端命令 cch", subtitle: "在 Mac 终端启动账号里的 Claude Code") {
-                Button("启用") { model.installCLI() }.buttonStyle(.cc)
+                Button("启用") { model.installCLI() }.buttonStyle(.cc).disabled(model.cliBusy)
             }
         case .stale(let at):
             CCSettingsRow(title: "终端命令 cch", subtitle: Self.displayPath(at), mono: true) {
                 HStack(spacing: 8) {
                     HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("需修复") }
                         .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                    Button("修复") { model.installCLI() }.buttonStyle(.cc)
+                    Button("修复") { model.installCLI() }.buttonStyle(.cc).disabled(model.cliBusy)
                 }
             }
         case .foreign(let at):
@@ -212,7 +212,7 @@ struct PreferencesSheet: View {
                     HStack(spacing: 8) {
                         HStack(spacing: 5) { StatusDot(color: Palette.green); Text("已安装") }
                             .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                        Button("移除") { model.uninstallCLI() }.buttonStyle(.cc)
+                        Button("移除") { model.uninstallCLI() }.buttonStyle(.cc).disabled(model.cliBusy)
                     }
                 }
                 if let hint = CLIInstaller.pathHint(for: at) {
@@ -232,6 +232,7 @@ struct PreferencesSheet: View {
                         Button("安装到系统目录（需管理员权限）") { model.installCLIAsAdmin() }
                             .buttonStyle(.ccLink)
                             .padding(.leading, -5)
+                            .disabled(model.cliBusy)
                     }
                     .padding(.horizontal, 11).padding(.vertical, 9)
                     // A white inset, so it does not stack a second gray on the group's surface.

@@ -83,4 +83,24 @@ final class PluginManifestTests: XCTestCase {
         XCTAssertNil(paths.pluginSecret(account, pluginID: "../hello-http"))
         XCTAssertNil(paths.pluginArtifact("../hello-http"))
     }
+
+    /// HR-3: Host plugin ID validation enforces <= 27 bytes to match guest `cchp-<id>` <= 32 bytes.
+    func testPluginIDMaxLengthIs27Bytes() throws {
+        let valid27 = String(repeating: "a", count: 27)
+        let invalid28 = String(repeating: "a", count: 28)
+        let invalid32 = String(repeating: "a", count: 32)
+
+        let okManifest = Self.manifest.replacingOccurrences(of: #""id":"hello-http""#, with: #""id":"\#(valid27)""#)
+        XCTAssertEqual(try PluginManifest.decode(Data(okManifest.utf8)).id, valid27)
+
+        for bad in [invalid28, invalid32] {
+            let badManifest = Self.manifest.replacingOccurrences(of: #""id":"hello-http""#, with: #""id":"\#(bad)""#)
+            XCTAssertThrowsError(try PluginManifest.decode(Data(badManifest.utf8)), "Expected \(bad.count)-byte plugin ID to fail")
+        }
+
+        let paths = CCHPaths(root: FileManager.default.temporaryDirectory)
+        let account32 = try XCTUnwrap(AccountID(String(repeating: "b", count: 32)))
+        XCTAssertNotNil(paths.pluginSecret(account32, pluginID: valid27))
+        XCTAssertNil(paths.pluginSecret(account32, pluginID: invalid28))
+    }
 }

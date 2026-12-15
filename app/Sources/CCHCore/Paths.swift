@@ -85,7 +85,7 @@ public struct CCHPaths: Sendable, Equatable {
     }
 
     public func pluginSecret(_ account: AccountID, pluginID: String) -> URL? {
-        guard AccountID.isValid(pluginID) else { return nil }
+        guard PluginRules.validID(pluginID) else { return nil }
         return pluginSecretsDir.appendingPathComponent(account.rawValue, isDirectory: true)
             .appendingPathComponent("\(pluginID).json")
     }
