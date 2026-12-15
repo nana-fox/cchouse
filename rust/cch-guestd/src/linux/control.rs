@@ -313,9 +313,13 @@ impl Control {
                 return Ok(json!({"adjusted": clock::sync_time(unix_secs)?}));
             }
             Operation::SyncGeo(request) => {
-                let result = geo::sync_timezone(&request.timezone)?;
+                let timezone = request.timezone;
+                let target = timezone.clone();
+                let result = tokio::task::spawn_blocking(move || geo::sync_timezone(&target))
+                    .await
+                    .map_err(|_| io::Error::other("sync_geo task failed"))??;
                 return Ok(json!({
-                    "timezone": request.timezone,
+                    "timezone": timezone,
                     "changed": result.changed,
                 }));
             }

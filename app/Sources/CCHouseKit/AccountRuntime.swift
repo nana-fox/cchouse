@@ -366,7 +366,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var hostMemoryPressure: () -> HostMemoryPressureLevel = { HostMemoryPressureMonitor.shared.currentLevel }
     var vmResourceLimits: () -> VMResourcePlan.FrameworkLimits = { .current }
     var hostTimeZoneIdentifier: () -> String = { TimeZone.autoupdatingCurrent.identifier }
-    private var lastSyncedGuestTimeZone: String?
+    private(set) var lastSyncedGuestTimeZone: String?
+    private var geoSyncGeneration: UInt64 = 0
     #if DEBUG
     var onStartVMForTesting: ((VMResourcePlan, VMBootPurpose, ((Result<Void, Error>) -> Void)?) -> Bool)?
     var onStopForTesting: ((@escaping () -> Void) -> Void)?
@@ -668,6 +669,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.pingEpoch = UUID()
             self.lastSyncedGuestTimeZone = nil
+            self.geoSyncGeneration &+= 1
             self.plugins.disconnected()
             self.desktopApps.disconnected()
             if self.operation?.kind == .exportBackup, self.activeBootNetworkOverride == nil {
@@ -1730,6 +1732,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         lastShareMountError = nil
         lastGuestdBootID = nil
         lastSyncedGuestTimeZone = nil
+        geoSyncGeneration &+= 1
         pingEpoch = UUID()
         cancelWakeClockSync()
         cancelWakeRecheck()
@@ -1972,12 +1975,38 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     /// Best effort: an older guestd answers `ok: false` for the unknown op, which changes nothing here.
+    /// `lastSyncedGuestTimeZone` is recorded only after guestd confirms `ok: true` for the current
+    /// request generation. In `fixed_node` mode, a guest rejection of a non-`Etc/UTC` timezone
+    /// immediately falls back to `Etc/UTC` so a prior host timezone can never linger on the guest.
     func syncGuestGeo(force: Bool = false) {
         guard vmState == .running || vmState == .starting, guest.isConnected else { return }
         let timezone = resolvedGuestTimeZone()
         if !force, lastSyncedGuestTimeZone == timezone { return }
-        lastSyncedGuestTimeZone = timezone
-        guest.send(.syncGeo(timezone: timezone))
+        if force { lastSyncedGuestTimeZone = nil }
+        geoSyncGeneration &+= 1
+        let generation = geoSyncGeneration
+        sendGuestGeo(timezone,
+                     generation: generation,
+                     allowFallback: geoTimeZoneMode == .fixedNode && timezone != GeoTimeZone.fallback)
+    }
+
+    private func sendGuestGeo(_ timezone: String, generation: UInt64, allowFallback: Bool) {
+        guest.send(.syncGeo(timezone: timezone)) { [weak self] result in
+            guard let self, self.geoSyncGeneration == generation,
+                  self.vmState == .running || self.vmState == .starting,
+                  self.guest.isConnected else { return }
+            switch result {
+            case .success:
+                self.lastSyncedGuestTimeZone = timezone
+            case .failure(let error):
+                if allowFallback,
+                   self.geoTimeZoneMode == .fixedNode,
+                   timezone != GeoTimeZone.fallback,
+                   !(error is CancellationError) {
+                    self.sendGuestGeo(GeoTimeZone.fallback, generation: generation, allowFallback: false)
+                }
+            }
+        }
     }
 
     /// Forwarded by AppModel on `NSSystemTimeZoneDidChange`.

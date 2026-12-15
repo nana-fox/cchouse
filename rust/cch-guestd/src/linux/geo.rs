@@ -10,10 +10,12 @@
 //!   untrusted, or directory symlink is rejected.
 //! - The resolved leaf must be a regular file (`S_ISREG`) within `MAX_TZIF_BYTES` starting with
 //!   the 4-byte `TZif` magic header.
-//! - `/etc` is opened with `O_DIRECTORY | O_NOFOLLOW` and verified before atomically writing
-//!   `/etc/localtime` (`0644`) and `/etc/timezone` (`"<iana>\n"`, `0644`) via temp file, `fsync`,
-//!   and `renameat`, triggering Chromium's `TimeZoneMonitorLinux` `inotify` watcher for live
-//!   hot-reload without restarting Chromium.
+//! - `/etc` is opened with `O_DIRECTORY | O_NOFOLLOW` and verified before atomically updating
+//!   `/etc/localtime` to the relative symlink `../usr/share/zoneinfo/<iana>` (via `symlinkat`,
+//!   `renameat`, and `fsync` of `/etc`, matching `timedatectl` and ICU `detectHostTimeZone` so
+//!   Chromium reports the exact IANA ID) and atomically writing `/etc/timezone` (`"<iana>\n"`,
+//!   `0644`) via temp file, `fsync`, and `renameat`, triggering Chromium's `TimeZoneMonitorLinux`
+//!   `inotify` watcher for live hot-reload without restarting Chromium.
 
 use std::{
     ffi::{CStr, CString},
@@ -84,7 +86,7 @@ pub(crate) fn sync_timezone_in_root(
     verify_owned_dir(&root_fd, owner_uid, owner_gid)?;
 
     let zoneinfo = open_dir_chain(&root_fd, &["usr", "share", "zoneinfo"], owner_uid, owner_gid)?;
-    let tzif_bytes = read_verified_tzif(&zoneinfo, timezone, owner_uid, owner_gid)?;
+    verify_zoneinfo_tzif(&zoneinfo, timezone, owner_uid, owner_gid)?;
 
     let etc = open_dir_chain(&root_fd, &["etc"], owner_uid, owner_gid)?;
 
@@ -95,10 +97,10 @@ pub(crate) fn sync_timezone_in_root(
         None
     };
 
-    let localtime_changed = ensure_etc_file(
+    let localtime_target = format!("../usr/share/zoneinfo/{timezone}");
+    let localtime_changed = ensure_etc_localtime_symlink(
         &etc,
-        c"localtime",
-        &tzif_bytes,
+        &localtime_target,
         owner_uid,
         owner_gid,
         chown_to,
@@ -119,12 +121,12 @@ pub(crate) fn sync_timezone_in_root(
     })
 }
 
-fn read_verified_tzif(
+fn verify_zoneinfo_tzif(
     zoneinfo: &File,
     timezone: &str,
     owner_uid: u32,
     owner_gid: u32,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<()> {
     let mut current_rel = timezone.to_owned();
     for hop in 0..=MAX_SYMLINK_HOPS {
         if !is_valid_iana_timezone(&current_rel) {
@@ -175,7 +177,7 @@ fn read_verified_tzif(
             if &bytes[..TZIF_MAGIC.len()] != TZIF_MAGIC {
                 return Err(invalid("zoneinfo file missing TZif magic header"));
             }
-            return Ok(bytes);
+            return Ok(());
         }
 
         let error = io::Error::last_os_error();
@@ -288,6 +290,137 @@ fn resolve_relative_zoneinfo_symlink(
         ));
     }
     Ok(next_rel)
+}
+
+/// Ensures `<etc>/localtime` is a root-owned relative symlink pointing to `expected_target`
+/// (`../usr/share/zoneinfo/<iana>`). Existing regular files or stale symlinks are atomically
+/// replaced via `symlinkat` + `renameat` + `fsync(etc_fd)` without ever following the target.
+fn ensure_etc_localtime_symlink(
+    etc: &File,
+    expected_target: &str,
+    owner_uid: u32,
+    owner_gid: u32,
+    chown_to: Option<(u32, u32)>,
+) -> io::Result<bool> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: etc is an open directory fd, "localtime" is NUL-terminated, st is writable.
+    let stat_rc = unsafe {
+        libc::fstatat(
+            etc.as_raw_fd(),
+            c"localtime".as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc == 0 {
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFDIR {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "target timezone path is a directory",
+            ));
+        }
+        if ftype == libc::S_IFLNK && st.st_uid == owner_uid && st.st_gid == owner_gid {
+            let mut buf = [0u8; MAX_SYMLINK_TARGET_BYTES + 1];
+            // SAFETY: etc is open, "localtime" is NUL-terminated, buf is writable for buf.len().
+            let len = unsafe {
+                libc::readlinkat(
+                    etc.as_raw_fd(),
+                    c"localtime".as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if len > 0
+                && (len as usize) <= MAX_SYMLINK_TARGET_BYTES
+                && &buf[..len as usize] == expected_target.as_bytes()
+            {
+                return Ok(false);
+            }
+        }
+    } else {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
+
+    atomic_replace_symlink_in_dir(etc, c"localtime", expected_target, chown_to)?;
+    Ok(true)
+}
+
+fn atomic_replace_symlink_in_dir(
+    dir: &File,
+    target_name: &CStr,
+    link_target: &str,
+    chown_to: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let target_str = target_name.to_string_lossy();
+    let link_target_c = CString::new(link_target).map_err(|_| invalid("invalid symlink target"))?;
+    let mut created: Option<CString> = None;
+    for _ in 0..TEMP_ATTEMPTS {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = CString::new(format!(
+            ".{target_str}.cch-geo.tmp.{}.{seq}",
+            std::process::id()
+        ))
+        .map_err(io::Error::other)?;
+        // SAFETY: dir is an open directory fd and both strings are NUL-terminated.
+        let rc = unsafe {
+            libc::symlinkat(
+                link_target_c.as_ptr(),
+                dir.as_raw_fd(),
+                candidate.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            created = Some(candidate);
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let temp_name = created.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create unique temp symlink",
+        )
+    })?;
+
+    let result = (|| -> io::Result<()> {
+        if let Some((uid, gid)) = chown_to {
+            // SAFETY: dir is an open directory fd and temp_name is NUL-terminated.
+            checked(unsafe {
+                libc::fchownat(
+                    dir.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    uid,
+                    gid,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            })?;
+        }
+        // SAFETY: dir is an open directory fd and both names are single NUL-terminated components.
+        checked(unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                temp_name.as_ptr(),
+                dir.as_raw_fd(),
+                target_name.as_ptr(),
+            )
+        })?;
+        dir.sync_all()
+    })();
+
+    if result.is_err() {
+        // SAFETY: unlink the temp symlink we created inside dir.
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), temp_name.as_ptr(), 0);
+        }
+    }
+    result
 }
 
 /// Ensures `<etc>/<name>` is a root-owned `0644` regular file containing `expected_bytes`.
@@ -542,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_localtime_and_timezone_atomically_and_is_idempotent() {
+    fn writes_localtime_symlink_and_timezone_atomically_and_is_idempotent() {
         let root = TempRoot::new("basic");
         let (uid, gid) = current_owner();
         let tokyo = mock_tzif(b"JST-9");
@@ -550,7 +683,7 @@ mod tests {
         root.write_zone("Asia/Tokyo", &tokyo);
         root.write_zone("Etc/UTC", &utc);
 
-        // Simulate Debian stock symlink for /etc/localtime -> /usr/share/zoneinfo/Etc/UTC.
+        // Simulate Debian stock absolute symlink for /etc/localtime -> /usr/share/zoneinfo/Etc/UTC.
         let localtime = root.0.join("etc/localtime");
         let timezone = root.0.join("etc/timezone");
         symlink("/usr/share/zoneinfo/Etc/UTC", &localtime).unwrap();
@@ -560,8 +693,14 @@ mod tests {
         assert!(first.changed);
 
         let lt_meta = fs::symlink_metadata(&localtime).unwrap();
-        assert!(lt_meta.is_file(), "localtime symlink must be replaced with a regular file");
-        assert_eq!(lt_meta.mode() & 0o7777, 0o644);
+        assert!(
+            lt_meta.file_type().is_symlink(),
+            "localtime must be an atomic relative symlink"
+        );
+        assert_eq!(
+            fs::read_link(&localtime).unwrap(),
+            PathBuf::from("../usr/share/zoneinfo/Asia/Tokyo")
+        );
         assert_eq!(fs::read(&localtime).unwrap(), tokyo);
 
         let tz_meta = fs::symlink_metadata(&timezone).unwrap();
@@ -575,11 +714,26 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&localtime).unwrap().ino(), lt_meta.ino());
         assert_eq!(fs::symlink_metadata(&timezone).unwrap().ino(), tz_meta.ino());
 
-        // Switching to Etc/UTC works cleanly.
+        // Switching to Etc/UTC replaces symlink target atomically.
         let third = sync_timezone_in_root(&root.0, "Etc/UTC", uid, gid).unwrap();
         assert!(third.changed);
+        assert_eq!(
+            fs::read_link(&localtime).unwrap(),
+            PathBuf::from("../usr/share/zoneinfo/Etc/UTC")
+        );
         assert_eq!(fs::read(&localtime).unwrap(), utc);
         assert_eq!(fs::read(&timezone).unwrap(), b"Etc/UTC\n");
+
+        // Replacing an existing regular file /etc/localtime with the relative symlink also works.
+        fs::remove_file(&localtime).unwrap();
+        fs::write(&localtime, &utc).unwrap();
+        let fourth = sync_timezone_in_root(&root.0, "Etc/UTC", uid, gid).unwrap();
+        assert!(fourth.changed);
+        assert!(fs::symlink_metadata(&localtime).unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&localtime).unwrap(),
+            PathBuf::from("../usr/share/zoneinfo/Etc/UTC")
+        );
 
         // Ensure no temp files remain in /etc.
         let entries: Vec<_> = fs::read_dir(root.0.join("etc"))
@@ -599,6 +753,10 @@ mod tests {
         let result =
             sync_timezone_in_root(&root.0, "America/Argentina/Buenos_Aires", uid, gid).unwrap();
         assert!(result.changed);
+        assert_eq!(
+            fs::read_link(root.0.join("etc/localtime")).unwrap(),
+            PathBuf::from("../usr/share/zoneinfo/America/Argentina/Buenos_Aires")
+        );
         assert_eq!(fs::read(root.0.join("etc/localtime")).unwrap(), ba);
         assert_eq!(
             fs::read(root.0.join("etc/timezone")).unwrap(),
@@ -698,7 +856,8 @@ mod tests {
         symlink("LoopA", root.0.join("usr/share/zoneinfo/Asia/LoopB")).unwrap();
         assert!(sync_timezone_in_root(&root.0, "Asia/LoopA", uid, gid).is_err());
 
-        // 5. Valid Debian-style relative intra-zoneinfo leaf aliases -> ACCEPTED.
+        // 5. Valid Debian-style relative intra-zoneinfo leaf aliases -> ACCEPTED, and
+        // /etc/localtime preserves the exact requested IANA ID (matching timedatectl / ICU).
         symlink(
             "Brussels",
             root.0.join("usr/share/zoneinfo/Europe/Amsterdam"),
@@ -706,6 +865,10 @@ mod tests {
         .unwrap();
         let ams = sync_timezone_in_root(&root.0, "Europe/Amsterdam", uid, gid).unwrap();
         assert!(ams.changed);
+        assert_eq!(
+            fs::read_link(root.0.join("etc/localtime")).unwrap(),
+            PathBuf::from("../usr/share/zoneinfo/Europe/Amsterdam")
+        );
         assert_eq!(fs::read(root.0.join("etc/localtime")).unwrap(), brussels);
         assert_eq!(
             fs::read(root.0.join("etc/timezone")).unwrap(),
@@ -725,6 +888,10 @@ mod tests {
         .unwrap();
         let pac = sync_timezone_in_root(&root.0, "US/Pacific", uid, gid).unwrap();
         assert!(pac.changed);
+        assert_eq!(
+            fs::read_link(root.0.join("etc/localtime")).unwrap(),
+            PathBuf::from("../usr/share/zoneinfo/US/Pacific")
+        );
         assert_eq!(fs::read(root.0.join("etc/localtime")).unwrap(), la);
         assert_eq!(fs::read(root.0.join("etc/timezone")).unwrap(), b"US/Pacific\n");
     }
