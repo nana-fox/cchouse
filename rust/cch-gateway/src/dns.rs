@@ -27,6 +27,7 @@ use crate::{
 
 const HEADER_LEN: usize = 12;
 const DNS_TIMEOUT: Duration = Duration::from_secs(8);
+const REUSE_BUDGET: Duration = Duration::from_millis(2_500);
 const PREFERRED_BUDGET: Duration = Duration::from_secs(5);
 const PORT_443_BUDGET: Duration = Duration::from_secs(4);
 const DNS_IDLE: Duration = Duration::from_secs(10);
@@ -148,9 +149,14 @@ fn simple_edns(message: &Message) -> bool {
         .is_none_or(|edns| edns.version() == 0 && edns.options().options.is_empty())
 }
 
+struct PooledStream {
+    resolver: usize,
+    stream: TcpStream,
+}
+
 #[derive(Default)]
 pub(crate) struct Pool {
-    lanes: [Mutex<Option<TcpStream>>; 2],
+    lanes: [Mutex<Option<PooledStream>>; 2],
     // Zero starts at resolver index 0 without a verified route. Otherwise this
     // is the index plus one, including when admission verified resolver 0.
     preferred: AtomicUsize,
@@ -162,7 +168,7 @@ impl Pool {
         self.preferred.store(index + 1, Ordering::Relaxed);
     }
 
-    async fn acquire(&self) -> MutexGuard<'_, Option<TcpStream>> {
+    async fn acquire(&self) -> MutexGuard<'_, Option<PooledStream>> {
         let [first, second] = &self.lanes;
         if let Ok(lane) = first.try_lock() {
             return lane;
@@ -187,34 +193,59 @@ impl Pool {
         let mut lane = self.acquire().await;
         let mut tracked = activity.track();
         tracked.waiting();
+        let mut demoted_resolver = None;
         // The socket lives in this future until we receive and validate the
         // entire reply. Cancellation or timeout therefore cannot leave partial
         // DNS frames in an idle socket.
-        if let Some(mut stream) = lane.take() {
-            match query_resolver(&mut stream, wire).await {
-                Ok(answer) => {
+        if let Some(PooledStream {
+            resolver,
+            mut stream,
+        }) = lane.take()
+        {
+            let now = Instant::now();
+            if now < deadline {
+                let remaining = deadline - now;
+                let reuse_deadline = now + REUSE_BUDGET.min(remaining / 2);
+                let reused = timeout_at(reuse_deadline, async {
+                    let answer = query_resolver(&mut stream, wire).await?;
                     let reply = validate_reply(&answer, query)?;
-                    *lane = Some(stream);
-                    tracked.received();
-                    return Ok((answer, reply));
+                    Ok::<_, io::Error>((answer, reply))
+                })
+                .await;
+                match reused {
+                    Ok(Ok((answer, reply))) => {
+                        *lane = Some(PooledStream { resolver, stream });
+                        tracked.received();
+                        return Ok((answer, reply));
+                    }
+                    Ok(Err(error))
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        // Idle resolvers may close a lane. Reopen through the
+                        // current preferred resolver, then try the rest if needed.
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // A timed-out or malformed reply on a reused lane discards the
+                        // stale socket and fails over to a backup resolver first.
+                        demoted_resolver = Some(resolver);
+                    }
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    // Idle resolvers may close a lane. Reopen through the
-                    // current preferred resolver, then try the rest if needed.
-                }
-                Err(error) => return Err(error),
             }
         }
         let preferred = self.preferred.load(Ordering::Relaxed).checked_sub(1);
-        let start = preferred.unwrap_or(0);
+        let demoted =
+            demoted_resolver.is_some_and(|failed| preferred == Some(failed) || preferred.is_none());
+        let start = if demoted {
+            (demoted_resolver.expect("demoted resolver") + 1) % TCP_DNS_RESOLVERS.len()
+        } else {
+            preferred.unwrap_or(0)
+        };
         for offset in 0..TCP_DNS_RESOLVERS.len() {
             let now = Instant::now();
             if now >= deadline {
@@ -224,10 +255,12 @@ impl Pool {
             let index = (start + offset) % TCP_DNS_RESOLVERS.len();
             let target = TCP_DNS_RESOLVERS[index];
             let share = remaining / (TCP_DNS_RESOLVERS.len() - offset) as u32;
-            let budget = if offset == 0 && preferred.is_some() {
+            let budget = if offset == 0 && preferred.is_some() && !demoted {
                 remaining.min(PREFERRED_BUDGET)
             } else if target.port() == 443 {
                 remaining.min(share.max(PORT_443_BUDGET))
+            } else if offset == 0 && demoted {
+                remaining.min(share.max(remaining / 2))
             } else if start <= index && index < PORT_53_CANDIDATES {
                 // Reserve four seconds for the first :443 path while dialing
                 // unverified :53 candidates that precede it in the rotation.
@@ -250,7 +283,10 @@ impl Pool {
             };
             if let Ok(Ok((stream, answer, reply))) = timeout_at(attempt_deadline, attempt).await {
                 self.set_preferred(index);
-                *lane = Some(stream);
+                *lane = Some(PooledStream {
+                    resolver: index,
+                    stream,
+                });
                 tracked.received();
                 return Ok((answer, reply));
             }
@@ -334,7 +370,10 @@ impl Pool {
                 }
                 Some(answer)
             }
-            _ => local_reply(query, false),
+            _ => {
+                activity.record_fast_failure();
+                local_reply(query, false)
+            }
         }
     }
 }
@@ -562,5 +601,178 @@ mod tests {
                 .get(b"key", 43, now + Duration::from_secs(60))
                 .is_none()
         );
+    }
+
+    async fn start_mock_socks5_dns(
+        mode: &'static str,
+    ) -> (ProxyConfig, tokio::task::JoinHandle<()>) {
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let primary_queries = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let primary_queries = Arc::clone(&primary_queries);
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 3];
+                    if socket.read_exact(&mut greeting).await.is_err() {
+                        return;
+                    }
+                    if socket.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut req = [0u8; 10];
+                    if socket.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let dst = SocketAddrV4::new(
+                        Ipv4Addr::new(req[4], req[5], req[6], req[7]),
+                        u16::from_be_bytes([req[8], req[9]]),
+                    );
+                    if socket
+                        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    while let Ok(wire) = read_message(&mut socket).await {
+                        let query = Message::from_vec(&wire).unwrap();
+                        if dst == TCP_DNS_RESOLVERS[0] {
+                            let n = primary_queries.fetch_add(1, Ordering::SeqCst);
+                            if n >= 1 {
+                                if mode == "blackhole" {
+                                    // Hold socket open silently without replying.
+                                    let _ = socket.read_u8().await;
+                                    return;
+                                } else if mode == "invalid_reply" {
+                                    let mut bad = query.into_response();
+                                    bad.metadata.id = bad.metadata.id.wrapping_add(1);
+                                    let bad_wire = bad.to_vec().unwrap();
+                                    let _ = write_message(&mut socket, &bad_wire).await;
+                                    return;
+                                }
+                            }
+                        }
+                        let mut answer = query.into_response();
+                        let name = answer.queries[0].name().clone();
+                        answer.add_answer(Record::from_rdata(
+                            name,
+                            60,
+                            RData::A(A::new(
+                                203,
+                                0,
+                                113,
+                                if dst == TCP_DNS_RESOLVERS[0] { 1 } else { 2 },
+                            )),
+                        ));
+                        let out = answer.to_vec().unwrap();
+                        if write_message(&mut socket, &out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (
+            ProxyConfig {
+                endpoint,
+                auth: None,
+            },
+            task,
+        )
+    }
+
+    fn make_query(id: u16, host: &str) -> (Vec<u8>, Message) {
+        let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+        msg.add_query(Query::query(Name::from_ascii(host).unwrap(), RecordType::A));
+        let wire = msg.to_vec().unwrap();
+        let parsed = parse_query(&wire).unwrap();
+        (wire, parsed)
+    }
+
+    #[tokio::test]
+    async fn pooled_socket_timeout_discards_and_fails_over_to_backup_resolver() {
+        let (proxy, server) = start_mock_socks5_dns("blackhole").await;
+        let pool = Pool::default();
+        pool.set_preferred(0);
+        let activity = Activity::new(std::sync::Arc::new(tokio::sync::Notify::new()));
+
+        let (w1, q1) = make_query(1, "first.example.");
+        let (_, r1) = pool
+            .exchange(
+                &proxy,
+                &w1,
+                &q1,
+                &activity,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("first query populates pooled lane");
+        assert_eq!(
+            r1.answers[0].data,
+            RData::A(A::new(203, 0, 113, 1)),
+            "first query should hit primary"
+        );
+
+        let (w2, q2) = make_query(2, "second.example.");
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let (_, r2) = timeout_at(
+            deadline,
+            pool.exchange(&proxy, &w2, &q2, &activity, deadline),
+        )
+        .await
+        .expect("pooled failover must finish before total deadline")
+        .expect("blackholed pooled socket should time out and fail over to backup");
+        assert_eq!(
+            r2.answers[0].data,
+            RData::A(A::new(203, 0, 113, 2)),
+            "second query should fail over to backup resolver"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pooled_socket_invalid_reply_discards_and_fails_over_to_backup_resolver() {
+        let (proxy, server) = start_mock_socks5_dns("invalid_reply").await;
+        let pool = Pool::default();
+        pool.set_preferred(0);
+        let activity = Activity::new(std::sync::Arc::new(tokio::sync::Notify::new()));
+
+        let (w1, q1) = make_query(10, "first.example.");
+        pool.exchange(
+            &proxy,
+            &w1,
+            &q1,
+            &activity,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("first query populates pooled lane");
+
+        let (w2, q2) = make_query(11, "second.example.");
+        let (_, r2) = pool
+            .exchange(
+                &proxy,
+                &w2,
+                &q2,
+                &activity,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("corrupted pooled reply should discard socket and fail over to backup");
+        assert_eq!(r2.answers[0].data, RData::A(A::new(203, 0, 113, 2)));
+        server.abort();
     }
 }

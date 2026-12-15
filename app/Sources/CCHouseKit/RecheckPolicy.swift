@@ -11,6 +11,8 @@ enum RecheckTrigger: Equatable, Sendable {
 /// Zero-direct and exit-IP-pinning invariants hold for both triggers:
 /// - A drifted exit IP always pauses and asks the user to confirm.
 /// - `needsUserAction` (e.g. fake-IP DNS hijack or proxy auth rejection) always holds and pauses.
+/// - Deterministic TLS/REALITY handshake failures (`.tlsHandshake`) always trigger reconnect even
+///   on periodic checks instead of silently staying connected while new flows fail.
 /// - A transient probe failure (e.g. third-party IP lookup rate-limit/timeout or high-latency jitter)
 ///   only triggers reconnect on explicit manual checks; periodic checks leave live-loss revocation
 ///   to the Rust gateway's demand-driven health probes so healthy connections are never falsely cut.
@@ -35,8 +37,13 @@ enum RecheckPolicy {
             }
             return .record(probe)
         case .failure(let error):
-            if let pe = error as? ProxyProbe.ProbeError, pe.needsUserAction {
-                return .holdForUser(reason: "\(error)")
+            if let pe = error as? ProxyProbe.ProbeError {
+                if pe.needsUserAction {
+                    return .holdForUser(reason: "\(error)")
+                }
+                if case .nethelper(let failure) = pe, failure.kind == .tlsHandshake {
+                    return .reconnect(reason: "\(error)")
+                }
             }
             switch trigger {
             case .periodic:

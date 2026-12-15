@@ -98,8 +98,18 @@ pub fn parse_uri(uri: &str) -> Result<Node> {
                 auth: credentials(user, pass)?,
             },
         ),
-        "trojan" => (443, Protocol::Trojan { password: user }),
-        "hysteria2" | "hy2" => (443, Protocol::Hysteria2 { password: user }),
+        "trojan" => (
+            443,
+            Protocol::Trojan {
+                password: single_credential(user, pass),
+            },
+        ),
+        "hysteria2" | "hy2" => (
+            443,
+            Protocol::Hysteria2 {
+                password: single_credential(user, pass),
+            },
+        ),
         "vless" => {
             if params.get("encryption").is_some_and(|s| s != "none") {
                 return Err(Error::Config("unsupported VLESS encryption"));
@@ -120,6 +130,13 @@ pub fn parse_uri(uri: &str) -> Result<Node> {
             .or_insert_with(|| "tls".into());
     }
     from_url(&url, default_port, protocol, params)
+}
+
+fn single_credential(user: String, pass: Option<String>) -> String {
+    match pass {
+        Some(pass) => format!("{user}:{pass}"),
+        None => user,
+    }
 }
 
 fn credentials(username: String, password: Option<String>) -> Result<Option<Auth>> {
@@ -290,4 +307,41 @@ fn build_node(address: String, port: u16, protocol: Protocol, params: &Params) -
         transport,
         security,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trojan_and_hysteria2_preserve_colon_in_password() {
+        let trojan_cases = [
+            ("trojan://user:pass@example.com:443", "user:pass"),
+            ("trojan://a:b:c@example.com:443", "a:b:c"),
+            ("trojan://plain@example.com:443", "plain"),
+        ];
+        for (uri, expected) in trojan_cases {
+            let node = parse_uri(uri).unwrap_or_else(|e| panic!("{uri} failed: {e:?}"));
+            match node.protocol {
+                Protocol::Trojan { password } => assert_eq!(password, expected, "uri: {uri}"),
+                _ => panic!("expected Trojan protocol for {uri}"),
+            }
+        }
+
+        let hy2_cases = [
+            (
+                "hy2://alice:s%40cret:123@example.com:443",
+                "alice:s@cret:123",
+            ),
+            ("hysteria2://user:pass@example.com:443", "user:pass"),
+            ("hy2://:onlypass@example.com:443", ":onlypass"),
+        ];
+        for (uri, expected) in hy2_cases {
+            let node = parse_uri(uri).unwrap_or_else(|e| panic!("{uri} failed: {e:?}"));
+            match node.protocol {
+                Protocol::Hysteria2 { password } => assert_eq!(password, expected, "uri: {uri}"),
+                _ => panic!("expected Hysteria2 protocol for {uri}"),
+            }
+        }
+    }
 }

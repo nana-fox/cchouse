@@ -225,6 +225,7 @@ impl Gateway {
                             {
                                 health.mark_verified(at);
                             }
+                            upstream.activity.clear_fast_failures();
                             self.health = Some(health);
                         }
                         _ => {
@@ -425,6 +426,7 @@ impl Gateway {
                 let result = socks5::connect(&upstream.proxy, dst).await;
                 drop(dialing);
                 let Ok(socket) = result else {
+                    upstream.activity.record_fast_failure();
                     return Some(flow);
                 };
                 let mut socket = Stream::new(socket, &upstream.activity);
