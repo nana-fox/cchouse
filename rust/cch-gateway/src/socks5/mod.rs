@@ -24,6 +24,13 @@ pub(crate) async fn connect(
     connect_until(proxy, destination, Instant::now() + CONNECT_TIMEOUT).await
 }
 
+/// Restores normal TCP close semantics (`FIN`) on ordinary retirement.
+/// Dropping a stream without calling this keeps `SO_LINGER(0)` so revocation
+/// aborts the upstream connection with an immediate `RST`.
+pub(crate) fn clear_linger(stream: &TcpStream) {
+    let _ = SockRef::from(stream).set_linger(None);
+}
+
 pub(crate) async fn connect_until(
     proxy: &ProxyConfig,
     destination: SocketAddrV4,
@@ -41,8 +48,14 @@ pub(crate) async fn connect_until(
         SockRef::from(&stream)
             .set_linger(Some(Duration::ZERO))
             .map_err(ConnectError::io(Stage::ProxyTcp))?;
-        handshake::negotiate(&mut stream, proxy.auth.as_ref()).await?;
-        handshake::connect(&mut stream, destination).await?;
+        if let Err(error) = handshake::negotiate(&mut stream, proxy.auth.as_ref()).await {
+            clear_linger(&stream);
+            return Err(error);
+        }
+        if let Err(error) = handshake::connect(&mut stream, destination).await {
+            clear_linger(&stream);
+            return Err(error);
+        }
         Ok(stream)
     })
     .await

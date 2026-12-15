@@ -257,6 +257,10 @@ impl<'a> Stream<'a> {
         }
     }
 
+    pub(crate) fn inner(&self) -> &TcpStream {
+        &self.inner
+    }
+
     fn is_fast_failure(&self) -> bool {
         let reference = self.first_write.unwrap_or(self.opened);
         reference.elapsed() < self.tracked.activity.fast_fail_max_age()

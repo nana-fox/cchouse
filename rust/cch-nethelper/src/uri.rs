@@ -227,7 +227,7 @@ fn parse_vmess(tail: &str) -> Result<Node> {
         port,
         Protocol::Vmess {
             id,
-            cipher: text("scy").map(str::to_owned),
+            cipher: text("scy").filter(|s| !s.is_empty()).map(str::to_owned),
         },
         &params,
     )
@@ -343,5 +343,78 @@ mod tests {
                 _ => panic!("expected Hysteria2 protocol for {uri}"),
             }
         }
+    }
+
+    #[test]
+    fn vmess_empty_scy_defaults_to_auto_and_renders_valid_config() {
+        let make_vmess = |scy: Option<&str>| {
+            let mut obj = serde_json::json!({
+                "v": "2",
+                "add": "198.51.100.10",
+                "port": "443",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "aid": "0",
+                "net": "tcp",
+                "tls": "tls"
+            });
+            if let Some(scy) = scy {
+                obj["scy"] = serde_json::json!(scy);
+            }
+            format!("vmess://{}", STANDARD_NO_PAD.encode(obj.to_string()))
+        };
+
+        for scy in [None, Some("")] {
+            let uri = make_vmess(scy);
+            let node = parse_uri(&uri).expect("VMess URI with empty/missing scy must parse");
+            match &node.protocol {
+                Protocol::Vmess { cipher, .. } => assert_eq!(cipher.as_deref(), None),
+                _ => panic!("expected VMess protocol"),
+            }
+            let rendered = crate::render(RenderRequest {
+                listen_port: 10808,
+                exit: node,
+                front: None,
+                local_auth: Some(Auth {
+                    username: "fixture-user".into(),
+                    password: "fixture-password".into(),
+                }),
+            })
+            .expect("empty scy must default to auto and pass config validation");
+            assert_eq!(rendered["outbounds"][1]["settings"]["security"], "auto");
+        }
+
+        let explicit = parse_uri(&make_vmess(Some("aes-128-gcm"))).unwrap();
+        match &explicit.protocol {
+            Protocol::Vmess { cipher, .. } => assert_eq!(cipher.as_deref(), Some("aes-128-gcm")),
+            _ => panic!("expected VMess protocol"),
+        }
+        let rendered = crate::render(RenderRequest {
+            listen_port: 10808,
+            exit: explicit,
+            front: None,
+            local_auth: Some(Auth {
+                username: "fixture-user".into(),
+                password: "fixture-password".into(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            rendered["outbounds"][1]["settings"]["security"],
+            "aes-128-gcm"
+        );
+
+        let invalid = parse_uri(&make_vmess(Some("bogus"))).unwrap();
+        assert!(
+            crate::render(RenderRequest {
+                listen_port: 10808,
+                exit: invalid,
+                front: None,
+                local_auth: Some(Auth {
+                    username: "fixture-user".into(),
+                    password: "fixture-password".into(),
+                }),
+            })
+            .is_err()
+        );
     }
 }

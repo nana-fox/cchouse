@@ -197,94 +197,134 @@ impl Pool {
         // The socket lives in this future until we receive and validate the
         // entire reply. Cancellation or timeout therefore cannot leave partial
         // DNS frames in an idle socket.
-        if let Some(PooledStream {
-            resolver,
-            mut stream,
-        }) = lane.take()
-        {
+        if let Some(PooledStream { resolver, stream }) = lane.take() {
             let now = Instant::now();
             if now < deadline {
                 let remaining = deadline - now;
                 let hedge_at = now + REUSE_HEDGE_DELAY.min(remaining / 2);
-                let reuse_fut = async move {
-                    let answer = query_resolver(&mut stream, wire).await?;
-                    let reply = validate_reply(&answer, query)?;
-                    Ok::<_, io::Error>((stream, answer, reply))
-                };
-                tokio::pin!(reuse_fut);
-                let hedge_sleep = tokio::time::sleep_until(hedge_at);
-                tokio::pin!(hedge_sleep);
+                let mut reuse_stream = Some(stream);
+                enum ReuseOutcome {
+                    Reused(Vec<u8>, Message),
+                    HedgedFallback(usize, TcpStream, Vec<u8>, Message),
+                    Phase2Failed,
+                    RetryCurrent,
+                    DemoteResolver,
+                }
+                let outcome = {
+                    let reuse_fut = async {
+                        let stream = reuse_stream.as_mut().expect("pooled stream");
+                        let answer = query_resolver(stream, wire).await?;
+                        let reply = validate_reply(&answer, query)?;
+                        Ok::<_, io::Error>((answer, reply))
+                    };
+                    tokio::pin!(reuse_fut);
+                    let hedge_sleep = tokio::time::sleep_until(hedge_at);
+                    tokio::pin!(hedge_sleep);
 
-                // Phase 1: give the pooled socket an exclusive head start so healthy
-                // low/medium-RTT paths avoid extra dials.
-                let phase1 = tokio::select! {
-                    biased;
-                    result = &mut reuse_fut => Some(result),
-                    () = &mut hedge_sleep => None,
+                    // Phase 1: give the pooled socket an exclusive head start so healthy
+                    // low/medium-RTT paths avoid extra dials.
+                    let phase1 = tokio::select! {
+                        biased;
+                        result = &mut reuse_fut => Some(result),
+                        () = &mut hedge_sleep => None,
+                    };
+                    match phase1 {
+                        Some(Ok((answer, reply))) => ReuseOutcome::Reused(answer, reply),
+                        Some(Err(error))
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                            ) =>
+                        {
+                            // Idle resolvers may close a lane. Reopen through the
+                            // current preferred resolver, then try the rest if needed.
+                            ReuseOutcome::RetryCurrent
+                        }
+                        Some(Err(_)) => {
+                            // A malformed/unexpected reply on a reused lane discards the
+                            // socket and fails over to a backup resolver first.
+                            ReuseOutcome::DemoteResolver
+                        }
+                        None => {
+                            // Phase 2: keep the slow reused lane in flight up to `deadline`
+                            // while hedging fresh fallback resolver(s) concurrently so
+                            // high-RTT retransmits still succeed without ServFail while
+                            // blackholed pooled sockets fail over cleanly.
+                            let fallback_fut =
+                                self.dial_fresh(proxy, wire, query, deadline, Some(resolver));
+                            tokio::pin!(fallback_fut);
+                            let mut reuse_done = false;
+                            let mut fallback_done = false;
+                            let mut phase2 = ReuseOutcome::Phase2Failed;
+                            while !reuse_done || !fallback_done {
+                                tokio::select! {
+                                    biased;
+                                    result = &mut reuse_fut, if !reuse_done => {
+                                        reuse_done = true;
+                                        if let Ok((answer, reply)) = result {
+                                            phase2 = ReuseOutcome::Reused(answer, reply);
+                                            break;
+                                        }
+                                    }
+                                    result = &mut fallback_fut, if !fallback_done => {
+                                        fallback_done = true;
+                                        if let Ok((index, stream, answer, reply)) = result {
+                                            phase2 = ReuseOutcome::HedgedFallback(
+                                                index, stream, answer, reply,
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            phase2
+                        }
+                    }
                 };
-                match phase1 {
-                    Some(Ok((stream, answer, reply))) => {
+                match outcome {
+                    ReuseOutcome::Reused(answer, reply) => {
+                        let stream = reuse_stream.take().expect("pooled stream");
                         *lane = Some(PooledStream { resolver, stream });
                         tracked.received();
                         return Ok((answer, reply));
                     }
-                    Some(Err(error))
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::BrokenPipe
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::ConnectionAborted
-                        ) =>
-                    {
-                        // Idle resolvers may close a lane. Reopen through the
-                        // current preferred resolver, then try the rest if needed.
+                    ReuseOutcome::HedgedFallback(index, stream, answer, reply) => {
+                        if let Some(old) = reuse_stream.take() {
+                            socks5::clear_linger(&old);
+                        }
+                        self.set_preferred(index);
+                        *lane = Some(PooledStream {
+                            resolver: index,
+                            stream,
+                        });
+                        tracked.received();
+                        return Ok((answer, reply));
                     }
-                    Some(Err(_)) => {
-                        // A malformed/unexpected reply on a reused lane discards the
-                        // socket and fails over to a backup resolver first.
-                        demoted_resolver = Some(resolver);
-                    }
-                    None => {
-                        // Phase 2: keep the slow reused lane in flight up to `deadline`
-                        // while hedging fresh fallback resolver(s) concurrently so
-                        // high-RTT retransmits still succeed without ServFail while
-                        // blackholed pooled sockets fail over cleanly.
-                        let fallback_fut =
-                            self.dial_fresh(proxy, wire, query, deadline, Some(resolver));
-                        tokio::pin!(fallback_fut);
-                        let mut reuse_done = false;
-                        let mut fallback_done = false;
-                        while !reuse_done || !fallback_done {
-                            tokio::select! {
-                                biased;
-                                result = &mut reuse_fut, if !reuse_done => {
-                                    reuse_done = true;
-                                    if let Ok((stream, answer, reply)) = result {
-                                        *lane = Some(PooledStream { resolver, stream });
-                                        tracked.received();
-                                        return Ok((answer, reply));
-                                    }
-                                }
-                                result = &mut fallback_fut, if !fallback_done => {
-                                    fallback_done = true;
-                                    if let Ok((index, stream, answer, reply)) = result {
-                                        self.set_preferred(index);
-                                        *lane = Some(PooledStream {
-                                            resolver: index,
-                                            stream,
-                                        });
-                                        tracked.received();
-                                        return Ok((answer, reply));
-                                    }
-                                }
-                            }
+                    ReuseOutcome::Phase2Failed => {
+                        if let Some(old) = reuse_stream.take() {
+                            socks5::clear_linger(&old);
                         }
                         return Err(io::Error::other(
                             "no TCP DNS resolver replied through the proxy",
                         ));
                     }
+                    ReuseOutcome::RetryCurrent => {
+                        if let Some(old) = reuse_stream.take() {
+                            socks5::clear_linger(&old);
+                        }
+                    }
+                    ReuseOutcome::DemoteResolver => {
+                        if let Some(old) = reuse_stream.take() {
+                            socks5::clear_linger(&old);
+                        }
+                        demoted_resolver = Some(resolver);
+                    }
                 }
+            } else {
+                socks5::clear_linger(&stream);
             }
         }
         let (index, stream, answer, reply) = self
@@ -346,9 +386,17 @@ impl Pool {
                 let mut stream = socks5::connect_until(proxy, target, attempt_deadline)
                     .await
                     .map_err(io::Error::other)?;
-                let answer = query_resolver(&mut stream, wire).await?;
-                let reply = validate_reply(&answer, query)?;
-                Ok::<_, io::Error>((stream, answer, reply))
+                let result = match query_resolver(&mut stream, wire).await {
+                    Ok(answer) => validate_reply(&answer, query).map(|reply| (answer, reply)),
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok((answer, reply)) => Ok((stream, answer, reply)),
+                    Err(error) => {
+                        socks5::clear_linger(&stream);
+                        Err(error)
+                    }
+                }
             };
             if let Ok(Ok((stream, answer, reply))) = timeout_at(attempt_deadline, attempt).await {
                 return Ok((index, stream, answer, reply));
@@ -892,6 +940,150 @@ mod tests {
             .await
             .expect("corrupted pooled reply should discard socket and fail over to backup");
         assert_eq!(r2.answers[0].data, RData::A(A::new(203, 0, 113, 2)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retired_pooled_dns_socket_sends_fin_while_dropped_pool_sends_rst() {
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (close_tx, mut close_rx) = mpsc::unbounded_channel::<(SocketAddrV4, bool)>();
+        let primary_queries = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let close_tx = close_tx.clone();
+                let primary_queries = Arc::clone(&primary_queries);
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 3];
+                    if socket.read_exact(&mut greeting).await.is_err() {
+                        return;
+                    }
+                    if socket.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut req = [0u8; 10];
+                    if socket.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let dst = SocketAddrV4::new(
+                        Ipv4Addr::new(req[4], req[5], req[6], req[7]),
+                        u16::from_be_bytes([req[8], req[9]]),
+                    );
+                    if socket
+                        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        match read_message(&mut socket).await {
+                            Ok(wire) => {
+                                let query = Message::from_vec(&wire).unwrap();
+                                if dst == TCP_DNS_RESOLVERS[0]
+                                    && primary_queries.fetch_add(1, Ordering::SeqCst) == 1
+                                {
+                                    // Return a mismatched ID so the pool retires this lane,
+                                    // then keep reading to observe FIN vs RST from the client.
+                                    let mut bad = query.into_response();
+                                    bad.metadata.id = bad.metadata.id.wrapping_add(1);
+                                    let _ =
+                                        write_message(&mut socket, &bad.to_vec().unwrap()).await;
+                                    continue;
+                                }
+                                let mut answer = query.into_response();
+                                let name = answer.queries[0].name().clone();
+                                answer.add_answer(Record::from_rdata(
+                                    name,
+                                    60,
+                                    RData::A(A::new(203, 0, 113, 1)),
+                                ));
+                                let out = answer.to_vec().unwrap();
+                                if write_message(&mut socket, &out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                let is_rst = err.kind() == io::ErrorKind::ConnectionReset;
+                                let _ = close_tx.send((dst, is_rst));
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let proxy = ProxyConfig {
+            endpoint,
+            auth: None,
+        };
+        let pool = Pool::default();
+        pool.set_preferred(0);
+        let activity = Activity::new(
+            Arc::new(tokio::sync::Notify::new()),
+            crate::health::PRODUCTION.stall,
+        );
+
+        let (w1, q1) = make_query(30, "first.example.");
+        pool.exchange(
+            &proxy,
+            &w1,
+            &q1,
+            &activity,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("first query populates primary lane");
+
+        // Second query gets mismatched ID on primary lane -> retires primary cleanly (FIN)
+        // and fails over to backup resolver (which stays pooled).
+        let (w2, q2) = make_query(31, "second.example.");
+        pool.exchange(
+            &proxy,
+            &w2,
+            &q2,
+            &activity,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("second query fails over cleanly");
+
+        let (retired_dst, retired_rst) = timeout(Duration::from_secs(2), close_rx.recv())
+            .await
+            .expect("retired socket close event")
+            .unwrap();
+        assert_eq!(retired_dst, TCP_DNS_RESOLVERS[0]);
+        assert!(
+            !retired_rst,
+            "ordinarily retired pooled DNS socket must send FIN, not RST"
+        );
+
+        // Dropping the pool directly (revocation) must still RST the active pooled lane.
+        drop(pool);
+        let (revoked_dst, revoked_rst) = timeout(Duration::from_secs(2), close_rx.recv())
+            .await
+            .expect("revoked socket close event")
+            .unwrap();
+        assert_eq!(revoked_dst, TCP_DNS_RESOLVERS[1]);
+        assert!(
+            revoked_rst,
+            "revoked/dropped DNS pool must still RST pooled upstream sockets"
+        );
+
         server.abort();
     }
 }

@@ -9,7 +9,6 @@ use std::{
 };
 
 use parking_lot::Mutex as SyncMutex;
-use socket2::SockRef;
 use tokio::{
     net::TcpStream,
     sync::Notify,
@@ -213,7 +212,7 @@ impl Connection {
     fn close(self) {
         // Revocation drops the socket with the original abortive linger.
         // On ordinary retirement, restore TCP's normal closing behavior.
-        let _ = SockRef::from(&self.stream).set_linger(None);
+        socks5::clear_linger(&self.stream);
     }
 }
 

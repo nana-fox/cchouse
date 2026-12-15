@@ -9,10 +9,14 @@ use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{Name, RecordType},
 };
-use reqwest::{blocking::Client, header, redirect::Policy};
+use reqwest::{
+    blocking::{Client, ClientBuilder},
+    header,
+    redirect::Policy,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, config::valid_dns_name, dns_probe, probe::NoLocalDns};
+use crate::{Error, Result, config::valid_dns_name, dns_probe, host_route, probe::NoLocalDns};
 
 const DNS_MESSAGE: &str = "application/dns-message";
 const MAX_REPLY: u64 = u16::MAX as u64;
@@ -45,13 +49,14 @@ pub struct DialIpResult {
 }
 
 pub fn resolve_dial_ip(request: DialIpRequest) -> Result<DialIpResult> {
-    resolve_with_resolvers(request, &RESOLVERS, fetch)
+    resolve_with_resolvers(request, &RESOLVERS, host_route::first_hop_interface, fetch)
 }
 
 fn resolve_with_resolvers(
     request: DialIpRequest,
     resolvers: &[Resolver],
-    mut fetch: impl FnMut(&str, Ipv4Addr, &[u8], Duration) -> Result<Vec<u8>>,
+    mut first_hop: impl FnMut(IpAddr) -> Result<Option<String>>,
+    mut fetch: impl FnMut(&str, Ipv4Addr, Option<&str>, &[u8], Duration) -> Result<Vec<u8>>,
 ) -> Result<DialIpResult> {
     let timeout = request.timeout_ms.unwrap_or(5000);
     if !(1..=15_000).contains(&timeout) {
@@ -69,6 +74,8 @@ fn resolve_with_resolvers(
     query.add_query(Query::query(name, RecordType::A));
     let wire = query.to_vec().map_err(|_| Error::DialIpResolution)?;
     let deadline = Instant::now() + Duration::from_millis(timeout);
+    let mut attempted = false;
+    let mut first_hop_error = false;
     for (index, &(server, address, source)) in resolvers.iter().enumerate() {
         let remaining = dns_probe::remaining(deadline).map_err(|_| Error::DialIpResolution)?;
         let share = remaining / (resolvers.len() - index) as u32;
@@ -77,7 +84,16 @@ fn resolve_with_resolvers(
         } else {
             share
         };
-        if let Ok(reply) = fetch(server, address, &wire, budget) {
+        let interface = match first_hop(IpAddr::V4(address)) {
+            Ok(interface) => interface,
+            Err(Error::FirstHopBinding) => {
+                first_hop_error = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        attempted = true;
+        if let Ok(reply) = fetch(server, address, interface.as_deref(), &wire, budget) {
             match parse_reply(&reply, &query) {
                 Ok(ip) => {
                     return Ok(DialIpResult {
@@ -91,20 +107,52 @@ fn resolve_with_resolvers(
             }
         }
     }
+    if !attempted && first_hop_error {
+        return Err(Error::FirstHopBinding);
+    }
     Err(Error::DialIpResolution)
 }
 
-fn fetch(server: &str, address: Ipv4Addr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
-    let client = Client::builder()
+fn build_client(
+    server: &str,
+    address: Ipv4Addr,
+    interface: Option<&str>,
+    timeout: Duration,
+) -> Result<Client> {
+    let builder = Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(NoLocalDns))
         .resolve(server, SocketAddr::new(address.into(), 443))
         .https_only(true)
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(timeout)
-        .build()
-        .map_err(|_| Error::DialIpResolution)?;
+        .timeout(timeout);
+    let builder = bind_interface(builder, interface);
+    builder.build().map_err(|_| Error::DialIpResolution)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn bind_interface(builder: ClientBuilder, interface: Option<&str>) -> ClientBuilder {
+    if let Some(interface) = interface {
+        builder.interface(interface)
+    } else {
+        builder
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn bind_interface(builder: ClientBuilder, _interface: Option<&str>) -> ClientBuilder {
+    builder
+}
+
+fn fetch(
+    server: &str,
+    address: Ipv4Addr,
+    interface: Option<&str>,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let client = build_client(server, address, interface, timeout)?;
     let response = client
         .post(format!("https://{server}/dns-query"))
         .header(header::CONTENT_TYPE, DNS_MESSAGE)
@@ -166,7 +214,9 @@ mod tests {
                     timeout_ms: Some(5000),
                 },
                 &RESOLVERS,
-                |server, address, wire, budget| {
+                |_| Ok(None),
+                |server, address, interface, wire, budget| {
+                    assert!(interface.is_none());
                     attempted.push(address);
                     match server {
                         "dns.google" | "cloudflare-dns.com" => {
@@ -237,5 +287,153 @@ mod tests {
         }
         reply.metadata.id = 1;
         assert!(parse_reply(&reply.to_vec().unwrap(), &query).is_err());
+    }
+
+    #[test]
+    fn binds_doh_requests_to_physical_first_hop_and_degrades_safely() {
+        let reply_for = |wire: &[u8], ip: Ipv4Addr| {
+            let mut reply = Message::from_vec(wire).unwrap().into_response();
+            reply.add_answer(Record::from_rdata(
+                reply.queries[0].name().clone(),
+                60,
+                RData::A(A(ip)),
+            ));
+            reply.to_vec().unwrap()
+        };
+
+        // Fake-IP TUN active: resolver route requires physical NIC binding -> forwarded to fetch.
+        let mut seen_fake_tun = Vec::new();
+        let bound = resolve_with_resolvers(
+            DialIpRequest {
+                host: "node.example.com".into(),
+                timeout_ms: Some(2000),
+            },
+            &RESOLVERS,
+            |addr| {
+                assert_eq!(addr, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+                Ok(Some("en1".into()))
+            },
+            |_server, addr, iface, wire, _budget| {
+                seen_fake_tun.push((addr, iface.map(str::to_owned)));
+                Ok(reply_for(wire, Ipv4Addr::new(1, 1, 1, 1)))
+            },
+        )
+        .unwrap();
+        assert_eq!(bound.ip, Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(
+            seen_fake_tun,
+            vec![(Ipv4Addr::new(8, 8, 8, 8), Some("en1".into()))]
+        );
+
+        // Ordinary network (no Fake-IP TUN): degrades safely with interface = None.
+        let mut seen_ordinary = Vec::new();
+        let ordinary = resolve_with_resolvers(
+            DialIpRequest {
+                host: "node.example.com".into(),
+                timeout_ms: Some(2000),
+            },
+            &RESOLVERS,
+            |_| Ok(None),
+            |_server, addr, iface, wire, _budget| {
+                seen_ordinary.push((addr, iface.map(str::to_owned)));
+                Ok(reply_for(wire, Ipv4Addr::new(9, 9, 9, 9)))
+            },
+        )
+        .unwrap();
+        assert_eq!(ordinary.ip, Ipv4Addr::new(9, 9, 9, 9));
+        assert_eq!(seen_ordinary, vec![(Ipv4Addr::new(8, 8, 8, 8), None)]);
+
+        // Split routes: skip unbindable resolver (never leak unbound over Fake-IP TUN),
+        // then succeed on a later resolver with valid binding or direct physical route.
+        let mut seen_mixed = Vec::new();
+        let mixed = resolve_with_resolvers(
+            DialIpRequest {
+                host: "node.example.com".into(),
+                timeout_ms: Some(2000),
+            },
+            &RESOLVERS,
+            |addr| match addr {
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(8, 8, 8, 8) => Err(Error::FirstHopBinding),
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(1, 1, 1, 1) => Ok(Some("en0".into())),
+                _ => Ok(None),
+            },
+            |_server, addr, iface, wire, _budget| {
+                seen_mixed.push((addr, iface.map(str::to_owned)));
+                if addr == Ipv4Addr::new(1, 1, 1, 1) {
+                    Err(Error::DialIpResolution)
+                } else {
+                    Ok(reply_for(wire, Ipv4Addr::new(8, 8, 4, 4)))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(mixed.ip, Ipv4Addr::new(8, 8, 4, 4));
+        assert_eq!(mixed.source, "alidns_doh");
+        assert_eq!(
+            seen_mixed,
+            vec![
+                (Ipv4Addr::new(1, 1, 1, 1), Some("en0".into())),
+                (Ipv4Addr::new(223, 5, 5, 5), None),
+            ]
+        );
+
+        // Total Fake-IP TUN binding failure fails closed without calling fetch.
+        let mut called = false;
+        let failed = resolve_with_resolvers(
+            DialIpRequest {
+                host: "node.example.com".into(),
+                timeout_ms: Some(2000),
+            },
+            &RESOLVERS,
+            |_| Err(Error::FirstHopBinding),
+            |_, _, _, _, _| {
+                called = true;
+                Err(Error::DialIpResolution)
+            },
+        );
+        assert!(
+            !called,
+            "unbound DoH must not run when all routes fail binding"
+        );
+        assert!(matches!(failed, Err(Error::FirstHopBinding)));
+
+        // Verify reqwest client builds with and without interface binding, and enforces
+        // interface binding on connect (nonexistent interface fails immediately).
+        assert!(
+            build_client(
+                "dns.google",
+                Ipv4Addr::new(8, 8, 8, 8),
+                None,
+                Duration::from_secs(1)
+            )
+            .is_ok()
+        );
+        assert!(
+            build_client(
+                "dns.google",
+                Ipv4Addr::new(8, 8, 8, 8),
+                Some("en0"),
+                Duration::from_secs(1)
+            )
+            .is_ok()
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let client = build_client(
+                "dns.google",
+                Ipv4Addr::LOCALHOST,
+                Some("cch_nonexistent_if99"),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let err = client
+                .post("https://dns.google/dns-query")
+                .send()
+                .unwrap_err();
+            assert!(
+                err.is_connect(),
+                "binding to a nonexistent interface must fail at socket connect: {err}"
+            );
+        }
     }
 }
