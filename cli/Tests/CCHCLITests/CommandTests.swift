@@ -70,16 +70,102 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(Command.parse(["list", "x"]), .failure(.unexpected("x")))
     }
 
-    func testPluginAccountNamesKeepTheirAttachFallback() throws {
+    func testPluginSubcommandRoutingAndExplicitAttachFallback() throws {
         for name in ["plugin", "p"] {
-            XCTAssertEqual(try Command.parse([name]).get(), .attach(id(name), exec: []))
-            XCTAssertEqual(try Command.parse([name, "--", "ls", "-a"]).get(),
-                           .attach(id(name), exec: ["ls", "-a"]))
+            XCTAssertEqual(try Command.parse([name]).get(), .plugin(.help))
+            XCTAssertEqual(try Command.parse([name, "-h"]).get(), .plugin(.help))
+            XCTAssertEqual(try Command.parse([name, "--help"]).get(), .plugin(.help))
+            XCTAssertEqual(try Command.parse([name, "help"]).get(), .plugin(.help))
+            XCTAssertEqual(try Command.parse([name, "help", "on"]).get(), .plugin(.help))
+            XCTAssertEqual(try Command.parse([name, "ls", "--help"]).get(), .plugin(.help))
+            XCTAssertEqual(try Command.parse([name, "on", "--help"]).get(), .plugin(.help))
+            XCTAssertEqual(try Command.parse([name, "add", "-h"]).get(), .plugin(.help))
             XCTAssertEqual(try Command.parse(["attach", name]).get(), .attach(id(name), exec: []))
+            XCTAssertEqual(try Command.parse(["attach", name, "--", "ls", "-a"]).get(),
+                           .attach(id(name), exec: ["ls", "-a"]))
             XCTAssertEqual(try Command.parse(["attach", name, "--", "on"]).get(),
                            .attach(id(name), exec: ["on"]))
-            XCTAssertEqual(Command.parse([name, "unknown"]), .failure(.unexpected("unknown")))
+            if case .failure(.invalidOption(let message)) = Command.parse([name, "unknown"]) {
+                XCTAssertTrue(message.contains("未知的扩展子命令"), message)
+                XCTAssertTrue(message.contains("unknown"), message)
+            } else {
+                XCTFail("Expected unknown plugin subcommand error for \(name) unknown")
+            }
+            if case .failure(.invalidOption(let message)) = Command.parse([name, "--unknown"]) {
+                XCTAssertTrue(message.contains("未知选项"), message)
+            } else {
+                XCTFail("Expected unknown option error for \(name) --unknown")
+            }
         }
+    }
+
+    func testVersionUnknownOptionsSubcommandHelpAndCCHTTYScope() throws {
+        XCTAssertEqual(try Command.parse(["--version"]).get(), .version)
+        XCTAssertEqual(try Command.parse(["-v"]).get(), .version)
+        XCTAssertNil(Command.version.request(cols: 80, rows: 24, cwd: nil))
+
+        for unknown in [["--unknown"], ["-x"], ["start", "--foo"], ["list", "--foo"], ["use", "--foo"]] {
+            if case .failure(.invalidOption(let message)) = Command.parse(unknown) {
+                XCTAssertTrue(message.contains("未知选项"), "\(unknown): \(message)")
+                XCTAssertFalse(message.contains("无效的账号"), "\(unknown): \(message)")
+            } else {
+                XCTFail("Expected unknown option error for \(unknown), got \(Command.parse(unknown))")
+            }
+        }
+
+        for helpArgs in [["list", "--help"], ["list", "-h"], ["ls", "--help"], ["start", "--help"],
+                         ["stop", "-h"], ["ssh-proxy", "--help"], ["attach", "--help"], ["use", "--help"],
+                         ["help", "list"]] {
+            XCTAssertEqual(try Command.parse(helpArgs).get(), .help, "\(helpArgs)")
+        }
+        XCTAssertEqual(try Command.parse(["help", "plugin"]).get(), .plugin(.help))
+        XCTAssertEqual(try Command.parse(["help", "p"]).get(), .plugin(.help))
+        // `claude` and `--` still pass `--help` straight through to the guest command.
+        XCTAssertEqual(try Command.parse(["claude", "--help"]).get(), .claude(["--help"]))
+        XCTAssertEqual(try Command.parse(["attach", "cc01", "--", "--help"]).get(), .attach(id("cc01"), exec: ["--help"]))
+        XCTAssertEqual(try Command.parse(["cc01", "--", "--help"]).get(), .attach(id("cc01"), exec: ["--help"]))
+
+        // Invalid CCH_TTY must not block non-session commands.
+        for args in [["--help"], ["-h"], ["--version"], ["-v"], ["list"], ["use"], ["start", "cc01"],
+                     ["stop", "cc01"], ["ssh-proxy", "cc01"], ["plugin"], ["plugin", "ls"]] {
+            XCTAssertNoThrow(try Command.Invocation(argv: ["cch"] + args, environment: ["CCH_TTY": "bad"],
+                                                    stdinIsTTY: false, stdoutIsTTY: false), "\(args)")
+        }
+        for sessionArgs in [["claude"], ["cc01"], ["attach", "cc01"]] {
+            XCTAssertThrowsError(try Command.Invocation(argv: ["cch"] + sessionArgs, environment: ["CCH_TTY": "bad"],
+                                                        stdinIsTTY: true, stdoutIsTTY: true), "\(sessionArgs)")
+        }
+
+        // Version resolution from an enclosing app bundle and standalone fallback.
+        let bundleDir = FileManager.default.temporaryDirectory.appendingPathComponent("cch-ver-\(UUID().uuidString)")
+        let contents = bundleDir.appendingPathComponent("cchouse.app/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: bundleDir) }
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleShortVersionString</key><string>0.1.35</string>
+            <key>CFBundleVersion</key><string>36</string>
+        </dict></plist>
+        """
+        try Data(plist.utf8).write(to: contents.appendingPathComponent("Info.plist"))
+        let bundledExe = contents.appendingPathComponent("Resources/bin/cch").path
+        XCTAssertEqual(CLIVersion.resolve(executablePath: bundledExe), "cch 0.1.35 (36)")
+        XCTAssertTrue(CLIVersion.resolve(executablePath: "/usr/local/bin/cch").hasPrefix("cch "))
+    }
+
+    func testPluginAccountFlagAcceptedBeforeOrAfterExtensionID() throws {
+        XCTAssertEqual(try Command.parse(["plugin", "on", "-a", "fixture", "hello-http"]).get(),
+                       .plugin(.on("hello-http", accountFlag: "fixture")))
+        XCTAssertEqual(try Command.parse(["plugin", "off", "-a", "fixture", "hello-http"]).get(),
+                       .plugin(.off("hello-http", accountFlag: "fixture")))
+        XCTAssertEqual(try Command.parse(["plugin", "use", "-a", "fixture", "hello-http"]).get(),
+                       .plugin(.use("hello-http", accountFlag: "fixture", force: false)))
+        XCTAssertEqual(try Command.parse(["plugin", "use", "--force", "-a", "fixture", "hello-http"]).get(),
+                       .plugin(.use("hello-http", accountFlag: "fixture", force: true)))
+        XCTAssertEqual(try Command.parse(["plugin", "use", "-a", "fixture", "--force", "hello-http"]).get(),
+                       .plugin(.use("hello-http", accountFlag: "fixture", force: true)))
     }
 
     func testPluginUseForceAcceptsEitherOrderAroundTheAccount() throws {
@@ -100,12 +186,20 @@ final class CommandTests: XCTestCase {
                        .pluginUse("hello-http", .init(accountFlag: "fixture"), replaceLoopback: "*"))
         XCTAssertEqual(try PluginCommand.use("hello-http", accountFlag: nil).request(cwd: "/", envAccount: nil),
                        .pluginUse("hello-http", .init()))
-        XCTAssertTrue(Command.usage.contains("cch plugin use <扩展> [-a <账号>] [--force]"))
+        XCTAssertTrue(Command.usage.contains("cch plugin use <扩展> [-a <账号 ID>] [--force]"))
+        XCTAssertFalse(Command.usage.contains("宿主"))
+        XCTAssertFalse(Command.usage.contains("--require-cgroup-reap"))
+        XCTAssertTrue(Command.usage.contains("共享并在这里运行？[Y/n]"))
+        XCTAssertFalse(PluginCommand.usage.contains("宿主"))
+        XCTAssertTrue(Command.ParseError.missingAccount("use").description.contains("账号 ID"))
+        XCTAssertTrue(Command.ParseError.missingAccount("use").description.contains("cch list"))
+        XCTAssertTrue(Command.ParseError.badAccount("工作号").description.contains("账号 ID"))
+        XCTAssertTrue(Command.ParseError.badAccount("工作号").description.contains("cch list"))
     }
 
     func testPluginUseOutputNamesStashedSettingsOnlyWhenReported() throws {
         let command = PluginCommand.use("hello-http", accountFlag: "fixture")
-        let summary = "宿主 Claude Code 已配置为使用 fixture 的 hello-http"
+        let summary = "本机 Claude Code 已配置为使用 fixture 的 hello-http"
         var fields: [String: Any] = ["account": "fixture", "plugin": "hello-http", "waiting_for_vm": false]
         // An App that predates the field, or nothing stashed.
         XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))), summary)
@@ -115,16 +209,68 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))),
                        summary + "\n已暂存 2 项模型设置，停止使用时自动还原：ANTHROPIC_DEFAULT_OPUS_MODEL、modelPicker")
         XCTAssertEqual(PluginCommand.unuseOutput(keptKeys: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_DEFAULT_OPUS_MODEL", "model"]),
-                       "宿主 Claude Code 扩展已取消使用\n已被手动修改，未还原：ANTHROPIC_AUTH_TOKEN、ANTHROPIC_DEFAULT_OPUS_MODEL、model")
+                       "本机 Claude Code 扩展已取消使用\n已被手动修改，未还原：ANTHROPIC_AUTH_TOKEN、ANTHROPIC_DEFAULT_OPUS_MODEL、model")
+    }
+
+    func testPluginRenderLocalizesAllEnumsWithoutRawEnglishTokens() throws {
+        let allPhases: [PluginPhase] = [
+            .removing, .settingsUnreadable, .notAllowed, .paused, .stopped, .waitingVM,
+            .starting, .restartRequired, .storeUnavailable, .unsupported, .portInUse,
+            .failed, .unavailable, .running,
+        ]
+        let accounts = allPhases.enumerated().map { idx, phase in
+            [
+                "account": "acct-\(idx)",
+                "enabled": phase != .stopped,
+                "state": phase.rawValue,
+            ] as [String: Any]
+        }
+        let reply = try XCTUnwrap(ControlResponse.parse(ControlResponse.ok(["plugins": [
+            [
+                "id": "hello-http", "name": "Hello HTTP", "version": "0.1.0",
+                "source": "official", "state": "installed", "accounts": accounts,
+            ],
+            [
+                "id": "local-ext", "name": "Local Ext", "version": "0.2.0",
+                "source": "local", "state": "removing", "accounts": [],
+            ],
+        ]])))
+        let listOut = try PluginCommand.list.render(reply)
+        XCTAssertTrue(listOut.contains("官方"), listOut)
+        XCTAssertTrue(listOut.contains("本地"), listOut)
+        XCTAssertTrue(listOut.contains("已安装"), listOut)
+        XCTAssertTrue(listOut.contains("移除中"), listOut)
+        XCTAssertTrue(listOut.contains("开机后启动"), listOut)
+        XCTAssertTrue(listOut.contains("需绑定独立网络"), listOut)
+        XCTAssertTrue(listOut.contains("运行中"), listOut)
+        for raw in ["official", "local", "installed", "removing", "waiting_vm", "not_allowed",
+                    "settings_unreadable", "restart_required", "store_unavailable", "port_in_use",
+                    "running", "stopped", "starting", "paused", "unsupported", "failed", "unavailable"] {
+            XCTAssertFalse(listOut.contains("  \(raw)"), "Leaked raw enum \(raw) in:\n\(listOut)")
+        }
+
+        let onReply = try XCTUnwrap(ControlResponse.parse(ControlResponse.ok([
+            "account": "chosen", "plugin": "hello-http", "state": "waiting_vm",
+            "host": "127.0.0.1", "port": 43210, "listening": false,
+        ])))
+        let onOut = try PluginCommand.on("hello-http", accountFlag: "chosen").render(onReply)
+        XCTAssertTrue(onOut.contains("开机后启动"), onOut)
+        XCTAssertFalse(onOut.contains("waiting_vm"), onOut)
     }
 
     func testShellWarningNamesConnectionAndModelVariables() {
         XCTAssertNil(PluginCommand.shellWarning(environment: ["PATH": "/bin", "model": "opus", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "1"]))
-        XCTAssertEqual(PluginCommand.shellWarning(environment: ["ANTHROPIC_API_KEY": "x"]),
-                       "当前 shell 已设置 ANTHROPIC_API_KEY。启动环境可能覆盖设置，ANTHROPIC_API_KEY 也可能与新令牌冲突。")
-        XCTAssertEqual(PluginCommand.shellWarning(environment: ["ANTHROPIC_MODEL": "x", "ANTHROPIC_BASE_URL": "x",
-                                                                "ANTHROPIC_DEFAULT_OPUS_MODEL": "x", "PATH": "/bin"]),
-                       "当前 shell 已设置 ANTHROPIC_BASE_URL、ANTHROPIC_DEFAULT_OPUS_MODEL、ANTHROPIC_MODEL。启动环境可能覆盖设置；其中模型相关变量会绕过已暂存的设置，ANTHROPIC_API_KEY 也可能与新令牌冲突。")
+        let onlyAPIKey = PluginCommand.shellWarning(environment: ["ANTHROPIC_API_KEY": "x"])
+        XCTAssertEqual(onlyAPIKey,
+                       "当前 shell 已设置 ANTHROPIC_API_KEY。启动环境可能覆盖设置；ANTHROPIC_API_KEY 也可能与新令牌冲突。")
+        let withoutAPIKey = PluginCommand.shellWarning(environment: ["ANTHROPIC_MODEL": "x", "ANTHROPIC_BASE_URL": "x",
+                                                                     "ANTHROPIC_DEFAULT_OPUS_MODEL": "x", "PATH": "/bin"])
+        XCTAssertEqual(withoutAPIKey,
+                       "当前 shell 已设置 ANTHROPIC_BASE_URL、ANTHROPIC_DEFAULT_OPUS_MODEL、ANTHROPIC_MODEL。启动环境可能覆盖设置；其中模型相关变量会绕过已暂存的设置。")
+        XCTAssertFalse(withoutAPIKey?.contains("ANTHROPIC_API_KEY") ?? true)
+        let onlyBaseURL = PluginCommand.shellWarning(environment: ["ANTHROPIC_BASE_URL": "x"])
+        XCTAssertEqual(onlyBaseURL, "当前 shell 已设置 ANTHROPIC_BASE_URL。启动环境可能覆盖设置。")
+        XCTAssertFalse(onlyBaseURL?.contains("ANTHROPIC_API_KEY") ?? true)
     }
 
     func testClaudeEntryPointsForwardPluginLikeArguments() throws {
@@ -140,7 +286,7 @@ final class CommandTests: XCTestCase {
 
     func testCopiedCommandAttachesToStoredAccount() throws {
         let accountIDs = ["claude", "list", "ls", "start", "stop", "ssh-proxy", "attach", "use", "help",
-                          "work-01", "12345678901234567890123456789012"]
+                          "plugin", "p", "work-01", "12345678901234567890123456789012"]
         for raw in accountIDs {
             let stored = try JSONDecoder().decode(AccountID.self, from: Data("\"\(raw)\"".utf8))
             let words = stored.cliAttachCommand.split(separator: " ").map(String.init)
@@ -196,9 +342,19 @@ final class CommandTests: XCTestCase {
     }
 
     func testListFormat() {
-        let s = ListFormat.render([AccountSummary(id: "cc01", displayName: "cc01", state: .online),
-                                   AccountSummary(id: "work", displayName: "工作号", state: .pausedDisconnected)])
-        XCTAssertEqual(s, "cc01  在线\nwork  已暂停联网  工作号")
+        let rows = [AccountSummary(id: "cc01", displayName: "cc01", state: .online),
+                    AccountSummary(id: "work", displayName: "工作号", state: .pausedDisconnected)]
+        XCTAssertEqual(ListFormat.render(rows), "cc01  在线\nwork  已暂停联网  工作号")
+        XCTAssertEqual(ListFormat.render(rows, defaultAccount: "cc01"), "cc01  在线（默认）\nwork  已暂停联网  工作号")
+        XCTAssertEqual(ListFormat.render(rows, defaultAccount: "work"), "cc01  在线\nwork  已暂停联网  工作号（默认）")
+    }
+
+    func testUseFormatOmitsSpaceAfterFullWidthClosingParen() {
+        XCTAssertEqual(UseFormat.set(account: "work", displayName: "work"), "已将 work 设为默认账号（cch claude）")
+        XCTAssertEqual(UseFormat.set(account: "work", displayName: "工作号"), "已将 work（工作号）设为默认账号（cch claude）")
+        XCTAssertFalse(UseFormat.set(account: "work", displayName: "工作号").contains("） "))
+        XCTAssertEqual(UseFormat.show(account: "work", displayName: "work"), "默认账号：work")
+        XCTAssertEqual(UseFormat.show(account: "work", displayName: "工作号"), "默认账号：work（工作号）")
     }
 
     func testRenamedDisplayNameKeepsCopiedCommandAndCLIResolution() throws {
@@ -334,11 +490,11 @@ final class CommandTests: XCTestCase {
         let existingResp = try XCTUnwrap(ControlResponse.parse(ControlResponse.defaultAccount(nil, accountCount: 2)))
         XCTAssertEqual(existingResp.accountCount, 2)
         XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: existingResp.accountCount),
-                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 账号菜单点「设为命令行默认账号」。")
+                       "尚未设置默认账号：先运行 cch use <账号 ID>（运行 cch list 查看），或在 cchouse 账号菜单点「设为命令行默认账号」。")
         XCTAssertEqual(DefaultAccountHint.forUse(accountCount: existingResp.accountCount),
-                       "尚未设置默认账号。用 cch use <账号> 设置。")
+                       "尚未设置默认账号。用 cch use <账号 ID> 设置（运行 cch list 查看）。")
         XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: nil),
-                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 账号菜单点「设为命令行默认账号」。")
+                       "尚未设置默认账号：先运行 cch use <账号 ID>（运行 cch list 查看），或在 cchouse 账号菜单点「设为命令行默认账号」。")
     }
 
     func testStartFormatReflectsOfflineState() throws {
@@ -347,8 +503,9 @@ final class CommandTests: XCTestCase {
         let parsedOffline = try XCTUnwrap(ControlResponse.parse(offlineLine))
         XCTAssertEqual(parsedOffline.state, .offline)
         let offlineOut = StartFormat.render(id: id("qa-offline"), state: parsedOffline.state)
-        XCTAssertEqual(offlineOut, "qa-offline 已启动 · 未联网")
+        XCTAssertEqual(offlineOut, "qa-offline 已启动 · 离线")
         XCTAssertFalse(offlineOut.contains("在线"), offlineOut)
+        XCTAssertFalse(offlineOut.contains("未联网"), offlineOut)
 
         let onlineLine = ControlResponse.ok(["state": AccountPhase.online.rawValue])
         let parsedOnline = try XCTUnwrap(ControlResponse.parse(onlineLine))

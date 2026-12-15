@@ -39,12 +39,21 @@ extension Command {
 
             let command = alias ? .claude(Array(args)) : try Command.parse(Array(args)).get()
             self.command = command
+            let isSession: Bool
+            switch command {
+            case .claude, .attach: isSession = true
+            default: isSession = false
+            }
             let envTTY: Bool?
-            switch environment["CCH_TTY"] {
-            case nil: envTTY = nil
-            case "0": envTTY = false
-            case "1": envTTY = true
-            default: throw ParseError.invalidOption("CCH_TTY 只能为 0 或 1")
+            if isSession {
+                switch environment["CCH_TTY"] {
+                case nil: envTTY = nil
+                case "0": envTTY = false
+                case "1": envTTY = true
+                default: throw ParseError.invalidOption("CCH_TTY 只能为 0 或 1")
+                }
+            } else {
+                envTTY = nil
             }
             switch command {
             case .claude, .plugin(.on), .plugin(.off), .plugin(.use):

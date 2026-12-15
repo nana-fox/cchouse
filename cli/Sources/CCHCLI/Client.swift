@@ -4,16 +4,19 @@ import Foundation
 
 public enum ClientError: Error, CustomStringConvertible {
     case notRunning, io(String), server(String, code: String?)
+    case socketPathTooLong(path: String, bytes: Int, limit: Int)
     case accountAmbiguous([AccountID])
     /// `attach` from a directory not shared with the account yet (`folder_unshared`): ask, then retry.
     case folderUnshared(path: String, identity: FolderIdentity, message: String)
     public var description: String {
         switch self {
-        case .notRunning: return "cchouse 未运行（找不到 control.sock）"
+        case .notRunning: return "cchouse 未运行，请先打开 cchouse.app"
         case .io(let s): return s
         case .server(let m, _): return m
+        case .socketPathTooLong(let path, let bytes, let limit):
+            return "运行通信路径过长（\(bytes) 字节，超过系统 \(limit) 字节上限）：\(path)。请改用更短的 CCHOUSE_HOME 目录（如 /tmp/cch）。"
         case .accountAmbiguous(let accounts):
-            let hint = "请用 -a 指定账号。"
+            let hint = "请用 -a 指定账号 ID。"
             if accounts.isEmpty { return hint }
             return hint + "可选账号：" + accounts.map(\.rawValue).joined(separator: "、")
         case .folderUnshared(_, _, let m): return m
@@ -28,11 +31,15 @@ public final class ControlConnection {
 
     public init(path: String, expectedPeerPID: pid_t? = nil) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw ClientError.io("socket: \(String(cString: strerror(errno)))") }
+        guard fd >= 0 else { throw ClientError.io("无法创建本地通信连接：\(String(cString: strerror(errno)))") }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); throw ClientError.io("socket 路径过长") }
+        let limit = MemoryLayout.size(ofValue: addr.sun_path)
+        guard let connectPath = Self.resolveConnectPath(path, limit: limit) else {
+            close(fd)
+            throw ClientError.socketPathTooLong(path: path, bytes: path.utf8.count, limit: limit)
+        }
+        let bytes = Array(connectPath.utf8)
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in raw.copyBytes(from: bytes); raw[bytes.count] = 0 }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         let rc = withUnsafePointer(to: &addr) {
@@ -42,20 +49,43 @@ public final class ControlConnection {
             let e = errno
             close(fd)
             if e == ENOENT || e == ECONNREFUSED { throw ClientError.notRunning }
-            throw ClientError.io("连接 control.sock 失败：\(String(cString: strerror(e)))")
+            throw ClientError.io("无法连接到 cchouse.app：\(String(cString: strerror(e)))")
         }
         if let expectedPeerPID {
             var peer = pid_t()
             var size = socklen_t(MemoryLayout<pid_t>.size)
             guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) == 0, peer == expectedPeerPID else {
                 close(fd)
-                throw ClientError.io("control.sock does not belong to the candidate App")
+                throw ClientError.io("当前运行的 cchouse.app 进程与预期不匹配")
             }
         }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         self.fd = fd
-        self.connectedPath = path
+        self.connectedPath = connectPath
+    }
+
+    private static func resolveConnectPath(_ path: String, limit: Int) -> String? {
+        if path.utf8.count < limit { return path }
+        let url = URL(fileURLWithPath: path)
+        let parent = url.deletingLastPathComponent().path
+        let name = url.lastPathComponent
+        if let resolved = realpath(parent, nil) {
+            defer { free(resolved) }
+            let base = String(cString: resolved)
+            let candidate = (base.hasSuffix("/") ? base : base + "/") + name
+            if candidate.utf8.count < limit { return candidate }
+        }
+        if !DevBuild.current {
+            let linkDir = CCHPaths.convenienceRunLink.path
+            var targetStat = stat(), linkStat = stat()
+            if stat(parent, &targetStat) == 0, stat(linkDir, &linkStat) == 0,
+               targetStat.st_dev == linkStat.st_dev, targetStat.st_ino == linkStat.st_ino {
+                let candidate = (linkDir.hasSuffix("/") ? linkDir : linkDir + "/") + name
+                if candidate.utf8.count < limit { return candidate }
+            }
+        }
+        return nil
     }
 
     /// Tries each candidate path, preserving connection errors when the other paths are unavailable.
@@ -76,7 +106,7 @@ public final class ControlConnection {
     deinit { close(fd) }
 
     public func send(_ data: Data) throws {
-        guard IO.writeAll(fd, data) else { throw ClientError.io("写入 control.sock 失败") }
+        guard IO.writeAll(fd, data) else { throw ClientError.io("无法向 cchouse.app 发送请求，请确认应用正在运行") }
     }
 
     /// Reads exactly one response line without consuming the upgraded stream behind it.

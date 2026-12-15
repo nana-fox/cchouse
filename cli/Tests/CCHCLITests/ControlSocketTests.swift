@@ -49,11 +49,11 @@ final class ControlSocketTests: XCTestCase {
             for name in ["plugin", "p"] {
                 let result = try runPlugin(root, [name, "ls"], request: .pluginList, reply: reply)
                 XCTAssertEqual(result.status, 0)
-                for value in ["hello-http", "0.1.0", "chosen", "running", "fixture", "stopped"] {
+                for value in ["hello-http", "0.1.0", "本地", "已安装", "chosen", "运行中", "fixture", "未启动"] {
                     XCTAssertTrue(result.output.contains(value), result.output)
                 }
-                for value in [secret, "127.0.0.1", "43210"] {
-                    XCTAssertFalse((result.output + result.error).contains(value))
+                for value in [secret, "127.0.0.1", "43210", "  local", "  installed", "  running", "  stopped"] {
+                    XCTAssertFalse((result.output + result.error).contains(value), result.output)
                 }
             }
         }
@@ -69,7 +69,8 @@ final class ControlSocketTests: XCTestCase {
                                                               "port": 43210, "listening": false]))
             XCTAssertEqual(on.status, 0)
             XCTAssertTrue(on.output.contains("127.0.0.1:43210"), on.output)
-            XCTAssertTrue(on.output.contains("waiting_vm"), on.output)
+            XCTAssertTrue(on.output.contains("开机后启动"), on.output)
+            XCTAssertFalse(on.output.contains("waiting_vm"), on.output)
 
             for (env, selection) in [("fixture", PluginAccountSelection(envAccount: "fixture")),
                                      ("", PluginAccountSelection())] {
@@ -243,8 +244,154 @@ final class ControlSocketTests: XCTestCase {
             let missing = root.appendingPathComponent("missing.sock").path
             XCTAssertThrowsError(try ControlConnection.open(candidates: [wrongPeer, missing], expectedPeerPID: getpid() + 1)) { error in
                 guard case ClientError.io(let message) = error else { return XCTFail("Expected peer mismatch, got \(error)") }
-                XCTAssertEqual(message, "control.sock does not belong to the candidate App")
+                XCTAssertFalse(message.contains("control.sock"), message)
+                XCTAssertFalse(message.contains("candidate App"), message)
+                XCTAssertTrue(message.contains("cchouse.app"), message)
             }
+            XCTAssertFalse(ClientError.notRunning.description.contains("control.sock"))
+            XCTAssertTrue(ClientError.notRunning.description.contains("cchouse.app"))
+        }
+    }
+
+    func testPluginHelpVersionAndCCHTTYBypassEndToEnd() throws {
+        try withSocketRoot { root in
+            for args in [["plugin"], ["p"], ["plugin", "--help"], ["plugin", "-h"], ["plugin", "help"],
+                         ["p", "--help"], ["plugin", "ls", "--help"], ["list", "--help"], ["--help"]] {
+                let result = try capture(process(root, args, environment: ["CCH_TTY": "bad"]))
+                XCTAssertEqual(result.status, 0, "\(args): \(result.error)")
+                XCTAssertTrue(result.output.contains("用法"), "\(args): \(result.output)")
+            }
+            for args in [["--version"], ["-v"]] {
+                let result = try capture(process(root, args, environment: ["CCH_TTY": "bad"]))
+                XCTAssertEqual(result.status, 0, "\(args): \(result.error)")
+                XCTAssertTrue(result.output.hasPrefix("cch "), "\(args): \(result.output)")
+            }
+            let unknown = try capture(process(root, ["plugin", "bogus"]))
+            XCTAssertEqual(unknown.status, 2)
+            XCTAssertTrue(unknown.error.contains("未知的扩展子命令"), unknown.error)
+            XCTAssertFalse(unknown.error.contains("账号不存在"), unknown.error)
+        }
+    }
+
+    func testLongSocketPathReportsLimitAndAllowsClaudeVersionCacheFallback() throws {
+        let base = URL(fileURLWithPath: "/tmp/cch-long-\(UUID().uuidString)")
+        let longRoot = base
+            .appendingPathComponent(String(repeating: "a", count: 45), isDirectory: true)
+            .appendingPathComponent(String(repeating: "b", count: 45), isDirectory: true)
+        try FileManager.default.createDirectory(at: longRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let paths = CCHPaths(root: longRoot)
+        XCTAssertGreaterThanOrEqual(paths.controlSocket.path.utf8.count, 104)
+
+        XCTAssertThrowsError(try ControlConnection(path: paths.controlSocket.path)) { error in
+            guard case ClientError.socketPathTooLong(let path, let bytes, let limit) = error else {
+                return XCTFail("Expected socketPathTooLong, got \(error)")
+            }
+            XCTAssertEqual(path, paths.controlSocket.path)
+            XCTAssertGreaterThanOrEqual(bytes, 104)
+            XCTAssertEqual(limit, 104)
+            XCTAssertTrue(error.localizedDescription.contains("104") || "\(error)".contains("104"), "\(error)")
+            XCTAssertTrue("\(error)".contains(paths.controlSocket.path), "\(error)")
+        }
+
+        // Non-version-probe command reports the 104-byte limit cleanly.
+        let listResult = try capture(process(longRoot, ["list"]))
+        XCTAssertEqual(listResult.status, 1)
+        XCTAssertTrue(listResult.error.contains("104"), listResult.error)
+        XCTAssertTrue(listResult.error.contains(paths.controlSocket.path), listResult.error)
+
+        // Verified Claude Code cache still works for `cch claude --version`.
+        let version = "2.1.408"
+        let dir = paths.claudeVersionsDir.appendingPathComponent(version)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data((version + "\n").utf8).write(to: paths.claudeCurrentFile)
+        let payload = Data([9, 8, 7])
+        let checksum = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        try payload.write(to: dir.appendingPathComponent("claude"))
+        try JSONEncoder().encode(ClaudeCacheReceipt(checksum: checksum, size: Int64(payload.count)))
+            .write(to: dir.appendingPathComponent("manifest.json"))
+
+        let verResult = try capture(process(longRoot, ["claude", "--version"]))
+        XCTAssertEqual(verResult.status, 0, verResult.error)
+        XCTAssertEqual(verResult.output, "\(version) (Claude Code)\n")
+    }
+
+    func testLongSymlinkToShortRunDirConnectsSuccessfully() throws {
+        try withSocketRoot { shortRoot in
+            let paths = CCHPaths(root: shortRoot)
+            try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: true)
+            let listener = try bindSocket(paths.controlSocket.path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 2), 0)
+
+            let base = URL(fileURLWithPath: "/tmp/cch-link-\(UUID().uuidString)")
+            let longParent = base
+                .appendingPathComponent(String(repeating: "x", count: 45), isDirectory: true)
+                .appendingPathComponent(String(repeating: "y", count: 45), isDirectory: true)
+            try FileManager.default.createDirectory(at: longParent, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: base) }
+            let symlinkHome = longParent.appendingPathComponent("home")
+            try FileManager.default.createSymbolicLink(at: symlinkHome, withDestinationURL: shortRoot)
+            let longSocketPath = CCHPaths(root: symlinkHome).controlSocket.path
+            XCTAssertGreaterThanOrEqual(longSocketPath.utf8.count, 104)
+
+            XCTAssertNoThrow(try ControlConnection(path: longSocketPath, expectedPeerPID: getpid()))
+        }
+    }
+
+    func testListCommandMarksDefaultAccount() throws {
+        try withSocketRoot { root in
+            let paths = CCHPaths(root: root)
+            try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: true)
+            let listener = try bindSocket(paths.controlSocket.path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 4), 0)
+            let accounts = [
+                AccountSummary(id: "work", displayName: "工作号", state: .online),
+                AccountSummary(id: "lab", displayName: "lab", state: .offline),
+            ]
+            let result = try capture(process(root, ["list"], environment: ["CCH_TTY": "bad"])) {
+                let p1 = try acceptPeer(listener)
+                defer { close(p1) }
+                XCTAssertEqual(try receiveRequest(p1), .list)
+                XCTAssertTrue(IO.writeAll(p1, ControlResponse.list(accounts)))
+
+                let p2 = try acceptPeer(listener)
+                defer { close(p2) }
+                XCTAssertEqual(try receiveRequest(p2), .getDefault)
+                XCTAssertTrue(IO.writeAll(p2, ControlResponse.defaultAccount(accounts[0], accountCount: 2)))
+            }
+            XCTAssertEqual(result.status, 0, result.error)
+            XCTAssertEqual(result.output, "work  在线  工作号（默认）\nlab   离线\n")
+        }
+    }
+
+    func testPluginAddDistinguishesMissingDirectoryAndBadArchive() throws {
+        try withSocketRoot { root in
+            let subdir = root.appendingPathComponent("a-dir", isDirectory: true)
+            try FileManager.default.createDirectory(at: subdir, withIntermediateDirectories: false)
+            let badArchive = root.appendingPathComponent("bad.tar.gz")
+            try Data("not a valid gzip archive".utf8).write(to: badArchive)
+            let missing = root.appendingPathComponent("missing.tar.gz")
+
+            let missingRes = try runPlugin(root, ["plugin", "add", missing.path],
+                                           request: .pluginAdd(path: missing.path),
+                                           reply: ControlResponse.error("扩展包无效", code: "plugin_invalid"))
+            XCTAssertEqual(missingRes.status, 1)
+            XCTAssertTrue(missingRes.error.contains("找不到"), missingRes.error)
+
+            let dirRes = try runPlugin(root, ["plugin", "add", subdir.path],
+                                       request: .pluginAdd(path: subdir.path),
+                                       reply: ControlResponse.error("扩展包无效", code: "plugin_invalid"))
+            XCTAssertEqual(dirRes.status, 1)
+            XCTAssertTrue(dirRes.error.contains("文件夹"), dirRes.error)
+
+            let badRes = try runPlugin(root, ["plugin", "add", badArchive.path],
+                                       request: .pluginAdd(path: badArchive.path),
+                                       reply: ControlResponse.error("扩展包无效", code: "plugin_invalid"))
+            XCTAssertEqual(badRes.status, 1)
+            XCTAssertTrue(badRes.error.contains("损坏") || badRes.error.contains("格式无效"), badRes.error)
         }
     }
 
