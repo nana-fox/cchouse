@@ -3,7 +3,7 @@ import CCHCore
 import Virtualization
 
 /// The embedded guest Chromium: scanout in the screen's real pixels (1x or 2x), live resize, ⌘ shortcuts go to the guest
-/// (guest maps Super→Ctrl), ⌘⇧I opens the native IME bar, ⌘V pushes the host clipboard first.
+/// (guest maps Super→Ctrl), ⌘⇧I opens the native IME bar, ⌘V / ⌘⇧V pushes the host clipboard first.
 /// Typing in an editable guest field goes through the macOS input method (NSTextInputClient): preedit / commit / reset
 /// travel as `ime_*` ops to the guest IBus bridge, which draws the composition. Plain ASCII, password fields and every
 /// key outside an editable field stay HID.
@@ -44,13 +44,18 @@ final class GuestDisplayView: VZVirtualMachineView {
         if window == nil {
             discardQueuedInput()
             discardComposition()
+            return
         }
-        runtime?.screenChanged(window?.screen)
+        if let rt = runtime, let screen = window?.screen {
+            reportScreenChanged(rt, screen)
+        }
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        runtime?.screenChanged(window?.screen)
+        if let rt = runtime, let screen = window?.screen {
+            reportScreenChanged(rt, screen)
+        }
         // The guest caret is in pixels: another backing scale moves it in points.
         invalidateCaretCoordinates()
     }
@@ -70,6 +75,12 @@ final class GuestDisplayView: VZVirtualMachineView {
     }
     /// Opens / closes the native IME bar (tests count the calls).
     var toggleIMEAction: () -> Void = { AppModel.shared?.toggleIME() }
+    /// Reports the view's current screen to the runtime (tests observe screen updates without mixed-DPI hardware).
+    var reportScreenChanged: (AccountRuntime, NSScreen) -> Void = { rt, screen in
+        rt.screenChanged(screen)
+    }
+    /// Tests only: stands in for `inputContext?.handleEvent(_:)` so IME callback sequences can be driven headlessly.
+    var imeEventHandler: ((NSEvent) -> Bool)?
     /// How often the candidate-window position was invalidated (tests observe it).
     private(set) var caretInvalidations = 0
 
@@ -144,6 +155,8 @@ final class GuestDisplayView: VZVirtualMachineView {
     private var activeCompositionGeneration: UInt64 = 0
     /// Text the input method committed while handling the current keyDown (nil outside keyDown).
     private var keyDownCommitted: String?
+    private var keyDownGeneration: UInt64 = 0
+    private var keyDownDidFlushCommit = false
     private var keyDownDidCommand = false
 
     /// Where the candidate window goes without a guest caret: the last click, or the address bar after ⌘L.
@@ -198,13 +211,19 @@ final class GuestDisplayView: VZVirtualMachineView {
         }
         let generation = wasMarked ? activeCompositionGeneration : rt.imeState.generation
         keyDownCommitted = ""
+        keyDownGeneration = generation
+        keyDownDidFlushCommit = false
         keyDownDidCommand = false
-        let handled = inputContext?.handleEvent(event) ?? false
+        let handled = imeEventHandler?(event) ?? inputContext?.handleEvent(event) ?? false
         let committed = keyDownCommitted ?? ""
+        let didFlushCommit = keyDownDidFlushCommit
         keyDownCommitted = nil
-        let decision = GuestIME.decideKeyDown(wasMarked: wasMarked, isMarkedNow: hasMarkedText(), committedText: committed,
-                                              didCommand: keyDownDidCommand, handledByIME: handled,
-                                              eventCharacters: event.characters, hasOptionModifier: flags.contains(.option))
+        keyDownGeneration = 0
+        keyDownDidFlushCommit = false
+        let decision = GuestIME.decideKeyDown(wasMarked: wasMarked || didFlushCommit, isMarkedNow: hasMarkedText(),
+                                              committedText: committed, didCommand: keyDownDidCommand,
+                                              handledByIME: handled, eventCharacters: event.characters,
+                                              hasOptionModifier: flags.contains(.option))
         switch decision {
         case .forwardHID:
             forwardHIDKeyDown(event)
@@ -250,9 +269,10 @@ final class GuestDisplayView: VZVirtualMachineView {
             claimHostKey(event)
             toggleIMEAction()
             return true
-        case ("v", .command):
-            // Its repeats go out as plain HID behind it, never re-pushing. The clipboard push holds the input queue:
-            // the ⌘ release, V's keyUp and later keys all wait behind V.
+        case ("v", .command), ("v", [.command, .shift]):
+            // Both ⌘V (paste) and ⌘⇧V (paste without formatting) sync the host clipboard first.
+            // Repeats go out as plain HID behind it, never re-pushing. The clipboard push holds the input queue:
+            // the ⌘/⇧ release, V's keyUp and later keys all wait behind V.
             hostKeyCodes.remove(event.keyCode)
             suppressedKeyCodes.remove(event.keyCode)
             pressedHIDKeyCodes.insert(event.keyCode)
@@ -462,7 +482,13 @@ final class GuestDisplayView: VZVirtualMachineView {
     private var flushScheduled = false
     private var inputEpoch = UUID()
     /// Host-side GuestChannel failures (not an answer from guestd): never a reason to fall back for good.
-    private static let transientErrors: Set<String> = ["账号环境尚未就绪", "账号环境响应超时", "账号环境连接已断开", "写入失败"]
+    private static let transientErrors: Set<String> = [
+        "账号操作期间暂停发送输入",
+        "账号环境尚未就绪",
+        "账号环境响应超时",
+        "账号环境连接已断开",
+        "写入失败",
+    ]
 
     /// Precise deltas (trackpad, Magic Mouse, incl. the momentum phase) go to guestd's uinput hi-res
     /// wheel over vsock 1024 (`{"op":"scroll"}`); if that op is unavailable they are accumulated and
@@ -609,6 +635,7 @@ extension GuestDisplayView: NSTextInputClient {
             if wasMarked { sendIMEReset() }
             return
         }
+        flushKeyDownCommit()
         if !wasMarked { activeCompositionGeneration = rt.imeState.generation }
         markedText = NSMutableAttributedString(attributedString: attributed)
         let length = (text as NSString).length
@@ -659,6 +686,14 @@ extension GuestDisplayView: NSTextInputClient {
     }
 
     func characterIndex(for point: NSPoint) -> Int { 0 }
+
+    private func flushKeyDownCommit() {
+        guard let pending = keyDownCommitted, !pending.isEmpty else { return }
+        keyDownCommitted = ""
+        keyDownDidFlushCommit = true
+        guard keyDownGeneration > 0 else { return }
+        runQueuedActions(inputQueue.enqueueCommit(pending, generation: keyDownGeneration))
+    }
 
     private static func plainString(_ string: Any) -> String {
         if let s = string as? String { return s }
