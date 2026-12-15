@@ -9,6 +9,7 @@ import XCTest
 final class GeoTimeZoneHostTests: XCTestCase {
     private var root: URL!
     private var openFDs: [Int32] = []
+    private var leftoverByFD: [Int32: Data] = [:]
 
     override func setUp() async throws {
         root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-geo-\(UUID().uuidString.prefix(8))")
@@ -17,6 +18,7 @@ final class GeoTimeZoneHostTests: XCTestCase {
     override func tearDown() async throws {
         for fd in openFDs where fd >= 0 { close(fd) }
         openFDs.removeAll()
+        leftoverByFD.removeAll()
         try? FileManager.default.removeItem(at: root)
     }
 
@@ -73,29 +75,64 @@ final class GeoTimeZoneHostTests: XCTestCase {
 
     private func drainSyncGeoRequests(_ rt: AccountRuntime, peerFD: Int32,
                                       file: StaticString = #filePath, line: UInt = #line) -> [SentSyncGeo] {
-        rt.guest.send(.ping)
-        var received = Data()
-        var buffer = [UInt8](repeating: 0, count: 1024)
+        guard let sentinelID = rt.guest.send(.ping) else {
+            XCTFail("failed to enqueue sentinel ping", file: file, line: line)
+            return []
+        }
+        var buffer = leftoverByFD.removeValue(forKey: peerFD) ?? Data()
+        var scratch = [UInt8](repeating: 0, count: 4096)
         var ready = pollfd(fd: peerFD, events: Int16(POLLIN), revents: 0)
-        while !String(decoding: received, as: UTF8.self).contains(#""op":"ping""#) {
-            guard poll(&ready, 1, 2000) == 1 else {
-                XCTFail("guest channel sent nothing", file: file, line: line)
-                return []
+        var requests: [SentSyncGeo] = []
+        let deadline = Date().addingTimeInterval(5)
+
+        while true {
+            while let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                let lineData = Data(buffer[..<newline])
+                buffer.removeSubrange(...newline)
+                guard let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                      let op = obj["op"] as? String else { continue }
+                if op == "ping", obj["id"] as? String == sentinelID {
+                    if !buffer.isEmpty { leftoverByFD[peerFD] = buffer }
+                    return requests
+                }
+                if op == "sync_geo",
+                   let id = obj["id"] as? String,
+                   let tz = obj["timezone"] as? String {
+                    requests.append(SentSyncGeo(id: id, timezone: tz))
+                }
             }
-            let n = read(peerFD, &buffer, buffer.count)
+            let remainingSeconds = deadline.timeIntervalSinceNow
+            guard remainingSeconds > 0 else {
+                XCTFail("timed out waiting for sentinel ping \(sentinelID)", file: file, line: line)
+                if !buffer.isEmpty { leftoverByFD[peerFD] = buffer }
+                return requests
+            }
+            let remainingMs = Int32(max(1, Int(remainingSeconds * 1000)))
+            guard poll(&ready, 1, remainingMs) == 1 else {
+                XCTFail("guest channel sent nothing before sentinel ping \(sentinelID)", file: file, line: line)
+                if !buffer.isEmpty { leftoverByFD[peerFD] = buffer }
+                return requests
+            }
+            let n = read(peerFD, &scratch, scratch.count)
             guard n > 0 else {
-                XCTFail("guest channel closed", file: file, line: line)
-                return []
+                XCTFail("guest channel closed before sentinel ping \(sentinelID)", file: file, line: line)
+                return requests
             }
-            received.append(contentsOf: buffer.prefix(n))
+            buffer.append(contentsOf: scratch.prefix(n))
         }
-        return received.split(separator: UInt8(ascii: "\n")).compactMap { lineData in
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(lineData))) as? [String: Any],
-                  obj["op"] as? String == "sync_geo",
-                  let id = obj["id"] as? String,
-                  let tz = obj["timezone"] as? String else { return nil }
-            return SentSyncGeo(id: id, timezone: tz)
+    }
+
+    private func waitForSyncGeoRequests(_ rt: AccountRuntime, peerFD: Int32, count: Int,
+                                        timeout: TimeInterval = 2.0,
+                                        file: StaticString = #filePath, line: UInt = #line) -> [SentSyncGeo] {
+        var collected: [SentSyncGeo] = []
+        let deadline = Date().addingTimeInterval(timeout)
+        while collected.count < count {
+            collected.append(contentsOf: drainSyncGeoRequests(rt, peerFD: peerFD, file: file, line: line))
+            if collected.count >= count || Date() >= deadline { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
+        return collected
     }
 
     private func ackSyncGeo(_ rt: AccountRuntime, _ req: SentSyncGeo, ok: Bool = true, error: String? = nil) {
@@ -107,9 +144,13 @@ final class GeoTimeZoneHostTests: XCTestCase {
         }
     }
 
-    private func drainSyncGeoOps(_ rt: AccountRuntime, peerFD: Int32, autoAck: Bool = true,
+    private func drainSyncGeoOps(_ rt: AccountRuntime, peerFD: Int32, expectedCount: Int? = nil, autoAck: Bool = true,
                                  file: StaticString = #filePath, line: UInt = #line) -> [String] {
-        let requests = drainSyncGeoRequests(rt, peerFD: peerFD, file: file, line: line)
+        let requests = if let expectedCount, expectedCount > 0 {
+            waitForSyncGeoRequests(rt, peerFD: peerFD, count: expectedCount, file: file, line: line)
+        } else {
+            drainSyncGeoRequests(rt, peerFD: peerFD, file: file, line: line)
+        }
         if autoAck {
             for req in requests { ackSyncGeo(rt, req, ok: true) }
         }
@@ -364,9 +405,8 @@ final class GeoTimeZoneHostTests: XCTestCase {
         // Post the real Foundation notification that macOS sends on system timezone changes.
         hostTZ = "Australia/Sydney"
         NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 
-        XCTAssertEqual(drainSyncGeoOps(directRT, peerFD: fdsDirect[1]), ["Australia/Sydney"])
+        XCTAssertEqual(drainSyncGeoOps(directRT, peerFD: fdsDirect[1], expectedCount: 1), ["Australia/Sydney"])
         XCTAssertEqual(drainSyncGeoOps(fixedRT, peerFD: fdsFixed[1]), [])
     }
 
@@ -383,10 +423,11 @@ final class GeoTimeZoneHostTests: XCTestCase {
 
         // 1. While offline, guest syncs host timezone and confirms ok:true.
         rt.guest.onConnected?()
-        let initial = drainSyncGeoRequests(rt, peerFD: fd)
+        let initial = waitForSyncGeoRequests(rt, peerFD: fd, count: 1)
         XCTAssertEqual(initial.map(\.timezone), ["Asia/Shanghai"])
+        let initialReq = try XCTUnwrap(initial.first)
         XCTAssertNil(rt.lastSyncedGuestTimeZone, "must not record synced timezone before guest confirms ok:true")
-        ackSyncGeo(rt, initial[0], ok: true)
+        ackSyncGeo(rt, initialReq, ok: true)
         XCTAssertEqual(rt.lastSyncedGuestTimeZone, "Asia/Shanghai")
 
         // 2. Account hot-binds to fixed_node with a legacy alias absent from guest tzdata (e.g. Asia/Calcutta).
@@ -398,40 +439,44 @@ final class GeoTimeZoneHostTests: XCTestCase {
             probe: .init(ip: "203.0.113.60", location: "Kolkata, IN", isp: "IN ISP", latencyMs: 45,
                          countryCode: "IN", timezone: "Asia/Calcutta")
         )
-        let pendingAlias = drainSyncGeoRequests(rt, peerFD: fd)
+        let pendingAlias = waitForSyncGeoRequests(rt, peerFD: fd, count: 1)
         XCTAssertEqual(pendingAlias.map(\.timezone), ["Asia/Calcutta"])
+        let aliasReq = try XCTUnwrap(pendingAlias.first)
         XCTAssertEqual(rt.lastSyncedGuestTimeZone, "Asia/Shanghai",
                        "unconfirmed sync_geo must not overwrite lastSyncedGuestTimeZone")
 
         // 3. Guest rejects Asia/Calcutta (ok:false) -> runtime immediately falls back to Etc/UTC so host TZ cannot linger.
-        ackSyncGeo(rt, pendingAlias[0], ok: false, error: "No such file or directory")
-        let fallback = drainSyncGeoRequests(rt, peerFD: fd)
+        ackSyncGeo(rt, aliasReq, ok: false, error: "No such file or directory")
+        let fallback = waitForSyncGeoRequests(rt, peerFD: fd, count: 1)
         XCTAssertEqual(fallback.map(\.timezone), ["Etc/UTC"])
+        let fallbackReq = try XCTUnwrap(fallback.first)
         XCTAssertEqual(rt.lastSyncedGuestTimeZone, "Asia/Shanghai",
                        "fallback Etc/UTC must also wait for ok:true before recording")
 
         // 4. Guest confirms Etc/UTC -> lastSyncedGuestTimeZone updates to Etc/UTC.
-        ackSyncGeo(rt, fallback[0], ok: true)
+        ackSyncGeo(rt, fallbackReq, ok: true)
         XCTAssertEqual(rt.lastSyncedGuestTimeZone, "Etc/UTC")
 
         // 5. Superseded request: if a newer probe arrives before an older request fails, the stale rejection is ignored.
         rt.recordProbe(.init(ip: "203.0.113.60", location: "Kyiv, UA", isp: "UA ISP", latencyMs: 40,
                              countryCode: "UA", timezone: "Europe/Kiev"))
-        let staleReq = drainSyncGeoRequests(rt, peerFD: fd)
-        XCTAssertEqual(staleReq.map(\.timezone), ["Europe/Kiev"])
+        let staleReqs = waitForSyncGeoRequests(rt, peerFD: fd, count: 1)
+        XCTAssertEqual(staleReqs.map(\.timezone), ["Europe/Kiev"])
+        let staleReq = try XCTUnwrap(staleReqs.first)
 
         rt.recordProbe(.init(ip: "203.0.113.60", location: "Tokyo, JP", isp: "JP ISP", latencyMs: 35,
                              countryCode: "JP", timezone: "Asia/Tokyo"))
-        let newerReq = drainSyncGeoRequests(rt, peerFD: fd)
-        XCTAssertEqual(newerReq.map(\.timezone), ["Asia/Tokyo"])
+        let newerReqs = waitForSyncGeoRequests(rt, peerFD: fd, count: 1)
+        XCTAssertEqual(newerReqs.map(\.timezone), ["Asia/Tokyo"])
+        let newerReq = try XCTUnwrap(newerReqs.first)
 
         // Stale rejection for Europe/Kiev must NOT send Etc/UTC over the newer Asia/Tokyo request.
-        ackSyncGeo(rt, staleReq[0], ok: false, error: "No such file or directory")
+        ackSyncGeo(rt, staleReq, ok: false, error: "No such file or directory")
         XCTAssertEqual(drainSyncGeoRequests(rt, peerFD: fd), [])
         XCTAssertEqual(rt.lastSyncedGuestTimeZone, "Etc/UTC")
 
         // Confirming newer Asia/Tokyo updates lastSyncedGuestTimeZone.
-        ackSyncGeo(rt, newerReq[0], ok: true)
+        ackSyncGeo(rt, newerReq, ok: true)
         XCTAssertEqual(rt.lastSyncedGuestTimeZone, "Asia/Tokyo")
     }
 }
