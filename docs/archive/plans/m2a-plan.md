@@ -1,6 +1,9 @@
+> [!NOTE]
+> **历史归档文档**：本文记录早期里程碑的规划或复盘快照，已被现行代码与 [L1 规格](../../ux/README.md) 取代，仅作历史参考。
+
 # cchouse M2a 开发计划与分工契约（2026-12-02）
 
-> 交互视觉基线：[docs/design-demo.html](../design-demo.html)（已由 Nio 确认；其中添加项目文件夹弹窗在真 App 左侧采用原生 `NSOpenPanel`「选择文件夹…」按钮）。
+> 交互视觉基线：[docs/design-demo.html](../../design-demo.html)（已由维护者确认；其中添加项目文件夹弹窗在真 App 左侧采用原生 `NSOpenPanel`「选择文件夹…」按钮）。
 
 ## 1. M2a 目标（让 `cchouse` 成为每天顺手的主力工具）
 1. **无固定 IP 建号（方案 B：离线建号 + 显式 `VZNAT` 本机网络）**
@@ -32,4 +35,4 @@
 
 ## 3. 验收门禁（沿用 `AGENTS.md` 硬底线）
 - **门禁 A**：Claude 与 Codex 双向交叉 Code Review（功能 + 架构 + 安全，重点核验 `host_direct` 绝不泄漏到 `fixed_node` 且单向锁死）。
-- **门禁 B**：全量单测 + 真机无 mock 集成验收（在 `cchouse` 项目里由可见 AGY 跑真实两跳/单跳、`cch use`/`cch claude`、`~/share/` 左右对照热挂载、离线/本机网络→固定节点升级、滚动手感与 5 页截图核验）。
+- **门禁 B**：全量单测 + 真机无 mock 集成验收（在 `cchouse` 项目里由真机验收跑真实两跳/单跳、`cch use`/`cch claude`、`~/share/` 左右对照热挂载、离线/本机网络→固定节点升级、滚动手感与 5 页截图核验）。

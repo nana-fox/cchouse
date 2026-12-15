@@ -1312,15 +1312,28 @@ final class UXSnapshotTests: XCTestCase {
         let prompts = try FileManager.default.subpathsOfDirectory(atPath: cli.path)
             .filter { $0.hasSuffix(".swift") }
             .map { (name: $0, text: try String(contentsOf: cli.appendingPathComponent($0), encoding: .utf8)) }
+        let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../..").standardizedFileURL
+        let docSources = try ["README.md", "README.en.md", "docs/plugins-user-guide.md"].map {
+            (name: $0, text: try String(contentsOf: repoRoot.appendingPathComponent($0), encoding: .utf8))
+        }
         let oldTerms = ["口令", "绑定代理", "重绑代理", "更换代理", "代理绑定", "切换到代理", "代理已断开",
                         "代理断开", "备份中的代理", "备份代理", "检测代理", "账号代理", "代理尚未连接", "代理已保存",
                         "代理配置无法检测", "保留代理和", "不同代理出口", "原有的代理配置",
                         "独立代理", "Mac 同路径", "拨号 IP"]
+        let docOnlyOldTerms = ["未联网", "网络出口", "代理链接"]
         for (name, text) in coreSources + kitSources + rustSources + prompts {
             // Include multiline help text, but skip documentation comments.
             for (index, line) in text.components(separatedBy: "\n").enumerated()
                 where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
                 for term in oldTerms where line.contains(term) {
+                    XCTFail("\(name):\(index + 1): \(term)")
+                }
+            }
+        }
+        for (name, text) in docSources {
+            for (index, line) in text.components(separatedBy: "\n").enumerated() {
+                for term in oldTerms + docOnlyOldTerms where line.contains(term) {
                     XCTFail("\(name):\(index + 1): \(term)")
                 }
             }

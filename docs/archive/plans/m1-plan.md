@@ -1,9 +1,12 @@
+> [!NOTE]
+> **历史归档文档**：本文记录早期里程碑的规划或复盘快照，已被现行代码与 [L1 规格](../../ux/README.md) 取代，仅作历史参考。
+
 # cchouse M1 开发计划与分工契约（2026-12-01）
 
 ## 1. M1 目标
 交付 Apple Silicon Mac（macOS 14+）原生单窗口客户端 **`cchouse.app`** 与 **`cch`** 命令行工具的端到端可用内测版：
 - **真隔离**：每账号独立 Debian 13 ARM64 VM（APFS `clonefile` 秒克隆），唯一网卡走 `VZFileHandleNetworkDeviceAttachment` 接入进程内 Rust 零直连网关（`libcch_gateway.a` + Xray-core），断网/换节点 ≤1 秒撤流，零直连回退。
-- **真界面**：严格对齐 [docs/design-demo.html](../design-demo.html) 的单窗口原生界面（侧栏账号列表、三态在线/已关机/已暂停联网、Liquid Glass 分段切换 `概览 | 浏览器 | 终端`、右上角开关 + `…` 5 行菜单、跨三页统一断网横幅、菜单栏常驻）。
+- **真界面**：严格对齐 [docs/design-demo.html](../../design-demo.html) 的单窗口原生界面（侧栏账号列表、三态在线/已关机/已暂停联网、Liquid Glass 分段切换 `概览 | 浏览器 | 终端`、右上角开关 + `…` 5 行菜单、跨三页统一断网横幅、菜单栏常驻）。
 - **真功能**：
   - 概览 3 张卡（Claude 账号状态与 5h/7d 额度、固定节点探测/更换、项目文件夹 VirtioFS 管理）。
   - 浏览器（内嵌 2x Retina Chromium、动态缩放、`⌘C/V/L/T/W/R`、`⌘⇧I` 原生中文输入、仅前台 vsock 剪贴板、终端 OAuth 登录自动切页打开）。

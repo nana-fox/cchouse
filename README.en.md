@@ -7,7 +7,7 @@
 Requires an **Apple Silicon Mac with macOS 14 or later**. Free and open source. No cchouse account or telemetry.
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="Account overview with usage, network exit and shared project folders" width="900">
+  <img src="docs/screenshots/overview.png" alt="Account overview with usage, network and shared project folders" width="900">
 </p>
 
 ## Install or upgrade
@@ -28,8 +28,8 @@ To upgrade manually with a `.dmg` or by re-running `install.sh`, save your work,
 
 The interface is in Chinese. The labels below match the controls in the app.
 
-1. Open cchouse and wait for runtime and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试).
-2. Click **New account** (+ 新建账号) and enter a name. For **Dedicated proxy** (独立代理, the default), paste one proxy link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线). If you already have a backup file or backup link, press `⌘⇧R` to restore.
+1. Open cchouse and wait for runtime and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试). [Troubleshooting download issues (Chinese)](https://cchouse.app/docs/troubleshooting)
+2. Click **New account** (+ 新建账号) and enter a name. For **Dedicated network** (独立网络, the default), paste one network link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线). If you already have a backup file or backup link, press `⌘⇧R` to restore.
 3. Once online, sign in to claude.ai in **Browser** (浏览器). For Claude Code, open **Terminal** (终端), type `claude` and follow the sign-in prompts. Browser sign-in alone may leave the CLI signed out.
 4. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The account can read and write the folder.
 
@@ -49,39 +49,58 @@ Leave the app open. In **Preferences → Terminal command** (偏好设置 → �
 2. Run `cch use` to check the default or `cch use <account-id>` to set it. Replace the entire placeholder with the ID. If set, `CCH_ACCOUNT` takes precedence for Claude Code.
 3. Change to an authorized project directory and run `cch claude`. If the command is missing, check the path shown in Preferences.
 
-External tools can use `cch-claude`. Service extensions require a bound dedicated proxy. Selecting **Connect local Claude Code** (接入本机 Claude Code) changes your Mac’s Claude Code settings.
+External tools can use `cch-claude`. Service extensions require a bound dedicated network. Selecting **Connect local Claude Code** (接入本机 Claude Code) changes your Mac’s Claude Code settings.
 
 Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https://cchouse.app/docs/integrations) · [Extensions](https://cchouse.app/docs/extensions)
 
 ## Network and data boundaries
 
-- **Dedicated proxy** routes the account through the bound proxy with no direct fallback. Different proxies can share an exit. Choose distinct exits and verify their IPs under **Overview → Network exit** (概览 → 网络出口). Binding a proxy prevents switching back to Local Network.
-- **Local Network** uses macOS `VZNAT` and **does not isolate your exit IP**. Accounts share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables account networking until you bind a proxy. Folder access is controlled separately; clipboard sync is built in and gated by foreground focus.
-- For dedicated proxies, forwarding stops within one second of a pause, proxy switch, proxy process exit or a change in the Mac’s network. While waiting for a response, silent loss is detected within 20 seconds of the first unanswered request. Forwarding stops within one second of confirmation. An idle green dot reflects the last known state.
+- **Dedicated network** routes the account through the bound network with no direct fallback. Different links can share an exit. Choose distinct exits and verify their IPs under **Overview → Network** (概览 → 网络). Binding a network prevents switching back to Local Network.
+- **Local Network** uses macOS `VZNAT` and **does not isolate your exit IP**. Accounts share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables account networking until you bind a network. Folder access is controlled separately; clipboard sync is built in and gated by foreground focus.
+- For dedicated networks, forwarding stops within one second of a pause, network switch, network-component exit or a change in the Mac’s network. While waiting for a response, silent loss is detected within 20 seconds of the first unanswered request. Forwarding stops within one second of confirmation. An idle green dot reflects the last known state.
 - Account settings stay on the Mac. By default, official builds check `https://cchouse.app/appcast.xml` once a day over the Mac’s own network (standard User-Agent only; no device or system profiling, `SUEnableSystemProfiling=NO`; never routed through any account gateway; can be turned off anytime in **Preferences**). The Mac also downloads components and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
 - Share only necessary folders. Files written by the account, including `.git/hooks`, `.envrc` and `.vscode/tasks.json`, may run on the host when you use Git, load an environment or run IDE tasks.
 
 ## Back up and restore
 
-Choose **Export backup** (导出备份…) from the account menu to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes account settings, available browser and Claude Code sign-in state, and bound proxy connection details.
+Choose **Export backup** (导出备份…) from the account menu to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes account settings, available browser and Claude Code sign-in state, and bound network connection details.
 
 **The backup excludes** desktop app installation records, data and logins, as well as service extension data and other files inside the account. Save work files separately. Mac project folders stay on the Mac.
 
-Press `⌘⇧R` to restore, paste a backup link or select a backup file, and enter the password. Reauthorize project folders and sign in again if prompted. Local Network accounts restore offline by default. Rebind an unavailable proxy. Verify the result before deleting the original.
+Press `⌘⇧R` to restore, paste a backup link or select a backup file, and enter the password. Reauthorize project folders and sign in again if prompted. Local Network accounts restore offline by default. Rebind an unavailable network. Verify the result before deleting the original.
 
 ## Uninstall safely
 
-1. Save your work and verify your backups. If you connected local Claude Code, uncheck 接入本机 Claude Code and confirm that the previous settings are restored.
+1. Save your work and verify your backups. If you connected local Claude Code, uncheck **Connect local Claude Code** (接入本机 Claude Code) and confirm that the previous settings are restored.
 2. If installed, remove the CLI via **Preferences → Terminal command → Remove** (偏好设置 → 终端命令 cch → 移除). Press `⌘Q`, wait for cchouse to quit and move the app to the Trash. This leaves account data and separately stored Mac projects in place.
 3. To erase accounts permanently, verify the actual data directory first. The default is `~/Library/Application Support/cchouse` unless overridden by `CCHOUSE_HOME`. Remove only data you have backed up and identified as belonging to this installation. **Never delete all of `~/.cchouse` or remove commands by name alone.**
 
 Guides in Chinese · [Network](https://cchouse.app/docs/network) · [Backups](https://cchouse.app/docs/backup) · [Uninstall](https://cchouse.app/docs/installation#彻底卸载) · [Troubleshooting](https://cchouse.app/docs/troubleshooting)
 
+## Shortcuts and troubleshooting
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘N` | New account |
+| `⌘⇧R` | Restore account from backup |
+| `⌘1` / `⌘2` / `⌘3` / `⌘4` | Switch between Overview / Browser / Terminal / App (shown when a desktop app is installed) |
+| `⌘,` | Open Preferences |
+| `⌘0` | Bring the cchouse main window forward |
+| `⌃⌘S` / `⌃⌘F` | Toggle sidebar / toggle full screen |
+| `Ctrl-V` (in Mac terminal `cch`) | Paste clipboard image into the active account terminal |
+| `⌘Q` | Safely shut down running accounts and quit |
+
+- **Download interrupted or slow**: First-run setup supports resumable downloads—click **Resume download** (继续下载) or **Retry** (重试). See [Troubleshooting (Chinese)](https://cchouse.app/docs/troubleshooting) for mirror and network checks.
+- **Signed in via Browser, but CLI is signed out**: Browser and Claude Code sign-in states are separate. Open **Terminal** (终端) and run `claude` to sign in to the CLI.
+- **Network disconnected banner**: Dedicated-network accounts pause traffic automatically on loss. Click **Retry** (重试) in the banner or **Replace** (更换) under **Overview → Network** (概览 → 网络).
+- **`cch` not found or cannot reach the app**: Keep cchouse open, confirm **Preferences → Terminal command** (偏好设置 → 终端命令 cch) is enabled, verify your `PATH`, and copy the account ID from the first column of `cch list`.
+- **Collecting diagnostics**: Use **Help → Export Diagnostics…** (帮助 → 导出诊断包…) to generate a redacted diagnostics bundle when filing a [GitHub Issue](https://github.com/nana-fox/cchouse/issues).
+
 ## Development and security
 
 The SwiftUI/AppKit client runs Debian ARM64 environments through Virtualization.framework. APFS copy-on-write clones initially share disk blocks. New files and edits consume space. Disk totals may include shared blocks.
 
-- A dedicated-proxy or offline account’s only network interface connects to the Rust `libcch_gateway.a` gateway. Xray-core supports SOCKS5, HTTP(S), VLESS, VMess, Trojan and Shadowsocks. Proxy credentials are written atomically to separate secret files with mode `0600`.
+- A dedicated-network or offline account’s only network interface connects to the Rust `libcch_gateway.a` gateway. Xray-core supports SOCKS5, HTTP(S), VLESS, VMess, Trojan and Shadowsocks. Network credentials are written atomically to separate secret files with mode `0600`.
 - The CLI filters clipboard and other terminal escape sequences only for TTY sessions with terminal output. Pipes pass raw bytes. For `cch ssh-proxy`, add your public key to `~/.ssh/authorized_keys` inside the account first.
 - Keep live SQLite databases on the account disk. The current layout is version 3. Nonempty unmarked directories, newer layouts, and legacy `cchouse-cli` data are refused untouched; for early preview layouts (1/2), the app still refuses to load them in place and offers a one-click option to archive the original directory aside and start fresh.
 

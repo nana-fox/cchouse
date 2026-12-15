@@ -18,7 +18,7 @@
 
 - **License**: Mozilla Public License, Version 2.0 (MPL-2.0)
 - **Upstream Source**: <https://github.com/XTLS/Xray-core>
-- **Integration**: Bundled as a pinned, SHA-256-verified standalone runtime subprocess (`Contents/Resources/bin/xray`) to handle encrypted proxy protocols (VLESS, Trojan, Shadowsocks, and two-hop chains). It is not statically linked into the `cchouse` binary.
+- **Integration**: Bundled as a pinned, SHA-256-verified standalone runtime subprocess (`Contents/Resources/bin/xray`) to handle proxy protocols (SOCKS5, HTTP(S), VLESS, VMess, Trojan, Shadowsocks, and two-hop chains). It is not statically linked into the `cchouse` binary.
 
 ---
 
@@ -37,13 +37,13 @@
 - **Components**: Debian 13 ARM64 Linux base system, Linux kernel, systemd, OpenSSH, Chromium browser, and standard open-source userland utilities.
 - **Licenses**: Each package distributed in the guest base image is governed by its respective upstream open-source license (such as GPL-2.0, GPL-3.0, LGPL, BSD, MIT, and Apache-2.0) as documented under `/usr/share/doc/*/copyright` inside the guest image.
 - **Corresponding Source (GPL / LGPL)**: Exact package names and pinned versions included in any published base image can be queried inside the guest via `dpkg-query -W` alongside `/usr/share/doc/*/copyright`. Corresponding source packages for all Debian-distributed GPL/LGPL components are archived by exact version on the Debian Snapshot Archive (<https://snapshot.debian.org/>) and via Debian's official source mirrors (`apt-get source <package>`).
-- **Note on Proprietary Software**: The downloadable guest base image contains **only** open-source system and browser packages—no Claude Code binary, proprietary software, or build-host SSH public keys are bundled. Claude Code is downloaded from Anthropic's official distribution on the first `claude` invocation inside a guest VM.
+- **Note on Proprietary Software**: The downloadable guest base image contains **only** open-source system and browser packages—no Claude Code binary, proprietary software, or build-host SSH public keys are bundled. Claude Code is downloaded and cached on the Mac host from Anthropic's official distribution during setup or manual update and mounted read-only into guest environments (guest VMs do not silently download Claude Code on first `claude` invocation when the host cache is missing).
 
 ---
 
 ## 5. Rust Crates Ecosystem
 
-- **Components**: Rust crates used by `rust/cch-gateway` and `rust/cch-nethelper` (including `smoltcp`, `tokio`, `serde`, `serde_json`, `libc`, and their transitive dependencies).
+- **Components**: Rust crates used by `rust/cch-gateway`, `rust/cch-nethelper`, and `rust/cch-guestd` (which builds `cch-guestd` and `cch-open-url`), including `smoltcp`, `tokio`, `serde`, `serde_json`, `libc`, and their transitive dependencies.
 - **Licenses**: Governed by their respective open-source licenses (predominantly MIT, Apache-2.0, and BSD-style licenses).
 - **Lockfile**: Full dependency versions and checksums are recorded in `rust/Cargo.lock`.
 

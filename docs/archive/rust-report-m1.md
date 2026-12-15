@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史归档文档**：本文记录早期里程碑的规划或复盘快照，已被现行代码与 [L1 规格](../ux/README.md) 取代，仅作历史参考。
+
 # M1a · Rust 交付与验证
 
 M1a 的 Rust 静态库、宿主辅助程序和 Linux ARM64 客机程序已构建。61 项工作区测试、两种目标的 Clippy、Swift 链接及 Xray 本地故障注入通过。Debian VM 内的图形、vsock 和双账号联调留在 M1b。
@@ -13,11 +16,11 @@ M1a 的 Rust 静态库、宿主辅助程序和 Linux ARM64 客机程序已构建
 
 ## 网关
 
-公开 [C 头文件](cch-gateway/include/cch_gateway.h) 与 M0 头文件逐字节一致。账户启动时处于暂停状态，只有配置 SOCKS5 并通过探测才开放。确认 `LICENSE` 和 `NOTICE` 与 M0 保留件一致，M1 迁移已追加到 [修改说明](cch-gateway/MODIFICATIONS.md)。
+公开 [C 头文件](../../rust/cch-gateway/include/cch_gateway.h) 与 M0 头文件逐字节一致。账户启动时处于暂停状态，只有配置 SOCKS5 并通过探测才开放。确认 `LICENSE` 和 `NOTICE` 与 M0 保留件一致，M1 迁移已追加到 [修改说明](../../rust/cch-gateway/MODIFICATIONS.md)。
 
 本机模拟网卡测得手动暂停、换节点和关机在 1 ms 内完成 RST、代理侧 socket 关闭与回调。健康探测黑洞约 700–704 ms 完成撤流，假代理被 `SIGKILL` 后约 199–205 ms 完成撤流及新连接拒绝。保留了 IPv6、QUIC、LAN 与保留地址拒绝，以及经 SOCKS5 TCP 的 DNS 验证。两端实际 `SO_SNDBUF` 为 1 MiB，`SO_RCVBUF` 为 4 MiB。
 
-Swift Package 可将 `CCH_GATEWAY_LIB_DIR` 指向 `rust/target/release`。Swift 入口和 fd 所有权见 [链接烟测](cch-gateway/tests/link-smoke.swift)。
+Swift Package 可将 `CCH_GATEWAY_LIB_DIR` 指向 `rust/target/release`。Swift 入口和 fd 所有权见 [链接烟测](../../rust/cch-gateway/tests/link-smoke.swift)。
 
 ## cch-nethelper
 
@@ -30,7 +33,7 @@ CLI 每次从 stdin 读取一个 JSON 文档，以 stdout 返回单行 JSON。�
 | `validate` | 即将交给 Xray 的原始 JSON | `{"ok":true}`。重复字段、非 loopback 入站、旁路出站、额外监听器和绕过前置的路由均被拒绝。 |
 | `probe` | `{"proxy":"127.0.0.1:10880","auth":{"username":"fixture-user","password":"fixture-pass"},"timeout_ms":7000}` | `ip`、`location`、`country`、`city`、`isp`、`latency_ms`。 |
 
-结构化节点支持 `socks5`、`http`、`vless`、`vmess`、`trojan`、`shadowsocks`、`hysteria2`。字段、传输和安全选项见 [节点类型](cch-nethelper/src/config.rs)。两跳为 `exit.streamSettings.sockopt.dialerProxy=front`，默认出站为 `blackhole`。Hysteria2 出口需要可转发 UDP 的前置节点，HTTP 前置会被拒绝。 [Xray sockopt](https://xtls.github.io/en/config/transports/sockopt.html)
+结构化节点支持 `socks5`、`http`、`vless`、`vmess`、`trojan`、`shadowsocks`、`hysteria2`。字段、传输和安全选项见 [节点类型](../../rust/cch-nethelper/src/config.rs)。两跳为 `exit.streamSettings.sockopt.dialerProxy=front`，默认出站为 `blackhole`。Hysteria2 出口需要可转发 UDP 的前置节点，HTTP 前置会被拒绝。 [Xray sockopt](https://xtls.github.io/en/config/transports/sockopt.html)
 
 第一跳接受 IP 字面量。使用域名时提供 `dial_ip`（URI 用 `?dial_ip=…`），域名仍用于 TLS SNI。两跳出去的目标节点域名可由前置处理。此约定避免入口启动靠宿主 DNS。调用方提供已分配的非零 loopback 端口。
 
