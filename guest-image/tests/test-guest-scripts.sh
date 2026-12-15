@@ -83,54 +83,210 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory:
     assert res.returncode == 0
     assert target_resolv.read_text() == "nameserver 127.0.0.53\n"
 
-    # 3. cch-chromium: session token guard + privacy hardening flags
+    # 3. cch-chromium: direct /usr/lib/chromium/chromium launch, apikeys sourcing, session token guard, and flags
     ime_dir = tmp / "ime"
     ime_dir.mkdir()
     token_file = ime_dir / "session-token"
     chrome_log = tmp / "chromium.log"
-
-    (stubs / "chromium").write_text(f"""#!/bin/sh
+    chrome_env_log = tmp / "chromium-env.log"
+    fake_apikeys = tmp / "apikeys"
+    fake_apikeys.write_text('export GOOGLE_API_KEY="test-sb-key"\n')
+    fake_chromium_bin = tmp / "chromium-direct-stub"
+    fake_chromium_bin.write_text(f"""#!/bin/sh
 printf '%s\\n' "$*" >> "{chrome_log}"
+printf 'GOOGLE_API_KEY=%s\\n' "${{GOOGLE_API_KEY:-}}" >> "{chrome_env_log}"
 # Rotate token after first launch so the restart loop terminates cleanly on iteration 2.
 printf 'rotated-token\\n' > "{token_file}"
 exit 0
 """)
-    (stubs / "chromium").chmod(0o755)
+    fake_chromium_bin.chmod(0o755)
+
+    chromium_src = chromium.read_text()
+    assert "/usr/lib/chromium/chromium" in chromium_src
+    assert "/etc/chromium.d/apikeys" in chromium_src
+    assert "/usr/bin/chromium" not in chromium_src
+    assert "TMPDIR" not in chromium_src
+
+    chromium_isolated = (
+        chromium_src
+        .replace("/usr/lib/chromium/chromium", str(fake_chromium_bin))
+        .replace("/etc/chromium.d/apikeys", str(fake_apikeys))
+    )
+    chromium_copy = tmp / "cch-chromium-test"
+    chromium_copy.write_text(chromium_isolated)
+    chromium_copy.chmod(0o755)
+
     (stubs / "sleep").write_text("#!/bin/sh\nexit 0\n")
     (stubs / "sleep").chmod(0o755)
 
     # Mismatched token exits 0 immediately without launching chromium.
     token_file.write_text("live-token\n")
     res = subprocess.run(
-        ["sh", str(chromium)],
+        ["sh", str(chromium_copy)],
         env=dict(base_env, CCH_X_SESSION_TOKEN="stale-token", CCH_IME_DIR=str(ime_dir)),
         timeout=10,
     )
     assert res.returncode == 0
     assert not chrome_log.exists(), "chromium must not launch on mismatched session token"
 
-    # Matching token launches chromium with hardening flags and stops once token rotates.
+    # Matching token sources apikeys, launches direct binary with expected flags, and stops once token rotates.
     res = subprocess.run(
-        ["sh", str(chromium)],
+        ["sh", str(chromium_copy)],
         env=dict(base_env, CCH_X_SESSION_TOKEN="live-token", CCH_IME_DIR=str(ime_dir)),
         timeout=10,
     )
     assert res.returncode == 0
     lines = chrome_log.read_text().splitlines()
     assert len(lines) == 1, f"expected single launch before token rotation, got {lines}"
+    assert chrome_env_log.read_text().strip() == "GOOGLE_API_KEY=test-sb-key"
     for flag in (
+        "--no-first-run",
+        "--no-default-browser-check",
         "--password-store=basic",
-        "--disable-background-networking",
-        "--disable-component-update",
+        "--disable-session-crashed-bubble",
+        "--start-maximized",
+        "--enable-smooth-scrolling",
+        "--disable-domain-reliability",
         "--disable-sync",
         "--metrics-recording-only",
         "--no-pings",
-        "--lang=zh-CN",
+        "--disable-breakpad",
+        "--disable-client-side-phishing-detection",
+        "--disable-features=Translate,MediaRouter",
         "about:blank",
     ):
         assert flag in lines[0], f"missing flag {flag} in {lines[0]}"
+    for forbidden in (
+        "--disable-dev-shm-usage",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--lang=zh-CN",
+        "--use-gl=",
+        "--use-angle=",
+        "--enable-unsafe-swiftshader",
+        "--disable-gpu-rasterization",
+    ):
+        assert forbidden not in lines[0], f"forbidden flag {forbidden} found in {lines[0]}"
 
-    # 4. cch-x-session: fallback to openbox when D-Bus bus or Xauthority is missing
+    # Missing apikeys file must not prevent launching Chromium.
+    fake_apikeys.unlink()
+    chrome_log.unlink()
+    chrome_env_log.unlink()
+    token_file.write_text("live-token-2\n")
+    env_no_key = {k: v for k, v in base_env.items() if k != "GOOGLE_API_KEY"}
+    res = subprocess.run(
+        ["sh", str(chromium_copy)],
+        env=dict(env_no_key, CCH_X_SESSION_TOKEN="live-token-2", CCH_IME_DIR=str(ime_dir)),
+        timeout=10,
+    )
+    assert res.returncode == 0
+    assert len(chrome_log.read_text().splitlines()) == 1
+    assert chrome_env_log.read_text().strip() == "GOOGLE_API_KEY="
+
+    # 4. openbox-rc.xml: Chromium browser windows fullscreen/undecorated, pop-ups decorated/floating/centered.
+    import xml.etree.ElementTree as ET
+    ob_root = ET.parse(files / "openbox-rc.xml").getroot()
+    ns = {"ob": "http://openbox.org/3.4/rc"}
+    apps = ob_root.findall("ob:applications/ob:application", ns)
+    browser_rules = [a for a in apps if a.attrib.get("class") == "Chromium" and a.attrib.get("role") == "browser"]
+    popup_rules = [a for a in apps if a.attrib.get("class") == "Chromium" and a.attrib.get("role") == "pop-up"]
+    unscoped_chromium = [a for a in apps if a.attrib.get("class") == "Chromium" and "role" not in a.attrib]
+    assert len(browser_rules) == 1, "expected exactly one Chromium role=browser rule"
+    assert len(popup_rules) == 1, "expected exactly one Chromium role=pop-up rule"
+    assert not unscoped_chromium, "Chromium rule without role would override pop-up windows"
+    assert browser_rules[0].findtext("ob:decor", namespaces=ns) == "no"
+    assert browser_rules[0].findtext("ob:maximized", namespaces=ns) == "yes"
+    assert popup_rules[0].findtext("ob:decor", namespaces=ns) == "yes"
+    assert popup_rules[0].findtext("ob:maximized", namespaces=ns) == "no"
+    assert popup_rules[0].findtext("ob:position/ob:x", namespaces=ns) == "center"
+    assert popup_rules[0].findtext("ob:position/ob:y", namespaces=ns) == "center"
+
+    # 5. cch-desktop-session-probe: StartServiceByName catches GLib.Error with bounded retries and deadline.
+    import importlib.machinery
+    import importlib.util
+    import py_compile
+    import types
+
+    probe_path = files / "cch-desktop-session-probe"
+    py_compile.compile(str(probe_path), cfile=str(tmp / "probe.pyc"), doraise=True)
+
+    class FakeGLibError(Exception):
+        pass
+
+    fake_glib = types.SimpleNamespace(Error=FakeGLibError, Variant=lambda sig, args: (sig, args))
+    fake_gio = types.SimpleNamespace(DBusCallFlags=types.SimpleNamespace(NONE=0))
+    fake_repo = types.SimpleNamespace(Gio=fake_gio, GLib=fake_glib)
+    fake_gi = types.SimpleNamespace(repository=fake_repo)
+    saved_modules = {name: sys.modules.get(name) for name in ("gi", "gi.repository")}
+    sys.modules["gi"] = fake_gi
+    sys.modules["gi.repository"] = fake_repo
+    try:
+        loader = importlib.machinery.SourceFileLoader("cch_probe_test", str(probe_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        probe_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(probe_mod)
+    finally:
+        for name, mod in saved_modules.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+
+    # Case 5a: transient GLib.Error succeeds on retry 2.
+    calls = []
+    sleeps = []
+    class FlakyConn:
+        def call_sync(self, bus, path, iface, method, variant, reply, flags, timeout_ms, cancellable):
+            calls.append((method, variant, timeout_ms))
+            if len(calls) < 2:
+                raise FakeGLibError("timeout")
+            return None
+
+    now = [100.0]
+    ok = probe_mod.start_service_with_retry(
+        FlakyConn(),
+        "org.freedesktop.portal.Desktop",
+        deadline=107.0,
+        sleep_fn=lambda d: (sleeps.append(d), now.__setitem__(0, now[0] + d)),
+        monotonic_fn=lambda: now[0],
+    )
+    assert ok is True
+    assert len(calls) == 2
+    assert calls[0][0] == "StartServiceByName"
+    assert sleeps == [probe_mod.START_SERVICE_RETRY_DELAYS[0]]
+
+    # Case 5b: persistent GLib.Error exhausts bounded attempts and returns False without raising.
+    calls.clear()
+    sleeps.clear()
+    class FailingConn:
+        def call_sync(self, *args):
+            calls.append(args[7])
+            raise FakeGLibError("still starting")
+
+    now = [200.0]
+    ok = probe_mod.start_service_with_retry(
+        FailingConn(),
+        "org.freedesktop.impl.portal.desktop.gtk",
+        deadline=207.0,
+        sleep_fn=lambda d: (sleeps.append(d), now.__setitem__(0, now[0] + d)),
+        monotonic_fn=lambda: now[0],
+    )
+    assert ok is False
+    assert len(calls) == probe_mod.START_SERVICE_ATTEMPTS
+    assert len(sleeps) == probe_mod.START_SERVICE_ATTEMPTS - 1
+
+    # Case 5c: expired deadline stops immediately without issuing a D-Bus call.
+    calls.clear()
+    ok = probe_mod.start_service_with_retry(
+        FailingConn(),
+        "org.freedesktop.portal.Desktop",
+        deadline=300.0,
+        monotonic_fn=lambda: 300.1,
+    )
+    assert ok is False
+    assert calls == []
+
+    # 6. cch-x-session: fallback to openbox when D-Bus bus or Xauthority is missing
     openbox_log = tmp / "openbox.log"
     openbox_stub = tmp / "openbox-stub"
     openbox_stub.write_text(f"""#!/bin/sh

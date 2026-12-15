@@ -1,4 +1,6 @@
 use std::path::Path;
+#[cfg(any(target_os = "linux", test))]
+use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
 
 pub const SINGLETON_ARTIFACTS: &[&str] = &[
     "SingletonLock",
@@ -7,12 +9,41 @@ pub const SINGLETON_ARTIFACTS: &[&str] = &[
     "RunningChromeVersion",
 ];
 
-/// Managed Chromium policy written on normal boot to disable browser sign-in / DICE reconciliation.
-pub const MANAGED_POLICY_CONTENT: &[u8] = b"{\"BrowserSignin\":0}\n";
+/// Direct Chromium ELF path used instead of the Debian `/usr/bin/chromium` wrapper script.
+pub const CHROMIUM_BINARY: &str = "/usr/lib/chromium/chromium";
+
+/// Debian Safe Browsing / Google API key definitions sourced without running other `/etc/chromium.d/*` hooks.
+pub const CHROMIUM_APIKEYS_PATH: &str = "/etc/chromium.d/apikeys";
+
+#[cfg(any(target_os = "linux", test))]
+const MAX_APIKEYS_FILE_BYTES: u64 = 16 * 1024;
+const ALLOWED_APIKEY_VARS: &[&str] = &[
+    "GOOGLE_API_KEY",
+    "GOOGLE_DEFAULT_CLIENT_ID",
+    "GOOGLE_DEFAULT_CLIENT_SECRET",
+];
+
+/// Curated 10-key managed Chromium policy atomically kept in sync on normal boot.
+/// Preserves component updates (CRLSet) and WebRTC UDP, disables DICE sign-in reconciliation,
+/// allows third-party cookies for isolated per-account profiles, and fixes language preference to en-US/en.
+pub const MANAGED_POLICY_CONTENT: &[u8] = concat!(
+    "{\n",
+    "  \"BackgroundModeEnabled\": false,\n",
+    "  \"BlockThirdPartyCookies\": false,\n",
+    "  \"BrowserSignin\": 0,\n",
+    "  \"ForcedLanguages\": [\"en-US\", \"en\"],\n",
+    "  \"GenAILocalFoundationalModelSettings\": 1,\n",
+    "  \"MetricsReportingEnabled\": false,\n",
+    "  \"NetworkPredictionOptions\": 2,\n",
+    "  \"SyncDisabled\": true,\n",
+    "  \"TranslateEnabled\": false,\n",
+    "  \"UrlKeyedAnonymizedDataCollectionEnabled\": false\n",
+    "}\n",
+)
+.as_bytes();
 
 /// Core `cch-chromium` flags used if `open_url` must cold-spawn Chromium when no live singleton
-/// socket is available. Keeps `--password-store=basic` and telemetry/background-networking flags
-/// consistent with `/usr/local/bin/cch-chromium`.
+/// socket is available. Kept strictly identical to `/usr/local/bin/cch-chromium` by unit test.
 pub const CHROMIUM_FALLBACK_ARGS: &[&str] = &[
     "--no-first-run",
     "--no-default-browser-check",
@@ -20,8 +51,6 @@ pub const CHROMIUM_FALLBACK_ARGS: &[&str] = &[
     "--disable-session-crashed-bubble",
     "--start-maximized",
     "--enable-smooth-scrolling",
-    "--disable-background-networking",
-    "--disable-component-update",
     "--disable-domain-reliability",
     "--disable-sync",
     "--metrics-recording-only",
@@ -29,8 +58,79 @@ pub const CHROMIUM_FALLBACK_ARGS: &[&str] = &[
     "--disable-breakpad",
     "--disable-client-side-phishing-detection",
     "--disable-features=Translate,MediaRouter",
-    "--lang=zh-CN",
 ];
+
+/// Parses allowlisted Safe Browsing API key assignments from `/etc/chromium.d/apikeys` without
+/// invoking a shell. Unrecognized variables, comments, and malformed lines are ignored.
+pub fn parse_chromium_apikeys(contents: &str) -> Vec<(&'static str, String)> {
+    let mut entries: Vec<(&'static str, String)> = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let body = line
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let Some((raw_key, raw_val)) = body.split_once('=') else {
+            continue;
+        };
+        let key_name = raw_key.trim();
+        let Some(&allowed_key) = ALLOWED_APIKEY_VARS.iter().find(|&&k| k == key_name) else {
+            continue;
+        };
+        let trimmed = raw_val.trim();
+        let value = if trimmed.len() >= 2
+            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        if value.is_empty() || value.contains('\0') {
+            continue;
+        }
+        if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == allowed_key) {
+            existing.1 = value.to_owned();
+        } else {
+            entries.push((allowed_key, value.to_owned()));
+        }
+    }
+    entries
+}
+
+/// Best-effort read of allowlisted API key env vars from `path` (bounded, symlink-safe).
+#[cfg(any(target_os = "linux", test))]
+pub fn load_chromium_apikeys(path: &Path) -> Vec<(&'static str, String)> {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_APIKEYS_FILE_BYTES {
+        return Vec::new();
+    }
+    let mut contents = String::new();
+    if file
+        .take(MAX_APIKEYS_FILE_BYTES + 1)
+        .read_to_string(&mut contents)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if contents.len() as u64 > MAX_APIKEYS_FILE_BYTES {
+        return Vec::new();
+    }
+    parse_chromium_apikeys(&contents)
+}
 
 pub fn is_wrapper_cmdline(raw: &[u8]) -> bool {
     let mut parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
@@ -146,11 +246,138 @@ mod tests {
     }
 
     #[test]
-    fn fallback_args_preserve_basic_password_store_and_hardening() {
+    fn fallback_args_match_shipped_cch_chromium_script_exactly() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let script = std::fs::read_to_string(repo_root.join("guest-image/files/cch-chromium"))
+            .expect("read guest-image/files/cch-chromium");
+
+        // Must source only /etc/chromium.d/apikeys and must not override TMPDIR or call /usr/bin/chromium.
+        assert!(script.contains(CHROMIUM_APIKEYS_PATH));
+        assert!(!script.contains("/usr/bin/chromium"));
+        assert!(!script.contains("TMPDIR"));
+
+        // Reconstruct logical shell lines by joining trailing backslashes.
+        let mut logical_lines = Vec::new();
+        let mut current = String::new();
+        for raw_line in script.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(prefix) = trimmed.strip_suffix('\\') {
+                current.push_str(prefix);
+                current.push(' ');
+            } else {
+                current.push_str(trimmed);
+                logical_lines.push(std::mem::take(&mut current));
+            }
+        }
+        let launch_line = logical_lines
+            .iter()
+            .find(|line| line.starts_with(CHROMIUM_BINARY))
+            .expect("cch-chromium must invoke CHROMIUM_BINARY directly");
+        let tokens: Vec<&str> = launch_line.split_whitespace().collect();
+        assert_eq!(tokens[0], CHROMIUM_BINARY);
+        assert_eq!(tokens.last().copied(), Some("about:blank"));
+        let script_flags = &tokens[1..tokens.len() - 1];
+        assert_eq!(
+            script_flags, CHROMIUM_FALLBACK_ARGS,
+            "CHROMIUM_FALLBACK_ARGS drifted from guest-image/files/cch-chromium"
+        );
+
+        // Required invariants & forbidden flags (shm, background networking, component update, lang, WebGL/SwiftShader).
         assert!(CHROMIUM_FALLBACK_ARGS.contains(&"--password-store=basic"));
         assert!(CHROMIUM_FALLBACK_ARGS.contains(&"--no-first-run"));
-        assert!(CHROMIUM_FALLBACK_ARGS.contains(&"--disable-background-networking"));
-        assert_eq!(MANAGED_POLICY_CONTENT, b"{\"BrowserSignin\":0}\n");
+        for forbidden in [
+            "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--lang=zh-CN",
+            "--enable-unsafe-swiftshader",
+            "--disable-gpu-rasterization",
+        ] {
+            assert!(
+                !CHROMIUM_FALLBACK_ARGS.contains(&forbidden),
+                "forbidden flag {forbidden} found in CHROMIUM_FALLBACK_ARGS"
+            );
+            assert!(
+                !script.contains(forbidden),
+                "forbidden flag {forbidden} found in cch-chromium"
+            );
+        }
+        assert!(
+            !CHROMIUM_FALLBACK_ARGS
+                .iter()
+                .any(|arg| arg.starts_with("--use-gl") || arg.starts_with("--use-angle"))
+        );
+    }
+
+    #[test]
+    fn managed_policy_contains_exact_curated_ten_keys() {
+        let parsed: serde_json::Value =
+            serde_json::from_slice(MANAGED_POLICY_CONTENT).expect("valid policy JSON");
+        let obj = parsed.as_object().expect("policy must be JSON object");
+        assert_eq!(obj.len(), 10);
+        assert_eq!(obj["BrowserSignin"], serde_json::json!(0));
+        assert_eq!(obj["BlockThirdPartyCookies"], serde_json::json!(false));
+        assert_eq!(obj["ForcedLanguages"], serde_json::json!(["en-US", "en"]));
+        assert_eq!(obj["SyncDisabled"], serde_json::json!(true));
+        assert_eq!(obj["MetricsReportingEnabled"], serde_json::json!(false));
+        assert_eq!(
+            obj["UrlKeyedAnonymizedDataCollectionEnabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(obj["TranslateEnabled"], serde_json::json!(false));
+        assert_eq!(obj["BackgroundModeEnabled"], serde_json::json!(false));
+        assert_eq!(
+            obj["GenAILocalFoundationalModelSettings"],
+            serde_json::json!(1)
+        );
+        assert_eq!(obj["NetworkPredictionOptions"], serde_json::json!(2));
+
+        for forbidden in [
+            "ComponentUpdatesEnabled",
+            "WebRtcIPHandling",
+            "WebRtcIPHandlingPolicy",
+            "PopupsAllowedForUrls",
+            "CloudReportingEnabled",
+            "PromotionsEnabled",
+            "EnableMediaRouter",
+        ] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "unexpected managed policy key {forbidden}"
+            );
+        }
+        assert!(MANAGED_POLICY_CONTENT.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn parses_allowlisted_chromium_apikeys_safely() {
+        let sample = "\
+# Debian Chromium API keys
+export GOOGLE_API_KEY=\"key-123\"
+export GOOGLE_DEFAULT_CLIENT_ID='client-id.apps.googleusercontent.com'
+GOOGLE_DEFAULT_CLIENT_SECRET=secret-456
+export CHROMIUM_FLAGS=\"--disable-dev-shm-usage\"
+export UNRELATED=ignored
+";
+        let parsed = parse_chromium_apikeys(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                ("GOOGLE_API_KEY", "key-123".to_owned()),
+                (
+                    "GOOGLE_DEFAULT_CLIENT_ID",
+                    "client-id.apps.googleusercontent.com".to_owned()
+                ),
+                ("GOOGLE_DEFAULT_CLIENT_SECRET", "secret-456".to_owned()),
+            ]
+        );
     }
 
     #[test]

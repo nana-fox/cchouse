@@ -141,9 +141,9 @@ struct AccountUpgrade: Sendable {
     }
 
     static func supports(_ manifest: RuntimeManifest) -> Bool {
-        // Both recipes use the same desktop delta. Existing accounts keep their initrd.
+        // These recipes share the same desktop delta. Existing accounts keep their initrd.
         let packages = packages(in: manifest)
-        return ["13.20261211.1", "13.20261213.1"].contains(manifest.manifestVersion) && packages.count == 2
+        return ["13.20261211.1", "13.20261213.1", "13.20261215.1"].contains(manifest.manifestVersion) && packages.count == 2
             && Set(packages.map(\.name)) == ["chromium", "chromium-common"]
             && packages.allSatisfy { $0.arch == "arm64" }
     }

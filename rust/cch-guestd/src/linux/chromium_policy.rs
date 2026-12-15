@@ -15,10 +15,11 @@ use crate::chromium_meta::MANAGED_POLICY_CONTENT;
 
 const POLICY_DIR: &str = "/etc/chromium";
 const POLICY_FILE: &std::ffi::CStr = c"cchouse.json";
+const TEMP_ATTEMPTS: usize = 8;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Idempotently ensures `/etc/chromium/policies/managed/cchouse.json` exists on normal boot so
-/// Chromium disables browser sign-in / DICE account reconciliation even before a disk image bump.
+/// Idempotently ensures `/etc/chromium/policies/managed/cchouse.json` matches the curated managed
+/// policy on normal boot, atomically replacing the file whenever its content or mode differs.
 /// Degrades cleanly (logging only) if not root, if `/etc/chromium` is absent, or if any symlink or
 /// ownership safety check fails.
 pub(super) fn ensure_managed_policy() {
@@ -85,17 +86,34 @@ fn ensure_managed_policy_at(etc_chromium: &Path, owner_uid: u32, owner_gid: u32)
         }
     }
 
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_name = CString::new(format!(".cchouse.json.tmp.{}.{seq}", std::process::id()))
-        .map_err(io::Error::other)?;
-    // SAFETY: managed is an open directory fd, temp_name is NUL-terminated, and mode is provided
-    // for O_CREAT.
-    let tmp_fd = owned(unsafe {
-        libc::openat(
-            managed.as_raw_fd(),
-            temp_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o644,
+    let mut created = None;
+    for _ in 0..TEMP_ATTEMPTS {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_name = CString::new(format!(".cchouse.json.tmp.{}.{seq}", std::process::id()))
+            .map_err(io::Error::other)?;
+        // SAFETY: managed is an open directory fd, temp_name is NUL-terminated, and mode is provided
+        // for O_CREAT.
+        let fd = unsafe {
+            libc::openat(
+                managed.as_raw_fd(),
+                temp_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd >= 0 {
+            created = Some((temp_name, owned(fd)?));
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let (temp_name, tmp_fd) = created.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique Chromium policy temp file",
         )
     })?;
 
@@ -190,13 +208,13 @@ mod tests {
         let first_meta = fs::symlink_metadata(&target).unwrap();
         assert!(first_meta.is_file());
         assert_eq!(first_meta.mode() & 0o7777, 0o644);
-        assert_eq!(fs::read(&target).unwrap(), b"{\"BrowserSignin\":0}\n");
+        assert_eq!(fs::read(&target).unwrap(), MANAGED_POLICY_CONTENT);
 
         // Second call is a no-op and preserves the existing file inode.
         ensure_managed_policy_at(&etc_chromium, uid, gid).unwrap();
         let second_meta = fs::symlink_metadata(&target).unwrap();
         assert_eq!(second_meta.ino(), first_meta.ino());
-        assert_eq!(fs::read(&target).unwrap(), b"{\"BrowserSignin\":0}\n");
+        assert_eq!(fs::read(&target).unwrap(), MANAGED_POLICY_CONTENT);
     }
 
     #[test]
@@ -217,7 +235,32 @@ mod tests {
 
         let meta = fs::symlink_metadata(&target).unwrap();
         assert_eq!(meta.mode() & 0o7777, 0o644);
-        assert_eq!(fs::read(&target).unwrap(), b"{\"BrowserSignin\":0}\n");
+        assert_eq!(fs::read(&target).unwrap(), MANAGED_POLICY_CONTENT);
+    }
+
+    #[test]
+    fn atomically_upgrades_legacy_v0135_policy_when_content_differs() {
+        let root = TempDir::new("upgrade-v0135");
+        let etc_chromium = root.0.join("chromium");
+        let managed = etc_chromium.join("policies/managed");
+        fs::create_dir_all(&managed).unwrap();
+        fs::set_permissions(&etc_chromium, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(etc_chromium.join("policies"), Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&managed, Permissions::from_mode(0o755)).unwrap();
+        let target = managed.join("cchouse.json");
+        let legacy_v0135 = b"{\"BrowserSignin\":0}\n";
+        fs::write(&target, legacy_v0135).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+        let (uid, gid) = current_owner();
+
+        ensure_managed_policy_at(&etc_chromium, uid, gid).unwrap();
+
+        let upgraded = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(upgraded.mode() & 0o7777, 0o644);
+        assert_eq!(fs::read(&target).unwrap(), MANAGED_POLICY_CONTENT);
+        // No leftover temp files in managed directory.
+        let entries: Vec<_> = fs::read_dir(&managed).unwrap().collect();
+        assert_eq!(entries.len(), 1);
     }
 
     #[test]

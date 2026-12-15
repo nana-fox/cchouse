@@ -19,6 +19,52 @@ BUS = "org.freedesktop.secrets"
 SERVICE = "org.freedesktop.Secret.Service"
 INTERNAL = "org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface"
 ROOT = "/org/freedesktop/secrets"
+PORTAL_SERVICES = (
+    "org.freedesktop.portal.Desktop",
+    "org.freedesktop.impl.portal.desktop.gtk",
+)
+START_SERVICE_ATTEMPTS = 3
+START_SERVICE_TIMEOUT_MS = 2500
+START_SERVICE_RETRY_DELAYS = (0.25, 0.5)
+START_SERVICE_BUDGET_SECS = 7.0
+
+
+def start_service_with_retry(
+    connection,
+    name,
+    *,
+    attempts=START_SERVICE_ATTEMPTS,
+    timeout_ms=START_SERVICE_TIMEOUT_MS,
+    retry_delays=START_SERVICE_RETRY_DELAYS,
+    deadline=None,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+):
+    for attempt in range(attempts):
+        call_timeout_ms = timeout_ms
+        if deadline is not None:
+            remaining_ms = int((deadline - monotonic_fn()) * 1000)
+            if remaining_ms <= 0:
+                return False
+            call_timeout_ms = min(timeout_ms, remaining_ms)
+        try:
+            connection.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "StartServiceByName", GLib.Variant("(su)", (name, 0)), None,
+                Gio.DBusCallFlags.NONE, call_timeout_ms, None)
+            return True
+        except GLib.Error:
+            if attempt + 1 >= attempts:
+                return False
+            delay = retry_delays[min(attempt, len(retry_delays) - 1)] if retry_delays else 0.0
+            if deadline is not None:
+                remaining = deadline - monotonic_fn()
+                if remaining <= 0:
+                    return False
+                delay = min(delay, remaining)
+            if delay > 0:
+                sleep_fn(delay)
+    return False
 
 
 def keyring(connection):
@@ -99,9 +145,12 @@ def main():
         Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
     if not Path("/usr/bin/gnome-keyring-daemon").is_file():
         return
-    subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], timeout=2, check=True)
-    subprocess.run(["/usr/bin/systemctl", "--user", "start", "gnome-keyring-daemon.service"],
-                   timeout=3, check=True)
+    try:
+        subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], timeout=3, check=True)
+        subprocess.run(["/usr/bin/systemctl", "--user", "start", "gnome-keyring-daemon.service"],
+                       timeout=4, check=True)
+    except subprocess.SubprocessError:
+        return
     with socket.socket(socket.AF_UNIX) as ibus_socket:
         ibus_socket.connect(str(runtime / "ibus.sock"))
         raw = ibus_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
@@ -115,24 +164,26 @@ def main():
             "GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)), None,
             Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
 
-    for name in ("org.freedesktop.portal.Desktop", "org.freedesktop.impl.portal.desktop.gtk"):
-        connection.call_sync(
-            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-            "StartServiceByName", GLib.Variant("(su)", (name, 0)), None,
-            Gio.DBusCallFlags.NONE, 1600, None)
+    portal_deadline = time.monotonic() + START_SERVICE_BUDGET_SECS
+    for name in PORTAL_SERVICES:
+        if not start_service_with_retry(connection, name, deadline=portal_deadline):
+            return
     try:
         ready = keyring(connection)
     except (GLib.Error, OSError, subprocess.SubprocessError):
         ready = False
-    record = {
-        "token": token,
-        "keyring": ready,
-        "portal": owner("org.freedesktop.portal.Desktop"),
-        "gtk": owner("org.freedesktop.impl.portal.desktop.gtk"),
-        "secret": owner(BUS) if ready else 0,
-        "dbus": owner("org.freedesktop.DBus"),
-        "ibus": ibus,
-    }
+    try:
+        record = {
+            "token": token,
+            "keyring": ready,
+            "portal": owner("org.freedesktop.portal.Desktop"),
+            "gtk": owner("org.freedesktop.impl.portal.desktop.gtk"),
+            "secret": owner(BUS) if ready else 0,
+            "dbus": owner("org.freedesktop.DBus"),
+            "ibus": ibus,
+        }
+    except GLib.Error:
+        return
     fd, name = tempfile.mkstemp(dir=runtime, prefix=".session.")
     try:
         with os.fdopen(fd, "w") as file:

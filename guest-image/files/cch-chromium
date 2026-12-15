@@ -1,14 +1,18 @@
 #!/bin/sh
 # Keep one maximized Chromium alive (⌘W on the last tab exits it). Profile stays on the local ext4 disk.
+# Launch /usr/lib/chromium/chromium directly (sourcing only apikeys) so /dev/shm is used without Debian wrapper flags.
+if [ -r /etc/chromium.d/apikeys ]; then
+  . /etc/chromium.d/apikeys
+fi
 while true; do
   if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&
     [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then
     exit 0
   fi
-  chromium --no-first-run --no-default-browser-check \
+  /usr/lib/chromium/chromium --no-first-run --no-default-browser-check \
     --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \
-    --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync \
+    --disable-domain-reliability --disable-sync \
     --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \
-    --disable-features=Translate,MediaRouter --lang=zh-CN about:blank
+    --disable-features=Translate,MediaRouter about:blank
   sleep 1
 done

@@ -2,7 +2,8 @@
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <desktops><number>1</number></desktops>
   <applications>
-    <application class="Chromium" type="normal"><decor>no</decor><maximized>yes</maximized></application>
+    <application class="Chromium" role="browser" type="normal"><decor>no</decor><maximized>yes</maximized></application>
+    <application class="Chromium" role="pop-up" type="normal"><decor>yes</decor><maximized>no</maximized><position><x>center</x><y>center</y></position></application>
     <application class="com.anthropic.Claude" type="normal"><decor>no</decor><maximized>yes</maximized></application>
     <application type="dialog"><decor>yes</decor><position><x>center</x><y>center</y></position></application>
     <application type="utility"><decor>yes</decor><position><x>center</x><y>center</y></position></application>

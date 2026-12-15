@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "manifest_version": "13.20261213.1",
+  "manifest_version": "13.20261215.1",
   "required_free_bytes": 5368709120,
   "mirrors": {
     "debian_cloud": [
@@ -2405,8 +2405,9 @@
     "resource": "Packages.gz",
     "sha256": "1e8e27cb37d7c20a67f19c6967181057a82a6fb1f331f51d6818fc878ca3d663"
   },
-  "disk_id": "f29b3106e70b60f1b02d6365f69be269e91f2266d3f40ecaf64503fdd97e3943",
+  "disk_id": "b888483b5cc4f9892a2f882e149191e74cc921a5b9e9d21a4929c1ce2495106f",
   "supersedes_disk_ids": [
-    "f1b81ff37878789b1f55de70f5d52b1cb47fa9414c7e185ff1af23aa129b10c4"
+    "f1b81ff37878789b1f55de70f5d52b1cb47fa9414c7e185ff1af23aa129b10c4",
+    "f29b3106e70b60f1b02d6365f69be269e91f2266d3f40ecaf64503fdd97e3943"
   ]
 }

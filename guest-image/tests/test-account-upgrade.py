@@ -261,6 +261,15 @@ class UpgradeTests(unittest.TestCase):
         )
         self.assertNotIn(hashlib.sha256(UNRELEASED_GUESTD_REQUIRES).hexdigest(), legacy["cch-guestd.service"])
         self.assertNotIn(hashlib.sha256(LAYOUT12_GUESTD).hexdigest(), legacy["cch-guestd.service"])
+        # v0.1.21-v0.1.35 stock hashes must stay registered alongside v0.1.9-v0.1.20 legacy hashes.
+        self.assertIn(
+            "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
+            legacy["cch-chromium"],
+        )
+        self.assertIn(
+            "01b499ba32efe861a85b64be6471bee8960a5d1ccc4dd9b96746126d5f7ed1a8",
+            legacy["openbox-rc.xml"],
+        )
 
     def test_three_generation_rootfs_pass_pending_paths(self):
         pending_paths = upgrade["pending_paths"]
