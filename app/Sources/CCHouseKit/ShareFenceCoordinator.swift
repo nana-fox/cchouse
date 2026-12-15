@@ -52,6 +52,27 @@ final class ShareFenceCoordinator {
     /// If replace is true, replace the VZ share before taking the snapshot from verified fds.
     typealias Mount = (_ replace: Bool) -> [GuestProtocol.ExpectedShare]?
 
+    enum FailureKind: Equatable {
+        /// Deterministic local mount failure for the current revision (e.g. non-APFS missing
+        /// `st_birthtimespec` or birth-time collision). Stays paused until `remount()` or reconnect.
+        case permanent(String)
+        /// Transient vsock/acknowledgement failure that hit the background retry cap.
+        /// Caller entry points may re-arm a fresh bounded attempt via `retryIfTransientlyFailed()`.
+        case transient(String)
+
+        var reason: String {
+            switch self {
+            case .permanent(let reason), .transient(let reason):
+                return reason
+            }
+        }
+    }
+
+    private enum ReconcileFailure: Error {
+        case permanent(String)
+        case transient(String)
+    }
+
     private let send: Send
     private let mount: Mount
     private let binds: () -> (enabled: Bool, specs: [GuestProtocol.BindSpec])
@@ -60,8 +81,11 @@ final class ShareFenceCoordinator {
     private var needsBindCleanup = false
     private let onSettled: () -> Void
     private let retryDelay: UInt64
+    private let maxRetryDelay: UInt64
+    private let maxTransientRetries: Int
     private var connection = UUID()
     private var work: Task<Void, Never>?
+    private var backoffSleep: (id: UUID, task: Task<Void, Never>)?
     private var listeners: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var generation: UInt64 = 0
     private var needsReplacement = false
@@ -69,13 +93,30 @@ final class ShareFenceCoordinator {
     private var canMountBeforePing = true
     private(set) var revision: UInt64 = 0
     private(set) var settledRevision: UInt64?
+    private(set) var failedRevision: UInt64?
+    private(set) var failureKind: FailureKind?
+    var failureReason: String? { failureKind?.reason }
+    var hasFailedCurrentRevision: Bool { failedRevision == revision }
+    var hasPermanentlyFailedCurrentRevision: Bool {
+        guard failedRevision == revision, case .permanent = failureKind else { return false }
+        return true
+    }
+    var hasTransientlyFailedCurrentRevision: Bool {
+        guard failedRevision == revision, case .transient = failureKind else { return false }
+        return true
+    }
     private(set) var peer: Peer?
     private(set) var committed: Committed?
 
-    init(retryDelay: UInt64 = 250_000_000, send: @escaping Send, onSettled: @escaping () -> Void = {},
+    init(retryDelay: UInt64 = 250_000_000,
+         maxRetryDelay: UInt64 = 5_000_000_000,
+         maxTransientRetries: Int = 6,
+         send: @escaping Send, onSettled: @escaping () -> Void = {},
          binds: @escaping () -> (enabled: Bool, specs: [GuestProtocol.BindSpec]) = { (false, []) },
          mount: @escaping Mount) {
         self.retryDelay = retryDelay
+        self.maxRetryDelay = max(retryDelay, maxRetryDelay)
+        self.maxTransientRetries = max(1, maxTransientRetries)
         self.send = send
         self.mount = mount
         self.binds = binds
@@ -99,12 +140,16 @@ final class ShareFenceCoordinator {
 
     func disconnected() {
         connection = UUID()
+        backoffSleep?.task.cancel()
+        backoffSleep = nil
         work?.cancel()
         work = nil
         peer = nil
         hadActiveBinds = false
         committed = nil
         settledRevision = nil
+        failedRevision = nil
+        failureKind = nil
         changed()
     }
 
@@ -123,6 +168,10 @@ final class ShareFenceCoordinator {
         needsReplacement = true
         committed = nil
         settledRevision = nil
+        failedRevision = nil
+        failureKind = nil
+        backoffSleep?.task.cancel()
+        backoffSleep = nil
         if canMountBeforePing {
             // No control connection has ever opened for this VM. The new guest starts fenced off.
             needsReplacement = mount(true) == nil
@@ -133,6 +182,18 @@ final class ShareFenceCoordinator {
         return revision
     }
 
+    /// Re-arms reconciliation after background transient retries hit their cap, while keeping
+    /// deterministic local mount failures paused until a fresh `remount()` or reconnect.
+    func retryIfTransientlyFailed() {
+        guard hasTransientlyFailedCurrentRevision else { return }
+        failedRevision = nil
+        failureKind = nil
+        backoffSleep?.task.cancel()
+        backoffSleep = nil
+        schedule()
+        changed()
+    }
+
     private func schedule() {
         guard work == nil, let peer else { return }
         let epoch = connection
@@ -141,8 +202,14 @@ final class ShareFenceCoordinator {
 
     private func reconcile(_ peer: Peer, epoch: UUID) async {
         defer { if connection == epoch { work = nil } }
-        while connection == epoch && settledRevision != revision && !Task.isCancelled {
+        var transientFailures = 0
+        var lastTarget = revision
+        while connection == epoch && settledRevision != revision && failedRevision != revision && !Task.isCancelled {
             let target = revision
+            if target != lastTarget {
+                transientFailures = 0
+                lastTarget = target
+            }
             do {
                 if peer.supportsFence {
                     guard let boot = peer.bootID else { return }
@@ -151,14 +218,18 @@ final class ShareFenceCoordinator {
                     let begin = try await send(.shareFenceBegin(guestdBootID: boot, txID: tx.id, generation: tx.generation), 2)
                     guard connection == epoch else { return }
                     guard revision == target else { continue }
-                    guard tx.acknowledged(by: begin), let expected = mount(needsReplacement), expected.count <= 256 else {
-                        throw RuntimeError("未能确认共享目录")
+                    guard tx.acknowledged(by: begin) else { throw ReconcileFailure.transient("未能确认共享代次开始") }
+                    let mounted = mount(needsReplacement)
+                    guard connection == epoch else { return }
+                    guard revision == target else { continue }
+                    guard let expected = mounted, expected.count <= 256 else {
+                        throw ReconcileFailure.permanent("未能确认共享目录")
                     }
                     let commit = try await send(.shareFenceCommit(guestdBootID: boot, txID: tx.id,
                                                                  generation: tx.generation, expectedShares: expected), 3)
                     guard connection == epoch else { return }
                     guard revision == target else { continue }
-                    guard tx.acknowledged(by: commit) else { throw RuntimeError("未能确认共享代次") }
+                    guard tx.acknowledged(by: commit) else { throw ReconcileFailure.transient("未能确认共享代次") }
                     let names = Set(expected.map(\.shareName))
                     let desired = binds()
                     let specs = desired.specs.filter { names.contains($0.shareName) }
@@ -172,7 +243,7 @@ final class ShareFenceCoordinator {
                         hadActiveBinds = desired.enabled && !active.isEmpty
                         guard revision == target else { continue }
                         if !desired.enabled {
-                            guard outcome.acknowledged else { throw RuntimeError("未能确认已解除同路径挂载") }
+                            guard outcome.acknowledged else { throw ReconcileFailure.transient("未能确认已解除同路径挂载") }
                             needsBindCleanup = false
                         }
                     } else if desired.enabled {
@@ -182,7 +253,10 @@ final class ShareFenceCoordinator {
                                           samePathShares: active, samePathErrors: errors)
                 } else if needsReplacement || legacyNeedsRefresh {
                     if needsReplacement {
-                        guard mount(true) != nil else { throw RuntimeError("未能更新共享目录") }
+                        let mounted = mount(true)
+                        guard connection == epoch else { return }
+                        guard revision == target else { continue }
+                        guard mounted != nil else { throw ReconcileFailure.permanent("未能更新共享目录") }
                         needsReplacement = false
                         legacyNeedsRefresh = true
                     }
@@ -190,15 +264,49 @@ final class ShareFenceCoordinator {
                     guard connection == epoch else { return }
                     guard revision == target else { continue }
                 }
+                transientFailures = 0
                 needsReplacement = false
                 legacyNeedsRefresh = false
+                failedRevision = nil
+                failureKind = nil
                 settledRevision = target
                 onSettled()
                 changed()
+            } catch ReconcileFailure.permanent(let reason) {
+                guard connection == epoch else { return }
+                guard revision == target else { continue }
+                // Local mount failure is deterministic for this revision; pause retries until a
+                // fresh `remount()` changes `revision` or a new peer connects.
+                failedRevision = target
+                failureKind = .permanent(reason)
+                changed()
+                return
             } catch {
+                if error is CancellationError && (Task.isCancelled || connection != epoch) {
+                    return
+                }
+                guard connection == epoch else { return }
+                guard revision == target else { continue }
+                transientFailures += 1
+                if transientFailures >= maxTransientRetries {
+                    failedRevision = target
+                    failureKind = .transient("共享目录同步失败")
+                    changed()
+                    return
+                }
                 // A failed or superseded commit can never publish its generation. Retain the
-                // remount intent so the next begin can take an inode snapshot before reassigning.
-                try? await Task.sleep(nanoseconds: retryDelay)
+                // remount intent with bounded exponential backoff so transient vsock issues do
+                // not turn into a 4 Hz retry storm.
+                let shift = min(transientFailures - 1, 10)
+                let shifted = retryDelay <= (UInt64.max >> shift) ? (retryDelay << shift) : maxRetryDelay
+                let delay = min(shifted, maxRetryDelay)
+                let sleepID = UUID()
+                let sleeper = Task<Void, Never> { _ = try? await Task.sleep(nanoseconds: delay) }
+                backoffSleep = (sleepID, sleeper)
+                await sleeper.value
+                if connection == epoch && backoffSleep?.id == sleepID {
+                    backoffSleep = nil
+                }
             }
         }
     }

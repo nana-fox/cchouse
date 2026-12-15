@@ -100,7 +100,9 @@ func runAttach(_ account: AccountID) -> Never {
             CLIOutput.diagnostic(AttachHint.waitingForBoot)
         } : nil
         do {
-            let response = try connection.request(.attachV2(account, session), timeout: session.isVersionProbe ? 5 : 75, onWait: hint)
+            // Align with ControlServer's upgrade-aware handshake window (660 s upgrade + 70 s boot);
+            // normal non-upgrading handshakes still time out on the server at 70 s.
+            let response = try connection.request(.attachV2(account, session), timeout: session.isVersionProbe ? 5 : 750, onWait: hint)
             var required = Set(AttachV2.baseCaps + session.requiredCaps)
             if case .host = session.cwd, session.share != .skip { required.insert("share_fence") }
             guard response.mode == (session.tty ? "pty" : "pipe"), let caps = response.caps,
