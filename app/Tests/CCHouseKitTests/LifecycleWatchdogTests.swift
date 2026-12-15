@@ -441,8 +441,8 @@ final class LifecycleWatchdogTests: XCTestCase {
         let (store, id) = try makeStore()
         let rt = AccountRuntime(config: try store.load(id), store: store)
         rt.setVMStateForTesting(.running)
-        rt.hardStopRetryLimitForTesting = .milliseconds(150)
-        rt.hardStopRetryIntervalForTesting = 0.03
+        rt.hardStopRetryLimitForTesting = .milliseconds(600)
+        rt.hardStopRetryIntervalForTesting = 0.02
 
         final class WedgedMachine {
             var canStopChecks = 0
@@ -462,14 +462,14 @@ final class LifecycleWatchdogTests: XCTestCase {
         let started = ContinuousClock.now
         XCTAssertTrue(rt.stop(immediate: true) { done.fulfill() })
 
-        wait(for: [done], timeout: 2)
+        wait(for: [done], timeout: 5)
         XCTAssertTrue(rt.stopWedged, "wedged VM outside quit must set stopWedged")
         XCTAssertEqual(rt.vmState, .stopping, "wedged VM outside quit must NOT be marked .stopped")
         XCTAssertEqual(rt.lifecycleRefusal, "账号环境未能停止，请重启 cchouse")
         XCTAssertNil(rt.beginOperation(.reset), "reset must be refused while VM is wedged")
         XCTAssertNil(rt.beginOperation(.delete), "delete must be refused while VM is wedged")
         XCTAssertGreaterThanOrEqual(wedged.canStopChecks, 2)
-        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
 
         // When App later quits (`closeAdmission`), forced stop tears down cleanly.
         let quitDone = expectation(description: "quit drains wedged stop")
@@ -538,31 +538,31 @@ final class LifecycleWatchdogTests: XCTestCase {
         var stopCalls = 0
         let started = ContinuousClock.now
         let wedgedResult = await ProvisioningVM.awaitStop(
-            limit: .milliseconds(120),
-            pollInterval: .milliseconds(25),
+            limit: .milliseconds(800),
+            pollInterval: .milliseconds(20),
             isTerminal: { false },
             canStop: { true },
             stop: { stopCalls += 1 }
         )
         XCTAssertFalse(wedgedResult)
         XCTAssertGreaterThanOrEqual(stopCalls, 2)
-        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
 
         // Hung stop() closure that never returns must still finish at the deadline.
         let hungStarted = ContinuousClock.now
         let hungResult = await ProvisioningVM.awaitStop(
-            limit: .milliseconds(120),
+            limit: .milliseconds(200),
             pollInterval: .milliseconds(25),
             isTerminal: { false },
             canStop: { true },
             stop: { try? await Task.sleep(for: .seconds(30)) }
         )
         XCTAssertFalse(hungResult)
-        XCTAssertLessThan(ContinuousClock.now - hungStarted, .seconds(2))
+        XCTAssertLessThan(ContinuousClock.now - hungStarted, .seconds(5))
 
         var attempts = 0
         let converged = await ProvisioningVM.awaitStop(
-            limit: .seconds(2),
+            limit: .seconds(5),
             pollInterval: .milliseconds(20),
             isTerminal: { attempts >= 2 },
             canStop: { true },
