@@ -325,13 +325,17 @@ impl Health {
     }
 
     pub(crate) fn due(&mut self, activity: &Activity) -> Option<Check> {
-        let Pending { since, fast_fail } = activity.pending()?;
+        let Pending {
+            waiting_since,
+            fast_fail,
+        } = activity.pending()?;
         for path in self.paths.iter_mut().flatten() {
             path.discard_closed();
         }
         // Reserve the entire confirmation window at the first unanswered request.
         // Rate-limiter queueing and recheck delays never extend the deadline.
-        let waiting_deadline = since.max(self.last_verified) + self.timing.cold_limit;
+        let waiting_deadline =
+            waiting_since.map(|since| since.max(self.last_verified) + self.timing.cold_limit);
         if let Some(fast_fail) = fast_fail {
             // Consecutive <stall fast failures force a fresh cold confirmation even
             // when old warm sockets remain open, so a broken new-connection path
@@ -348,7 +352,8 @@ impl Health {
                 )
                 .max(self.last_verified);
             let fail_deadline = anchor + self.timing.cold_limit;
-            let cold_deadline = waiting_deadline.min(fail_deadline);
+            let cold_deadline =
+                waiting_deadline.map_or(fail_deadline, |deadline| deadline.min(fail_deadline));
             let due = fast_fail.triggered.max(self.next_round).min(cold_deadline);
             return Some(Check {
                 due,
@@ -356,6 +361,8 @@ impl Health {
                 cold_deadline,
             });
         }
+        let since = waiting_since?;
+        let cold_deadline = waiting_deadline?;
         let has_warm = self
             .paths
             .iter()
@@ -363,20 +370,20 @@ impl Health {
             .any(|path| path.connection.is_some());
         let due = (since + self.timing.stall)
             .max(self.next_round)
-            .min(waiting_deadline);
+            .min(cold_deadline);
         if has_warm {
-            let deadline = (due + self.timing.warm_query).min(waiting_deadline);
+            let deadline = (due + self.timing.warm_query).min(cold_deadline);
             let hedge = (due + self.timing.warm_head_start).min(deadline);
             Some(Check {
                 due,
                 warm: Some(WarmCheck { hedge, deadline }),
-                cold_deadline: waiting_deadline,
+                cold_deadline,
             })
         } else {
             Some(Check {
                 due,
                 warm: None,
-                cold_deadline: waiting_deadline,
+                cold_deadline,
             })
         }
     }
@@ -667,11 +674,47 @@ mod tests {
         let activity = Activity::new(Arc::new(Notify::new()));
         let mut tracked = activity.track();
         tracked.waiting();
-        let pending_since = activity.pending().unwrap().since;
+        let pending_since = activity.pending().unwrap().waiting_since.unwrap();
         let check = health.due(&activity).expect("pending work yields check");
         assert!(check.warm.is_none());
         assert_eq!(check.due, pending_since + PRODUCTION.stall);
         assert_eq!(check.cold_deadline, pending_since + PRODUCTION.cold_limit);
+    }
+
+    #[test]
+    fn fast_fail_spaced_across_window_preserves_cold_budget_when_no_waiting_flow() {
+        let now = Instant::now();
+        let first = now - Duration::from_secs(25);
+        let second = now - Duration::from_secs(12);
+        let past = now - Duration::from_secs(60);
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: None,
+                }),
+                None,
+            ],
+            next_round: past,
+            last_verified: past,
+            timing: PRODUCTION,
+        };
+        let activity = Activity::new(Arc::new(Notify::new()));
+        activity.record_fast_failure_at(first);
+        activity.record_fast_failure_at(second);
+        activity.record_fast_failure_at(now);
+
+        let pending = activity.pending().expect("spaced fast failures trigger");
+        assert!(pending.waiting_since.is_none());
+        let check = health.due(&activity).expect("fast fail yields check");
+        assert!(check.warm.is_none());
+        assert_eq!(check.due, now);
+        assert!(
+            check.cold_deadline >= now + PRODUCTION.cold_limit - PRODUCTION.stall,
+            "spaced fast failures must keep full cold budget: due={:?}, cold_deadline={:?}",
+            check.due,
+            check.cold_deadline
+        );
     }
 
     #[test]

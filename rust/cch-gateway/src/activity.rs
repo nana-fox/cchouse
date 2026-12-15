@@ -43,7 +43,7 @@ pub(crate) struct FastFail {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
-    pub(crate) since: Instant,
+    pub(crate) waiting_since: Option<Instant>,
     pub(crate) fast_fail: Option<FastFail>,
 }
 
@@ -74,7 +74,7 @@ impl Activity {
         self.record_fast_failure_at(Instant::now());
     }
 
-    fn record_fast_failure_at(&self, now: Instant) {
+    pub(crate) fn record_fast_failure_at(&self, now: Instant) {
         let mut progress = self.progress.lock();
         let expired = progress.fast_fail_triggered.is_none()
             && progress
@@ -114,13 +114,13 @@ impl Activity {
             .waiting
             .first_key_value()
             .map(|(_, &oldest)| progress.incoming.unwrap_or(oldest).max(oldest));
-        match (waiting_since, fast_fail) {
-            (Some(since), fast_fail) => Some(Pending { since, fast_fail }),
-            (None, Some(fast_fail)) => Some(Pending {
-                since: fast_fail.first,
-                fast_fail: Some(fast_fail),
-            }),
-            (None, None) => None,
+        if waiting_since.is_none() && fast_fail.is_none() {
+            None
+        } else {
+            Some(Pending {
+                waiting_since,
+                fast_fail,
+            })
         }
     }
 
