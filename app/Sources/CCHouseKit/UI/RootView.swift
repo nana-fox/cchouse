@@ -82,7 +82,7 @@ struct SidebarView: View {
     var body: some View {
         List(selection: $model.selectedID) {
             if !model.runtimes.isEmpty {
-                Section("账号") {
+                Section("环境") {
                     ForEach(model.runtimes) { rt in
                         SidebarRow(rt: rt)
                             .tag(rt.id)
@@ -95,7 +95,7 @@ struct SidebarView: View {
             Button { model.newAccount() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.cc(.control, weight: .medium)).accessibilityHidden(true)
-                    Text("新建账号")
+                    Text("新建环境")
                 }
             }
             .buttonStyle(SidebarAddButtonStyle())
@@ -273,7 +273,7 @@ struct WorkspaceView: View {
                         let refusal = rt.powerControl.restartRefusal
                         Button("重启") { model.restart(rt) }.buttonStyle(.cc)
                             .disabled(refusal != nil)
-                            .help(refusal ?? "重启账号")
+                            .help(refusal ?? "重启环境")
                     }
                 case .error(let err)?:
                     errorBanner(err) {
@@ -284,12 +284,12 @@ struct WorkspaceView: View {
                     OAuthBanner(rt: rt)
                 case .baseSetup?:
                     HStack(spacing: 12) {
-                        Text(model.baseSetup.isWorking ? "正在准备运行环境…" : "运行环境未就绪，暂无法新建、恢复或重置账号。")
+                        Text(model.baseSetup.isWorking ? "正在准备系统组件…" : "系统组件未就绪，暂无法新建、恢复或重置环境。")
                             .font(.cc(.footnote))
                             .foregroundStyle(Palette.natText)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        Button(model.baseSetup.isWorking ? "查看进度…" : "准备运行环境…") {
+                        Button(model.baseSetup.isWorking ? "查看进度…" : "准备系统组件…") {
                             model.openBaseSetup()
                         }
                         .buttonStyle(.cc)
@@ -342,7 +342,7 @@ struct WorkspaceView: View {
                     Image(systemName: "star.fill")
                         .font(.cc(.control))
                         .foregroundStyle(Palette.accent)
-                        .help("cch claude 使用此账号")
+                        .help("cch claude 使用此环境")
                 }
                 WorkspacePowerSwitch(rt: rt)
             }
@@ -586,7 +586,7 @@ struct DisconnectBanner: View {
                 Button("重启") { model.restart(rt) }.buttonStyle(.cc)
                     .fixedSize()
                     .disabled(refusal != nil)
-                    .help(refusal ?? "重启账号")
+                    .help(refusal ?? "重启环境")
             } else {
                 HStack(spacing: 7) {
                     Button("更换") { model.sheet = .replaceNode(rt) }

@@ -14,17 +14,17 @@ public enum PluginCommand: Equatable {
 
     public static let usage = """
     用法：
-      cch plugin ls                                   列出已安装扩展与各账号状态（别名 cch p）
-      cch plugin on <扩展> [-a <账号 ID>]             启用扩展并显示回环地址（-a 可放在扩展前或后）
-      cch plugin off <扩展> [-a <账号 ID>]            停用扩展
-      cch plugin use <扩展> [-a <账号 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
+      cch plugin ls                                   列出已安装扩展与各环境状态（别名 cch p）
+      cch plugin on <扩展> [-a <环境 ID>]             启用扩展并显示回环地址（-a 可放在扩展前或后）
+      cch plugin off <扩展> [-a <环境 ID>]            停用扩展
+      cch plugin use <扩展> [-a <环境 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
       cch plugin unuse                                还原本机 Claude Code 设置
       cch plugin add <本地包路径>                     安装本地扩展包（.tar.gz）
       cch plugin rm <扩展>                            从扩展库卸载
       cch plugin --help                               显示扩展帮助
 
-    说明：可用 -a <账号 ID> 或环境变量 CCH_ACCOUNT 指定账号（运行 cch list 查看账号 ID）。
-    如存在名为 plugin 或 p 的账号，请使用 cch attach plugin / cch attach p。
+    说明：可用 -a <环境 ID> 或环境变量 CCH_ACCOUNT 指定环境（运行 cch list 查看环境 ID）。
+    如存在名为 plugin 或 p 的环境，请使用 cch attach plugin / cch attach p。
     """
 
     private enum Verb: String {
@@ -180,7 +180,7 @@ public enum PluginCommand: Equatable {
             guard response.plugin == id else { throw invalid }
             if let pending = response.pendingAccounts {
                 let accounts = pending.map(\.rawValue).joined(separator: "、")
-                return "\(id) 正在移除。待清理账号：\(accounts)。修复这些账号的扩展设置后将继续卸载。"
+                return "\(id) 正在移除。待清理环境：\(accounts)。修复这些环境的扩展设置后将继续卸载。"
             }
             return "已卸载 \(id)"
         }
@@ -254,7 +254,7 @@ private extension PluginPhase {
         case .stopped: return "未启动"
         case .waitingVM: return "开机后启动"
         case .starting: return "启动中"
-        case .restartRequired: return "重启账号后可用"
+        case .restartRequired: return "重启环境后可用"
         case .storeUnavailable: return "扩展存储异常"
         case .unsupported: return "不支持"
         case .portInUse: return "端口被占用"

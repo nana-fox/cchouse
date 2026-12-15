@@ -15,7 +15,7 @@ enum VsockPort {
 enum Vsock {
     static func connect(_ vm: VZVirtualMachine, port: UInt32, completion: @escaping (Result<VZVirtioSocketConnection, Error>) -> Void) {
         guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else {
-            completion(.failure(NSError(domain: "cchouse", code: 1, userInfo: [NSLocalizedDescriptionKey: "账号环境通信通道未就绪"])))
+            completion(.failure(NSError(domain: "cchouse", code: 1, userInfo: [NSLocalizedDescriptionKey: "环境通信通道未就绪"])))
             return
         }
         dev.connect(toPort: port) { completion($0) }
@@ -291,7 +291,7 @@ final class GuestChannel {
         isConnected = false
         let waiting = pending
         pending.removeAll()
-        for cb in waiting.values { cb(.failure(GuestError(kind: .disconnected, message: "账号环境连接已断开"))) }
+        for cb in waiting.values { cb(.failure(GuestError(kind: .disconnected, message: "环境连接已断开"))) }
         if hadConnection { onDisconnected?() }
     }
 
@@ -378,10 +378,10 @@ final class GuestChannel {
             interaction = false
         }
         guard !interaction || interactionsAllowed else {
-            cb(.failure(GuestError(kind: .interactionsPaused, message: "账号操作期间暂停发送输入")))
+            cb(.failure(GuestError(kind: .interactionsPaused, message: "环境操作期间暂停发送输入")))
             return nil
         }
-        guard let w = writer, !w.isCancelled else { cb(.failure(GuestError(kind: .notReady, message: "账号环境尚未就绪"))); return nil }
+        guard let w = writer, !w.isCancelled else { cb(.failure(GuestError(kind: .notReady, message: "环境尚未就绪"))); return nil }
         let id = String(nextID); nextID += 1
         guard let line = try? req.line(id: id) else { cb(.failure(GuestError(kind: .encodeFailed, message: "encode"))); return nil }
         // Last line of defense: never hand guestd a line it would drop (vsock 1024 NDJSON limit).
@@ -403,7 +403,7 @@ final class GuestChannel {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.pending.removeValue(forKey: id)?(.failure(GuestError(kind: .timedOut, message: "账号环境响应超时")))
+            self?.pending.removeValue(forKey: id)?(.failure(GuestError(kind: .timedOut, message: "环境响应超时")))
         }
         return id
     }

@@ -273,7 +273,7 @@ final class ExtensionsCatalog: ObservableObject {
                     self.notice = .advisory(ExtensionsSheetSpec.indexExpired)
                     self.reloadAfterDownload = true
                 case PluginManager.UpdateFailure.accountBusy:
-                    self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。账号正在执行其他操作。")
+                    self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。环境正在执行其他操作。")
                 case PluginManager.UpdateFailure.retainedOldVersion:
                     self.notice = .failure(ExtensionsSheetSpec.updateFailed)
                 case PluginManager.UpdateFailure.activeHostInterfaceUnavailable:

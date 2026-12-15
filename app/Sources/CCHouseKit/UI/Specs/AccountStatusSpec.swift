@@ -58,7 +58,7 @@ struct AccountStatusSpec: Equatable {
             return ("\(first.name) \(first.status.short)", first.status.dot)
         }
         let online = accounts.filter { $0.status.dot == .online }.count
-        return ("\(online) 个账号在线", online > 0 ? .online : .neutral)
+        return ("\(online) 个环境在线", online > 0 ? .online : .neutral)
     }
 
     static func networkLabel(mode: NetworkMode, pendingBinding: Bool, probe: AccountConfig.Probe?) -> String {

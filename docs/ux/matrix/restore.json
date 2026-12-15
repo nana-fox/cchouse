@@ -86,7 +86,7 @@
     }
   },
   {
-    "duplicateNote" : "与「已有账号」IP 相同",
+    "duplicateNote" : "与「已有环境」IP 相同",
     "id" : "preview-duplicate",
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · Boston · 148ms",
     "spec" : {
@@ -129,7 +129,7 @@
       "canGoToNew" : false,
       "hasCancel" : false,
       "isWorking" : false,
-      "primaryTitle" : "前往账号"
+      "primaryTitle" : "前往环境"
     }
   },
   {

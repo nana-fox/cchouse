@@ -412,9 +412,9 @@
 | `cli/Sources/CCHCLI/PluginCommand.swift:27` | `如存在名为 plugin 或 p 的账号，请使用 cch attach plugin / cch attach p。` | `如存在名为 plugin 或 p 的环境，请使用 cch attach plugin / cch attach p。` | 改 | 子命令重名说明 |
 | `cli/Sources/CCHCLI/PluginCommand.swift:183` | `\(id) 正在移除。待清理账号：\(accounts)。修复这些账号的扩展设置后将继续卸载。` | `\(id) 正在移除。待清理环境：\(accounts)。修复这些环境的扩展设置后将继续卸载。` | 改 | 卸载阻塞提示 |
 | `cli/Sources/CCHCLI/PluginCommand.swift:257` | `重启账号后可用` | `重启环境后可用` | 改 | 扩展 CLI 状态 |
-| `guest-image/files/claude:36` | `请在账号环境中以普通用户运行 claude，安装只写入用户目录。` | `请在环境中以普通用户运行 claude，安装只写入用户目录。` | 改 | 客机 `claude` 包装脚本 |
-| `guest-image/files/claude:61` | `无法连接 Claude Code 官方安装服务。请先为账号环境联网，再运行 claude。` | `无法连接 Claude Code 官方安装服务。请先为环境联网，再运行 claude。` | 改 | 联动 `guest-image/tests/test-first-use-claude.sh:116` 同步改断言 `请先为环境联网` |
-| `guest-image/files/claude:68` | `Claude Code 安装失败。请检查账号环境的网络后重试。` | `Claude Code 安装失败。请检查环境的网络后重试。` | 改 | 客机安装失败提示 |
+| `guest-image/files/claude:36` | `请在账号环境中以普通用户运行 claude，安装只写入用户目录。` | `请在环境中以普通用户运行 claude，安装只写入用户目录。` | 延后 | 客机 `claude` 包装脚本；`v0.1.37` 不换底包，延后到下次底包更新统一落地（避免与现有 `base/` `disk_id` 漂移） |
+| `guest-image/files/claude:61` | `无法连接 Claude Code 官方安装服务。请先为账号环境联网，再运行 claude。` | `无法连接 Claude Code 官方安装服务。请先为环境联网，再运行 claude。` | 延后 | 同上；下次底包更新时联动 `guest-image/tests/test-first-use-claude.sh:116` 同步改断言 `请先为环境联网` |
+| `guest-image/files/claude:68` | `Claude Code 安装失败。请检查账号环境的网络后重试。` | `Claude Code 安装失败。请检查环境的网络后重试。` | 延后 | 同上 |
 
 ---
 
@@ -503,7 +503,7 @@
    - 保留 `$CCHOUSE_HOME/accounts/` 目录名、`secrets/<id>.json`、`.cchbackup` 扩展名及内部归档格式、`layout-version`（版本 3）、`base/`、`run/control.sock`。
    - 历史配置与数据目录零迁移，既有用户的旧显示名（如「账号 1」）与旧 ID（如 `zhang-hao-1` / `account-1`）原样加载运行。
 3. **控制协议与持久化 JSON 字段**：
-   - `ControlProtocol`（`account`、`accounts`、`account_count`、`ambiguous_accounts`、`pending_accounts` 等）、`AccountConfig`、`AccountTxn`、`state.json`（`default_account`、`selected_account`）等所有 JSON 字段名及枚举 rawValue 全部保持不变。
+   - `ControlProtocol`（`account`、`accounts`、`account_count`、`extra.accounts`、`pending_accounts` 等）、`AccountConfig`、`AccountTxn`、`state.json`（`default_account`、`selected_account`）等所有 JSON 字段名及枚举 rawValue 全部保持不变。
    - `AccountConfig.swift:37` 的占位值及诊断导出脱敏编号（`account-1`、`account-2`…）保持不变。
 4. **Swift / Rust 内部标识符**：
    - 保留 `AccountID`、`AccountConfig`、`AccountStore`、`AccountRuntime`、`AccountTxn`、`AccountPhase`、`AccountBackupCoordinator`、`AccountStatusSpec`、`AccountMenuSpec`、`RenameAccountSheet` 等内部类型名、方法名与属性名。
@@ -529,9 +529,9 @@
   - `AccountSafetyTests`（启动恢复弹窗/轻提示、目录冲突、事务错误文案）
   - `NodeWizard` / `NodeSheet` 单元测试（新增旧名 `账号 1` 与新名 `环境 N` 共存的自动编号去重与拼音 ID 测试）
   - `CommandTests`（`cli/Tests/CCHCLITests/CommandTests.swift` 及 `ControlSocketTests`、`CtrlVScannerTests`）
-  - 其余含「账号 / 运行环境」文案断言的测试：`V014UITests`、`V014MaintenanceTests`、`AccountRenameTests`、`AccountBackupTests`、`AccountTxnStatusTests`、`AccountUpgradeTests`、`AppUpdateTests`、`BaseBackgroundSetupTests`、`ControlShareUpgradeTests`、`DesktopDiskMismatchTests`、`DesktopSpaceFailureTests`、`Issue67OverviewGateTests`、`Issue412CoreUXDeadendsTests`、`Issue414CopyErrorBoundaryTests`、`Issue421UIPolishA11yTests`、`PowerEntryTests`、`VMFactoryMediaTests`、`VMResourcePlanTests`、`CoreTests`、`GitWorktreeDiagnosticTests`、`V012Tests`
-- **客机脚本测试**：
-  - `guest-image/tests/test-first-use-claude.sh`（第 116 行 `grep -q '请先为账号环境联网'` 随 `guest-image/files/claude:61` 同步更新为 `请先为环境联网`）。
+  - 其余含「账号 / 运行环境」文案断言的测试：`V014UITests`、`V014MaintenanceTests`、`AccountRenameTests`、`AccountBackupTests`、`AccountTxnStatusTests`、`AccountUpgradeTests`、`AppUpdateTests`、`BaseBackgroundSetupTests`、`BindingRetryFeedbackTests`、`ControlShareUpgradeTests`、`DesktopDiskMismatchTests`、`DesktopSpaceFailureTests`、`ExtensionsPerAccountTests`、`GuestBootDiagnosisTests`、`GuestExecTests`、`Issue67OverviewGateTests`、`Issue412CoreUXDeadendsTests`、`Issue414CopyErrorBoundaryTests`、`Issue421UIPolishA11yTests`、`LifecycleWatchdogTests`、`PowerEntryTests`、`TerminalSessionTests`、`V011Tests`、`VMFactoryMediaTests`、`VMResourcePlanTests`、`CoreTests`、`GitWorktreeDiagnosticTests`、`V012Tests`
+- **客机脚本测试（延后至下次底包更新）**：
+  - `guest-image/files/claude` 及 `guest-image/tests/test-first-use-claude.sh`（第 116 行）不在 `v0.1.37` 修改，留待下次底包更新时同步落地，避免与现网 `base/` `disk_id` 漂移。
 
 ### 7.2 视觉快照、预览页与展示截图
 

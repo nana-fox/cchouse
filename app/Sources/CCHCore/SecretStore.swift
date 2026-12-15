@@ -213,7 +213,7 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
     }
 
     fileprivate static var unverifiedReplacement: Failure {
-        Failure(description: "无法确认替换凭据属于本次代理变更，已保留账号原件")
+        Failure(description: "无法确认替换凭据属于本次代理变更，已保留环境原件")
     }
 
     public func promoteReplacement(_ id: AccountID, transaction: UUID) throws {

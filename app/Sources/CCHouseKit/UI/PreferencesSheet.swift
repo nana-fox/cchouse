@@ -77,9 +77,9 @@ struct PreferencesSheet: View {
     }
 
     @ViewBuilder private var baseSetupRow: some View {
-        CCSettingsRow(title: "运行环境",
-                      subtitle: setup.isWorking ? "正在准备…" : "缺少运行环境，暂无法新建、恢复或重置账号") {
-            Button(setup.isWorking ? "查看进度…" : "准备运行环境…") {
+        CCSettingsRow(title: "系统组件",
+                      subtitle: setup.isWorking ? "正在准备…" : "缺少系统组件，暂无法新建、恢复或重置环境") {
+            Button(setup.isWorking ? "查看进度…" : "准备系统组件…") {
                 model.openBaseSetup()
             }
             .buttonStyle(.cc)
@@ -190,7 +190,7 @@ struct PreferencesSheet: View {
                     .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             }
         case .notInstalled:
-            CCSettingsRow(title: "终端命令 cch", subtitle: "在 Mac 终端启动账号里的 Claude Code") {
+            CCSettingsRow(title: "终端命令 cch", subtitle: "在 Mac 终端启动环境里的 Claude Code") {
                 Button("启用") { model.installCLI() }.buttonStyle(.cc).disabled(model.cliBusy)
             }
         case .stale(let at):

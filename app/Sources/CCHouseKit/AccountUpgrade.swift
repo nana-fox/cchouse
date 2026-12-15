@@ -13,11 +13,11 @@ struct AccountUpgrade: Sendable {
         case ComponentDownloader.Failure.insufficientDiskSpace(let required, let available) where required > available:
             return "Mac 空间不足，还需 \((required - available - 1) / 1_000_000_000 + 1) GB"
         case Outcome.guestSpace(let gb):
-            return "账号磁盘空间不足，还需 \(gb) GB"
+            return "环境磁盘空间不足，还需 \(gb) GB"
         case is URLError, ComponentDownloader.Failure.sourcesExhausted(_):
             return "更新组件下载失败，请检查网络后重新启动"
         default:
-            return "此账号无法自动更新，已保留原环境。请重新启动账号。"
+            return "此环境无法自动更新，已保留原状。请重新启动环境。"
         }
     }
 

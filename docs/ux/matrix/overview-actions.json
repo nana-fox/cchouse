@@ -7,7 +7,7 @@
     "claudeCard" : "绑定网络后可登录",
     "id" : "offline",
     "mode" : "offline",
-    "stoppedPage" : "账号已关机 · 启动",
+    "stoppedPage" : "环境已关机 · 启动",
     "wizardFlavor" : "configure",
     "wizardTitle" : "绑定独立网络"
   },
@@ -19,7 +19,7 @@
     "claudeCard" : "启动并登录",
     "id" : "hostDirect",
     "mode" : "host_direct",
-    "stoppedPage" : "账号已关机 · 启动",
+    "stoppedPage" : "环境已关机 · 启动",
     "wizardFlavor" : "upgrade",
     "wizardTitle" : "绑定独立网络"
   },
@@ -55,7 +55,7 @@
     "claudeCard" : "启动并登录",
     "id" : "fixedNode",
     "mode" : "fixed_node",
-    "stoppedPage" : "账号已关机 · 启动",
+    "stoppedPage" : "环境已关机 · 启动",
     "wizardFlavor" : "replace",
     "wizardTitle" : "更换网络"
   }

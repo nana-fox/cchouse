@@ -243,7 +243,7 @@ final class AccountUpgradeTests: XCTestCase {
         await fulfillment(of: [done], timeout: 5)
         XCTAssertEqual(runs, 1)
         XCTAssertEqual(rt.systemUpgradeSkip, .modified)
-        XCTAssertEqual(results, Array(repeating: "该账号尚未绑定网络，请先点击「绑定网络」", count: 2))
+        XCTAssertEqual(results, Array(repeating: "该环境尚未绑定网络，请先点击「绑定网络」", count: 2))
         XCTAssertNil(try store.load(id).effectiveBaseDiskID)
         let file = store.paths.logsDir(id).appendingPathComponent("upgrade.log")
         let log = try String(contentsOf: file, encoding: .utf8)
@@ -338,7 +338,7 @@ final class AccountUpgradeTests: XCTestCase {
             let secondDone = expectation(description: "\(testCase.name) retry commit")
             rt.start { result in
                 if case .failure(let error) = result {
-                    XCTAssertEqual(String(describing: error), "该账号尚未绑定网络，请先点击「绑定网络」", testCase.name)
+                    XCTAssertEqual(String(describing: error), "该环境尚未绑定网络，请先点击「绑定网络」", testCase.name)
                 } else {
                     XCTFail("pending binding admitted for \(testCase.name)")
                 }
@@ -388,7 +388,7 @@ final class AccountUpgradeTests: XCTestCase {
         let secondDone = expectation(description: "retry after pre-boot cancel")
         rt.start { result in
             if case .failure(let error) = result {
-                XCTAssertEqual(String(describing: error), "该账号尚未绑定网络，请先点击「绑定网络」")
+                XCTAssertEqual(String(describing: error), "该环境尚未绑定网络，请先点击「绑定网络」")
             } else {
                 XCTFail("pending binding admitted")
             }
@@ -432,14 +432,14 @@ final class AccountUpgradeTests: XCTestCase {
         let firstDone = expectation(description: "guest space failure")
         rt.start { result in
             if case .failure(let error) = result {
-                XCTAssertEqual(String(describing: error), "账号磁盘空间不足，还需 1 GB")
+                XCTAssertEqual(String(describing: error), "环境磁盘空间不足，还需 1 GB")
             } else {
                 XCTFail("expected guest space error")
             }
             firstDone.fulfill()
         }
         await fulfillment(of: [firstDone], timeout: 5)
-        XCTAssertEqual(rt.lastError, "账号磁盘空间不足，还需 1 GB")
+        XCTAssertEqual(rt.lastError, "环境磁盘空间不足，还需 1 GB")
         XCTAssertNil(rt.systemUpgradeSkip)
         XCTAssertEqual(prepareCalls, 1)
         XCTAssertEqual(upgradeRuns, 1)
@@ -507,7 +507,7 @@ final class AccountUpgradeTests: XCTestCase {
             let firstDone = expectation(description: "modified skip")
             rt.start { result in
                 if case .failure(let error) = result {
-                    XCTAssertEqual(String(describing: error), "该账号尚未绑定网络，请先点击「绑定网络」")
+                    XCTAssertEqual(String(describing: error), "该环境尚未绑定网络，请先点击「绑定网络」")
                 } else { XCTFail("pending binding admitted") }
                 firstDone.fulfill()
             }
@@ -519,7 +519,7 @@ final class AccountUpgradeTests: XCTestCase {
             // Subsequent start stays locked in the same app session.
             var secondError: String?
             rt.start { if case .failure(let error) = $0 { secondError = String(describing: error) } }
-            XCTAssertEqual(secondError, "该账号尚未绑定网络，请先点击「绑定网络」")
+            XCTAssertEqual(secondError, "该环境尚未绑定网络，请先点击「绑定网络」")
             XCTAssertEqual(prepareCalls, 1)
             XCTAssertEqual(upgradeRuns, 1)
             XCTAssertEqual(rt.systemUpgradeSkip, .modified)
@@ -548,7 +548,7 @@ final class AccountUpgradeTests: XCTestCase {
             let firstDone = expectation(description: "\(name) failure")
             rt.start { result in
                 if case .failure(let error) = result {
-                    XCTAssertEqual(String(describing: error), "此账号无法自动更新，已保留原环境。请重新启动账号。", name)
+                    XCTAssertEqual(String(describing: error), "此环境无法自动更新，已保留原状。请重新启动环境。", name)
                 } else { XCTFail("expected failure for \(name)") }
                 firstDone.fulfill()
             }
@@ -559,7 +559,7 @@ final class AccountUpgradeTests: XCTestCase {
             // Subsequent start skips upgrade and goes directly to ordinary boot.
             var secondError: String?
             rt.start { if case .failure(let error) = $0 { secondError = String(describing: error) } }
-            XCTAssertEqual(secondError, "该账号尚未绑定网络，请先点击「绑定网络」", name)
+            XCTAssertEqual(secondError, "该环境尚未绑定网络，请先点击「绑定网络」", name)
             XCTAssertEqual(prepareCalls, 1, name)
             XCTAssertEqual(rt.systemUpgradeSkip, .failed, name)
         }
@@ -577,7 +577,7 @@ final class AccountUpgradeTests: XCTestCase {
             let firstDone = expectation(description: "staleConfig failure")
             rt.start { result in
                 if case .failure(let error) = result {
-                    XCTAssertEqual(String(describing: error), "此账号无法自动更新，已保留原环境。请重新启动账号。")
+                    XCTAssertEqual(String(describing: error), "此环境无法自动更新，已保留原状。请重新启动环境。")
                 } else { XCTFail("expected staleConfig failure") }
                 firstDone.fulfill()
             }
@@ -587,7 +587,7 @@ final class AccountUpgradeTests: XCTestCase {
 
             var secondError: String?
             rt.start { if case .failure(let error) = $0 { secondError = String(describing: error) } }
-            XCTAssertEqual(secondError, "该账号尚未绑定网络，请先点击「绑定网络」")
+            XCTAssertEqual(secondError, "该环境尚未绑定网络，请先点击「绑定网络」")
             XCTAssertEqual(prepareCalls, 1)
             XCTAssertEqual(rt.systemUpgradeSkip, .failed)
         }
@@ -613,11 +613,11 @@ final class AccountUpgradeTests: XCTestCase {
         )
         XCTAssertEqual(
             AccountUpgrade.failureMessage(AccountUpgrade.Outcome.guestSpace(2)),
-            "账号磁盘空间不足，还需 2 GB"
+            "环境磁盘空间不足，还需 2 GB"
         )
         XCTAssertEqual(
             AccountUpgrade.failureMessage(ProvisioningError.invalidComponents),
-            "此账号无法自动更新，已保留原环境。请重新启动账号。"
+            "此环境无法自动更新，已保留原状。请重新启动环境。"
         )
         XCTAssertEqual(AccountUpgrade.foregroundRetryDelays, [.seconds(2), .seconds(5)])
 
@@ -676,7 +676,7 @@ final class AccountUpgradeTests: XCTestCase {
             let done = expectation(description: "ordinary start")
             rt.start { result in
                 if case .failure(let error) = result {
-                    XCTAssertEqual(String(describing: error), "该账号尚未绑定网络，请先点击「绑定网络」")
+                    XCTAssertEqual(String(describing: error), "该环境尚未绑定网络，请先点击「绑定网络」")
                 } else { XCTFail("pending binding admitted") }
                 done.fulfill()
             }
@@ -959,19 +959,19 @@ final class AccountUpgradeTests: XCTestCase {
         ) { f in
             // Even before startBackgroundIfNeeded starts, RuntimeFreshness.canAutoUpgrade is true.
             let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(stoppedRow.spec.text, "运行环境更新中，关闭所有账号后自动完成")
+            XCTAssertEqual(stoppedRow.spec.text, "所有环境关机后，系统组件会自动完成更新")
             XCTAssertNil(stoppedRow.spec.remedy)
             XCTAssertEqual(stoppedRow.spec.open, .disabled)
 
             // Actively downloading in background: stopped does not show a no-op 重试 button; running gets shutdown.
             f.model.baseSetup.startBackgroundIfNeeded()
             XCTAssertEqual(f.model.baseSetup.backgroundPhase, .downloading)
-            XCTAssertEqual(f.model.desktopRow(for: f.runtime)?.spec.text, "运行环境更新中，关闭所有账号后自动完成")
+            XCTAssertEqual(f.model.desktopRow(for: f.runtime)?.spec.text, "所有环境关机后，系统组件会自动完成更新")
             XCTAssertNil(f.model.desktopRow(for: f.runtime)?.spec.remedy)
 
             self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
             let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(runningRow.spec.text, "运行环境更新中，关闭所有账号后自动完成")
+            XCTAssertEqual(runningRow.spec.text, "所有环境关机后，系统组件会自动完成更新")
             XCTAssertEqual(runningRow.spec.remedy, .shutdown)
             XCTAssertEqual(runningRow.spec.open, .disabled)
         }
@@ -1023,7 +1023,7 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertEqual(f.runtime.upgradeModifiedPaths, ["/home/claude/.bash_profile"])
 
             let stoppedRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(stoppedRow.spec.text, "账号内系统文件被改过，已跳过自动更新")
+            XCTAssertEqual(stoppedRow.spec.text, "环境内系统文件被改过，已跳过自动更新")
             XCTAssertEqual(stoppedRow.spec.note, DesktopAppUX.upgradeSkippedModifiedNote(paths: ["/home/claude/.bash_profile"]))
             XCTAssertEqual(stoppedRow.spec.remedy, .retryUpgrade)
             XCTAssertEqual(stoppedRow.spec.secondaryRemedy, .openBrowser)
@@ -1031,7 +1031,7 @@ final class AccountUpgradeTests: XCTestCase {
 
             self.simulateRunning(f.runtime, cpus: 4, memoryMiB: 6144)
             let runningRow = try XCTUnwrap(f.model.desktopRow(for: f.runtime))
-            XCTAssertEqual(runningRow.spec.text, "账号内系统文件被改过，已跳过自动更新")
+            XCTAssertEqual(runningRow.spec.text, "环境内系统文件被改过，已跳过自动更新")
             XCTAssertEqual(runningRow.spec.remedy, .retryUpgrade)
             XCTAssertEqual(runningRow.spec.secondaryRemedy, .openBrowser)
         }
@@ -1068,13 +1068,13 @@ final class AccountUpgradeTests: XCTestCase {
         // 5b: truly un-upgradeable old account (very old baseVersion) offers export backup migration path.
         try await withOverviewRowFixture(accountBaseVersion: "13.20261101.1", accountBaseDiskSHA256: nil) { ancientFixture in
             let ancientStopped = try XCTUnwrap(ancientFixture.model.desktopRow(for: ancientFixture.runtime))
-            XCTAssertEqual(ancientStopped.spec.text, "这个账号建得较早，暂时装不了")
+            XCTAssertEqual(ancientStopped.spec.text, "这个环境建得较早，暂时装不了")
             XCTAssertEqual(ancientStopped.spec.note, DesktopAppUX.legacyNote)
             XCTAssertEqual(ancientStopped.spec.remedy, .exportBackup)
 
             self.simulateRunning(ancientFixture.runtime, cpus: 4, memoryMiB: 6144)
             let ancientRunning = try XCTUnwrap(ancientFixture.model.desktopRow(for: ancientFixture.runtime))
-            XCTAssertEqual(ancientRunning.spec.text, "这个账号建得较早，暂时装不了")
+            XCTAssertEqual(ancientRunning.spec.text, "这个环境建得较早，暂时装不了")
             XCTAssertEqual(ancientRunning.spec.note, DesktopAppUX.legacyNote)
             XCTAssertEqual(ancientRunning.spec.remedy, .exportBackup)
         }
@@ -1082,7 +1082,7 @@ final class AccountUpgradeTests: XCTestCase {
         // Restore-pending old account cannot auto-upgrade either.
         try await withOverviewRowFixture(restorePending: true) { restoreFixture in
             let restoreRow = try XCTUnwrap(restoreFixture.model.desktopRow(for: restoreFixture.runtime))
-            XCTAssertEqual(restoreRow.spec.text, "这个账号建得较早，暂时装不了")
+            XCTAssertEqual(restoreRow.spec.text, "这个环境建得较早，暂时装不了")
             XCTAssertEqual(restoreRow.spec.note, DesktopAppUX.legacyNote)
             XCTAssertEqual(restoreRow.spec.remedy, .exportBackup)
         }
@@ -1091,7 +1091,7 @@ final class AccountUpgradeTests: XCTestCase {
     @MainActor
     func testUpgradedAccountWithNilBaseDiskIDNeverShowsLegacyWhenSelectionIsNil() async throws {
         // F4: upgraded account has baseDiskID == nil, effectiveBaseDiskID == baseInfo.diskID.
-        // When selection == nil (e.g. app version is revoked), it must NOT show "这个账号建得较早，暂时装不了".
+        // When selection == nil (e.g. app version is revoked), it must NOT show "这个环境建得较早，暂时装不了".
         let manifest = try bundledRuntimeManifest()
         try await withOverviewRowFixture(
             accountBaseVersion: "13.20261204.1",
@@ -1110,7 +1110,7 @@ final class AccountUpgradeTests: XCTestCase {
 
     func testBaseMissingErrorRemovesObsoletePreferencesReference() {
         let message = AccountStore.StoreError.baseMissing.description
-        XCTAssertEqual(message, "未找到运行环境，请先在 cchouse 中完成首次准备")
+        XCTAssertEqual(message, "未找到系统组件，请先在 cchouse 中完成首次准备")
         XCTAssertFalse(message.contains("偏好设置"))
     }
 

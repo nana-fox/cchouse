@@ -107,7 +107,7 @@ final class GuestExecTests: XCTestCase {
         guard case .failure(let err)? = outcome else { return XCTFail("expected failure") }
         // Either the send fails first or EOF is seen first; both are reported, never a success.
         let message = String(describing: err)
-        XCTAssertTrue(["无法向账号环境发送命令", "账号环境命令连接中断"].contains(message), message)
+        XCTAssertTrue(["无法向环境发送命令", "环境命令连接中断"].contains(message), message)
     }
 
     /// #111: guest output floods while the exec ends at a random moment (cancel / timeout path /

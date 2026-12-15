@@ -254,12 +254,12 @@ enum PluginSettingsFault: Error, Equatable, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .permissionDenied:
-            return "此账号的扩展设置没有读取权限。原文件已保留，未清理任何扩展数据。"
+            return "此环境的扩展设置没有读取权限。原文件已保留，未清理任何扩展数据。"
                 + "请在访达中将该文件恢复为仅本人可读写后重试。"
         case .unprovable:
-            return "此账号的扩展设置已损坏，且无法确认剩余的扩展凭据属于此账号。"
+            return "此环境的扩展设置已损坏，且无法确认剩余的扩展凭据属于此环境。"
                 + "原文件已保留，未清理任何扩展数据。请用备份替换该文件后重试。"
-        case .repairRequired: return "此账号的扩展设置已损坏，请先修复再删除。"
+        case .repairRequired: return "此环境的扩展设置已损坏，请先修复再删除。"
         case .changed: return "扩展设置在确认后发生了变化，未做修复。请重新删除。"
         }
     }

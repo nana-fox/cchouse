@@ -157,7 +157,7 @@ public enum DiagnosticFields {
             ("node_missing", [
                 "没有找到该账号的节点", "没有找到该环境的节点", "节点信息",
                 "没有找到该账号的代理", "没有找到该环境的代理", "代理信息",
-                "没有找到该账号的网络", "没有找到该环境的网络",
+                "没有找到该账号的网络", "没有找到该环境的网络信息",
             ]),
             ("exit_ip_changed", ["出口 ip", "出口ip", "exit ip"]),
             ("gateway_probe_failed", ["探测", "probe"]),

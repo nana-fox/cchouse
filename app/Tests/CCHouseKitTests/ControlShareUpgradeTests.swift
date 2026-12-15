@@ -130,22 +130,22 @@ final class ControlShareUpgradeTests: XCTestCase {
         rt.didStartMachine(for: instance, consoleSince: .distantPast, scheduleDeadline: { deadline = $0 }, connectGuest: {})
         try XCTUnwrap(deadline)()
         XCTAssertEqual(rt.vmState, .running)
-        XCTAssertEqual(rt.guestStartupError, "账号磁盘文件系统损坏，无法正常启动。")
+        XCTAssertEqual(rt.guestStartupError, "环境磁盘文件系统损坏，无法正常启动。")
         XCTAssertNil(rt.lastError)
 
         let session = AttachV2(cols: 80, rows: 24, tty: true, stdin: nil, cwd: .guestHome, exec: ["claude"])
         let attachResp = try await Self.sendControl(.attachV2(id, session), socket: socket)
         XCTAssertEqual(attachResp.code, "start_failed")
-        XCTAssertEqual(attachResp.error, "账号磁盘文件系统损坏，无法正常启动。")
+        XCTAssertEqual(attachResp.error, "环境磁盘文件系统损坏，无法正常启动。")
 
         let versionSession = AttachV2(cols: 80, rows: 24, tty: false, stdin: .null, cwd: .guestHome, exec: ["claude", "--version"])
         let versionResp = try await Self.sendControl(.attachV2(id, versionSession), socket: socket)
         XCTAssertEqual(versionResp.code, "start_failed")
-        XCTAssertEqual(versionResp.error, "账号磁盘文件系统损坏，无法正常启动。")
+        XCTAssertEqual(versionResp.error, "环境磁盘文件系统损坏，无法正常启动。")
 
         let sshResp = try await Self.sendControl(.sshProxy(id), socket: socket)
         XCTAssertEqual(sshResp.code, "start_failed")
-        XCTAssertEqual(sshResp.error, "账号磁盘文件系统损坏，无法正常启动。")
+        XCTAssertEqual(sshResp.error, "环境磁盘文件系统损坏，无法正常启动。")
     }
 
     /// M-04: When `rt.start()` fails with a real error, `withRunningVM` must propagate that exact
@@ -226,20 +226,20 @@ final class ControlShareUpgradeTests: XCTestCase {
         let resp = try await Self.sendControl(.stop(id), socket: socket)
         XCTAssertFalse(resp.ok, "wedged VM stop must not report ok/stopped")
         XCTAssertEqual(resp.code, "stop_failed")
-        XCTAssertEqual(resp.error, "账号环境未能停止，请重启 cchouse")
+        XCTAssertEqual(resp.error, "环境未能停止，请重启 cchouse")
 
         // Subsequent stop attempt while wedged must return `stop_failed` immediately via the
         // `!accepted` branch without hanging or double-finishing the control socket.
         let second = try await Self.sendControl(.stop(id), socket: socket)
         XCTAssertFalse(second.ok)
         XCTAssertEqual(second.code, "stop_failed")
-        XCTAssertEqual(second.error, "账号环境未能停止，请重启 cchouse")
+        XCTAssertEqual(second.error, "环境未能停止，请重启 cchouse")
 
         // Non-stop lifecycle requests (e.g. start) remain refused with `busy` while wedged.
         let blockedStart = try await Self.sendControl(.start(id), socket: socket)
         XCTAssertFalse(blockedStart.ok)
         XCTAssertEqual(blockedStart.code, "busy")
-        XCTAssertEqual(blockedStart.error, "账号环境未能停止，请重启 cchouse")
+        XCTAssertEqual(blockedStart.error, "环境未能停止，请重启 cchouse")
     }
 
     // MARK: - M-05: Bounded ShareFenceCoordinator & AccountPlugins reconciliation
@@ -440,7 +440,7 @@ final class ControlShareUpgradeTests: XCTestCase {
         let resp = try await Self.sendControl(.attachV2(id, session), socket: testSock.path, timeout: 3)
         // Must receive the real upgrade failure at ~0.35 s, NOT the 0.12 s generic `busy` handshake timeout.
         XCTAssertEqual(resp.code, "start_failed", "upgrade-joining attach must not be killed by normal handshake timeout")
-        XCTAssertEqual(resp.error, "此账号无法自动更新，已保留原环境。请重新启动账号。")
+        XCTAssertEqual(resp.error, "此环境无法自动更新，已保留原状。请重新启动环境。")
 
         // Verify a normal non-upgrading pending handshake STILL times out at handshakeTimeoutForTesting.
         XCTAssertFalse(rt.isUpgrading)
@@ -514,7 +514,7 @@ final class ControlShareUpgradeTests: XCTestCase {
         try XCTUnwrap(deadline)()
         let attachResp = try await pendingAttach.value
         XCTAssertEqual(attachResp.code, "start_failed")
-        XCTAssertEqual(attachResp.error, "账号磁盘文件系统损坏，无法正常启动。")
+        XCTAssertEqual(attachResp.error, "环境磁盘文件系统损坏，无法正常启动。")
     }
 
     /// HR-2: When `samePath` is enabled and `sync_binds` transiently fails / times out (`!acknowledged`),

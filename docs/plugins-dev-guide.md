@@ -32,7 +32,7 @@ Phase 1 扩展是运行在 `linux-arm64` 客机内的 HTTP/1.1 服务。应用�
 - 读取启动器提供的 `CCH_PLUGIN_SOCKET`，在 `/run/cch-plugins/<instance_id>/http.sock` 绑定 `AF_UNIX` 流 socket 并提供 HTTP/1.1。实例重启时路径会变化。扩展不得监听 TCP 端口。
 - 客机直接通过该 socket 向 `health.path` 发送 `GET`，收到 HTTP/1.1 `2xx` 才认定就绪，单次超时 2 秒。健康检查无需令牌，也无需把探测路径加入对外转发的前缀。
 - Mac 侧代理只监听 `127.0.0.1`，逐请求检查 Bearer 令牌与清单中的方法和路径。`Authorization`、`Cookie`、`x-api-key` 会在转发前移除。对外响应使用清单声明的类型，避免重定向与 Cookie。
-- 扩展以专属的非 `sudo` 用户运行，受 cgroup 限额约束，可在 `CCH_PLUGIN_DATA` 保存自己的数据。Claude 登录数据、共享项目及备份暂存目录对扩展遮蔽。客机内的 `claude` 用户拥有 `sudo`，因而可以访问扩展数据。扩展出网经该账号的独立代理，网络撤流会切断已有的转发。清单不接受环境变量声明、宿主路径、挂载配置或代理地址。
+- 扩展以专属的非 `sudo` 用户运行，受 cgroup 限额约束，可在 `CCH_PLUGIN_DATA` 保存自己的数据。Claude 登录数据、共享项目及备份暂存目录对扩展遮蔽。客机内的 `claude` 用户拥有 `sudo`，因而可以访问扩展数据。扩展出网经该环境的独立网络，网络撤流会切断已有的转发。清单不接受环境变量声明、宿主路径、挂载配置或代理地址。
 
 ## 最小示例 `hello-http`
 
@@ -104,12 +104,12 @@ chmod 0755 package/bin/hello-http
 COPYFILE_DISABLE=1 tar --format ustar -C package -czf hello-http.tar.gz plugin.json bin/hello-http
 ```
 
-打开 cchouse，安装 CLI，并启动一个已绑定代理、支持扩展的独立代理账号。在 Mac 终端安装本地包，把命令里的 `<账号 ID>` 换成实际账号 ID：
+打开 cchouse，安装 CLI，并启动一个已绑定独立网络、支持扩展的独立网络环境。在 Mac 终端安装本地包，把命令里的 `<环境 ID>` 换成实际环境 ID：
 
 ```sh
 cch plugin add "$PWD/hello-http.tar.gz"
 cch plugin ls
-cch plugin on hello-http -a '<账号 ID>'
+cch plugin on hello-http -a '<环境 ID>'
 ```
 
 本地包仍经过安全解包，安装后在「扩展」列表显示为「本地」。等概览页出现连接信息后，用 `curl` 验证。按提示粘贴地址和令牌，令牌输入时隐藏并通过标准输入发送：
@@ -126,4 +126,4 @@ printf 'Authorization: Bearer %s\n' "$plugin_token" |
 unset plugin_token
 ```
 
-看到 `hello-http` 即表示请求经过宿主代理到达了客机服务。验证结束后可用 `cch plugin off hello-http -a '<账号 ID>'` 停用，或用 `cch plugin rm hello-http` 全局移除。界面操作见[扩展使用指南](plugins-user-guide.md)。
+看到 `hello-http` 即表示请求经过宿主代理到达了客机服务。验证结束后可用 `cch plugin off hello-http -a '<环境 ID>'` 停用，或用 `cch plugin rm hello-http` 全局移除。界面操作见[扩展使用指南](plugins-user-guide.md)。

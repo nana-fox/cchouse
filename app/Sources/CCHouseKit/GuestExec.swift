@@ -63,7 +63,7 @@ final class GuestExec {
         self.done = done
         Self.live[ObjectIdentifier(self)] = self
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.end(.failure(ExecError("账号环境命令超时")))
+            self?.end(.failure(ExecError("环境命令超时")))
         }
     }
 
@@ -86,18 +86,18 @@ final class GuestExec {
         let w = SerialFDWriter(fd: fd, generation: 1, label: "cchouse.exec.write")
         io = FDConnection(reader: reader, writer: w, release: release)
         w.write(frame) { [weak self] in
-            DispatchQueue.main.async { self?.end(.failure(ExecError("无法向账号环境发送命令"))) }
+            DispatchQueue.main.async { self?.end(.failure(ExecError("无法向环境发送命令"))) }
         }
     }
 
     private func received(_ data: Data) {
         guard done != nil else { return }
-        if data.isEmpty { return end(.failure(ExecError("账号环境命令连接中断"))) }
+        if data.isEmpty { return end(.failure(ExecError("环境命令连接中断"))) }
         do {
             for f in try decoder.feed(data) {
                 switch f.kind {
                 case .exit: return end(.success(f.exitCode ?? -1))
-                case .error: return end(.failure(ExecError(f.errorMessage ?? "账号环境命令失败")))
+                case .error: return end(.failure(ExecError(f.errorMessage ?? "环境命令失败")))
                 default: continue // command output is never logged or kept
                 }
             }

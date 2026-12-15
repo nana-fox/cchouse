@@ -56,7 +56,7 @@ struct NodeSheetSpec: Equatable, Encodable {
         let warning: String?
         switch snapshot.flavor {
         case .new:
-            title = "新建账号"
+            title = "新建环境"
             warning = nil
         case .replace:
             title = "更换网络"

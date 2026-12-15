@@ -141,8 +141,8 @@ struct DesktopAppRowSpec: Equatable, Codable {
                        f.environment == nil && f.waiting == nil ? .chooseUpdate : .disabled)
         }
         if let operation = f.operation { return row(operation) }
-        if f.restartRequired { return row("重启账号后可用", remedy: .restart) }
-        if f.memoryRequired { return row("账号内存不足") }
+        if f.restartRequired { return row("重启环境后可用", remedy: .restart) }
+        if f.memoryRequired { return row("环境内存不足") }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }
         if let environment = f.environment {
             return deriveLegacyOrEnvironment(environment, facts: f, row: row)
@@ -178,7 +178,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             return row(f.update ? "退出后可更新" : status, .current)
         }
         if f.update { return row("有可用更新", .chooseUpdate) }
-        if f.stopped { return row("账号已关机", f.installed ? .current : .firstInstall) }
+        if f.stopped { return row("环境已关机", f.installed ? .current : .firstInstall) }
         if f.installed { return row("未运行", .current) }
         return row(f.reinstall ? "打开时重新安装" : "打开时安装", .firstInstall)
     }
@@ -216,13 +216,13 @@ struct DesktopAppRowSpec: Equatable, Codable {
 enum DesktopAppUX {
     static let name = "Claude Desktop"
     static let binding = "需绑定独立网络"
-    static let legacy = "这个账号建得较早，暂时装不了"
-    static let legacyNote = "可先导出备份，再恢复到新账号以使用桌面应用。"
-    static let createAccountFirst = "新建账号后可安装"
-    static let legacyAccountsOnly = "现有账号建得较早，新建或恢复账号后可安装"
-    static let baseUpdating = "运行环境更新中，关闭所有账号后自动完成"
-    static let baseUpdateFailed = "运行环境更新失败，请重试"
-    static let baseUpdateInsufficientSpacePrefix = "Mac 空间不足，运行环境更新已暂停"
+    static let legacy = "这个环境建得较早，暂时装不了"
+    static let legacyNote = "可先导出备份，再恢复到新环境以使用桌面应用。"
+    static let createAccountFirst = "新建环境后可安装"
+    static let legacyAccountsOnly = "现有环境建得较早，新建或恢复环境后可安装"
+    static let baseUpdating = "所有环境关机后，系统组件会自动完成更新"
+    static let baseUpdateFailed = "系统组件更新失败，请重试"
+    static let baseUpdateInsufficientSpacePrefix = "Mac 空间不足，系统组件更新已暂停"
 
     static func baseUpdateInsufficientSpace(required: UInt64, available: UInt64) -> String {
         guard required > available else { return baseUpdateInsufficientSpacePrefix }
@@ -240,20 +240,20 @@ enum DesktopAppUX {
         ].contains(text)
     }
 
-    static let autoUpgradeStopped = "启动账号后自动更新，之后可安装"
-    static let autoUpgradeRunning = "重启账号后可安装"
+    static let autoUpgradeStopped = "启动环境后自动更新，之后可安装"
+    static let autoUpgradeRunning = "重启环境后可安装"
     static let upgradeInstallStopped = "更新系统后安装"
     static let upgradeInstallRunning = "重启更新后安装"
-    static let upgradeSkippedModified = "账号内系统文件被改过，已跳过自动更新"
+    static let upgradeSkippedModified = "环境内系统文件被改过，已跳过自动更新"
     static let upgradeSkippedFailed = "自动更新未完成，暂无法安装"
     static let unsupported = "暂无兼容版本"
-    static let diskMismatch = "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。"
+    static let diskMismatch = "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。"
     static let diskMismatchScope = "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里。"
-    static let diskMismatchOnlineExportRefusal = "账号磁盘与桌面应用登记不一致，请先将此账号关机再导出备份。"
-    static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和账号内的其他文件，请先另存。"
-    static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
-    static let permissionNote = "应用可访问此账号环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
-    static let restartForMemoryNote = "需要重启此账号以增加内存，请先保存工作。"
+    static let diskMismatchOnlineExportRefusal = "环境磁盘与桌面应用登记不一致，请先将此环境关机再导出备份。"
+    static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和环境内的其他文件，请先另存。"
+    static let removeNote = "所有环境将移除此应用，环境内的应用资料会保留。"
+    static let permissionNote = "应用可访问此环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
+    static let restartForMemoryNote = "需要重启此环境以增加内存，请先保存工作。"
 
     static func restartNote(account: String) -> String {
         "需要重启 \(account)（约 1 分钟），请先保存工作。"
@@ -287,7 +287,7 @@ enum DesktopAppUX {
         guard runningVM else { return nil }
         if diskMismatch { return diskMismatchOnlineExportRefusal }
         if stopUnverified || recordUnreadable || (installed && !hasControl) || (active && !canExit) {
-            return "无法确认桌面应用已退出，请先将此账号关机再导出。"
+            return "无法确认桌面应用已退出，请先将此环境关机再导出。"
         }
         if active { return "请先退出桌面应用，再导出备份。" }
         return nil
@@ -317,18 +317,18 @@ enum DesktopAppUX {
             )
         case .accountBytes(let bytes):
             return (
-                "账号内空间不足（需 \(formatGB(bytes))）",
-                "请在此账号的终端或浏览器中清理不需要的文件，释放后会自动复查并可重试。"
+                "环境内空间不足（需 \(formatGB(bytes))）",
+                "请在此环境的终端或浏览器中清理不需要的文件，释放后会自动复查并可重试。"
             )
         case .accountInodes(let inodes):
             return (
-                "账号内可用文件数不足（需 \(inodes) 个）",
-                "请在此账号的终端中删除大量小文件或临时目录，释放后会自动复查并可重试。"
+                "环境内可用文件数不足（需 \(inodes) 个）",
+                "请在此环境的终端中删除大量小文件或临时目录，释放后会自动复查并可重试。"
             )
         case .accountBytesAndInodes(let bytes, let inodes):
             return (
-                "账号内空间不足（需 \(formatGB(bytes))，\(inodes) 个可用文件数）",
-                "请在此账号的终端或浏览器中清理不需要的文件与缓存目录，释放后会自动复查并可重试。"
+                "环境内空间不足（需 \(formatGB(bytes))，\(inodes) 个可用文件数）",
+                "请在此环境的终端或浏览器中清理不需要的文件与缓存目录，释放后会自动复查并可重试。"
             )
         case .checkFailed(.mac):
             return (
@@ -338,7 +338,7 @@ enum DesktopAppUX {
         case .checkFailed(.account):
             return (
                 "空间检测失败",
-                "未能读取账号内可用空间，请确认账号运行正常或重启账号，恢复后会自动复查并可重试。"
+                "未能读取环境内可用空间，请确认环境运行正常或重启环境，恢复后会自动复查并可重试。"
             )
         }
     }
@@ -353,17 +353,17 @@ enum DesktopAppUX {
         }
         if let code = error as? DesktopGuest.Code {
             switch code {
-            case .needsRestart: return "重启账号后可用"
-            case .insufficientSpace: return "账号内空间不足，请在此账号的终端或浏览器中清理不需要的文件后重试"
-            case .keyringUnavailable: return "登录钥匙环不可用，请重启此账号"
+            case .needsRestart: return "重启环境后可用"
+            case .insufficientSpace: return "环境内空间不足，请在此环境的终端或浏览器中清理不需要的文件后重试"
+            case .keyringUnavailable: return "登录钥匙环不可用，请重启此环境"
             case .stopUnverified: return "无法确认已退出"
-            case .busy: return "账号操作进行中"
+            case .busy: return "环境操作进行中"
             default: return "应用暂不可用"
             }
         }
         switch error as? DesktopAppError {
-        case .insufficientSpace: return "空间检测失败，请确认磁盘与账号状态正常后重试"
-        case .busy: return "账号操作进行中"
+        case .insufficientSpace: return "空间检测失败，请确认磁盘与环境状态正常后重试"
+        case .busy: return "环境操作进行中"
         case .corruptState: return "应用状态无法读取"
         case .expired: return "应用列表已过期"
         case .invalidArtifact: return "安装包校验失败，请重试"

@@ -221,12 +221,12 @@ final class PowerEntryTests: XCTestCase {
         model.sheet = .preferences
         let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
         model.startRuntimePreparation()
-        XCTAssertEqual(model.toast?.message, "请等待账号操作完成")
+        XCTAssertEqual(model.toast?.message, "请等待环境操作完成")
         XCTAssertEqual(model.sheet?.id, AppModel.Sheet.preferences.id)
         rt.finishOperation(permit)
         boot(rt)
         model.startRuntimePreparation()
-        XCTAssertEqual(model.toast?.message, "有账号在运行，请先关机")
+        XCTAssertEqual(model.toast?.message, "有环境在运行，请先关机")
     }
 
     func testEarlyTabChangeReleasesDesktopFocusRequest() async throws {

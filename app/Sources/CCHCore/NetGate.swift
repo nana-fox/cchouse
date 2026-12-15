@@ -6,7 +6,7 @@ import Foundation
 public final class NetGate: @unchecked Sendable {
     public struct Revoked: Error, Equatable, CustomStringConvertible {
         public let generation: Int
-        public var description: String { "网络已撤销（账号正在关机或已换代）" }
+        public var description: String { "网络已撤销（环境正在关机或已换代）" }
     }
 
     private let lock = NSLock()

@@ -58,7 +58,7 @@ extension Command {
             switch command {
             case .claude, .plugin(.on), .plugin(.off), .plugin(.use):
                 if let raw = environment["CCH_ACCOUNT"], !raw.isEmpty {
-                    guard let account = AccountID(raw) else { throw ParseError.invalidOption("CCH_ACCOUNT 不是有效的账号 ID") }
+                    guard let account = AccountID(raw) else { throw ParseError.invalidOption("CCH_ACCOUNT 不是有效的环境 ID") }
                     accountOverride = account
                 } else {
                     accountOverride = nil

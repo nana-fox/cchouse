@@ -15,7 +15,7 @@
     "value" : "已关机"
   },
   {
-    "condition" : "准备运行环境",
+    "condition" : "准备系统组件",
     "isOn" : false,
     "restartRefusal" : "已关机",
     "title" : "启动",

@@ -36,7 +36,7 @@ final class ZstdStream {
                     return (r, output.pos)
                 }
                 if ZSTD_isError(r) != 0 {
-                    throw Failure("运行环境压缩数据损坏（\(String(cString: ZSTD_getErrorName(r)))）")
+                    throw Failure("系统组件压缩数据损坏（\(String(cString: ZSTD_getErrorName(r)))）")
                 }
                 atFrameEnd = r == 0
                 if produced > 0, !sink(Data(out[0..<produced])) { return false }

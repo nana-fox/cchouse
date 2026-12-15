@@ -7,7 +7,7 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "支持为每个账号单独设置出口，断开时自动暂停联网。",
+        "detail" : "支持为每个环境单独设置出口，断开时自动暂停联网。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
@@ -35,7 +35,7 @@
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "每个账号可单独设置出口，请核对 IP；断开时暂停联网。",
+        "detail" : "每个环境可单独设置出口，请核对 IP；断开时暂停联网。",
         "recommended" : true,
         "title" : "独立网络"
       },
@@ -83,7 +83,7 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "支持为每个账号单独设置出口，断开时自动暂停联网。",
+        "detail" : "支持为每个环境单独设置出口，断开时自动暂停联网。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
@@ -98,7 +98,7 @@
     "networkCards" : [
 
     ],
-    "primaryActionTitle" : "新建账号",
+    "primaryActionTitle" : "新建环境",
     "secondaryActionTitle" : "从备份恢复…",
     "slide" : "isolation",
     "surface" : "welcome"
@@ -113,7 +113,7 @@
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "每个账号可单独设置出口，请核对 IP；断开时暂停联网。",
+        "detail" : "每个环境可单独设置出口，请核对 IP；断开时暂停联网。",
         "recommended" : true,
         "title" : "独立网络"
       },
@@ -124,7 +124,7 @@
         "title" : "本机网络"
       }
     ],
-    "primaryActionTitle" : "新建账号",
+    "primaryActionTitle" : "新建环境",
     "secondaryActionTitle" : "从备份恢复…",
     "slide" : "network",
     "surface" : "welcome"
@@ -152,7 +152,7 @@
     "networkCards" : [
 
     ],
-    "primaryActionTitle" : "新建账号",
+    "primaryActionTitle" : "新建环境",
     "secondaryActionTitle" : "从备份恢复…",
     "slide" : "start",
     "surface" : "welcome"
@@ -165,7 +165,7 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "支持为每个账号单独设置出口，断开时自动暂停联网。",
+        "detail" : "支持为每个环境单独设置出口，断开时自动暂停联网。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
@@ -196,7 +196,7 @@
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "每个账号可单独设置出口，请核对 IP；断开时暂停联网。",
+        "detail" : "每个环境可单独设置出口，请核对 IP；断开时暂停联网。",
         "recommended" : true,
         "title" : "独立网络"
       },

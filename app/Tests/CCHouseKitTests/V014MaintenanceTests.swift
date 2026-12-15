@@ -33,8 +33,8 @@ final class V014MaintenanceTests: XCTestCase {
             XCTAssertFalse(AppDelegate.isDevBuild(bundleID: id), "\(String(describing: id))")
         }
         XCTAssertFalse(AppDelegate.isDevBuild(), "the test host is not the dev bundle")
-        XCTAssertEqual(AppDelegate.statusTitle("2 个账号在线", dev: true), "DEV 2 个账号在线")
-        XCTAssertEqual(AppDelegate.statusTitle("2 个账号在线", dev: false), "2 个账号在线")
+        XCTAssertEqual(AppDelegate.statusTitle("2 个环境在线", dev: true), "DEV 2 个环境在线")
+        XCTAssertEqual(AppDelegate.statusTitle("2 个环境在线", dev: false), "2 个环境在线")
     }
 
     func testDecodesOfficialIssueURLWithVersionFieldsAndZIPInstructions() throws {
@@ -62,7 +62,7 @@ final class V014MaintenanceTests: XCTestCase {
         - 构建号：14
         - macOS 版本：\(version)
         - 芯片架构：\(architecture)
-        - 运行环境版本：13.20261201.1150
+        - 系统组件版本：13.20261201.1150
 
         如有需要，请通过「帮助 → 导出诊断包…」生成 ZIP，并手动附到此问题。
         """)
@@ -88,7 +88,7 @@ final class V014MaintenanceTests: XCTestCase {
             }
             XCTAssertTrue(decoded.contains("App 版本：未知"))
             XCTAssertTrue(decoded.contains("构建号：未知"))
-            XCTAssertTrue(decoded.contains("运行环境版本：未知"))
+            XCTAssertTrue(decoded.contains("系统组件版本：未知"))
         }
     }
 

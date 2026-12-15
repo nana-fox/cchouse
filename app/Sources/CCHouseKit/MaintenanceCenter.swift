@@ -80,7 +80,7 @@ final class MaintenanceCenter: ObservableObject {
         - 构建号：\(build)
         - macOS 版本：\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)
         - 芯片架构：\(architecture)
-        - 运行环境版本：\(runtime)
+        - 系统组件版本：\(runtime)
 
         如有需要，请通过「帮助 → 导出诊断包…」生成 ZIP，并手动附到此问题。
         """

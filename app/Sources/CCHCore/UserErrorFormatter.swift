@@ -191,7 +191,7 @@ public enum UserErrorFormatter {
             }
         }
         if ns.domain == "VZErrorDomain" {
-            return PresentedError(summary: "账号环境启动或运行异常", recovery: "请重试或重启账号；若反复出现，请导出诊断包查看详情。", technicalDetail: detail)
+            return PresentedError(summary: "环境启动或运行异常", recovery: "请重试或重启环境；若反复出现，请导出诊断包查看详情。", technicalDetail: detail)
         }
         if ns.domain == NSURLErrorDomain {
             return presentURL(URLError(URLError.Code(rawValue: ns.code)))

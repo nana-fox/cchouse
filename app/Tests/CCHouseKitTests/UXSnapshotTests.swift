@@ -69,7 +69,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private func fixtureAccount(_ mode: NetworkMode = .offline) -> AccountConfig {
-        AccountConfig(id: AccountID("audit")!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+        AccountConfig(id: AccountID("audit")!, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
                       cpus: 2, memoryMiB: 2048, network: mode, proxy: nil, machineIdB64: "AAAA")
     }
 
@@ -279,9 +279,9 @@ final class UXSnapshotTests: XCTestCase {
         ready.newAccount()
         XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1, "⌘N on an open sheet asks for nothing")
         XCTAssertEqual(fresh.newAccountHelp, "准备未完成")
-        XCTAssertEqual(ready.newAccountHelp, "新建账号（⌘N）")
+        XCTAssertEqual(ready.newAccountHelp, "新建环境（⌘N）")
         XCTAssertEqual(fresh.restoreBackupHelp, "准备未完成")
-        XCTAssertEqual(ready.restoreBackupHelp, "从备份恢复账号（⇧⌘R）")
+        XCTAssertEqual(ready.restoreBackupHelp, "从备份恢复环境（⇧⌘R）")
     }
 
     /// Issue #234: each welcome button's accessibility help names its own action and shortcut.
@@ -310,8 +310,8 @@ final class UXSnapshotTests: XCTestCase {
             for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
         }
         visit(view, depth: 0)
-        XCTAssertEqual(helps[OnboardingSpec.restoreTitle], "从备份恢复账号（⇧⌘R）")
-        XCTAssertEqual(helps[OnboardingSpec.newAccountTitle], "新建账号（⌘N）")
+        XCTAssertEqual(helps[OnboardingSpec.restoreTitle], "从备份恢复环境（⇧⌘R）")
+        XCTAssertEqual(helps[OnboardingSpec.newAccountTitle], "新建环境（⌘N）")
 
         // Each button opens the page its help names; ⌘N alone stays bound to 新建账号.
         model.restoreBackup()
@@ -354,13 +354,13 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: nil, tabs: installed), .application)
         XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: nil, tabs: standard), .overview)
         XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: "正在重置…", tabs: installed), .overview)
-        XCTAssertTrue(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: "正在重置账号环境…", sheetOpen: false))
-        XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: "正在重置账号环境…", sheetOpen: false))
+        XCTAssertTrue(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: "正在重置环境…", sheetOpen: false))
+        XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: "正在重置环境…", sheetOpen: false))
         XCTAssertFalse(AppModel.canSelectTab(.terminal, hasAccount: false, lifecycleRefusal: nil, sheetOpen: false))
         XCTAssertFalse(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: nil, sheetOpen: true))
         XCTAssertTrue(AppModel.canSelectTab(.terminal, hasAccount: true, lifecycleRefusal: nil, sheetOpen: false))
         // 视图 menu checkmark and the segmented control follow the tab on screen, not the remembered one.
-        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: "正在重置账号环境…"), .overview)
+        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: "正在重置环境…"), .overview)
         XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: nil), .terminal)
         XCTAssertNil(PowerControlSpec(vmState: .running, lifecycleRefusal: nil).toggleRefusal)
         XCTAssertEqual(PowerControlSpec(vmState: .stopping, lifecycleRefusal: nil).toggleRefusal, "正在关机…")
@@ -539,7 +539,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(pick.contains("FolderPolicy.shareName("), pick)
         XCTAssertTrue(pick.contains("confirmFolder("), "sensitive locations still stop at the alert")
         XCTAssertTrue(model.contains("panel.message =") && model.contains("Self.folderChooserAccessMessage"))
-        XCTAssertEqual(AppModel.folderChooserAccessMessage, "账号环境可读写所选文件夹。")
+        XCTAssertEqual(AppModel.folderChooserAccessMessage, "环境可读写所选文件夹。")
         XCTAssertFalse(model.contains("case addFolder("))
         let confirm = try XCTUnwrap(model.range(of: "func confirmFolder(").map { String(model[$0.lowerBound...].prefix(700)) })
         XCTAssertTrue(confirm.contains(".folderWarning("), confirm)
@@ -548,7 +548,7 @@ final class UXSnapshotTests: XCTestCase {
 
     /// Alerts: one consequence each; the data-loss and safety sentences stay.
     func testAlertsKeepOnlyTheConsequence() {
-        XCTAssertTrue(DialogsModifier.resetMessage.contains("清空账号内文件和登录状态"))
+        XCTAssertTrue(DialogsModifier.resetMessage.contains("清空环境内文件和登录状态"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("不可恢复"))
         XCTAssertTrue(FolderPolicy.Warning.homeDirectory.message.contains("家目录"))
         XCTAssertTrue(FolderPolicy.Warning.sensitive("~/.ssh").message.contains("密钥"))
@@ -567,7 +567,7 @@ final class UXSnapshotTests: XCTestCase {
         model.sendIME("输入示例")
 
         guard case .error(let message)? = model.dialog else { return XCTFail("Expected a persistent input error") }
-        XCTAssertEqual(message, "输入失败：账号环境尚未就绪")
+        XCTAssertEqual(message, "输入失败：环境尚未就绪")
         XCTAssertFalse(model.imeVisible)
         XCTAssertNil(model.toast)
     }
@@ -1349,7 +1349,12 @@ final class UXSnapshotTests: XCTestCase {
         let oldTerms = ["口令", "绑定代理", "重绑代理", "更换代理", "代理绑定", "切换到代理", "代理已断开",
                         "代理断开", "备份中的代理", "备份代理", "检测代理", "账号代理", "代理尚未连接", "代理已保存",
                         "代理配置无法检测", "保留代理和", "不同代理出口", "原有的代理配置",
-                        "独立代理", "Mac 同路径", "拨号 IP"]
+                        "独立代理", "Mac 同路径", "拨号 IP",
+                        // #462: container -> 环境, base image -> 系统组件 (Claude 账号 / 无云端账号 / 无需注册 cchouse 账号 remain valid)
+                        "新建账号", "账号环境", "重启账号", "重置账号", "删除账号", "账号已关机", "账号名称",
+                        "默认账号", "恢复账号", "个账号在线", "暂无账号", "导出账号备份", "重命名账号",
+                        "账号目录", "账号磁盘", "运行环境", "按次选号", "账号菜单", "此账号", "所有账号",
+                        "账号 ID", "账号ID", "账号操作", "账号状态", "账号未响应"]
         let docOnlyOldTerms = ["未联网", "网络出口", "代理链接"]
         for (name, text) in coreSources + kitSources + rustSources + prompts {
             // Include multiline help text, but skip documentation comments.
@@ -1579,7 +1584,7 @@ final class UXSnapshotTests: XCTestCase {
         }.first
         XCTAssertEqual(restartIdle.flatMap(MoreMenu.menuSubtitle(for:)), "已关机")
 
-        let busy = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: "正在重置账号环境…"), operationStatus: "正在重置…",
+        let busy = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: "正在重置环境…"), operationStatus: "正在重置…",
                                        cliInstalled: false,
                                        showsDefaultControls: true, isDefault: false,
                                        baseAvailable: true, baseWorking: false)
@@ -1587,7 +1592,7 @@ final class UXSnapshotTests: XCTestCase {
             if case .item(let i) = entry, i.action == .delete { return i }
             return nil
         }.first
-        XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置账号环境…")
+        XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置环境…")
 
         let cliReady = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: nil), operationStatus: nil,
                                            cliInstalled: true,
@@ -1870,7 +1875,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private static let usageFixture = MaintenanceCenter.DiskReport(
-        base: 2_400_000_000, downloads: 718_000_000, accounts: [(name: "示例账号", bytes: 1_200_000_000)])
+        base: 2_400_000_000, downloads: 718_000_000, accounts: [(name: "示例环境", bytes: 1_200_000_000)])
 
     func testOverviewShortCardActionsFollowColumnLayout() throws {
         let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
@@ -2431,7 +2436,7 @@ final class UXSnapshotTests: XCTestCase {
                      model: model, dark: dark)
             let pending = ExtensionsSheetSpec.InstalledItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
                                                            version: "1.0.0", description: nil, local: false,
-                                                           removal: dark ? .pendingCleanup : .pendingAccounts(["工作账号"]))
+                                                           removal: dark ? .pendingCleanup : .pendingAccounts(["工作环境"]))
             let resume = DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [pending])
             try shot("desktop-resume-removal" + suffix,
                      ExtensionsSheet(catalog: model.extensionsCatalog, preview: services, applicationPreview: resume),
@@ -2897,21 +2902,21 @@ final class UXSnapshotTests: XCTestCase {
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: []),
                                  applicationPreview: loadingApps), model: empty)
 
-        // Account mode: subtitle「安装到「工作账号」」with mixed install/remove/update buttons and desktop app group.
+        // Account mode: subtitle「安装到「工作环境」」with mixed install/remove/update buttons and desktop app group.
         let cachedOther = ExtensionsSheetSpec.InstalledItem(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0",
-                                                            description: "已缓存未装入此账号", local: false)
+                                                            description: "已缓存未装入此环境", local: false)
         let desktopAppItem = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0", description: nil)
         let desktopCached = ExtensionsSheetSpec.InstalledItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0",
                                                               description: nil, local: false)
         let accountMixedServices = ExtensionsSheetSpec.derive(
             listing: .loaded([official,
-                              .init(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0", description: "已缓存未装入此账号"),
+                              .init(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0", description: "已缓存未装入此环境"),
                               .init(id: "hello-http-new", name: "Hello HTTP New", version: "0.3.0", description: "尚未下载"),
                               .init(id: "hello-http-next", name: "Hello HTTP Next", version: "0.4.0", description: nil, block: .updateRequired)]),
             library: [installed, cachedOther,
                       .init(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil, local: false)],
             updateVersions: [official.id: official.version],
-            account: .init(name: "工作账号", access: .allowed, installedPluginIDs: [official.id, "hello-http-legacy"]))
+            account: .init(name: "工作环境", access: .allowed, installedPluginIDs: [official.id, "hello-http-legacy"]))
         let accountReadyApp = DesktopExtensionsCatalog.spec(listing: .loaded([desktopAppItem]), library: [desktopCached],
                                                             account: .init(state: .readyToInstall))
         for dark in [false, true] {
@@ -2923,7 +2928,7 @@ final class UXSnapshotTests: XCTestCase {
             listing: .loaded([official,
                               .init(id: "hello-http-new", name: "Hello HTTP New", version: "0.3.0", description: "尚未下载")]),
             library: [installed],
-            account: .init(name: "离线账号", access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp),
+            account: .init(name: "离线环境", access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp),
                            installedPluginIDs: [official.id]))
         let accountBlockedApp = DesktopExtensionsCatalog.spec(
             listing: .loaded([desktopAppItem]), library: [desktopCached],
@@ -2933,10 +2938,10 @@ final class UXSnapshotTests: XCTestCase {
                                  applicationPreview: accountBlockedApp), model: empty)
         let accountUnreadableServices = ExtensionsSheetSpec.derive(
             listing: .loaded([official]), library: [installed],
-            account: .init(name: "工作账号", access: .unreadable, installedPluginIDs: []))
+            account: .init(name: "工作环境", access: .unreadable, installedPluginIDs: []))
         let accountInstalledApp = DesktopExtensionsCatalog.spec(
             listing: .loaded([desktopAppItem]), library: [desktopCached],
-            account: .init(state: .hasRecord(detail: "版本 1.0.0 · 已装入此账号", isError: false)))
+            account: .init(state: .hasRecord(detail: "版本 1.0.0 · 已装入此环境", isError: false)))
         try shot("extensions-sheet-account-unreadable",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: accountUnreadableServices,
                                  applicationPreview: accountInstalledApp), model: empty)
@@ -3038,8 +3043,8 @@ final class UXSnapshotTests: XCTestCase {
             ("正在导出备份", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
                                          gateReason: AccountTxn.Kind.exportBackup.status))),
             ("本机网络", Self.cardRow(F(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true))),
-            ("重启账号后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
-            ("可升级旧账号", Self.cardRow(F(phase: .unsupported, enabled: true, toggleAllowed: false, guestReady: true, canAutoUpgrade: true))),
+            ("重启环境后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
+            ("可升级旧环境", Self.cardRow(F(phase: .unsupported, enabled: true, toggleAllowed: false, guestReady: true, canAutoUpgrade: true))),
             ("启动失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, failureCode: "spawn_failed"))),
             ("文件校验失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, failureCode: "artifact_mismatch"))),
             ("无法读取已安装的扩展", .unreadable),
@@ -3089,7 +3094,7 @@ final class UXSnapshotTests: XCTestCase {
         for (name, dark) in [("host-connect-confirmation", false),
                              ("host-connect-confirmation-dark", true)] {
             let spec = HostConnectConfirmationSpec(pluginName: entry.name, currentAddress: "http://127.0.0.1:3425",
-                                                   accountDisplayName: "示例账号")
+                                                   accountDisplayName: "示例环境")
             let view = HostConnectConfirmationSheet(spec: spec, entry: entry, paths: paths, previewReduceMotion: true,
                                                     onCancel: {}, onConfirm: {})
             let size = fitting(view, model: model)

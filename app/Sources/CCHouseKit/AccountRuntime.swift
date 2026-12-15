@@ -181,9 +181,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
         var title: String {
             switch self {
-            case .ordinary: return "账号未响应"
-            case .boundFixedNode: return "已绑定网络，账号未响应"
-            case .filesystemDamaged: return "账号磁盘文件系统损坏"
+            case .ordinary: return "环境未响应"
+            case .boundFixedNode: return "已绑定网络，环境未响应"
+            case .filesystemDamaged: return "环境磁盘文件系统损坏"
             }
         }
 
@@ -335,7 +335,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var pingEpoch = UUID()
     var onExternalSessionsRevoked: (() -> Void)?
     lazy var shareFence = ShareFenceCoordinator(send: { [weak self] request, timeout in
-        guard let self else { throw RuntimeError("账号环境已停止") }
+        guard let self else { throw RuntimeError("环境已停止") }
         return try await self.guest.sendAsync(request, timeout: timeout)
     }, onSettled: { [weak self] in
         self?.unconfirmedBirths.removeAll()
@@ -1068,7 +1068,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         if let pending = pendingStartYield {
             if let bootNetworkOverride, pending.bootNetworkOverride != bootNetworkOverride {
-                completion?(.failure(RuntimeError("账号环境当前运行模式与所需模式不一致")))
+                completion?(.failure(RuntimeError("环境当前运行模式与所需模式不一致")))
                 return
             }
             if bootPurpose == .desktopApp { pendingStartYield?.bootPurpose = .desktopApp }
@@ -1077,7 +1077,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         if vmState == .starting || vmState == .running, let readyVM {
             if let bootNetworkOverride, bootedMode != bootNetworkOverride {
-                completion?(.failure(RuntimeError("账号环境当前运行模式与所需模式不一致")))
+                completion?(.failure(RuntimeError("环境当前运行模式与所需模式不一致")))
                 return
             }
             if bootPurpose == .desktopApp {
@@ -1093,7 +1093,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
         guard vmState == .stopped, vm == nil else {
-            completion?(.failure(RuntimeError("请等待账号环境停止")))
+            completion?(.failure(RuntimeError("请等待环境停止")))
             return
         }
         if pluginEdit != nil {
@@ -1159,9 +1159,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             var secret: ProxySecret?
             if mode == .fixedNode {
                 if config.proxy?.isPendingBinding == true {
-                    throw RuntimeError("该账号尚未绑定网络，请先点击「绑定网络」")
+                    throw RuntimeError("该环境尚未绑定网络，请先点击「绑定网络」")
                 }
-                guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的代理信息（\(store.secrets.kind.label)），请点击「更换」重新设置网络") }
+                guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该环境的代理信息（\(store.secrets.kind.label)），请点击「更换」重新设置网络") }
                 secret = s
             }
             try FileManager.default.createDirectory(at: paths.logsDir(id), withIntermediateDirectories: true)
@@ -1274,7 +1274,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         onExternalSessionsRevoked?()
         if pendingStartYield != nil {
-            cancelPendingStartYield(error: RuntimeError("账号环境已停止"))
+            cancelPendingStartYield(error: RuntimeError("环境已停止"))
             completion?()
             return true
         }
@@ -1482,7 +1482,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         NSLog("cchouse: VM hard stop timed out for \(id.rawValue); blocking lifecycle until restart")
         stopWedged = true
         hardStopRetryScheduled = false
-        lastError = "账号环境未能停止，请重启 cchouse"
+        lastError = "环境未能停止，请重启 cchouse"
         let waiters = stopWaiters
         stopWaiters.removeAll()
         waiters.forEach { $0() }
@@ -1645,7 +1645,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func requireStopped(_ permit: OperationPermit) throws {
         guard !stopWedged, operation == permit, vm == nil, vmState == .stopped else {
-            throw RuntimeError("账号环境尚未停止，磁盘未更改")
+            throw RuntimeError("环境尚未停止，磁盘未更改")
         }
     }
 
@@ -1691,17 +1691,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
         if admissionClosed { return "cchouse 正在退出" }
-        if stopWedged { return "账号环境未能停止，请重启 cchouse" }
+        if stopWedged { return "环境未能停止，请重启 cchouse" }
         if upgradeTask != nil, owner != operation { return operationStatus }
         switch store.state(of: id, owner: owner) {
-        case .absent: return "账号不存在"
-        case .idle: return owner == nil ? nil : "账号操作已取消"
+        case .absent: return "环境不存在"
+        case .idle: return owner == nil ? nil : "环境操作已取消"
         case .operating(let permit):
             return owner == permit || (owner == nil && pluginEdit?.permit == permit) ? nil : permit.kind.status
-        case .recovering: return "正在恢复账号环境"
+        case .recovering: return "正在恢复环境"
         case .blocked(.bind): return "网络绑定尚未恢复，请重启 cchouse"
-        case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"
-        case .blocked: return "账号有未完成的操作，暂不可用"
+        case .blocked(.reset): return "正在恢复环境，请重启 cchouse"
+        case .blocked: return "环境有未完成的操作，暂不可用"
         }
     }
 
@@ -1716,7 +1716,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         let which = ObjectIdentifier(virtualMachine)
-        let message = UserErrorFormatter.prefixed("账号环境异常停止", error)
+        let message = UserErrorFormatter.prefixed("环境异常停止", error)
         Task { @MainActor [self] in
             guard isCurrent(which) else { return }
             teardown(error: message)
@@ -2143,7 +2143,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
-    static let gatewayFlushFailure = "网络连接未能及时重置，已暂停联网。请关机后重新启动账号。"
+    static let gatewayFlushFailure = "网络连接未能及时重置，已暂停联网。请关机后重新启动环境。"
 
     private func startReconnectStabilityCheck() {
         guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
@@ -2440,7 +2440,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let secret: ProxySecret
         if netGate.acceptsTraffic {
             guard let active = try? store.secrets.load(id) else {
-                lastError = "没有找到该账号的代理信息（\(store.secrets.kind.label)）"
+                lastError = "没有找到该环境的代理信息（\(store.secrets.kind.label)）"
                 return nil
             }
             secret = active
@@ -2519,15 +2519,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard activeBootNetworkOverride == nil else {
             throw RuntimeError("当前处于临时离线维护状态，请等待完成后再绑定网络")
         }
-        guard canApplyNodeBinding else { throw RuntimeError("请等账号环境启动或关机后再绑定网络") }
+        guard canApplyNodeBinding else { throw RuntimeError("请等环境启动或关机后再绑定网络") }
         guard NetworkMode.canTransition(from: mode, to: .fixedNode) else {
             throw AccountStore.StoreError.illegalTransition(from: mode, to: .fixedNode)
         }
-        guard let permit = beginOperation(.bind) else { throw RuntimeError("账号正在执行其他操作") }
+        guard let permit = beginOperation(.bind) else { throw RuntimeError("环境正在执行其他操作") }
         var waitsForNewVM = false
         defer { if !waitsForNewVM { finishOperation(permit) } }
         if willRestartWhenApplyingNode {
-            guard let machine = vm else { throw RuntimeError("未找到正在运行的账号环境") }
+            guard let machine = vm else { throw RuntimeError("未找到正在运行的环境") }
             waitsForNewVM = true
             isBindingFixedNode = true
             bootText = Self.fixedNodeBindingStatus
@@ -2770,7 +2770,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     static func claudeStatusErrorMessage(attempt: Int, error: Error) -> String? {
         if attempt >= 8 {
-            return "暂时无法读取登录状态，请切换页面重试或重启账号"
+            return "暂时无法读取登录状态，请切换页面重试或重启环境"
         }
         if attempt >= 4 {
             let reason = UserErrorFormatter.summary(error)
@@ -2845,7 +2845,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func samePathError(for name: String) -> String? {
         guard config.samePath, vmState == .running else { return nil }
-        if let peer = shareFence.peer, !peer.supportsSamePath { return "当前账号环境不支持「保持相同路径」" }
+        if let peer = shareFence.peer, !peer.supportsSamePath { return "当前环境不支持「保持相同路径」" }
         return shareFence.committed?.samePathErrors[name]
     }
 
@@ -2868,7 +2868,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         var detail: String? {
             switch self {
             case .missing: nil
-            case .notMounted: "本次启动时文件夹不在原位置，重启账号环境后可用"
+            case .notMounted: "本次启动时文件夹不在原位置，重启环境后可用"
             case .needsReauthorization(let reason): reason
             case .samePathPending(let reason): reason
             }
@@ -2945,7 +2945,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         transferShare = dir.map { ($0, readOnly) }
         guard vmState == .running else {
             if dir == nil { return }
-            throw RuntimeError("账号环境未运行，无法挂载备份目录")
+            throw RuntimeError("环境未运行，无法挂载备份目录")
         }
         let wanted = shareFence.remount()
         let settled = await shareFence.wait {

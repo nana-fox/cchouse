@@ -288,7 +288,7 @@ final class VMResourcePlanTests: XCTestCase {
         // Stopped light account MUST NOT be blocked by config.memoryMiB < 6144
         let row = try XCTUnwrap(model.desktopRow(for: rt))
         XCTAssertEqual(row.spec.open, .firstInstall)
-        XCTAssertEqual(row.spec.text, "账号已关机")
+        XCTAssertEqual(row.spec.text, "环境已关机")
 
         // Click install -> confirmation does NOT ask for restart
         model.requestDesktopOpen(rt)
@@ -447,7 +447,7 @@ final class VMResourcePlanTests: XCTestCase {
         rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
 
         let row = try XCTUnwrap(model.desktopRow(for: rt))
-        XCTAssertEqual(row.spec.text, "重启账号后可用")
+        XCTAssertEqual(row.spec.text, "重启环境后可用")
         XCTAssertEqual(row.spec.remedy, .restart)
     }
 

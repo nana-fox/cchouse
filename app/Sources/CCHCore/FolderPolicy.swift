@@ -83,7 +83,7 @@ public enum FolderPolicy {
         case empty, invalidChars, reserved, taken(String)
         public var description: String {
             switch self {
-            case .empty: return "请输入账号环境内目录别名"
+            case .empty: return "请输入环境内目录别名"
             case .invalidChars: return "别名仅支持字母、数字、点、横线或下划线"
             case .reserved: return "非法目录名"
             case .taken(let a): return "别名 \"\(a)\" 已被占用，请换一个名称"
@@ -108,9 +108,9 @@ public enum FolderPolicy {
 
         public var message: String {
             switch self {
-            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有网络凭据），任何情况下都不能共享给账号环境。"
+            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有网络凭据），任何情况下都不能共享给环境。"
             case .homeDirectory: return "将可读写整个家目录，含密钥与浏览器数据。"
-            case .sensitive(let name): return "「\(name)」存放密钥或凭据，共享后账号环境可直接读取。确定要共享吗？"
+            case .sensitive(let name): return "「\(name)」存放密钥或凭据，共享后环境可直接读取。确定要共享吗？"
             case .systemRoot: return "不能共享系统根目录。"
             }
         }

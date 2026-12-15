@@ -19,42 +19,42 @@ public enum Command: Equatable {
 
     public static let usage = """
     用法：
-      cch <账号 ID> [-- 命令 参数…]  打开该账号的终端（未开机会自动开机），在当前目录运行
-      cch claude [参数…]             在默认账号里运行 claude（参数与退出码原样透传）
-      cch-claude [参数…]             直接运行 claude，可用 CCH_ACCOUNT 按次选号
+      cch <环境 ID> [-- 命令 参数…]  打开该环境的终端（未开机会自动开机），在当前目录运行
+      cch claude [参数…]             在默认环境里运行 claude（参数与退出码原样透传）
+      cch-claude [参数…]             直接运行 claude，可用 CCH_ACCOUNT 按次指定环境
 
     会话选项放在子命令前：-t 强制终端，-T 强制管道，--stdin=pipe 或 --stdin=null，
     --guest-cwd <环境内目录>。CCH_TTY=0 或 1 可设置默认模式。
 
-    当前目录还没共享给该账号时，cch 会先问「共享并在这里运行？[Y/n]」：选 Y 记住并进入，
-    选 n 则在账号环境的家目录（~）运行。家目录本身与存放密钥的目录不会从终端共享。
+    当前目录还没共享给该环境时，cch 会先问「共享并在这里运行？[Y/n]」：选 Y 记住并进入，
+    选 n 则在环境的家目录（~）运行。家目录本身与存放密钥的目录不会从终端共享。
 
-      cch use [<账号 ID>]            查看 / 设置默认账号（cch claude 的目标）
-      cch list                       列出账号 ID 与状态
-      cch start <账号 ID>            开机
-      cch stop <账号 ID>             关机
-      cch ssh-proxy <账号 ID>        供 ssh ProxyCommand 使用的裸字节通道
-      cch attach <账号 ID>           同 cch <账号 ID>（账号 ID 与子命令重名时用，如 plugin / claude / use）
+      cch use [<环境 ID>]            查看 / 设置默认环境（cch claude 的目标）
+      cch list                       列出环境 ID 与状态
+      cch start <环境 ID>            开机
+      cch stop <环境 ID>             关机
+      cch ssh-proxy <环境 ID>        供 ssh ProxyCommand 使用的裸字节通道
+      cch attach <环境 ID>           同 cch <环境 ID>（环境 ID 与子命令重名时用，如 plugin / claude / use）
       cch --version                  显示版本号（别名 -v）
       cch --help                     显示帮助（别名 -h / help；也支持 <子命令> --help）
 
-      cch plugin ls                  列出已安装扩展与各账号状态（别名 cch p）
-      cch plugin on <扩展> [-a <账号 ID>]   启用扩展并显示回环地址
-      cch plugin off <扩展> [-a <账号 ID>]  停用扩展
-      cch plugin use <扩展> [-a <账号 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
+      cch plugin ls                  列出已安装扩展与各环境状态（别名 cch p）
+      cch plugin on <扩展> [-a <环境 ID>]   启用扩展并显示回环地址
+      cch plugin off <扩展> [-a <环境 ID>]  停用扩展
+      cch plugin use <扩展> [-a <环境 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
       cch plugin unuse               还原本机 Claude Code 设置
       cch plugin add <本地包路径>    安装本地扩展包（.tar.gz）
       cch plugin rm <扩展>           从扩展库卸载
 
-    SSH：ssh -o ProxyCommand='cch ssh-proxy <账号 ID>' -o StrictHostKeyChecking=accept-new claude@cch-<账号 ID>
+    SSH：ssh -o ProxyCommand='cch ssh-proxy <环境 ID>' -o StrictHostKeyChecking=accept-new claude@cch-<环境 ID>
     """
 
     public enum ParseError: Error, Equatable, CustomStringConvertible {
         case missingAccount(String), badAccount(String), unexpected(String), invalidOption(String)
         public var description: String {
             switch self {
-            case .missingAccount(let c): return "cch \(c) 需要账号 ID（运行 cch list 查看）"
-            case .badAccount(let a): return "无效的账号 ID：\(a)（小写字母、数字或 -，最多 32 位；运行 cch list 查看）"
+            case .missingAccount(let c): return "cch \(c) 需要环境 ID（运行 cch list 查看）"
+            case .badAccount(let a): return "无效的环境 ID：\(a)（小写字母、数字或 -，最多 32 位；运行 cch list 查看）"
             case .unexpected(let a): return "多余的参数：\(a)"
             case .invalidOption(let m): return m
             }
@@ -192,7 +192,7 @@ public enum CLIVersion {
 
 public enum ListFormat {
     public static func render(_ accounts: [AccountSummary], defaultAccount: String? = nil) -> String {
-        if accounts.isEmpty { return "还没有账号。在 cchouse 里新建一个。" }
+        if accounts.isEmpty { return "还没有环境。在 cchouse 里新建一个。" }
         let w = max(accounts.map { $0.id.count }.max() ?? 0, 2)
         return accounts.map { a in
             let name = a.displayName == a.id ? "" : "  \(a.displayName)"
@@ -210,29 +210,29 @@ public enum ListFormat {
 public enum UseFormat {
     public static func show(account: String, displayName: String?) -> String {
         let suffix = (displayName ?? account) == account ? "" : "（\(displayName ?? "")）"
-        return "默认账号：\(account)\(suffix)"
+        return "默认环境：\(account)\(suffix)"
     }
 
     public static func set(account: String, displayName: String?) -> String {
         if let displayName, displayName != account {
-            return "已将 \(account)（\(displayName)）设为默认账号（cch claude）"
+            return "已将 \(account)（\(displayName)）设为默认环境（cch claude）"
         }
-        return "已将 \(account) 设为默认账号（cch claude）"
+        return "已将 \(account) 设为默认环境（cch claude）"
     }
 }
 
 /// Guidance when `get_default` returns no default account (Issue #16: distinguish 0 accounts from unset default).
 public enum DefaultAccountHint {
-    public static let noAccounts = "还没有账号。请先打开 cchouse 完成准备并创建第一个账号。"
+    public static let noAccounts = "还没有环境。请先打开 cchouse 完成准备并创建第一个环境。"
 
     public static func forClaude(accountCount: Int?) -> String {
         if accountCount == 0 { return noAccounts }
-        return "尚未设置默认账号：先运行 cch use <账号 ID>（运行 cch list 查看），或在 cchouse 账号菜单点「设为命令行默认账号」。"
+        return "尚未设置默认环境：先运行 cch use <环境 ID>（运行 cch list 查看），或在 cchouse 环境菜单点「设为命令行默认环境」。"
     }
 
     public static func forUse(accountCount: Int?) -> String {
         if accountCount == 0 { return noAccounts }
-        return "尚未设置默认账号。用 cch use <账号 ID> 设置（运行 cch list 查看）。"
+        return "尚未设置默认环境。用 cch use <环境 ID> 设置（运行 cch list 查看）。"
     }
 }
 
@@ -272,8 +272,8 @@ public enum AppLauncher {
 /// Printed while an attach request is pending (the account is booting).
 public enum AttachHint {
     public static let delay: Double = 2
-    public static let waitingForBoot = "正在启动账号环境…"
-    public static let unsharedCwd = "提示：当前目录未共享，已在账号环境的家目录（~）运行"
+    public static let waitingForBoot = "正在启动环境…"
+    public static let unsharedCwd = "提示：当前目录未共享，已在环境的家目录（~）运行"
 
     /// What to print before the session: the app's own explanation, or (older app) the generic one
     /// when a host cwd was sent but mapped to no guest directory.
@@ -291,7 +291,7 @@ public enum SharePrompt {
     }
 
     public static func question(path: String, account: String) -> String {
-        "当前目录 \(path) 还没有共享给 \(account)。共享后账号环境可以读写这个文件夹（之后不再询问）。\n共享并在这里运行？[Y/n] "
+        "当前目录 \(path) 还没有共享给 \(account)。共享后环境可以读写这个文件夹（之后不再询问）。\n共享并在这里运行？[Y/n] "
     }
 
     /// Enter / y / yes / 是 / 好 → share; anything else (n, EOF, Ctrl-D) → don't.

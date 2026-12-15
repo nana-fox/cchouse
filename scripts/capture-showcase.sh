@@ -22,9 +22,11 @@ OFFICIAL_HOME="$HOME/Library/Application Support/cchouse"
 
 if [ "$NO_BUILD" -eq 0 ]; then
   target="$ROOT/rust/target/dev"
-  if [ ! -f "$target/release/libcch_gateway.a" ] || [ ! -x "$target/release/cch-nethelper" ] ||
-     [ ! -x "$target/linux/aarch64-unknown-linux-musl/release/cch-guestd" ] ||
-     [ ! -x "$target/linux/aarch64-unknown-linux-musl/release/cch-open-url" ]; then
+  gateway_dir="${CCH_GATEWAY_LIB_DIR:-$target/release}"
+  guestd_dir="${CCH_GUESTD_DIR:-$target/linux/aarch64-unknown-linux-musl/release}"
+  if [ ! -f "$gateway_dir/libcch_gateway.a" ] || [ ! -x "$gateway_dir/cch-nethelper" ] ||
+     [ ! -x "$guestd_dir/cch-guestd" ] ||
+     [ ! -x "$guestd_dir/cch-open-url" ]; then
     command -v cargo >/dev/null || { echo "capture-showcase: cargo is required" >&2; exit 1; }
     rust_env=(env -u RUSTFLAGS -u CCH_GUESTD_BUILD CARGO_TERM_COLOR=never MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none)
     cargo_args=(--manifest-path "$ROOT/rust/Cargo.toml" --locked --release)
@@ -32,9 +34,11 @@ if [ "$NO_BUILD" -eq 0 ]; then
       --package cch-gateway --package cch-nethelper --lib --bins
     "${rust_env[@]}" CARGO_ENCODED_RUSTFLAGS=-Clinker=rust-lld cargo build "${cargo_args[@]}" \
       --target aarch64-unknown-linux-musl --target-dir "$target/linux" --package cch-guestd --bins
+    gateway_dir="$target/release"
+    guestd_dir="$target/linux/aarch64-unknown-linux-musl/release"
   fi
-  CCH_GATEWAY_LIB_DIR="$target/release" \
-  CCH_GUESTD_DIR="$target/linux/aarch64-unknown-linux-musl/release" \
+  CCH_GATEWAY_LIB_DIR="$gateway_dir" \
+  CCH_GUESTD_DIR="$guestd_dir" \
   CCH_DEV_CONFIGURATION=debug \
   bash "$ROOT/app/scripts/build-app.sh" --dev
 fi
@@ -245,9 +249,11 @@ capture_and_frame() {
   local out_file="$2"
   local raw_png="$STAGE_DIR/${tab}-raw.png"
 
+  local background="${CCH_BACKGROUND:-0}"
   kill_tracked_app
   env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE \
     CCHOUSE_HOME="$HOME_DIR" \
+    CCH_BACKGROUND="$background" \
     CCH_UI_PREVIEW=1 \
     CCH_PREVIEW_SHOWCASE=1 \
     CCH_PREVIEW_APPEARANCE=light \
@@ -262,29 +268,55 @@ capture_and_frame() {
     exit 1
   }
 
-  swift - "$LAUNCHED_PID" "$raw_png" "$out_file" "$tab" <<'SWIFT'
+  swift - "$LAUNCHED_PID" "$raw_png" "$out_file" "$tab" "$background" <<'SWIFT'
 import ApplicationServices
 import Cocoa
 import CoreGraphics
 import Quartz
 
-guard CommandLine.arguments.count == 5, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
+guard CommandLine.arguments.count == 6, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
 let rawPath = CommandLine.arguments[2]
 let outPath = CommandLine.arguments[3]
 let overview = CommandLine.arguments[4] == "overview"
+let background = CommandLine.arguments[5] == "1"
 
-NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+if !background {
+    NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+}
+let listOptions: CGWindowListOption = background ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]
+func isOnScreen(_ w: [String: Any]) -> Bool { (w[kCGWindowIsOnscreen as String] as? Bool) == true }
 
 func findMainWindow() -> (id: Int, size: CGSize)? {
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let list = CGWindowListCopyWindowInfo(listOptions, kCGNullWindowID) as? [[String: Any]] ?? []
     for w in list {
-        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
+        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid, isOnScreen(w),
               let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
               let wid = w[kCGWindowNumber as String] as? Int else { continue }
         let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
         let width = (b["Width"] as? Double) ?? 0
         let height = (b["Height"] as? Double) ?? 0
         if width > 800, height > 500 { return (wid, CGSize(width: width, height: height)) }
+    }
+    return nil
+}
+
+func findAXMainWindow(pid: Int32) -> AXUIElement? {
+    let app = AXUIElementCreateApplication(pid)
+    var mainWindow: CFTypeRef?
+    if AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &mainWindow) == .success,
+       let mainWindow, CFGetTypeID(mainWindow) == AXUIElementGetTypeID() {
+        return (mainWindow as! AXUIElement)
+    }
+    var windowsRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+          let windows = windowsRef as? [AXUIElement] else { return nil }
+    for axWin in windows {
+        var sizeVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let axSize = sizeVal, CFGetTypeID(axSize) == AXValueGetTypeID() else { continue }
+        var cur = CGSize.zero
+        AXValueGetValue(axSize as! AXValue, .cgSize, &cur)
+        if cur.width > 800, cur.height > 500 { return axWin }
     }
     return nil
 }
@@ -308,13 +340,10 @@ if overview {
         fputs("capture-showcase: Accessibility access is required to resize the preview window\n", stderr)
         exit(1)
     }
-    let app = AXUIElementCreateApplication(pid)
-    var mainWindow: CFTypeRef?
     var size = CGSize(width: window.size.width, height: 640)
-    guard AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &mainWindow) == .success,
-          let mainWindow, CFGetTypeID(mainWindow) == AXUIElementGetTypeID(),
+    guard let mainWindow = findAXMainWindow(pid: pid),
           let axSize = AXValueCreate(.cgSize, &size),
-          AXUIElementSetAttributeValue(mainWindow as! AXUIElement, kAXSizeAttribute as CFString, axSize) == .success else {
+          AXUIElementSetAttributeValue(mainWindow, kAXSizeAttribute as CFString, axSize) == .success else {
         fputs("capture-showcase: could not resize the overview window\n", stderr)
         exit(1)
     }

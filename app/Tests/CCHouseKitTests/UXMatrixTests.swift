@@ -79,7 +79,7 @@ private enum UXMatrix {
                                     phase: phaseName, willRestart: willRestart, hasExitText: hasExitText,
                                     duplicateIP: duplicateIP, latencyMs: latencyMs,
                                     spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase,
-                                                        willRestart: willRestart, duplicateName: duplicateIP ? "已有账号" : nil,
+                                                        willRestart: willRestart, duplicateName: duplicateIP ? "已有环境" : nil,
                                                         hasExitText: hasExitText, latencyMs: latencyMs)))
                         }
                     }
@@ -99,11 +99,11 @@ final class UXMatrixTests: XCTestCase {
         try assertGolden("setup.json", "[\n" + json.joined(separator: ",\n") + "\n]\n")
 
         var markdown = """
-        # 运行环境准备矩阵
+        # 系统组件准备矩阵
 
         由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
 
-        | 状态 | 需要准备 | 有新版 | 工作中 | 失败 | 暂停 | 有断点 | 标题 | 主按钮 | 自动开始 | 可新建账号 |
+        | 状态 | 需要准备 | 有新版 | 工作中 | 失败 | 暂停 | 有断点 | 标题 | 主按钮 | 自动开始 | 可新建环境 |
         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
@@ -131,11 +131,11 @@ final class UXMatrixTests: XCTestCase {
 
         let options = NodeSheetSpec.modeOptions.map(\.title).joined(separator: " → ")
         var markdown = """
-        # 代理与账号向导矩阵
+        # 代理与环境向导矩阵
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
-        | 用途 | 向导网络模式 | 已有账号网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+        | 用途 | 向导网络模式 | 已有环境网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
@@ -166,7 +166,7 @@ final class UXMatrixTests: XCTestCase {
         let store = AccountStore(paths: CCHPaths(root: root))
         try store.prepareDirectories()
         let id = AccountID("ops")!
-        let config = AccountConfig(id: id, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+        let config = AccountConfig(id: id, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
         try store.save(config)
         let runtime = AccountRuntime(config: config, store: store)
@@ -231,7 +231,7 @@ final class UXMatrixTests: XCTestCase {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try assertGolden("account-operation.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
-        let header = "# 账号操作互斥\n\n| 状态 | 界面状态 | 可开始其他账号操作 | 可进入客机或修改共享 |\n| --- | --- | --- | --- |\n"
+        let header = "# 环境操作互斥\n\n| 状态 | 界面状态 | 可开始其他环境操作 | 可进入客机或修改共享 |\n| --- | --- | --- | --- |\n"
         try assertGolden("account-operation.md", header + rows.map {
             "| \($0.operation) | \($0.status) | \(bit($0.canBeginAnotherOperation)) | \(bit($0.canEnterGuest)) |\n"
         }.joined())
@@ -241,7 +241,7 @@ final class UXMatrixTests: XCTestCase {
         }
         try assertGolden("overview.json", String(decoding: try encoder.encode(json), as: UTF8.self) + "\n")
         let controlTitles = controls.map(\.rawValue).joined(separator: " | ")
-        let overviewHeader = "# 概览控件\n\n| 状态 | 账号拒绝原因 | \(controlTitles) |\n"
+        let overviewHeader = "# 概览控件\n\n| 状态 | 环境拒绝原因 | \(controlTitles) |\n"
         let separator = "| --- | --- |" + String(repeating: " --- |", count: controls.count) + "\n"
         let overviewRows = overview.map { name, spec in
             let states = controls.map { bit(spec.isEnabled($0)) }.joined(separator: " | ")
@@ -288,7 +288,7 @@ final class UXMatrixTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AccountStore(paths: CCHPaths(root: root))
         try store.prepareDirectories()
-        let config = AccountConfig(id: AccountID("startup")!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+        let config = AccountConfig(id: AccountID("startup")!, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
         try store.save(config)
         let runtime = AccountRuntime(config: config, store: store)
@@ -308,7 +308,7 @@ final class UXMatrixTests: XCTestCase {
             case .startupError(let error), .error(let error): banner = error
             case .disconnect: banner = DisconnectBanner.title
             case .oauth: banner = "登录中"
-            case .baseSetup: banner = "运行环境未就绪"
+            case .baseSetup: banner = "系统组件未就绪"
             case nil: banner = "—"
             }
             let color = runtime.workspaceStatusDot
@@ -344,9 +344,9 @@ final class UXMatrixTests: XCTestCase {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try assertGolden("workspace-startup.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
         let header = """
-            # 账号启动状态
+            # 环境启动状态
 
-            由 UXMatrixTests 生成。示例为离线账号，固定节点断开时横幅为「\(DisconnectBanner.title)」。横幅优先级由 UXSnapshotTests 校验。
+            由 UXMatrixTests 生成。示例为离线环境，固定节点断开时横幅为「\(DisconnectBanner.title)」。横幅优先级由 UXSnapshotTests 校验。
 
             | 启动状态 | 侧栏 | 工具栏 | 状态点 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
             | --- | --- | --- | --- | --- | --- | --- |
@@ -392,7 +392,7 @@ final class UXMatrixTests: XCTestCase {
             ("stopping", .derive(vmState: .stopping, phase: .stopped, mode: .fixedNode))
         ]
         let rows = fixtures.map { id, status in
-            let summary = AccountStatusSpec.statusBarTitle([("示例账号", status)])
+            let summary = AccountStatusSpec.statusBarTitle([("示例环境", status)])
             XCTAssertEqual(summary.dot, status.dot, id)
             XCTAssertEqual(status.halo, status.dot == .online, id)
             return Row(id: id, sidebar: status.long, toolbar: status.short, statusMenu: status.long,
@@ -406,11 +406,11 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(unprobed.short, "未检测")
         XCTAssertEqual(states["online-without-location"]?.short, "位置未知")
         XCTAssertEqual(states["online-without-location"]?.dot, .online)
-        XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", unprobed), ("c", local)]).text, "2 个账号在线")
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", unprobed), ("c", local)]).text, "2 个环境在线")
         XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", disconnected)]).text, "b \(disconnected.short)")
-        XCTAssertEqual(AccountStatusSpec.statusBarTitle([]).text, "0 个账号在线")
-        try assertSheetMatrix("status-surfaces", title: "账号状态 · 侧栏、工具栏与状态栏", rows: rows,
-                              headers: ["状态", "侧栏", "工具栏", "状态栏菜单", "状态栏标题（单账号）", "状态点", "光晕"]) {
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([]).text, "0 个环境在线")
+        try assertSheetMatrix("status-surfaces", title: "环境状态 · 侧栏、工具栏与状态栏", rows: rows,
+                              headers: ["状态", "侧栏", "工具栏", "状态栏菜单", "状态栏标题（单环境）", "状态点", "光晕"]) {
             [$0.id, $0.sidebar, $0.toolbar, $0.statusMenu, $0.statusTitle, $0.dot.rawValue, bit($0.halo)]
         }
     }
@@ -431,7 +431,7 @@ final class UXMatrixTests: XCTestCase {
         } + restoreRows.map { row in
             Row(id: row.id, spec: .derive(mode: .restore, nodePhase: .edit, restore: row.spec))
         }
-        try assertSheetMatrix("account-entry", title: "新建与恢复账号顶栏", rows: rows,
+        try assertSheetMatrix("account-entry", title: "新建与恢复环境顶栏", rows: rows,
                               headers: ["阶段", "标题", "右侧入口", "左侧返回"]) {
             [$0.id, $0.spec.title, $0.spec.restoreLink ?? "—", $0.spec.backLabel ?? "—"]
         }
@@ -470,10 +470,10 @@ final class UXMatrixTests: XCTestCase {
         let trailingRows: [RestoreRow] = [
             RestoreRow(id: "preview-duplicate", spec: preview,
                        nodeLine: RestoreFlow.ProbeState.passed(BackupUXFixture.probe).nodeLine(endpoint: inspected.endpointPreview),
-                       duplicateNote: NodeSheetSpec.duplicateNote("已有账号")),
+                       duplicateNote: NodeSheetSpec.duplicateNote("已有环境")),
             RestoreRow(id: "restoring", spec: .derive(phase: .restoring(inspected, .init(stage: .creatingAccount)))),
             RestoreRow(id: "failed-inspect", spec: .derive(phase: .failed("密码错误或备份文件已损坏", nil))),
-            RestoreRow(id: "failed-before-create", spec: .derive(phase: .failed("账号名称不能为空", inspected))),
+            RestoreRow(id: "failed-before-create", spec: .derive(phase: .failed("环境名称不能为空", inspected))),
             RestoreRow(id: "failed-after-create", spec: .derive(phase: .createdIncomplete(BackupUXFixture.id, "恢复未完成"))),
             RestoreRow(id: "done-pending", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true), pendingNode: true)),
             RestoreRow(id: "done-browser", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true))),
@@ -555,25 +555,25 @@ final class UXMatrixTests: XCTestCase {
             let secondaryAction: String?
         }
         let rows = [
-            Row(surface: "关机", title: DialogsModifier.confirmationTitle("关机", "示例账号"),
+            Row(surface: "关机", title: DialogsModifier.confirmationTitle("关机", "示例环境"),
                 message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.shutdown.rawValue, secondaryAction: nil),
-            Row(surface: "重启", title: DialogsModifier.confirmationTitle("重启", "示例账号"),
+            Row(surface: "重启", title: DialogsModifier.confirmationTitle("重启", "示例环境"),
                 message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.restart.rawValue, secondaryAction: nil),
-            Row(surface: "重置环境", title: DialogsModifier.confirmationTitle("重置", "示例账号"), message: DialogsModifier.resetMessage,
+            Row(surface: "重置环境", title: DialogsModifier.confirmationTitle("重置", "示例环境"), message: DialogsModifier.resetMessage,
                 action: "重置", secondaryAction: DialogsModifier.resetBackupAction),
-            Row(surface: "删除账号", title: DialogsModifier.confirmationTitle("删除", "示例账号"), message: DialogsModifier.deleteMessage,
+            Row(surface: "删除环境", title: DialogsModifier.confirmationTitle("删除", "示例环境"), message: DialogsModifier.deleteMessage,
                 action: "删除", secondaryAction: nil),
             // Issue #346: a damaged plugins.json is repaired only after its own confirmation.
-            Row(surface: "删除账号 · 扩展设置可修复", title: DialogsModifier.confirmationTitle("修复扩展设置并删除", "示例账号"),
+            Row(surface: "删除环境 · 扩展设置可修复", title: DialogsModifier.confirmationTitle("修复扩展设置并删除", "示例环境"),
                 message: DialogsModifier.repairPluginSettingsMessage, action: DialogsModifier.repairPluginSettingsAction,
                 secondaryAction: nil),
-            Row(surface: "删除账号 · 扩展设置无读取权限", title: DialogsModifier.recoveryTitle,
+            Row(surface: "删除环境 · 扩展设置无读取权限", title: DialogsModifier.recoveryTitle,
                 message: PluginSettingsFault.permissionDenied.deleteFailure, action: DialogsModifier.revealAction,
                 secondaryAction: "好"),
-            Row(surface: "删除账号 · 扩展设置损坏且无法确认归属", title: DialogsModifier.recoveryTitle,
+            Row(surface: "删除环境 · 扩展设置损坏且无法确认归属", title: DialogsModifier.recoveryTitle,
                 message: PluginSettingsFault.unprovable.deleteFailure, action: DialogsModifier.revealAction,
                 secondaryAction: "好"),
-            Row(surface: "导出备份", title: "导出账号备份", message: ExportBackupSheet.exportNote,
+            Row(surface: "导出备份", title: "导出环境备份", message: ExportBackupSheet.exportNote,
                 action: "导出…", secondaryAction: nil),
             Row(surface: "选择项目文件夹", title: nil, message: AppModel.folderChooserAccessMessage,
                 action: nil, secondaryAction: nil),
@@ -600,7 +600,7 @@ final class UXMatrixTests: XCTestCase {
         let cases: [(String, PowerControlSpec)] = [
             ("已关机", .init(vmState: .stopped)),
             ("待绑定代理", .init(vmState: .stopped, needsBinding: true)),
-            ("准备运行环境", .init(vmState: .stopped, preparing: true)),
+            ("准备系统组件", .init(vmState: .stopped, preparing: true)),
             ("启动中", .init(vmState: .starting)),
             ("运行中", .init(vmState: .running)),
             ("编辑扩展", .init(vmState: .running, editingPlugin: true)),
@@ -611,7 +611,7 @@ final class UXMatrixTests: XCTestCase {
             Row(condition: condition, title: PowerControlSpec.title(power.vmState), isOn: power.isOn,
                 value: power.accessibilityValue, toggleRefusal: power.toggleRefusal, restartRefusal: power.restartRefusal)
         }
-        try assertSheetMatrix("power-control", title: "账号电源", rows: rows,
+        try assertSheetMatrix("power-control", title: "环境电源", rows: rows,
                               headers: ["条件", "动作", "开关", "辅助功能值", "电源禁用原因", "重启禁用原因"]) { row in
             [row.condition, row.title, row.isOn ? "开" : "关", row.value, row.toggleRefusal ?? "—", row.restartRefusal ?? "—"]
         }
@@ -659,15 +659,15 @@ final class UXMatrixTests: XCTestCase {
             let actions = spec.items.map(\.action)
             let copy: [MoreMenuSpec.Entry] = row.cliInstalled ? [.item(.init(action: .copyCommand, title: "复制终端命令"))] : []
             let setDefault: [MoreMenuSpec.Entry] = row.cliInstalled && !row.isDefault
-                ? [.item(.init(action: .setDefault, title: "设为命令行默认账号"))] : []
+                ? [.item(.init(action: .setDefault, title: "设为命令行默认环境"))] : []
             XCTAssertEqual(Array(kinds.prefix(copy.count + setDefault.count)), copy + setDefault, row.id)
             XCTAssertEqual(actions, (copy.isEmpty ? [] : [.copyCommand]) + (setDefault.isEmpty ? [] : [.setDefault])
                             + [.rename, .restart, .exportBackup, .extensions, .preferences, .reset, .delete], row.id)
             XCTAssertEqual(kinds.map { entry -> String? in
                 if case .item(let item) = entry { return item.title }
                 return "—"
-            }, (copy.isEmpty ? [] : ["复制终端命令"]) + (setDefault.isEmpty ? [] : ["设为命令行默认账号"])
-                            + ["重命名…", "重启账号", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置账号…", "删除账号…"], row.id)
+            }, (copy.isEmpty ? [] : ["复制终端命令"]) + (setDefault.isEmpty ? [] : ["设为命令行默认环境"])
+                            + ["重命名…", "重启环境", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置环境…", "删除环境…"], row.id)
             for item in spec.items where [.extensions, .preferences].contains(item.action) {
                 XCTAssertTrue(item.isEnabled, "\(row.id): \(item.title) does not depend on the account")
             }
@@ -696,10 +696,10 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertTrue(pendingBinding.item(for: .rename)?.isEnabled == true)
         XCTAssertEqual(MoreMenuSpec.width, 248)
         XCTAssertEqual(MoreMenuSpec.join([[], [], []]), [])
-        let one = MoreMenuSpec.Item(action: .delete, title: "删除账号…")
+        let one = MoreMenuSpec.Item(action: .delete, title: "删除环境…")
         XCTAssertEqual(MoreMenuSpec.join([[], [one], [], [one], []]), [.item(one), .separator, .item(one)])
 
-        try assertSheetMatrix("more-menu", title: "账号菜单", rows: rows,
+        try assertSheetMatrix("more-menu", title: "环境菜单", rows: rows,
                               headers: ["状态", "顶部状态", "菜单项（[ ] 为禁用及原因，— 为分割线）"]) { row in
             let status = row.spec.entries.compactMap { if case .status(let s) = $0 { return s }; return nil }.first ?? "—"
             let items = row.spec.entries.compactMap { entry -> String? in
@@ -723,10 +723,10 @@ final class UXMatrixTests: XCTestCase {
             let enabled: Bool
         }
         var rows: [Row] = []
-        for surface in ["cchouse 菜单", "状态栏菜单", "账号「…」菜单"] {
+        for surface in ["cchouse 菜单", "状态栏菜单", "环境「…」菜单"] {
             // The account menu only exists with an account; the other two are reachable with none.
-            for accounts in surface == "账号「…」菜单" ? [1] : [0, 1] {
-                for sheetOpen in surface == "账号「…」菜单" ? [false] : [false, true] {
+            for accounts in surface == "环境「…」菜单" ? [1] : [0, 1] {
+                for sheetOpen in surface == "环境「…」菜单" ? [false] : [false, true] {
                     rows.append(Row(surface: surface, accounts: accounts, sheetOpen: sheetOpen, title: ExtensionsEntrySpec.title,
                                     enabled: ExtensionsEntrySpec.isEnabled(sheetOpen: sheetOpen)))
                 }
@@ -737,7 +737,7 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(row.enabled, !row.sheetOpen, row.surface)
         }
         try assertSheetMatrix("extensions-entry", title: "扩展 · 入口", rows: rows,
-                              headers: ["入口", "账号数", "其他弹窗打开", "菜单项", "可用"]) {
+                              headers: ["入口", "环境数", "其他弹窗打开", "菜单项", "可用"]) {
             [$0.surface, "\($0.accounts)", bit($0.sheetOpen), $0.title, bit($0.enabled)]
         }
     }
@@ -767,11 +767,11 @@ final class UXMatrixTests: XCTestCase {
         let installedCached = Installed(id: "hello-http-cached", name: "Hello HTTP Cached", version: "0.1.0",
                                         description: "本机已缓存", local: false)
         let cachedIndex = Index(id: "hello-http-cached", name: "Hello HTTP Cached", version: "0.1.0", description: "本机已缓存")
-        let accountAllowed = ExtensionsSheetSpec.AccountContext(name: "工作账号", access: .allowed,
+        let accountAllowed = ExtensionsSheetSpec.AccountContext(name: "工作环境", access: .allowed,
                                                                 installedPluginIDs: [official.id, delisted.id])
-        let accountUnreadable = ExtensionsSheetSpec.AccountContext(name: "工作账号", access: .unreadable,
+        let accountUnreadable = ExtensionsSheetSpec.AccountContext(name: "工作环境", access: .unreadable,
                                                                    installedPluginIDs: [])
-        let accountDisallowed = ExtensionsSheetSpec.AccountContext(name: "离线账号",
+        let accountDisallowed = ExtensionsSheetSpec.AccountContext(name: "离线环境",
                                                                    access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp),
                                                                    installedPluginIDs: [official.id])
         let cases: [(String, ExtensionsSheetSpec)] = [
@@ -855,22 +855,22 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.indexStateCorrupt), "扩展列表状态损坏")
         XCTAssertEqual(ExtensionsSheetSpec.failureReason(URLError(.notConnectedToInternet)), "无法连接")
         XCTAssertEqual(ExtensionsSheetSpec.removeTitle("Hello HTTP"), "移除「Hello HTTP」？")
-        XCTAssertEqual(ExtensionsSheetSpec.accountRemoveTitle(account: "工作账号", name: "Hello HTTP"), "从「工作账号」移除「Hello HTTP」？")
-        XCTAssertEqual(ExtensionsSheetSpec.accountRemoveMessage, "此账号将停止并移除该扩展，其他账号不受影响。")
-        XCTAssertEqual(ExtensionsSheetSpec.subtitle(accountName: "工作账号"), "安装到「工作账号」")
+        XCTAssertEqual(ExtensionsSheetSpec.accountRemoveTitle(account: "工作环境", name: "Hello HTTP"), "从「工作环境」移除「Hello HTTP」？")
+        XCTAssertEqual(ExtensionsSheetSpec.accountRemoveMessage, "此环境将停止并移除该扩展，其他环境不受影响。")
+        XCTAssertEqual(ExtensionsSheetSpec.subtitle(accountName: "工作环境"), "安装到「工作环境」")
         XCTAssertEqual(ExtensionsSheetSpec.updateTitle("Hello HTTP"), "更新「Hello HTTP」？")
         XCTAssertEqual(ExtensionsSheetSpec.updateMessage, "正在运行的扩展会短暂重启，数据与连接信息保留。")
         let accountMixed = try XCTUnwrap(byID["account-mixed"])
-        XCTAssertEqual(accountMixed.subtitle, "安装到「工作账号」")
+        XCTAssertEqual(accountMixed.subtitle, "安装到「工作环境」")
         XCTAssertEqual(accountMixed.rows.map(\.action), [.update, .install, .install, .updateRequired, .remove, .install])
         XCTAssertEqual(accountMixed.rows.map(\.badge), [nil, nil, nil, nil, "已下架", "本地"])
         let accountRemoving = try XCTUnwrap(byID["account-removing"])
         XCTAssertEqual(accountRemoving.rows.first?.action, .removing)
         let accountUnreadableSpec = try XCTUnwrap(byID["account-settings-unreadable"])
         XCTAssertEqual(accountUnreadableSpec.rows.map(\.action), [.unsupported, .unsupported])
-        XCTAssertTrue(accountUnreadableSpec.rows.allSatisfy { $0.detail == "此账号扩展设置无法读取" && $0.detailIsError })
+        XCTAssertTrue(accountUnreadableSpec.rows.allSatisfy { $0.detail == "此环境扩展设置无法读取" && $0.detailIsError })
         let accountDisallowedSpec = try XCTUnwrap(byID["account-disallowed"])
-        XCTAssertEqual(accountDisallowedSpec.subtitle, "安装到「离线账号」")
+        XCTAssertEqual(accountDisallowedSpec.subtitle, "安装到「离线环境」")
         XCTAssertEqual(accountDisallowedSpec.rows.map(\.action), [
             .removeDisabled(ExtensionsSheetSpec.networkRequiredHelp),
             .installDisabled(ExtensionsSheetSpec.networkRequiredHelp),
@@ -880,7 +880,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(accountDisallowedSpec.rows.first?.actionTitle, "移除")
         XCTAssertEqual(accountDisallowedSpec.rows.first?.actionHelp, ExtensionsSheetSpec.networkRequiredHelp)
         XCTAssertTrue(accountDisallowedSpec.rows.prefix(3).allSatisfy { $0.detail.contains("需要独立网络") && !$0.actionEnabled })
-        XCTAssertEqual(byID["account-library-unreadable"]?.subtitle, "安装到「工作账号」")
+        XCTAssertEqual(byID["account-library-unreadable"]?.subtitle, "安装到「工作环境」")
         XCTAssertEqual(byID["account-library-unreadable"]?.status, "无法读取已安装的扩展")
 
         try assertSheetMatrix("extensions-sheet", title: "扩展 · 弹窗列表", rows: rows,
@@ -1007,7 +1007,7 @@ final class UXMatrixTests: XCTestCase {
 
         typealias Checkbox = PluginRowSpec.HostCheckbox
         let hostCases: [(String, F, Checkbox?, [PluginRowSpec.MenuItem])] = [
-            ("host-switch-off", F(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true, otherActiveAccount: "工作账号"),
+            ("host-switch-off", F(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true, otherActiveAccount: "工作环境"),
              nil, []),
             ("host-use-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true),
              .init(isOn: false), []),
@@ -1023,10 +1023,10 @@ final class UXMatrixTests: XCTestCase {
                                       hostEligible: true, ownership: .verified, runtimeAvailability: .forwarding, hasRestoreRecord: true),
              .init(isOn: true, status: "已接入"), [.copyAddress, .copyToken]),
             ("host-active-elsewhere", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,
-                                        hostEligible: true, otherActiveAccount: "工作账号"),
-             .init(isOn: false, otherAccountLabel: "已接入「工作账号」"), [.copyAddress, .copyToken]),
+                                        hostEligible: true, otherActiveAccount: "工作环境"),
+             .init(isOn: false, otherAccountLabel: "已接入「工作环境」"), [.copyAddress, .copyToken]),
             ("host-gated", F(phase: .waitingVM, enabled: true, toggleAllowed: false,
-                             gateReason: AccountTxn.Kind.restart.status, hostEligible: true, otherActiveAccount: "工作账号"),
+                             gateReason: AccountTxn.Kind.restart.status, hostEligible: true, otherActiveAccount: "工作环境"),
              .init(isOn: false, disabledReason: AccountTxn.Kind.restart.status, status: "暂不可用"), []),
         ]
         for (id, facts, checkbox, menu) in hostCases {
@@ -1104,7 +1104,7 @@ final class UXMatrixTests: XCTestCase {
         store.pluginLibrary = library
         let id = AccountID("ext")!
         func runtime(_ mode: NetworkMode, _ proxy: AccountConfig.Proxy?, name: String = "ext") throws -> AccountRuntime {
-            let config = AccountConfig(id: AccountID(name)!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+            let config = AccountConfig(id: AccountID(name)!, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
                                        cpus: 2, memoryMiB: 2048, network: mode, proxy: proxy, machineIdB64: "AAAA")
             try store.save(config)
             return AccountRuntime(config: config, store: store)
@@ -1126,7 +1126,7 @@ final class UXMatrixTests: XCTestCase {
         try activation.use(other, endpoint: endpoint, lookup: { _ in endpoint })
         let verified = activation.snapshot { _ in endpoint }
         XCTAssertEqual(ExtensionsCard.facts(entry, rt: fixed, activation: verified,
-                                            activeAccountName: "另一账号").otherActiveAccount, "另一账号")
+                                            activeAccountName: "另一环境").otherActiveAccount, "另一环境")
         try FileManager.default.removeItem(at: XCTUnwrap(activation.watchedSettingsFile))
         let missing = activation.snapshot { _ in endpoint }
         XCTAssertNil(ExtensionsCard.facts(entry, rt: fixed, activation: missing).otherActiveAccount)
@@ -1180,19 +1180,19 @@ final class UXMatrixTests: XCTestCase {
             let spec: HostConnectConfirmationSpec
         }
         let address = "http://127.0.0.1:3425"
-        let row = Row(id: "connection", spec: .init(pluginName: "Hello HTTP", currentAddress: address, accountDisplayName: "工作账号"))
+        let row = Row(id: "connection", spec: .init(pluginName: "Hello HTTP", currentAddress: address, accountDisplayName: "工作环境"))
         XCTAssertEqual(row.spec.title, "本机 Claude Code 接入 Hello HTTP？")
-        XCTAssertEqual(row.spec.accountLabel, "账号 工作账号")
+        XCTAssertEqual(row.spec.accountLabel, "目标环境：工作环境")
         XCTAssertEqual(row.spec.currentConnectionLabel, "当前连接")
         XCTAssertEqual(row.spec.currentAddress, address)
         XCTAssertEqual(row.spec.cancelTitle, "取消")
         XCTAssertEqual(row.spec.confirmTitle, "备份并接入")
-        XCTAssertEqual(row.spec.message, "新会话将使用账号「工作账号」的 Hello HTTP。原设置会自动备份，断开后恢复。")
+        XCTAssertEqual(row.spec.message, "新会话将使用环境「工作环境」的 Hello HTTP。原设置会自动备份，断开后恢复。")
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: false) == ("已接入本机 Claude Code", 1.5))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: true) == ("已接入，原设置已备份", 3))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: "cc02", backedUp: true) == ("已从 cc02 切换接入", 1.5))
         try assertSheetMatrix("host-connect-confirmation", title: "本机 Claude Code 接入确认", rows: [row],
-                              headers: ["状态", "标题", "当前连接", "目标账号", "说明", "按钮"]) { row in
+                              headers: ["状态", "标题", "当前连接", "目标环境", "说明", "按钮"]) { row in
             let spec = row.spec
             return [row.id, spec.title, spec.currentAddress, spec.accountLabel, spec.message, spec.cancelTitle + "、" + spec.confirmTitle]
         }
@@ -1215,7 +1215,7 @@ final class UXMatrixTests: XCTestCase {
         try store.prepareDirectories()
         let id = AccountID("overview")!
         func config(_ mode: NetworkMode, _ proxy: AccountConfig.Proxy?) -> AccountConfig {
-            AccountConfig(id: id, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+            AccountConfig(id: id, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
                           cpus: 2, memoryMiB: 2048, network: mode, proxy: proxy, machineIdB64: "AAAA")
         }
         let bound = AccountConfig.Proxy(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
@@ -1246,7 +1246,7 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(row.action.primary, row.id.hasPrefix("pendingFixedNode"), row.id)
             // A pending fixed-network account cannot start or log in: every page points at 绑定网络 instead.
             let pending = row.id.hasPrefix("pendingFixedNode")
-            XCTAssertEqual(row.stoppedPage, pending ? "待绑定网络 · 绑定网络" : "账号已关机 · 启动", row.id)
+            XCTAssertEqual(row.stoppedPage, pending ? "待绑定网络 · 绑定网络" : "环境已关机 · 启动", row.id)
             XCTAssertEqual(row.claudeCard == ClaudeCardSpec.startAndLoginTitle, !(pending || row.mode == .offline), row.id)
             // 未联网 is said once, on the 网络 card.
             XCTAssertFalse(row.claudeCard.contains("未联网"), row.id)
@@ -1356,23 +1356,25 @@ final class UXMatrixTests: XCTestCase {
         }
         let paused = AccountPhase.pausedDisconnected.label
         let rows = [
+            Row(concept: "本地隔离容器", surface: "欢迎页 / 新建向导", text: OnboardingSpec.newAccountTitle),
+            Row(concept: "底座虚拟机镜像", surface: "桌面应用更新提示", text: DesktopAppUX.baseUpdating),
             Row(concept: "备份加密用的字串", surface: "导出备份", text: ExportSheetSpec.uploadingNote),
             Row(concept: "在线分享的加密备份", surface: "导出备份", text: ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).extraTitle ?? "—"),
-            Row(concept: "账号的出口设置", surface: "概览控件", text: OverviewSpec.Control.network.rawValue),
-            Row(concept: "账号网络断开", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
-            Row(concept: "账号网络断开", surface: "浏览器遮罩", text: paused),
-            Row(concept: "账号网络断开", surface: "工作区横幅", text: DisconnectBanner.title),
-            Row(concept: "账号关机", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
-            Row(concept: "账号关机", surface: "确认框", text: AppModel.ActiveTerminalAction.shutdown.rawValue),
-            Row(concept: "账号已关机", surface: "浏览器 / 终端 / 桌面工作区", text: StoppedPage.title),
-            Row(concept: "给账号绑定网络", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),
-            Row(concept: "给账号绑定网络", surface: "恢复完成页", text: RestoreSheetSpec.derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false), pendingNode: true).primaryTitle ?? "—"),
+            Row(concept: "环境的出口设置", surface: "概览控件", text: OverviewSpec.Control.network.rawValue),
+            Row(concept: "环境网络断开", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
+            Row(concept: "环境网络断开", surface: "浏览器遮罩", text: paused),
+            Row(concept: "环境网络断开", surface: "工作区横幅", text: DisconnectBanner.title),
+            Row(concept: "环境关机", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
+            Row(concept: "环境关机", surface: "确认框", text: AppModel.ActiveTerminalAction.shutdown.rawValue),
+            Row(concept: "环境已关机", surface: "浏览器 / 终端 / 桌面工作区", text: StoppedPage.title),
+            Row(concept: "给环境绑定网络", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),
+            Row(concept: "给环境绑定网络", surface: "恢复完成页", text: RestoreSheetSpec.derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false), pendingNode: true).primaryTitle ?? "—"),
             Row(concept: "通用错误", surface: "错误弹窗标题", text: DialogsModifier.errorTitle),
         ]
         XCTAssertEqual(paused, "已暂停联网")
         XCTAssertTrue(DisconnectBanner.title.hasSuffix(paused))
-        XCTAssertEqual(Set(rows.filter { $0.concept == "账号关机" }.map(\.text)), ["关机"])
-        XCTAssertEqual(Set(rows.filter { $0.concept == "给账号绑定网络" }.map(\.text)), ["绑定网络"])
+        XCTAssertEqual(Set(rows.filter { $0.concept == "环境关机" }.map(\.text)), ["关机"])
+        XCTAssertEqual(Set(rows.filter { $0.concept == "给环境绑定网络" }.map(\.text)), ["绑定网络"])
         try assertSheetMatrix("terminology", title: "术语一致性", rows: rows, headers: ["概念", "界面", "用语"]) {
             [$0.concept, $0.surface, $0.text]
         }
@@ -1392,7 +1394,7 @@ final class UXMatrixTests: XCTestCase {
                 XCTAssertNil(row.secondaryActionTitle)
                 XCTAssertNil(row.docsLinkTitle)
             case .welcome:
-                XCTAssertEqual(row.primaryActionTitle, "新建账号")
+                XCTAssertEqual(row.primaryActionTitle, "新建环境")
                 XCTAssertEqual(row.secondaryActionTitle, "从备份恢复…")
                 XCTAssertNil(row.docsLinkTitle)
             case .guideSheet:
@@ -1574,7 +1576,7 @@ final class UXMatrixTests: XCTestCase {
             row("apps-listed", DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: []), available),
             row("apps-delisted", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [cached]), available),
             row("apps-removing", removal(.active), available),
-            row("apps-resume-accounts", removal(.pendingAccounts(["工作账号"])), available),
+            row("apps-resume-accounts", removal(.pendingAccounts(["工作环境"])), available),
             row("apps-resume-uninstall", removal(.pendingUninstall), available),
             row("apps-removed-loading", DesktopExtensionsCatalog.spec(listing: .loading, library: []), available,
                 afterRemoval: true),
@@ -1585,7 +1587,7 @@ final class UXMatrixTests: XCTestCase {
                 notice: "应用列表已更新"),
             row("account-app-installed",
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
-                                              account: .init(state: .hasRecord(detail: "版本 1.0.0 · 已装入此账号", isError: false))),
+                                              account: .init(state: .hasRecord(detail: "版本 1.0.0 · 已装入此环境", isError: false))),
                 available),
             row("account-app-mismatch",
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
@@ -1630,7 +1632,7 @@ final class UXMatrixTests: XCTestCase {
         }
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
         XCTAssertEqual(byID["account-app-installed"]?.application.first?.action, .remove)
-        XCTAssertEqual(byID["account-app-installed"]?.application.first?.detail, "版本 1.0.0 · 已装入此账号")
+        XCTAssertEqual(byID["account-app-installed"]?.application.first?.detail, "版本 1.0.0 · 已装入此环境")
         XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.action, .remove)
         XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.detailIsError, true)
         XCTAssertEqual(byID["account-app-record-uncached"]?.application.first?.action, .install)
@@ -1686,7 +1688,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: true, active: true, canExit: true,
                                                  hasControl: true, stopUnverified: false), "请先退出桌面应用，再导出备份。")
         XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: true, active: true, canExit: false,
-                                                 hasControl: false, stopUnverified: true), "无法确认桌面应用已退出，请先将此账号关机再导出。")
+                                                 hasControl: false, stopUnverified: true), "无法确认桌面应用已退出，请先将此环境关机再导出。")
         XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: false, active: false, canExit: false,
                                                  hasControl: false, stopUnverified: false, diskMismatch: true),
                        DesktopAppUX.diskMismatchOnlineExportRefusal)
@@ -1753,7 +1755,7 @@ final class UXInvariantTests: XCTestCase {
     }
 
     func testNodeSheetCopyAcrossMatrix() throws {
-        let titles = ["new": "新建账号", "replace": "更换网络", "upgrade": "绑定独立网络",
+        let titles = ["new": "新建环境", "replace": "更换网络", "upgrade": "绑定独立网络",
                       "configure": "绑定独立网络", "pending-fixed-node": "绑定独立网络"]
         let lockWarning = "以后仅经此网络上网，无法改回本机网络。"
         let configureWarning = "以后仅经此网络上网，无法改回离线或本机网络。"
@@ -1773,7 +1775,7 @@ final class UXInvariantTests: XCTestCase {
             XCTAssertEqual(spec.modeDescription,
                            spec.showModePicker ? NodeSheetSpec.modeDescription(for: row.netMode) : nil, id)
             XCTAssertEqual(spec.secondaryTitle, ["checking": "取消", "passed": "返回"][row.phase], id)
-            XCTAssertEqual(spec.duplicateNote, row.duplicateIP ? "与「已有账号」IP 相同" : nil, id)
+            XCTAssertEqual(spec.duplicateNote, row.duplicateIP ? "与「已有环境」IP 相同" : nil, id)
             if row.phase == "ready" {
                 let copy = try encodedSpec(spec)
                 XCTAssertNil(copy["readyBody"], id)

@@ -68,14 +68,14 @@ final class VMFactoryMediaTests: XCTestCase {
     func testMissingDiskReportsAccountAndFilename() throws {
         try withConfiguration { inputs in
             _ = try VZEFIVariableStore(creatingVariableStoreAt: inputs.paths.efi(inputs.config.id))
-            assertMediaError(inputs, "账号 fixture 的系统盘 disk.raw 缺失或不是普通文件，请恢复该文件或删除账号")
+            assertMediaError(inputs, "环境 fixture 的系统盘 disk.raw 缺失或不是普通文件，请恢复该文件或删除环境")
         }
     }
 
     func testMissingEFIReportsAccountAndFilename() throws {
         try withConfiguration { inputs in
             try Data(count: 4096).write(to: inputs.paths.disk(inputs.config.id))
-            assertMediaError(inputs, "账号 fixture 的 EFI 文件 efi.nvram 缺失或不是普通文件，请恢复该文件或删除账号")
+            assertMediaError(inputs, "环境 fixture 的 EFI 文件 efi.nvram 缺失或不是普通文件，请恢复该文件或删除环境")
         }
     }
 
@@ -84,7 +84,7 @@ final class VMFactoryMediaTests: XCTestCase {
             let id = inputs.config.id
             try FileManager.default.createDirectory(at: inputs.paths.disk(id), withIntermediateDirectories: false)
             _ = try VZEFIVariableStore(creatingVariableStoreAt: inputs.paths.efi(id))
-            assertMediaError(inputs, "账号 fixture 的系统盘 disk.raw 缺失或不是普通文件，请恢复该文件或删除账号")
+            assertMediaError(inputs, "环境 fixture 的系统盘 disk.raw 缺失或不是普通文件，请恢复该文件或删除环境")
         }
     }
 
@@ -95,7 +95,7 @@ final class VMFactoryMediaTests: XCTestCase {
             let efi = inputs.paths.root.appendingPathComponent("other.nvram")
             _ = try VZEFIVariableStore(creatingVariableStoreAt: efi)
             try FileManager.default.createSymbolicLink(at: inputs.paths.efi(id), withDestinationURL: efi)
-            assertMediaError(inputs, "账号 fixture 的 EFI 文件 efi.nvram 缺失或不是普通文件，请恢复该文件或删除账号")
+            assertMediaError(inputs, "环境 fixture 的 EFI 文件 efi.nvram 缺失或不是普通文件，请恢复该文件或删除环境")
         }
     }
 

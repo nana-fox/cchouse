@@ -65,17 +65,17 @@ final class DesktopSpaceFailureTests: XCTestCase {
         let bytesSpec = DesktopAppRowSpec.derive(.init(failure: .space(.accountBytes(requiredBytes: 2_100_000_000))))
         XCTAssertTrue(bytesSpec.red)
         XCTAssertEqual(bytesSpec.open, .disabled)
-        XCTAssertEqual(bytesSpec.text, "账号内空间不足（需 2.1 GB）")
+        XCTAssertEqual(bytesSpec.text, "环境内空间不足（需 2.1 GB）")
         let bytesNote = try XCTUnwrap(bytesSpec.note)
-        XCTAssertTrue(bytesNote.contains("此账号"))
+        XCTAssertTrue(bytesNote.contains("此环境"))
         XCTAssertTrue(bytesNote.contains("终端"))
 
         let inodesSpec = DesktopAppRowSpec.derive(.init(failure: .space(.accountInodes(requiredInodes: 5_120))))
         XCTAssertTrue(inodesSpec.red)
         XCTAssertEqual(inodesSpec.open, .disabled)
-        XCTAssertEqual(inodesSpec.text, "账号内可用文件数不足（需 5120 个）")
+        XCTAssertEqual(inodesSpec.text, "环境内可用文件数不足（需 5120 个）")
         let inodesNote = try XCTUnwrap(inodesSpec.note)
-        XCTAssertTrue(inodesNote.contains("此账号"))
+        XCTAssertTrue(inodesNote.contains("此环境"))
         XCTAssertTrue(inodesNote.contains("小文件"))
 
         let bothSpec = DesktopAppRowSpec.derive(.init(
@@ -86,19 +86,19 @@ final class DesktopSpaceFailureTests: XCTestCase {
         XCTAssertTrue(bothSpec.red)
         XCTAssertEqual(bothSpec.open, .current)
         XCTAssertEqual(bothSpec.exit, .available)
-        XCTAssertEqual(bothSpec.text, "账号内空间不足（需 3.2 GB，8192 个可用文件数）")
+        XCTAssertEqual(bothSpec.text, "环境内空间不足（需 3.2 GB，8192 个可用文件数）")
         XCTAssertNotNil(bothSpec.note)
 
         let actionBytes = DesktopAppUX.actionError(
             DesktopSpaceFailure.accountSpace(requiredBytes: 2_100_000_000, requiredInodes: 5_120, shortfall: .bytes)
         )
-        XCTAssertTrue(actionBytes.contains("账号内空间不足"))
+        XCTAssertTrue(actionBytes.contains("环境内空间不足"))
         XCTAssertTrue(actionBytes.contains("2.1 GB"))
 
         let actionInodes = DesktopAppUX.actionError(
             DesktopSpaceFailure.accountSpace(requiredBytes: 2_100_000_000, requiredInodes: 5_120, shortfall: .inodes)
         )
-        XCTAssertTrue(actionInodes.contains("账号内可用文件数不足"))
+        XCTAssertTrue(actionInodes.contains("环境内可用文件数不足"))
         XCTAssertTrue(actionInodes.contains("5120"))
     }
 
@@ -135,7 +135,7 @@ final class DesktopSpaceFailureTests: XCTestCase {
         XCTAssertTrue(accountCheck.red)
         XCTAssertEqual(accountCheck.open, .current)
         XCTAssertEqual(accountCheck.text, "空间检测失败")
-        XCTAssertTrue(try XCTUnwrap(accountCheck.note).contains("账号"))
+        XCTAssertTrue(try XCTUnwrap(accountCheck.note).contains("环境"))
 
         // 4. Guest check failure on unexpected exit code, thrown error, and CancellationError propagation.
         let harness = try InstallHarness()
@@ -260,8 +260,8 @@ final class DesktopSpaceFailureTests: XCTestCase {
 
     func testAccountSpaceRecoveryViaAutoRecheckAllowsRetryWithoutRestart() async throws {
         for (exitCode, expectedShortfall, expectedPrefix) in [
-            (Int32(10), DesktopSpaceFailure.AccountShortfall.bytes, "账号内空间不足"),
-            (Int32(11), DesktopSpaceFailure.AccountShortfall.inodes, "账号内可用文件数不足")
+            (Int32(10), DesktopSpaceFailure.AccountShortfall.bytes, "环境内空间不足"),
+            (Int32(11), DesktopSpaceFailure.AccountShortfall.inodes, "环境内可用文件数不足")
         ] {
             let harness = try await InstallHarness.ready()
             defer { harness.close() }
@@ -283,7 +283,7 @@ final class DesktopSpaceFailureTests: XCTestCase {
             let blockedRow = try XCTUnwrap(harness.model.desktopRow(for: harness.rt))
             XCTAssertEqual(blockedRow.spec.open, .disabled)
             XCTAssertTrue(blockedRow.spec.text.hasPrefix(expectedPrefix), blockedRow.spec.text)
-            XCTAssertTrue(try XCTUnwrap(blockedRow.spec.note).contains("此账号"))
+            XCTAssertTrue(try XCTUnwrap(blockedRow.spec.note).contains("此环境"))
 
             let recheck = Task { @MainActor in
                 await harness.model.recheckDesktopCapacity(harness.rt, warning: warning, retryDelay: .milliseconds(20))

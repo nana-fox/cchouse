@@ -78,7 +78,7 @@ func connect(code: Int32 = 1) -> ControlConnection {
 func cachedVersion() -> Never {
     let paths = CCHPaths.resolve(environment: environment)
     guard let version = ClaudeCacheVerification.verifiedCurrent(in: paths) else {
-        fail("没有已校验的 Claude Code 版本缓存。请在 cchouse 中准备运行环境或启动目标账号。", code: 125)
+        fail("没有已校验的 Claude Code 版本缓存。请在 cchouse 中准备系统组件或启动目标环境。", code: 125)
     }
     guard CLIOutput.write(Data("\(version) (Claude Code)\n".utf8), to: STDOUT_FILENO) else {
         fail("无法写出 Claude Code 版本", code: 125)
@@ -115,7 +115,7 @@ func runAttach(_ account: AccountID) -> Never {
             guard response.mode == (session.tty ? "pty" : "pipe"), let caps = response.caps,
                   required.isSubset(of: Set(caps)), let reap = response.cgroupReap,
                   !required.contains(AttachV2.requireCgroupReap) || reap else {
-                fail("cchouse 返回了不兼容的会话确认，请升级 cchouse 并重启账号。", code: 125)
+                fail("cchouse 返回了不兼容的会话确认，请升级 cchouse 并重启环境。", code: 125)
             }
             if let notice = response.notice, !notice.isEmpty, session.tty, isatty(STDERR_FILENO) == 1 {
                 CLIOutput.diagnostic(notice)
@@ -137,7 +137,7 @@ func runAttach(_ account: AccountID) -> Never {
             cachedVersion()
         } catch ClientError.server(let message, let code) {
             if code == "unsupported" || (code == "bad_request" && message == "unknown cmd attach_v2") {
-                fail("当前 cchouse 或账号环境不支持所需会话协议，请升级 cchouse 并重启账号。", code: 125)
+                fail("当前 cchouse 或环境不支持所需会话协议，请升级 cchouse 并重启环境。", code: 125)
             }
             fail(message, code: code == "folder_unshared" ? 3 : 125)
         } catch {
@@ -161,7 +161,7 @@ case .claude:
                 accounts = try connectIfRunning().request(.list, timeout: 1.5).accounts
             }
             guard let account = accounts.first(where: { $0.id == id.rawValue }) else {
-                if invocation.accountOverride != nil { fail("CCH_ACCOUNT 指定的账号不存在。", code: 125) }
+                if invocation.accountOverride != nil { fail("CCH_ACCOUNT 指定的环境不存在。", code: 125) }
                 cachedVersion()
             }
             if account.state == .stopped { cachedVersion() }

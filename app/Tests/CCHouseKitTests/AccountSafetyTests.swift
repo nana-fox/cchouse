@@ -446,7 +446,7 @@ final class AccountSafetyTests: XCTestCase {
 
         let model = try AppModel(paths: paths, secrets: files)
         defer { model.shutdownControl() }
-        let refusal = "账号目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
+        let refusal = "环境目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
         XCTAssertEqual(model.runtimes.map(\.id), [healthy])
         XCTAssertEqual(model.store.state(of: healthy), .idle)
         if case .recoveryError(let message)? = model.dialog {
@@ -688,7 +688,7 @@ final class AccountSafetyTests: XCTestCase {
             XCTAssertEqual(joined.code, "start_failed")
             XCTAssertEqual(joined.error, failure)
         }
-        XCTAssertEqual(failure, "此账号无法自动更新，已保留原环境。请重新启动账号。")
+        XCTAssertEqual(failure, "此环境无法自动更新，已保留原状。请重新启动环境。")
         XCTAssertEqual(rt.externalSessions, 0)
         XCTAssertFalse(store.transactionPending(id))
     }
@@ -778,7 +778,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertFalse(reply.ok)
         XCTAssertEqual(reply.code, "start_failed")
         let message = try XCTUnwrap(reply.error)
-        XCTAssertEqual(message, "账号未响应，请重启后再试。")
+        XCTAssertEqual(message, "环境未响应，请重启后再试。")
         XCTAssertEqual(completions, [false])
         XCTAssertEqual(runtime.vmState, .running)
         XCTAssertNil(runtime.bootText)
@@ -833,7 +833,7 @@ final class AccountSafetyTests: XCTestCase {
         try XCTUnwrap(deadline)()
         XCTAssertNil(model.toast, "The persistent workspace banner carries the startup error")
         XCTAssertNil(model.dialog, "The committed binding must not produce a binding-failed dialog")
-        XCTAssertTrue(runtime.guestStartupError?.hasPrefix("已绑定网络，账号未响应") == true)
+        XCTAssertTrue(runtime.guestStartupError?.hasPrefix("已绑定网络，环境未响应") == true)
         XCTAssertEqual(runtime.vmState, .running)
         XCTAssertEqual(runtime.phase, .pausedDisconnected)
         XCTAssertNil(runtime.operation)
@@ -1010,7 +1010,7 @@ final class AccountSafetyTests: XCTestCase {
                 let response = try await Self.control(request, socket: socket)
                 XCTAssertFalse(response.ok)
                 XCTAssertEqual(response.code, "busy", "\(phase): \(request.cmd)")
-                XCTAssertEqual(response.error, "正在重置账号…", "\(phase): \(request.cmd)")
+                XCTAssertEqual(response.error, "正在重置环境…", "\(phase): \(request.cmd)")
             }
             XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configAtPhase)
             XCTAssertEqual(rt.vmState, .stopped)

@@ -232,14 +232,14 @@ final class AppUpdateTests: XCTestCase {
         let decision = AppUpdateRelaunchGate.evaluate(AppUpdateActivitySnapshot(runningAccountCount: 3))
         XCTAssertEqual(decision, .confirmShutdown(runningCount: 3))
         XCTAssertEqual(AppUpdateRelaunchGate.shutdownConfirmationMessage(runningCount: 3),
-                       "将安全关闭 3 个账号环境后更新，请先保存工作。")
+                       "将安全关闭 3 个环境后更新，请先保存工作。")
     }
 
     func testRelaunchGateDefersEveryActiveTaskEvenWhenAccountsAreRunning() {
         let cases: [(String, AppUpdateActivitySnapshot, String)] = [
             ("accountOperation", .init(accountOperation: "导出备份", runningAccountCount: 2), "导出备份"),
-            ("accountUpgrading", .init(accountUpgrading: true, runningAccountCount: 1), "升级账号环境"),
-            ("baseSetupWorking", .init(baseSetupWorking: true, runningAccountCount: 0), "准备运行环境"),
+            ("accountUpgrading", .init(accountUpgrading: true, runningAccountCount: 1), "升级环境"),
+            ("baseSetupWorking", .init(baseSetupWorking: true, runningAccountCount: 0), "准备系统组件"),
             ("claudeCacheWorking", .init(claudeCacheWorking: true, runningAccountCount: 0), "下载 Claude Code"),
             ("backupUpload", .init(backupTransferActivity: "上传备份链接", runningAccountCount: 1), "上传备份链接"),
             ("backupDownload", .init(backupTransferActivity: "下载备份链接", runningAccountCount: 0), "下载备份链接"),
@@ -614,7 +614,7 @@ final class AppUpdateTests: XCTestCase {
         )
 
         XCTAssertTrue(coordinator.shouldPostponeRelaunch(version: "0.1.32") { installed += 1 })
-        XCTAssertEqual(coordinator.state, .waitingForIdle(version: "0.1.32", reason: "准备运行环境"))
+        XCTAssertEqual(coordinator.state, .waitingForIdle(version: "0.1.32", reason: "准备系统组件"))
 
         // Active work ends while App is in the background: must NOT steal focus with an alert.
         snapshot.baseSetupWorking = false
@@ -720,7 +720,7 @@ final class AppUpdateTests: XCTestCase {
                 beginSheet: { alert, host, done in
                     sheetCalls += 1
                     XCTAssertTrue(host === window)
-                    XCTAssertEqual(alert.informativeText, "将安全关闭 2 个账号环境后更新，请先保存工作。")
+                    XCTAssertEqual(alert.informativeText, "将安全关闭 2 个环境后更新，请先保存工作。")
                     done(response)
                 },
                 runModal: { _ in

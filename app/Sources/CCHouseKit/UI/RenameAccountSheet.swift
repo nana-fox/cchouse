@@ -21,12 +21,12 @@ struct RenameAccountSheet: View {
             secondary: .init(title: "取消", cancels: true, perform: close),
             primary: .init(title: "保存", disabled: !canSave, perform: submit)
         )
-        CCSheet("重命名账号", closeBindsEscape: !footer.bindsEscape, onClose: close) {
-            CCFormField("账号名称") {
-                CCTextField(text: $name, placeholder: "账号名称", error: displayedError, selectAllOnAppear: true)
+        CCSheet("重命名环境", closeBindsEscape: !footer.bindsEscape, onClose: close) {
+            CCFormField("环境名称") {
+                CCTextField(text: $name, placeholder: "环境名称", error: displayedError, selectAllOnAppear: true)
                     .onSubmit { submit() }
             }
-            Text("仅修改显示名称，终端命令与账号数据保持不变。")
+            Text("仅修改显示名称，终端命令与环境数据保持不变。")
                 .font(.cc(.footnote))
                 .foregroundStyle(Palette.ink3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -66,7 +66,7 @@ struct RenameAccountSheet: View {
     private func submit() {
         guard canSave else { return }
         guard rt.config.displayName == originalName else {
-            saveError = "账号名称已变化，请关闭后重试"
+            saveError = "环境名称已变化，请关闭后重试"
             return
         }
         do {
@@ -83,11 +83,11 @@ struct RenameAccountSheet: View {
         case .emptyDisplayName, .displayNameTooLong, .duplicateDisplayName, .quitting:
             return String(describing: error)
         case .staleConfig:
-            return "账号配置已变化，请关闭后重试"
+            return "环境配置已变化，请关闭后重试"
         case .notFound:
-            return "账号已不存在"
+            return "环境已不存在"
         case .transactionPending, .resetPending, .bindingPending, .legacyOperationPending:
-            return "账号正在执行其他操作，暂无法重命名"
+            return "环境正在执行其他操作，暂无法重命名"
         default:
             if error is DataLayout.Refusal { return "数据目录不可用，已保留原名称" }
             if let runtimeError = error as? RuntimeError { return runtimeError.description }
