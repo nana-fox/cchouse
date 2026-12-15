@@ -10,9 +10,9 @@ public enum SamePathPolicy {
         public var description: String {
             switch self {
             case .unsupportedPath(let path):
-                return "无法启用 Mac 同路径映射：「\(path)」不支持同路径挂载（仅支持个人目录下的子文件夹或 /Volumes 外置卷目录）。"
+                return "无法启用「保持相同路径」：「\(path)」不支持同路径挂载（仅支持个人目录下的子文件夹或 /Volumes 外置卷目录）。"
             case .overlappingFolders(let parent, let child):
-                return "无法启用 Mac 同路径映射：「\(child)」与已共享的「\(parent)」重叠。请只保留父目录，或拆分为互不重叠的兄弟目录。"
+                return "无法启用「保持相同路径」：「\(child)」与已共享的「\(parent)」重叠。请只保留父目录，或拆分为互不重叠的兄弟目录。"
             }
         }
     }

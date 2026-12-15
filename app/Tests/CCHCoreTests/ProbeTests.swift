@@ -182,7 +182,8 @@ final class NetHelperFailureTests: XCTestCase {
             XCTAssertEqual(x.kind, kind, code)
             XCTAssertEqual(x.code, code)
             XCTAssertEqual(x.message, "中文说明")
-            XCTAssertTrue(x.description.contains(code))
+            XCTAssertFalse(x.description.contains(code), "user-facing description must not expose snake_case code \(code)")
+            XCTAssertTrue(x.description.contains("中文说明"))
         }
         XCTAssertEqual(f(#"{"code":"proxy_auth_failed","message":"x"}"#).kind, .proxyAuth)
     }
@@ -234,10 +235,11 @@ final class NodeCheckReportTests: XCTestCase {
     }
 
     func testMessageIsCompleteAndMultiline() {
-        let e = ProxyProbe.ProbeError.nethelper(NetHelperFailure(stderr: Data(#"{"error_code":"tls_handshake_failed","message":"TLS/REALITY 握手失败，请检查节点的 SNI、证书或 REALITY 参数。"}"#.utf8)))
+        let e = ProxyProbe.ProbeError.nethelper(NetHelperFailure(stderr: Data(#"{"error_code":"tls_handshake_failed","message":"TLS/REALITY 握手失败，请检查网络地址的 SNI、证书或 REALITY 参数。"}"#.utf8)))
         let m = NodeCheckReport.message(for: e, at: .connectivity, xrayDiagnostics: ["REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）"])
         XCTAssertTrue(m.hasPrefix("「连接网络」未通过："))
-        XCTAssertTrue(m.contains("tls_handshake_failed"))
+        XCTAssertFalse(m.contains("tls_handshake_failed"))
+        XCTAssertTrue(m.contains("TLS/REALITY 握手失败"))
         XCTAssertTrue(m.contains("\n详细原因：REALITY"))
     }
 

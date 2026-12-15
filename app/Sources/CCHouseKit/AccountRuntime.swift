@@ -1227,7 +1227,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     self?.waitingForStartToStop = false
                     self?.finishStopping(machine)
                 case .startFailed:
-                    if case .failure(let e) = r { self?.teardown(error: e.localizedDescription) }
+                    if case .failure(let e) = r { self?.teardown(error: UserErrorFormatter.message(e)) }
                 case .stopDetached:
                     if machine.canStop { machine.stop { _ in } }
                 case .discard:
@@ -1235,7 +1235,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 }
             }
         } catch {
-            teardown(error: "\(error)")
+            teardown(error: UserErrorFormatter.message(error))
             completion?(.failure(error))
         }
     }
@@ -1683,7 +1683,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         case .recovering: return "正在恢复账号环境"
         case .blocked(.bind): return "网络绑定尚未恢复，请重启 cchouse"
         case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"
-        case .blocked: return "账号有未完成的事务，暂不可用"
+        case .blocked: return "账号有未完成的操作，暂不可用"
         }
     }
 
@@ -1698,7 +1698,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         let which = ObjectIdentifier(virtualMachine)
-        let message = "账号环境异常停止：\(error.localizedDescription)"
+        let message = UserErrorFormatter.prefixed("账号环境异常停止", error)
         Task { @MainActor [self] in
             guard isCurrent(which) else { return }
             teardown(error: message)
@@ -1944,7 +1944,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
-    static let gatewayFlushFailure = "网关未能向客机送达连接重置，已暂停联网。请关机后重新启动账号环境。"
+    static let gatewayFlushFailure = "网络连接未能及时重置，已暂停联网。请关机后重新启动账号。"
 
     private func startReconnectStabilityCheck() {
         guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
@@ -2137,8 +2137,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                 }
                                 guard self.netGeneration == gen else { return }
                                 self.networkLog.record(.connectSetProxyFailed)
-                                self.lastError = "\(error)"
-                                self.scheduleReconnect(reason: "\(error)")
+                                let formatted = UserErrorFormatter.message(error)
+                                self.lastError = formatted
+                                self.scheduleReconnect(reason: formatted)
                             }
                         }
                     }
@@ -2532,6 +2533,24 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
     #endif
 
+    static func claudeStatusErrorMessage(attempt: Int, error: Error) -> String? {
+        if attempt >= 8 {
+            return "暂时无法读取登录状态，请切换页面重试或重启账号"
+        }
+        if attempt >= 4 {
+            let reason = UserErrorFormatter.summary(error)
+            return "暂时无法读取登录状态（\(reason)），稍后自动重试"
+        }
+        return nil
+    }
+
+    /// Manually resets retry exhaustion and re-probes Claude login status.
+    func retryClaudeStatus() {
+        claudeRetry = 0
+        claudeStatusError = nil
+        refreshClaudeStatus()
+    }
+
     /// Reads login + quota; retries quickly while booting so the overview never sits on
     /// 「正在读取登录状态…」 for minutes, and surfaces a clear message if guestd can't answer.
     func refreshClaudeStatus() {
@@ -2548,7 +2567,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 self.claudeRetry = 0
             case .failure(let e):
                 self.claudeRetry += 1
-                if self.claudeRetry >= 4 { self.claudeStatusError = "暂时无法读取登录状态（\(e)），稍后自动重试" }
+                if let msg = Self.claudeStatusErrorMessage(attempt: self.claudeRetry, error: e) {
+                    self.claudeStatusError = msg
+                }
                 if self.claudeRetry < 8 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                         guard let self, self.vmState == .running, self.claude == nil else { return }
@@ -2589,7 +2610,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func samePathError(for name: String) -> String? {
         guard config.samePath, vmState == .running else { return nil }
-        if let peer = shareFence.peer, !peer.supportsSamePath { return "账号环境不支持 Mac 同路径映射" }
+        if let peer = shareFence.peer, !peer.supportsSamePath { return "当前账号环境不支持「保持相同路径」" }
         return shareFence.committed?.samePathErrors[name]
     }
 

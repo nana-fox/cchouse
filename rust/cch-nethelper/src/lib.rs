@@ -21,27 +21,29 @@ pub use xray_diagnostic::classify_xray;
 pub enum Error {
     #[error("{0}")]
     Config(&'static str),
-    #[error("could not generate account credentials")]
+    #[error("无法生成本地连接凭据，请稍后重试。")]
     Entropy,
     #[error("出口查询服务未返回有效结果，请稍后再试。")]
     Probe,
-    #[error("无法经代理连接远端，请检查节点地址、端口、前置节点和宿主路由。")]
+    #[error("无法经此网络连接远端，请检查网络地址、端口、中转网络和这台 Mac 的网络设置。")]
     UpstreamConnect,
-    #[error("无法确定首跳的物理出口，请检查宿主路由或 Clash TUN 设置。")]
+    #[error("无法确定这台 Mac 的网络出口，请检查本机网络路由或 Clash TUN 等虚拟网卡设置。")]
     FirstHopBinding,
-    #[error("HTTPS DNS 查询未返回可用的公网 IPv4 地址，请检查域名或手动填写拨号 IP。")]
+    #[error("无法解析网络地址对应的公网 IPv4，请检查域名是否正确或稍后重试。")]
     DialIpResolution,
-    #[error("TLS/REALITY 握手失败，请检查节点的 SNI、证书或 REALITY 参数。")]
+    #[error("TLS/REALITY 握手失败，请检查网络地址的 SNI、证书或 REALITY 参数。")]
     TlsHandshake,
-    #[error("代理拒绝认证，请检查节点的认证信息。")]
+    #[error("网络拒绝认证，请检查用户名、密码或 UUID。")]
     ProxyAuth,
     #[error(
-        "经节点的客机 TCP DNS（TCP 53 / 443）检查失败，请确认节点允许访问解析器并能返回有效 DNS 应答。"
+        "经此网络的 TCP 网址解析（TCP 53 / 443）检查失败，请确认网络允许访问解析器并能返回有效结果。"
     )]
     DnsProbe,
-    #[error("出口或 DNS 返回了保留地址 {0}，请检查本机代理的 Fake-IP、DNS 劫持或内网解析设置。")]
+    #[error(
+        "出口或网址解析返回了保留地址 {0}，请检查这台 Mac 上代理软件的 Fake-IP、DNS 劫持或内网解析设置。"
+    )]
     DnsHijackFakeIp(std::net::IpAddr),
-    #[error("helper I/O failed")]
+    #[error("网络检测组件读写失败，请重试。")]
     Io,
 }
 
@@ -64,3 +66,48 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn user_facing_errors_use_unified_chinese_terminology() {
+        let samples = [
+            Error::Entropy,
+            Error::Probe,
+            Error::UpstreamConnect,
+            Error::FirstHopBinding,
+            Error::DialIpResolution,
+            Error::TlsHandshake,
+            Error::ProxyAuth,
+            Error::DnsProbe,
+            Error::DnsHijackFakeIp(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))),
+            Error::Io,
+        ];
+        let forbidden = [
+            "宿主",
+            "客机",
+            "拨号 IP",
+            "前置节点",
+            "could not generate",
+            "helper I/O",
+        ];
+        for err in &samples {
+            let msg = err.to_string();
+            assert!(
+                msg.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "expected Chinese message for {:?}: {msg}",
+                err.code()
+            );
+            for term in forbidden {
+                assert!(
+                    !msg.contains(term),
+                    "forbidden term '{term}' in {:?}: {msg}",
+                    err.code()
+                );
+            }
+        }
+    }
+}

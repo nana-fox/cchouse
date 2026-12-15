@@ -85,10 +85,15 @@ final class XraySupervisor: @unchecked Sendable {
         case missingBinary, noPort, startTimeout, exited(Int32)
         var description: String {
             switch self {
-            case .missingBinary: return "未找到内置 xray（请用 app/scripts/build-app.sh 构建完整的 cchouse.app）"
-            case .noPort: return "无法分配本地端口"
-            case .startTimeout: return "xray 启动超时"
-            case .exited(let c): return "xray 退出（\(c)）"
+            case .missingBinary:
+                #if DEBUG
+                return "未找到内置 xray（请用 app/scripts/build-app.sh 构建完整的 cchouse.app）"
+                #else
+                return "应用内置网络组件缺失，请重新安装 cchouse。"
+                #endif
+            case .noPort: return "无法分配本地通信端口，请重试"
+            case .startTimeout: return "网络组件启动超时，请重试"
+            case .exited(let c): return "网络组件异常退出（错误码 \(c)），请重试"
             }
         }
     }

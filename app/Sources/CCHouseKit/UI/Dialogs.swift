@@ -16,7 +16,7 @@ enum AccountErrorPresentation {
         case .missingNode:
             return "请为独立网络账号填写网络地址。"
         default:
-            return String(describing: error)
+            return UserErrorFormatter.message(error)
         }
     }
 }
@@ -85,7 +85,7 @@ struct DialogsModifier: ViewModifier {
     static let resetBackupAction = "先导出备份…"
     static let deleteMessage = "此账号及其中的文件将永久删除，不可恢复。Mac 上已授权的项目文件夹会保留。" + DesktopAppUX.backupExclusions
     static let repairPluginSettingsAction = "修复并删除"
-    static let repairPluginSettingsMessage = "此账号的扩展设置文件（plugins.json）已损坏，经核对属于此账号。"
+    static let repairPluginSettingsMessage = "此账号的扩展设置已损坏，经核对属于此账号。"
         + "修复会停用此账号的全部扩展，随后删除此账号及其中的文件。只清理此账号的扩展凭据，其他账号不受影响。"
     /// Generic error alert: the message names the operation (e.g. 「重启失败：…」).
     static let errorTitle = "操作失败"

@@ -149,13 +149,13 @@ public struct BackupManifest: Codable, Equatable, Sendable {
             throw BackupContainer.Error.invalidManifest("账号 CPU 或内存配置无效")
         }
         if account.fixedNodeLocked && account.network != .fixedNode {
-            throw BackupContainer.Error.invalidManifest("独立代理锁定与网络模式冲突")
+            throw BackupContainer.Error.invalidManifest("独立网络锁定与网络模式冲突")
         }
         if contents.hasProxySecret && account.network != .fixedNode {
-            throw BackupContainer.Error.invalidManifest("只有使用独立代理的账号才能携带代理凭据")
+            throw BackupContainer.Error.invalidManifest("只有使用独立网络的账号才能携带网络凭据")
         }
         guard contents.hasProxySecret == hasSecretEntry else {
-            throw BackupContainer.Error.invalidManifest("代理凭据声明与归档内容不一致")
+            throw BackupContainer.Error.invalidManifest("网络凭据声明与归档内容不一致")
         }
         guard contents.hasClaudeState == hasClaudeEntry else {
             throw BackupContainer.Error.invalidManifest("Claude 登录态声明与归档内容不一致")
@@ -1195,7 +1195,7 @@ public enum BackupContainer {
                 do {
                     secret = try BackupContainer.jsonDecoder().decode(ProxySecret.self, from: secretData)
                 } catch {
-                    throw Error.invalidManifest("无法解析代理凭据")
+                    throw Error.invalidManifest("无法解析网络凭据")
                 }
             } else {
                 secret = nil

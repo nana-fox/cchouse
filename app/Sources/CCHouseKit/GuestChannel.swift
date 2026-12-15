@@ -15,7 +15,7 @@ enum VsockPort {
 enum Vsock {
     static func connect(_ vm: VZVirtualMachine, port: UInt32, completion: @escaping (Result<VZVirtioSocketConnection, Error>) -> Void) {
         guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else {
-            completion(.failure(NSError(domain: "cchouse", code: 1, userInfo: [NSLocalizedDescriptionKey: "no vsock device"])))
+            completion(.failure(NSError(domain: "cchouse", code: 1, userInfo: [NSLocalizedDescriptionKey: "账号环境通信通道未就绪"])))
             return
         }
         dev.connect(toPort: port) { completion($0) }

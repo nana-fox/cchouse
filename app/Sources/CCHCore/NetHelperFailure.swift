@@ -129,8 +129,7 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
     public var needsUserAction: Bool { [.dnsHijack, .proxyAuth, .config].contains(kind) }
 
     public var description: String {
-        let body = message.isEmpty ? (code ?? "") : (code.map { "\($0): \(message)" } ?? message)
-        var s = "\(title)：\(body)"
+        var s = message.isEmpty ? title : "\(title)：\(message)"
         if let hint, !message.contains(hint) { s += "\n" + hint }
         return s
     }

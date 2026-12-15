@@ -1291,9 +1291,22 @@ final class UXSnapshotTests: XCTestCase {
             (name: $0, text: try source($0))
         }
         let obsolete = ["原共有", "停止所有账号", "关闭账号环境", "共享文件夹", "固定节点", "fixed_node", "未联网"]
-        // Shared errors can reach both the UI and cch.
-        let shared = try ["AccountBackupCoordinator.swift", "../CCHCore/BackupContainer.swift",
-                          "AccountRuntime.swift", "AccountStore.swift"].map { (name: $0, text: try source($0)) }
+        // Shared errors and core/nethelper copy can reach both the UI and cch.
+        let coreDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CCHCore").standardizedFileURL
+        let kitDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
+        let coreSources = try FileManager.default.subpathsOfDirectory(atPath: coreDir.path)
+            .filter { $0.hasSuffix(".swift") }
+            .map { (name: "CCHCore/\($0)", text: try String(contentsOf: coreDir.appendingPathComponent($0), encoding: .utf8)) }
+        let kitSources = try FileManager.default.subpathsOfDirectory(atPath: kitDir.path)
+            .filter { $0.hasSuffix(".swift") }
+            .map { (name: "CCHouseKit/\($0)", text: try String(contentsOf: kitDir.appendingPathComponent($0), encoding: .utf8)) }
+        let nethelperLib = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../rust/cch-nethelper/src/lib.rs").standardizedFileURL
+        let nethelperRaw = try String(contentsOf: nethelperLib, encoding: .utf8)
+        let nethelperProd = nethelperRaw.components(separatedBy: "#[cfg(test)]").first ?? nethelperRaw
+        let rustSources = [(name: "rust/cch-nethelper/src/lib.rs", text: nethelperProd)]
         let cli = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../cli/Sources").standardizedFileURL
         let prompts = try FileManager.default.subpathsOfDirectory(atPath: cli.path)
@@ -1301,8 +1314,9 @@ final class UXSnapshotTests: XCTestCase {
             .map { (name: $0, text: try String(contentsOf: cli.appendingPathComponent($0), encoding: .utf8)) }
         let oldTerms = ["口令", "绑定代理", "重绑代理", "更换代理", "代理绑定", "切换到代理", "代理已断开",
                         "代理断开", "备份中的代理", "备份代理", "检测代理", "账号代理", "代理尚未连接", "代理已保存",
-                        "代理配置无法检测", "保留代理和", "不同代理出口", "原有的代理配置"]
-        for (name, text) in presentationSources + shared + prompts {
+                        "代理配置无法检测", "保留代理和", "不同代理出口", "原有的代理配置",
+                        "独立代理", "Mac 同路径", "拨号 IP"]
+        for (name, text) in coreSources + kitSources + rustSources + prompts {
             // Include multiline help text, but skip documentation comments.
             for (index, line) in text.components(separatedBy: "\n").enumerated()
                 where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
