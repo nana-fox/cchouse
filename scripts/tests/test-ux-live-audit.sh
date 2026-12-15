@@ -37,7 +37,25 @@ SH
 cat > "$bundle/MacOS/cchouse" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s %s %s\n' "$$" "$CCH_BACKGROUND" "${CCH_PREVIEW_MENU-unset}" >> "$AUDIT_LAUNCHES"
+printf '%s %s %s %s %s\n' "$$" "$CCH_BACKGROUND" "${CCH_PREVIEW_MENU-unset}" "${CCH_PREVIEW_SHEET-unset}" "${CCH_PREVIEW_MINHEIGHT-unset}" >> "$AUDIT_LAUNCHES"
+# Verify base_disk_id and offline library fixtures are seeded in the preview home.
+python3 - "$CCHOUSE_HOME" "$AUDIT_FIXTURE" <<'PY'
+import json, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+fixture = Path(sys.argv[2])
+manifest = json.loads((fixture / "app/Resources/runtime-manifest.json").read_text())
+assert (home / "plugins/library.json").is_file(), "missing offline plugins/library.json"
+assert (home / "apps/library.json").is_file(), "missing offline apps/library.json"
+accounts_dir = home / "accounts"
+if accounts_dir.is_dir():
+    for acc_dir in accounts_dir.iterdir():
+        cfg = json.loads((acc_dir / "config.json").read_text())
+        assert cfg.get("base_disk_id") == manifest["disk_id"], f"missing base_disk_id in {acc_dir}"
+PY
+if [ "$AUDIT_MODE" = fail-stderr ]; then
+  echo "Unable to simultaneously satisfy constraints." >&2
+fi
 if [ "$AUDIT_MODE" = fail-keep ] && [ -z "${CCH_PREVIEW_DESKTOP+x}" ]; then
   printf '%s exit\n' "$$" > "$AUDIT_READY"
   exit 23
@@ -69,8 +87,12 @@ cat > "$work/bin/swift" <<'SH'
 set -euo pipefail
 cat >/dev/null
 case "$#" in
-  6)
+  8)
     if [ "$AUDIT_MODE" = fail-capture ]; then exit 19; fi
+    if [ "$AUDIT_MODE" = fail-ax ] && [ "$8" = "1" ]; then
+      echo "ux-live-audit: duplicate AXButton in sidebar row" >&2
+      exit 21
+    fi
     printf 'capture\n' > "$3" ;;
   3) printf 'crop\n' > "$3" ;;
   2)
@@ -111,12 +133,21 @@ check_cleaned() {
 
 run_case fail-capture --keep-open
 [ "$status" -eq 19 ] || bad "capture failure should propagate exit 19 (got $status)"
-[ "$(cut -d ' ' -f 2- "$case_dir/launches")" = '1 unset' ] || bad 'background capture inherited the menu request'
+[ "$(cut -d ' ' -f 2-3 "$case_dir/launches")" = '1 unset' ] || bad 'background capture inherited the menu request'
 check_cleaned 'failed capture with --keep-open'
+
+run_case fail-stderr
+[ "$status" -ne 0 ] || bad 'AutoLayout stderr warning should fail audit'
+grep -q 'Unable to simultaneously satisfy constraints' "$case_dir/out" || bad 'stderr failure should surface preserved stderr log'
+check_cleaned 'failed stderr check'
+
+run_case fail-ax
+[ "$status" -eq 21 ] || bad "AX duplicate button failure should propagate exit 21 (got $status)"
+check_cleaned 'failed AX check'
 
 run_case default --keep-open
 [ "$status" -eq 0 ] || bad "default run should succeed (got $status)"
-[ "$(cut -d ' ' -f 2- "$case_dir/launches" | sort -u)" = '1 unset' ] || bad 'ordinary or kept-open launch inherited the menu request'
+[ "$(cut -d ' ' -f 2-3 "$case_dir/launches" | sort -u)" = '1 unset' ] || bad 'ordinary or kept-open launch inherited the menu request'
 kill -0 "$last_pid" 2>/dev/null || bad 'successful --keep-open did not retain its app'
 [ -n "$(find "$case_dir/tmp" -mindepth 1 -maxdepth 1 -name 'cchouse-ux-audit.*')" ] || bad 'successful --keep-open did not retain its data root'
 if [ -n "$(find "$case_dir/tmp" -mindepth 1 -maxdepth 1 -name 'cchouse-ux-audit-stage.*')" ]; then
@@ -125,12 +156,15 @@ fi
 if grep -Eq '03-menu-open\.png|15-workspace-view-menu\.png' "$case_dir/out"; then
   bad 'default run listed stale menu shots'
 fi
-[ "$(grep -c '\.png$' "$case_dir/out")" = 17 ] || bad 'default run should list all 17 background shots'
+for required in 16-welcome-empty-light.png 17-sheet-guide-light.png 18-main-minsize-940x600-light.png; do
+  grep -Fq "$required" "$case_dir/out" || bad "default run missing $required"
+done
+[ "$(grep -c '\.png$' "$case_dir/out")" = 20 ] || bad "default run should list all 20 background shots (got $(grep -c '\.png$' "$case_dir/out"))"
 
 run_case menus --with-menus
 [ "$status" -eq 0 ] || bad "menu run should succeed (got $status)"
-[ "$(cut -d ' ' -f 2- "$case_dir/launches" | sort | uniq -c | awk '{$1=$1; print}')" = $'1 0 1\n1 0 workspace\n12 1 unset' ] || bad 'menu requests should be confined to the two explicit menu launches'
-[ "$(grep -c '\.png$' "$case_dir/out")" = 19 ] || bad 'menu run should list all 19 shots'
+[ "$(cut -d ' ' -f 2-3 "$case_dir/launches" | sort | uniq -c | awk '{$1=$1; print}')" = $'1 0 1\n1 0 workspace\n15 1 unset' ] || bad 'menu requests should be confined to the two explicit menu launches'
+[ "$(grep -c '\.png$' "$case_dir/out")" = 22 ] || bad "menu run should list all 22 shots (got $(grep -c '\.png$' "$case_dir/out"))"
 check_cleaned 'menu run'
 
 run_case fail-keep --keep-open

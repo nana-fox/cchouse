@@ -52,12 +52,20 @@ require_check(checkout['uses'].to_s.start_with?('actions/checkout@') && !checkou
 audit = preflight_steps.find { |step| step['run'] == 'scripts/privacy-audit.sh' }
 require_check(audit && !audit.key?('if') && !audit.key?('continue-on-error'),
               'every PR and main push must pass the worktree privacy audit')
+history_audit = preflight_steps.find { |step| step['name'] == 'Audit commit history' }
+require_check(history_audit && !history_audit.key?('if') && !history_audit.key?('continue-on-error') &&
+              history_audit.fetch('run').include?('scripts/privacy-audit.sh --git-history') &&
+              history_audit.fetch('run').include?('${PR_BASE}..${PR_HEAD}') &&
+              history_audit.fetch('run').include?('${PUSH_BEFORE}..${PUSH_AFTER}'),
+              'preflight must audit commit-range history for every PR and main push')
 scope = preflight_steps.find { |step| step['id'] == 'scope' }
-require_check(scope && !scope.key?('if') && preflight_steps.index(audit) < preflight_steps.index(scope) &&
+require_check(scope && !scope.key?('if') &&
+              preflight_steps.index(audit) < preflight_steps.index(history_audit) &&
+              preflight_steps.index(history_audit) < preflight_steps.index(scope) &&
               scope.fetch('run').include?('scripts/ci-scope.py') &&
               preflight.dig('outputs', 'kind') == '${{ steps.scope.outputs.kind }}' &&
               daily_steps.count { |step| step['id'] == 'scope' } == 1,
-              'scope must run once after the privacy audit and export kind to downstream jobs')
+              'scope must run once after the worktree and history privacy audits and export kind to downstream jobs')
 tier = preflight_steps.find { |step| step['name'] == 'Print release tier for the PR candidate' }
 require_check(tier && tier['if'] == "github.event_name == 'pull_request'" &&
               tier.fetch('run').include?('scripts/release-tier.sh --head "$PR_HEAD"'),
@@ -112,7 +120,12 @@ require_check(!daily_commands.match?(/verify-release-base|build-dmg|build-app/),
 require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch], 'weekly/manual triggers are missing')
 require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode-27', 'latest job is not on the Xcode runner')
 scheduled_commands = scheduled.fetch('jobs').values.flat_map { |job| job.fetch('steps') }.map { |step| step['run'] }.compact.join("\n")
-require_check(scheduled_commands.include?('scripts/select-latest-xcode.sh') && scheduled_commands.include?('scripts/ci-native.sh build'), 'latest Xcode compile job is missing')
+scheduled_latest_steps = scheduled.fetch('jobs').fetch('latest-xcode').fetch('steps')
+scheduled_build_idx = scheduled_latest_steps.index { |step| step['run'].to_s.include?('scripts/ci-native.sh build') }
+scheduled_hooks_idx = scheduled_latest_steps.index { |step| step['run'].to_s.include?('scripts/check-release-test-hooks.sh') }
+require_check(scheduled_commands.include?('scripts/select-latest-xcode.sh') && scheduled_build_idx, 'latest Xcode compile job is missing')
+require_check(scheduled_hooks_idx && scheduled_hooks_idx > scheduled_build_idx,
+              'scheduled release build must run scripts/check-release-test-hooks.sh after ci-native.sh build')
 require_check(scheduled_commands.include?('scripts/check-runtime-sources.py app/Resources/runtime-manifest.json'), 'runtime source verification is missing')
 
 Dir.mktmpdir do |repo|
@@ -266,6 +279,8 @@ Dir.mktmpdir do |repo|
         "docs/中文\n名称.md" => 'docs', 'docs/screenshots/product.png' => 'docs',
         'docs/releases/README.md' => 'scripts', 'README.en.md' => 'scripts',
         'docs/ux/README.md' => 'full', 'docs/ux/matrix.md' => 'full', 'docs/ux/shots/overview.png' => 'full',
+        'docs/contracts/desktop-app.md' => 'full', 'docs/contracts/desktop-wire.tsv' => 'full',
+        'docs/contracts/README.md' => 'full', 'docs/contracts/nested/spec.md' => 'full',
         'guest-image/README.md' => 'full', 'guest-image/build.sh' => 'full', 'guest-image/scripts/write-manifest.py' => 'full',
         'scripts/privacy-audit.py' => 'scripts', 'scripts/release-tier-allowlist.txt' => 'scripts',
         'guest-image/tests/test-ime-bridge.py' => 'scripts',
@@ -346,6 +361,16 @@ Dir.mktmpdir do |repo|
       write_plist('0.1.13', '14')
       plist_script = add('scripts/privacy-audit.py')
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => plist_script), 'full', 'PR plist mixed with script')
+
+      git('checkout', '--quiet', '--detach', origin)
+      write_plist('0.1.13', '14')
+      plist_contract = add('docs/contracts/desktop-app.md', content: "contract\n")
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => plist_contract), 'full', 'PR plist mixed with docs/contracts')
+
+      git('checkout', '--quiet', '--detach', base)
+      contract_push = add('docs/contracts/desktop-app.md', content: "contract push\n")
+      File.write(api_state_file, JSON.generate(make_ci_state(base)))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => contract_push), 'full', 'push docs/contracts stays full')
 
       git('checkout', '--quiet', '--detach', origin)
       write_plist('0.1.13', '14')
@@ -502,6 +527,21 @@ Dir.mktmpdir do |repo|
       git('checkout', '--quiet', '--detach', base)
       bad_ver = write_plist('bad', '14')
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => bad_ver), 'full', 'push plist invalid version')
+
+      # Execute preflight history audit step directly against PR and push commit ranges.
+      history_script = history_audit.fetch('run').gsub('scripts/privacy-audit.sh', File.join(root, 'scripts/privacy-audit.sh'))
+      git('checkout', '--quiet', '--detach', base)
+      clean_pr = add('docs/clean-note.md', content: "all clean\n")
+      _, status = Open3.capture2e(base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => clean_pr), 'bash', '-e', '-c', history_script)
+      require_check(status.success?, 'clean PR should pass preflight commit-range history audit')
+
+      git('checkout', '--quiet', '--detach', base)
+      add('docs/leaky.md', content: "API" + "_KEY=TransientWorkflowSecret99\n")
+      cleaned_head = add('docs/leaky.md', content: "redacted\n")
+      _, status = Open3.capture2e(base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => cleaned_head), 'bash', '-e', '-c', history_script)
+      require_check(!status.success?, 'PR with secret in intermediate commit must fail preflight commit-range history audit')
+      _, status = Open3.capture2e(base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => cleaned_head), 'bash', '-e', '-c', history_script)
+      require_check(!status.success?, 'push with secret in intermediate commit must fail preflight commit-range history audit')
     ensure
       Process.kill('TERM', api_io.pid) rescue nil
       api_io.close rescue nil

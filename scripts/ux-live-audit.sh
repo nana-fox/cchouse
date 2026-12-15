@@ -14,6 +14,7 @@ KEEP_OPEN=0
 NO_BUILD=0
 FOREGROUND=0
 WITH_MENUS=0
+CHECK_AX=1
 
 for arg in "$@"; do
   case "$arg" in
@@ -21,8 +22,9 @@ for arg in "$@"; do
     --no-build) NO_BUILD=1 ;;
     --foreground) FOREGROUND=1; WITH_MENUS=1 ;;
     --with-menus) WITH_MENUS=1 ;;
+    --skip-ax-check) CHECK_AX=0 ;;
     -h|--help)
-      echo "usage: ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build] [--with-menus] [--foreground]"
+      echo "usage: ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build] [--with-menus] [--foreground] [--skip-ax-check]"
       exit 0
       ;;
     *) OUT_DIR="$arg" ;;
@@ -47,6 +49,9 @@ expected=(
   12-extensions-card-installed-narrow-dark.png
   13-application-workspace-narrow-light.png
   14-extensions-other-account-dark.png
+  16-welcome-empty-light.png
+  17-sheet-guide-light.png
+  18-main-minsize-940x600-light.png
   desktop-tabs-standard.png
   desktop-tabs-standard-dark.png
   desktop-tabs-installed.png
@@ -110,57 +115,90 @@ chmod 0700 "$raw_home"
 HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit-stage.XXXXXX")"
 chmod 0700 "$STAGE_DIR"
+welcome_raw="$STAGE_DIR/welcome-home"
+mkdir -p "$welcome_raw"
+chmod 0700 "$welcome_raw"
+WELCOME_HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$welcome_raw" "$OFFICIAL_HOME")"
 
-python3 - "$HOME_DIR" "$ROOT" <<'PY'
+python3 - "$HOME_DIR" "$WELCOME_HOME_DIR" "$ROOT" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
 home = Path(sys.argv[1])
-root = Path(sys.argv[2])
-project = home / "demo-projects" / "cchouse"
-project.mkdir(parents=True)
-st = project.stat()
+welcome_home = Path(sys.argv[2])
+root = Path(sys.argv[3])
 now_iso = "2026-12-07T04:10:00Z"
-
-# 1. Explicit opt-in preview fixture marker + synthetic self-contained layout (never reads real home).
-marker = home / ".cch-ui-preview-fixture"
-marker.write_text("cch-ui-preview-fixture\n")
-os.chmod(marker, 0o600)
-
-layout = home / "layout-version"
-layout.write_text("3\n")
-os.chmod(layout, 0o600)
 
 runtime_manifest = json.loads((root / "app" / "Resources" / "runtime-manifest.json").read_text())
 media_bytes = b"ux-live-audit-fixture"
 media_hash = hashlib.sha256(media_bytes).hexdigest()
+disk_id = runtime_manifest["disk_id"]
+base_version = runtime_manifest["manifest_version"]
 
-base_dir = home / "base"
-base_dir.mkdir(parents=True, exist_ok=True)
-os.chmod(base_dir, 0o700)
-(base_dir / "debian13-arm64.raw").write_bytes(media_bytes)
-(base_dir / "debian13-arm64.efi").write_bytes(media_bytes)
-base_manifest = {
-    "version": runtime_manifest["manifest_version"],
-    "built_at": now_iso,
-    "disk_id": runtime_manifest["disk_id"],
-    "disk": {"sha256": media_hash, "size_bytes": len(media_bytes)},
-    "efi": {"sha256": media_hash},
-}
-(base_dir / "manifest.json").write_text(json.dumps(base_manifest, indent=2) + "\n")
+def seed_common(target_home: Path) -> None:
+    # 1. Explicit opt-in preview fixture marker + synthetic self-contained layout (never reads real home).
+    marker = target_home / ".cch-ui-preview-fixture"
+    marker.write_text("cch-ui-preview-fixture\n")
+    os.chmod(marker, 0o600)
 
-claude_ver = "2.1.334"
-claude_bin_dir = home / "claude-bin" / "versions" / claude_ver
-claude_bin_dir.mkdir(parents=True, exist_ok=True)
-claude_exe = claude_bin_dir / "claude"
-claude_exe.write_bytes(b"#!/bin/sh\nexit 0\n")
-os.chmod(claude_exe, 0o700)
-(home / "claude-bin" / "current").write_text(claude_ver + "\n")
+    layout = target_home / "layout-version"
+    layout.write_text("3\n")
+    os.chmod(layout, 0o600)
 
-# 2. Sample accounts (RFC 5737 IPs / RFC 2606 example domains only).
+    base_dir = target_home / "base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(base_dir, 0o700)
+    (base_dir / "debian13-arm64.raw").write_bytes(media_bytes)
+    (base_dir / "debian13-arm64.efi").write_bytes(media_bytes)
+    base_manifest = {
+        "version": base_version,
+        "built_at": now_iso,
+        "disk_id": disk_id,
+        "disk": {"sha256": media_hash, "size_bytes": len(media_bytes)},
+        "efi": {"sha256": media_hash},
+    }
+    (base_dir / "manifest.json").write_text(json.dumps(base_manifest, indent=2) + "\n")
+
+    claude_ver = "2.1.334"
+    claude_bin_dir = target_home / "claude-bin" / "versions" / claude_ver
+    claude_bin_dir.mkdir(parents=True, exist_ok=True)
+    claude_exe = claude_bin_dir / "claude"
+    claude_exe.write_bytes(b"#!/bin/sh\nexit 0\n")
+    os.chmod(claude_exe, 0o700)
+    (target_home / "claude-bin" / "current").write_text(claude_ver + "\n")
+
+    # Offline extension libraries (deterministic local state without reading real user home).
+    plugins_dir = target_home / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(plugins_dir, 0o700)
+    plugins_lib = plugins_dir / "library.json"
+    plugins_lib.write_text(json.dumps({"version": 1, "plugins": []}, indent=2) + "\n")
+    os.chmod(plugins_lib, 0o600)
+
+    apps_dir = target_home / "apps"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(apps_dir, 0o700)
+    apps_lib = apps_dir / "library.json"
+    apps_lib.write_text(json.dumps({"version": 1, "entries": []}, indent=2) + "\n")
+    os.chmod(apps_lib, 0o600)
+
+    accounts_dir = target_home / "accounts"
+    accounts_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(accounts_dir, 0o700)
+
+seed_common(home)
+seed_common(welcome_home)
+
+welcome_state = welcome_home / "state.json"
+welcome_state.write_text(json.dumps({"clipboard_sync": True}, ensure_ascii=False, indent=2) + "\n")
+os.chmod(welcome_state, 0o600)
+
+project = home / "demo-projects" / "cchouse"
+project.mkdir(parents=True)
+st = project.stat()
+
+# 2. Sample accounts (RFC 5737 IPs / RFC 2606 example domains only), all pinned to base_disk_id.
 accounts_dir = home / "accounts"
-accounts_dir.mkdir(parents=True, exist_ok=True)
-os.chmod(accounts_dir, 0o700)
 
 accounts = [
     {
@@ -174,6 +212,9 @@ accounts = [
         "clipboard_sync": True,
         "created_at": now_iso,
         "machine_id_b64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+        "base_version": base_version,
+        "base_disk_sha256": media_hash,
+        "base_disk_id": disk_id,
     },
     {
         "id": "cc01",
@@ -209,6 +250,9 @@ accounts = [
         "clipboard_sync": True,
         "created_at": now_iso,
         "machine_id_b64": "AQIDBAUGBwgJCgsMDQ4PEQ==",
+        "base_version": base_version,
+        "base_disk_sha256": media_hash,
+        "base_disk_id": disk_id,
     },
     {
         "id": "work-jp",
@@ -234,6 +278,9 @@ accounts = [
         "clipboard_sync": True,
         "created_at": now_iso,
         "machine_id_b64": "AQIDBAUGBwgJCgsMDQ4PEg==",
+        "base_version": base_version,
+        "base_disk_sha256": media_hash,
+        "base_disk_id": disk_id,
     },
 ]
 
@@ -255,8 +302,39 @@ state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 os.chmod(state_file, 0o600)
 PY
 
+assert_clean_stderr() {
+  local stderr_log="$1"
+  local label="$2"
+  [ -f "$stderr_log" ] || return 0
+  python3 -I - "$stderr_log" "$label" <<'PY'
+import re, sys
+from pathlib import Path
+
+log = Path(sys.argv[1])
+label = sys.argv[2]
+text = log.read_text(encoding="utf-8", errors="replace")
+patterns = [
+    re.compile(r"Unable to simultaneously satisfy constraints", re.I),
+    re.compile(r"\bNSLayoutConstraint\b|LayoutConstraints|Break on _NSLayoutConstraint", re.I),
+    re.compile(r"Layout still needs update", re.I),
+    re.compile(r"Publishing changes from within view updates", re.I),
+    re.compile(r"AttributeGraph:\s*cycle detected", re.I),
+    re.compile(r"Main Thread Checker:", re.I),
+    re.compile(r"CGBitmapContext|CGContext.*invalid", re.I),
+    re.compile(r"NSInternalInconsistencyException|NSInvalidArgumentException|NSGenericException"),
+    re.compile(r"\*\*\* Terminating app|Fatal error:|Assertion failed:", re.I),
+]
+hits = [line for line in text.splitlines() if any(p.search(line) for p in patterns)]
+if hits:
+    print(f"ux-live-audit: AppKit/AutoLayout stderr warning(s) during {label}:", file=sys.stderr)
+    for line in hits:
+        print(f"  {line}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 app_env=(
-  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE -u CCH_PREVIEW_MENU
+  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE -u CCH_PREVIEW_MENU -u CCH_PREVIEW_MINHEIGHT
   "CCHOUSE_HOME=$HOME_DIR"
   CCH_UI_PREVIEW=1
 )
@@ -270,6 +348,9 @@ wait_and_capture() {
   local sheet="${6:-}"
   local desktop="${7:-}" # cached | installed (windowless) | window
   local narrow="${8:-0}"
+  local min_height="${9:-0}"
+  local check_ax="${10:-0}"
+  local home_override="${11:-}"
 
   kill_tracked_app
 
@@ -284,6 +365,12 @@ wait_and_capture() {
     "CCH_PREVIEW_DESKTOP=$desktop"
     "CCH_PREVIEW_NARROW=$narrow"
   )
+  if [ -n "$home_override" ]; then
+    launch_env+=("CCHOUSE_HOME=$home_override")
+  fi
+  if [ "$min_height" -gt 0 ]; then
+    launch_env+=("CCH_PREVIEW_MINHEIGHT=$min_height")
+  fi
   if [ "$appearance" != "auto" ]; then
     launch_env+=("CCH_PREVIEW_APPEARANCE=$appearance")
   fi
@@ -302,23 +389,30 @@ wait_and_capture() {
     launch_env+=("CCH_PREVIEW_MENU=workspace")
   fi
 
-  "${launch_env[@]}" "$BIN" >/dev/null 2>&1 &
+  local stderr_log="$STAGE_DIR/$(basename "$out_file" .png).stderr.log"
+  "${launch_env[@]}" "$BIN" >/dev/null 2>"$stderr_log" &
   LAUNCHED_PID="$!"
   sleep 1.2
 
   if ! kill -0 "$LAUNCHED_PID" 2>/dev/null; then
     echo "ux-live-audit: launched process exited unexpectedly before capturing $out_file" >&2
+    if [ -s "$stderr_log" ]; then
+      sed 's/^/  /' "$stderr_log" >&2
+    fi
     exit 1
   fi
 
-  swift - "$LAUNCHED_PID" "$out_file" "$capture_mode" "$narrow" "$background" <<'SWIFT'
+  swift - "$LAUNCHED_PID" "$out_file" "$capture_mode" "$narrow" "$background" "$min_height" "$check_ax" <<'SWIFT'
+import ApplicationServices
 import Cocoa
 import Quartz
 
-guard CommandLine.arguments.count >= 6, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
+guard CommandLine.arguments.count >= 8, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
 let outFile = CommandLine.arguments[2]
 let mode = CommandLine.arguments[3]
 let background = CommandLine.arguments[5] == "1"
+let minHeight = Double(CommandLine.arguments[6]) ?? 0
+let checkAX = CommandLine.arguments[7] == "1"
 
 // Background: the window sits behind other apps; screencapture -l still reads its own backing store.
 // .optionAll also lists never-shown cache windows (e.g. a 312x237 layer-101 one): only take on-screen ones.
@@ -359,6 +453,109 @@ func findSheetWindow(excluding mainWid: Int) -> Int? {
     return nil
 }
 
+func axString(_ elem: AXUIElement, _ attr: String) -> String? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, attr as CFString, &value) == .success else { return nil }
+    return value as? String
+}
+
+func axChildren(_ elem: AXUIElement) -> [AXUIElement] {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &value) == .success,
+          let array = value as? [AXUIElement] else { return [] }
+    return array
+}
+
+func axWindows(for pid: Int32) -> [AXUIElement] {
+    let app = AXUIElementCreateApplication(pid)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+          let array = value as? [AXUIElement] else { return [] }
+    return array
+}
+
+func resizeBackgroundWindow(pid: Int32, width: CGFloat, height: CGFloat) -> Bool {
+    guard AXIsProcessTrusted() else {
+        fputs("ux-live-audit: Accessibility permission required to resize window to \(Int(width))x\(Int(height))\n", stderr)
+        return false
+    }
+    for axWin in axWindows(for: pid) {
+        var sizeVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let axSize = sizeVal, CFGetTypeID(axSize) == AXValueGetTypeID() else { continue }
+        var cur = CGSize.zero
+        AXValueGetValue(axSize as! AXValue, .cgSize, &cur)
+        if cur.width > 800, cur.height > 500 {
+            var target = CGSize(width: width, height: height)
+            guard let nextVal = AXValueCreate(.cgSize, &target) else { return false }
+            let err = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, nextVal)
+            return err == .success
+        }
+    }
+    return false
+}
+
+func assertNoDuplicateSidebarAXButtons(pid: Int32) {
+    guard AXIsProcessTrusted() else {
+        fputs("ux-live-audit: Accessibility permission required for AX tree audit\n", stderr)
+        exit(21)
+    }
+    let windows = axWindows(for: pid)
+    guard !windows.isEmpty else {
+        fputs("ux-live-audit: no AX windows found for AX tree audit\n", stderr)
+        exit(21)
+    }
+    var sidebarButtonCounts: [String: Int] = [:]
+    var duplicateRows: [String] = []
+
+    func collectButtons(in root: AXUIElement, into out: inout [(id: String, desc: String)]) {
+        if axString(root, kAXRoleAttribute) == kAXButtonRole as String {
+            let ident = axString(root, kAXIdentifierAttribute) ?? ""
+            let desc = axString(root, kAXDescriptionAttribute) ?? axString(root, kAXTitleAttribute) ?? ""
+            out.append((ident, desc))
+        }
+        for child in axChildren(root) {
+            collectButtons(in: child, into: &out)
+        }
+    }
+
+    func walk(_ elem: AXUIElement) {
+        let role = axString(elem, kAXRoleAttribute) ?? ""
+        let ident = axString(elem, kAXIdentifierAttribute) ?? ""
+        if role == kAXButtonRole as String && ident.hasPrefix("sidebar.account.") {
+            sidebarButtonCounts[ident, default: 0] += 1
+        }
+        if role == kAXRowRole as String {
+            var buttons: [(id: String, desc: String)] = []
+            collectButtons(in: elem, into: &buttons)
+            let sidebarButtons = buttons.filter { $0.id.hasPrefix("sidebar.account.") }
+            if sidebarButtons.count > 1 {
+                let ids = sidebarButtons.map(\.id).joined(separator: ", ")
+                duplicateRows.append("AXRow has \(sidebarButtons.count) sidebar AXButtons (\(ids))")
+            }
+        }
+        for child in axChildren(elem) {
+            walk(child)
+        }
+    }
+
+    for win in windows {
+        walk(win)
+    }
+
+    let dupIDs = sidebarButtonCounts.filter { $0.value > 1 }.sorted { $0.key < $1.key }
+    if !dupIDs.isEmpty || !duplicateRows.isEmpty {
+        fputs("ux-live-audit: duplicate AXButton detected in sidebar AX tree:\n", stderr)
+        for (ident, count) in dupIDs {
+            fputs("  identifier \(ident): \(count) AXButton elements\n", stderr)
+        }
+        for msg in duplicateRows {
+            fputs("  \(msg)\n", stderr)
+        }
+        exit(21)
+    }
+}
+
 var win: (wid: Int, bounds: CGRect)?
 for _ in 0..<25 {
     Thread.sleep(forTimeInterval: 0.2)
@@ -370,14 +567,33 @@ for _ in 0..<25 {
     }
 }
 
-guard let mainWin = win else {
+guard var mainWin = win else {
     fputs("ux-live-audit: main window not found for \(outFile)\n", stderr)
     exit(1)
 }
 let expectedWidth: CGFloat = CommandLine.arguments[4] == "1" ? 940 : 1180
+if minHeight > 0 {
+    guard resizeBackgroundWindow(pid: pid, width: expectedWidth, height: CGFloat(minHeight)) else {
+        fputs("ux-live-audit: failed to resize window to \(Int(expectedWidth))x\(Int(minHeight)) for \(outFile)\n", stderr)
+        exit(1)
+    }
+    Thread.sleep(forTimeInterval: 0.35)
+    guard let resized = findMainWindow() else {
+        fputs("ux-live-audit: main window disappeared after resize for \(outFile)\n", stderr)
+        exit(1)
+    }
+    mainWin = resized
+    if mainWin.bounds.height < CGFloat(minHeight) - 1 || mainWin.bounds.height > CGFloat(minHeight) + 60 {
+        fputs("ux-live-audit: expected a ~\(Int(minHeight))pt min-height window (frame <= \(Int(minHeight) + 60)pt), got \(mainWin.bounds.height)pt for \(outFile)\n", stderr)
+        exit(1)
+    }
+}
 if abs(mainWin.bounds.width - expectedWidth) > 1 {
     fputs("ux-live-audit: expected a \(expectedWidth)pt window, got \(mainWin.bounds.width)pt for \(outFile)\n", stderr)
     exit(1)
+}
+if checkAX {
+    assertNoDuplicateSidebarAXButtons(pid: pid)
 }
 
 func runCapture(_ args: [String]) {
@@ -441,10 +657,11 @@ if mode == "main" {
     runCapture(["-l", "\(mw)", outFile])
 }
 SWIFT
+  assert_clean_stderr "$stderr_log" "$(basename "$out_file")"
 }
 
-# 1. Light mode main (cc01, 2+1 equal-height Bento grid)
-wait_and_capture "$STAGE_DIR/01-main-light.png" main light cc01 overview
+# 1. Light mode main (cc01, 2+1 equal-height Bento grid) + AX tree sidebar duplicate-button assertion
+wait_and_capture "$STAGE_DIR/01-main-light.png" main light cc01 overview "" "" 0 0 "$CHECK_AX"
 
 # 2. Zoomed top-left seam & full top toolbar strip
 swift - "$STAGE_DIR/01-main-light.png" "$STAGE_DIR/02-toolbar-seam-2x.png" <<'SWIFT'
@@ -488,6 +705,15 @@ wait_and_capture "$STAGE_DIR/14-extensions-other-account-dark.png" main dark loc
 if [ "$WITH_MENUS" -eq 1 ]; then
   wait_and_capture "$STAGE_DIR/15-workspace-view-menu.png" workspace-menu light cc01 application "" installed
 fi
+
+# 16. 0-account Welcome page
+wait_and_capture "$STAGE_DIR/16-welcome-empty-light.png" main light "" "" "" "" 0 0 0 "$WELCOME_HOME_DIR"
+
+# 17. Onboarding Guide sheet
+wait_and_capture "$STAGE_DIR/17-sheet-guide-light.png" sheet light cc01 overview guide
+
+# 18. Minimum-size 940x600 window
+wait_and_capture "$STAGE_DIR/18-main-minsize-940x600-light.png" main light cc01 overview "" "" 1 600 0
 
 # The segmented Picker is drawn by the native window compositor. Crop the actual
 # toolbar for L3 rather than asking the offscreen SwiftUI renderer to draw it.
@@ -540,13 +766,18 @@ ls -lh -- "${artifacts[@]}"
 if [ "$KEEP_OPEN" -eq 1 ]; then
   kill_tracked_app
   keep_background=$((1 - FOREGROUND))
-  "${app_env[@]}" CCH_BACKGROUND="$keep_background" "$BIN" >/dev/null 2>&1 &
+  keep_stderr="$HOME_DIR/keep-open.stderr.log"
+  "${app_env[@]}" CCH_BACKGROUND="$keep_background" "$BIN" >/dev/null 2>"$keep_stderr" &
   LAUNCHED_PID="$!"
   sleep 1.4
   if ! kill -0 "$LAUNCHED_PID" 2>/dev/null; then
     echo "ux-live-audit: kept-open process exited during launch" >&2
+    if [ -s "$keep_stderr" ]; then
+      sed 's/^/  /' "$keep_stderr" >&2
+    fi
     exit 1
   fi
+  assert_clean_stderr "$keep_stderr" "keep-open"
   if [ "$FOREGROUND" -eq 1 ]; then
     swift -e "import Cocoa; NSRunningApplication(processIdentifier: $LAUNCHED_PID)?.activate(options: [.activateAllWindows])"
   fi

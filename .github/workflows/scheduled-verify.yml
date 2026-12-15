@@ -39,6 +39,10 @@ jobs:
           cache-workspace-crates: 'true'
       - name: Compile the locked App and CLI in Release mode
         run: bash scripts/ci-native.sh build
+      - name: Verify release binary has no test-only hooks
+        run: |
+          bin="$(swift build --package-path app --configuration release --show-bin-path)/cchouse"
+          bash scripts/check-release-test-hooks.sh "$bin"
 
   runtime-sources:
     name: Verify runtime manifest sources

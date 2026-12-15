@@ -146,7 +146,7 @@ def await_launch(home, name, check, timeout):
     global active_process, in_drain
     log = work / (name + ".log")
     with log.open("wb") as stream:
-        env = dict(os.environ, CCHOUSE_HOME=str(home))
+        env = dict(os.environ, CCHOUSE_HOME=str(home), CCH_BACKGROUND="1")
         env.pop("CCH_LAUNCHED_BY_CLI", None)
         process = subprocess.Popen([binary], env=env, stdout=stream, stderr=stream, start_new_session=True)
         active_process = process

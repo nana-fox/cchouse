@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert audit.returncode == 1 and f'git:{previous}:fixture.txt:2: personal-email' in audit.stdout
     assert all(value not in audit.stdout + audit.stderr for value in values)
 
-    # A cached path whose ancestor became a symlink or a file must not be followed out of the worktree.
+    # A cached path whose ancestor became a symlink must fail closed without following it out of the worktree.
     nested = root / 'nested'
     nested.mkdir()
     (nested / 'inner.txt').write_text('benign\n')
@@ -109,8 +109,9 @@ with tempfile.TemporaryDirectory() as directory:
         nested.rmdir()
         nested.symlink_to(outside, target_is_directory=True)
         result = run()
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        assert 'inner.txt' not in result.stdout and values[1] not in result.stdout + result.stderr
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert 'worktree:nested/inner.txt:1: symlink-parent-dir' in result.stdout, result.stdout
+        assert values[1] not in result.stdout + result.stderr
     nested.unlink()
     nested.write_text('benign\n')
     result = run()
@@ -235,5 +236,111 @@ with tempfile.TemporaryDirectory() as directory:
     result = subprocess.run([scan, '--bundle', app], env=dict(env, HOME=custom_home), capture_output=True, text=True)
     assert result.returncode == 1 and 'build-machine-path' in result.stdout, result
     assert custom_home not in result.stdout + result.stderr
+
+    # Unquoted secret assignments, public IPv6 literals, UTF-16 & binary plist decoding,
+    # commit-range --git-history, and optional external extra patterns file.
+    git('rm', '-q', os.fsdecode(fixture_path), 'docs/BoundaryTests.swift')
+    commit(b'remove boundary fixtures\n', git('rev-parse', 'HEAD'))
+    unquoted_key = 'API' + '_KEY=' + 'RealUnquotedSecret99'
+    unquoted_pw = 'pass' + 'word: ' + 'hunter2-real-secret'
+    pub6_full = ':'.join(['2606', '2800', '220', '1', '248', '1893', '25c8', '1946'])
+    pub6_short = ':'.join(['2400', 'cb00', '2048', '1', '', 'c629', 'd7a2'])
+    pub6_compact = ':'.join(['2001', '', '1'])
+    pub6_mapped = '::ffff:' + values[4].rstrip('.')
+    sample.write_text(
+        unquoted_key + '\n'
+        + unquoted_pw + '\n'
+        + 'let secret = inspected.fixedNodeSecret\n'
+        + 'let secret: exportedSecret\n'
+        + 'client_secret = placeholder_secret_value\n'
+        + 'pub6 = ' + pub6_full + '\n'
+        + 'short6 = ' + pub6_short + '\n'
+        + 'compact6 = ' + pub6_compact + '\n'
+        + 'mapped6 = ' + pub6_mapped + '\n'
+        + 'doc6 = 2001:db8::8a2e:370:7334 3fff::1 fe80::1 fd00::1 ::1 2606:4700:4700::1111 2001:4860:4860::8888 ::ffff:198.51.100.1\n'
+    )
+    result = run()
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert 'worktree:fixture.txt:1: credential' in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:2: credential' in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:3:' not in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:4:' not in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:5:' not in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:6: non-example-ipv6' in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:7: non-example-ipv6' in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:8: non-example-ipv6' in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:9: non-example-ipv6' in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:10:' not in result.stdout, result.stdout
+    assert 'RealUnquotedSecret99' not in result.stdout + result.stderr
+    assert pub6_full not in result.stdout + result.stderr
+
+    # UTF-16 (with BOM and BOM-less) and binary plist files in worktree must be decoded, not skipped on NUL bytes.
+    import plistlib
+    sample.write_text(benign)
+    utf16_bom = root / 'utf16-bom.strings'
+    utf16_bom.write_bytes(('"contact" = "' + values[1] + '";\n').encode('utf-16'))
+    utf16_nobom = root / 'utf16-nobom.txt'
+    utf16_nobom.write_bytes(('API' + '_KEY=' + 'UnquotedUtf16Secret99\n').encode('utf-16-le'))
+    bplist = root / 'sample.plist'
+    bplist.write_bytes(plistlib.dumps({'owner_email': values[1], 'nested': {'api_' + 'key': 'BinaryPlistSecret99'}}, fmt=plistlib.FMT_BINARY))
+    result = run()
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert 'worktree:utf16-bom.strings:1: personal-email' in result.stdout, result.stdout
+    assert 'worktree:utf16-nobom.txt:1: credential' in result.stdout, result.stdout
+    assert 'worktree:sample.plist:' in result.stdout and 'personal-email' in result.stdout and 'credential' in result.stdout, result.stdout
+    assert values[1] not in result.stdout + result.stderr
+    assert 'BinaryPlistSecret99' not in result.stdout + result.stderr
+    utf16_bom.unlink()
+    utf16_nobom.unlink()
+    bplist.unlink()
+    assert run().returncode == 0
+
+    # Commit-range --git-history catches secrets introduced and later removed within a range,
+    # while allowing GitHub privacy noreply addresses in commit metadata.
+    range_base = git('rev-parse', 'HEAD')
+    sample.write_text('API' + '_KEY=' + 'TransientRangeSecret99\n')
+    git('add', 'fixture.txt')
+    gh_noreply = '12345+fixture' + at + 'users.noreply.github.com'
+    bot_noreply = 'noreply' + at + 'anthropic.com'
+    gh_env = dict(env, GIT_AUTHOR_EMAIL=gh_noreply, GIT_COMMITTER_EMAIL='noreply' + at + 'github.com')
+    tree1 = subprocess.check_output(['git', 'write-tree'], cwd=root, env=gh_env).strip().decode()
+    mid = subprocess.check_output(['git', 'commit-tree', tree1, '-p', range_base],
+                                  input=('add secret\n\nCo-authored-by: Bot <' + bot_noreply + '>\n').encode(),
+                                  cwd=root, env=gh_env).strip().decode()
+    git('update-ref', 'HEAD', mid)
+    sample.write_text(benign)
+    git('add', 'fixture.txt')
+    tree2 = subprocess.check_output(['git', 'write-tree'], cwd=root, env=gh_env).strip().decode()
+    range_head = subprocess.check_output(['git', 'commit-tree', tree2, '-p', mid],
+                                         input=b'remove secret\n', cwd=root, env=gh_env).strip().decode()
+    git('update-ref', 'HEAD', range_head)
+    assert run().returncode == 0
+    ranged = run('--git-history', f'{range_base}..{range_head}')
+    assert ranged.returncode == 1, (ranged.stdout, ranged.stderr)
+    assert f'git:{mid}:fixture.txt:1: credential' in ranged.stdout, ranged.stdout
+    assert 'personal-email' not in ranged.stdout, ranged.stdout
+    # Clean single commit with GitHub noreply email passes ranged history audit.
+    clean_ranged = run('--git-history', f'{mid}..{range_head}')
+    assert clean_ranged.returncode == 0, (clean_ranged.stdout, clean_ranged.stderr)
+    # Invalid flag-like range fails closed.
+    bad_ranged = run('--git-history', '--all')
+    assert bad_ranged.returncode == 2, (bad_ranged.stdout, bad_ranged.stderr)
+
+    # Optional external custom patterns file via CCH_PRIVACY_EXTRA_PATTERNS_FILE.
+    patterns_file = root / 'extra-patterns.txt'
+    patterns_file.write_text('# comment line\n\nsecret-codename-alpha\nre:internal[-_]project[-_]\\d+\n')
+    (root / '.gitignore').write_text('ignored.txt\nlogs/\nextra-patterns.txt\n')
+    sample.write_text('mentions SECRET-CODENAME-ALPHA\nmentions internal_project_42\n')
+    extra_res = subprocess.run([scan], cwd=root, env=dict(env, CCH_PRIVACY_EXTRA_PATTERNS_FILE=str(patterns_file)),
+                               capture_output=True, text=True)
+    assert extra_res.returncode == 1, (extra_res.stdout, extra_res.stderr)
+    assert 'worktree:fixture.txt:1: custom-pattern' in extra_res.stdout, extra_res.stdout
+    assert 'worktree:fixture.txt:2: custom-pattern' in extra_res.stdout, extra_res.stdout
+    assert 'SECRET-CODENAME-ALPHA' not in extra_res.stdout + extra_res.stderr
+    assert 'internal_project_42' not in extra_res.stdout + extra_res.stderr
+    missing_res = subprocess.run([scan], cwd=root, env=dict(env, CCH_PRIVACY_EXTRA_PATTERNS_FILE=str(root / 'missing.txt')),
+                                 capture_output=True, text=True)
+    assert missing_res.returncode == 2, (missing_res.stdout, missing_res.stderr)
+    sample.write_text(benign)
 print('privacy-audit: URI placeholders, content-pinned fixture exceptions, git-visible worktree scope, history, guest X11 and ELF passed')
 PY
