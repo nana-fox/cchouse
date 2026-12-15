@@ -103,6 +103,24 @@ public final class ControlConnection {
         throw last
     }
 
+    /// Retries while the app is still booting (`ClientError.notRunning`), rethrowing any other error immediately.
+    public static func waitUntilRunning<Connection>(
+        attempts: Int = 60,
+        intervalMicroseconds: useconds_t = 250_000,
+        sleep: (useconds_t) -> Void = { _ = usleep($0) },
+        attempt: () throws -> Connection
+    ) throws -> Connection? {
+        for _ in 0..<attempts {
+            sleep(intervalMicroseconds)
+            do {
+                return try attempt()
+            } catch ClientError.notRunning {
+                continue
+            }
+        }
+        return nil
+    }
+
     deinit { close(fd) }
 
     public func send(_ data: Data) throws {
@@ -169,9 +187,23 @@ public enum IO {
             var off = 0
             while off < raw.count {
                 let n = write(fd, base + off, raw.count - off)
-                if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-                if n <= 0 { return false }
-                off += n
+                if n > 0 {
+                    off += n
+                    continue
+                }
+                if n < 0 && errno == EINTR { continue }
+                if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let rc = poll(&pfd, 1, -1)
+                    if rc < 0 && errno == EINTR { continue }
+                    if rc <= 0 { return false }
+                    if pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 &&
+                        pfd.revents & Int16(POLLOUT) == 0 {
+                        return false
+                    }
+                    continue
+                }
+                return false
             }
             return true
         }

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -114,12 +115,40 @@ def theme_files(theme, dark):
     return repaired
 
 
+def acquire_lock(fd, timeout=1.0):
+    if threading.current_thread() is threading.main_thread():
+        def on_alarm(_signum, _frame):
+            raise TimeoutError("appearance lock timed out")
+
+        previous_handler = signal.signal(signal.SIGALRM, on_alarm)
+        previous_timer = signal.getitimer(signal.ITIMER_REAL)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
+            if previous_timer[0] > 0 or previous_timer[1] > 0:
+                signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+        return
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("appearance lock timed out")
+            time.sleep(min(0.01, remaining))
+
+
 def merge(updates):
     # The baked-in --serve waits only one second for this lock. No X calls,
     # subprocesses or sleeps inside the read/merge/rename critical section.
     fd = os.open(STATE / "display-scale.lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb"):
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquire_lock(fd, timeout=1.0)
         lines = read(CONFIG).splitlines(keepends=True)
         kept = [line for line in lines if (line.split(None, 1) or [b""])[0] not in updates]
         if kept and not kept[-1].endswith(b"\n"):

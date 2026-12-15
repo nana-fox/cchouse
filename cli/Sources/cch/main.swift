@@ -47,6 +47,9 @@ func connect(code: Int32 = 1) -> ControlConnection {
         return try connectIfRunning()
     } catch ClientError.notRunning {
         if command == .list || command == .plugin(.list) || expectedPeer != nil { fail("cchouse 未运行，请先打开 cchouse.app。", code: code) }
+        if let refusal = DataLayout.check(CCHPaths.resolve(environment: environment).root) {
+            fail("\(refusal)", code: code)
+        }
         if isatty(STDERR_FILENO) == 1 { CLIOutput.diagnostic("正在启动 cchouse…") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -58,9 +61,13 @@ func connect(code: Int32 = 1) -> ControlConnection {
             try process.run()
             process.waitUntilExit()
         } catch { fail("无法打开 cchouse.app", code: code) }
-        for _ in 0..<60 {
-            usleep(250_000)
-            if let connection = try? connectIfRunning() { return connection }
+        guard process.terminationStatus == 0 else { fail("无法打开 cchouse.app", code: code) }
+        do {
+            if let connection = try ControlConnection.waitUntilRunning(attempt: connectIfRunning) {
+                return connection
+            }
+        } catch {
+            fail("\(error)", code: code)
         }
         fail("无法启动 cchouse，请先手动打开 cchouse.app 后重试。", code: code)
     } catch {

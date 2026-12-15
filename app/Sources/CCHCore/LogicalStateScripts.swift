@@ -472,7 +472,12 @@ public enum LogicalStateScripts {
                             buf = sf.read(131072)
                             if not buf:
                                 break
-                            os.write(fd, buf)
+                            view = memoryview(buf)
+                            while view:
+                                written = os.write(fd, view)
+                                if written <= 0:
+                                    sys.exit(\(verifyFailed))
+                                view = view[written:]
                 finally:
                     os.close(fd)
         PY

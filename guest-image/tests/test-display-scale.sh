@@ -210,5 +210,72 @@ cat "$2" >> "$TEST_LOG"
     assert observed[b'Net/ThemeName'] == b'"cchouse-dark"'
     for invalid in ('0', '02', '3'):
         assert apply(['light', invalid]) == 2
+
+    # Real concurrent execution with kernel flock: baked-in `cch-set-display-scale --serve`
+    # holding display-scale.lock across startup xrdb vs live `cch-set-color-scheme` updates,
+    # plus concurrent scheme-only & scale-only helper invocations preserving both keys.
+    real_flock_dir = root / 'real-flock-bin'
+    real_flock_dir.mkdir()
+    (real_flock_dir / 'flock').write_text(f'''#!{sys.executable} -I
+import fcntl, sys, time
+args = sys.argv[1:]
+timeout = None
+i = 0
+while i < len(args):
+    if args[i] == '-w':
+        timeout = float(args[i + 1])
+        i += 2
+    else:
+        fd = int(args[i])
+        i += 1
+deadline = None if timeout is None else time.monotonic() + timeout
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        if deadline is not None and time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.005)
+''')
+    (real_flock_dir / 'flock').chmod(0o755)
+    serve_locked = root / 'serve-locked'
+    (real_flock_dir / 'xrdb').write_text('''#!/bin/sh
+test "$1" = -merge || exit 2
+cat >/dev/null
+: > "$TEST_SERVE_LOCKED"
+sleep 0.2
+''')
+    (real_flock_dir / 'xrdb').chmod(0o755)
+    concurrent_env = dict(environment, PATH=f'{real_flock_dir}:{environment["PATH"]}', DISPLAY='',
+                          TEST_SERVE_LOCKED=str(serve_locked))
+    (config.parent / 'xsettingsd.pid').unlink(missing_ok=True)
+    # 1. --serve holds display-scale.lock during xrdb while cch-set-color-scheme arrives concurrently.
+    config.unlink(missing_ok=True)
+    serve_locked.unlink(missing_ok=True)
+    p_serve = subprocess.Popen(['/bin/sh', files / 'cch-set-display-scale', '--serve'], env=concurrent_env)
+    import time as _time
+    deadline = _time.monotonic() + 3.0
+    while not serve_locked.exists():
+        assert _time.monotonic() < deadline, 'cch-set-display-scale --serve never reached xrdb under lock'
+        _time.sleep(0.01)
+    p_scheme = subprocess.Popen([sys.executable, '-I', helper, 'dark', '2'], env=concurrent_env)
+    assert p_serve.wait(timeout=5) == 0, 'cch-set-display-scale --serve failed'
+    assert p_scheme.wait(timeout=5) == 0, 'cch-set-color-scheme failed under --serve lock contention'
+    final_lines = config.read_text().splitlines()
+    assert 'Xft/DPI 196608' in final_lines, final_lines
+    assert 'Net/ThemeName "cchouse-dark"' in final_lines, final_lines
+    # 2. Concurrent scheme-only and scale-only cch-set-color-scheme calls preserve both keys.
+    (config.parent / 'xsettingsd.pid').unlink(missing_ok=True)
+    for idx in range(6):
+        scheme_arg = 'dark' if idx % 2 == 0 else 'light'
+        scale_arg = '2' if idx % 2 == 0 else '1'
+        p_a = subprocess.Popen([sys.executable, '-I', helper, scheme_arg], env=concurrent_env)
+        p_b = subprocess.Popen([sys.executable, '-I', helper, '-', scale_arg], env=concurrent_env)
+        assert p_a.wait(timeout=5) == 0, f'cch-set-color-scheme scheme failed on iter {idx}'
+        assert p_b.wait(timeout=5) == 0, f'cch-set-color-scheme scale failed on iter {idx}'
+        lines = config.read_text().splitlines()
+        assert f'Xft/DPI {98304 * int(scale_arg)}' in lines, lines
+        assert f'Net/ThemeName "cchouse-{scheme_arg}"' in lines, lines
 print('guest display: DRM updates, native scale, startup, merged Xft and XSettings in either order')
 PY
