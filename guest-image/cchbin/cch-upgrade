@@ -19,10 +19,16 @@ DIRECTORIES = tuple(map(Path, ("/mnt/cchapps", "/mnt/cchappmeta", "/etc/xdg/auto
 LINKS = {Path("/usr/local/bin/cch-desktop-browser"): "cch-desktop-client",
          DIRECTORIES[-1] / "xdg-open": "/usr/local/bin/cch-desktop-client"}
 # Only these shipped defaults may be replaced. All other entries are add-only.
+# Entries in OPTIONAL_WHEN_MISSING were introduced in v0.1.21+ so they are absent on
+# v0.1.9-v0.1.20 rootfs but present with earlier stock hashes on v0.1.21-v0.1.24 rootfs.
+OPTIONAL_WHEN_MISSING = frozenset({"cch-desktop-session-probe"})
 LEGACY = {
     "cch-chromium": (
         "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
         "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
+    ),
+    "cch-desktop-session-probe": (
+        "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
     ),
     "cch-guestd.service": (
         "e31ee62ed6010d14603746009e42730b7c353d89dbddad39586a28baf937799d",
@@ -94,7 +100,7 @@ def pending_files(files):
         try:
             info = path.lstat()
         except FileNotFoundError:
-            require(legacy is None)
+            require(legacy is None or path.name in OPTIONAL_WHEN_MISSING)
             pending.append(path)
             continue
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024)

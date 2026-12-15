@@ -130,7 +130,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         known_stock_sha256: &[
             "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
             "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
-            "9caf0ed0958103bf023e0d661ff136800919dc49463aed5f51aeaed75848de76",
+            "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -141,7 +141,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         target_bytes: CCH_DESKTOP_SESSION_PROBE_BYTES,
         known_stock_sha256: &[
             "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
-            "96041876fbd68b89d4785339d3cf680acc8d12080b09250a65414734290d7678",
+            "871064f1746b11a71506d249d07ba79dafd913f5432941e91e6c80cca8a2cced",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -1045,6 +1045,39 @@ mod tests {
         );
     }
 
+    const MANAGED_SOURCES: &[(&str, &str)] = &[
+        ("usr/local/bin/cch-chromium", "cch-chromium"),
+        (
+            "usr/local/bin/cch-desktop-session-probe",
+            "cch-desktop-session-probe",
+        ),
+        (
+            "etc/systemd/user/app.slice.d/90-cch-desktop.conf",
+            "cch-desktop-memory.conf",
+        ),
+        (
+            "etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (
+            "etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
+            "cch-session-slice.conf",
+        ),
+        (".config/openbox/rc.xml", "openbox-rc.xml"),
+    ];
+
     #[test]
     fn managed_manifest_matches_repo_guest_image_files_byte_for_byte() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1053,42 +1086,10 @@ mod tests {
             .parent()
             .unwrap();
         let files_dir = repo_root.join("guest-image/files");
-        let expected_sources: &[(&str, &str)] = &[
-            ("usr/local/bin/cch-chromium", "cch-chromium"),
-            (
-                "usr/local/bin/cch-desktop-session-probe",
-                "cch-desktop-session-probe",
-            ),
-            (
-                "etc/systemd/user/app.slice.d/90-cch-desktop.conf",
-                "cch-desktop-memory.conf",
-            ),
-            (
-                "etc/systemd/user/gnome-keyring-daemon.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-desktop-portal.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (
-                "etc/systemd/user/xdg-permission-store.service.d/90-cch-desktop.conf",
-                "cch-session-slice.conf",
-            ),
-            (".config/openbox/rc.xml", "openbox-rc.xml"),
-        ];
 
-        assert_eq!(MANAGED_FILES.len(), expected_sources.len());
+        assert_eq!(MANAGED_FILES.len(), MANAGED_SOURCES.len());
         let mut seen = BTreeSet::new();
-        for (entry, (rel_path, source_name)) in MANAGED_FILES.iter().zip(expected_sources) {
+        for (entry, (rel_path, source_name)) in MANAGED_FILES.iter().zip(MANAGED_SOURCES) {
             assert_eq!(entry.rel_path, *rel_path);
             assert!(seen.insert((entry.ownership as u8, entry.rel_path)));
             assert_eq!(entry.mode & !0o0777, 0);
@@ -1746,22 +1747,16 @@ mod tests {
             }
         }
 
-        // Cross-check every managed file whose source appears in cch-upgrade LEGACY.
-        let managed_sources: &[(&str, &str)] = &[
-            ("usr/local/bin/cch-chromium", "cch-chromium"),
-            (".config/openbox/rc.xml", "openbox-rc.xml"),
-        ];
-        for (rel_path, source_name) in managed_sources {
-            let entry = MANAGED_FILES
-                .iter()
-                .find(|m| m.rel_path == *rel_path)
-                .expect("managed entry present");
-            let legacy_hashes = legacy_map
-                .get(*source_name)
-                .unwrap_or_else(|| panic!("missing LEGACY entry for {source_name}"));
+        // Cross-check EVERY MANAGED_FILES entry that also appears in cch-upgrade managed_files:
+        // any file with historical (non-current) stock hashes in refresh.rs OR an entry in
+        // cch-upgrade LEGACY must match bidirectionally with exact hash equality.
+        assert_eq!(MANAGED_FILES.len(), MANAGED_SOURCES.len());
+        let mut checked_legacy = 0usize;
+        for (entry, (rel_path, source_name)) in MANAGED_FILES.iter().zip(MANAGED_SOURCES) {
+            assert_eq!(entry.rel_path, *rel_path);
             assert!(
-                !legacy_hashes.is_empty(),
-                "empty LEGACY entry for {source_name}"
+                upgrade_src.contains(source_name),
+                "managed source {source_name} expected in cch-upgrade"
             );
 
             // Deduplication check on known_stock_sha256.
@@ -1773,24 +1768,30 @@ mod tests {
                 "duplicate hash in known_stock_sha256 for {rel_path}"
             );
 
-            // Every cch-upgrade LEGACY hash must be recognized by refresh.rs.
-            for legacy_hash in legacy_hashes {
-                assert!(
-                    known_set.contains(legacy_hash),
-                    "cch-upgrade LEGACY hash {legacy_hash} for {source_name} missing from refresh.rs known_stock_sha256"
+            let current_hash = sha256_hex(entry.target_bytes);
+            let historical_hashes: BTreeSet<String> = known_set
+                .iter()
+                .filter(|hash| *hash != &current_hash)
+                .cloned()
+                .collect();
+            let legacy_hashes = legacy_map.get(*source_name);
+
+            if !historical_hashes.is_empty() || legacy_hashes.is_some() {
+                checked_legacy += 1;
+                let legacy_hashes = legacy_hashes.unwrap_or_else(|| {
+                    panic!(
+                        "refresh.rs has historical stock hashes for {source_name} ({historical_hashes:?}) missing from cch-upgrade LEGACY"
+                    )
+                });
+                assert_eq!(
+                    legacy_hashes, &historical_hashes,
+                    "cch-upgrade LEGACY and refresh.rs historical hashes diverged for {source_name}"
                 );
             }
-
-            // Every historical (non-current) hash in refresh.rs must also be in cch-upgrade LEGACY.
-            let current_hash = sha256_hex(entry.target_bytes);
-            for known_hash in &known_set {
-                if known_hash != &current_hash {
-                    assert!(
-                        legacy_hashes.contains(known_hash),
-                        "refresh.rs historical hash {known_hash} for {source_name} missing from cch-upgrade LEGACY"
-                    );
-                }
-            }
         }
+        assert!(
+            checked_legacy >= 3,
+            "expected at least cch-chromium, cch-desktop-session-probe, and openbox-rc.xml in LEGACY cross-check"
+        );
     }
 }

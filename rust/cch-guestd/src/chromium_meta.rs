@@ -12,6 +12,13 @@ pub const SINGLETON_ARTIFACTS: &[&str] = &[
 /// Direct Chromium ELF path used instead of the Debian `/usr/bin/chromium` wrapper script.
 pub const CHROMIUM_BINARY: &str = "/usr/lib/chromium/chromium";
 
+/// Desktop entry name exported by Debian's `/usr/bin/chromium` wrapper so Chromium derives
+/// `WM_CLASS=chromium/Chromium` rather than upstream's `chromium-browser/Chromium-browser`.
+pub const CHROMIUM_DESKTOP_ID: &str = "chromium.desktop";
+
+/// Wrapper path exported as `CHROME_WRAPPER` for Chromium relaunch / desktop shortcut consistency.
+pub const CHROMIUM_WRAPPER_PATH: &str = "/usr/bin/chromium";
+
 /// Debian Safe Browsing / Google API key definitions sourced without running other `/etc/chromium.d/*` hooks.
 pub const CHROMIUM_APIKEYS_PATH: &str = "/etc/chromium.d/apikeys";
 
@@ -255,9 +262,11 @@ mod tests {
         let script = std::fs::read_to_string(repo_root.join("guest-image/files/cch-chromium"))
             .expect("read guest-image/files/cch-chromium");
 
-        // Must source only /etc/chromium.d/apikeys and must not override TMPDIR or call /usr/bin/chromium.
+        // Must export Debian desktop identity (preserving WM_CLASS=chromium/Chromium), source only
+        // /etc/chromium.d/apikeys, and never override TMPDIR or execute /usr/bin/chromium.
+        assert!(script.contains(&format!("export CHROME_DESKTOP={CHROMIUM_DESKTOP_ID}")));
+        assert!(script.contains(&format!("export CHROME_WRAPPER={CHROMIUM_WRAPPER_PATH}")));
         assert!(script.contains(CHROMIUM_APIKEYS_PATH));
-        assert!(!script.contains("/usr/bin/chromium"));
         assert!(!script.contains("TMPDIR"));
 
         // Reconstruct logical shell lines by joining trailing backslashes.
@@ -276,6 +285,12 @@ mod tests {
                 logical_lines.push(std::mem::take(&mut current));
             }
         }
+        assert!(
+            !logical_lines
+                .iter()
+                .any(|line| line.starts_with(CHROMIUM_WRAPPER_PATH)),
+            "cch-chromium must not execute {CHROMIUM_WRAPPER_PATH}"
+        );
         let launch_line = logical_lines
             .iter()
             .find(|line| line.starts_with(CHROMIUM_BINARY))

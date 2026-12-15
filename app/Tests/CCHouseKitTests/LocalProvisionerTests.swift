@@ -62,7 +62,7 @@ final class LocalProvisionerTests: XCTestCase {
 
     func testBundledManifestVersionLocksGuestFilesRecipe() throws {
         let pinnedManifestVersion = "13.20261215.1"
-        let pinnedRecipeDigest = "80335e5c5ad0482c7a2bfb5b329baccf0b9429c28eeb7dd6814b06a0ccc3fed1"
+        let pinnedRecipeDigest = "0f8df0b53ef601353780a49949eca15755e51c65221b0483670cb95c71b7d640"
         let updateInstructions = "When guest-image/files/ changes, bump manifest_version in "
             + "app/Resources/runtime-manifest.json, recompute disk_id, and update the pinned version and recipe digest in this test."
         let manifestURL = appDirectory.appendingPathComponent("Resources/runtime-manifest.json")

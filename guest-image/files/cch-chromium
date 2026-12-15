@@ -1,6 +1,9 @@
 #!/bin/sh
 # Keep one maximized Chromium alive (⌘W on the last tab exits it). Profile stays on the local ext4 disk.
 # Launch /usr/lib/chromium/chromium directly (sourcing only apikeys) so /dev/shm is used without Debian wrapper flags.
+# Preserve Debian wrapper desktop identity so WM_CLASS stays chromium/Chromium for X11 and Openbox rules.
+export CHROME_DESKTOP=chromium.desktop
+export CHROME_WRAPPER=/usr/bin/chromium
 if [ -r /etc/chromium.d/apikeys ]; then
   . /etc/chromium.d/apikeys
 fi

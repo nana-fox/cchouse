@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory:
     fake_chromium_bin = tmp / "chromium-direct-stub"
     fake_chromium_bin.write_text(f"""#!/bin/sh
 printf '%s\\n' "$*" >> "{chrome_log}"
-printf 'GOOGLE_API_KEY=%s\\n' "${{GOOGLE_API_KEY:-}}" >> "{chrome_env_log}"
+printf 'CHROME_DESKTOP=%s CHROME_WRAPPER=%s GOOGLE_API_KEY=%s\\n' "${{CHROME_DESKTOP:-}}" "${{CHROME_WRAPPER:-}}" "${{GOOGLE_API_KEY:-}}" >> "{chrome_env_log}"
 # Rotate token after first launch so the restart loop terminates cleanly on iteration 2.
 printf 'rotated-token\\n' > "{token_file}"
 exit 0
@@ -104,7 +104,8 @@ exit 0
     chromium_src = chromium.read_text()
     assert "/usr/lib/chromium/chromium" in chromium_src
     assert "/etc/chromium.d/apikeys" in chromium_src
-    assert "/usr/bin/chromium" not in chromium_src
+    assert "export CHROME_DESKTOP=chromium.desktop" in chromium_src
+    assert "export CHROME_WRAPPER=/usr/bin/chromium" in chromium_src
     assert "TMPDIR" not in chromium_src
 
     chromium_isolated = (
@@ -138,7 +139,10 @@ exit 0
     assert res.returncode == 0
     lines = chrome_log.read_text().splitlines()
     assert len(lines) == 1, f"expected single launch before token rotation, got {lines}"
-    assert chrome_env_log.read_text().strip() == "GOOGLE_API_KEY=test-sb-key"
+    assert (
+        chrome_env_log.read_text().strip()
+        == "CHROME_DESKTOP=chromium.desktop CHROME_WRAPPER=/usr/bin/chromium GOOGLE_API_KEY=test-sb-key"
+    )
     for flag in (
         "--no-first-run",
         "--no-default-browser-check",
@@ -181,7 +185,10 @@ exit 0
     )
     assert res.returncode == 0
     assert len(chrome_log.read_text().splitlines()) == 1
-    assert chrome_env_log.read_text().strip() == "GOOGLE_API_KEY="
+    assert (
+        chrome_env_log.read_text().strip()
+        == "CHROME_DESKTOP=chromium.desktop CHROME_WRAPPER=/usr/bin/chromium GOOGLE_API_KEY="
+    )
 
     # 4. openbox-rc.xml: Chromium browser windows fullscreen/undecorated, pop-ups decorated/floating/centered.
     import xml.etree.ElementTree as ET
@@ -285,6 +292,12 @@ exit 0
     )
     assert ok is False
     assert calls == []
+
+    # Case 5d: total process deadline stays strictly <= 10s (below outer timeout -k 1 12).
+    assert probe_mod.TOTAL_BUDGET_SECS <= 10.0
+    assert probe_mod.remaining_budget(105.0, 2.0, monotonic_fn=lambda: 100.0) == 2.0
+    assert abs(probe_mod.remaining_budget(100.4, 2.0, monotonic_fn=lambda: 100.0) - 0.4) < 1e-6
+    assert probe_mod.remaining_budget(100.0, 2.0, monotonic_fn=lambda: 100.1) is None
 
     # 6. cch-x-session: fallback to openbox when D-Bus bus or Xauthority is missing
     openbox_log = tmp / "openbox.log"

@@ -26,7 +26,15 @@ PORTAL_SERVICES = (
 START_SERVICE_ATTEMPTS = 3
 START_SERVICE_TIMEOUT_MS = 2500
 START_SERVICE_RETRY_DELAYS = (0.25, 0.5)
-START_SERVICE_BUDGET_SECS = 7.0
+TOTAL_BUDGET_SECS = 10.0
+FINALIZE_RESERVE_SECS = 1.5
+
+
+def remaining_budget(deadline, cap, *, monotonic_fn=time.monotonic):
+    remaining = deadline - monotonic_fn()
+    if remaining <= 0:
+        return None
+    return min(cap, remaining)
 
 
 def start_service_with_retry(
@@ -67,10 +75,16 @@ def start_service_with_retry(
     return False
 
 
-def keyring(connection):
+def keyring(connection, *, deadline=None, monotonic_fn=time.monotonic):
     def call(path, interface, method, signature, args):
+        call_timeout_ms = 1500
+        if deadline is not None:
+            rem = remaining_budget(deadline, 1.5, monotonic_fn=monotonic_fn)
+            if rem is None:
+                raise TimeoutError("session probe deadline exceeded")
+            call_timeout_ms = max(1, int(rem * 1000))
         return connection.call_sync(BUS, path, interface, method, GLib.Variant(signature, args),
-                                    None, Gio.DBusCallFlags.NONE, 1500, None).unpack()
+                                    None, Gio.DBusCallFlags.NONE, call_timeout_ms, None).unpack()
 
     _, session = call(ROOT, SERVICE, "OpenSession", "(sv)", ("plain", GLib.Variant("s", "")))
     try:
@@ -111,21 +125,29 @@ def keyring(connection):
                             "(a{sv}(oayays)b)", (properties, (session, b"", secret, "application/octet-stream"), False))
         if prompt != "/" or item == "/":
             return False
+        deleted = False
         try:
             observed = call(item, "org.freedesktop.Secret.Item", "GetSecret", "(o)", (session,))[0]
         finally:
-            if call(item, "org.freedesktop.Secret.Item", "Delete", "()", ())[0] != "/":
-                return False
-        return bytes(observed[2]) == secret
+            deleted = call(item, "org.freedesktop.Secret.Item", "Delete", "()", ())[0] == "/"
+        return deleted and bytes(observed[2]) == secret
     finally:
         call(session, "org.freedesktop.Secret.Session", "Close", "()", ())
 
 
 def main():
-    if subprocess.check_output(
-        ["/usr/bin/xdg-mime", "query", "default", "x-scheme-handler/claude"],
-        timeout=2
-    ).strip() != b"cch-desktop.desktop":
+    deadline = time.monotonic() + TOTAL_BUDGET_SECS
+    setup_deadline = deadline - FINALIZE_RESERVE_SECS
+    xdg_timeout = remaining_budget(setup_deadline, 2.0)
+    if xdg_timeout is None:
+        return
+    try:
+        if subprocess.check_output(
+            ["/usr/bin/xdg-mime", "query", "default", "x-scheme-handler/claude"],
+            timeout=xdg_timeout
+        ).strip() != b"cch-desktop.desktop":
+            return
+    except subprocess.SubprocessError:
         return
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "cch-desktop"
     token = (runtime / "session-token").read_text().strip()
@@ -134,21 +156,30 @@ def main():
     address = f"unix:path={runtime.parent}/bus"
     if os.environ["DBUS_SESSION_BUS_ADDRESS"] != address:
         return
-    for _ in range(40):
+    ready_deadline = min(setup_deadline, time.monotonic() + 4.0)
+    while True:
         if (runtime / "ready").is_file() and (runtime / "ime.sock").is_socket():
             break
-        time.sleep(0.1)
-    else:
-        return
+        wait = remaining_budget(ready_deadline, 0.1)
+        if wait is None:
+            return
+        time.sleep(wait)
     connection = Gio.DBusConnection.new_for_address_sync(
         address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
         Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
     if not Path("/usr/bin/gnome-keyring-daemon").is_file():
         return
     try:
-        subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], timeout=3, check=True)
+        reload_timeout = remaining_budget(setup_deadline, 2.0)
+        if reload_timeout is None:
+            return
+        subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"],
+                       timeout=reload_timeout, check=True)
+        keyring_timeout = remaining_budget(setup_deadline, 3.0)
+        if keyring_timeout is None:
+            return
         subprocess.run(["/usr/bin/systemctl", "--user", "start", "gnome-keyring-daemon.service"],
-                       timeout=4, check=True)
+                       timeout=keyring_timeout, check=True)
     except subprocess.SubprocessError:
         return
     with socket.socket(socket.AF_UNIX) as ibus_socket:
@@ -159,17 +190,19 @@ def main():
             return
 
     def owner(name):
+        rem = remaining_budget(deadline, 1.5)
+        if rem is None:
+            raise TimeoutError("session probe deadline exceeded")
         return connection.call_sync(
             "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
             "GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)), None,
-            Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+            Gio.DBusCallFlags.NONE, max(1, int(rem * 1000)), None).unpack()[0]
 
-    portal_deadline = time.monotonic() + START_SERVICE_BUDGET_SECS
     for name in PORTAL_SERVICES:
-        if not start_service_with_retry(connection, name, deadline=portal_deadline):
+        if not start_service_with_retry(connection, name, deadline=setup_deadline):
             return
     try:
-        ready = keyring(connection)
+        ready = keyring(connection, deadline=deadline)
     except (GLib.Error, OSError, subprocess.SubprocessError):
         ready = False
     try:
@@ -182,7 +215,7 @@ def main():
             "dbus": owner("org.freedesktop.DBus"),
             "ibus": ibus,
         }
-    except GLib.Error:
+    except (GLib.Error, TimeoutError):
         return
     fd, name = tempfile.mkstemp(dir=runtime, prefix=".session.")
     try:

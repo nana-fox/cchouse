@@ -28,8 +28,8 @@ use super::{
 };
 use crate::{
     chromium_meta::{
-        CHROMIUM_APIKEYS_PATH, CHROMIUM_BINARY, CHROMIUM_FALLBACK_ARGS, is_chromium_exe,
-        load_chromium_apikeys,
+        CHROMIUM_APIKEYS_PATH, CHROMIUM_BINARY, CHROMIUM_DESKTOP_ID, CHROMIUM_FALLBACK_ARGS,
+        CHROMIUM_WRAPPER_PATH, is_chromium_exe, load_chromium_apikeys,
     },
     protocol::{MAX_CLIPBOARD, MAX_LINE, MAX_PASTE, line, validate_url},
 };
@@ -550,6 +550,9 @@ where
 
 fn build_chromium_fallback_command(user: &GuestUser, url: &str) -> io::Result<Command> {
     let mut browser = user.command(CHROMIUM_BINARY, Spawn::default())?;
+    browser
+        .env("CHROME_DESKTOP", CHROMIUM_DESKTOP_ID)
+        .env("CHROME_WRAPPER", CHROMIUM_WRAPPER_PATH);
     for (key, value) in load_chromium_apikeys(Path::new(CHROMIUM_APIKEYS_PATH)) {
         browser.env(key, value);
     }
@@ -1199,6 +1202,12 @@ mod tests {
         let command = build_chromium_fallback_command(&user, url).unwrap();
         let std_cmd = command.as_std();
         assert_eq!(std_cmd.get_program(), CHROMIUM_BINARY);
+        let envs: Vec<(&str, Option<&str>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|val| val.to_str())))
+            .collect();
+        assert!(envs.contains(&("CHROME_DESKTOP", Some(CHROMIUM_DESKTOP_ID))));
+        assert!(envs.contains(&("CHROME_WRAPPER", Some(CHROMIUM_WRAPPER_PATH))));
         let args: Vec<&str> = std_cmd
             .get_args()
             .map(|arg| arg.to_str().unwrap())
