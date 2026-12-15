@@ -493,16 +493,20 @@ private struct ExtensionRow: View {
                         .accessibilityHidden(true)
                 }
                 if checkbox.guidance == nil, let action = checkbox.recovery {
-                    Button(action.rawValue) {
+                    let recoveryButton = Button(action.rawValue) {
                         switch action {
                         case .disconnect, .restore: _ = stopUse()
                         case .check, .guide: break
                         case .retry: refresh()
                         }
                     }
-                    .buttonStyle(.ccLinkQuiet)
                     .fixedSize()
                     .accessibilityLabel("\(action.rawValue) \(name) 本机接入")
+                    if action == .disconnect {
+                        recoveryButton.buttonStyle(.ccLinkQuiet)
+                    } else {
+                        recoveryButton.buttonStyle(.ccLink)
+                    }
                 }
             }
             if let guidance = checkbox.guidance {
@@ -521,13 +525,14 @@ private struct ExtensionRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(guidance.text)
                     .font(.cc(.caption))
-                    .foregroundStyle(Palette.ink2)
+                    .foregroundStyle(Palette.natText)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
                     Button(guidance.actionTitle) {
                         performHostGuidanceAction(guidance.action)
                     }
                     .buttonStyle(.ccLink)
+                    .padding(.leading, -5)
                     .controlSize(.small)
                     Button("重新检测") { refresh() }
                         .buttonStyle(.ccLinkQuiet)
@@ -537,8 +542,8 @@ private struct ExtensionRow: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(Palette.infoBg))
-        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), Palette.infoBorder)
+        .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(Palette.natBg))
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), Palette.natBorder)
     }
 
     private func performHostGuidanceAction(_ action: PluginRowSpec.HostCheckbox.InlineGuidance.Action) {

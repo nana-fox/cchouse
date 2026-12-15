@@ -354,13 +354,41 @@ final class NodeWizard: ObservableObject {
         }
     }
 
+    static let buildingCreateStage = "正在创建账号环境…"
+    static let buildingStartStage = "正在启动账号…"
+
+    var canRetryFromFailed: Bool {
+        guard case .failed = phase else { return false }
+        if createsWithoutNode {
+            return nameError == nil && accountID != nil && model.canCreateAccount
+        }
+        return nameError == nil && exitClassification.blockingMessage == nil
+            && (!usesRelay || frontClassification.blockingMessage == nil)
+            && firstHop != nil && (isReplace || model.canCreateAccount)
+    }
+
+    func retryFailed() {
+        guard canRetryFromFailed else { return }
+        if createsWithoutNode {
+            phase = .edit
+            createWithoutNode()
+            return
+        }
+        if case .failed = dial {
+            resolveGen += 1
+            dial = .notNeeded
+        }
+        phase = .edit
+        runCheck()
+    }
+
     private func create(id: AccountID, network: NetworkMode, node: NodeSpec?,
                         secret: ProxySecret?, probe: AccountConfig.Probe?) {
         if case .building = phase { return }
         let display = displayName
         let store = model.store
         buildingName = display
-        phase = .building(0.35, "")
+        phase = .building(0.35, Self.buildingCreateStage)
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try store.create(id: id, displayName: display,
@@ -372,7 +400,7 @@ final class NodeWizard: ObservableObject {
             case .success(let config):
                 let rt = model.added(config)
                 model.tab = .overview
-                phase = .building(0.72, "")
+                phase = .building(0.72, Self.buildingStartStage)
                 rt.start { [self] result in
                     switch result {
                     case .success: self.phase = .ready(id)
@@ -451,8 +479,15 @@ struct NodeSheetPage {
             }
         case .createdIncomplete(let message):
             ErrorNote(text: message)
-        case .building(let p, _):
-            Text("正在创建「\(wizard.buildingName ?? wizard.displayName)」").bold().foregroundStyle(Palette.ink)
+        case .building(let p, let stage):
+            VStack(alignment: .leading, spacing: 4) {
+                Text("正在创建「\(wizard.buildingName ?? wizard.displayName)」").bold().foregroundStyle(Palette.ink)
+                if !stage.isEmpty {
+                    Text(stage)
+                        .font(.cc(.footnote))
+                        .foregroundStyle(Palette.ink2)
+                }
+            }
             WizardProgressBar(value: p)
         case .ready(let id):
             HStack(spacing: 8) {
@@ -504,10 +539,15 @@ struct NodeSheetPage {
                     HStack(spacing: 4) {
                         Image(systemName: wizard.isRelayVisible ? "chevron.down" : "chevron.right")
                             .font(.cc(.inline, weight: .semibold))
-                        Text(wizard.usesRelay && !wizard.isRelayVisible ? "高级：通过中转连接（已启用）" : "高级：通过中转连接")
+                        Text(wizard.frontNeedsAttention
+                             ? "高级：通过中转连接（需修正）"
+                             : (wizard.usesRelay && !wizard.isRelayVisible ? "高级：通过中转连接（已启用）" : "高级：通过中转连接"))
                     }
                 }
                 .buttonStyle(.ccLink)
+                .padding(.leading, -5)
+                .disabled(wizard.frontNeedsAttention)
+                .help(wizard.frontNeedsAttention ? "请先修正或清空中转网络" : "")
                 Spacer()
             }
             if wizard.isRelayVisible {
@@ -619,7 +659,11 @@ struct NodeSheetPage {
         case .createdIncomplete:
             return CCSheetFooter(primary: .init(title: "关闭") { model.sheet = nil })
         case .failed:
-            return CCSheetFooter(leading: .init(title: "返回") { wizard.returnToEdit() }, secondary: cancel)
+            return CCSheetFooter(leading: .init(title: "返回") { wizard.returnToEdit() },
+                                 secondary: cancel,
+                                 primary: .init(title: "重试", disabled: !wizard.canRetryFromFailed) {
+                wizard.retryFailed()
+            })
         case .passed:
             return CCSheetFooter(
                 leading: .init(title: wizard.spec.secondaryTitle ?? "返回") { wizard.returnToEdit() },
@@ -670,6 +714,7 @@ private struct ProxyConversionBox: View {
             HStack(spacing: 12) {
                 Button("按 SOCKS5 填入") { apply(conversion.socks5) }
                     .buttonStyle(.ccLink)
+                    .padding(.leading, -5)
                 Button("按 HTTP 填入") { apply(conversion.http) }
                     .buttonStyle(.ccLink)
             }

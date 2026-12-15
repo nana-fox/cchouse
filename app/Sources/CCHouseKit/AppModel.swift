@@ -811,6 +811,7 @@ final class AppModel: ObservableObject {
     // MARK: cch CLI
 
     func refreshCLI() { cliStatus = CLIInstaller.current.status }
+    func clearCLIError() { cliError = nil }
 
     /// Installs both CLI links and repairs administrator installs in place.
     func installCLI() {
@@ -2089,8 +2090,22 @@ final class AppModel: ObservableObject {
     func showToast(_ message: String, undo: (() -> Void)? = nil, duration: TimeInterval? = nil) {
         toast = Toast(message: message, undo: undo)
         toastTimer?.invalidate()
-        toastTimer = mainTimer(withTimeInterval: duration ?? (undo == nil ? 2.2 : 4.5), repeats: false) { [weak self] _ in
+        let timeout = duration ?? (undo == nil ? 2.2 : 4.5)
+        toastTimer = mainTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
             self?.toast = nil
+        }
+    }
+
+    func setToastHovered(_ hovered: Bool) {
+        guard let current = toast, current.undo != nil else { return }
+        toastTimer?.invalidate()
+        if hovered {
+            toastTimer = nil
+        } else {
+            let toastID = current.id
+            toastTimer = mainTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+                if self?.toast?.id == toastID { self?.toast = nil }
+            }
         }
     }
 

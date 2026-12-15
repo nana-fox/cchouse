@@ -461,46 +461,7 @@ struct RestoreBackupSheet {
     var content: some View {
         switch flow.phase {
         case .pickFile:
-            CCFormField("备份") {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .center, spacing: 8) {
-                        CCTextField(
-                            text: Binding(
-                                get: { flow.sourceInput },
-                                set: { flow.setSourceInput($0) }
-                            ),
-                            placeholder: "粘贴备份链接，或选择备份文件",
-                            invalid: flow.sourceError != nil
-                        )
-                        .help(flow.selectedURL?.path ?? "")
-                        Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
-                    }
-                    .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                        handleFileDrop(providers)
-                    }
-                    if let sourceError = flow.sourceError {
-                        Text(sourceError)
-                            .font(.cc(.footnote))
-                            .foregroundStyle(Palette.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            CCFormField("备份密码") {
-                CCTextField(
-                    text: Binding(
-                        get: { flow.passphrase },
-                        set: { newValue in
-                            flow.passphrase = newValue
-                            flow.passphraseError = nil
-                        }
-                    ),
-                    placeholder: "输入备份时设置的密码",
-                    style: .secure(reveal: $flow.showPassphrase),
-                    error: flow.passphraseError
-                )
-            }
+            RestorePickFileForm(flow: flow, chooseBackupFile: chooseBackupFile, handleFileDrop: handleFileDrop)
 
         case .verifyingLink:
             Text("正在验证密码…")
@@ -691,6 +652,22 @@ struct RestoreBackupSheet {
         }
     }
 
+    struct DropValidationError: Error, Equatable {
+        let message: String
+    }
+
+    static func validateDroppedBackupURL(_ url: URL) -> Result<URL, DropValidationError> {
+        guard url.isFileURL else { return .failure(.init(message: "请拖入 .cchbackup 备份文件")) }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return .failure(.init(message: "请拖入 .cchbackup 备份文件，不支持文件夹"))
+        }
+        guard url.pathExtension.lowercased() == "cchbackup" else {
+            return .failure(.init(message: "仅支持 .cchbackup 格式的备份文件"))
+        }
+        return .success(url)
+    }
+
     private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
@@ -706,10 +683,76 @@ struct RestoreBackupSheet {
             }
             guard let url else { return }
             Task { @MainActor in
-                flow.selectedURL = url
+                switch Self.validateDroppedBackupURL(url) {
+                case .success(let validURL):
+                    flow.selectedURL = validURL
+                case .failure(let error):
+                    flow.sourceError = error.message
+                }
             }
         }
         return true
+    }
+}
+
+private struct RestorePickFileForm: View {
+    @ObservedObject var flow: RestoreFlow
+    let chooseBackupFile: () -> Void
+    let handleFileDrop: ([NSItemProvider]) -> Bool
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            CCFormField("备份") {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center, spacing: 8) {
+                        CCTextField(
+                            text: Binding(
+                                get: { flow.sourceInput },
+                                set: { flow.setSourceInput($0) }
+                            ),
+                            placeholder: "粘贴备份链接，或拖入 / 选择备份文件",
+                            invalid: flow.sourceError != nil
+                        )
+                        .help(flow.selectedURL?.path ?? "")
+                        Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
+                    }
+                    if let sourceError = flow.sourceError {
+                        Text(sourceError)
+                            .font(.cc(.footnote))
+                            .foregroundStyle(Palette.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            CCFormField("备份密码") {
+                CCTextField(
+                    text: Binding(
+                        get: { flow.passphrase },
+                        set: { newValue in
+                            flow.passphrase = newValue
+                            flow.passphraseError = nil
+                        }
+                    ),
+                    placeholder: "输入备份时设置的密码",
+                    style: .secure(reveal: $flow.showPassphrase),
+                    error: flow.passphraseError
+                )
+            }
+        }
+        .padding(isDropTargeted ? 8 : 0)
+        .background(
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                .fill(isDropTargeted ? Palette.accentSoft : .clear)
+        )
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous),
+                        isDropTargeted ? Palette.accent : .clear,
+                        width: isDropTargeted ? 1.5 : 0)
+        .animation(.easeOut(duration: 0.14), value: isDropTargeted)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleFileDrop(providers)
+        }
     }
 }
 

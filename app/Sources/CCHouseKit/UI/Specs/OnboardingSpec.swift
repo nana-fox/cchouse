@@ -15,6 +15,13 @@ struct OnboardingSpec: Equatable, Encodable {
             case .start: return "怎么开始用"
             }
         }
+
+        func stepping(by delta: Int) -> Self {
+            let all = Self.allCases
+            guard let index = all.firstIndex(of: self) else { return self }
+            let next = min(max(index + delta, 0), all.count - 1)
+            return all[next]
+        }
     }
 
     enum Surface: String, CaseIterable, Codable {

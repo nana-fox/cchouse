@@ -36,7 +36,10 @@ struct PreferencesSheet: View {
             Spacer()
             Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         }
-        .onAppear { model.refreshDiskUsage() }
+        .onAppear {
+            model.clearCLIError()
+            model.refreshDiskUsage()
+        }
     }
 
     private var usage: MaintenanceCenter.DiskReport? { previewUsage ?? model.maintenance.usage }
@@ -166,13 +169,17 @@ struct PreferencesSheet: View {
     }
 
     private var usageRow: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text("磁盘占用").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
-            Text(usage.map { "共 \(DiskUsage.format($0.total))" } ?? "正在计算…")
-                .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
+        CCSettingsRow(title: "磁盘占用") {
+            Text(Self.diskUsageText(usage))
+                .font(.cc(.footnote))
+                .monospacedDigit()
+                .foregroundStyle(Palette.ink2)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    static func diskUsageText(_ usage: MaintenanceCenter.DiskReport?) -> String {
+        guard let usage else { return "正在计算…" }
+        return usage.total == 0 ? "0 MB" : "共 \(DiskUsage.format(usage.total))"
     }
 
     @ViewBuilder private var cliRow: some View {
@@ -222,7 +229,9 @@ struct PreferencesSheet: View {
                             }
                             .id(hint)
                         }
-                        Button("安装到系统目录（需管理员权限）") { model.installCLIAsAdmin() }.buttonStyle(.ccLink)
+                        Button("安装到系统目录（需管理员权限）") { model.installCLIAsAdmin() }
+                            .buttonStyle(.ccLink)
+                            .padding(.leading, -5)
                     }
                     .padding(.horizontal, 11).padding(.vertical, 9)
                     // A white inset, so it does not stack a second gray on the group's surface.
@@ -266,13 +275,16 @@ struct AppearancePreferenceRows: View {
         if model.global.terminalTheme == .custom {
             CCGroupDivider()
             let colors = model.global.terminalCustomColors ?? .initial
-            CCSettingsRow(title: "自定义配色", subtitle: Self.contrastHint(colors)) {
+            let contrastWarning = Self.contrastHint(colors)
+            CCSettingsRow(title: "自定义配色", subtitle: contrastWarning,
+                          subtitleColor: contrastWarning == nil ? Palette.ink3 : Palette.amber) {
                 HStack(spacing: 10) {
                     Text("Aa")
                         .font(.cc(.body, design: .monospaced))
                         .foregroundStyle(colors.foreground.color)
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(colors.background.color, in: RoundedRectangle(cornerRadius: Radius.inline))
+                        .background(colors.background.color, in: RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
+                        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous), Palette.hairline2)
                         .accessibilityLabel("终端配色预览")
                     colorWell("背景", \.background)
                     colorWell("文字", \.foreground)

@@ -30,6 +30,7 @@ final class ExtensionsCatalog: ObservableObject {
     private unowned let model: AppModel
     private var index: PluginIndex?
     private var loadTask: Task<Void, Never>?
+    private var downloadTasks: [String: Task<Void, Never>] = [:]
     /// A list read waits for active downloads: they share the library lock.
     private var reloadAfterDownload = false
     private var downloading: Bool { !installing.isEmpty || !updating.isEmpty }
@@ -105,13 +106,14 @@ final class ExtensionsCatalog: ObservableObject {
         let meter = meter(for: entry) { [weak self] in
             if self?.installing[id] != $0 { self?.installing[id] = $0 }
         }
-        Task { [weak self] in
+        downloadTasks[id] = Task { [weak self] in
             var failure: Error?
             do { _ = try await artifacts.installOfficial(id: id, from: index, appVersion: appVersion) } catch { failure = error }
             meter.cancel()
             guard let self else { return }
+            self.downloadTasks[id] = nil
             self.installing[id] = nil
-            if let failure {
+            if let failure, !(failure is CancellationError) {
                 switch failure as? PluginStoreError {
                 case .indexUpdated?:
                     self.notice = .advisory(ExtensionsSheetSpec.indexUpdated)
@@ -149,7 +151,7 @@ final class ExtensionsCatalog: ObservableObject {
         let meter = meter(for: entry) { [weak self] in
             if self?.updating[id] != $0 { self?.updating[id] = $0 }
         }
-        Task { [weak self] in
+        downloadTasks[id] = Task { [weak self] in
             defer { meter.cancel() }
             guard let self else { return }
             do {
@@ -158,6 +160,8 @@ final class ExtensionsCatalog: ObservableObject {
                     let total = Int64(entry.size)
                     self.updating[id] = ExtensionsSheetSpec.progress(received: total, total: total)
                 }
+            } catch is CancellationError {
+                // User cancelled download cleanly.
             } catch PluginStoreError.indexUpdated {
                 self.notice = .advisory(ExtensionsSheetSpec.indexUpdated)
                 self.reloadAfterDownload = true
@@ -173,9 +177,18 @@ final class ExtensionsCatalog: ObservableObject {
             } catch {
                 self.notice = .failure("更新失败：\(Self.installFailure(error))")
             }
+            self.downloadTasks[id] = nil
             self.updating[id] = nil
             self.downloadFinished()
         }
+    }
+
+    func cancelDownload(_ id: String) {
+        downloadTasks[id]?.cancel()
+        downloadTasks[id] = nil
+        installing[id] = nil
+        updating[id] = nil
+        downloadFinished()
     }
 
     private func meter(for entry: PluginIndex.Entry, report: @escaping @MainActor (String) -> Void) -> Task<Void, Never> {
@@ -372,6 +385,14 @@ struct ExtensionsSheet: View {
                 }
                 .padding(.horizontal, 12).padding(.vertical, 10)
             }
+            if spec.rows.isEmpty, spec.status == nil, notice == nil, !spec.libraryUnreadable {
+                if header { CCGroupDivider() }
+                Text("暂无可用扩展")
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.ink3)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+            }
             ForEach(spec.rows, id: \.id) { row in
                 if row.id != spec.rows.first?.id {
                     CCGroupDivider(inset: 12 + ExtensionRowMetrics.textLeading)
@@ -394,6 +415,8 @@ struct ExtensionsSheet: View {
                 }, update: {
                     if catalog.isRunning(row.id) { confirmation = .update(row) }
                     else { catalog.update(row.id) }
+                }, cancel: {
+                    if application { applications.cancelDownload() } else { catalog.cancelDownload(row.id) }
                 })
             }
         }
@@ -409,6 +432,7 @@ private struct ExtensionsSheetRow: View {
     var install: () -> Void
     var remove: () -> Void
     var update: () -> Void
+    var cancel: () -> Void = {}
 
     var body: some View {
         HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
@@ -458,7 +482,19 @@ private struct ExtensionsSheetRow: View {
                     model.checkForAppUpdates()
                 }
             }.buttonStyle(.cc)
-        case .installing, .removing, .updating:
+        case .installing, .updating:
+            let isUpdating: Bool = { if case .updating = row.action { return true }; return false }()
+            HStack(spacing: 4) {
+                Text(row.actionTitle)
+                    .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)
+                    .fixedSize()
+                Button("取消", action: cancel)
+                    .buttonStyle(.ccLinkQuiet)
+                    .fixedSize()
+                    .accessibilityLabel("取消\(isUpdating ? "更新" : "下载") \(row.name)")
+            }
+            .fixedSize()
+        case .removing:
             Text(row.actionTitle)
                 .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)
                 .fixedSize()

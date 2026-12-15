@@ -88,11 +88,9 @@ enum Palette {
     static let workspaceControlShadow = Color(hex: 0x0F172A).opacity(0.10)
     static let imeShadow = Color(hex: 0x0F1D38).opacity(0.24)
 
-    static let warn = Color(hex: 0xF59E0B)
-    /// `--amber-dot`: host_direct (本机网络) status dot.
-    static let amberDot = Color(hex: 0xF59E0B)
-    /// Amber warning icon / nat banner.
-    static let amberButton = Color(hex: 0xD97706)
+    static let warn = Color.dynamic(light: 0xD97706, dark: 0xFBBF24)
+    /// Amber warning icon / nat banner action button.
+    static let amberButton = Color.dynamic(light: 0xB45309, dark: 0xFBBF24)
     static let dangerBg = Color.dynamic(light: 0xFEF2F2, dark: 0x3A1718)
     static let dangerBorder = Color.dynamic(light: 0xFECACA, dark: 0x7F1D1D)
     static let dangerText = Color.dynamic(light: 0x991B1B, dark: 0xFCA5A5)
@@ -103,12 +101,6 @@ enum Palette {
     static let natBg = Color.dynamic(light: 0xFFFBEB, dark: 0x2F2411)
     static let natBorder = Color.dynamic(light: 0xFDE68A, dark: 0x78350F)
     static let natText = Color.dynamic(light: 0x92400E, dark: 0xFDE68A)
-    static let natStrong = Color.dynamic(light: 0x78350F, dark: 0xFEF3C7)
-
-    static let redNS = NSColor(srgbRed: 0xE5 / 255, green: 0x39 / 255, blue: 0x35 / 255, alpha: 1)
-    static let greenNS = NSColor(srgbRed: 0x28 / 255, green: 0xCD / 255, blue: 0x41 / 255, alpha: 1)
-    static let grayNS = NSColor(srgbRed: 0xA3 / 255, green: 0xAC / 255, blue: 0xB9 / 255, alpha: 1)
-    static let amberNS = NSColor(srgbRed: 0xF5 / 255, green: 0x9E / 255, blue: 0x0B / 255, alpha: 1)
 }
 
 extension Color {

@@ -30,7 +30,7 @@ struct DialogsModifier: ViewModifier {
             switch d {
             case .activeTerminal(let rt, let action, let vm):
                 Button("取消", role: .cancel) {}
-                Button(action.rawValue) { model.performPowerAction(action, for: rt, vm: vm) }
+                Button(action.rawValue, role: .destructive) { model.performPowerAction(action, for: rt, vm: vm) }
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
