@@ -765,7 +765,19 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             if let dropAfter {
                 out.append(data.prefix(dropAfter))
                 lock.withLock { dropPayloadAfterBytes = nil }
-                conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                // Send headers + partial payload first with isComplete: false so CFNetwork delivers
+                // didReceive response -> didReceive data before observing the premature FIN;
+                // sending FIN/RST in the same packet burst can cause URLSession to abort with
+                // NSURLErrorNetworkConnectionLost before delivering any body chunks.
+                conn.send(content: out, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] _ in
+                    self?.queue.asyncAfter(deadline: .now() + .milliseconds(150)) {
+                        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
+                                conn.cancel()
+                            }
+                        })
+                    }
+                })
             } else {
                 out.append(data)
                 sendAndClose(conn, out)
@@ -836,8 +848,13 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     }
 
     private func sendAndClose(_ conn: NWConnection, _ data: Data) {
-        conn.send(content: data, completion: .contentProcessed { _ in
-            conn.cancel()
+        // Send with .finalMessage + isComplete: true to emit a clean TCP FIN so the peer
+        // deterministically reads all queued bytes on loopback before observing EOF, instead of
+        // calling conn.cancel() immediately (which sends TCP RST and drops unread kernel bytes).
+        conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
+                conn.cancel()
+            }
         })
     }
 }
