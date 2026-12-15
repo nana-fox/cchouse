@@ -66,15 +66,27 @@ done
 cmp -s "$CRATE_HDR" "$APP_DIR/Sources/CCHGatewayC/include/cch_gateway.h" \
   || die "Sources/CCHGatewayC/include/cch_gateway.h differs from rust/cch-gateway/include/cch_gateway.h — re-vendor it"
 
-# Pinned Xray: verify the archive hash before anything is extracted.
+# Pinned Xray: verify the archive hash before caching or extracting.
 CACHE="$APP_DIR/.cache/xray/$XRAY_VERSION"
 mkdir -p "$CACHE"
 ZIP="${CCH_XRAY_ZIP:-$CACHE/$XRAY_ASSET}"
+[ ! -L "$ZIP" ] || die "unexpected xray archive path: $ZIP"
 if [ ! -f "$ZIP" ]; then
   echo "downloading $XRAY_URL"
-  curl -fL --proto '=https' --tlsv1.2 --retry 2 -o "$ZIP.part" "$XRAY_URL" || { rm -f "$ZIP.part"; die "xray download failed"; }
-  mv "$ZIP.part" "$ZIP"
+  mkdir -p "$(dirname "$ZIP")"
+  part="$(mktemp "$(dirname "$ZIP")/.${XRAY_ASSET}.XXXXXX")"
+  if ! curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 -o "$part" "$XRAY_URL"; then
+    rm -f -- "$part"
+    die "xray download failed"
+  fi
+  got="$(shasum -a 256 "$part" | awk '{print $1}')"
+  if [ "$got" != "$XRAY_SHA256" ]; then
+    rm -f -- "$part"
+    die "xray archive SHA-256 mismatch: got $got, want $XRAY_SHA256 ($XRAY_URL)"
+  fi
+  mv -f "$part" "$ZIP"
 fi
+[ -f "$ZIP" ] && [ ! -L "$ZIP" ] || die "unexpected xray archive path: $ZIP"
 got="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
 [ "$got" = "$XRAY_SHA256" ] || die "xray archive SHA-256 mismatch: got $got, want $XRAY_SHA256 ($ZIP)"
 XRAY_DIR="$(mktemp -d)"

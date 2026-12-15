@@ -75,11 +75,78 @@ final class SecretStoreTests: XCTestCase {
         try s.save(secret, for: id)
         chmod(s.file(id).path, 0o644)
         XCTAssertThrowsError(try s.load(id))
+        chmod(s.file(id).path, 0o700)
+        XCTAssertThrowsError(try s.load(id))
         try s.delete(id)
         let elsewhere = root.appendingPathComponent("elsewhere.json")
         try FileOps.writeAtomically(JSONEncoder().encode(secret), to: elsewhere, mode: 0o600)
         try FileManager.default.createSymbolicLink(atPath: s.file(id).path, withDestinationPath: elsewhere.path)
         XCTAssertThrowsError(try s.load(id))
+    }
+
+    func testFileStoreRejectsSymlinkedAndLooseSecretsDirectory() throws {
+        let outside = root.appendingPathComponent("outside-secrets", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let decoy = outside.appendingPathComponent("\(id.rawValue).json")
+        try FileOps.writeAtomically(JSONEncoder().encode(secret), to: decoy, mode: 0o600)
+
+        let s = FileSecretStore(root: root)
+        try FileManager.default.createSymbolicLink(atPath: s.directory.path, withDestinationPath: outside.path)
+        XCTAssertThrowsError(try s.load(id))
+        XCTAssertThrowsError(try s.save(secret, for: id))
+        XCTAssertThrowsError(try s.stageReplacement(secret, for: id, transaction: UUID()))
+        XCTAssertThrowsError(try s.delete(id))
+        XCTAssertThrowsError(try s.accountIDs())
+
+        try FileManager.default.removeItem(at: s.directory)
+        try s.save(secret, for: id)
+        chmod(s.directory.path, 0o755)
+        XCTAssertThrowsError(try s.load(id))
+        XCTAssertThrowsError(try s.save(secret, for: id))
+        chmod(s.directory.path, 0o700)
+        XCTAssertEqual(try s.load(id), secret)
+    }
+
+    func testFileStoreRejectsHardlinkedAndOversizedSecretFiles() throws {
+        let s = FileSecretStore(root: root)
+        try s.save(secret, for: id)
+        let hardlink = root.appendingPathComponent("hardlink.json")
+        XCTAssertEqual(link(s.file(id).path, hardlink.path), 0)
+        XCTAssertThrowsError(try s.load(id))
+        unlink(hardlink.path)
+        XCTAssertEqual(try s.load(id), secret)
+
+        let huge = Data(repeating: UInt8(ascii: "a"), count: 70_000)
+        try FileOps.writeAtomically(huge, to: s.file(id), mode: 0o600)
+        XCTAssertThrowsError(try s.load(id))
+    }
+
+    func testFileStoreDecodeErrorDoesNotLeakRawSecretContent() throws {
+        let s = FileSecretStore(root: root)
+        try s.save(secret, for: id)
+        let sentinel = "SUPER_SECRET_TOKEN_9f8e7d6c5b"
+        let corrupt = Data("{\"exit\": \"socks5://\(sentinel)@192.0.2.1:1080\", \"replacementID\": 12345}".utf8)
+        try FileOps.writeAtomically(corrupt, to: s.file(id), mode: 0o600)
+        XCTAssertThrowsError(try s.load(id)) { error in
+            XCTAssertTrue(error is FileSecretStore.Failure, "expected FileSecretStore.Failure, got \(type(of: error))")
+            let rendered = "\(error) \(String(describing: error))"
+            XCTAssertFalse(rendered.contains(sentinel), "error leaked secret content: \(rendered)")
+            XCTAssertFalse(rendered.contains("typeMismatch"), "error leaked raw DecodingError details: \(rendered)")
+        }
+    }
+
+    func testFileStoreSupportsSymlinkedDataRootWhileGuardingSecretsSubdir() throws {
+        let realRoot = root.appendingPathComponent("real-home", isDirectory: true)
+        let linkedRoot = root.appendingPathComponent("linked-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: realRoot, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: linkedRoot.path, withDestinationPath: realRoot.path)
+
+        let s = FileSecretStore(root: linkedRoot)
+        try s.save(secret, for: id)
+        XCTAssertEqual(try s.load(id), secret)
+        XCTAssertEqual(try s.accountIDs(), [id])
+        try s.delete(id)
+        XCTAssertNil(try s.load(id))
     }
 
     func testWriteAtomicallyCreatesWithModeAndRefusesNothingElse() throws {
@@ -90,6 +157,8 @@ final class SecretStoreTests: XCTestCase {
         try FileOps.writeAtomically(Data("b".utf8), to: f, mode: 0o600)
         XCTAssertEqual(try String(contentsOf: f, encoding: .utf8), "b")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["x"])
+        XCTAssertNoThrow(try FileOps.syncDirectory(root))
+        XCTAssertThrowsError(try FileOps.syncDirectory(f))
     }
 }
 

@@ -633,9 +633,8 @@ if [ "$recovery" = no ]; then
       appcast_args+=(--previous-appcast "$prev_appcast")
     fi
     bundle_ed_pub="$(plist "$work/bundle.plist" SUPublicEDKey 2>/dev/null || true)"
-    if [ -n "$bundle_ed_pub" ]; then
-      appcast_args+=(--public-key "$bundle_ed_pub")
-    fi
+    [ -n "$bundle_ed_pub" ] || die 'DMG Info.plist is missing SUPublicEDKey required for Sparkle signing'
+    appcast_args+=(--public-key "$bundle_ed_pub")
     python3 -I "$ROOT/scripts/sparkle-appcast.py" "${appcast_args[@]}"
     "$sign_update" --ed-key-file "$sparkle_key_file" --disable-signing-warning "$work/appcast.xml" >/dev/null ||
       die 'Sparkle sign_update failed to sign appcast.xml'

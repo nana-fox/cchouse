@@ -152,6 +152,50 @@ with tempfile.TemporaryDirectory() as tmpdir:
         timeout=30,
     )
     assert tamper_proc.returncode != 0 and "Sparkle sign_update SHA-256 mismatch" in tamper_proc.stderr, tamper_proc
+
+    # Verify sparkle-tools.sh download passes --proto '=https', --proto-redir '=https', --tlsv1.2
+    # and never pollutes cache on bad SHA-256.
+    mock_bin = tmp / "mock-curl-bin"
+    mock_bin.mkdir()
+    mock_curl = mock_bin / "curl"
+    mock_curl.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "assert '--proto' in args and args[args.index('--proto') + 1] == '=https', args\n"
+        "assert '--proto-redir' in args and args[args.index('--proto-redir') + 1] == '=https', args\n"
+        "assert '--tlsv1.2' in args, args\n"
+        "out = Path(args[args.index('-o') + 1])\n"
+        "if os.environ.get('MOCK_BAD_SPARKLE') == '1':\n"
+        "    out.write_bytes(b'corrupted download')\n"
+        "else:\n"
+        "    shutil.copyfile(os.environ['MOCK_REAL_SPARKLE'], out)\n"
+    )
+    mock_curl.chmod(0o755)
+    dl_root = tmp / "sparkle-dl-root"
+    dl_env = dict(
+        os.environ,
+        PATH=f"{mock_bin}:{os.environ['PATH']}",
+        ROOT=str(dl_root),
+        MOCK_REAL_SPARKLE=str(real_archive),
+        MOCK_BAD_SPARKLE="1",
+    )
+    dl_env.pop("CCH_SPARKLE_ARCHIVE", None)
+    bad_dl_proc = subprocess.run(["bash", str(tools_script)], env=dl_env, text=True, capture_output=True, timeout=30)
+    assert bad_dl_proc.returncode != 0 and "Sparkle archive SHA-256 mismatch" in bad_dl_proc.stderr, bad_dl_proc
+    dl_cache = dl_root / "app/.cache/sparkle/2.10.1"
+    assert not (dl_cache / "Sparkle-2.10.1.tar.xz").exists(), list(dl_cache.glob("*")) if dl_cache.exists() else []
+
+    good_dl_proc = subprocess.run(
+        ["bash", str(tools_script)],
+        env=dict(dl_env, MOCK_BAD_SPARKLE="0"),
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert good_dl_proc.returncode == 0, good_dl_proc
+    assert (dl_cache / "Sparkle-2.10.1.tar.xz").is_file()
     print("PASS pinned Sparkle 2.10.1 archive and sign_update SHA-256 verification")
 
     # 2. Single-item generation + real sign_update E2E signing and verification.

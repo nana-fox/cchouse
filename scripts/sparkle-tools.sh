@@ -37,7 +37,7 @@ ensure_sparkle_sign_update() {
     if [ ! -f "$archive" ]; then
       echo "sparkle-tools: downloading $SPARKLE_URL" >&2
       part="$(mktemp "$cache_dir/.${SPARKLE_ARCHIVE}.XXXXXX")"
-      if ! curl -fL --proto '=https' --tlsv1.2 --retry 2 -o "$part" "$SPARKLE_URL"; then
+      if ! curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 -o "$part" "$SPARKLE_URL"; then
         rm -f -- "$part"
         _sparkle_die "Sparkle archive download failed"
       fi

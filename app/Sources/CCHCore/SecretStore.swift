@@ -116,63 +116,100 @@ public final class MemorySecretStore: SecretStore, @unchecked Sendable {
     public func accountIDs() -> [AccountID] { lock.withLock { Array(items.keys) } }
 }
 
-/// Development-mode store: `<root>/secrets/<id>.json`, dir 0700, file 0600, atomic replace.
+/// Development-mode store: `<root>/secrets/<id>.json`, dir 0700, file 0600, fd-pinned atomic replace.
 public final class FileSecretStore: SecretStore, @unchecked Sendable {
     public let kind = SecretStoreKind.file
+    private let root: URL
     public let directory: URL
+    private static let maxSecretBytes = 64 * 1024
 
     public struct Failure: Error, CustomStringConvertible {
         public let description: String
     }
 
-    public init(root: URL) { directory = root.appendingPathComponent("secrets", isDirectory: true) }
+    public init(root: URL) {
+        self.root = root
+        directory = root.appendingPathComponent("secrets", isDirectory: true)
+    }
 
     public func file(_ id: AccountID) -> URL { directory.appendingPathComponent("\(id.rawValue).json") }
 
+    private func fileName(_ id: AccountID) -> String { "\(id.rawValue).json" }
+    private func replacementName(_ id: AccountID) -> String { ".\(id.rawValue).replacement" }
+
     public func save(_ secret: ProxySecret, for id: AccountID) throws {
-        try prepareDirectory()
+        let dir = try ensureSecretsDirectory()
         let record = StoredNodeSecret(secret, replacementID: UUID())
-        try FileOps.writeAtomically(JSONEncoder().encode(record), to: file(id), mode: 0o600)
+        try dir.writePrivate(JSONEncoder().encode(record), to: fileName(id), mode: 0o600)
     }
 
-    public func load(_ id: AccountID) throws -> ProxySecret? { try read(file(id))?.secret }
+    public func load(_ id: AccountID) throws -> ProxySecret? {
+        guard let dir = try openSecretsDirectory(create: false) else { return nil }
+        return try read(fileName(id), in: dir)?.secret
+    }
 
     public func credentialID(_ id: AccountID, assigningIfMissing: Bool) throws -> UUID? {
-        let url = file(id)
-        guard let record = try read(url) else { return nil }
+        guard let dir = try openSecretsDirectory(create: false) else { return nil }
+        let name = fileName(id)
+        guard let record = try read(name, in: dir) else { return nil }
         if let identity = record.replacementID { return identity }
         guard assigningIfMissing else { return nil }
         let identity = UUID()
-        try FileOps.writeAtomically(JSONEncoder().encode(StoredNodeSecret(record.secret, replacementID: identity)), to: url, mode: 0o600)
+        try dir.writePrivate(JSONEncoder().encode(StoredNodeSecret(record.secret, replacementID: identity)), to: name, mode: 0o600)
         return identity
     }
 
-    private func read(_ url: URL) throws -> StoredNodeSecret? {
-        var st = stat()
-        guard lstat(url.path, &st) == 0 else {
-            if errno == ENOENT { return nil }
-            throw FileOps.POSIXError(op: "lstat", code: errno)
+    private func ensureSecretsDirectory() throws -> FileOps.PrivateDirectory {
+        guard let dir = try openSecretsDirectory(create: true) else {
+            throw FileOps.POSIXError(op: "open", code: ENOENT)
         }
-        // Refuse anything that is not our own private regular file.
-        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), (st.st_mode & 0o077) == 0 else {
-            throw Failure(description: "密钥文件权限异常：\(url.path)（需为本人所有且 0600）")
-        }
-        return try JSONDecoder().decode(StoredNodeSecret.self, from: Data(contentsOf: url))
+        return dir
     }
 
-    private func prepareDirectory() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard chmod(directory.path, 0o700) == 0 else { throw FileOps.POSIXError(op: "chmod", code: errno) }
+    private func openSecretsDirectory(create: Bool) throws -> FileOps.PrivateDirectory? {
+        do {
+            guard let rootDir = try FileOps.PrivateDirectory.openTrustedRoot(root, create: create) else {
+                return nil
+            }
+            if create {
+                return try rootDir.ensureDirectory("secrets", mode: 0o700)
+            }
+            return try rootDir.openDirectory("secrets", mode: 0o700)
+        } catch let error as FileOps.PrivateDirectoryError {
+            throw Self.permissionFailure(for: directory.path, reason: error)
+        }
     }
 
-    private func replacement(_ id: AccountID) -> URL {
-        directory.appendingPathComponent(".\(id.rawValue).replacement")
+    private func read(_ name: String, in dir: FileOps.PrivateDirectory) throws -> StoredNodeSecret? {
+        let data: Data?
+        do {
+            data = try dir.readPrivate(name, limit: Self.maxSecretBytes, mode: 0o600)
+        } catch let error as FileOps.PrivateDirectoryError {
+            throw Self.permissionFailure(for: directory.appendingPathComponent(name).path, reason: error)
+        }
+        guard let data else { return nil }
+        do {
+            return try JSONDecoder().decode(StoredNodeSecret.self, from: data)
+        } catch {
+            throw Failure(description: "密钥文件格式损坏：\(name)")
+        }
+    }
+
+    private static func permissionFailure(for path: String, reason: FileOps.PrivateDirectoryError) -> Failure {
+        switch reason {
+        case .oversized:
+            return Failure(description: "密钥文件大小超出限制：\(path)")
+        case .invalidDirectory:
+            return Failure(description: "密钥目录权限或类型异常：\(path)（需为本人所有、非符号链接且 0700）")
+        case .invalidFile, .invalidComponent:
+            return Failure(description: "密钥文件权限异常：\(path)（需为本人所有且 0600）")
+        }
     }
 
     public func stageReplacement(_ secret: ProxySecret, for id: AccountID, transaction: UUID) throws {
-        try prepareDirectory()
+        let dir = try ensureSecretsDirectory()
         let record = StoredNodeSecret(secret, replacementID: transaction)
-        try FileOps.writeAtomically(JSONEncoder().encode(record), to: replacement(id), mode: 0o600)
+        try dir.writePrivate(JSONEncoder().encode(record), to: replacementName(id), mode: 0o600)
     }
 
     fileprivate static var unverifiedReplacement: Failure {
@@ -180,25 +217,30 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
     }
 
     public func promoteReplacement(_ id: AccountID, transaction: UUID) throws {
-        let pending = replacement(id), active = file(id)
-        if let staged = try read(pending) {
+        guard let dir = try openSecretsDirectory(create: false) else { throw Self.unverifiedReplacement }
+        let pending = replacementName(id), active = fileName(id)
+        if let staged = try read(pending, in: dir) {
             guard staged.replacementID == transaction else { throw Self.unverifiedReplacement }
-            guard rename(pending.path, active.path) == 0 else { throw FileOps.POSIXError(op: "rename", code: errno) }
+            try dir.renameEntry(from: pending, to: active)
         } else {
             // Absence can also mean data loss. Only the matching active record proves replay.
-            guard try read(active)?.replacementID == transaction else { throw Self.unverifiedReplacement }
+            guard try read(active, in: dir)?.replacementID == transaction else { throw Self.unverifiedReplacement }
         }
     }
 
-    public func discardReplacement(_ id: AccountID) throws { try remove(replacement(id)) }
-    public func delete(_ id: AccountID) throws { try remove(file(id)) }
+    public func discardReplacement(_ id: AccountID) throws {
+        guard let dir = try openSecretsDirectory(create: false) else { return }
+        try dir.unlinkEntry(replacementName(id))
+    }
 
-    private func remove(_ url: URL) throws {
-        if unlink(url.path) != 0, errno != ENOENT { throw FileOps.POSIXError(op: "unlink", code: errno) }
+    public func delete(_ id: AccountID) throws {
+        guard let dir = try openSecretsDirectory(create: false) else { return }
+        try dir.unlinkEntry(fileName(id))
     }
 
     public func accountIDs() throws -> [AccountID] {
-        try entries().compactMap { name in
+        guard let dir = try openSecretsDirectory(create: false) else { return [] }
+        return try dir.entries().compactMap { name in
             guard name.hasSuffix(".json") else { return nil }
             return AccountID(String(name.dropLast(5)))
         }
@@ -207,13 +249,14 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
     /// The app is the only writer during launch recovery. A process killed inside an atomic write
     /// can leave its private scratch file. Keep staged credentials when an intent still owns them.
     public func clearAbandonedWrites(keepReplacement: (AccountID) -> Bool, removed: () -> Void = {}) throws {
-        for name in try entries() {
+        guard let dir = try openSecretsDirectory(create: false) else { return }
+        for name in try dir.entries() {
             if name.hasPrefix("."), name.hasSuffix(".replacement"),
                let id = AccountID(String(name.dropFirst().dropLast(".replacement".count))), !keepReplacement(id) {
-                try discardReplacement(id)
+                try dir.unlinkEntry(name)
                 removed()
             } else if Self.isAtomicScratchFile(name) {
-                try remove(directory.appendingPathComponent(name))
+                try dir.unlinkEntry(name)
                 removed()
             }
         }
@@ -226,11 +269,5 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
               UInt32(chunks[chunks.count - 2]) != nil else { return false }
         if chunks.count == 6 { return AccountID(String(chunks[1])) != nil && chunks[2] == "json" }
         return chunks.count == 7 && chunks[1].isEmpty && AccountID(String(chunks[2])) != nil && chunks[3] == "replacement"
-    }
-
-    private func entries() throws -> [String] {
-        do { return try FileManager.default.contentsOfDirectory(atPath: directory.path) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain
-            && error.code == NSFileReadNoSuchFileError { return [] }
     }
 }

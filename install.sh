@@ -11,12 +11,25 @@ download_base=https://cchouse.app/downloads/releases
 die() { printf 'cchouse: %s\n' "$*" >&2; exit 1; }
 note() { printf 'cchouse: %s\n' "$*" >&2; }
 
+allow_adhoc=0
+for arg in "$@"; do
+  case "$arg" in
+    --allow-adhoc) allow_adhoc=1 ;;
+    *) die "不支持的参数：$arg" ;;
+  esac
+done
+
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die '需要 Apple Silicon Mac，请在原生终端运行。'
 macos=$(sw_vers -productVersion)
 major=${macos%%.*}
 case "$major" in ''|*[!0-9]*) die '无法识别 macOS 版本。' ;; esac
 [ "$major" -ge 14 ] || die '需要 macOS 14 或更高版本。'
-if [ "${CCH_ALLOW_ADHOC:-}" != 1 ]; then
+if [ "$allow_adhoc" = 1 ]; then
+  note '警告：已启用 --allow-adhoc，正在跳过 DMG 公证与 Developer ID 团队签名校验（仅限本地测试）。'
+else
+  if [ -n "${CCH_ALLOW_ADHOC:-}" ]; then
+    note '提示：已忽略环境变量 CCH_ALLOW_ADHOC（仅接受显式 --allow-adhoc 参数），将继续执行完整公证与签名校验。'
+  fi
   case "$team_id" in *[!A-Z0-9]*) die '预期的签名团队 ID 格式无效。' ;; esac
   [ "${#team_id}" -eq 10 ] || die '预期的签名团队 ID 格式无效。'
 fi
@@ -47,6 +60,8 @@ mountpoint="$work/volume"
 staging=
 target=
 mounted=no
+installed=no
+detach_warned=no
 cleanup() {
   status=$?
   trap - 0
@@ -70,8 +85,12 @@ cleanup() {
   if [ "$mounted" = yes ] && ! hdiutil detach "$mountpoint" -force >/dev/null 2>&1 &&
      ! { work_device=$(stat -f %d "$work") && mount_device=$(stat -f %d "$mountpoint") &&
          [ "$work_device" = "$mount_device" ]; } 2>/dev/null; then
-    note "未能卸载安装镜像，请在访达中推出 ${mountpoint}。"
-    [ "$status" != 0 ] || status=1
+    if [ "$detach_warned" != yes ]; then
+      note "未能卸载安装镜像，请在访达中推出 ${mountpoint}。"
+    fi
+    if [ "$installed" != yes ]; then
+      [ "$status" != 0 ] || status=1
+    fi
   else
     rm -rf -- "$work"
   fi
@@ -83,12 +102,14 @@ trap 'exit 143' TERM HUP
 
 download() {
   curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 \
-    --proto '=https' --proto-redir '=https' --output "$2" "$1"
+    --speed-limit 1024 --speed-time 30 --max-time 600 \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 --output "$2" "$1"
 }
 
 download_probe() {
   curl --fail --silent --location --retry 1 --connect-timeout 10 --max-time 20 \
-    --max-filesize 65536 --proto '=https' --proto-redir '=https' --output "$2" "$1"
+    --speed-limit 1024 --speed-time 15 \
+    --max-filesize 65536 --proto '=https' --proto-redir '=https' --tlsv1.2 --output "$2" "$1"
 }
 
 is_valid_version() {
@@ -175,8 +196,17 @@ expected=${entry%% *}
 download_release_asset "$name" "$work/$name" || die '无法下载安装镜像。'
 digest=$(shasum -a 256 "$work/$name") || die '无法读取 DMG SHA-256。'
 [ "${digest%% *}" = "$expected" ] || die 'DMG SHA-256 不匹配，已取消安装。'
+verify_dmg_signature() {
+  [ "$allow_adhoc" != 1 ] || return 0
+  dmg_signature=$(codesign --display --verbose=4 "$1" 2>&1) || die '无法读取 DMG 签名团队 ID。'
+  dmg_team=$(printf '%s\n' "$dmg_signature" | awk -F= '/^TeamIdentifier=/ {print $2}')
+  [ "$dmg_team" = "$team_id" ] || die 'DMG 签名团队 ID 与预期不符。'
+  dmg_requirement="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team_id\""
+  codesign --verify -R="$dmg_requirement" "$1" >/dev/null 2>&1 ||
+    die 'DMG 未通过预期团队的 Developer ID 签名校验。'
+}
 verify_dmg_notarization() {
-  [ "${CCH_ALLOW_ADHOC:-}" != 1 ] || return 0
+  [ "$allow_adhoc" != 1 ] || return 0
   # Query xcode-select first. Running the xcrun shim on a stock Mac can prompt to install CLT.
   if xcode-select -p >/dev/null 2>&1 && xcrun --find stapler >/dev/null 2>&1; then
     xcrun stapler validate "$1" >/dev/null 2>&1 || die 'DMG 公证票据校验失败。'
@@ -188,6 +218,7 @@ verify_dmg_notarization() {
       die 'DMG 未通过公证校验。'
   fi
 }
+verify_dmg_signature "$work/$name"
 verify_dmg_notarization "$work/$name"
 
 mkdir "$mountpoint"
@@ -197,7 +228,7 @@ source_app="$mountpoint/cchouse.app"
 identifier() { plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist"; }
 verify_app() {
   codesign --verify --deep --strict "$1" || die 'App 签名校验失败。'
-  [ "${CCH_ALLOW_ADHOC:-}" = 1 ] && return 0
+  [ "$allow_adhoc" = 1 ] && return 0
   signature=$(codesign --display --verbose=4 "$1" 2>&1) || die '无法读取 App 签名团队 ID。'
   actual_team=$(printf '%s\n' "$signature" | awk -F= '/^TeamIdentifier=/ {print $2}')
   [ "$actual_team" = "$team_id" ] || die 'App 签名团队 ID 与预期不符。'
@@ -210,9 +241,16 @@ verify_app "$source_app"
 
 applications=/Applications
 system_applications=$applications
+system_has_app=no
+if [ -e "$system_applications/cchouse.app" ] || [ -L "$system_applications/cchouse.app" ]; then
+  system_has_app=yes
+fi
 if [ ! -d "$applications" ] || [ ! -w "$applications" ] ||
-   { [ -d "$applications/cchouse.app" ] && [ ! -w "$applications/cchouse.app" ]; } ||
+   { [ "$system_has_app" = yes ] && [ ! -w "$applications/cchouse.app" ]; } ||
    ! staging=$(mktemp -d "$applications/.cchouse-install.XXXXXX" 2>/dev/null); then
+  if [ "$system_has_app" = yes ]; then
+    die "现有 ${system_applications}/cchouse.app 不可写，已取消安装以避免在 ~/Applications 产生双份应用。请检查权限或使用有权限的账号重试。"
+  fi
   applications="$HOME/Applications"
   mkdir -p "$applications" || die '无法创建 ~/Applications。'
   staging=$(mktemp -d "$applications/.cchouse-install.XXXXXX") || die '无法写入 ~/Applications。'
@@ -229,6 +267,7 @@ if [ -d "$target" ]; then
   require_app_stopped
 fi
 mv -n "$staging/cchouse.app" "$applications/" && [ ! -e "$staging/cchouse.app" ] || die '无法安装 cchouse.app。'
+installed=yes
 require_app_stopped
 rm -rf -- "$staging"
 staging=
@@ -241,14 +280,18 @@ cli_installed=no
 if /usr/bin/perl - "$HOME" "$bundled" "$system_applications/$cli_path" "$HOME/Applications/$cli_path" <<'PERL'
 use strict;
 use warnings;
+use Cwd qw(realpath);
 use Errno qw(EEXIST ENOENT);
-use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW LOCK_EX LOCK_NB);
+use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW LOCK_EX LOCK_NB :mode);
 use File::Temp qw(tempdir);
 
 my ($home, $target, @managed) = @ARGV;
 my $flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+exit 3 unless $home =~ m{\A/};
+my $real_home = realpath($home);
+exit 3 unless defined $real_home && $real_home =~ m{\A/};
 my $root;
-exit 3 unless $home =~ m{\A/} && sysopen($root, "/", $flags) && chdir($root);
+exit 3 unless sysopen($root, "/", $flags) && chdir($root);
 sub enter {
     my ($part, $create) = @_;
     exit 3 if $part eq "." || $part eq "..";
@@ -261,7 +304,10 @@ sub enter {
     chdir($directory) or exit 3;
     return $directory;
 }
-enter($_, 0) for grep { length } split m{/}, $home;
+my $home_dir = $root;
+$home_dir = enter($_, 0) for grep { length } split m{/}, $real_home;
+my @home_stat = stat($home_dir);
+exit 3 unless @home_stat && S_ISDIR($home_stat[2]) && $home_stat[4] == $>;
 enter(".local", 1);
 my $bin = enter("bin", 1);
 flock($bin, LOCK_EX | LOCK_NB) or exit 4;
@@ -336,21 +382,26 @@ add_login_path() {
   /usr/bin/perl - "$HOME" "$path_export" <<'PERL'
 use strict;
 use warnings;
+use Cwd qw(realpath);
 use Errno qw(ENOENT);
 use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW O_NONBLOCK LOCK_EX :mode);
 use File::Temp qw(tempfile);
 
 my ($home, $line) = @ARGV;
 my $dir_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+die "home directory" unless $home =~ m{\A/};
+my $real_home = realpath($home);
+die "home directory" unless defined $real_home && $real_home =~ m{\A/};
 my $dir;
 sysopen($dir, "/", $dir_flags) && chdir($dir) or die "home directory";
-die "home directory" unless $home =~ m{\A/};
-for my $part (grep { length } split m{/}, $home) {
+for my $part (grep { length } split m{/}, $real_home) {
     die "home directory" if $part eq "." || $part eq "..";
     my $next;
     sysopen($next, $part, $dir_flags) && chdir($next) or die "home directory";
     $dir = $next;
 }
+my @home_stat = stat($dir);
+die "home directory" unless @home_stat && S_ISDIR($home_stat[2]) && $home_stat[4] == $>;
 flock($dir, LOCK_EX) or die "profile lock";
 
 my $profile = ".zprofile";
@@ -388,8 +439,12 @@ if (@original) {
 PERL
 }
 
-hdiutil detach "$mountpoint" >/dev/null 2>&1 || die '无法卸载安装镜像。'
-mounted=no
+if hdiutil detach "$mountpoint" >/dev/null 2>&1 || hdiutil detach "$mountpoint" -force >/dev/null 2>&1; then
+  mounted=no
+else
+  detach_warned=yes
+  note "安装已完成，但未能自动卸载安装镜像，请在访达中手动推出 ${mountpoint}。"
+fi
 printf 'cchouse %s 已安装到 %s\n' "$version" "$target"
 path_hint=no
 if [ "$cli_installed" = yes ]; then
