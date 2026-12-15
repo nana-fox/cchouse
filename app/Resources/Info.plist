@@ -44,6 +44,8 @@
 	<false/>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
 	<key>SUFeedURL</key>
 	<string>https://cchouse.app/appcast.xml</string>
 	<key>SUPublicEDKey</key>

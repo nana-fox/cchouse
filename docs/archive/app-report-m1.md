@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史归档文档**：本文记录早期里程碑的规划或复盘快照，已被现行代码与 [L1 规格](../ux/README.md) 取代，仅作历史参考。
+
 # M1 · Claude 侧交付（app / cli / guest-image）
 
 `app/`、`cli/`、`guest-image/` 已全部写完，`rust/` 与 `docs/contracts/` 未改动，未提交 Git。cchouse.app 与 cch 编译、ad-hoc 签名和测试全部通过，并分别用 `spikes/s1-gateway` 与 `rust/cch-gateway` 两套网关库测过。同时与 Rust 侧真实产物 `cch-nethelper`、`cch-guestd` 做了对接验证。黄金镜像结果见第 4 节。
@@ -59,7 +62,7 @@
 
 ## 4. guest-image/
 
-见 [guest-image/README.md](../guest-image/README.md)。
+见 [guest-image/README.md](../../guest-image/README.md)。
 
 - **`build.sh`**
   - 下载 Debian 13 generic arm64 并校验 SHA512，用 cloud-init NoCloud 配置。
