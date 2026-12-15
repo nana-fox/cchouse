@@ -29,18 +29,33 @@ pub(crate) struct Timing {
     pub(crate) cold_query: Duration,
     pub(crate) cold_limit: Duration,
     pub(crate) stall: Duration,
+    pub(crate) warm_head_start: Duration,
     pub(crate) warm_query: Duration,
     pub(crate) recheck: Duration,
+}
+
+impl Timing {
+    pub(crate) const fn sibling_grace(self) -> Duration {
+        // Bound how long a stalled sibling can delay completion after the
+        // other warm socket already confirmed the path, so the next round
+        // keeps its full cold fallback budget.
+        Duration::from_nanos((self.recheck.as_nanos() / 3 * 2) as u64)
+    }
 }
 
 pub(crate) const PRODUCTION: Timing = Timing {
     connect: Duration::from_secs(12),
     cold_query: Duration::from_secs(4),
     cold_limit: Duration::from_millis(19_500),
-    stall: Duration::from_secs(2),
-    // Both warm paths share this window. A stalled sibling can consume at
-    // most four seconds after a successful reply, and the next round four more.
-    warm_query: Duration::from_secs(4),
+    stall: Duration::from_millis(2_500),
+    // Give warm sockets an exclusive head-start before hedging cold dials.
+    // Healthy 1.4s-2.2s RTT warm sockets reply within this window (0 cold dials),
+    // while silently dropped warm sockets still leave 14.5s inside cold_limit.
+    warm_head_start: Duration::from_millis(2_500),
+    // Keep warm sockets alive concurrently with hedged cold dials up to this
+    // limit so a jitter-spiked warm reply (e.g. a single TCP retransmit) can
+    // still confirm health and preserve the warm connection.
+    warm_query: Duration::from_secs(5),
     recheck: Duration::from_millis(1500),
 };
 
@@ -218,25 +233,18 @@ impl Path {
             connection.close();
         }
     }
+}
 
-    async fn warm_query(path: &mut Option<Self>, deadline: Instant) -> Option<Instant> {
-        let path = path.as_mut()?;
-        let mut connection = path.connection.take()?;
-        if connection.query(deadline).await {
-            let verified = Instant::now();
-            path.connection = Some(connection);
-            Some(verified)
-        } else {
-            connection.close();
-            None
-        }
-    }
+#[derive(Clone, Copy)]
+struct WarmCheck {
+    hedge: Instant,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Check {
     pub(crate) due: Instant,
-    warm_deadline: Option<Instant>,
+    warm: Option<WarmCheck>,
     cold_deadline: Instant,
 }
 
@@ -333,15 +341,17 @@ impl Health {
             let due = (since + self.timing.stall)
                 .max(self.next_round)
                 .min(cold_deadline);
+            let deadline = (due + self.timing.warm_query).min(cold_deadline);
+            let hedge = (due + self.timing.warm_head_start).min(deadline);
             Some(Check {
                 due,
-                warm_deadline: Some((due + self.timing.warm_query).min(cold_deadline)),
+                warm: Some(WarmCheck { hedge, deadline }),
                 cold_deadline,
             })
         } else {
             Some(Check {
                 due: since.max(self.next_round).min(cold_deadline),
-                warm_deadline: None,
+                warm: None,
                 cold_deadline,
             })
         }
@@ -355,27 +365,9 @@ impl Health {
         check: Check,
         began: Instant,
     ) -> Option<Instant> {
-        let verified = if let Some(warm_deadline) = check.warm_deadline {
-            let [first, second] = self.paths.each_mut();
-            let deadline = warm_deadline.min(check.cold_deadline);
-            let (first, second) = tokio::join!(
-                Path::warm_query(first, deadline),
-                Path::warm_query(second, deadline),
-            );
-            if let Some(at) = first.into_iter().chain(second).max() {
-                Some(at)
-            } else if let Some(at) = activity.last_received_since(began) {
-                Some(at)
-            } else {
-                // Warm socket retirement, EOF/RST, or transient warm jitter falls back to
-                // fresh SOCKS cold dials within the same unified confirmation window,
-                // ending immediately once business progress proves the path alive.
-                tokio::select! {
-                    biased;
-                    verified = self.wake(proxy, limiter, check.cold_deadline) => verified,
-                    at = activity.wait_received_since(began) => Some(at),
-                }
-            }
+        let verified = if let Some(warm) = check.warm {
+            self.confirm_warm(proxy, limiter, activity, warm, check.cold_deadline, began)
+                .await
         } else {
             tokio::select! {
                 biased;
@@ -390,35 +382,193 @@ impl Health {
         verified
     }
 
+    async fn confirm_warm(
+        &mut self,
+        proxy: &ProxyConfig,
+        limiter: &DialLimiter,
+        activity: &Activity,
+        warm: WarmCheck,
+        cold_deadline: Instant,
+        began: Instant,
+    ) -> Option<Instant> {
+        let targets = [
+            self.paths[0].as_ref().map(|path| path.target),
+            self.paths[1].as_ref().map(|path| path.target),
+        ];
+        let [mut first_conn, mut second_conn] = [
+            self.paths[0]
+                .as_mut()
+                .and_then(|path| path.connection.take()),
+            self.paths[1]
+                .as_mut()
+                .and_then(|path| path.connection.take()),
+        ];
+        let mut warm_ok = [None, None];
+        let mut cold_result = None;
+        let mut business_ok = None;
+
+        {
+            let mut warm_done = [first_conn.is_none(), second_conn.is_none()];
+            let first = probe_slot(&mut first_conn, warm.deadline);
+            let second = probe_slot(&mut second_conn, warm.deadline);
+            tokio::pin!(first);
+            tokio::pin!(second);
+            let hedge_sleep = sleep_until(warm.hedge);
+            tokio::pin!(hedge_sleep);
+
+            // Phase 1: give warm sockets an exclusive head-start before hedging cold dials.
+            while (!warm_done[0] || !warm_done[1]) && warm_ok.iter().all(Option::is_none) {
+                tokio::select! {
+                    biased;
+                    result = &mut first, if !warm_done[0] => {
+                        warm_done[0] = true;
+                        warm_ok[0] = result;
+                    }
+                    result = &mut second, if !warm_done[1] => {
+                        warm_done[1] = true;
+                        warm_ok[1] = result;
+                    }
+                    () = &mut hedge_sleep => break,
+                }
+            }
+
+            if let Some(first_verified) = warm_ok.into_iter().flatten().max() {
+                // One warm socket already confirmed health. Give the sibling a bounded
+                // grace window to preserve it without starving the next round's budget.
+                let sibling_deadline = warm
+                    .deadline
+                    .min(first_verified + self.timing.sibling_grace());
+                if !warm_done[0]
+                    && let Ok(result) = timeout_at(sibling_deadline, &mut first).await
+                {
+                    warm_ok[0] = result;
+                }
+                if !warm_done[1]
+                    && let Ok(result) = timeout_at(sibling_deadline, &mut second).await
+                {
+                    warm_ok[1] = result;
+                }
+            } else if let Some(at) = activity.last_received_since(began) {
+                business_ok = Some(at);
+            } else {
+                // Phase 2: warm sockets failed early (EOF/RST) or remained silent past
+                // warm_head_start. Hedge cold dials concurrently while any still-pending
+                // warm probes keep running up to warm_deadline, ending immediately once
+                // warm, cold, or business progress proves the path alive.
+                let cold = wake_targets(targets, proxy, limiter, self.timing, cold_deadline);
+                let business = activity.wait_received_since(began);
+                tokio::pin!(cold);
+                tokio::pin!(business);
+                let mut cold_done = false;
+                while !warm_done[0] || !warm_done[1] || !cold_done {
+                    tokio::select! {
+                        biased;
+                        result = &mut first, if !warm_done[0] => {
+                            warm_done[0] = true;
+                            if let Some(at) = result {
+                                warm_ok[0] = Some(at);
+                                break;
+                            }
+                        }
+                        result = &mut second, if !warm_done[1] => {
+                            warm_done[1] = true;
+                            if let Some(at) = result {
+                                warm_ok[1] = Some(at);
+                                break;
+                            }
+                        }
+                        result = &mut cold, if !cold_done => {
+                            cold_done = true;
+                            if result.is_some() {
+                                cold_result = result;
+                                break;
+                            }
+                        }
+                        at = &mut business => {
+                            business_ok = Some(at);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (index, conn) in [first_conn, second_conn].into_iter().enumerate() {
+            if let Some(conn) = conn {
+                if warm_ok[index].is_some() {
+                    self.paths[index]
+                        .as_mut()
+                        .expect("verified target")
+                        .connection = Some(conn);
+                } else {
+                    conn.close();
+                }
+            }
+        }
+        if let Some((index, conn, at)) = cold_result {
+            self.paths[index]
+                .as_mut()
+                .expect("verified target")
+                .connection = Some(conn);
+            return Some(at);
+        }
+        warm_ok.into_iter().flatten().max().or(business_ok)
+    }
+
     async fn wake(
         &mut self,
         proxy: &ProxyConfig,
         limiter: &DialLimiter,
         deadline: Instant,
     ) -> Option<Instant> {
-        let timing = self.timing;
-        let [first, second] = &self.paths;
-        let mut attempts = [(first, true), (second, false)].map(|(path, primary)| {
-            path.as_ref().map(|path| {
-                let target = path.target;
-                Box::pin(async move {
-                    timeout_at(deadline, limiter.acquire(primary)).await.ok()?;
-                    cold_query(proxy, target, timing, deadline).await
-                })
-            })
-        });
-        while let Some((index, result)) = next_finished(&mut attempts).await {
-            if let Some(connection) = result {
-                let verified = Instant::now();
-                self.paths[index]
-                    .as_mut()
-                    .expect("verified target")
-                    .connection = Some(connection);
-                return Some(verified);
-            }
+        let targets = [
+            self.paths[0].as_ref().map(|path| path.target),
+            self.paths[1].as_ref().map(|path| path.target),
+        ];
+        let (index, connection, verified) =
+            wake_targets(targets, proxy, limiter, self.timing, deadline).await?;
+        self.paths[index]
+            .as_mut()
+            .expect("verified target")
+            .connection = Some(connection);
+        Some(verified)
+    }
+}
+
+async fn probe_slot(slot: &mut Option<Connection>, deadline: Instant) -> Option<Instant> {
+    let ok = slot.as_mut()?.query(deadline).await;
+    if ok {
+        Some(Instant::now())
+    } else {
+        if let Some(connection) = slot.take() {
+            connection.close();
         }
         None
     }
+}
+
+async fn wake_targets(
+    targets: [Option<SocketAddrV4>; 2],
+    proxy: &ProxyConfig,
+    limiter: &DialLimiter,
+    timing: Timing,
+    deadline: Instant,
+) -> Option<(usize, Connection, Instant)> {
+    let [first, second] = targets;
+    let mut attempts = [(first, true), (second, false)].map(|(target, primary)| {
+        target.map(|target| {
+            Box::pin(async move {
+                timeout_at(deadline, limiter.acquire(primary)).await.ok()?;
+                cold_query(proxy, target, timing, deadline).await
+            })
+        })
+    });
+    while let Some((index, result)) = next_finished(&mut attempts).await {
+        if let Some(connection) = result {
+            return Some((index, connection, Instant::now()));
+        }
+    }
+    None
 }
 
 async fn cold_query(
@@ -469,6 +619,33 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn production_timing_preserves_silent_loss_and_high_rtt_invariants() {
+        // Hard #41 silent-loss upper bound (<=20s including revocation flush).
+        assert!(PRODUCTION.cold_limit <= Duration::from_millis(19_500));
+        // Admission cold budget stays within 16s.
+        assert!(PRODUCTION.connect + PRODUCTION.cold_query <= Duration::from_secs(16));
+        // Stall & warm head-start absorb steady 1.4s-2.2s RTT turns without premature probes/dials.
+        assert!(PRODUCTION.stall >= Duration::from_millis(2_500));
+        assert!(PRODUCTION.warm_head_start >= Duration::from_millis(2_500));
+        assert!(PRODUCTION.warm_head_start <= PRODUCTION.warm_query);
+        // Round 1 silent warm drop still leaves >=14.5s for high-RTT cold dial.
+        let round1_cold = PRODUCTION.cold_limit - PRODUCTION.stall - PRODUCTION.warm_head_start;
+        assert!(
+            round1_cold >= Duration::from_millis(14_500),
+            "round 1 cold budget too tight: {round1_cold:?}"
+        );
+        // Round 2 after a stalled warm sibling still leaves >=14.5s for cold dial.
+        let round2_cold = PRODUCTION.cold_limit
+            - PRODUCTION.sibling_grace()
+            - PRODUCTION.recheck
+            - PRODUCTION.warm_head_start;
+        assert!(
+            round2_cold >= Duration::from_millis(14_500),
+            "round 2 cold budget too tight: {round2_cold:?}"
+        );
+    }
 
     #[tokio::test]
     async fn dial_limiter_prioritizes_primaries_and_cleans_up_cancelled_waiters() {
