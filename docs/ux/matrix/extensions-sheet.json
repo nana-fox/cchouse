@@ -267,5 +267,153 @@
       ],
       "statusIsError" : false
     }
+  },
+  {
+    "id" : "account-mixed",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "更新",
+          "actionEnabled" : true,
+          "detail" : "版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP",
+          "secondaryAction" : "移除"
+        },
+        {
+          "action" : "安装",
+          "actionEnabled" : true,
+          "detail" : "版本 0.1.0 · 本机已缓存",
+          "id" : "hello-http-cached",
+          "name" : "Hello HTTP Cached"
+        },
+        {
+          "action" : "安装",
+          "actionEnabled" : true,
+          "detail" : "版本 0.3.0",
+          "id" : "hello-http-next",
+          "name" : "Hello HTTP Next"
+        },
+        {
+          "action" : "检查更新",
+          "actionEnabled" : true,
+          "detail" : "需要更新 cchouse",
+          "id" : "hello-http-pro",
+          "name" : "Hello HTTP Pro"
+        },
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "badge" : "已下架",
+          "detail" : "版本 0.0.9",
+          "id" : "hello-http-legacy",
+          "name" : "Hello HTTP Legacy"
+        },
+        {
+          "action" : "安装",
+          "actionEnabled" : true,
+          "badge" : "本地",
+          "detail" : "版本 0.1.0-dev · 本地开发包",
+          "id" : "hello-http-dev",
+          "name" : "Hello HTTP Dev"
+        }
+      ],
+      "statusIsError" : false,
+      "subtitle" : "安装到「工作账号」"
+    }
+  },
+  {
+    "id" : "account-removing",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "正在移除…",
+          "actionEnabled" : false,
+          "detail" : "版本 0.1.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        }
+      ],
+      "statusIsError" : false,
+      "subtitle" : "安装到「工作账号」"
+    }
+  },
+  {
+    "id" : "account-settings-unreadable",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "",
+          "actionEnabled" : false,
+          "detail" : "此账号扩展设置无法读取",
+          "detailIsError" : true,
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        },
+        {
+          "action" : "",
+          "actionEnabled" : false,
+          "detail" : "此账号扩展设置无法读取",
+          "detailIsError" : true,
+          "id" : "hello-http-next",
+          "name" : "Hello HTTP Next"
+        }
+      ],
+      "statusIsError" : false,
+      "subtitle" : "安装到「工作账号」"
+    }
+  },
+  {
+    "id" : "account-disallowed",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "安装",
+          "actionEnabled" : false,
+          "actionHelp" : "此扩展需要独立网络",
+          "detail" : "版本 0.1.0 · 需要独立网络",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        },
+        {
+          "action" : "安装",
+          "actionEnabled" : false,
+          "actionHelp" : "此扩展需要独立网络",
+          "detail" : "版本 0.3.0 · 需要独立网络",
+          "id" : "hello-http-next",
+          "name" : "Hello HTTP Next"
+        },
+        {
+          "action" : "检查更新",
+          "actionEnabled" : true,
+          "detail" : "需要更新 cchouse",
+          "id" : "hello-http-pro",
+          "name" : "Hello HTTP Pro"
+        }
+      ],
+      "statusIsError" : false,
+      "subtitle" : "安装到「离线账号」"
+    }
+  },
+  {
+    "id" : "account-library-unreadable",
+    "spec" : {
+      "libraryUnreadable" : true,
+      "retry" : true,
+      "rows" : [
+
+      ],
+      "status" : "无法读取已安装的扩展",
+      "statusIsError" : true,
+      "subtitle" : "安装到「工作账号」"
+    }
   }
 ]

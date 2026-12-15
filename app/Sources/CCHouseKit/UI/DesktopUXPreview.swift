@@ -26,14 +26,17 @@ struct DesktopUXPreview {
         return .init(manifest: manifest, sha256: digest, treeSHA256: digest, source: .official, now: Date(timeIntervalSince1970: 0))
     }
 
-    @MainActor static func sheet(applicationFailure: Bool) -> (services: ExtensionsSheetSpec, applications: ExtensionsSheetSpec) {
+    @MainActor static func sheet(applicationFailure: Bool, accountName: String? = nil) -> (services: ExtensionsSheetSpec, applications: ExtensionsSheetSpec) {
         let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP", version: "0.1.0",
                                                     description: "HTTP 示例服务")
         let app = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0",
                                                 description: nil)
         let installed = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
                                                           description: nil, local: false)
-        return (.derive(listing: .loaded([service]), library: []),
+        let account = accountName.map {
+            ExtensionsSheetSpec.AccountContext(name: $0, access: .allowed, installedPluginIDs: [])
+        }
+        return (.derive(listing: .loaded([service]), library: [], account: account),
                 DesktopExtensionsCatalog.spec(listing: applicationFailure ? .failed("无法连接") : .loaded([app]),
                                               library: applicationFailure ? [installed] : [],
                                               progress: applicationFailure ? nil : .init(receivedBytes: 47_200_000, totalBytes: 121_000_000)))

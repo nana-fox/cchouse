@@ -115,8 +115,11 @@ final class AppModel: ObservableObject {
     @Published private var desktopReinstallAccounts: Set<AccountID> = []
     @Published var sheet: Sheet? {
         didSet {
+            if case .extensions? = sheet, oldValue?.id != Sheet.extensions.id {
+                extensionsCatalog.beginSheetSession(target: selected)
+            }
             if case .extensions? = oldValue, sheet?.id != Sheet.extensions.id {
-                extensionsCatalog.cancelLoad()
+                extensionsCatalog.endSheetSession()
             }
             // Changing the node may restart the VM: not while another operation owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
@@ -495,9 +498,18 @@ final class AppModel: ObservableObject {
            let id = AccountID("cc01"), let rt = runtime(id) {
             desktopPreview = DesktopUXPreview(account: rt.id, installed: variant != "cached", window: variant == "window")
             var library = PluginLibrary()
-            if let service = try? DesktopUXPreview.service() { library.plugins = [service] }
+            if let service = try? DesktopUXPreview.service() {
+                library.plugins = [service]
+                if variant != "cached" {
+                    var settings = AccountPluginSettings()
+                    settings.plugins[service.id] = .init(enabled: false)
+                    try? settings.write(rt.id, in: store.paths)
+                    rt.plugins.refreshListeners()
+                }
+            }
             store.pluginLibrary = library
-            extensionSheetPreview = DesktopUXPreview.sheet(applicationFailure: variant == "cached")
+            extensionSheetPreview = DesktopUXPreview.sheet(applicationFailure: variant == "cached",
+                                                           accountName: selected?.config.displayName)
         }
         if let tabRaw = env["CCH_PREVIEW_TAB"], let targetTab = Tab(rawValue: tabRaw) {
             tab = targetTab
@@ -1076,6 +1088,25 @@ final class AppModel: ObservableObject {
 
     private func desktopSelection(for rt: AccountRuntime) -> DesktopArtifactStore.Selection? {
         desktopSelection(forDiskID: rt.config.desktopDiskID)
+    }
+
+    /// Whether the overview「扩展」card should display the desktop app row for `rt`.
+    /// Host-only cache without any account-level record or active operation stays hidden on overview,
+    /// while `desktopRow(for:)` keeps projecting the full row for first-install flows from「扩展管理…」.
+    func desktopRowVisible(for rt: AccountRuntime) -> Bool {
+        let presentation = desktopPresentation(for: rt)
+        let entry = rt.desktopAppProjection.guest?.entry
+        let diskMismatch = presentation.diskMismatch
+        let recordUnreadable = presentation.recordUnreadable || (!diskMismatch && entry?.install == .unknown)
+        let key = ObjectIdentifier(rt)
+        return presentation.installed != nil
+            || presentation.knownActiveVersion != nil
+            || presentation.pending != nil
+            || diskMismatch
+            || recordUnreadable
+            || desktopActions[key] != nil
+            || desktopCapacity[key] != nil
+            || desktopReinstallAccounts.contains(rt.id)
     }
 
     func desktopRow(for rt: AccountRuntime) -> (name: String, spec: DesktopAppRowSpec)? {

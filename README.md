@@ -29,7 +29,7 @@ curl -fsSL https://cchouse.app/install.sh | bash
 1. 打开 cchouse，等待运行环境和 Claude Code 准备完成。下载中断时按页面提示继续或重试。[排查下载问题](https://cchouse.app/docs/troubleshooting)
 2. 点「+ 新建账号」，填写名称。默认「独立网络」需粘贴单条网络链接，点「检测」，核对出口后点「创建」。也可选「本机网络」或「离线」。已有备份文件或备份链接可按 `⌘⇧R` 恢复。
 3. 联网后，在「浏览器」登录 claude.ai，或在「终端」输入 `claude`，按提示完成 Claude Code 登录（仅在浏览器登录不会同步登录终端中的 Claude Code）。需要读写代码时，在「概览 → 项目文件夹」点「+ 添加」。
-4. 使用桌面应用时，先在「扩展管理…」将 Claude Desktop 下载到 Mac，再到已联网账号的「概览 → 扩展」点「安装并打开」，首次确认后装入该账号（内存和 CPU 会按用途在开机时自动分配；若账号正在运行，会提示重启一次以增加内存）。关闭窗口后应用可能仍在运行，可在「操作」菜单中点「退出」。
+4. 使用桌面应用或服务扩展时，先选中目标账号并打开「扩展管理…」（多账号共享同一份本机下载缓存，未安装扩展的账号概览自动隐藏「扩展」卡片）。点击 Claude Desktop 的「安装」完成缓存后，会自动衔接一次确认并装入当前账号（内存和 CPU 会按用途在开机时自动分配；若账号正在运行，会提示重启一次以增加内存）。关闭窗口后应用可能仍在运行，可在「操作」菜单中点「退出」。
 
 [快速开始](https://cchouse.app/docs/quickstart) · [授权项目文件夹](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 

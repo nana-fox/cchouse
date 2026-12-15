@@ -4,6 +4,29 @@
     "id" : "no-extensions"
   },
   {
+    "content" : "hidden",
+    "id" : "cached-no-key"
+  },
+  {
+    "content" : "hidden",
+    "id" : "cached-other-key"
+  },
+  {
+    "content" : "rows",
+    "id" : "settings-unreadable-with-library",
+    "spec" : {
+      "menu" : [
+
+      ],
+      "red" : true,
+      "row" : 2,
+      "state" : "settings_unreadable",
+      "text" : "扩展设置无法读取",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
     "content" : "unreadable",
     "id" : "library-unreadable"
   },

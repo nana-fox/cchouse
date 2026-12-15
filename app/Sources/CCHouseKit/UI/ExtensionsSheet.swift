@@ -1,5 +1,6 @@
 import AppKit
 import CCHCore
+import Combine
 import SwiftUI
 
 enum ExtensionsSheetNotice {
@@ -23,11 +24,17 @@ final class ExtensionsCatalog: ObservableObject {
     @Published private(set) var installing: [String: String] = [:]
     @Published private(set) var updating: [String: String] = [:]
     @Published private(set) var removing: Set<String> = []
+    @Published private(set) var enabling: Set<String> = []
     /// An index notice or store operation failure, until the next action.
     @Published private(set) var notice: ExtensionsSheetNotice?
     let applications: DesktopExtensionsCatalog
+    var artifactsOverride: PluginArtifactStore?
 
     private unowned let model: AppModel
+    private weak var targetRuntime: AccountRuntime?
+    private var targetAccountID: AccountID?
+    private(set) var sheetSessionID: UUID?
+    private var targetSink: AnyCancellable?
     private var index: PluginIndex?
     private var loadTask: Task<Void, Never>?
     private var downloadTasks: [String: Task<Void, Never>] = [:]
@@ -46,7 +53,58 @@ final class ExtensionsCatalog: ObservableObject {
         index?.plugins.first(where: { $0.id == id })?.icon ?? model.plugins.indexIcon(for: id)
     }
 
-    private var artifacts: PluginArtifactStore { PluginArtifactStore(paths: model.store.paths) }
+    private var artifacts: PluginArtifactStore { artifactsOverride ?? PluginArtifactStore(paths: model.store.paths) }
+
+    /// The live target account captured when opening the「扩展」sheet; returns nil if deleted or rebuilt.
+    var targetAccount: AccountRuntime? {
+        guard let rt = targetRuntime, let id = targetAccountID, model.runtime(id) === rt else { return nil }
+        return rt
+    }
+
+    func isActiveSession(_ sessionID: UUID, target: AccountRuntime) -> Bool {
+        guard case .extensions? = model.sheet, sheetSessionID == sessionID, targetAccount === target else { return false }
+        return true
+    }
+
+    func beginSheetSession(target: AccountRuntime?) {
+        targetSink = nil
+        targetRuntime = target
+        targetAccountID = target?.id
+        sheetSessionID = UUID()
+        targetSink = target?.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        objectWillChange.send()
+    }
+
+    func endSheetSession() {
+        targetSink = nil
+        targetRuntime = nil
+        targetAccountID = nil
+        sheetSessionID = nil
+        cancelLoad()
+        objectWillChange.send()
+    }
+
+    static func serviceAccess(for rt: AccountRuntime) -> ExtensionsSheetSpec.AccountContext.Access {
+        if rt.plugins.settings == .unreadable { return .unreadable }
+        guard rt.mode == .fixedNode, rt.config.proxy?.isPendingBinding != true,
+              rt.activeBootNetworkOverride == nil else {
+            return .disallowed(ExtensionsSheetSpec.networkRequiredHelp)
+        }
+        return .allowed
+    }
+
+    var accountContext: ExtensionsSheetSpec.AccountContext? {
+        guard let rt = targetAccount else { return nil }
+        let installedIDs: Set<String>
+        if case .available(let settings) = rt.plugins.settings {
+            installedIDs = Set(settings.plugins.keys)
+        } else {
+            installedIDs = []
+        }
+        return .init(name: rt.config.displayName, access: Self.serviceAccess(for: rt), installedPluginIDs: installedIDs)
+    }
 
     static var appVersion: String {
         let version = MaintenanceCenter.appVersion
@@ -98,8 +156,20 @@ final class ExtensionsCatalog: ObservableObject {
     }
 
     func install(_ id: String) {
-        guard case .extensions? = model.sheet, let index, installing[id] == nil,
-              let entry = index.plugins.first(where: { $0.id == id }) else { return }
+        guard case .extensions? = model.sheet, installing[id] == nil, !enabling.contains(id) else { return }
+        let capturedTarget = targetAccount
+        let capturedSession = sheetSessionID
+        if let capturedTarget {
+            guard Self.serviceAccess(for: capturedTarget) == .allowed else { return }
+            if model.store.pluginLibrary?.plugins.contains(where: { $0.id == id && $0.state == .installed }) == true {
+                notice = nil
+                Task { [weak self] in
+                    await self?.enableForTarget(id, target: capturedTarget)
+                }
+                return
+            }
+        }
+        guard let index, let entry = index.plugins.first(where: { $0.id == id }) else { return }
         notice = nil
         let token = beginTrackedDownload(id: id, updating: false,
                                          initialProgress: ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size)))
@@ -114,6 +184,7 @@ final class ExtensionsCatalog: ObservableObject {
             do { _ = try await artifacts.installOfficial(id: id, from: index, appVersion: appVersion) } catch { failure = error }
             meter.cancel()
             guard let self, self.finishTrackedDownload(id: id, token: token) else { return }
+            var downloadedOK = false
             if let failure, !(failure is CancellationError) {
                 switch failure as? PluginStoreError {
                 case .indexUpdated?:
@@ -123,13 +194,35 @@ final class ExtensionsCatalog: ObservableObject {
                     self.notice = .advisory(ExtensionsSheetSpec.indexExpired)
                     self.reloadAfterDownload = true
                 case .alreadyInstalled?:
-                    break
+                    downloadedOK = true
                 default:
                     self.notice = .failure("安装失败：\(Self.installFailure(failure))")
                 }
+            } else if failure == nil {
+                downloadedOK = true
             }
             self.downloadFinished()
+            if downloadedOK, let capturedTarget, let capturedSession,
+               self.isActiveSession(capturedSession, target: capturedTarget) {
+                await self.enableForTarget(id, target: capturedTarget)
+            }
         }
+    }
+
+    private func enableForTarget(_ id: String, target: AccountRuntime) async {
+        guard model.runtime(target.id) === target, !enabling.contains(id) else { return }
+        enabling.insert(id)
+        defer { enabling.remove(id) }
+        do {
+            _ = try await model.plugins.enable(id, selection: .init(accountFlag: target.id.rawValue))
+        } catch PluginControlError.timeout {
+            // Intent is already written and live status is shown on the overview card.
+        } catch is CancellationError {
+            return
+        } catch {
+            notice = .failure("安装失败：\(PluginManager.errorMessage(error))")
+        }
+        refreshLibrary()
     }
 
     var updateVersions: [String: String] {
@@ -246,13 +339,23 @@ final class ExtensionsCatalog: ObservableObject {
         }
     }
 
-    func remove(_ id: String) {
+    func remove(_ id: String, from target: AccountRuntime? = nil) {
         guard !removing.contains(id), updating[id] == nil else { return }
         notice = nil
         removing.insert(id)
         Task { [weak self] in
             guard let self else { return }
-            do { try await self.model.plugins.remove(id) } catch {
+            do {
+                if let target {
+                    guard self.model.runtime(target.id) === target else {
+                        self.removing.remove(id)
+                        return
+                    }
+                    _ = try await self.model.plugins.remove(id, from: .init(accountFlag: target.id.rawValue))
+                } else {
+                    try await self.model.plugins.remove(id)
+                }
+            } catch {
                 self.notice = .failure("移除失败：\(PluginManager.errorMessage(error))")
             }
             self.removing.remove(id)
@@ -292,19 +395,25 @@ struct ExtensionsSheet: View {
     @State private var confirmation: Confirmation?
 
     private enum Confirmation {
-        case remove(ExtensionsSheetSpec.Row, application: Bool)
+        case remove(ExtensionsSheetSpec.Row, application: Bool, account: AccountRuntime?)
         case update(ExtensionsSheetSpec.Row)
 
-        var title: String {
+        @MainActor var title: String {
             switch self {
-            case let .remove(row, _): ExtensionsSheetSpec.removeTitle(row.name)
-            case let .update(row): ExtensionsSheetSpec.updateTitle(row.name)
+            case let .remove(row, false, account?):
+                ExtensionsSheetSpec.accountRemoveTitle(account: account.config.displayName, name: row.name)
+            case let .remove(row, _, _):
+                ExtensionsSheetSpec.removeTitle(row.name)
+            case let .update(row):
+                ExtensionsSheetSpec.updateTitle(row.name)
             }
         }
 
         var message: String {
             switch self {
-            case let .remove(_, application): application ? DesktopAppUX.removeNote : ExtensionsSheetSpec.removeMessage
+            case .remove(_, true, _): DesktopAppUX.removeNote
+            case let .remove(_, false, account) where account != nil: ExtensionsSheetSpec.accountRemoveMessage
+            case .remove: ExtensionsSheetSpec.removeMessage
             case .update: ExtensionsSheetSpec.updateMessage
             }
         }
@@ -321,21 +430,22 @@ struct ExtensionsSheet: View {
         preview ?? .derive(listing: catalog.listing,
                            library: ExtensionsCatalog.installedItems(model.store.pluginLibrary),
                            installing: catalog.installing, removing: catalog.removing,
-                           updateVersions: catalog.updateVersions, updating: catalog.updating)
+                           updateVersions: catalog.updateVersions, updating: catalog.updating,
+                           account: catalog.accountContext)
     }
 
     private var applicationSpec: ExtensionsSheetSpec? {
         if let applicationPreview {
             return applicationPreview.showsApplications() ? applicationPreview : nil
         }
-        return preview == nil ? applications.visibleSpec : nil
+        return preview == nil ? applications.visibleSpec(for: catalog.targetAccount) : nil
     }
 
     var body: some View {
+        let services = spec
         let applicationSpec = self.applicationSpec
-        CCSheet(ExtensionsSheetSpec.title, bodySpacing: 12, onClose: { model.sheet = nil }) {
+        CCSheet(ExtensionsSheetSpec.title, subtitle: services.subtitle, bodySpacing: 12, onClose: { model.sheet = nil }) {
             CCGroupBox {
-                let services = spec
                 let sharedFailure = applicationSpec?.status == "无法连接" && services.status == "无法连接"
                 if sharedFailure {
                     HStack {
@@ -373,10 +483,16 @@ struct ExtensionsSheet: View {
                presenting: confirmation) { action in
             Button("取消", role: .cancel) {}
             switch action {
-            case let .remove(row, application):
+            case let .remove(row, application, account):
                 Button("移除", role: .destructive) {
-                    if application { applications.remove() }
-                    else { catalog.remove(row.id) }
+                    if application {
+                        applications.remove()
+                    } else if let account {
+                        guard model.runtime(account.id) === account else { return }
+                        catalog.remove(row.id, from: account)
+                    } else {
+                        catalog.remove(row.id, from: nil)
+                    }
                 }
             case let .update(row):
                 Button("更新") { catalog.update(row.id) }
@@ -442,10 +558,18 @@ struct ExtensionsSheet: View {
                 let indexIcon = PluginIcon.IndexIconSource(category: application ? .app : .plugin, ref: iconRef)
                 ExtensionsSheetRow(row: row, artifact: artifact, indexIcon: indexIcon,
                                    fallback: PluginIcon.fallback(for: row.name, application: application), install: {
-                    if application { applications.install() } else { catalog.install(row.id) }
+                    if application {
+                        if let target = catalog.targetAccount, applications.hasCachedBundle {
+                            _ = applications.handoffFirstInstall(for: target)
+                        } else {
+                            applications.install(target: catalog.targetAccount, sessionID: catalog.sheetSessionID)
+                        }
+                    } else {
+                        catalog.install(row.id)
+                    }
                 }, remove: {
                     if application && row.action == .resumeRemoval { applications.remove() }
-                    else { confirmation = .remove(row, application: application) }
+                    else { confirmation = .remove(row, application: application, account: application ? nil : catalog.targetAccount) }
                 }, update: {
                     if catalog.isRunning(row.id) { confirmation = .update(row) }
                     else { catalog.update(row.id) }
@@ -483,7 +607,7 @@ private struct ExtensionsSheetRow: View {
                     }
                 }
                 Text(row.detail)
-                    .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                    .font(.cc(.footnote)).foregroundStyle(row.detailIsError ? Palette.red : Palette.ink2)
                     .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -497,6 +621,11 @@ private struct ExtensionsSheetRow: View {
         switch row.action {
         case .install:
             Button("安装", action: install).buttonStyle(.cc)
+        case .installDisabled(let reason):
+            Button("安装") {}
+                .buttonStyle(.cc)
+                .disabled(true)
+                .help(reason)
         case .remove, .resumeRemoval:
             Button(row.actionTitle, action: remove).buttonStyle(.cc)
         case .update:

@@ -695,7 +695,11 @@ wait_and_capture "$STAGE_DIR/07-stopped-terminal.png" main light work-jp termina
 # 8. Dark mode main (cc01, 2+1 equal-height Bento grid)
 wait_and_capture "$STAGE_DIR/08-main-dark.png" main dark cc01 overview
 
-# #217 / #223: captures the actual host window using render-only application state.
+# #217 / #223 / #463: captures the actual host window using render-only application state.
+# - 09/10: account-scoped Extensions sheet with「安装到「...」」subtitle (groups & independent failure)
+# - 11: cc01 cached-only (no account install key/record) -> overview hides「扩展」card
+# - 12: cc01 installed (narrow dark) -> overview shows「扩展」card with service & desktop rows
+# - 14: local account without installed extensions -> overview hides「扩展」card
 wait_and_capture "$STAGE_DIR/09-extensions-groups-light.png" sheet light cc01 overview extensions window
 wait_and_capture "$STAGE_DIR/10-extensions-independent-failure-dark.png" sheet dark cc01 overview extensions cached 1
 wait_and_capture "$STAGE_DIR/11-extensions-card-cached-light.png" main light cc01 overview "" cached

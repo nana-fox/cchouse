@@ -467,5 +467,132 @@
       }
     ],
     "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0 · 已装入此账号",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "account-app-installed",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "detail" : "账号磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新账号。",
+        "detailIsError" : true,
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "account-app-mismatch",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "account-app-cached-ready",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : false,
+        "actionHelp" : "需绑定独立网络",
+        "detail" : "需绑定独立网络",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "account-app-cached-blocked",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "account-app-not-cached",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
   }
 ]

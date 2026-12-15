@@ -13,7 +13,7 @@ final class AccountPlugins {
     private let maxRetryDelay: Duration
     private let maxConsecutiveFailures: Int
     let proxy: PluginLoopbackProxy
-    private var settings: AccountPluginSettings.ReadResult = .missing
+    private(set) var settings: AccountPluginSettings.ReadResult = .missing
     private var peer: GuestPluginProtocol.Peer?
     private var generationBoot: String?
     private var sent: UInt64 = 0
@@ -45,6 +45,7 @@ final class AccountPlugins {
         self.baseRetryDelay = baseRetryDelay
         self.maxRetryDelay = maxRetryDelay
         self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
+        self.settings = AccountPluginSettings.read(runtime.id, in: runtime.paths)
         let proxy = PluginLoopbackProxy { [weak runtime] complete in
             guard let vm = runtime?.vm else { complete(nil); return }
             Vsock.connect(vm, port: VsockPort.plugin) { result in

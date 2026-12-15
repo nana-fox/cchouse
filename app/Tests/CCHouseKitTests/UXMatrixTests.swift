@@ -764,6 +764,16 @@ final class UXMatrixTests: XCTestCase {
                                            description: nil, local: true)
         let removing = Installed(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: nil, local: false,
                                  removal: .active)
+        let installedCached = Installed(id: "hello-http-cached", name: "Hello HTTP Cached", version: "0.1.0",
+                                        description: "本机已缓存", local: false)
+        let cachedIndex = Index(id: "hello-http-cached", name: "Hello HTTP Cached", version: "0.1.0", description: "本机已缓存")
+        let accountAllowed = ExtensionsSheetSpec.AccountContext(name: "工作账号", access: .allowed,
+                                                                installedPluginIDs: [official.id, delisted.id])
+        let accountUnreadable = ExtensionsSheetSpec.AccountContext(name: "工作账号", access: .unreadable,
+                                                                   installedPluginIDs: [])
+        let accountDisallowed = ExtensionsSheetSpec.AccountContext(name: "离线账号",
+                                                                   access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp),
+                                                                   installedPluginIDs: [])
         let cases: [(String, ExtensionsSheetSpec)] = [
             ("loading", .derive(listing: .loading, library: [installed])),
             ("official", .derive(listing: .loaded([official, next, newer]), library: [installed])),
@@ -782,16 +792,32 @@ final class UXMatrixTests: XCTestCase {
             ("failed-empty", .derive(listing: .failed("签名无效"), library: [])),
             ("library-unreadable", .derive(listing: .loaded([official]), library: nil)),
             ("empty-index", .derive(listing: .loaded([]), library: [])),
+            ("account-mixed", .derive(listing: .loaded([official, cachedIndex, next, newer]),
+                                      library: [installed, installedCached, delisted, local],
+                                      updateVersions: [official.id: official.version],
+                                      account: accountAllowed)),
+            ("account-removing", .derive(listing: .loaded([official]), library: [removing], account: accountAllowed)),
+            ("account-settings-unreadable", .derive(listing: .loaded([official, next]), library: [installed],
+                                                    account: accountUnreadable)),
+            ("account-disallowed", .derive(listing: .loaded([official, next, newer]), library: [installed],
+                                           account: accountDisallowed)),
+            ("account-library-unreadable", .derive(listing: .loaded([official]), library: nil,
+                                                   account: accountAllowed)),
         ]
         let rows = cases.map { Row(id: $0.0, spec: $0.1) }
         for row in rows {
             XCTAssertEqual(Set(row.spec.rows.map(\.id)).count, row.spec.rows.count, "\(row.id): one row per id")
             for item in row.spec.rows {
-                XCTAssertTrue(["安装", "移除", "更新", "检查更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
+                XCTAssertTrue(item.action == .unsupported || ["安装", "移除", "更新", "检查更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
                               "\(row.id): store action or progress")
                 XCTAssertFalse(item.detail.contains("://"), "\(row.id): never a URL")
             }
             if row.spec.libraryUnreadable { XCTAssertTrue(row.spec.rows.isEmpty, row.id) }
+            if row.id.hasPrefix("account-") {
+                XCTAssertNotNil(row.spec.subtitle, row.id)
+            } else {
+                XCTAssertNil(row.spec.subtitle, row.id)
+            }
         }
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.spec) })
         // Index order first, then delisted official, then local.
@@ -828,18 +854,40 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.indexStateCorrupt), "扩展列表状态损坏")
         XCTAssertEqual(ExtensionsSheetSpec.failureReason(URLError(.notConnectedToInternet)), "无法连接")
         XCTAssertEqual(ExtensionsSheetSpec.removeTitle("Hello HTTP"), "移除「Hello HTTP」？")
+        XCTAssertEqual(ExtensionsSheetSpec.accountRemoveTitle(account: "工作账号", name: "Hello HTTP"), "从「工作账号」移除「Hello HTTP」？")
+        XCTAssertEqual(ExtensionsSheetSpec.accountRemoveMessage, "此账号将停止并移除该扩展，其他账号不受影响。")
+        XCTAssertEqual(ExtensionsSheetSpec.subtitle(accountName: "工作账号"), "安装到「工作账号」")
         XCTAssertEqual(ExtensionsSheetSpec.updateTitle("Hello HTTP"), "更新「Hello HTTP」？")
         XCTAssertEqual(ExtensionsSheetSpec.updateMessage, "正在运行的扩展会短暂重启，数据与连接信息保留。")
+        let accountMixed = try XCTUnwrap(byID["account-mixed"])
+        XCTAssertEqual(accountMixed.subtitle, "安装到「工作账号」")
+        XCTAssertEqual(accountMixed.rows.map(\.action), [.update, .install, .install, .updateRequired, .remove, .install])
+        XCTAssertEqual(accountMixed.rows.map(\.badge), [nil, nil, nil, nil, "已下架", "本地"])
+        let accountRemoving = try XCTUnwrap(byID["account-removing"])
+        XCTAssertEqual(accountRemoving.rows.first?.action, .removing)
+        let accountUnreadableSpec = try XCTUnwrap(byID["account-settings-unreadable"])
+        XCTAssertEqual(accountUnreadableSpec.rows.map(\.action), [.unsupported, .unsupported])
+        XCTAssertTrue(accountUnreadableSpec.rows.allSatisfy { $0.detail == "此账号扩展设置无法读取" && $0.detailIsError })
+        let accountDisallowedSpec = try XCTUnwrap(byID["account-disallowed"])
+        XCTAssertEqual(accountDisallowedSpec.subtitle, "安装到「离线账号」")
+        XCTAssertEqual(accountDisallowedSpec.rows.map(\.action), [
+            .installDisabled(ExtensionsSheetSpec.networkRequiredHelp),
+            .installDisabled(ExtensionsSheetSpec.networkRequiredHelp),
+            .updateRequired,
+        ])
+        XCTAssertTrue(accountDisallowedSpec.rows.prefix(2).allSatisfy { $0.detail.contains("需要独立网络") && !$0.actionEnabled })
+        XCTAssertEqual(byID["account-library-unreadable"]?.subtitle, "安装到「工作账号」")
+        XCTAssertEqual(byID["account-library-unreadable"]?.status, "无法读取已安装的扩展")
 
         try assertSheetMatrix("extensions-sheet", title: "扩展 · 弹窗列表", rows: rows,
-                              headers: ["状态", "状态行", "重试", "行（名称〔标记〕 · 第二行 · 按钮）"]) { row in
+                              headers: ["状态", "副标题", "状态行", "重试", "行（名称〔标记〕 · 第二行 · 按钮）"]) { row in
             let items = row.spec.rows.map { item -> String in
                 let badge = item.badge.map { "〔\($0)〕" } ?? ""
-                let primary = item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)]"
+                let primary = item.actionTitle.isEmpty ? "—" : (item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)]")
                 let button = item.secondaryActionTitle.map { "\($0) / \(primary)" } ?? primary
                 return "\(item.name)\(badge) · \(item.detail) · \(button)"
             }
-            return [row.id, row.spec.status ?? "—", bit(row.spec.retry), items.isEmpty ? "—" : items.joined(separator: "<br>")]
+            return [row.id, row.spec.subtitle ?? "—", row.spec.status ?? "—", bit(row.spec.retry), items.isEmpty ? "—" : items.joined(separator: "<br>")]
         }
     }
 
@@ -877,11 +925,27 @@ final class UXMatrixTests: XCTestCase {
             ("running", F(phase: .running, enabled: true, toggleAllowed: true, guestReady: true, port: 43125), 19),
             ("other", F(phase: .starting, enabled: true, toggleAllowed: true, guestReady: true), 20),
         ]
+        let sampleEntry = try ExtensionsUXFixture.entry()
+        var sampleLibrary = PluginLibrary()
+        sampleLibrary.plugins = [sampleEntry]
+        var otherSettings = AccountPluginSettings()
+        otherSettings.plugins["other-http"] = .init(enabled: true)
         var rows: [Row] = [
-            Row(id: "no-extensions", content: ExtensionsCardSpec.content(installedCount: 0), spec: nil),
-            Row(id: "library-unreadable", content: ExtensionsCardSpec.content(installedCount: nil), spec: nil),
+            Row(id: "no-extensions", content: ExtensionsCardSpec.content(library: PluginLibrary(), settings: .missing), spec: nil),
+            Row(id: "cached-no-key", content: ExtensionsCardSpec.content(library: sampleLibrary, settings: .missing), spec: nil),
+            Row(id: "cached-other-key", content: ExtensionsCardSpec.content(library: sampleLibrary, settings: .available(otherSettings)), spec: nil),
+            Row(id: "library-unreadable", content: ExtensionsCardSpec.content(library: nil, settings: .missing), spec: nil),
         ]
-        XCTAssertEqual(rows.map(\.content), [.hidden, .unreadable])
+        XCTAssertEqual(rows.map(\.content), [.hidden, .hidden, .hidden, .unreadable])
+        XCTAssertEqual(ExtensionsCardSpec.content(library: sampleLibrary, settings: .unreadable), .rows)
+        var keyDisabled = AccountPluginSettings()
+        keyDisabled.plugins[sampleEntry.id] = .init(enabled: false)
+        XCTAssertEqual(ExtensionsCardSpec.content(library: sampleLibrary, settings: .available(keyDisabled)), .rows)
+        var removingLibrary = sampleLibrary
+        removingLibrary.plugins[0].state = .removing
+        XCTAssertEqual(ExtensionsCardSpec.content(library: removingLibrary, settings: .missing), .hidden,
+                       "removing entries also follow account key presence")
+        XCTAssertEqual(ExtensionsCardSpec.content(library: removingLibrary, settings: .available(keyDisabled)), .rows)
         XCTAssertEqual(ExtensionsCardSpec.content(installedCount: 1), .rows)
         for (id, facts, expected) in contract {
             let spec = PluginRowSpec.derive(facts, name: "Hello HTTP")
@@ -891,6 +955,10 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(Set(contract.map(\.2)), Set(1...20), "every contract row is covered")
         let specs = rows.compactMap(\.spec)
         let byRow = Dictionary(uniqueKeysWithValues: specs.map { ($0.row, $0) })
+        rows.insert(Row(id: "settings-unreadable-with-library",
+                        content: ExtensionsCardSpec.content(library: sampleLibrary, settings: .unreadable),
+                        spec: PluginRowSpec.derive(F(phase: .settingsUnreadable, enabled: false, toggleAllowed: false),
+                                                   name: sampleEntry.name)), at: 3)
         // Rows 3/4: offline, pending proxy and 本机网络 are off and disabled.
         for n in [2, 3, 4] { XCTAssertEqual([byRow[n]?.toggleOn, byRow[n]?.toggleEnabled], [false, false], "row \(n)") }
         // Rows 1, 5, 6 keep the current intent and disable the switch.
@@ -1347,6 +1415,7 @@ final class UXMatrixTests: XCTestCase {
         typealias Facts = DesktopAppRowSpec.Facts
         struct Row: Encodable {
             let id: String
+            let overviewVisible: Bool
             let spec: DesktopAppRowSpec
         }
         let states: [(String, Facts, DesktopAppRowSpec.Open, DesktopAppRowSpec.Exit)] = [
@@ -1421,12 +1490,20 @@ final class UXMatrixTests: XCTestCase {
             let spec = DesktopAppRowSpec.derive(facts)
             XCTAssertEqual(spec.open, open, id)
             XCTAssertEqual(spec.exit, exit, id)
-            return Row(id: id, spec: spec)
+            let visible = facts.installed || facts.knownActive || facts.diskMismatch || facts.recordUnreadable
+                || facts.work != nil || facts.failure != nil || facts.reinstall
+            return Row(id: id, overviewVisible: visible, spec: spec)
         }
+        XCTAssertEqual(rows.first(where: { $0.id == "cached" })?.overviewVisible, false,
+                       "host-only cache without account state hides the overview desktop row")
+        XCTAssertEqual(rows.first(where: { $0.id == "installing" })?.overviewVisible, true,
+                       "active desktop action shows the overview desktop row")
+        XCTAssertEqual(rows.first(where: { $0.id == "reinstall" })?.overviewVisible, true,
+                       "reinstall pending shows the overview desktop row")
         try assertSheetMatrix("desktop-app-row", title: "概览 · 桌面应用", rows: rows,
-                              headers: ["条件", "状态", "操作", "打开", "退出", "红字"]) { row in
+                              headers: ["条件", "概览显示", "状态", "操作", "打开", "退出", "红字"]) { row in
             let remedies = [row.spec.secondaryRemedy?.title, row.spec.remedy?.title].compactMap { $0 }.joined(separator: " / ")
-            return [row.id, row.spec.text, remedies.isEmpty ? "—" : remedies, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
+            return [row.id, bit(row.overviewVisible), row.spec.text, remedies.isEmpty ? "—" : remedies, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
         }
     }
 
@@ -1501,7 +1578,27 @@ final class UXMatrixTests: XCTestCase {
             row("apps-installing", DesktopExtensionsCatalog.spec(listing: .loading, library: [], progress: download),
                 available, installing: true),
             row("apps-notice", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: []), available,
-                notice: "应用列表已更新")
+                notice: "应用列表已更新"),
+            row("account-app-installed",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .hasRecord(detail: "版本 1.0.0 · 已装入此账号", isError: false))),
+                available),
+            row("account-app-mismatch",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .hasRecord(detail: DesktopAppUX.diskMismatch, isError: true))),
+                available),
+            row("account-app-cached-ready",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .readyToInstall)),
+                available),
+            row("account-app-cached-blocked",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false))),
+                available),
+            row("account-app-not-cached",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
+                                              account: .init(state: .notCached)),
+                available)
         ]
         let hidden = ["apps-empty-none-installed", "apps-loading-none-installed"]
         let failed = ["apps-failed-cached", "apps-failed-none-installed", "apps-failed-service-ready"]
@@ -1524,6 +1621,14 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(item.detail, id == "apps-unsupported" ? "暂无兼容版本" : "需要更新 cchouse")
         }
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
+        XCTAssertEqual(byID["account-app-installed"]?.application.first?.action, .remove)
+        XCTAssertEqual(byID["account-app-installed"]?.application.first?.detail, "版本 1.0.0 · 已装入此账号")
+        XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.action, .remove)
+        XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.detailIsError, true)
+        XCTAssertEqual(byID["account-app-cached-ready"]?.application.first?.action, .install)
+        XCTAssertEqual(byID["account-app-cached-blocked"]?.application.first?.action, .installDisabled(DesktopAppUX.binding))
+        XCTAssertEqual(byID["account-app-cached-blocked"]?.application.first?.detail, DesktopAppUX.binding)
+        XCTAssertEqual(byID["account-app-not-cached"]?.application.first?.action, .install)
         XCTAssertEqual(byID["apps-delisted"]?.application.first?.badge, ExtensionsSheetSpec.delisted)
         XCTAssertEqual(byID["apps-removing"]?.application.first?.action, .removing)
         XCTAssertEqual(byID["apps-removed-loading"]?.applicationStatus, ExtensionsSheetSpec.loading)

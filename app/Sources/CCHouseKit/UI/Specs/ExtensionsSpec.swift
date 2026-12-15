@@ -24,6 +24,22 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     static let indexUpdated = "扩展列表已更新"
     static let indexExpired = "扩展列表已过期"
     static let updateFailed = "更新失败，仍为旧版本"
+    static let accountSettingsUnreadable = "此账号扩展设置无法读取"
+    static let networkRequired = "需要独立网络"
+    static let networkRequiredHelp = "此扩展需要独立网络"
+    static let installedInAccount = "已装入此账号"
+
+    struct AccountContext: Equatable {
+        enum Access: Equatable {
+            case allowed
+            case unreadable
+            case disallowed(String)
+        }
+
+        let name: String
+        let access: Access
+        let installedPluginIDs: Set<String>
+    }
 
     enum Listing: Equatable {
         case loading
@@ -55,6 +71,8 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
 
     enum Action: Equatable {
         case install
+        /// Disabled 「安装」 button with hover reason.
+        case installDisabled(String)
         /// 已下载 / 总量 MB in the button's place.
         case installing(String)
         case remove
@@ -70,6 +88,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         let id: String
         let name: String
         let detail: String
+        var detailIsError: Bool = false
         /// 11pt `ink3` after the name: 已下架 or 本地.
         let badge: String?
         let action: Action
@@ -79,16 +98,20 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             try c.encode(id, forKey: .id)
             try c.encode(name, forKey: .name)
             try c.encode(detail, forKey: .detail)
+            if detailIsError { try c.encode(true, forKey: .detailIsError) }
             try c.encodeIfPresent(badge, forKey: .badge)
             try c.encode(actionTitle, forKey: .action)
             try c.encode(actionEnabled, forKey: .actionEnabled)
+            try c.encodeIfPresent(actionHelp, forKey: .actionHelp)
             try c.encodeIfPresent(secondaryActionTitle, forKey: .secondaryAction)
         }
-        private enum Keys: String, CodingKey { case id, name, detail, badge, action, actionEnabled, secondaryAction }
+        private enum Keys: String, CodingKey {
+            case id, name, detail, detailIsError, badge, action, actionEnabled, actionHelp, secondaryAction
+        }
 
         var actionTitle: String {
             switch action {
-            case .install: return "安装"
+            case .install, .installDisabled: return "安装"
             case .installing(let progress): return progress
             case .remove: return "移除"
             case .removing: return ExtensionsSheetSpec.removing
@@ -100,10 +123,17 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             }
         }
 
+        var actionHelp: String? {
+            if case .installDisabled(let reason) = action { return reason }
+            return nil
+        }
+
         var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update || action == .updateRequired }
         var secondaryActionTitle: String? { action == .update ? "移除" : nil }
     }
 
+    /// Account-mode subtitle (`安装到「<显示名称>」`); nil in 0-account global mode.
+    var subtitle: String? = nil
     /// The line under the list header: loading or the failure reason (with 重试), else nothing.
     let status: String?
     let statusIsError: Bool
@@ -118,17 +148,19 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     }
 
     /// `library == nil` means 无法读取已安装的扩展. `installing` maps an id to its progress text.
+    /// When `account` is non-nil, service rows project account-scoped install/remove state (rules 1–6).
     static func derive(listing: Listing, library: [InstalledItem]?, installing: [String: String] = [:],
                        removing: Set<String> = [], updateVersions: [String: String] = [:],
-                       updating: [String: String] = [:]) -> Self {
+                       updating: [String: String] = [:], account: AccountContext? = nil) -> Self {
+        let subtitle = account.map { Self.subtitle(accountName: $0.name) }
         guard let library else {
-            return .init(status: libraryUnreadable, statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
+            return .init(subtitle: subtitle, status: libraryUnreadable, statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
         }
         var rows: [Row] = []
         var seen = Set<String>()
         let installedByID = Dictionary(library.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
-        func installedRow(_ item: InstalledItem, badge: String?, updateVersion: String? = nil) -> Row {
+        func globalInstalledRow(_ item: InstalledItem, badge: String?, updateVersion: String? = nil) -> Row {
             let action: Action
             let version: String
             if item.removal == .active || removing.contains(item.id) {
@@ -150,41 +182,124 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             return Row(id: item.id, name: item.name, detail: detail(version, item.description), badge: badge, action: action)
         }
 
+        func accountRow(id: String, name: String, version: String, description: String?,
+                        badge: String?, installed: InstalledItem?, updateVersion: String? = nil,
+                        block: IndexItem.Block? = nil, account: AccountContext) -> Row {
+            // Rule 1: library removing / active removal.
+            if installed?.removal == .active || removing.contains(id) {
+                return Row(id: id, name: name,
+                           detail: detail(installed?.version ?? version, installed?.description ?? description),
+                           badge: badge, action: .removing)
+            }
+            if let installed, let removal = installed.removal {
+                let message = switch removal {
+                case .pendingAccounts(let accounts):
+                    "请先在「\(accounts.joined(separator: "」「"))」中退出 \(DesktopAppUX.name)"
+                default: "移除未完成"
+                }
+                return Row(id: id, name: name, detail: message, badge: badge, action: .resumeRemoval)
+            }
+            if let installed, let progress = updating[id] {
+                let shownVersion = updateVersion.map { "\(installed.version) → \($0)" } ?? installed.version
+                return Row(id: id, name: name, detail: detail(shownVersion, installed.description),
+                           badge: badge, action: .updating(progress))
+            }
+            if let progress = installing[id] {
+                return Row(id: id, name: name, detail: detail(version, description),
+                           badge: badge, action: .installing(progress))
+            }
+            if installed == nil, let block {
+                let (action, detailText): (Action, String) = switch block {
+                case .updateRequired: (.updateRequired, updateRequired)
+                case .unsupported(let reason): (.unsupported, reason)
+                }
+                return Row(id: id, name: name, detail: detailText, badge: badge, action: action)
+            }
+            // Rule 2: account plugins.json unreadable.
+            if account.access == .unreadable {
+                return Row(id: id, name: name, detail: accountSettingsUnreadable, detailIsError: true,
+                           badge: badge, action: .unsupported)
+            }
+            // Rule 3: account disallowed (offline / pending / hostDirect / boot override).
+            if case .disallowed(let reason) = account.access {
+                return Row(id: id, name: name,
+                           detail: detail(installed?.version ?? version, networkRequired),
+                           badge: badge, action: .installDisabled(reason))
+            }
+            // Rule 4: account already has a key (enabled true or false) and artifact is installed.
+            if let installed, account.installedPluginIDs.contains(id) {
+                if let updateVersion {
+                    return Row(id: id, name: name,
+                               detail: detail("\(installed.version) → \(updateVersion)", installed.description),
+                               badge: badge, action: .update)
+                }
+                return Row(id: id, name: name, detail: detail(installed.version, installed.description),
+                           badge: badge, action: .remove)
+            }
+            // Rule 5: account has no key + cached locally.
+            if let installed {
+                return Row(id: id, name: name, detail: detail(installed.version, installed.description),
+                           badge: badge, action: .install)
+            }
+            // Rule 6: account has no key + not cached locally.
+            return Row(id: id, name: name, detail: detail(version, description), badge: badge, action: .install)
+        }
+
         if case .loaded(let index) = listing {
             for entry in index where !seen.contains(entry.id) && installedByID[entry.id]?.local != true {
                 seen.insert(entry.id)
-                if let installed = installedByID[entry.id] {
-                    rows.append(installedRow(installed, badge: nil, updateVersion: updateVersions[installed.id]))
+                let installed = installedByID[entry.id]
+                if let account {
+                    rows.append(accountRow(id: entry.id, name: installed?.name ?? entry.name,
+                                           version: entry.version, description: entry.description,
+                                           badge: nil, installed: installed,
+                                           updateVersion: installed.flatMap { updateVersions[$0.id] },
+                                           block: entry.block, account: account))
+                } else if let installed {
+                    rows.append(globalInstalledRow(installed, badge: nil, updateVersion: updateVersions[installed.id]))
                 } else if let progress = installing[entry.id] {
                     rows.append(Row(id: entry.id, name: entry.name, detail: detail(entry.version, entry.description),
                                     badge: nil, action: .installing(progress)))
                 } else {
-                    let (action, subtitle): (Action, String) = switch entry.block {
+                    let (action, detailText): (Action, String) = switch entry.block {
                     case nil: (.install, detail(entry.version, entry.description))
                     case .updateRequired: (.updateRequired, updateRequired)
                     case .unsupported(let reason): (.unsupported, reason)
                     }
-                    rows.append(Row(id: entry.id, name: entry.name, detail: subtitle, badge: nil, action: action))
+                    rows.append(Row(id: entry.id, name: entry.name, detail: detailText, badge: nil, action: action))
                 }
             }
         }
         let indexKnown: Bool = { if case .loaded = listing { return true }; return false }()
         for item in library where !item.local && !seen.contains(item.id) {
             seen.insert(item.id)
-            rows.append(installedRow(item, badge: indexKnown ? delisted : nil))
+            let badge = indexKnown ? delisted : nil
+            if let account {
+                rows.append(accountRow(id: item.id, name: item.name, version: item.version,
+                                       description: item.description, badge: badge, installed: item,
+                                       account: account))
+            } else {
+                rows.append(globalInstalledRow(item, badge: badge))
+            }
         }
         for item in library where item.local && !seen.contains(item.id) {
             seen.insert(item.id)
-            rows.append(installedRow(item, badge: local))
+            if let account {
+                rows.append(accountRow(id: item.id, name: item.name, version: item.version,
+                                       description: item.description, badge: local, installed: item,
+                                       account: account))
+            } else {
+                rows.append(globalInstalledRow(item, badge: local))
+            }
         }
 
         switch listing {
         case .loading:
-            return .init(status: loading, statusIsError: false, retry: false, libraryUnreadable: false, rows: rows)
+            return .init(subtitle: subtitle, status: loading, statusIsError: false, retry: false, libraryUnreadable: false, rows: rows)
         case .failed(let reason):
-            return .init(status: reason, statusIsError: true, retry: true, libraryUnreadable: false, rows: rows)
+            return .init(subtitle: subtitle, status: reason, statusIsError: true, retry: true, libraryUnreadable: false, rows: rows)
         case .loaded:
-            return .init(status: nil, statusIsError: false, retry: false, libraryUnreadable: false, rows: rows)
+            return .init(subtitle: subtitle, status: nil, statusIsError: false, retry: false, libraryUnreadable: false, rows: rows)
         }
     }
 
@@ -211,9 +326,13 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         }
     }
 
+    static func subtitle(accountName: String) -> String { "安装到「\(accountName)」" }
+
     /// Removal confirmation (native alert, `.destructive`).
     static func removeTitle(_ name: String) -> String { "移除「\(name)」？" }
     static let removeMessage = "所有账号将停用此扩展，已有数据会保留。"
+    static func accountRemoveTitle(account: String, name: String) -> String { "从「\(account)」移除「\(name)」？" }
+    static let accountRemoveMessage = "此账号将停止并移除该扩展，其他账号不受影响。"
     static func updateTitle(_ name: String) -> String { "更新「\(name)」？" }
     static let updateMessage = "正在运行的扩展会短暂重启，数据与连接信息保留。"
 }
@@ -253,7 +372,26 @@ enum ExtensionsCardSpec {
         case rows
     }
 
+    /// Returns the service entries visible on this account's overview card.
+    /// Faults are never hidden: unreadable settings keep all library items visible so row 2 renders.
+    static func visiblePlugins(in library: PluginLibrary, settings: AccountPluginSettings.ReadResult) -> [PluginLibrary.Entry] {
+        switch settings {
+        case .missing:
+            return []
+        case .unreadable:
+            return library.plugins
+        case .available(let config):
+            return library.plugins.filter { config.plugins[$0.id] != nil }
+        }
+    }
+
     /// `library == nil` means 无法读取已安装的扩展.
+    static func content(library: PluginLibrary?, settings: AccountPluginSettings.ReadResult) -> Content {
+        guard let library else { return .unreadable }
+        return visiblePlugins(in: library, settings: settings).isEmpty ? .hidden : .rows
+    }
+
+    /// Legacy count-based helper kept for matrix coverage of visible-row counts.
     static func content(installedCount: Int?) -> Content {
         guard let installedCount else { return .unreadable }
         return installedCount > 0 ? .rows : .hidden

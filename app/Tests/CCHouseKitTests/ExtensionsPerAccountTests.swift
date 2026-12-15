@@ -1,0 +1,721 @@
+import AppKit
+import CCHCore
+import CryptoKit
+import Darwin
+import Foundation
+import os
+import XCTest
+@testable import CCHouseKit
+
+@MainActor
+final class ExtensionsPerAccountTests: XCTestCase {
+    nonisolated private static let now = Date()
+    private static var issuedAtString: String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.string(from: now.addingTimeInterval(-3600))
+    }
+    private static var expiresAtString: String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.string(from: now.addingTimeInterval(30 * 86_400))
+    }
+    private static let diskA = String(repeating: "a", count: 64)
+    private static let desktopArtifact = Data("extensions per-account deb\n".utf8)
+    private static let desktopPkgDigest = DesktopAppRules.digest(desktopArtifact)
+    private static let desktopPkgURL = "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/example.deb"
+    private static let pluginID = "hello-http"
+    private static let otherPluginID = "other-http"
+    private static let elf: Data = {
+        var data = Data(repeating: 0, count: 64)
+        data.replaceSubrange(0..<7, with: [0x7f, 69, 76, 70, 2, 1, 1])
+        data[16] = 2
+        data[18] = 183
+        data[20] = 1
+        data[52] = 64
+        return data
+    }()
+    private let signer = Curve25519.Signing.PrivateKey()
+    private var roots: [URL] = []
+
+    override func tearDown() {
+        for root in roots {
+            let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey])
+            while let child = entries?.nextObject() as? URL {
+                if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    _ = chmod(child.path, 0o700)
+                }
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+        Origin.set(nil)
+    }
+
+    // MARK: - PluginManager: disable no-op & per-account remove
+
+    func testDisableWithoutKeyIsNoOpAndPreservesFileBytes() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let acct1 = try XCTUnwrap(AccountID("acct1"))
+        let (archive1, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let (archive2, _) = try makePluginArchive(id: Self.otherPluginID, in: paths)
+        _ = try await model.plugins.addLocal(archive1.path)
+        _ = try await model.plugins.addLocal(archive2.path)
+
+        let settingsFile = paths.accountPluginsFile(acct1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: settingsFile.path))
+
+        // 1. Missing plugins.json: disable must not create the file.
+        _ = try await model.plugins.disable(Self.pluginID, selection: .init(accountFlag: acct1.rawValue))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: settingsFile.path),
+                       "disable without key must not create plugins.json")
+
+        // 2. Existing plugins.json with another key: disable of missing key must leave exact bytes untouched.
+        _ = try await model.plugins.enable(Self.otherPluginID, selection: .init(accountFlag: acct1.rawValue))
+        let bytesBefore = try Data(contentsOf: settingsFile)
+        _ = try await model.plugins.disable(Self.pluginID, selection: .init(accountFlag: acct1.rawValue))
+        let bytesAfter = try Data(contentsOf: settingsFile)
+        XCTAssertEqual(bytesAfter, bytesBefore, "disable without key must preserve exact plugins.json bytes")
+        if case .available(let settings) = AccountPluginSettings.read(acct1, in: paths) {
+            XCTAssertNil(settings.plugins[Self.pluginID])
+            XCTAssertEqual(settings.plugins[Self.otherPluginID]?.enabled, true)
+        } else {
+            XCTFail("Expected readable settings")
+        }
+    }
+
+    func testRemoveFromAccountDeletesOnlyTargetKeyAndPreservesSecretsOtherAccountAndGlobalLibrary() async throws {
+        let home = makeTempDir(prefix: "cch-home")
+        let (model, paths, _) = try makeModel(accounts: [
+            ("acct1", .fixedNode, Self.diskA),
+            ("acct2", .fixedNode, Self.diskA),
+        ], home: home)
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let acct1 = try XCTUnwrap(AccountID("acct1"))
+        let acct2 = try XCTUnwrap(AccountID("acct2"))
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths, hostEligible: true)
+        let entry = try await model.plugins.addLocal(archive.path)
+
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: acct1.rawValue))
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: acct2.rawValue))
+        let cred1Before = try XCTUnwrap(try PluginSecrets(paths: paths).load(acct1, plugin: entry.id))
+        let cred2Before = try XCTUnwrap(try PluginSecrets(paths: paths).load(acct2, plugin: entry.id))
+
+        // Activate host Claude Code for acct1 so per-account remove must auto-restore it.
+        _ = try model.plugins.use(entry.id, selection: .init(accountFlag: acct1.rawValue))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
+
+        let removed = try await model.plugins.remove(entry.id, from: .init(accountFlag: acct1.rawValue))
+        XCTAssertEqual(removed.account, acct1)
+        XCTAssertEqual(PluginRowSpec.disconnectionFeedback(removed.hostRestore), "已断开接入，原设置已恢复")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
+
+        // acct1 key is deleted, token & port preserved.
+        if case .available(let s1) = AccountPluginSettings.read(acct1, in: paths) {
+            XCTAssertNil(s1.plugins[entry.id])
+        } else {
+            XCTFail("Expected readable settings for acct1")
+        }
+        XCTAssertEqual(try PluginSecrets(paths: paths).load(acct1, plugin: entry.id), cred1Before)
+
+        // acct2 is untouched.
+        if case .available(let s2) = AccountPluginSettings.read(acct2, in: paths) {
+            XCTAssertEqual(s2.plugins[entry.id]?.enabled, true)
+        } else {
+            XCTFail("Expected readable settings for acct2")
+        }
+        XCTAssertEqual(try PluginSecrets(paths: paths).load(acct2, plugin: entry.id), cred2Before)
+
+        // Global library still has entry in .installed state (not .removing) and artifact on disk.
+        let libEntry = try XCTUnwrap(model.store.pluginLibrary?.plugins.first(where: { $0.id == entry.id }))
+        XCTAssertEqual(libEntry.state, .installed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(paths.pluginArtifact(entry.sha256)).path))
+    }
+
+    func testEnableDisallowedAccountThrowsAndWritesNoFile() async throws {
+        let (model, paths, _) = try makeModel(accounts: [
+            ("offline1", .offline, Self.diskA),
+            ("direct1", .hostDirect, Self.diskA),
+        ])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let entry = try await model.plugins.addLocal(archive.path)
+
+        for rawID in ["offline1", "direct1"] {
+            let id = try XCTUnwrap(AccountID(rawID))
+            do {
+                _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: rawID))
+                XCTFail("Expected notAllowed for \(rawID)")
+            } catch {
+                XCTAssertEqual(error as? PluginControlError, .notAllowed, rawID)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.accountPluginsFile(id).path),
+                           "Disallowed account must not write plugins.json")
+        }
+    }
+
+    // MARK: - Overview card filtering & desktopRowVisible
+
+    func testExtensionsCardHidesWhenAccountHasNoKeyAndShowsWhenKeyExistsOrFaults() async throws {
+        let (model, paths, _) = try makeModel(accounts: [
+            ("acct1", .fixedNode, Self.diskA),
+            ("acct2", .fixedNode, Self.diskA),
+        ])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let rt1 = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("acct1"))))
+        let rt2 = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("acct2"))))
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let entry = try await model.plugins.addLocal(archive.path)
+
+        // Globally cached, neither account has a key -> hidden for both.
+        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt1.plugins.settings, preview: nil))
+        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt2.plugins.settings, preview: nil))
+
+        // Enable for acct1 -> shown for acct1, still hidden for acct2.
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: rt1.id.rawValue))
+        XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt1.plugins.settings, preview: nil))
+        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt2.plugins.settings, preview: nil))
+
+        // Disable for acct1 -> key still exists (enabled: false), so still shown for acct1.
+        _ = try await model.plugins.disable(entry.id, selection: .init(accountFlag: rt1.id.rawValue))
+        XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt1.plugins.settings, preview: nil))
+
+        // Remove from acct1 -> key deleted, hidden again.
+        _ = try await model.plugins.remove(entry.id, from: .init(accountFlag: rt1.id.rawValue))
+        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt1.plugins.settings, preview: nil))
+
+        // Corrupt acct2 plugins.json -> fault must never be hidden.
+        try FileOps.writeAtomically(Data("{".utf8), to: paths.accountPluginsFile(rt2.id), mode: 0o600)
+        rt2.plugins.refreshListeners()
+        XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt2.plugins.settings, preview: nil))
+
+        // Library nil -> unreadable fault must never be hidden.
+        XCTAssertTrue(ExtensionsCard.isShown(library: nil, settings: .missing, preview: nil))
+    }
+
+    func testDesktopRowVisibleHidesCachedOnlyAndShowsAccountStates() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let rt = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("acct1"))))
+
+        try await seedCachedDesktopApp(model: model, paths: paths, diskIDs: [Self.diskA])
+
+        // Cached on host only, not installed in acct1: desktopRow stays non-nil (for firstInstall flow),
+        // while desktopRowVisible is false (overview hides it).
+        let row = try XCTUnwrap(model.desktopRow(for: rt))
+        XCTAssertEqual(row.spec.open, .firstInstall)
+        XCTAssertFalse(model.desktopRowVisible(for: rt))
+
+        // desktopActions present -> visible.
+        model.desktopActions[ObjectIdentifier(rt)] = .init(work: .installing)
+        XCTAssertTrue(model.desktopRowVisible(for: rt))
+        model.desktopActions[ObjectIdentifier(rt)] = nil
+        XCTAssertFalse(model.desktopRowVisible(for: rt))
+
+        // Reinstall marker -> visible.
+        model.markDesktopReinstall(rt.id)
+        XCTAssertTrue(model.desktopRowVisible(for: rt))
+    }
+
+    // MARK: - ExtensionsSheet orchestration
+
+    func testSheetCapturesTargetAccountAndFallsBackToZeroAccountModeOnDelete() async throws {
+        let (model, _, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let rt = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("acct1"))))
+        model.selectedID = rt.id
+
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        XCTAssertTrue(model.extensionsCatalog.targetAccount === rt)
+
+        model.delete(rt)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while model.runtime(rt.id) != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(model.extensionsCatalog.targetAccount,
+                     "Deleting the target account while the sheet is open must fall back to 0-account mode")
+    }
+
+    func testServiceInstallUncachedDownloadsThenEnablesWhileOpenAndSkipsEnableWhenClosed() async throws {
+        let (model, paths, _) = try makeModel(accounts: [
+            ("acct1", .fixedNode, Self.diskA),
+            ("acct2", .fixedNode, Self.diskA),
+        ])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let rt1 = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("acct1"))))
+        let rt2 = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("acct2"))))
+        let (archive, sha) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let archiveData = try Data(contentsOf: archive)
+        let indexData = try signedPluginIndex(id: Self.pluginID, sha256: sha, size: archiveData.count)
+        let pluginArtifacts = PluginArtifactStore(
+            paths: paths,
+            keys: [signer.publicKey],
+            https: PluginHTTPS(testProtocol: Origin.self),
+            now: { Self.now }
+        )
+        model.extensionsCatalog.artifactsOverride = pluginArtifacts
+
+        let holdDownload = OSAllocatedUnfairLock(initialState: false)
+        Origin.set { req in
+            if req.url?.lastPathComponent == "index-v2.json" || req.url?.lastPathComponent == "index.json" {
+                return (200, [:], indexData)
+            }
+            while holdDownload.withLock({ $0 }) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return (200, [:], archiveData)
+        }
+
+        // Case 1: Sheet stays open on acct1 -> downloads AND auto-enables for acct1.
+        model.selectedID = rt1.id
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        model.extensionsCatalog.load()
+        try await waitUntil {
+            if case .loaded = model.extensionsCatalog.listing { return true }
+            return false
+        }
+        model.extensionsCatalog.install(Self.pluginID)
+        try await waitUntil {
+            model.extensionsCatalog.installing[Self.pluginID] == nil
+                && model.store.pluginLibrary?.plugins.contains(where: { $0.id == Self.pluginID }) == true
+        }
+        try await waitUntil {
+            if case .available(let s) = rt1.plugins.settings { return s.plugins[Self.pluginID]?.enabled == true }
+            return false
+        }
+        XCTAssertNil(model.extensionsCatalog.notice)
+
+        // Case 2: Switch to acct2 (already cached) -> install enables directly without re-downloading.
+        model.sheet = nil
+        model.selectedID = rt2.id
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        var downloadHit = false
+        Origin.set { req in
+            if req.url?.lastPathComponent == "index-v2.json" || req.url?.lastPathComponent == "index.json" {
+                return (200, [:], indexData)
+            }
+            downloadHit = true
+            return (200, [:], archiveData)
+        }
+        model.extensionsCatalog.install(Self.pluginID)
+        try await waitUntil {
+            if case .available(let s) = rt2.plugins.settings { return s.plugins[Self.pluginID]?.enabled == true }
+            return false
+        }
+        XCTAssertFalse(downloadHit, "Cached service extension must enable directly without re-downloading")
+
+        // Case 3: Uncached download where sheet closes before download finishes -> keeps cache, does NOT enable.
+        model.sheet = nil
+        _ = try await model.plugins.remove(Self.pluginID)
+        XCTAssertEqual(model.store.pluginLibrary?.plugins.count, 0)
+        holdDownload.withLock { $0 = true }
+        Origin.set { req in
+            if req.url?.lastPathComponent == "index-v2.json" || req.url?.lastPathComponent == "index.json" {
+                return (200, [:], indexData)
+            }
+            while holdDownload.withLock({ $0 }) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return (200, [:], archiveData)
+        }
+        model.selectedID = rt1.id
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        model.extensionsCatalog.load()
+        try await waitUntil {
+            if case .loaded = model.extensionsCatalog.listing { return true }
+            return false
+        }
+        model.extensionsCatalog.install(Self.pluginID)
+        XCTAssertNotNil(model.extensionsCatalog.installing[Self.pluginID])
+        model.sheet = nil // Close sheet before download completes
+        holdDownload.withLock { $0 = false }
+        try await waitUntil {
+            model.extensionsCatalog.installing[Self.pluginID] == nil
+                && model.store.pluginLibrary?.plugins.contains(where: { $0.id == Self.pluginID }) == true
+        }
+        // Give any stray task a moment to verify it does NOT write a key.
+        try await Task.sleep(for: .milliseconds(50))
+        if case .available(let s1) = AccountPluginSettings.read(rt1.id, in: paths) {
+            XCTAssertNil(s1.plugins[Self.pluginID], "Closing sheet mid-download must not auto-enable")
+        }
+    }
+
+    func testServiceEnableFailureShowsNoticeAndLeavesNoDirtyKey() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let rt1 = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("acct1"))))
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        _ = try await model.plugins.addLocal(archive.path)
+
+        model.selectedID = rt1.id
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        let busyPermit = try XCTUnwrap(rt1.beginOperation(.restart))
+        defer { rt1.finishOperation(busyPermit) }
+
+        model.extensionsCatalog.install(Self.pluginID)
+        try await waitUntil { model.extensionsCatalog.notice != nil }
+        XCTAssertTrue(model.extensionsCatalog.notice?.text.hasPrefix("安装失败：") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.accountPluginsFile(rt1.id).path))
+    }
+
+    func testDesktopHandoffClosesSheetSwitchesTabAndEntersDesktopOpenDialog() async throws {
+        let (model, paths, _) = try makeModel(accounts: [
+            ("fixed1", .fixedNode, Self.diskA),
+            ("offline1", .offline, Self.diskA),
+        ])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let fixed = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("fixed1"))))
+        let offline = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("offline1"))))
+
+        try await seedCachedDesktopApp(model: model, paths: paths, diskIDs: [Self.diskA])
+
+        // 1. Eligible (.firstInstall) account: handoff closes sheet, switches to overview, opens .desktopOpen dialog.
+        model.selectedID = fixed.id
+        model.setTab(.terminal, byUser: false)
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        XCTAssertTrue(model.extensionsCatalog.applications.handoffFirstInstall(for: fixed))
+        XCTAssertNil(model.sheet)
+        XCTAssertEqual(model.tab, .overview)
+        if case .desktopOpen(let prompt)? = model.dialog {
+            XCTAssertEqual(prompt.runtime.id, fixed.id)
+            XCTAssertEqual(prompt.kind, .firstInstall)
+        } else {
+            XCTFail("Expected .desktopOpen dialog")
+        }
+
+        // 2. Non-.firstInstall account (offline): handoff returns false and does NOT close sheet.
+        model.dialog = nil
+        model.selectedID = offline.id
+        model.setTab(.browser, byUser: false)
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        XCTAssertFalse(model.extensionsCatalog.applications.handoffFirstInstall(for: offline))
+        XCTAssertNotNil(model.sheet, "Non-.firstInstall account must not close the extensions sheet")
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertNil(model.dialog)
+    }
+
+    func testDesktopDownloadAutoHandoffOnlyWhileSheetOpenAndTargetUnchanged() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("fixed1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let fixed = try XCTUnwrap(model.runtime(try XCTUnwrap(AccountID("fixed1"))))
+
+        let mA = try manifestData(baseDiskID: Self.diskA)
+        let dA = DesktopAppRules.digest(mA)
+        let env = try signedDesktopIndex(serial: 1, diskIDs: [Self.diskA])
+        model.store.desktopCatalog.artifacts = DesktopArtifactStore(
+            paths: paths,
+            https: PluginHTTPS(testProtocol: Origin.self),
+            keys: [signer.publicKey],
+            now: { Self.now },
+            downloadRetryDelays: [.zero]
+        )
+        let accepted = try model.store.desktopCatalog.artifacts.accept(env)
+        model.store.desktopCatalog.reload()
+
+        let hold = OSAllocatedUnfairLock(initialState: true)
+        Origin.set { req in
+            if req.url?.lastPathComponent == dA + ".json" { return (200, [:], mA) }
+            if req.url?.lastPathComponent == "index.json" { return (200, [:], env) }
+            while hold.withLock({ $0 }) { Thread.sleep(forTimeInterval: 0.01) }
+            return (200, [:], Self.desktopArtifact)
+        }
+
+        // Case 1: Sheet closes before desktop download finishes -> keeps cache, no auto-prompt.
+        model.selectedID = fixed.id
+        model.setTab(.terminal, byUser: false)
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        await model.store.desktopCatalog.backgroundRefreshTask?.value
+        model.extensionsCatalog.applications.apply(index: accepted, hostVersion: "0.1.36")
+        model.extensionsCatalog.applications.install(target: fixed, sessionID: model.extensionsCatalog.sheetSessionID)
+        XCTAssertNotNil(model.extensionsCatalog.applications.progress)
+        model.sheet = nil
+        hold.withLock { $0 = false }
+        try await waitUntil { model.extensionsCatalog.applications.progress == nil && model.extensionsCatalog.applications.hasCachedBundle }
+        XCTAssertNil(model.dialog, "Closing sheet mid-download must not auto-prompt desktop confirmation")
+        XCTAssertEqual(model.tab, .terminal)
+
+        // Case 2: Fresh model without cache, start download while sheet stays open -> auto-handoff closes sheet, switches to overview, opens .desktopOpen.
+        let (model2, paths2, _) = try makeModel(accounts: [("fixed1", .fixedNode, Self.diskA)])
+        defer { model2.plugins.cancelRecovery(); model2.shutdownControl() }
+        await model2.store.desktopCatalog.startupSweep?.value
+        let fixed2 = try XCTUnwrap(model2.runtime(try XCTUnwrap(AccountID("fixed1"))))
+        model2.store.desktopCatalog.artifacts = DesktopArtifactStore(
+            paths: paths2,
+            https: PluginHTTPS(testProtocol: Origin.self),
+            keys: [signer.publicKey],
+            now: { Self.now },
+            downloadRetryDelays: [.zero]
+        )
+        let accepted2 = try model2.store.desktopCatalog.artifacts.accept(env)
+        model2.store.desktopCatalog.reload()
+        model2.selectedID = fixed2.id
+        model2.setTab(.terminal, byUser: false)
+        XCTAssertTrue(model2.presentGlobalSheet(.extensions))
+        await model2.store.desktopCatalog.backgroundRefreshTask?.value
+        model2.extensionsCatalog.applications.apply(index: accepted2, hostVersion: "0.1.36")
+        model2.extensionsCatalog.applications.install(target: fixed2, sessionID: model2.extensionsCatalog.sheetSessionID)
+        try await waitUntil { model2.extensionsCatalog.applications.progress == nil && model2.dialog != nil }
+        XCTAssertNil(model2.sheet)
+        XCTAssertEqual(model2.tab, .overview)
+        if case .desktopOpen(let prompt)? = model2.dialog {
+            XCTAssertEqual(prompt.runtime.id, fixed2.id)
+            XCTAssertEqual(prompt.kind, .firstInstall)
+        } else {
+            XCTFail("Expected .desktopOpen dialog after download finished while sheet open")
+        }
+    }
+
+    // MARK: - Fixtures
+
+    private func waitUntil(timeout: Duration = .seconds(3), _ condition: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), "Timed out waiting for condition")
+    }
+
+    private func makeTempDir(prefix: String) -> URL {
+        let dir = URL(fileURLWithPath: "/tmp/\(prefix)-\(UUID().uuidString.prefix(8))")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        roots.append(dir)
+        return dir
+    }
+
+    private func makeModel(accounts: [(String, NetworkMode, String)],
+                           home: URL? = nil) throws -> (AppModel, CCHPaths, AccountStore) {
+        _ = NSApplication.shared
+        let root = makeTempDir(prefix: "cch-ext463")
+        let paths = CCHPaths(root: root)
+        let hostActivation = home.map { PluginHostActivation(paths: paths, home: $0) }
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: hostActivation)
+        try store.prepareDirectories()
+        let media = Data("base fixture".utf8)
+        let sha256 = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+        try media.write(to: paths.baseDisk)
+        try media.write(to: paths.baseEFI)
+        try BaseManifest(
+            version: "13.20261204.1",
+            diskID: Self.diskA,
+            diskSHA256: sha256,
+            diskSize: UInt64(media.count),
+            efiSHA256: sha256
+        ).encoded().write(to: paths.baseManifest)
+        for (rawID, mode, diskID) in accounts {
+            let id = try XCTUnwrap(AccountID(rawID))
+            let proxy: AccountConfig.Proxy? = mode == .fixedNode
+                ? .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                        keychainRef: AccountConfig.keychainRef(for: id))
+                : nil
+            try store.save(AccountConfig(
+                id: id, displayName: rawID, macAddress: "02:11:22:33:44:55",
+                cpus: 2, memoryMiB: 2048, network: mode, proxy: proxy,
+                machineIdB64: "AAAA", baseDiskID: diskID
+            ))
+            let diskURL = paths.disk(id)
+            try Data(count: 4096).write(to: diskURL)
+            try Data(count: 4096).write(to: paths.efi(id))
+            try DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: diskURL), neverAdmitted: false)
+                .write(in: paths.accountDir(id), root: paths.root)
+        }
+        let model = try AppModel(paths: paths, secrets: store.secrets, hostActivation: hostActivation)
+        model.desktopHostVersion = { "0.1.36" }
+        return (model, paths, store)
+    }
+
+    private func makePluginArchive(id: String, in paths: CCHPaths, hostEligible: Bool = false) throws -> (URL, String) {
+        let staging = makeTempDir(prefix: "cch-pkg")
+        let binDir = staging.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let bin = binDir.appendingPathComponent(id)
+        try Self.elf.write(to: bin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+        let http: [String: Any] = hostEligible
+            ? [
+                "methods": ["POST"],
+                "path_prefixes": ["/v1/"],
+                "response_types": ["text/event-stream"],
+                "extra_request_headers": ["anthropic-version"],
+            ]
+            : [
+                "methods": ["GET"],
+                "path_prefixes": ["/v1/"],
+                "response_types": ["text/plain"],
+            ]
+        let manifestObj: [String: Any] = [
+            "schema": 0,
+            "id": id,
+            "name": id == Self.pluginID ? "Hello HTTP" : "Other HTTP",
+            "version": "0.1.0",
+            "description": "测试扩展",
+            "arch": "linux-arm64",
+            "entry": "bin/\(id)",
+            "health": ["path": "/healthz"],
+            "capabilities": hostEligible ? ["http", "sse"] : ["http"],
+            "http": http,
+        ]
+        let manifestData = try JSONSerialization.data(withJSONObject: manifestObj, options: .sortedKeys)
+        try manifestData.write(to: staging.appendingPathComponent("plugin.json"))
+        let archive = makeTempDir(prefix: "cch-tar").appendingPathComponent("\(id).tar.gz")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        var env = ProcessInfo.processInfo.environment
+        env["COPYFILE_DISABLE"] = "1"
+        proc.environment = env
+        proc.arguments = ["--format", "ustar", "-czf", archive.path, "-C", staging.path, "plugin.json", "bin/\(id)"]
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+        let sha = SHA256.hash(data: try Data(contentsOf: archive)).map { String(format: "%02x", $0) }.joined()
+        return (archive, sha)
+    }
+
+    private func signedPluginIndex(id: String, sha256: String, size: Int) throws -> Data {
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "format": "cchouse-plugin-index",
+            "version": 1,
+            "serial": 1,
+            "issued_at": Self.issuedAtString,
+            "expires_at": Self.expiresAtString,
+            "plugins": [[
+                "id": id,
+                "name": "Hello HTTP",
+                "version": "0.1.0",
+                "description": "测试扩展",
+                "sha256": sha256,
+                "size": size,
+                "url": "https://github.com/nana-fox/cchouse-plugins/releases/download/v0.1.0/\(id).tar.gz",
+            ]],
+        ], options: .sortedKeys)
+        let sig = try signer.signature(for: Data("cchouse-plugin-index-v1\0".utf8) + payload)
+        let keyID = String(DesktopAppRules.digest(signer.publicKey.rawRepresentation).prefix(16))
+        return try JSONSerialization.data(withJSONObject: [
+            "payload": DesktopAppRules.base64URL(payload),
+            "signatures": [[
+                "key_id": keyID,
+                "sig": DesktopAppRules.base64URL(sig),
+            ]],
+        ])
+    }
+
+    private func seedCachedDesktopApp(model: AppModel, paths: CCHPaths, diskIDs: [String]) async throws {
+        let mA = try manifestData(baseDiskID: Self.diskA)
+        let dA = DesktopAppRules.digest(mA)
+        let env = try signedDesktopIndex(serial: 1, diskIDs: diskIDs)
+        model.store.desktopCatalog.artifacts = DesktopArtifactStore(
+            paths: paths,
+            https: PluginHTTPS(testProtocol: Origin.self),
+            keys: [signer.publicKey],
+            now: { Self.now },
+            downloadRetryDelays: [.zero]
+        )
+        let accepted = try model.store.desktopCatalog.artifacts.accept(env)
+        model.store.desktopCatalog.reload()
+        Origin.set { req in
+            if req.url?.lastPathComponent == dA + ".json" { return (200, [:], mA) }
+            if req.url?.lastPathComponent == "index.json" { return (200, [:], env) }
+            return (200, [:], Self.desktopArtifact)
+        }
+        let sel = try model.store.desktopCatalog.artifacts.selection(index: accepted, baseDiskID: Self.diskA, hostVersion: "0.1.36")
+        try await model.store.desktopCatalog.cache(sel)
+    }
+
+    private func manifestData(baseDiskID: String) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "version": 1,
+            "app_id": DesktopGuest.appID,
+            "app_version": "1:2.0~rc1-1",
+            "base_disk_id": baseDiskID,
+            "architecture": "arm64",
+            "packages": [[
+                "name": DesktopGuest.appID,
+                "version": "1:2.0~rc1-1",
+                "architecture": "arm64",
+                "size": Self.desktopArtifact.count,
+                "sha256": Self.desktopPkgDigest,
+            ]],
+            "base_packages": [],
+            "ext4_peak_bytes": 1_073_741_824,
+            "ext4_peak_inodes": 4096,
+            "apfs_growth_bytes": 1_200_000_000,
+            "keyring_sha256": String(repeating: "c", count: 64),
+        ], options: .sortedKeys)
+    }
+
+    private func signedDesktopIndex(serial: Int, diskIDs: [String]) throws -> Data {
+        let variants: [[String: Any]] = try diskIDs.map { diskID in
+            let manifest = try manifestData(baseDiskID: diskID)
+            return [
+                "base_disk_id": diskID,
+                "architecture": "arm64",
+                "manifest_sha256": DesktopAppRules.digest(manifest),
+                "manifest_size": manifest.count,
+                "artifacts": [[
+                    "sha256": Self.desktopPkgDigest,
+                    "size": Self.desktopArtifact.count,
+                    "url": Self.desktopPkgURL,
+                ]],
+            ]
+        }
+        let app: [String: Any] = [
+            "id": DesktopGuest.appID,
+            "name": "Claude Desktop",
+            "version": "1:2.0~rc1-1",
+            "min_app_version": "0.0.0",
+            "variants": variants,
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "format": "cchouse-desktop-app-index",
+            "version": 1,
+            "serial": serial,
+            "issued_at": Self.issuedAtString,
+            "expires_at": Self.expiresAtString,
+            "apps": [app],
+            "revoked": [],
+        ], options: .sortedKeys)
+        let signature = try signer.signature(for: Data("cchouse-desktop-app-index-v1\0".utf8) + payload)
+        return try JSONSerialization.data(withJSONObject: [
+            "payload": DesktopAppRules.base64URL(payload),
+            "signatures": [[
+                "key_id": DesktopAppRules.keyID(signer.publicKey),
+                "sig": DesktopAppRules.base64URL(signature),
+            ]],
+        ])
+    }
+
+    private final class Origin: URLProtocol, @unchecked Sendable {
+        typealias Handler = (URLRequest) throws -> (Int, [String: String], Data)
+        private static let lock = NSLock()
+        private static var handle: Handler?
+        static func set(_ handler: Handler?) { lock.withLock { handle = handler } }
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            let req = request
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let handler = try XCTUnwrap(Self.lock.withLock { Self.handle })
+                    let (status, supplied, bytes) = try handler(req)
+                    var headers = supplied
+                    headers["Content-Length"] = String(bytes.count)
+                    let response = try XCTUnwrap(HTTPURLResponse(
+                        url: try XCTUnwrap(req.url),
+                        statusCode: status,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: headers
+                    ))
+                    self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    self.client?.urlProtocol(self, didLoad: bytes)
+                    self.client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    self.client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+        }
+    }
+}

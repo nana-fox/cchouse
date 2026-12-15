@@ -25,3 +25,8 @@
 | apps-resume-cleanup | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-installing | 1 |  | 正在读取扩展列表… | 0 | 0 | Hello HTTP | — | 0 |
 | apps-notice | 1 |  | — | 0 | 0 | Hello HTTP | — | 0 |
+| account-app-installed | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| account-app-mismatch | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| account-app-cached-ready | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| account-app-cached-blocked | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| account-app-not-cached | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
