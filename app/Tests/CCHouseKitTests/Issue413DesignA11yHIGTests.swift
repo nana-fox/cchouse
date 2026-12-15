@@ -41,6 +41,23 @@ final class Issue413DesignA11yHIGTests: XCTestCase {
                       "IMEBar prompt must use Palette.placeholder")
     }
 
+    func testFailureDetailAndSettingsRowSubtitleUseInk2() throws {
+        let setup = try source("UI/BaseSetupView.swift")
+        let failureNote = try XCTUnwrap(setup.components(separatedBy: "struct FailureNote: View").last)
+        XCTAssertFalse(failureNote.contains("Text(detail).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink3)"),
+                       "FailureNote error detail must not use Palette.ink3")
+        XCTAssertTrue(failureNote.contains("Text(detail).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink2)"),
+                      "FailureNote error detail must use Palette.ink2")
+
+        let chrome = try source("UI/SheetChrome.swift")
+        let settingsRow = try XCTUnwrap(chrome.components(separatedBy: "struct CCSettingsRow<Trailing: View>: View").last?
+            .components(separatedBy: "struct CCFormField").first)
+        XCTAssertFalse(settingsRow.contains("var subtitleColor: Color = Palette.ink3"),
+                       "CCSettingsRow default subtitleColor must not use Palette.ink3")
+        XCTAssertTrue(settingsRow.contains("var subtitleColor: Color = Palette.ink2"),
+                      "CCSettingsRow default subtitleColor must use Palette.ink2")
+    }
+
     // MARK: - M-48: Disabled primary/secondary button contrast & light OFF switch outline
 
     func testDisabledButtonChromeUsesNeutralSurfaceInsteadOfWholeButtonOpacity() throws {

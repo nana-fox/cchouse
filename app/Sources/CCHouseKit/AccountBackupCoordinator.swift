@@ -1038,11 +1038,15 @@ extension AccountRuntime: BackupAccountHost {
 
     func stopForBackup(owner: AccountTxn.Permit) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let accepted = stop(owner: owner) {
+            var resumed = false
+            let finish = {
+                guard !resumed else { return }
+                resumed = true
                 continuation.resume()
             }
+            let accepted = stop(owner: owner, completion: finish)
             if !accepted {
-                continuation.resume()
+                finish()
             }
         }
     }

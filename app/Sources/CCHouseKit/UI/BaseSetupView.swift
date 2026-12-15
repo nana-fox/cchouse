@@ -212,7 +212,7 @@ struct FailureNote: View {
             if let detail, !detail.isEmpty {
                 DisclosureGroup(isExpanded: $open) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(detail).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink3)
+                        Text(detail).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink2)
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         HStack {

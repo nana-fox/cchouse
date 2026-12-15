@@ -13,6 +13,8 @@ final class UXSnapshotTests: XCTestCase {
     private static let sheetLimit: CGFloat = 700
     /// The main area beside the sidebar at the window's minimum size (RootView: 940 × 600).
     private static let pageCanvas = CGSize(width: 720, height: 600)
+    /// Fixed backing scale factor for offscreen snapshot rendering so 1x displays never cause scale drift.
+    private static let snapshotScale: CGFloat = 2
 
     private static var shotsDir: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -77,7 +79,11 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private func host<V: View>(_ view: V, model: AppModel, dark: Bool = false) -> NSHostingView<AnyView> {
-        let host = NSHostingView(rootView: AnyView(view.environmentObject(model).environment(\.colorScheme, dark ? .dark : .light)))
+        let host = NSHostingView(rootView: AnyView(
+            view.environmentObject(model)
+                .environment(\.colorScheme, dark ? .dark : .light)
+                .environment(\.displayScale, Self.snapshotScale)
+        ))
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         host.layoutSubtreeIfNeeded()
         settle(host)
@@ -872,8 +878,27 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(window.frame.maxY, top, accuracy: 0.5)
     }
 
+    private static func makeSnapshotBitmapRep(for bounds: CGRect, scale: CGFloat = 2) throws -> NSBitmapImageRep {
+        let width = max(1, Int((bounds.width * scale).rounded(.up)))
+        let height = max(1, Int((bounds.height * scale).rounded(.up)))
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        rep.size = bounds.size
+        return rep
+    }
+
     private func renderBitmap(_ host: NSView, dark: Bool = false) throws -> NSBitmapImageRep {
-        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        let rep = try Self.makeSnapshotBitmapRep(for: host.bounds)
         NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
             host.cacheDisplay(in: host.bounds, to: rep)
         }
@@ -3140,14 +3165,31 @@ final class UXSnapshotTests: XCTestCase {
                  canvas: Self.pageCanvas)
     }
 
-    /// Renders at the display's backing scale in the light (aqua) or dark (darkAqua) appearance.
+    func testSnapshotRenderingPins2xScale() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let canvas = CGSize(width: 240, height: 120)
+        let rep = try renderFreshBitmap(
+            Text("Scale Check").frame(width: canvas.width, height: canvas.height),
+            model: model,
+            size: canvas
+        )
+        XCTAssertEqual(rep.pixelsWide, Int(canvas.width * Self.snapshotScale))
+        XCTAssertEqual(rep.pixelsHigh, Int(canvas.height * Self.snapshotScale))
+        XCTAssertEqual(rep.size.width, canvas.width, accuracy: 0.5)
+        XCTAssertEqual(rep.size.height, canvas.height, accuracy: 0.5)
+    }
+
+    /// Renders at a fixed 2x backing scale in the light (aqua) or dark (darkAqua) appearance,
+    /// independent of the host display's scale factor so 1x displays never cause snapshot scale drift.
     @discardableResult
     private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
                                comparePixels: Bool = false, dark: Bool = false) throws -> Data {
         let host = host(view, model: model, dark: dark)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let size = canvas ?? host.fittingSize
-        // Use an offscreen window so the system draws layers and text fields at its native backing scale.
+        // Use an offscreen window so AppKit lays out layers and text fields consistently, then cache
+        // into an explicit 2x bitmap rep so 1x displays never downscale generated snapshots.
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = appearance
@@ -3160,15 +3202,16 @@ final class UXSnapshotTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         host.layoutSubtreeIfNeeded()
 
-        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        XCTAssertGreaterThanOrEqual(rep.pixelsWide, Int(size.width), name)
+        let rep = try Self.makeSnapshotBitmapRep(for: host.bounds)
+        XCTAssertEqual(rep.pixelsWide, max(1, Int((host.bounds.width * Self.snapshotScale).rounded(.up))), name)
+        XCTAssertEqual(rep.pixelsHigh, max(1, Int((host.bounds.height * Self.snapshotScale).rounded(.up))), name)
         appearance.performAsCurrentDrawingAppearance {
             host.cacheDisplay(in: host.bounds, to: rep)
         }
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
         let path = Self.shotsDir.appendingPathComponent("\(name).png")
         let rendererPath = path.deletingPathExtension().appendingPathExtension("renderer.txt")
-        let renderer = comparePixels ? try rendererID(scale: window.backingScaleFactor) : nil
+        let renderer = comparePixels ? try rendererID(scale: Self.snapshotScale) : nil
         if updatingShots {
             try png.write(to: path, options: .atomic)
             if let renderer {

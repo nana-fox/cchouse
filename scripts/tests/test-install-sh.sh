@@ -70,7 +70,7 @@ elif name == 'curl':
     if url != 'https://cchouse.app/api/release':
         assert args[args.index('--speed-limit') + 1] == '1024', args
         assert args[args.index('--speed-time') + 1] == '30', args
-        assert args[args.index('--max-time') + 1] == '600', args
+        assert '--max-time' not in args, args
     with open(os.environ['TEST_EVENTS'], 'a') as log:
         log.write(url + '\n')
     dest = Path(args[args.index('--output') + 1])

@@ -390,7 +390,7 @@ final class ControlServer {
             rt.start { r in
                 switch r {
                 case .success: self.finish(fd, ControlResponse.ok(["state": rt.phase.rawValue]))
-                case .failure(let e): self.finish(fd, ControlResponse.error("\(e)", code: "start_failed"))
+                case .failure(let e): self.finish(fd, ControlResponse.error(UserErrorFormatter.message(e), code: "start_failed"))
                 }
             }
         case .stop:
@@ -402,7 +402,10 @@ final class ControlServer {
                     self.finish(fd, ControlResponse.ok(["state": "stopped"]))
                 }
             }
-            if !accepted { finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成", code: "busy")) }
+            if !accepted {
+                let code = rt.stopWedged ? "stop_failed" : "busy"
+                finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成", code: code))
+            }
         case .attach(_, let cols, let rows, let cwd, let exec, let share):
             if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
                 finish(fd, ControlResponse.error(refusal, code: "start_failed"))
@@ -668,7 +671,7 @@ final class ControlServer {
             guard self.checkSession(pending) else { return }
             switch result {
             case .failure(let error):
-                self.finish(fd, ControlResponse.error("\(error)", code: "start_failed"))
+                self.finish(fd, ControlResponse.error(UserErrorFormatter.message(error), code: "start_failed"))
             case .success(let vm):
                 pending.task = Task {
                     await self.openStrictSession(pending, vm: vm, session: session, intent: intent, model: model)
@@ -1056,7 +1059,7 @@ final class ControlServer {
             guard self.checkSession(pending) else { return }
             switch result {
             case .failure(let error):
-                self.finish(pending.fd, ControlResponse.error("\(error)", code: "start_failed"))
+                self.finish(pending.fd, ControlResponse.error(UserErrorFormatter.message(error), code: "start_failed"))
             case .success(let vm):
                 self.dialGuest(pending, vm: vm, port: port, attempts: 60, ready: ready)
             }

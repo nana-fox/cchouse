@@ -85,7 +85,8 @@ Guides in Chinese · [Network](https://cchouse.app/docs/network) · [Backups](ht
 | `⌘⇧R` | Restore account from backup |
 | `⌘1` / `⌘2` / `⌘3` / `⌘4` | Switch between Overview / Browser / Terminal / App (shown when a desktop app is installed) |
 | `⌘,` | Open Preferences |
-| `⌘0` | Bring the cchouse main window forward |
+| `⌘0` | Bring the **cchouse 主窗口** (main window) forward (resets font size while the built-in terminal is active) |
+| `⌘+` / `⌘-` / `⌘0` (built-in terminal) | Zoom in / zoom out / reset built-in terminal font size |
 | `⌃⌘S` / `⌃⌘F` | Toggle sidebar / toggle full screen |
 | `Ctrl-V` (in Mac terminal `cch`) | Paste clipboard image into the active account terminal |
 | `⌘Q` | Safely shut down running accounts and quit |

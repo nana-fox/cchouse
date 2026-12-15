@@ -1273,13 +1273,20 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return true
         }
         if vmState == .stopping {
-            if stopWedged, admissionClosed {
-                if let completion { stopWaiters.append(completion) }
-                teardown(error: nil)
-                return true
+            if stopWedged {
+                if admissionClosed {
+                    if let completion { stopWaiters.append(completion) }
+                    teardown(error: nil)
+                    return true
+                }
+                // Outside quit, a wedged VM cannot stop again until VZ confirms stop or the app
+                // restarts. Invoke completion immediately and reject instead of enqueueing onto
+                // `stopWaiters` (already drained on timeout), which would hang forever.
+                completion?()
+                return false
             }
             if let completion { stopWaiters.append(completion) }
-            if immediate, !waitingForStartToStop, !stopWedged {
+            if immediate, !waitingForStartToStop {
                 if let machine = vm {
                     finishStopping(machine)
                 } else {
