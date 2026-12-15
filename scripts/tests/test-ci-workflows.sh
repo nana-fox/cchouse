@@ -19,6 +19,7 @@ require_check(daily_jobs.transform_values { |job| job.values_at('name', 'runs-on
                 'scripts' => ['Privacy and shell checks', 'macos-15'],
                 'native' => ['Rust, App and CLI', 'macos-15'],
                 'guestd-linux' => ['Linux guest daemon', 'ubuntu-latest'],
+                'gate' => ['CI gate', 'ubuntu-latest'],
               }, 'required check names or runners changed')
 preflight = daily_jobs.fetch('preflight')
 require_check(!preflight.key?('if') && !preflight.key?('needs') && preflight['timeout-minutes'] == 5,
@@ -33,6 +34,52 @@ require_check(!preflight.key?('if') && !preflight.key?('needs') && preflight['ti
   condition = excluded_scopes.map { |kind| "needs.preflight.outputs.kind != '#{kind}'" }.join(' && ')
   require_check(job['needs'] == 'preflight' && job['if'] == condition,
                 "#{job_id} must require successful preflight and skip #{excluded_scopes.join(', ')}")
+end
+gate = daily_jobs.fetch('gate')
+other_job_ids = daily_jobs.keys - ['gate']
+require_check(gate['if'] == '${{ always() }}' &&
+              gate['needs'].is_a?(Array) &&
+              gate['needs'].uniq == gate['needs'] &&
+              gate['needs'].sort == other_job_ids.sort &&
+              gate['timeout-minutes'].is_a?(Integer) && gate['timeout-minutes'] > 0 && gate['timeout-minutes'] <= 5,
+              'gate must run always() on Ubuntu after every other CI job with a short timeout')
+gate_steps = gate.fetch('steps')
+require_check(gate_steps.length == 1, 'gate must contain a single verification step')
+gate_step = gate_steps.first
+gate_env = gate_step.fetch('env')
+expected_result_refs = other_job_ids.map { |id| "${{ needs.#{id}.result }}" }.sort
+require_check(!gate_step.key?('if') && !gate_step.key?('continue-on-error') &&
+              gate_env.is_a?(Hash) && gate_env.values.sort == expected_result_refs,
+              'gate step must run unconditionally and read every needed job result via env')
+gate_env_by_job = other_job_ids.to_h do |id|
+  key, = gate_env.find { |_k, v| v == "${{ needs.#{id}.result }}" }
+  [id, key]
+end
+gate_script = gate_step.fetch('run')
+conditional_jobs = other_job_ids - ['preflight']
+run_gate = lambda do |results|
+  env = results.each_with_object({}) { |(job_id, result), acc| acc[gate_env_by_job.fetch(job_id)] = result }
+  Open3.capture2e(env, 'bash', '-euo', 'pipefail', '-c', gate_script)
+end
+all_success = other_job_ids.to_h { |id| [id, 'success'] }
+{
+  'all success' => [all_success, true],
+  'docs/version-bump skip all conditional jobs' => [all_success.merge(conditional_jobs.to_h { |id| [id, 'skipped'] }), true],
+  'scripts-only skips native and guestd-linux' => [all_success.merge('native' => 'skipped', 'guestd-linux' => 'skipped'), true],
+  'swift-only skips scripts and guestd-linux' => [all_success.merge('scripts' => 'skipped', 'guestd-linux' => 'skipped'), true],
+  'preflight failure' => [all_success.merge(conditional_jobs.to_h { |id| [id, 'skipped'] }).merge('preflight' => 'failure'), false],
+  'preflight cancelled' => [all_success.merge(conditional_jobs.to_h { |id| [id, 'skipped'] }).merge('preflight' => 'cancelled'), false],
+  'preflight skipped' => [all_success.merge(conditional_jobs.to_h { |id| [id, 'skipped'] }).merge('preflight' => 'skipped'), false],
+  'preflight empty' => [all_success.merge('preflight' => ''), false],
+}.each do |label, (results, should_pass)|
+  output, status = run_gate.call(results)
+  require_check(status.success? == should_pass, "gate check for #{label} expected #{should_pass ? 'pass' : 'fail'}: #{output}")
+end
+conditional_jobs.each do |job_id|
+  %w[failure cancelled timed_out].push('').each do |bad_result|
+    output, status = run_gate.call(all_success.merge(job_id => bad_result))
+    require_check(!status.success?, "gate must fail when #{job_id}=#{bad_result.inspect}: #{output}")
+  end
 end
 require_check(daily_jobs.values.none? { |job| job.key?('permissions') },
               'jobs must inherit the workflow read-only permissions')

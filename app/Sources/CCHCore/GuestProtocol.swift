@@ -29,6 +29,56 @@ public struct GuestIMEState: Equatable, Sendable {
                                                generation: 0)
 }
 
+/// Structured error for host-guest control channel requests (`GuestChannel`).
+public struct GuestChannelError: Error, CustomStringConvertible, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case interactionsPaused
+        case notReady
+        case timedOut
+        case disconnected
+        case writeFailed
+        case validationFailed
+        case encodeFailed
+        case payloadTooLarge
+        case remote
+    }
+
+    public let kind: Kind
+    public let message: String
+    public let code: String?
+
+    public init(kind: Kind = .remote, message: String, code: String? = nil) {
+        self.kind = kind
+        self.message = message
+        self.code = code
+    }
+
+    public var description: String { message }
+
+    /// Host-side transport/lifecycle failures that are transient for hi-res trackpad scrolling
+    /// (not a rejection from guestd, so never a reason to fall back to wheel-line emulation).
+    public var isTransientScrollError: Bool {
+        switch kind {
+        case .interactionsPaused, .notReady, .timedOut, .disconnected, .writeFailed:
+            return true
+        case .validationFailed, .encodeFailed, .payloadTooLarge, .remote:
+            return false
+        }
+    }
+
+    /// Whether a failed `ime_commit` should be silently ignored without showing a toast.
+    public var isSilentIMECommitError: Bool {
+        switch kind {
+        case .interactionsPaused, .notReady:
+            return true
+        case .remote:
+            return message == "IME focus changed"
+        case .timedOut, .disconnected, .writeFailed, .validationFailed, .encodeFailed, .payloadTooLarge:
+            return false
+        }
+    }
+}
+
 /// vsock 1024 NDJSON control channel (guest-vsock.md §2).
 public enum GuestProtocol {
     public struct ExpectedShare: Codable, Equatable, Sendable {

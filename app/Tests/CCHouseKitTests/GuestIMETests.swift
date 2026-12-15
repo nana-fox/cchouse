@@ -298,7 +298,7 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertTrue(h.hid.isEmpty)
         h.answer(try XCTUnwrap(commit.first), error: "IME focus changed")
         XCTAssertEqual(h.hid.map(\.1), [36])
-        XCTAssertNil(GuestIME.commitErrorToast(for: "IME focus changed"))
+        XCTAssertNil(GuestIME.commitErrorToast(for: GuestChannelError(kind: .remote, message: "IME focus changed")))
     }
 
     // MARK: P2-1 vsock EOF
@@ -1014,6 +1014,49 @@ final class GuestDisplayViewIMETests: XCTestCase {
         let unsupported = try XCTUnwrap(h.guestd.scrollRequests(1, timeout: 1).first)
         h.answer(unsupported, error: "unknown op")
         XCTAssertEqual(h.rt.guestScroll, .fallback)
+    }
+
+    func testScrollTransientClassificationDoesNotDependOnChineseCopy() {
+        // All 5 host-side transient errors must not degrade hi-res scroll, even when Chinese copy changes.
+        let transientSamples: [GuestChannelError] = [
+            GuestChannelError(kind: .interactionsPaused, message: "环境操作期间暂停发送输入"),
+            GuestChannelError(kind: .notReady, message: "环境尚未就绪"),
+            GuestChannelError(kind: .timedOut, message: "环境响应超时"),
+            GuestChannelError(kind: .disconnected, message: "环境连接已断开"),
+            GuestChannelError(kind: .writeFailed, message: "通道写入失败"),
+        ]
+        for error in transientSamples {
+            XCTAssertFalse(GuestDisplayView.shouldDegradeScroll(for: error), "transient error must not degrade scroll: \(error.kind)")
+        }
+
+        // Guestd rejections and client-side validation/encode errors still degrade to fallback,
+        // even if a remote message happens to look like a legacy host string.
+        let degradingSamples: [GuestChannelError] = [
+            GuestChannelError(kind: .remote, message: "unknown op"),
+            GuestChannelError(kind: .remote, message: "账号环境尚未就绪"),
+            GuestChannelError(kind: .validationFailed, message: "invalid"),
+            GuestChannelError(kind: .encodeFailed, message: "encode"),
+            GuestChannelError(kind: .payloadTooLarge, message: "too large"),
+        ]
+        for error in degradingSamples {
+            XCTAssertTrue(GuestDisplayView.shouldDegradeScroll(for: error), "non-transient error must degrade scroll: \(error.kind)")
+        }
+    }
+
+    func testGuestChannelEmitsStructuredErrorKindsForHostFailures() {
+        let channel = GuestChannel()
+        var captured: [GuestChannelError] = []
+
+        channel.setInteractionsAllowed(false)
+        channel.send(.scroll(dx: 0, dy: 10)) { result in
+            if case .failure(let error as GuestChannelError) = result { captured.append(error) }
+        }
+        channel.setInteractionsAllowed(true)
+        channel.send(.scroll(dx: 0, dy: 10)) { result in
+            if case .failure(let error as GuestChannelError) = result { captured.append(error) }
+        }
+
+        XCTAssertEqual(captured.map(\.kind), [.interactionsPaused, .notReady])
     }
 
     func testDetachingFromWindowDoesNotNotifyScreenChangedWithNil() throws {

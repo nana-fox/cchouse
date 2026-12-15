@@ -188,6 +188,26 @@ final class NodeURITests: XCTestCase {
         XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的节点信息（文件）"), "node_missing")
     }
 
+    func testDiagnosticErrorCodeSupportsAccountAndEnvironmentMissingNodeWording() {
+        // Legacy "账号" wording
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的代理信息（文件）"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的节点信息（文件）"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的代理"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的节点"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的网络信息（文件）"), "node_missing")
+
+        // New "环境" wording
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该环境的代理信息（文件）"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该环境的节点信息（文件）"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该环境的代理"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该环境的节点"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该环境的网络信息（文件）"), "node_missing")
+
+        // Unrelated errors keep their own categories
+        XCTAssertEqual(DiagnosticFields.errorCode("网络连接已断开"), "network")
+        XCTAssertEqual(DiagnosticFields.errorCode("环境响应超时"), "timeout")
+    }
+
     func testParseErrorsNeverEchoCredentials() {
         let multiline = "198.51.100.77:6159:test_user_secret_01:test_pass_secret_88\nsocks5://198.51.100.77:1080"
         let spaceSeparated = "socks5://test_user_secret_01:test_pass_secret_88@198.51.100.77:1080 socks5://198.51.100.78:1080"

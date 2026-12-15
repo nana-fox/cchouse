@@ -39,8 +39,19 @@ final class V014UITests: XCTestCase {
     }
 
     func testActionableTerminology() {
-        let failure = AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
-        XCTAssertEqual(ExportBackupSheet.exportError(failure), "未能确认浏览器已暂停，请重试导出。")
+        let pauseStopped = AccountBackupCoordinator.BackupError.exportCleanupFailed(step: .pauseBrowser, stopped: true)
+        XCTAssertEqual(ExportBackupSheet.exportError(pauseStopped), "导出已中止，账号环境已关机。未能确认浏览器已暂停，请重试导出。")
+        let pauseNotStopped = AccountBackupCoordinator.BackupError.exportCleanupFailed(step: .pauseBrowser, stopped: false)
+        XCTAssertEqual(ExportBackupSheet.exportError(pauseNotStopped), "无法确认已完成暂停内置浏览器，导出已中止。未能确认账号环境已关机，账号操作仍被锁定。")
+        let resumeStopped = AccountBackupCoordinator.BackupError.exportCleanupFailed(step: .resumeBrowser, stopped: true)
+        XCTAssertEqual(ExportBackupSheet.exportError(resumeStopped), "无法确认已完成恢复内置浏览器，导出已中止。账号环境已关机。")
+        XCTAssertEqual(ExportBackupSheet.exportError(AccountBackupCoordinator.BackupError.exportStopUnconfirmed),
+                       "未能确认临时账号环境已关机，导出已中止，账号操作仍被锁定。")
+        XCTAssertEqual(ExportBackupSheet.exportError(AccountBackupCoordinator.BackupError.guestFailed("未能确认浏览器已暂停。")),
+                       "未能确认浏览器已暂停。")
+        // Stale token wording is no longer special-cased; real pause failures come through exportCleanupFailed(.pauseBrowser, ...) or chromiumPause.
+        let staleLiteral = AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
+        XCTAssertEqual(ExportBackupSheet.exportError(staleLiteral), "账号环境未返回有效的浏览器暂停令牌")
         XCTAssertEqual(DisconnectBanner.restartMessage, "网络异常，已暂停联网，请先保存工作。")
         XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的网络链接。")
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "账号内存不足")

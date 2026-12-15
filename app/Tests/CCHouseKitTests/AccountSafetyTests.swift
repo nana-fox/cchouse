@@ -1161,4 +1161,56 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(wizard.accountID?.rawValue, "work-2")
     }
 
+    func testStartupRecoveryClassificationDoesNotDependOnChinesePrefix() throws {
+        // Explicit entry partitioning must honor entry.kind, never Chinese string prefixes.
+        let partitioned = AppModel.partitionStartupRecoveryEntries([
+            .init(kind: .blocking, message: "以下环境的网络绑定恢复失败，暂不加载：\nwork：boom"),
+            .init(kind: .informational, message: "以下账号的重置已自动恢复：work"),
+            .init(kind: .blocking, message: "自定义阻塞提示"),
+            .init(kind: .informational, message: "已处理上次中断的网络绑定：personal"),
+        ])
+        XCTAssertEqual(partitioned.blocking, [
+            "以下环境的网络绑定恢复失败，暂不加载：\nwork：boom",
+            "自定义阻塞提示",
+        ])
+        XCTAssertEqual(partitioned.informational, [
+            "以下账号的重置已自动恢复：work",
+            "已处理上次中断的网络绑定：personal",
+        ])
+
+        // Full summarizeStartupRecovery maps every AccountStore.Recovery & LoadedAccounts bucket accurately.
+        let a = try XCTUnwrap(AccountID("work"))
+        let b = try XCTUnwrap(AccountID("personal"))
+        let c = try XCTUnwrap(AccountID("side"))
+        let d = try XCTUnwrap(AccountID("broken"))
+        let err = AccountStore.StoreError.bindingPending(b)
+        let summary = AppModel.summarizeStartupRecovery(
+            recovery: .init(
+                bindingRecovered: [a],
+                bindingFailed: [(b, err)],
+                resetRecovered: [c],
+                resetFailed: [(c, err)],
+                failed: [(d, err)],
+                cleanupFailures: [err]
+            ),
+            loaded: .init(configs: [], failures: [(d, err)], enumerationError: err),
+            hadCorruptedState: true
+        )
+        XCTAssertEqual(summary.informational.count, 3)
+        XCTAssertEqual(summary.blocking.count, 6)
+        XCTAssertTrue(summary.isRecoveryError)
+        XCTAssertEqual(summary.recoveryAccountIDs, [b, c, d])
+
+        // Enumeration error alone is blocking (.error), not .recoveryError.
+        let enumOnly = AppModel.summarizeStartupRecovery(
+            recovery: .init(),
+            loaded: .init(configs: [], failures: [], enumerationError: err),
+            hadCorruptedState: false
+        )
+        XCTAssertEqual(enumOnly.blocking.count, 1)
+        XCTAssertTrue(enumOnly.informational.isEmpty)
+        XCTAssertFalse(enumOnly.isRecoveryError)
+        XCTAssertTrue(enumOnly.recoveryAccountIDs.isEmpty)
+    }
+
 }

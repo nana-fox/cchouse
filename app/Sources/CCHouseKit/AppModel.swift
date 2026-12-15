@@ -294,52 +294,22 @@ final class AppModel: ObservableObject {
             if Thread.isMainThread { MainActor.assumeIsolated { self?.layoutRefused(r) } }
             else { DispatchQueue.main.async { self?.layoutRefused(r) } }
         }
-        var recovered: [String] = []
-        if !recovery.bindingRecovered.isEmpty {
-            recovered.append("已处理上次中断的网络绑定："
-                             + recovery.bindingRecovered.map(\.rawValue).joined(separator: "、"))
+        let startup = Self.summarizeStartupRecovery(
+            recovery: recovery,
+            loaded: loaded,
+            hadCorruptedState: store.consumeStateCorruptionBackup() != nil
+        )
+        recoveryAccountIDs = startup.recoveryAccountIDs
+        if !startup.blocking.isEmpty {
+            let message = startup.blocking.joined(separator: "\n\n")
+            dialog = startup.isRecoveryError ? .recoveryError(message) : .error(message)
         }
-        if !recovery.bindingFailed.isEmpty {
-            recovered.append("以下账号的网络绑定恢复失败，暂不加载：\n"
-                             + recovery.bindingFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、"))
-        }
-        if !recovery.resetRecovered.isEmpty {
-            recovered.append("上次中断的重置已恢复："
-                             + recovery.resetRecovered.map(\.rawValue).joined(separator: "、"))
-        }
-        if !recovery.resetFailed.isEmpty {
-            recovered.append("以下账号的重置恢复失败，暂不加载：\n"
-                             + recovery.resetFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、"))
-        }
-        if !recovery.failed.isEmpty {
-            recovered.append("以下账号有未完成的操作需要处理，暂不加载：\n"
-                             + recovery.failed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
-        }
-        // Only what still needs the user (an account that could not be loaded) is a dialog; an
-        // automatic recovery that worked is a toast once the window is up.
-        var blocking = recovered.filter { $0.hasPrefix("以下账号") }
-        var informational = recovered.filter { !$0.hasPrefix("以下账号") }
-        if store.consumeStateCorruptionBackup() != nil {
-            informational.append("检测到状态文件损坏，已保留备份并恢复默认状态")
-        }
-        if !loaded.failures.isEmpty {
-            blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
-        }
-        if !recovery.cleanupFailures.isEmpty {
-            blocking.append("账号清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
-        }
-        if let error = loaded.enumerationError { blocking.append(UserErrorFormatter.prefixed("账号列表无法读取", error)) }
-        recoveryAccountIDs = Set((recovery.failed + recovery.bindingFailed + recovery.resetFailed + loaded.failures).map(\.0))
-        if !blocking.isEmpty {
-            let message = blocking.joined(separator: "\n\n")
-            dialog = !recovery.failed.isEmpty || !recovery.bindingFailed.isEmpty || !recovery.resetFailed.isEmpty || !loaded.failures.isEmpty || !recovery.cleanupFailures.isEmpty
-                ? .recoveryError(message) : .error(message)
-        }
-        if !informational.isEmpty {
+        if !startup.informational.isEmpty {
+            let toast = startup.informational.joined(separator: "；")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 guard let self else { return }
                 let duration: TimeInterval = 6
-                self.showToast(informational.joined(separator: "；"), duration: duration)
+                self.showToast(toast, duration: duration)
             }
         }
         NSLog("cchouse: data \(paths.root.path); node secrets: \(store.secrets.kind.label)")
@@ -379,6 +349,100 @@ final class AppModel: ObservableObject {
         for name in names where name.hasSuffix("-xray.log") {
             try? fm.removeItem(at: runDir.appendingPathComponent(name))
         }
+    }
+
+    struct StartupRecoveryEntry: Equatable {
+        enum Kind: Equatable {
+            case blocking
+            case informational
+        }
+
+        let kind: Kind
+        let message: String
+    }
+
+    struct StartupRecoverySummary: Equatable {
+        var blocking: [String] = []
+        var informational: [String] = []
+        var isRecoveryError: Bool = false
+        var recoveryAccountIDs: Set<AccountID> = []
+    }
+
+    static func partitionStartupRecoveryEntries(_ entries: [StartupRecoveryEntry]) -> (blocking: [String], informational: [String]) {
+        var blocking: [String] = []
+        var informational: [String] = []
+        for entry in entries {
+            switch entry.kind {
+            case .blocking: blocking.append(entry.message)
+            case .informational: informational.append(entry.message)
+            }
+        }
+        return (blocking, informational)
+    }
+
+    static func summarizeStartupRecovery(
+        recovery: AccountStore.Recovery,
+        loaded: AccountStore.LoadedAccounts,
+        hadCorruptedState: Bool
+    ) -> StartupRecoverySummary {
+        var entries: [StartupRecoveryEntry] = []
+        if !recovery.bindingRecovered.isEmpty {
+            entries.append(.init(
+                kind: .informational,
+                message: "已处理上次中断的网络绑定："
+                    + recovery.bindingRecovered.map(\.rawValue).joined(separator: "、")
+            ))
+        }
+        if !recovery.bindingFailed.isEmpty {
+            entries.append(.init(
+                kind: .blocking,
+                message: "以下账号的网络绑定恢复失败，暂不加载：\n"
+                    + recovery.bindingFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、")
+            ))
+        }
+        if !recovery.resetRecovered.isEmpty {
+            entries.append(.init(
+                kind: .informational,
+                message: "上次中断的重置已恢复："
+                    + recovery.resetRecovered.map(\.rawValue).joined(separator: "、")
+            ))
+        }
+        if !recovery.resetFailed.isEmpty {
+            entries.append(.init(
+                kind: .blocking,
+                message: "以下账号的重置恢复失败，暂不加载：\n"
+                    + recovery.resetFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、")
+            ))
+        }
+        if !recovery.failed.isEmpty {
+            entries.append(.init(
+                kind: .blocking,
+                message: "以下账号有未完成的操作需要处理，暂不加载：\n"
+                    + recovery.failed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n")
+            ))
+        }
+        var (blocking, informational) = partitionStartupRecoveryEntries(entries)
+        if hadCorruptedState {
+            informational.append("检测到状态文件损坏，已保留备份并恢复默认状态")
+        }
+        if !loaded.failures.isEmpty {
+            blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
+        }
+        if !recovery.cleanupFailures.isEmpty {
+            blocking.append("账号清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
+        }
+        if let error = loaded.enumerationError {
+            blocking.append(UserErrorFormatter.prefixed("账号列表无法读取", error))
+        }
+        let recoveryAccountIDs = Set((recovery.failed + recovery.bindingFailed + recovery.resetFailed + loaded.failures).map(\.0))
+        let isRecoveryError = !recovery.failed.isEmpty || !recovery.bindingFailed.isEmpty || !recovery.resetFailed.isEmpty
+            || !loaded.failures.isEmpty || !recovery.cleanupFailures.isEmpty
+        return StartupRecoverySummary(
+            blocking: blocking,
+            informational: informational,
+            isRecoveryError: isRecoveryError,
+            recoveryAccountIDs: recoveryAccountIDs
+        )
     }
 
     private static func performStartupRecovery(paths: CCHPaths, store: AccountStore) -> AccountStore.Recovery {
