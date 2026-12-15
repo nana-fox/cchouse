@@ -17,7 +17,7 @@ Download the latest `.dmg` from [Releases](https://github.com/nana-fox/cchouse/r
 Alternatively, run the installer in Terminal. It verifies the download and attempts to install both `cch` and `cch-claude`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
+curl -fsSL https://cchouse.app/install.sh | bash
 ```
 
 Official builds check for app updates automatically once a day. You can also check manually via **cchouse → Check for Updates…** (cchouse → 检查更新…) or in **Preferences** (偏好设置), turn off **Check for updates automatically** (自动检查更新) at any time, or opt in to **Download automatically and install on quit** (自动下载，退出时安装). When a new version is available, cchouse shows a gentle reminder in the menu bar and Preferences without interrupting running accounts. Update packages are verified by both Apple notarization and EdDSA signatures; before relaunching, cchouse safely shuts down running account environments and automatically defers installation while backups, upgrades, or installs are in progress.
