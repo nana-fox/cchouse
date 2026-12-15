@@ -33,7 +33,7 @@ The interface is in Chinese. The labels below match the controls in the app.
 3. Once online, sign in to claude.ai in **Browser** (浏览器). For Claude Code, open **Terminal** (终端), type `claude` and follow the sign-in prompts. Browser sign-in alone may leave the CLI signed out.
 4. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The account can read and write the folder.
 
-For Claude Desktop, download it to the Mac from **Manage extensions** (扩展管理…). In an online account, choose **Overview → Extensions → Install & Open** (概览 → 扩展 → 安装并打开) and confirm the first install (memory and CPU are allocated automatically on boot based on usage; a running account will prompt to restart once to add memory). Closing its window can leave the app running. Use **Actions → Quit** (操作 → 退出) to stop it.
+For Claude Desktop or service extensions, select the target account and open **Manage extensions** (扩展管理…) — downloads are cached once on the Mac and accounts without installed extensions hide the **Extensions** card on Overview. Clicking **Install** (安装) on Claude Desktop caches the package (if needed) and hands off directly to the one-time install confirmation for that account (memory and CPU are allocated automatically on boot based on usage; a running account will prompt to restart once to add memory). Closing its window can leave the app running. Use **Actions → Quit** (操作 → 退出) to stop it.
 
 Guides in Chinese · [Installation](https://cchouse.app/docs/installation) · [Quick start](https://cchouse.app/docs/quickstart) · [Project folders](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 

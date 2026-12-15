@@ -37,8 +37,8 @@ struct OverviewView: View {
                     ClaudeCard(rt: rt, compact: false, preview: claudePreview)
                 }
                 FoldersCard(rt: rt)
-                let application = model.desktopRow(for: rt)
-                if application != nil || ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: extensionsPreview) {
+                let application = model.desktopRowVisible(for: rt) ? model.desktopRow(for: rt) : nil
+                if application != nil || ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt.plugins.settings, preview: extensionsPreview) {
                     ExtensionsCard(rt: rt, preview: extensionsPreview, application: application)
                 }
             }

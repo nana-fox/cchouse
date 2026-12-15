@@ -182,6 +182,7 @@ final class ActivationRefreshTests: XCTestCase {
         var settings = AccountPluginSettings()
         settings.plugins[entry.id] = .init(enabled: true)
         try settings.write(account, in: paths)
+        try XCTUnwrap(model.selected).plugins.refreshListeners()
         let instance = settings.accountInstanceUUID
         let credential = try PluginCredential(instance: instance, plugin: entry.id, port: 12345)
         let directory = try XCTUnwrap(PluginDirectory.openRoot(root, prepare: false))

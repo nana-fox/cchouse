@@ -163,7 +163,23 @@ final class PluginManager {
         let hostRestore: HostPluginActivation.RestoreResult
     }
 
-    private func beginChange(_ id: String, selection: PluginAccountSelection, enabled: Bool, hostUse: Bool = false) throws -> Change {
+    private enum ChangeAction {
+        case enable(hostUse: Bool)
+        case disable
+        case removeFromAccount
+
+        var isEnable: Bool {
+            if case .enable = self { return true }
+            return false
+        }
+
+        var isHostUse: Bool {
+            if case .enable(let hostUse) = self { return hostUse }
+            return false
+        }
+    }
+
+    private func beginChange(_ id: String, selection: PluginAccountSelection, action: ChangeAction) throws -> Change {
         let lease = try lock()
         defer { withExtendedLifetime(lease) {} }
         let library = try read(lease)
@@ -172,7 +188,7 @@ final class PluginManager {
         guard let runtime = model.runtime(account) else { throw PluginControlError.busy }
         guard let entry = library.plugins.first(where: { $0.id == id }) else { throw PluginControlError.pluginNotFound }
         guard entry.state == .installed else { throw PluginControlError.libraryBusy }
-        if hostUse {
+        if action.isHostUse {
             let manifest = try PluginArtifactStore.manifest(for: entry, in: model.store.paths)
             guard HostPluginActivation.canUse(manifest.http) else { throw PluginControlError.hostInterfaceUnavailable }
         }
@@ -188,7 +204,8 @@ final class PluginManager {
             guard runtime.mode == .fixedNode, runtime.config.proxy?.isPendingBinding != true,
                   runtime.activeBootNetworkOverride == nil else { throw PluginControlError.notAllowed }
             let credential: PluginCredential?
-            if enabled {
+            switch action {
+            case .enable:
                 if runtime.vmState == .running, runtime.pluginDeviceAttached, runtime.plugins.supportsGuest == false {
                     throw PluginControlError.unsupported
                 }
@@ -199,18 +216,24 @@ final class PluginManager {
                 credential = try PluginSecrets(paths: model.store.paths).create(account, plugin: id, instance: settings.accountInstanceUUID)
                 settings.plugins[id] = .init(enabled: true)
                 try settings.write(account, in: model.store.paths)
-            } else {
+            case .disable:
                 runtime.plugins.proxy.close(id)
                 credential = nil
-                if !missing {
+                if !missing, settings.plugins[id]?.enabled == true {
                     settings.plugins[id] = .init(enabled: false)
+                    try settings.write(account, in: model.store.paths)
+                }
+            case .removeFromAccount:
+                runtime.plugins.proxy.close(id)
+                credential = nil
+                if !missing, settings.plugins.removeValue(forKey: id) != nil {
                     try settings.write(account, in: model.store.paths)
                 }
             }
             let initial = runtime.vmState
             runtime.plugins.configurationChanged()
             let hostRestore: HostPluginActivation.RestoreResult
-            if enabled {
+            if action.isEnable {
                 hostRestore = .success(nil)
             } else {
                 let paths = model.store.paths
@@ -245,7 +268,7 @@ final class PluginManager {
     /// `replacingLoopback` confirms replacing the user's local address (see `PluginHostActivation.use`).
     func use(_ id: String, selection: PluginAccountSelection, replacingLoopback expected: String? = nil) throws
         -> (account: AccountID, waitingForVM: Bool, replacedLoopback: String?, stashedKeys: [String]) {
-        let change = try beginChange(id, selection: selection, enabled: true, hostUse: true)
+        let change = try beginChange(id, selection: selection, action: .enable(hostUse: true))
         defer { change.runtime.finishPluginEdit(change.owner) }
         guard let credential = change.credential else { throw PluginControlError.writeFailed }
         let reference = PluginHostActivation.Reference(account: change.runtime.id,
@@ -273,7 +296,7 @@ final class PluginManager {
     }
 
     func enable(_ id: String, selection: PluginAccountSelection) async throws -> Enabled {
-        let change = try beginChange(id, selection: selection, enabled: true)
+        let change = try beginChange(id, selection: selection, action: .enable(hostUse: false))
         let runtime = change.runtime
         runtime.finishPluginEdit(change.owner)
         guard let credential = change.credential else { throw PluginControlError.writeFailed }
@@ -306,7 +329,19 @@ final class PluginManager {
 
     func disable(_ id: String, selection: PluginAccountSelection) async throws
         -> (account: AccountID, hostRestore: HostPluginActivation.RestoreResult) {
-        let change = try beginChange(id, selection: selection, enabled: false)
+        let change = try beginChange(id, selection: selection, action: .disable)
+        defer { change.runtime.finishPluginEdit(change.owner) }
+        try await change.runtime.plugins.proveStopped(id, owner: change.owner,
+                                                      timeout: Self.disableTimeout(vm: change.initialState))
+        if case .failure = change.hostRestore { throw HostRestoreFailure() }
+        return (change.runtime.id, change.hostRestore)
+    }
+
+    /// Removes the extension key from a single account's `plugins.json` without deleting tokens,
+    /// ports, guest data, other accounts' settings, or the shared host artifact.
+    func remove(_ id: String, from selection: PluginAccountSelection) async throws
+        -> (account: AccountID, hostRestore: HostPluginActivation.RestoreResult) {
+        let change = try beginChange(id, selection: selection, action: .removeFromAccount)
         defer { change.runtime.finishPluginEdit(change.owner) }
         try await change.runtime.plugins.proveStopped(id, owner: change.owner,
                                                       timeout: Self.disableTimeout(vm: change.initialState))
@@ -369,7 +404,9 @@ final class PluginManager {
         if proveStopped, runtime.vmState != .stopped {
             try await runtime.plugins.proveStopped(plugin, owner: permit, timeout: .seconds(30))
         }
-        return try model.store.cleanUninstalledPlugin(plugin, account: account, owner: permit)
+        let cleaned = try model.store.cleanUninstalledPlugin(plugin, account: account, owner: permit)
+        if cleaned { runtime.plugins.refreshListeners() }
+        return cleaned
     }
 
     private static func finishRemoval(in library: inout PluginLibrary, at index: Int, pending: [AccountID],

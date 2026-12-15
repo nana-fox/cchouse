@@ -91,9 +91,9 @@ struct ExtensionsCard: View {
         case rows([(name: String, spec: PluginRowSpec)])
     }
 
-    /// Whether 概览 shows the card at all; 0 extensions leaves the overview unchanged.
-    static func isShown(library: PluginLibrary?, preview: Preview?) -> Bool {
-        preview != nil || ExtensionsCardSpec.content(installedCount: library?.plugins.count) != .hidden
+    /// Whether 概览 shows the card for service extensions or faults; 0 visible extensions leaves the overview unchanged.
+    static func isShown(library: PluginLibrary?, settings: AccountPluginSettings.ReadResult, preview: Preview?) -> Bool {
+        preview != nil || ExtensionsCardSpec.content(library: library, settings: settings) != .hidden
     }
 
     var body: some View {
@@ -161,7 +161,7 @@ struct ExtensionsCard: View {
         switch preview {
         case .unreadable?: return .unreadable
         case .rows?: return .rows
-        case nil: return ExtensionsCardSpec.content(installedCount: model.store.pluginLibrary?.plugins.count)
+        case nil: return ExtensionsCardSpec.content(library: model.store.pluginLibrary, settings: rt.plugins.settings)
         }
     }
 
@@ -169,8 +169,9 @@ struct ExtensionsCard: View {
         if case .rows(let rows)? = preview {
             return rows.map { (id: $0.name, name: $0.name, entry: nil, spec: $0.spec) }
         }
+        guard let library = model.store.pluginLibrary else { return [] }
         let activeAccountName = activation?.reference.flatMap { model.runtime($0.account)?.config.displayName }
-        return (model.store.pluginLibrary?.plugins ?? []).map { entry in
+        return ExtensionsCardSpec.visiblePlugins(in: library, settings: rt.plugins.settings).map { entry in
             let facts = Self.facts(entry, rt: rt, activation: activation, activeAccountName: activeAccountName)
             return (id: entry.id, name: entry.name, entry: entry, spec: .derive(facts, name: entry.name))
         }

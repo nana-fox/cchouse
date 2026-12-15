@@ -22,6 +22,7 @@ struct RootView: View {
             let action = afterSheetDismiss
             afterSheetDismiss = nil
             action?()
+            model.runPendingAfterSheetDismiss()
         }) { sheet in
             switch sheet {
             case .accountEntry(let mode, let prefill):

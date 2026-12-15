@@ -2245,6 +2245,10 @@ final class UXSnapshotTests: XCTestCase {
         var library = PluginLibrary()
         library.plugins = [entry]
         model.store.pluginLibrary = library
+        var settings = AccountPluginSettings()
+        settings.plugins[entry.id] = .init(enabled: false)
+        try settings.write(rt.id, in: rt.paths)
+        rt.plugins.refreshListeners()
         let sheetItem = ExtensionsSheetSpec.InstalledItem(id: entry.id, name: entry.name, version: entry.version,
                                                           description: entry.description, local: false)
         let sheetWithoutIcon = try renderFreshBitmap(
@@ -2479,6 +2483,7 @@ final class UXSnapshotTests: XCTestCase {
         var settings = AccountPluginSettings()
         settings.plugins[entry.id] = .init(enabled: true)
         try settings.write(rt.id, in: paths)
+        rt.plugins.refreshListeners()
         let credential = try PluginSecrets(paths: paths).create(rt.id, plugin: entry.id, instance: settings.accountInstanceUUID)
         let reference = PluginHostActivation.Reference(account: rt.id, accountInstanceUUID: settings.accountInstanceUUID,
                                                        pluginID: entry.id, tokenVersion: credential.tokenVersion)
@@ -2891,6 +2896,50 @@ final class UXSnapshotTests: XCTestCase {
         try shot("extensions-sheet-loading",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: []),
                                  applicationPreview: loadingApps), model: empty)
+
+        // Account mode: subtitle「安装到「工作账号」」with mixed install/remove/update buttons and desktop app group.
+        let cachedOther = ExtensionsSheetSpec.InstalledItem(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0",
+                                                            description: "已缓存未装入此账号", local: false)
+        let desktopAppItem = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0", description: nil)
+        let desktopCached = ExtensionsSheetSpec.InstalledItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0",
+                                                              description: nil, local: false)
+        let accountMixedServices = ExtensionsSheetSpec.derive(
+            listing: .loaded([official,
+                              .init(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0", description: "已缓存未装入此账号"),
+                              .init(id: "hello-http-new", name: "Hello HTTP New", version: "0.3.0", description: "尚未下载"),
+                              .init(id: "hello-http-next", name: "Hello HTTP Next", version: "0.4.0", description: nil, block: .updateRequired)]),
+            library: [installed, cachedOther,
+                      .init(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil, local: false)],
+            updateVersions: [official.id: official.version],
+            account: .init(name: "工作账号", access: .allowed, installedPluginIDs: [official.id, "hello-http-legacy"]))
+        let accountReadyApp = DesktopExtensionsCatalog.spec(listing: .loaded([desktopAppItem]), library: [desktopCached],
+                                                            account: .init(state: .readyToInstall))
+        for dark in [false, true] {
+            try shot("extensions-sheet-account" + (dark ? "-dark" : ""),
+                     ExtensionsSheet(catalog: empty.extensionsCatalog, preview: accountMixedServices,
+                                     applicationPreview: accountReadyApp), model: empty, dark: dark)
+        }
+        let accountDisallowedServices = ExtensionsSheetSpec.derive(
+            listing: .loaded([official,
+                              .init(id: "hello-http-new", name: "Hello HTTP New", version: "0.3.0", description: "尚未下载")]),
+            library: [installed],
+            account: .init(name: "离线账号", access: .disallowed(ExtensionsSheetSpec.networkRequiredHelp),
+                           installedPluginIDs: [official.id]))
+        let accountBlockedApp = DesktopExtensionsCatalog.spec(
+            listing: .loaded([desktopAppItem]), library: [desktopCached],
+            account: .init(state: .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false)))
+        try shot("extensions-sheet-account-disallowed",
+                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: accountDisallowedServices,
+                                 applicationPreview: accountBlockedApp), model: empty)
+        let accountUnreadableServices = ExtensionsSheetSpec.derive(
+            listing: .loaded([official]), library: [installed],
+            account: .init(name: "工作账号", access: .unreadable, installedPluginIDs: []))
+        let accountInstalledApp = DesktopExtensionsCatalog.spec(
+            listing: .loaded([desktopAppItem]), library: [desktopCached],
+            account: .init(state: .hasRecord(detail: "版本 1.0.0 · 已装入此账号", isError: false)))
+        try shot("extensions-sheet-account-unreadable",
+                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: accountUnreadableServices,
+                                 applicationPreview: accountInstalledApp), model: empty)
     }
 
     private func installSampleIcon(for entry: PluginLibrary.Entry, in paths: CCHPaths, hostEligible: Bool = false) throws -> URL {
@@ -2931,17 +2980,25 @@ final class UXSnapshotTests: XCTestCase {
             try shot("account-menu-extensions" + (dark ? "-dark" : ""), MoreMenu(rt: rt, previewOpen: true, previewCLIInstalled: false), model: model, dark: dark)
         }
         // 0 extensions: the card is absent and 概览 is the same as before.
-        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
+        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt.plugins.settings, preview: nil))
         try shot("overview-extensions-none", OverviewView(rt: rt), model: model, canvas: CGSize(width: 720, height: 700))
 
-        // Installed, the live projection of a stopped account with the intent off: 未启动.
+        // Cached globally, but not installed in this account: overview still hides the card.
         let entry = try ExtensionsUXFixture.entry()
         let artifact = try installSampleIcon(for: entry, in: rt.paths, hostEligible: true)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
         var library = PluginLibrary()
         library.plugins = [entry]
         model.store.pluginLibrary = library
-        XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
+        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt.plugins.settings, preview: nil))
+        try shot("overview-extensions-cached-hidden", OverviewView(rt: rt), model: model, canvas: CGSize(width: 720, height: 700))
+
+        // Installed in this account (key present with intent off): live projection reads 未启动.
+        var accountSettings = AccountPluginSettings()
+        accountSettings.plugins[entry.id] = .init(enabled: false)
+        try accountSettings.write(rt.id, in: rt.paths)
+        rt.plugins.refreshListeners()
+        XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt.plugins.settings, preview: nil))
         let stopped = PluginRowSpec.derive(ExtensionsCard.facts(entry, rt: rt), name: entry.name)
         XCTAssertEqual(stopped.text, "未启动")
         XCTAssertNil(stopped.hostCheckbox)

@@ -103,7 +103,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 if case .extensions? = self.model.sheet,
                    self.loadTask == nil, self.download == nil,
                    let index = self.catalog.index {
-                    self.apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
+                    self.apply(index: index, hostVersion: self.model.desktopHostVersion())
                 }
                 guard self.catalog.allowsBackgroundAutoRefresh else { return }
                 var requested = Set(self.selectableDiskIDs)
@@ -118,7 +118,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 guard let self, let index,
                       case .extensions? = self.model.sheet,
                       self.loadTask == nil, self.download == nil else { return }
-                self.apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
+                self.apply(index: index, hostVersion: self.model.desktopHostVersion())
             }
             .store(in: &subscriptions)
     }
@@ -147,7 +147,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
         }
         if selectableChanged, case .extensions? = model.sheet,
            loadTask == nil, download == nil, let index = catalog.index {
-            apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
+            apply(index: index, hostVersion: model.desktopHostVersion())
         }
         if !removed.isEmpty {
             _ = reclaimOrphanBundles(retainingDiskIDs: currentSelectable)
@@ -172,7 +172,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
             do {
                 let index = try await (refresh ?? { try await self.catalog.refresh() })()
                 guard !Task.isCancelled else { return }
-                apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
+                apply(index: index, hostVersion: model.desktopHostVersion())
             } catch {
                 guard !Task.isCancelled else { return }
                 listing = .failed(DesktopAppUX.listingError(error))
@@ -224,15 +224,53 @@ final class DesktopExtensionsCatalog: ObservableObject {
         load()
     }
 
-    func install(forDiskID targetDiskID: String? = nil, hostVersion: String? = nil) {
+    struct AccountContext: Equatable {
+        enum State: Equatable {
+            case hasRecord(detail: String, isError: Bool)
+            case readyToInstall
+            case blocked(reason: String, help: String, isError: Bool)
+            case notCached
+        }
+
+        let state: State
+    }
+
+    var hasCachedBundle: Bool {
+        catalog.library?.entries.contains(where: { !$0.bundles.isEmpty }) == true
+    }
+
+    @discardableResult
+    func handoffFirstInstall(for rt: AccountRuntime) -> Bool {
+        guard case .extensions? = model.sheet,
+              model.desktopFirstInstallTarget(for: rt) != nil else { return false }
+        model.scheduleAfterSheetDismiss { [weak model, weak rt] in
+            guard let model, let rt,
+                  model.sheet == nil,
+                  model.desktopFirstInstallTarget(for: rt) != nil else { return }
+            model.setTab(.overview, byUser: false)
+            model.requestDesktopOpen(rt)
+        }
+        model.sheet = nil
+        return true
+    }
+
+    func install(forDiskID targetDiskID: String? = nil, hostVersion: String? = nil,
+                 target: AccountRuntime? = nil, sessionID: UUID? = nil) {
         let targetSelection: DesktopArtifactStore.Selection?
         if let targetDiskID {
             guard let index = catalog.index else { return }
             targetSelection = try? catalog.artifacts.selection(
                 index: index,
                 baseDiskID: targetDiskID,
-                hostVersion: hostVersion ?? ExtensionsCatalog.appVersion
+                hostVersion: hostVersion ?? model.desktopHostVersion()
             )
+        } else if let target, let index = catalog.index {
+            let resolvedVersion = hostVersion ?? model.desktopHostVersion()
+            let candidates = [target.config.desktopDiskID,
+                              target.canAutoUpgradeSystem ? target.upgradeManifest()?.diskID : nil].compactMap { $0 }
+            targetSelection = candidates.lazy.compactMap { diskID in
+                try? self.catalog.artifacts.selection(index: index, baseDiskID: diskID, hostVersion: resolvedVersion)
+            }.first ?? selection
         } else {
             targetSelection = selection
         }
@@ -243,13 +281,14 @@ final class DesktopExtensionsCatalog: ObservableObject {
         progress = .init(receivedBytes: 0, totalBytes: targetSelection.downloadBytes)
         downloadTask = Task { [weak self] in
             guard let self else { return }
+            var cached = false
             defer {
                 if self.download == token {
                     self.download = nil
                     self.downloadTask = nil
                     self.progress = nil
                 }
-                if reloadAfterDownload {
+                if !cached, reloadAfterDownload {
                     reloadAfterDownload = false
                     load()
                 }
@@ -260,6 +299,21 @@ final class DesktopExtensionsCatalog: ObservableObject {
                         guard let self, self.download == token else { return }
                         self.progress = progress
                     }
+                }
+                guard self.download == token else { return }
+                cached = true
+                self.download = nil
+                self.downloadTask = nil
+                self.progress = nil
+                if let target, let sessionID,
+                   self.model.extensionsCatalog.isActiveSession(sessionID, target: target),
+                   self.handoffFirstInstall(for: target) {
+                    reloadAfterDownload = false
+                    return
+                }
+                if reloadAfterDownload {
+                    reloadAfterDownload = false
+                    load()
                 }
             } catch is CancellationError {
                 return
@@ -308,6 +362,10 @@ final class DesktopExtensionsCatalog: ObservableObject {
     }
 
     var visibleSpec: ExtensionsSheetSpec? {
+        visibleSpec(for: model.extensionsCatalog.targetAccount)
+    }
+
+    func visibleSpec(for target: AccountRuntime?) -> ExtensionsSheetSpec? {
         let library = catalog.library.map { library in
             library.entries.compactMap { entry -> ExtensionsSheetSpec.InstalledItem? in
                 guard let bundle = entry.bundles.max(by: {
@@ -328,19 +386,77 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 return item
             }
         }
-        let spec = Self.spec(listing: listing, library: library, progress: progress)
+        let account = target.map(accountContext(for:))
+        let spec = Self.spec(listing: listing, library: library, progress: progress, account: account)
         return spec.showsApplications(installing: progress != nil, notice: notice?.text,
                                       afterRemoval: keepLoadingVisible) ? spec : nil
     }
 
+    func accountContext(for rt: AccountRuntime) -> AccountContext {
+        let presentation = model.desktopPresentation(for: rt)
+        let row = model.desktopRow(for: rt)
+        if model.desktopRowVisible(for: rt) {
+            let normalInstalled = presentation.installed != nil
+                && !presentation.diskMismatch
+                && !presentation.recordUnreadable
+                && presentation.pending == nil
+                && model.desktopActions[ObjectIdentifier(rt)] == nil
+                && model.capacityWarning(for: rt) == nil
+                && row?.spec.red != true
+            if normalInstalled, let version = presentation.installed?.version {
+                return .init(state: .hasRecord(detail: ExtensionsSheetSpec.detail(version, ExtensionsSheetSpec.installedInAccount), isError: false))
+            }
+            return .init(state: .hasRecord(detail: row?.spec.text ?? ExtensionsSheetSpec.installedInAccount, isError: row?.spec.red ?? false))
+        }
+        guard hasCachedBundle else {
+            return .init(state: .notCached)
+        }
+        if row?.spec.open == .firstInstall {
+            return .init(state: .readyToInstall)
+        }
+        let reason = row?.spec.text ?? DesktopAppUX.unsupported
+        let help = row?.spec.help ?? reason
+        return .init(state: .blocked(reason: reason, help: help, isError: row?.spec.red ?? false))
+    }
+
     static func spec(listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]?,
-                     progress: DesktopArtifactStore.DownloadProgress? = nil) -> ExtensionsSheetSpec {
+                     progress: DesktopArtifactStore.DownloadProgress? = nil,
+                     account: AccountContext? = nil) -> ExtensionsSheetSpec {
         guard let library else {
             return .init(status: "无法读取已安装的应用", statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
         }
         let installing = progress.map {
             [DesktopGuest.appID: ExtensionsSheetSpec.progress(received: Int64($0.receivedBytes), total: Int64($0.totalBytes))]
         } ?? [:]
-        return .derive(listing: listing, library: library, installing: installing)
+        let base = ExtensionsSheetSpec.derive(listing: listing, library: library, installing: installing)
+        guard let account else { return base }
+        let cachedIDs = Set(library.map(\.id))
+        let rows = base.rows.map { row -> ExtensionsSheetSpec.Row in
+            switch row.action {
+            case .removing, .resumeRemoval, .installing:
+                return row
+            default:
+                break
+            }
+            switch account.state {
+            case .hasRecord(let detail, let isError):
+                let action: ExtensionsSheetSpec.Action = (cachedIDs.contains(row.id) || row.action == .remove)
+                    ? .remove
+                    : row.action
+                return .init(id: row.id, name: row.name, detail: detail, detailIsError: isError,
+                             badge: row.badge, action: action)
+            case .readyToInstall:
+                guard cachedIDs.contains(row.id) else { return row }
+                return .init(id: row.id, name: row.name, detail: row.detail, badge: row.badge, action: .install)
+            case .blocked(let reason, let help, let isError):
+                guard cachedIDs.contains(row.id) else { return row }
+                return .init(id: row.id, name: row.name, detail: reason, detailIsError: isError,
+                             badge: row.badge, action: .installDisabled(help))
+            case .notCached:
+                return row
+            }
+        }
+        return .init(status: base.status, statusIsError: base.statusIsError, retry: base.retry,
+                     libraryUnreadable: base.libraryUnreadable, rows: rows)
     }
 }

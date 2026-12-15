@@ -89,6 +89,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     static var standardWidth: CGFloat { SheetLayout.standardWidth }
 
     let title: String
+    var subtitle: String? = nil
     var closeDisabled = false
     var closeBindsEscape = true
     var dismissDisabled = false
@@ -107,11 +108,12 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     /// The tallest the window may get on this screen (reported back by `SheetWindowSizer`).
     @State private var windowLimit: CGFloat = SheetLayout.maxHeight
 
-    init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
+    init(_ title: String, subtitle: String? = nil, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
          bodySpacing: CGFloat = 14, width: CGFloat = SheetLayout.standardWidth, onClose: @escaping () -> Void,
          @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer,
          @ViewBuilder leadingAccessory: () -> Leading, @ViewBuilder trailingAccessory: () -> Trailing) {
         self.title = title
+        self.subtitle = subtitle
         self.closeDisabled = closeDisabled
         self.closeBindsEscape = closeBindsEscape
         self.dismissDisabled = dismissDisabled
@@ -164,13 +166,22 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     private var shownBodyHeight: CGFloat? { bodyHeight > 0 ? min(bodyHeight, bodyLimit) : nil }
 
     private var header: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: subtitle == nil ? .center : .top, spacing: 8) {
             leadingAccessory
-            Text(title)
-                .font(.cc(.title, weight: .semibold))
-                .tracking(-0.2)
-                .foregroundStyle(Palette.ink)
-                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.cc(.title, weight: .semibold))
+                    .tracking(-0.2)
+                    .foregroundStyle(Palette.ink)
+                    .accessibilityAddTraits(.isHeader)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.cc(.footnote))
+                        .foregroundStyle(Palette.ink2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
             Spacer(minLength: 8)
             trailingAccessory
             closeButton
@@ -196,19 +207,19 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
 }
 
 extension CCSheet where Leading == EmptyView, Trailing == EmptyView {
-    init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
+    init(_ title: String, subtitle: String? = nil, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
          bodySpacing: CGFloat = 14, width: CGFloat = SheetLayout.standardWidth, onClose: @escaping () -> Void,
          @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer) {
-        self.init(title, closeDisabled: closeDisabled, closeBindsEscape: closeBindsEscape, dismissDisabled: dismissDisabled,
+        self.init(title, subtitle: subtitle, closeDisabled: closeDisabled, closeBindsEscape: closeBindsEscape, dismissDisabled: dismissDisabled,
                   bodySpacing: bodySpacing, width: width, onClose: onClose, content: content, footer: footer,
                   leadingAccessory: { EmptyView() }, trailingAccessory: { EmptyView() })
     }
 }
 
 extension CCSheet where Leading == EmptyView, Trailing == EmptyView, Footer == EmptyView {
-    init(_ title: String, closeDisabled: Bool = false, dismissDisabled: Bool = false, bodySpacing: CGFloat = 14,
+    init(_ title: String, subtitle: String? = nil, closeDisabled: Bool = false, dismissDisabled: Bool = false, bodySpacing: CGFloat = 14,
          onClose: @escaping () -> Void, @ViewBuilder content: () -> Content) {
-        self.init(title, closeDisabled: closeDisabled, closeBindsEscape: true, dismissDisabled: dismissDisabled,
+        self.init(title, subtitle: subtitle, closeDisabled: closeDisabled, closeBindsEscape: true, dismissDisabled: dismissDisabled,
                   bodySpacing: bodySpacing, onClose: onClose, content: content, footer: { EmptyView() },
                   leadingAccessory: { EmptyView() }, trailingAccessory: { EmptyView() })
     }

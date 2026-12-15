@@ -2,18 +2,23 @@
 
 由 UXMatrixTests 生成。
 
-| 状态 | 状态行 | 重试 | 行（名称〔标记〕 · 第二行 · 按钮） |
-| --- | --- | --- | --- |
-| loading | 正在读取扩展列表… | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除 |
-| official | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除<br>Hello HTTP Next · 版本 0.3.0 · 安装<br>Hello HTTP Pro · 需要更新 cchouse · 检查更新 |
-| installing | — | 0 | Hello HTTP · 版本 0.2.0 · 示例 HTTP 扩展 · 安装<br>Hello HTTP Next · 版本 0.3.0 · [1.2 / 3.4 MB] |
-| update-available | — | 0 | Hello HTTP · 版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展 · 移除 / 更新 |
-| updating | — | 0 | Hello HTTP · 版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展 · [正在更新 1.2 / 3.4 MB] |
-| delisted-and-local | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除<br>Hello HTTP Legacy〔已下架〕 · 版本 0.0.9 · 移除<br>Hello HTTP Dev〔本地〕 · 版本 0.1.0-dev · 本地开发包 · 移除 |
-| local-matches-index | — | 0 | Hello HTTP Next · 版本 0.3.0 · 安装<br>Hello HTTP Legacy〔已下架〕 · 版本 0.0.9 · 移除<br>Hello HTTP Local〔本地〕 · 版本 0.1.0 · 移除 |
-| removing | — | 0 | Hello HTTP · 版本 0.1.0 · [正在移除…] |
-| removing-in-flight | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · [正在移除…] |
-| failed | 无法连接 | 1 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除<br>Hello HTTP Dev〔本地〕 · 版本 0.1.0-dev · 本地开发包 · 移除 |
-| failed-empty | 签名无效 | 1 | — |
-| library-unreadable | 无法读取已安装的扩展 | 1 | — |
-| empty-index | — | 0 | — |
+| 状态 | 副标题 | 状态行 | 重试 | 行（名称〔标记〕 · 第二行 · 按钮） |
+| --- | --- | --- | --- | --- |
+| loading | — | 正在读取扩展列表… | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除 |
+| official | — | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除<br>Hello HTTP Next · 版本 0.3.0 · 安装<br>Hello HTTP Pro · 需要更新 cchouse · 检查更新 |
+| installing | — | — | 0 | Hello HTTP · 版本 0.2.0 · 示例 HTTP 扩展 · 安装<br>Hello HTTP Next · 版本 0.3.0 · [1.2 / 3.4 MB] |
+| update-available | — | — | 0 | Hello HTTP · 版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展 · 移除 / 更新 |
+| updating | — | — | 0 | Hello HTTP · 版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展 · [正在更新 1.2 / 3.4 MB] |
+| delisted-and-local | — | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除<br>Hello HTTP Legacy〔已下架〕 · 版本 0.0.9 · 移除<br>Hello HTTP Dev〔本地〕 · 版本 0.1.0-dev · 本地开发包 · 移除 |
+| local-matches-index | — | — | 0 | Hello HTTP Next · 版本 0.3.0 · 安装<br>Hello HTTP Legacy〔已下架〕 · 版本 0.0.9 · 移除<br>Hello HTTP Local〔本地〕 · 版本 0.1.0 · 移除 |
+| removing | — | — | 0 | Hello HTTP · 版本 0.1.0 · [正在移除…] |
+| removing-in-flight | — | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · [正在移除…] |
+| failed | — | 无法连接 | 1 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除<br>Hello HTTP Dev〔本地〕 · 版本 0.1.0-dev · 本地开发包 · 移除 |
+| failed-empty | — | 签名无效 | 1 | — |
+| library-unreadable | — | 无法读取已安装的扩展 | 1 | — |
+| empty-index | — | — | 0 | — |
+| account-mixed | 安装到「工作账号」 | — | 0 | Hello HTTP · 版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展 · 移除 / 更新<br>Hello HTTP Cached · 版本 0.1.0 · 本机已缓存 · 安装<br>Hello HTTP Next · 版本 0.3.0 · 安装<br>Hello HTTP Pro · 需要更新 cchouse · 检查更新<br>Hello HTTP Legacy〔已下架〕 · 版本 0.0.9 · 移除<br>Hello HTTP Dev〔本地〕 · 版本 0.1.0-dev · 本地开发包 · 安装 |
+| account-removing | 安装到「工作账号」 | — | 0 | Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · [正在移除…] |
+| account-settings-unreadable | 安装到「工作账号」 | — | 0 | Hello HTTP · 此账号扩展设置无法读取 · —<br>Hello HTTP Next · 此账号扩展设置无法读取 · — |
+| account-disallowed | 安装到「离线账号」 | — | 0 | Hello HTTP · 版本 0.1.0 · 需要独立网络 · [移除]<br>Hello HTTP Cached · 版本 0.1.0 · 需要独立网络 · [安装]<br>Hello HTTP Next · 版本 0.3.0 · 需要独立网络 · [安装]<br>Hello HTTP Pro · 需要更新 cchouse · 检查更新 |
+| account-library-unreadable | 安装到「工作账号」 | 无法读取已安装的扩展 | 1 | — |

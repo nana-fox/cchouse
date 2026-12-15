@@ -5,6 +5,9 @@
 | 状态 | 卡片 | 契约行 | 中间区 | 标红 | 悬停 | 运行开关 | 宿主接入复选框 | 更多操作 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | no-extensions | hidden | — | （不显示） | — | — | — | — | — |
+| cached-no-key | hidden | — | （不显示） | — | — | — | — | — |
+| cached-other-key | hidden | — | （不显示） | — | — | — | — | — |
+| settings-unreadable-with-library | rows | 2 | 扩展设置无法读取 | 1 | — | 关、禁用 | — | — |
 | library-unreadable | unreadable | — | 无法读取已安装的扩展 | — | — | — | — | — |
 | 1-removing | rows | 1 | 正在移除… | 0 | — | 开、禁用 | — | — |
 | 2-settings-unreadable | rows | 2 | 扩展设置无法读取 | 1 | — | 关、禁用 | — | — |
