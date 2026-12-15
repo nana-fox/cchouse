@@ -78,12 +78,16 @@ final class UXSnapshotTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func host<V: View>(_ view: V, model: AppModel, dark: Bool = false) -> NSHostingView<AnyView> {
-        let host = NSHostingView(rootView: AnyView(
-            view.environmentObject(model)
-                .environment(\.colorScheme, dark ? .dark : .light)
-                .environment(\.displayScale, Self.snapshotScale)
-        ))
+    private func host<V: View>(_ view: V, model: AppModel, dark: Bool = false, displayScale: CGFloat? = nil) -> NSHostingView<AnyView> {
+        let base = view
+            .environmentObject(model)
+            .environment(\.colorScheme, dark ? .dark : .light)
+        let root: AnyView = if let displayScale {
+            AnyView(base.environment(\.displayScale, displayScale))
+        } else {
+            AnyView(base)
+        }
+        let host = NSHostingView(rootView: root)
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         host.layoutSubtreeIfNeeded()
         settle(host)
@@ -898,7 +902,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private func renderBitmap(_ host: NSView, dark: Bool = false) throws -> NSBitmapImageRep {
-        let rep = try Self.makeSnapshotBitmapRep(for: host.bounds)
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
             host.cacheDisplay(in: host.bounds, to: rep)
         }
@@ -3169,10 +3173,10 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
         defer { dispose(model, root) }
         let canvas = CGSize(width: 240, height: 120)
-        let rep = try renderFreshBitmap(
+        let rep = try renderSnapshotBitmap(
             Text("Scale Check").frame(width: canvas.width, height: canvas.height),
             model: model,
-            size: canvas
+            canvas: canvas
         )
         XCTAssertEqual(rep.pixelsWide, Int(canvas.width * Self.snapshotScale))
         XCTAssertEqual(rep.pixelsHigh, Int(canvas.height * Self.snapshotScale))
@@ -3180,12 +3184,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(rep.size.height, canvas.height, accuracy: 0.5)
     }
 
-    /// Renders at a fixed 2x backing scale in the light (aqua) or dark (darkAqua) appearance,
-    /// independent of the host display's scale factor so 1x displays never cause snapshot scale drift.
-    @discardableResult
-    private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
-                               comparePixels: Bool = false, dark: Bool = false) throws -> Data {
-        let host = host(view, model: model, dark: dark)
+    private func renderSnapshotBitmap<V: View>(_ view: V, model: AppModel, canvas: CGSize? = nil,
+                                               dark: Bool = false, name: String = "snapshot") throws -> NSBitmapImageRep {
+        let host = host(view, model: model, dark: dark, displayScale: Self.snapshotScale)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let size = canvas ?? host.fittingSize
         // Use an offscreen window so AppKit lays out layers and text fields consistently, then cache
@@ -3202,12 +3203,21 @@ final class UXSnapshotTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         host.layoutSubtreeIfNeeded()
 
-        let rep = try Self.makeSnapshotBitmapRep(for: host.bounds)
+        let rep = try Self.makeSnapshotBitmapRep(for: host.bounds, scale: Self.snapshotScale)
         XCTAssertEqual(rep.pixelsWide, max(1, Int((host.bounds.width * Self.snapshotScale).rounded(.up))), name)
         XCTAssertEqual(rep.pixelsHigh, max(1, Int((host.bounds.height * Self.snapshotScale).rounded(.up))), name)
         appearance.performAsCurrentDrawingAppearance {
             host.cacheDisplay(in: host.bounds, to: rep)
         }
+        return rep
+    }
+
+    /// Renders at a fixed 2x backing scale in the light (aqua) or dark (darkAqua) appearance,
+    /// independent of the host display's scale factor so 1x displays never cause snapshot scale drift.
+    @discardableResult
+    private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
+                               comparePixels: Bool = false, dark: Bool = false) throws -> Data {
+        let rep = try renderSnapshotBitmap(view, model: model, canvas: canvas, dark: dark, name: name)
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
         let path = Self.shotsDir.appendingPathComponent("\(name).png")
         let rendererPath = path.deletingPathExtension().appendingPathExtension("renderer.txt")
