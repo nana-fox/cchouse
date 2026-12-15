@@ -18,10 +18,7 @@ flock -w 1 9
 write_config() {
     tmp=$(mktemp "$state/.dpi.XXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
-    if [ -f "$config" ] && [ ! -L "$config" ]; then
-        awk '$1 != "Xft/DPI" { print }' "$config" > "$tmp"
-    fi
-    printf 'Xft/DPI %s\n' "$(($1 * 1024))" >> "$tmp"
+    printf 'Xft/DPI %s\n' "$(($1 * 1024))" > "$tmp"
     mv -f -- "$tmp" "$config"
     trap - EXIT
 }
@@ -33,7 +30,7 @@ apply_xft() {
 
 if [ "$1" = --serve ]; then
     daemon=$(command -v xsettingsd)
-    if [ ! -f "$config" ] || ! grep -Eq '^[[:space:]]*Xft/DPI[[:space:]]' "$config"; then
+    if [ ! -f "$config" ]; then
         write_config 96
     fi
     if grep -qx 'Xft/DPI 196608' "$config"; then
@@ -47,7 +44,6 @@ if [ "$1" = --serve ]; then
 fi
 
 write_config "$dpi"
-exec 9>&-
 apply_xft "$dpi"
 
 [ -f "$pidfile" ] || exit 0
