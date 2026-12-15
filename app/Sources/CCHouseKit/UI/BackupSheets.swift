@@ -432,9 +432,6 @@ struct ExportBackupSheet: View {
         if let linkErr = error as? BackupLinkError {
             return linkErr.userMessage
         }
-        if case .guestFailed("账号环境未返回有效的浏览器暂停令牌") = error as? AccountBackupCoordinator.BackupError {
-            return "未能确认浏览器已暂停，请重试导出。"
-        }
         return UserErrorFormatter.message(error)
     }
 

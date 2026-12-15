@@ -171,17 +171,7 @@ final class GuestChannel {
         isConnected = true
     }
 
-    struct GuestError: Error, CustomStringConvertible {
-        let message: String
-        let code: String?
-
-        init(message: String, code: String? = nil) {
-            self.message = message
-            self.code = code
-        }
-
-        var description: String { message }
-    }
+    typealias GuestError = GuestChannelError
 
     enum DesktopRequestFailure: Error, Equatable {
         case notSent
@@ -276,7 +266,8 @@ final class GuestChannel {
                 }
             }
             guard let cb = pending.removeValue(forKey: id) else { return }
-            cb(ok ? .success(body) : .failure(GuestError(message: body["error"]?.string ?? "guest error",
+            cb(ok ? .success(body) : .failure(GuestError(kind: .remote,
+                                                         message: body["error"]?.string ?? "guest error",
                                                          code: body["code"]?.string)))
         case .event(let e)?:
             onEvent?(e)
@@ -300,7 +291,7 @@ final class GuestChannel {
         isConnected = false
         let waiting = pending
         pending.removeAll()
-        for cb in waiting.values { cb(.failure(GuestError(message: "账号环境连接已断开"))) }
+        for cb in waiting.values { cb(.failure(GuestError(kind: .disconnected, message: "账号环境连接已断开"))) }
         if hadConnection { onDisconnected?() }
     }
 
@@ -375,7 +366,7 @@ final class GuestChannel {
     func send(_ req: GuestProtocol.Request, timeout: TimeInterval, admit: (@Sendable () -> Bool)?,
               completion: ((Result<Body, Error>) -> Void)? = nil) -> String? {
         let cb = completion ?? { _ in }
-        if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return nil }
+        if let problem = req.validate() { cb(.failure(GuestError(kind: .validationFailed, message: problem))); return nil }
         let interaction: Bool
         switch req {
         case .desktop(let request): interaction = request.interaction
@@ -387,14 +378,14 @@ final class GuestChannel {
             interaction = false
         }
         guard !interaction || interactionsAllowed else {
-            cb(.failure(GuestError(message: "账号操作期间暂停发送输入")))
+            cb(.failure(GuestError(kind: .interactionsPaused, message: "账号操作期间暂停发送输入")))
             return nil
         }
-        guard let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "账号环境尚未就绪"))); return nil }
+        guard let w = writer, !w.isCancelled else { cb(.failure(GuestError(kind: .notReady, message: "账号环境尚未就绪"))); return nil }
         let id = String(nextID); nextID += 1
-        guard let line = try? req.line(id: id) else { cb(.failure(GuestError(message: "encode"))); return nil }
+        guard let line = try? req.line(id: id) else { cb(.failure(GuestError(kind: .encodeFailed, message: "encode"))); return nil }
         // Last line of defense: never hand guestd a line it would drop (vsock 1024 NDJSON limit).
-        guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(message: "请求编码后过大，未发送"))); return nil }
+        guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(kind: .payloadTooLarge, message: "请求编码后过大，未发送"))); return nil }
         if case .desktop(let request) = req {
             desktopResponses[id] = request
             pending[id] = { [weak self] result in
@@ -408,11 +399,11 @@ final class GuestChannel {
         w.write(line, interaction: interaction, admit: admit) { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == gen else { return }
-                self.pending.removeValue(forKey: id)?(.failure(GuestError(message: "写入失败")))
+                self.pending.removeValue(forKey: id)?(.failure(GuestError(kind: .writeFailed, message: "写入失败")))
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.pending.removeValue(forKey: id)?(.failure(GuestError(message: "账号环境响应超时")))
+            self?.pending.removeValue(forKey: id)?(.failure(GuestError(kind: .timedOut, message: "账号环境响应超时")))
         }
         return id
     }
