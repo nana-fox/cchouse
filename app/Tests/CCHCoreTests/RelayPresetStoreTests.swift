@@ -1,4 +1,4 @@
-import CCHCore
+@testable import CCHCore
 import Darwin
 import Foundation
 import XCTest
@@ -269,6 +269,60 @@ final class RelayPresetStoreTests: XCTestCase {
 
         // Corrupt original bytes on disk and in-memory cache both stay intact.
         XCTAssertEqual(try Data(contentsOf: paths.relayPresetsFile), corruptBytes)
+        XCTAssertEqual(store.listSummaries().map(\.id), [original.id])
+    }
+
+    func testExclusiveRenameENOTSUPNeverFallsBackAndPreservesOriginalArchiveAndCache() throws {
+        let store = RelayPresetStore(paths: paths, kind: .file)
+        let original = try store.save(name: "已有预设", uri: "socks5://198.51.100.10:1080")
+        XCTAssertEqual(store.listSummaries().map(\.id), [original.id])
+
+        let existingArchive = paths.relayPresetsDir.appendingPathComponent("presets.json.corrupt")
+        let archiveBytes = Data("existing-archive-must-not-change".utf8)
+        try FileOps.writeAtomically(archiveBytes, to: existingArchive, mode: 0o600)
+
+        let corruptBytes = Data("{corrupt-on-enotsup-volume".utf8)
+        try FileOps.writeAtomically(corruptBytes, to: paths.relayPresetsFile, mode: 0o600)
+
+        // Verify PrivateDirectory.renameEntryExclusive directly propagates ENOTSUP without falling back.
+        let rootDir = try XCTUnwrap(try FileOps.PrivateDirectory.openTrustedRoot(root, create: false))
+        let secretsDir = try XCTUnwrap(try rootDir.openDirectory("secrets", mode: 0o700))
+        let presetsDir = try XCTUnwrap(try secretsDir.openDirectory("relay-presets", mode: 0o700))
+        XCTAssertThrowsError(
+            try presetsDir.renameEntryExclusive(from: "presets.json", to: "presets.json.corrupt-enotsup") { _, _, _ in
+                errno = ENOTSUP
+                return -1
+            }
+        ) { err in
+            guard let posix = err as? FileOps.POSIXError else {
+                return XCTFail("Expected FileOps.POSIXError, got \(err)")
+            }
+            XCTAssertEqual(posix.op, "renameatx_np")
+            XCTAssertEqual(posix.code, ENOTSUP)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: paths.relayPresetsDir.appendingPathComponent("presets.json.corrupt-enotsup").path
+        ))
+
+        // Verify RelayPresetStore aborts writes safely when renameEntryExclusive throws ENOTSUP.
+        store.renameCorruptEntry = { dir, oldName, newName in
+            try dir.renameEntryExclusive(from: oldName, to: newName) { _, _, _ in
+                errno = ENOTSUP
+                return -1
+            }
+        }
+        XCTAssertThrowsError(try store.save(name: "新预设", uri: "socks5://198.51.100.11:1080")) { err in
+            XCTAssertEqual(err as? RelayPresetStoreError, .corruptArchiveFailed)
+        }
+        XCTAssertThrowsError(try store.rename(id: original.id, to: "改名")) { err in
+            XCTAssertEqual(err as? RelayPresetStoreError, .corruptArchiveFailed)
+        }
+        XCTAssertThrowsError(try store.delete(id: original.id)) { err in
+            XCTAssertEqual(err as? RelayPresetStoreError, .corruptArchiveFailed)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: paths.relayPresetsFile), corruptBytes)
+        XCTAssertEqual(try Data(contentsOf: existingArchive), archiveBytes)
         XCTAssertEqual(store.listSummaries().map(\.id), [original.id])
     }
 

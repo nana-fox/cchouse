@@ -235,26 +235,23 @@ public enum FileOps {
         }
 
         /// Atomically renames `oldName` to `newName` without overwriting any existing entry
-        /// (including case-insensitive aliases on APFS). Throws `POSIXError(code: EEXIST)` if taken.
+        /// (including case-insensitive aliases on APFS). Never falls back to non-exclusive `renameat`;
+        /// throws `POSIXError(code: EEXIST)` if taken or `POSIXError(code: ENOTSUP)` if unsupported.
         public func renameEntryExclusive(from oldName: String, to newName: String) throws {
+            try renameEntryExclusive(from: oldName, to: newName) { dirFD, from, to in
+                renameatx_np(dirFD, from, dirFD, to, UInt32(RENAME_EXCL))
+            }
+        }
+
+        internal func renameEntryExclusive(
+            from oldName: String,
+            to newName: String,
+            renameSyscall: (Int32, String, String) -> Int32
+        ) throws {
             try Self.validateComponent(oldName)
             try Self.validateComponent(newName)
-            if renameatx_np(fd, oldName, fd, newName, UInt32(RENAME_EXCL)) != 0 {
-                let err = errno
-                if err == ENOTSUP {
-                    var st = stat()
-                    if fstatat(fd, newName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                        throw POSIXError(op: "renameatx_np", code: EEXIST)
-                    }
-                    guard errno == ENOENT else {
-                        throw POSIXError(op: "fstatat", code: errno)
-                    }
-                    guard renameat(fd, oldName, fd, newName) == 0 else {
-                        throw POSIXError(op: "renameat", code: errno)
-                    }
-                } else {
-                    throw POSIXError(op: "renameatx_np", code: err)
-                }
+            guard renameSyscall(fd, oldName, newName) == 0 else {
+                throw POSIXError(op: "renameatx_np", code: errno)
             }
             guard fsync(fd) == 0 else { throw POSIXError(op: "fsync", code: errno) }
         }

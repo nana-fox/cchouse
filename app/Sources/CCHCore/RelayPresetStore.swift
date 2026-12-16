@@ -142,6 +142,10 @@ public final class RelayPresetStore: @unchecked Sendable {
     private let lock = NSLock()
     private var presets: [RelayPreset] = []
     private var corruptionBackup: URL?
+    /// Test seam for exercising exclusive rename failures (e.g. `ENOTSUP`).
+    internal var renameCorruptEntry: (FileOps.PrivateDirectory, String, String) throws -> Void = { dir, oldName, newName in
+        try dir.renameEntryExclusive(from: oldName, to: newName)
+    }
 
     public convenience init(paths: CCHPaths, kind: SecretStoreKind = SecretStorePolicy.choose()) {
         self.init(root: paths.root, kind: kind)
@@ -513,7 +517,7 @@ public final class RelayPresetStore: @unchecked Sendable {
                 : "\(baseBackup)-\(stamp)-\(UUID().uuidString.prefix(6))"
             if collides(candidate) { continue }
             do {
-                try dir.renameEntryExclusive(from: Self.fileName, to: candidate)
+                try renameCorruptEntry(dir, Self.fileName, candidate)
                 corruptionBackup = directory.appendingPathComponent(candidate)
                 NSLog("cchouse: corrupt presets.json preserved as \(candidate); falling back to empty presets")
                 return
