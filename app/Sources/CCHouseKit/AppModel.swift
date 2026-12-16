@@ -113,11 +113,12 @@ final class AppModel: ObservableObject {
         didSet { if oldValue != selectedID { selectionChanged() } }
     }
     @Published var tab: Tab = .overview {
-        didSet { if oldValue != tab { desktopFocusRequest?.cancel() } }
+        didSet { if oldValue != tab { desktopCoordinator.cancelFocusRequest() } }
     }
     @Published var oauthPending: AccountID?
     /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
-    @Published private(set) var clipboardPaused: Set<AccountID> = []
+    /// Written by ClipboardOAuthCoordinator.
+    @Published var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
     /// Preserved across the first-run preparation page and the 0-account welcome page.
     @Published var onboardingSlide: OnboardingSpec.Slide = .isolation
@@ -126,8 +127,9 @@ final class AppModel: ObservableObject {
     @Published var toast: Toast?
     @Published var dialog: Dialog?
     @Published var desktopActions: [ObjectIdentifier: DesktopAppAction] = [:]
-    @Published private var desktopCapacity: [ObjectIdentifier: DesktopSpaceFailure] = [:]
-    @Published private var desktopReinstallAccounts: Set<AccountID> = []
+    /// Written by DesktopAppCoordinator; read through `capacityWarning(for:)` and the desktop row.
+    @Published var desktopCapacity: [ObjectIdentifier: DesktopSpaceFailure] = [:]
+    @Published var desktopReinstallAccounts: Set<AccountID> = []
     @Published var sheet: Sheet? {
         didSet {
             if oldValue == nil, sheet != nil {
@@ -227,12 +229,19 @@ final class AppModel: ObservableObject {
 
     let store: AccountStore
     let flaggedExits: FlaggedExitStore
-    @Published private(set) var flaggedExitRecords: [String: FlaggedExitRecord] = [:]
+    /// Written by NetworkPolicyCoordinator.
+    @Published var flaggedExitRecords: [String: FlaggedExitRecord] = [:]
     let relayPresets: RelayPresetStore
     @Published private(set) var relayPresetSummaries: [RelayPresetSummary] = []
     lazy var plugins = PluginManager(model: self)
     /// The 扩展 sheet's index, installs and removals; outlives the sheet so work continues in the background.
     lazy var extensionsCatalog = ExtensionsCatalog(model: self)
+    /// Window and menu services of the App host: AppDelegate wires them at launch; inert otherwise (tests).
+    var hostHooks = AppHostHooks()
+    private(set) lazy var desktopCoordinator = DesktopAppCoordinator(model: self)
+    private(set) lazy var pluginCoordinator = PluginCoordinator(model: self)
+    private(set) lazy var clipboardOAuthCoordinator = ClipboardOAuthCoordinator(model: self)
+    private(set) lazy var networkPolicyCoordinator = NetworkPolicyCoordinator(model: self)
     /// Exclusive per-data-root lock, held for the life of the process (released by the kernel on exit).
     private let instanceLock: InstanceLock
     private var control: ControlServer?
@@ -242,20 +251,8 @@ final class AppModel: ObservableObject {
     private var bag: [AccountID: Set<AnyCancellable>] = [:]
     private(set) var gatewayRestartRequired: Set<AccountID> = []
     private var desktopCatalogSink: AnyCancellable?
-    private var desktopFocusRequest: DesktopFocusRequest?
-    private var desktopLaunchNavigation: UUID?
     private var lastWorkspaceTabs = Tab.standard
     private var toastTimer: Timer?
-    private var clipboardTimer: Timer?
-    private final class ClipboardSession {
-        let vm: UUID?
-        var clipboard = ClipboardBridge()
-        var waiters: [Int: [() -> Void]] = [:]
-
-        init(vm: UUID?) { self.vm = vm }
-    }
-    private var clipboardSessions: [AccountID: ClipboardSession] = [:]
-    private var oauthTimer: Timer?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var timeZoneObserver: NSObjectProtocol?
@@ -370,8 +367,6 @@ final class AppModel: ObservableObject {
 
     deinit {
         toastTimer?.invalidate()
-        clipboardTimer?.invalidate()
-        oauthTimer?.invalidate()
         if let sleepObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
         }
@@ -501,7 +496,7 @@ final class AppModel: ObservableObject {
         plugins.startRemovalRecovery()
         let server = ControlServer(path: paths.controlSocket, model: self)
         do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
-        clipboardTimer = mainTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.clipboardTick() }
+        clipboardOAuthCoordinator.startClipboardTimer()
         // Gate fixed-node gateways before system sleep, then verify exit IPs and sync guest clocks on wake.
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification,
                                                                           object: nil, queue: .main) { [weak self] _ in
@@ -720,25 +715,8 @@ final class AppModel: ObservableObject {
         let accountOp = runtimes.compactMap(\.operation?.kind.relaunchActivityDescription).first
         let upgrading = runtimes.contains { $0.isUpgrading }
         let backupTransfer = activeBackupTransfers.values.first?.description
-        let desktopActivity: String? = {
-            if extensionsCatalog.applications.removing { return "移除桌面应用" }
-            if extensionsCatalog.applications.progress != nil { return "安装桌面应用" }
-            for action in desktopActions.values {
-                switch action.work {
-                case .installing?: return "安装桌面应用"
-                case .upgrading?: return "更新桌面应用"
-                case .opening?, .exiting?, nil: break
-                }
-            }
-            return nil
-        }()
-        let pluginActivity: String? = {
-            if !extensionsCatalog.installing.isEmpty { return "安装扩展" }
-            if !extensionsCatalog.updating.isEmpty { return "更新扩展" }
-            if !extensionsCatalog.removing.isEmpty { return "移除扩展" }
-            if runtimes.contains(where: { $0.pluginBeingEdited != nil }) { return "配置扩展" }
-            return nil
-        }()
+        let desktopActivity = desktopCoordinator.activityDescription
+        let pluginActivity = pluginCoordinator.activityDescription
         let runningCount = runtimes.filter { $0.vmState != .stopped }.count
         return AppUpdateActivitySnapshot(
             accountOperation: accountOp,
@@ -787,51 +765,23 @@ final class AppModel: ObservableObject {
     var selected: AccountRuntime? { runtimes.first { $0.id == selectedID } }
     func runtime(_ id: AccountID) -> AccountRuntime? { runtimes.first { $0.id == id } }
 
-    func flaggedExitRecord(for ip: String?) -> FlaggedExitRecord? {
-        guard let ip, let normalized = FlaggedExitStore.normalizeIP(ip) else { return nil }
-        return flaggedExitRecords[normalized]
-    }
+    // MARK: exit IP risk (NetworkPolicyCoordinator)
+
+    func flaggedExitRecord(for ip: String?) -> FlaggedExitRecord? { networkPolicyCoordinator.flaggedExitRecord(for: ip) }
 
     /// Other running online `fixed_node` environments sharing the exact same exit IP.
     func otherOnlineFixedRuntimesSharingExitIP(_ ip: String, excluding sourceID: AccountID) -> [AccountRuntime] {
-        guard let normalized = FlaggedExitStore.normalizeIP(ip) else { return [] }
-        return runtimes.filter { rt in
-            rt.id != sourceID
-                && rt.mode == .fixedNode
-                && rt.phase == .online
-                && rt.displayedProbe.flatMap { FlaggedExitStore.normalizeIP($0.ip) } == normalized
-        }
+        networkPolicyCoordinator.otherOnlineFixedRuntimesSharingExitIP(ip, excluding: sourceID)
     }
 
-    /// Flags `ip` as risky. If other running online environments share the same exit IP,
-    /// prompts the user to optionally pause their network together; otherwise flags immediately.
+    /// Flags `ip` as risky, first asking whether to pause other online environments on the same exit IP.
     func requestFlagExitIP(_ ip: String, reason: FlaggedExitReason, from source: AccountRuntime, note: String? = nil) {
-        guard !isQuitting, let normalized = FlaggedExitStore.normalizeIP(ip) else { return }
-        let affected = otherOnlineFixedRuntimesSharingExitIP(normalized, excluding: source.id)
-        if affected.isEmpty {
-            commitFlagExitIP(ip: normalized, reason: reason, note: note, sourceEnvName: source.config.displayName,
-                             affectedIDs: [], pauseAffected: false)
-        } else {
-            dialog = .flagExitIP(FlagExitIPPrompt(
-                ip: normalized,
-                reason: reason,
-                sourceEnvName: source.config.displayName,
-                affectedIDs: affected.map(\.id),
-                affectedNames: affected.map(\.config.displayName)
-            ))
-        }
+        networkPolicyCoordinator.requestFlagExitIP(ip, reason: reason, from: source, note: note)
     }
 
     @discardableResult
     func commitFlagExitIP(_ prompt: FlagExitIPPrompt, pauseAffected: Bool) -> Int {
-        commitFlagExitIP(
-            ip: prompt.ip,
-            reason: prompt.reason,
-            note: nil,
-            sourceEnvName: prompt.sourceEnvName,
-            affectedIDs: prompt.affectedIDs,
-            pauseAffected: pauseAffected
-        )
+        networkPolicyCoordinator.commitFlagExitIP(prompt, pauseAffected: pauseAffected)
     }
 
     @discardableResult
@@ -844,50 +794,11 @@ final class AppModel: ObservableObject {
         pauseAffected: Bool,
         at date: Date = Date()
     ) -> Int {
-        guard !isQuitting else { return 0 }
-        do {
-            try store.ensureLayout()
-            let record = try flaggedExits.flag(ip: ip, reason: reason, note: note, envName: sourceEnvName, at: date)
-            flaggedExitRecords[record.ip] = record
-            var pausedCount = 0
-            if pauseAffected {
-                for id in affectedIDs {
-                    guard let rt = runtime(id),
-                          rt.mode == .fixedNode,
-                          rt.phase == .online,
-                          rt.displayedProbe.flatMap({ FlaggedExitStore.normalizeIP($0.ip) }) == record.ip else {
-                        continue
-                    }
-                    if rt.pauseNetworkForFlaggedExit(ip: record.ip, reason: reason) {
-                        pausedCount += 1
-                    }
-                }
-            }
-            if pauseAffected, pausedCount > 0 {
-                showToast("已标记出口 IP 为「\(reason.shortLabel)」，并暂停 \(pausedCount) 个同出口环境的联网")
-            } else {
-                showToast("已标记出口 IP 为「\(reason.shortLabel)」")
-            }
-            return pausedCount
-        } catch {
-            dialog = .error("保存出口风险标记失败：\(AccountErrorPresentation.message(error))")
-            return 0
-        }
+        networkPolicyCoordinator.commitFlagExitIP(ip: ip, reason: reason, note: note, sourceEnvName: sourceEnvName,
+                                                  affectedIDs: affectedIDs, pauseAffected: pauseAffected, at: date)
     }
 
-    func unflagExitIP(_ ip: String) {
-        guard !isQuitting, let normalized = FlaggedExitStore.normalizeIP(ip) else { return }
-        do {
-            try store.ensureLayout()
-            let removed = try flaggedExits.unflag(ip: normalized)
-            flaggedExitRecords.removeValue(forKey: normalized)
-            if removed {
-                showToast("已清除出口 IP 风险标记")
-            }
-        } catch {
-            dialog = .error("清除出口风险标记失败：\(AccountErrorPresentation.message(error))")
-        }
-    }
+    func unflagExitIP(_ ip: String) { networkPolicyCoordinator.unflagExitIP(ip) }
 
     @discardableResult
     func saveRelayPreset(name: String, uri: String, at date: Date = Date()) throws -> RelayPresetSummary {
@@ -937,7 +848,7 @@ final class AppModel: ObservableObject {
         rt.preparationBlocksStart = { [weak self] in self?.baseBlocksAccountActions == true }
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
         rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() ?? true }
-        rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
+        rt.onGuestEvent = { [weak self] rt, e in self?.clipboardOAuthCoordinator.guestEvent(rt, e) }
         rt.terminal.onClipboardWrite = { [weak self, weak rt] changeCount in
             guard let self, let rt else { return }
             self.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
@@ -945,26 +856,7 @@ final class AppModel: ObservableObject {
         rt.onBindingRetryConfigChanged = { [weak self] in
             self?.showToast("环境设置已变化，请重新绑定网络，或将此环境关机后再启动。", duration: 6)
         }
-        rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
-            guard let self, let rt, self.selected === rt, self.visibleTabs.contains(.application),
-                  self.sheet == nil, self.dialog == nil, self.oauthPending != rt.id,
-                  rt.lifecycleRefusal == nil, rt.vmState != .stopping,
-                  self.tab == .browser || self.tab == .application else { return }
-            if stage == .browserOpened { self.desktopLaunchNavigation = nil }
-            self.programmaticFocus(rt)
-            self.setTab(stage == .browserOpened ? .browser : .application, byUser: false, focusGuest: false)
-        }
-        rt.desktopApps.onExitInvalidated = { [weak self, weak rt] stillUnverified in
-            guard let self, let rt else { return }
-            let key = ObjectIdentifier(rt)
-            guard let action = self.desktopActions[key], action.work == .exiting ||
-                    action.failure == .exit || action.failure == .stopUnverified else { return }
-            self.desktopActions[key] = stillUnverified ? .init(failure: .stopUnverified) : nil
-        }
-        rt.desktopApps.onFocus = { [weak self, weak rt] focus in
-            guard let self, let rt, self.selected === rt else { return }
-            self.followDesktopFocus(focus, in: rt)
-        }
+        desktopCoordinator.wire(rt)
         let updates = rt.objectWillChange.sink { [weak self, weak rt] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -992,12 +884,12 @@ final class AppModel: ObservableObject {
     }
 
     private func selectionChanged() {
-        desktopFocusRequest?.cancel()
-        desktopLaunchNavigation = nil
+        desktopCoordinator.cancelFocusRequest()
+        desktopCoordinator.clearLaunchNavigation()
         imeVisible = false
         if tab != .overview, selected?.lifecycleRefusal != nil { tab = .overview }
         reconcileWorkspaceTabs()
-        if let rt = selected { focusDesktopWorkspace(visibleTab, in: rt) }
+        if let rt = selected { desktopCoordinator.focusDesktopWorkspace(visibleTab, in: rt) }
         global.selectedAccount = selectedID
         #if DEBUG
         if !isUIPreviewMode { store.saveState(global) }
@@ -1272,8 +1164,8 @@ final class AppModel: ObservableObject {
         if !tabs.contains(tab) || (tab == .application && (selected?.isResetting == true || selected?.vmState == .stopping)) {
             tab = .overview
         }
-        if selected?.lifecycleRefusal != nil { desktopFocusRequest?.cancel() }
-        AppDelegate.shared?.updateWorkspaceMenu()
+        if selected?.lifecycleRefusal != nil { desktopCoordinator.cancelFocusRequest() }
+        hostHooks.updateWorkspaceMenu()
     }
 
     /// Browser/terminal on a stopped account boots it first (design: 正在启动 …).
@@ -1282,7 +1174,7 @@ final class AppModel: ObservableObject {
         guard !isQuitting, visibleTabs.contains(t) else { return }
         if t == .application, !canSelectWorkspaceTab(t) { return }
         if t != .overview, let rt = selected, !lifecycleAllowed(rt) { return }
-        if byUser { desktopLaunchNavigation = nil }
+        if byUser { desktopCoordinator.clearLaunchNavigation() }
         tab = t
         imeVisible = false
         guard let rt = selected else { return }
@@ -1306,39 +1198,7 @@ final class AppModel: ObservableObject {
                 v.window?.makeFirstResponder(v)
             }
         }
-        if focusGuest { focusDesktopWorkspace(t, in: rt) }
-    }
-
-    private func focusDesktopWorkspace(_ target: Tab, in rt: AccountRuntime) {
-        desktopFocusRequest?.cancel()
-        guard (target == .browser || target == .application), rt.vmState == .running,
-              rt.desktopAppProjection.guest != nil else { return }
-        let request = DesktopFocusRequest()
-        desktopFocusRequest = request
-        Task { [weak self, weak rt] in
-            defer {
-                request.cancel()
-                if self?.desktopFocusRequest === request { self?.desktopFocusRequest = nil }
-            }
-            guard let self, let rt, request.isCurrent, selected === rt, visibleTab == target else { return }
-            let current: @Sendable () -> Bool = { request.isCurrent }
-            if target == .browser { try? await rt.desktopApps.activateBrowser(while: current) }
-            else { try? await rt.desktopApps.focusApp(while: current) }
-        }
-    }
-
-    private func followDesktopFocus(_ focus: DesktopGuest.Focus, in rt: AccountRuntime) {
-        guard desktopFocusRequest == nil, visibleTabs.contains(.application), sheet == nil, oauthPending != rt.id,
-              rt.lifecycleRefusal == nil, tab == .application || tab == .browser else { return }
-        let target: Tab
-        switch focus {
-        case .browser: target = .browser
-        case .app: target = .application
-        case .none: return
-        }
-        guard target != tab else { return }
-        programmaticFocus(rt)
-        setTab(target, byUser: false, focusGuest: false)
+        if focusGuest { desktopCoordinator.focusDesktopWorkspace(t, in: rt) }
     }
 
     /// 视图 ⌘1–⌘3: needs a selected account and no open sheet; 浏览器 / 终端 also need an account that admits work.
@@ -1359,446 +1219,43 @@ final class AppModel: ObservableObject {
         return false
     }
 
-    // MARK: desktop apps
+    // MARK: desktop apps (DesktopAppCoordinator)
+
+    typealias DesktopFirstInstallTarget = DesktopAppCoordinator.DesktopFirstInstallTarget
 
     func desktopPresentation(for rt: AccountRuntime) -> AccountDesktopApps.Presentation {
-        #if DEBUG
-        if let fixture = desktopPreview, fixture.account == rt.id { return fixture.presentation }
-        #endif
-        return rt.desktopApps.presentation
+        desktopCoordinator.desktopPresentation(for: rt)
     }
 
     var desktopHostVersion: () -> String = { ExtensionsCatalog.appVersion }
 
-    private func desktopSelection(forDiskID diskID: String?) -> DesktopArtifactStore.Selection? {
-        let catalog = store.desktopCatalog
-        guard let index = catalog.index, Date() < index.expires, let disk = diskID,
-              let selection = try? catalog.artifacts.selection(index: index, baseDiskID: disk, hostVersion: desktopHostVersion()),
-              catalog.revocations?.contains(where: { $0.matches(id: selection.app.id, version: selection.app.version) }) == false
-        else { return nil }
-        return selection
-    }
-
-    private func desktopSelection(for rt: AccountRuntime) -> DesktopArtifactStore.Selection? {
-        desktopSelection(forDiskID: rt.config.desktopDiskID)
-    }
-
     /// Whether the overview「扩展」card should display the desktop app row for `rt`.
-    /// Host-only cache without any account-level record or active operation stays hidden on overview,
-    /// while `desktopRow(for:)` keeps projecting the full row for first-install flows from「扩展管理…」.
-    func desktopRowVisible(for rt: AccountRuntime) -> Bool {
-        let presentation = desktopPresentation(for: rt)
-        let entry = rt.desktopAppProjection.guest?.entry
-        let diskMismatch = presentation.diskMismatch
-        let recordUnreadable = presentation.recordUnreadable || (!diskMismatch && entry?.install == .unknown)
-        let key = ObjectIdentifier(rt)
-        return presentation.installed != nil
-            || presentation.knownActiveVersion != nil
-            || presentation.pending != nil
-            || diskMismatch
-            || recordUnreadable
-            || desktopActions[key] != nil
-            || desktopCapacity[key] != nil
-            || desktopReinstallAccounts.contains(rt.id)
-    }
+    func desktopRowVisible(for rt: AccountRuntime) -> Bool { desktopCoordinator.desktopRowVisible(for: rt) }
 
     func desktopRow(for rt: AccountRuntime) -> (name: String, spec: DesktopAppRowSpec)? {
-        #if DEBUG
-        if let fixture = desktopPreview, fixture.account == rt.id { return (DesktopAppUX.name, fixture.row) }
-        #endif
-        let catalog = store.desktopCatalog
-        let cached = catalog.library?.entries.first
-        let listed = catalog.index?.apps.first
-        let presentation = desktopPresentation(for: rt)
-        let projection = rt.desktopAppProjection
-        let installed = presentation.installed
-        let guest = projection.guest
-        let entry = guest?.entry
-        let diskMismatch = presentation.diskMismatch
-        let recordUnreadable = presentation.recordUnreadable || (!diskMismatch && entry?.install == .unknown)
-        guard cached != nil || installed != nil || presentation.knownActiveVersion != nil ||
-              presentation.pending != nil || diskMismatch || recordUnreadable
-        else { return nil }
-        let selection = desktopSelection(for: rt)
-        let active = presentation.knownActiveVersion != nil
-        let accountKey = ObjectIdentifier(rt)
-        let action = desktopActions[accountKey]
-        let version = installed?.version ?? presentation.knownActiveVersion
-        let update = version.flatMap(DebianVersion.init).flatMap { version in
-            selection.flatMap { DebianVersion($0.app.version) }.map { version < $0 }
-        } ?? false
-        let pending = presentation.pending
-        var facts = DesktopAppRowSpec.Facts()
-        facts.reconnect = rt.desktopApps.handshakeFailed && rt.allowsDesktopControl &&
-            rt.guest.isConnected && !presentation.legacy && !diskMismatch && rt.operation == nil
-        facts.installed = installed != nil
-        facts.knownActive = active
-        facts.hasWindow = entry?.hasWindow == true
-        facts.canExit = presentation.canExit
-        facts.removing = cached?.state == .removing || pending == .uninstall
-        facts.work = action?.work
-        facts.progressText = action?.progressText
-        facts.failure = action?.failure
-        if facts.work == nil, facts.failure == nil, let space = desktopCapacity[accountKey] {
-            facts.failure = .space(space.rowFailure)
-        }
-        if entry?.run == .stopping { facts.work = .exiting }
-        if facts.work == nil, entry?.run == .starting { facts.work = .opening }
-        if active, facts.failure == nil, entry?.code == .stopUnverified { facts.failure = .stopUnverified }
-        if facts.failure == nil, entry?.run == .failed { facts.failure = active ? .exit : .open }
-        if pending == .install || pending == .upgrade {
-            let upgrading = pending == .upgrade
-            if projection.job?.state == .failed || projection.job?.state == .unknown || entry?.install == .incomplete {
-                if facts.failure == nil { facts.failure = upgrading ? .upgrade : .install }
-            } else if presentation.hasControl {
-                facts.work = upgrading ? .upgrading : .installing
-            }
-        }
-        facts.libraryUnreadable = catalog.library == nil || catalog.revocations == nil
-        facts.diskMismatch = diskMismatch
-        facts.recordUnreadable = recordUnreadable
-        facts.revoked = version.map { version in
-            catalog.lastVerifiedRevocations.contains { $0.matches(id: DesktopGuest.appID, version: version) }
-        } ?? false
-        if rt.operation?.kind == .exportBackup { facts.operation = "正在导出备份" }
-        else if rt.operation?.kind != .desktopApps { facts.operation = rt.lifecycleRefusal }
-        if rt.vmState == .stopping { facts.operation = "正在关机…" }
-        else if rt.vmState == .stopped, facts.operation == nil, !NodeWizard.needsBinding(rt),
-                let refusal = rt.powerControl.startRefusal {
-            facts.operation = refusal
-        }
-        let upgradeManifest = rt.upgradeManifest()
-        let canAutoUpgrade = rt.canAutoUpgradeSystem
-        let targetUpgradeSelection = canAutoUpgrade ? desktopSelection(forDiskID: upgradeManifest?.diskID) : nil
-        let oneClickUpgradeInstall = installed == nil && !active && canAutoUpgrade && targetUpgradeSelection != nil
-        let baseBackgroundStatus: String? = {
-            guard let manifest = baseSetup.manifest,
-                  baseInfo?.diskID != manifest.diskID,
-                  rt.config.desktopDiskID != manifest.diskID,
-                  RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: manifest) else { return nil }
-            switch baseSetup.backgroundPhase {
-            case .downloading, .waitingForIdle, .provisioning, .retryScheduled:
-                return DesktopAppUX.baseUpdating
-            case .idle:
-                return baseSetup.downloadPaused ? nil : DesktopAppUX.baseUpdating
-            case .pausedInsufficientDiskSpace(let required, let available):
-                return DesktopAppUX.baseUpdateInsufficientSpace(required: required, available: available)
-            case .failed:
-                return DesktopAppUX.baseUpdateFailed
-            }
-        }()
-        let legacyStatus: String = {
-            if canAutoUpgrade {
-                return rt.vmState == .running ? DesktopAppUX.autoUpgradeRunning : DesktopAppUX.autoUpgradeStopped
-            }
-            switch rt.systemUpgradeSkip {
-            case .modified:
-                return DesktopAppUX.upgradeSkippedModified
-            case .failed:
-                return DesktopAppUX.upgradeSkippedFailed
-            case nil:
-                break
-            }
-            if let baseBackgroundStatus {
-                return baseBackgroundStatus
-            }
-            return DesktopAppUX.legacy
-        }()
-        let unalignedLegacyDisk: Bool = {
-            guard installed == nil, selection == nil, !active,
-                  catalog.indexReadError != .expired,
-                  let index = catalog.index, Date() < index.expires,
-                  let app = index.apps.first, app.supports(hostVersion: desktopHostVersion()) else {
-                return false
-            }
-            if let currentDisk = rt.config.desktopDiskID,
-               app.variants.contains(where: { $0.baseDiskID == currentDisk }) {
-                return false
-            }
-            if let target = upgradeManifest?.diskID,
-               canAutoUpgrade || rt.systemUpgradeSkip != nil,
-               app.variants.contains(where: { $0.baseDiskID == target }),
-               rt.config.desktopDiskID != target {
-                return true
-            }
-            if baseBackgroundStatus != nil, let target = baseSetup.manifest?.diskID,
-               app.variants.contains(where: { $0.baseDiskID == target }),
-               rt.config.desktopDiskID != target {
-                return true
-            }
-            if let disk = baseInfo?.diskID,
-               app.variants.contains(where: { $0.baseDiskID == disk }),
-               rt.config.desktopDiskID != disk {
-                return true
-            }
-            return false
-        }()
-        let isLegacyEnvironment = guest?.session == .legacy || presentation.legacy ||
-            (rt.vmState == .running && unalignedLegacyDisk)
-        let vmNeedsMemoryUpgrade = rt.vmState == .running &&
-            (projection.admission == .memoryRequired || rt.needsRestartForDesktopResources)
-        let needsRestartForMode = rt.vmState == .running && rt.bootedMode == .offline && rt.mode != .offline
-        let oneClickRestartableFirstInstall = installed == nil && !active && !isLegacyEnvironment && selection != nil &&
-            (vmNeedsMemoryUpgrade || projection.admission == .restartRequired || needsRestartForMode)
-        facts.restartRequired = projection.admission == .restartRequired &&
-            !oneClickUpgradeInstall && !oneClickRestartableFirstInstall && !(installed == nil && isLegacyEnvironment)
-        if vmNeedsMemoryUpgrade, installed != nil {
-            facts.restartRequired = true
-        }
-        if needsRestartForMode, !oneClickUpgradeInstall, !oneClickRestartableFirstInstall {
-            facts.restartRequired = true
-        }
-        if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
-        else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
-        else if rt.vmState == .running, !rt.desktopNetworkReady, !needsRestartForMode { facts.network = "正在连接…" }
-        facts.upgradeModifiedPaths = rt.upgradeModifiedPaths
-        if !oneClickUpgradeInstall {
-            if isLegacyEnvironment { facts.environment = legacyStatus }
-            else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
-            else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
-                facts.environment = "应用暂不可用"
-            } else if guest?.resource == .insufficientMemory, !vmNeedsMemoryUpgrade { facts.memoryRequired = true }
-        }
-        if rt.isUpgrading, action?.work == nil {
-            facts.waiting = "正在更新系统组件…"
-        } else if !oneClickUpgradeInstall, !oneClickRestartableFirstInstall {
-            if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
-            else if (rt.vmState == .starting || (rt.vmState == .running && projection.admission == .unavailable)),
-                    action?.work == nil { facts.waiting = "正在准备…" }
-        } else if rt.vmState == .starting, action?.work == nil {
-            facts.waiting = "正在准备…"
-        }
-        if selection == nil, !active, !oneClickUpgradeInstall {
-            if catalog.refreshing, installed == nil {
-                facts.recheckingCatalog = true
-            } else if catalog.indexReadError == .expired || catalog.index.map({ Date() >= $0.expires }) == true {
-                facts.authorization = "应用列表已过期"
-            } else if catalog.index == nil { facts.authorization = "暂时无法验证应用列表" }
-            else if catalog.index?.apps.isEmpty == true { facts.authorization = "已下架" }
-            else if installed == nil, let app = catalog.index?.apps.first {
-                if !app.supports(hostVersion: desktopHostVersion()) {
-                    facts.authorization = ExtensionsSheetSpec.updateRequired
-                } else if unalignedLegacyDisk {
-                    facts.authorization = legacyStatus
-                } else {
-                    facts.authorization = DesktopAppUX.unsupported
-                }
-            }
-        }
-        facts.upgradeInstall = oneClickUpgradeInstall
-        facts.update = update
-        facts.stopped = rt.vmState == .stopped
-        facts.reinstall = desktopReinstallAccounts.contains(rt.id)
-        return (cached?.name ?? listed?.name ?? DesktopAppUX.name, .derive(facts))
+        desktopCoordinator.desktopRow(for: rt)
     }
 
-    func recheckDesktopCatalog(for rt: AccountRuntime) {
-        guard !isQuitting else { return }
-        var targets = Set(extensionsCatalog.applications.accountDiskIDs)
-        if let disk = rt.config.desktopDiskID { targets.insert(disk) }
-        if let upgradeDisk = rt.upgradeManifest()?.diskID { targets.insert(upgradeDisk) }
-        _ = extensionsCatalog.applications.scheduleBackgroundRefresh(forDiskIDs: targets, force: true)
-    }
+    func recheckDesktopCatalog(for rt: AccountRuntime) { desktopCoordinator.recheckDesktopCatalog(for: rt) }
 
-    func retryAccountUpgrade(for rt: AccountRuntime) {
-        guard !isQuitting, runtime(rt.id) === rt else { return }
-        if selected === rt, sheet == nil, dialog == nil,
-           rt.isUpgradeEligibleIgnoringSkip,
-           desktopPresentation(for: rt).installed == nil,
-           !NodeWizard.needsBinding(rt), rt.mode != .offline, rt.lifecycleRefusal == nil,
-           rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
-           let selection = desktopSelection(forDiskID: rt.upgradeManifest()?.diskID) {
-            let name = desktopRow(for: rt)?.name ?? DesktopAppUX.name
-            let needsRestartForMemory = rt.needsRestartForDesktopResources
-            let needsRestartForOther = rt.vmState == .running &&
-                (rt.desktopAppProjection.admission == .restartRequired || (rt.bootedMode == .offline && rt.mode != .offline))
-            dialog = .desktopOpen(.init(runtime: rt, name: name, selection: selection,
-                                        kind: .firstInstall, currentVersion: nil, allowCurrent: false,
-                                        needsRestartForMemory: needsRestartForMemory,
-                                        needsSystemUpgrade: true,
-                                        needsRestartForOther: needsRestartForOther,
-                                        clearsUpgradeSkip: true,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
-            return
-        }
-        rt.clearUpgradeSkipForRetry()
-        if rt.vmState == .running {
-            restart(rt)
-        } else if rt.vmState == .stopped {
-            powerToggle(rt)
-        }
-    }
+    func retryAccountUpgrade(for rt: AccountRuntime) { desktopCoordinator.retryAccountUpgrade(for: rt) }
 
-    func revealUpgradeLog(for rt: AccountRuntime) {
-        let logFile = rt.paths.logsDir(rt.id).appendingPathComponent("upgrade.log")
-        if FileManager.default.fileExists(atPath: logFile.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([logFile])
-        } else if FileManager.default.fileExists(atPath: rt.paths.logsDir(rt.id).path) {
-            NSWorkspace.shared.open(rt.paths.logsDir(rt.id))
-        } else {
-            exportDiagnostics()
-        }
-    }
-
-    struct DesktopFirstInstallTarget {
-        let name: String
-        let selection: DesktopArtifactStore.Selection
-        let needsSystemUpgrade: Bool
-    }
+    func revealUpgradeLog(for rt: AccountRuntime) { desktopCoordinator.revealUpgradeLog(for: rt) }
 
     /// Read-only precondition check shared by `requestDesktopOpen` and `DesktopExtensionsCatalog.handoffFirstInstall`.
-    /// Does not check `sheet == nil` so the extensions sheet can validate before closing itself.
     func desktopFirstInstallTarget(for rt: AccountRuntime) -> DesktopFirstInstallTarget? {
-        guard selected === rt, dialog == nil, !isQuitting,
-              let row = desktopRow(for: rt), row.spec.open == .firstInstall else { return nil }
-        if rt.vmState != .running {
-            guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return nil }
-        }
-        let needsSystemUpgrade = rt.canAutoUpgradeSystem && desktopSelection(for: rt) == nil
-        let selection = needsSystemUpgrade
-            ? desktopSelection(forDiskID: rt.upgradeManifest()?.diskID)
-            : desktopSelection(for: rt)
-        guard let selection else { return nil }
-        return DesktopFirstInstallTarget(name: row.name, selection: selection, needsSystemUpgrade: needsSystemUpgrade)
+        desktopCoordinator.desktopFirstInstallTarget(for: rt)
     }
 
-    func requestDesktopOpen(_ rt: AccountRuntime) {
-        guard selected === rt, sheet == nil, dialog == nil, !isQuitting,
-              let row = desktopRow(for: rt) else { return }
-        if rt.vmState != .running {
-            guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return }
-        }
-        switch row.spec.open {
-        case .disabled, .progress: break
-        case .reconnect:
-            let key = ObjectIdentifier(rt)
-            if desktopActions[key]?.work == .opening { desktopActions[key] = nil }
-            rt.desktopApps.retryHandshake()
-        case .current: openDesktop(rt, replacing: nil)
-        case .firstInstall:
-            guard let target = desktopFirstInstallTarget(for: rt) else { return }
-            let version = desktopPresentation(for: rt).installed?.version
-            let allowCurrent = version.map { version in
-                store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
-            } ?? false
-            let needsRestartForMemory = rt.needsRestartForDesktopResources
-            let needsRestartForOther = rt.vmState == .running &&
-                (rt.desktopAppProjection.admission == .restartRequired || (rt.bootedMode == .offline && rt.mode != .offline))
-            dialog = .desktopOpen(.init(runtime: rt, name: target.name, selection: target.selection,
-                                        kind: .firstInstall, currentVersion: version, allowCurrent: allowCurrent,
-                                        needsRestartForMemory: needsRestartForMemory,
-                                        needsSystemUpgrade: target.needsSystemUpgrade,
-                                        needsRestartForOther: needsRestartForOther,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
-        case .chooseUpdate:
-            guard let selection = desktopSelection(for: rt) else { return }
-            let version = desktopPresentation(for: rt).installed?.version
-            let allowCurrent = version.map { version in
-                store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
-            } ?? false
-            dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
-                                        kind: .chooseUpdate, currentVersion: version, allowCurrent: allowCurrent,
-                                        needsRestartForMemory: false,
-                                        needsSystemUpgrade: false,
-                                        needsRestartForOther: false,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
-        }
-    }
+    func requestDesktopOpen(_ rt: AccountRuntime) { desktopCoordinator.requestDesktopOpen(rt) }
 
     func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
-        let rt = prompt.runtime
-        let row = desktopRow(for: rt)
-        let rowMatches = prompt.clearsUpgradeSkip ? row?.spec.remedy == .retryUpgrade : row?.spec.open == prompt.kind
-        guard selected === rt, sheet == nil, !isQuitting,
-              rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
-              desktopPresentation(for: rt).installed?.version == prompt.currentVersion,
-              rowMatches else { return }
-        if install {
-            if prompt.needsSystemUpgrade {
-                let upgradeEligible = prompt.clearsUpgradeSkip ? rt.isUpgradeEligibleIgnoringSkip : rt.canAutoUpgradeSystem
-                guard upgradeEligible,
-                      desktopSelection(forDiskID: rt.upgradeManifest()?.diskID) == prompt.selection else {
-                    showToast("应用列表已更新")
-                    return
-                }
-            } else {
-                guard desktopSelection(for: rt) == prompt.selection else { showToast("应用列表已更新"); return }
-            }
-            if prompt.needsRestart {
-                guard rt.vmState == .running, rt.readyVM == prompt.sourceVM else {
-                    showToast("环境状态已变化，请重试")
-                    return
-                }
-            }
-            if prompt.clearsUpgradeSkip {
-                rt.clearUpgradeSkipForRetry()
-            }
-            openDesktop(rt, replacing: prompt.selection, restartForDesktop: prompt.needsRestart,
-                        expectSystemUpgrade: prompt.needsSystemUpgrade)
-        } else {
-            guard let version = desktopPresentation(for: rt).installed?.version,
-                  store.desktopCatalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: version) }) == false
-            else { return }
-            openDesktop(rt, replacing: nil)
-        }
+        desktopCoordinator.acceptDesktopOpen(prompt, install: install)
     }
 
     func waitForDesktopOpen(_ rt: AccountRuntime, vm: UUID, action: UUID, until deadline: ContinuousClock.Instant,
                             sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void) async throws {
-        let key = ObjectIdentifier(rt)
-        func ready() throws -> Bool {
-            try Task.checkCancellation()
-            guard runtime(rt.id) === rt, rt.readyVM == vm, rt.allowsDesktopControl,
-                  desktopActions[key]?.id == action, !rt.desktopApps.handshakeFailed,
-                  rt.lifecycleRefusal == nil, ContinuousClock.now < deadline
-            else { throw DesktopGuest.Code.notAllowed }
-            let projection = rt.desktopAppProjection
-            switch projection.admission {
-            case .available, .revoked, .memoryRequired, .restartRequired: return true
-            default: return rt.desktopApps.legacy || projection.guest?.session == .keyringUnavailable
-            }
-        }
-
-        // No suspension between the first check and subscription on MainActor. Only
-        // re-read state in the consumer, after @Published setters have committed.
-        if try ready() { return }
-        let (signals, listener) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        var invalidated = false
-        func invalidate() {
-            // finish() alone cannot withdraw a wake already delivered to the consumer.
-            invalidated = true
-            listener.finish()
-        }
-        let subscriptions = [
-            rt.$desktopAppProjection.removeDuplicates {
-                $0.admission == $1.admission && $0.guest?.session == $1.guest?.session
-            }.dropFirst().sink { _ in listener.yield() },
-            // confirmGuestPing also sets guestBuild when only capabilities change.
-            rt.$guestBuild.dropFirst().sink { _ in listener.yield() },
-            rt.$vmState.sink { if $0 != .running { invalidate() } },
-            rt.$operation.sink { if $0 != nil { invalidate() } },
-            $desktopActions.sink { if $0[key]?.id != action { invalidate() } },
-            $runtimes.sink { if !$0.contains(where: { $0 === rt }) { invalidate() } },
-            // Handshake failure sends a manual notification from didSet.
-            rt.objectWillChange.sink { _ in
-                if rt.desktopApps.handshakeFailed || !rt.allowsDesktopControl { invalidate() }
-            }
-        ]
-        let timer = Task {
-            await sleepUntil(deadline)
-            invalidate()
-        }
-        defer {
-            timer.cancel()
-            subscriptions.forEach { $0.cancel() }
-            listener.finish()
-        }
-        for await _ in signals {
-            if invalidated { break }
-            if try ready() { return }
-        }
-        try Task.checkCancellation()
-        throw DesktopGuest.Code.notAllowed
+        try await desktopCoordinator.waitForDesktopOpen(rt, vm: vm, action: action, until: deadline, sleepUntil: sleepUntil)
     }
 
     func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?,
@@ -1807,249 +1264,25 @@ final class AppModel: ObservableObject {
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
-        guard runtime(rt.id) === rt, rt.lifecycleRefusal == nil,
-              rt.vmState == .running || rt.vmState == .stopped else { return }
-        let key = ObjectIdentifier(rt)
-        guard desktopActions[key]?.work == nil else { return }
-        let wasInstalled = desktopPresentation(for: rt).installed != nil
-        let willInstall = selection != nil || expectSystemUpgrade
-        let navigation = UUID()
-        desktopLaunchNavigation = navigation
-        let initialWork: DesktopAppRowSpec.Work = willInstall ? (wasInstalled ? .upgrading : .installing) : .opening
-        let initialProgress: String? = if expectSystemUpgrade { "正在更新系统组件…" }
-            else if restartForDesktop { "正在重启环境…" }
-            else if willInstall && rt.vmState == .stopped { "正在启动环境…" }
-            else { nil }
-        let needsStartOrRestart = restartForDesktop || rt.vmState == .stopped
-        let action = DesktopAppAction(work: initialWork, progressText: initialProgress, awaitingRestart: needsStartOrRestart)
-        desktopActions[key] = action
-        Task { [weak self, weak rt] in
-            guard let self, let rt, runtime(rt.id) === rt, desktopActions[key]?.id == action.id else { return }
-            var packageFailure: DesktopAppRowSpec.Failure? = willInstall ? (wasInstalled ? .upgrade : .install) : nil
-            do {
-                if restartForDesktop {
-                    guard rt.vmState == .running, let originalVM = rt.readyVM else {
-                        throw DesktopGuest.Code.notAllowed
-                    }
-                    let originalDisk = try? DesktopDiskIdentity(disk: rt.paths.disk(rt.id))
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        let label = expectSystemUpgrade ? "正在更新系统组件…" : "正在重启 \(rt.config.displayName)…"
-                        var resumed = false
-                        func finish(_ result: Result<Void, Error>) {
-                            guard !resumed else { return }
-                            resumed = true
-                            continuation.resume(with: result)
-                        }
-                        let accepted = rt.runStoppedOperation(.restart, onFailure: { error in
-                            finish(.failure(error))
-                        }) { [weak self, weak rt] _ in
-                            guard let self, let rt else { finish(.failure(CancellationError())); return }
-                            guard !self.isQuitting, self.runtime(rt.id) === rt,
-                                  self.desktopActions[key]?.id == action.id else {
-                                finish(.failure(CancellationError()))
-                                return
-                            }
-                            if let originalDisk, (try? DesktopDiskIdentity(disk: rt.paths.disk(rt.id))) != originalDisk {
-                                finish(.failure(DesktopAppError.corruptState))
-                                return
-                            }
-                            rt.start(bootText: label, bootPurpose: .desktopApp) { result in
-                                finish(result)
-                            }
-                        }
-                        if !accepted {
-                            finish(.failure(DesktopAppError.busy))
-                        } else if rt.operation?.kind == .restart, rt.vmState == .stopping {
-                            rt.bootText = label
-                        }
-                    }
-                    if desktopActions[key]?.id == action.id {
-                        desktopActions[key]?.awaitingRestart = false
-                    }
-                    guard !Task.isCancelled, !isQuitting, runtime(rt.id) === rt,
-                          desktopActions[key]?.id == action.id,
-                          let restartedVM = rt.readyVM, restartedVM != originalVM
-                    else { throw DesktopGuest.Code.notAllowed }
-                } else if rt.vmState == .stopped {
-                    let bootLabel = expectSystemUpgrade ? "正在更新系统组件…" : nil
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        rt.start(bootText: bootLabel, bootPurpose: .desktopApp) { continuation.resume(with: $0) }
-                    }
-                    if desktopActions[key]?.id == action.id {
-                        desktopActions[key]?.awaitingRestart = false
-                    }
-                }
-                if expectSystemUpgrade {
-                    if rt.systemUpgradeSkip != nil {
-                        if desktopActions[key]?.id == action.id { desktopActions[key] = nil }
-                        return
-                    }
-                    if let target = rt.upgradeManifest()?.diskID, rt.config.needsSystemUpgrade(to: target) {
-                        throw DesktopAppError.unavailable
-                    }
-                }
-                guard let vm = rt.readyVM else { throw DesktopGuest.Code.notAllowed }
-                if willInstall, desktopActions[key]?.id == action.id {
-                    desktopActions[key]?.progressText = "正在准备安装环境…"
-                }
-                let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-                try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: deadline, sleepUntil: sleepUntil)
-                guard !Task.isCancelled, runtime(rt.id) === rt, rt.readyVM == vm,
-                      desktopActions[key]?.id == action.id, rt.desktopApps.hasControl,
-                      !rt.desktopApps.handshakeFailed, rt.lifecycleRefusal == nil,
-                      ContinuousClock.now < deadline
-                else { throw DesktopGuest.Code.notAllowed }
-                if willInstall {
-                    desktopActions[key]?.work = wasInstalled ? .upgrading : .installing
-                    desktopActions[key]?.progressText = "正在检查版本…"
-                    await store.desktopCatalog.refreshBeforeOpen(forDiskID: rt.config.desktopDiskID)
-                    guard !Task.isCancelled, desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                    let resolvedSelection = desktopSelection(for: rt)
-                    guard let installSelection = resolvedSelection else {
-                        if store.desktopCatalog.indexReadError == .expired ||
-                            store.desktopCatalog.index.map({ Date() >= $0.expires }) == true {
-                            throw DesktopAppError.expired
-                        }
-                        throw DesktopAppError.unavailable
-                    }
-                    if !expectSystemUpgrade, let expected = selection, wasInstalled, installSelection != expected {
-                        throw DesktopAppError.authorizationChanged
-                    }
-                    desktopActions[key]?.progressText = "正在下载…"
-                    try await rt.desktopApps.install(installSelection, onProgress: { [weak self] progress in
-                        guard let self, let current = self.desktopActions[key],
-                              current.id == action.id,
-                              current.work == .installing || current.work == .upgrading else { return }
-                        self.desktopActions[key]?.progressText = DesktopAppUX.downloadProgressText(progress)
-                    }, onInstalling: { [weak self] in
-                        guard let self, self.desktopActions[key]?.id == action.id else { return }
-                        self.desktopActions[key]?.progressText = nil
-                    })
-                    guard desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                    packageFailure = nil
-                    desktopCapacity[key] = nil
-                    desktopReinstallAccounts.remove(rt.id)
-                    desktopActions[key]?.work = .opening
-                    desktopActions[key]?.progressText = nil
-                }
-                if rt.desktopAppProjection.installed?.hasWindow == true {
-                    do { try await rt.desktopApps.activateApp() }
-                    catch DesktopGuest.Code.noWindow {
-                        guard desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                        try await rt.desktopApps.open()
-                    }
-                } else { try await rt.desktopApps.open() }
-                guard desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                desktopActions[key] = nil
-                if selected === rt, desktopLaunchNavigation == navigation, oauthPending != rt.id,
-                   visibleTabs.contains(.application) {
-                    programmaticFocus(rt)
-                    setTab(.application, byUser: false, focusGuest: false)
-                }
-            } catch {
-                guard desktopActions[key]?.id == action.id else { return }
-                desktopActions[key]?.awaitingRestart = false
-                if expectSystemUpgrade, rt.systemUpgradeSkip != nil {
-                    desktopActions[key] = nil
-                    return
-                }
-                if error is CancellationError {
-                    desktopActions[key] = nil
-                    return
-                }
-                if let resourceError = error as? VMResourceError {
-                    desktopActions[key] = nil
-                    dialog = .error("启动失败：\(resourceError)")
-                    return
-                }
-                if rt.desktopApps.handshakeFailed {
-                    desktopActions[key] = nil
-                    return
-                }
-                if let space = error as? DesktopSpaceFailure {
-                    desktopCapacity[key] = space
-                    desktopActions[key] = nil
-                    return
-                }
-                if error as? DesktopAppError == .insufficientSpace {
-                    desktopCapacity[key] = .checkFailed(target: .host(.accountDisk, requiredBytes: DesktopSpaceBudget.minimumBytes))
-                    desktopActions[key] = nil
-                    return
-                }
-                desktopActions[key] = .init(failure: packageFailure ?? .open)
-            }
-        }
+        desktopCoordinator.openDesktop(rt, replacing: selection, restartForDesktop: restartForDesktop,
+                                       expectSystemUpgrade: expectSystemUpgrade, sleepUntil: sleepUntil)
     }
 
-    func exitDesktop(_ rt: AccountRuntime) {
-        guard selected === rt, desktopRow(for: rt)?.spec.exit == .available,
-              let target = rt.desktopApps.exitTarget else { return }
-        let key = ObjectIdentifier(rt)
-        let action = DesktopAppAction(work: .exiting)
-        desktopActions[key] = action
-        Task { [weak self, weak rt] in
-            guard let self, let rt, desktopActions[key]?.id == action.id else { return }
-            do {
-                try await rt.desktopApps.exit(target)
-                if desktopActions[key]?.id == action.id { desktopActions[key] = nil }
-            } catch {
-                guard desktopActions[key]?.id == action.id else { return }
-                let unknown = (error as? DesktopGuest.Code) == .stopUnverified ||
-                    (error as? DesktopAppError) == .stopUnverified || !rt.desktopApps.hasControl
-                desktopActions[key] = .init(failure: unknown ? .stopUnverified : .exit)
-            }
-        }
-    }
+    func exitDesktop(_ rt: AccountRuntime) { desktopCoordinator.exitDesktop(rt) }
 
-    func markDesktopReinstall(_ id: AccountID) {
-        desktopReinstallAccounts.insert(id)
-    }
+    func markDesktopReinstall(_ id: AccountID) { desktopCoordinator.markDesktopReinstall(id) }
 
     func performDesktopRemedy(_ remedy: DesktopAppRowSpec.Remedy, for rt: AccountRuntime) {
-        switch remedy {
-        case .bind: presentGlobalSheet(.replaceNode(rt))
-        case .start: powerToggle(rt)
-        case .restart: restart(rt)
-        case .shutdown: shutdown(rt)
-        case .exportBackup: presentGlobalSheet(.exportBackup(rt))
-        case .reload: store.desktopCatalog.reload()
-        case .retryBase: retryBackgroundBaseUpdate()
-        case .recheckCatalog: recheckDesktopCatalog(for: rt)
-        case .retryUpgrade: retryAccountUpgrade(for: rt)
-        case .openBrowser: setTab(.browser)
-        case .revealUpgradeLog: revealUpgradeLog(for: rt)
-        case .catalog: presentGlobalSheet(.extensions)
-        case .checkUpdate:
-            if updater.availability.isAvailable {
-                checkForAppUpdates()
-            } else if presentGlobalSheet(.preferences) {
-                checkForAppUpdates()
-            }
-        }
+        desktopCoordinator.performDesktopRemedy(remedy, for: rt)
     }
 
-    func capacityWarning(for rt: AccountRuntime) -> DesktopSpaceFailure? {
-        desktopCapacity[ObjectIdentifier(rt)]
-    }
+    func capacityWarning(for rt: AccountRuntime) -> DesktopSpaceFailure? { desktopCoordinator.capacityWarning(for: rt) }
 
     func recheckDesktopCapacity(_ rt: AccountRuntime, warning: DesktopSpaceFailure,
                                 retryDelay: Duration = .seconds(5)) async {
-        let key = ObjectIdentifier(rt)
-        while !Task.isCancelled, selected === rt, desktopCapacity[key] == warning {
-            do {
-                try await rt.desktopApps.recheckCapacity(warning)
-                guard !Task.isCancelled, desktopCapacity[key] == warning else { return }
-                desktopCapacity[key] = nil
-                return
-            } catch let updated as DesktopSpaceFailure where updated != warning {
-                guard !Task.isCancelled, desktopCapacity[key] == warning else { return }
-                desktopCapacity[key] = updated
-                return
-            } catch {
-                do { try await Task.sleep(for: retryDelay) } catch { return }
-            }
-        }
+        await desktopCoordinator.recheckDesktopCapacity(rt, warning: warning, retryDelay: retryDelay)
     }
+
 
     func powerToggle(_ rt: AccountRuntime) {
         guard canPresentGlobalSheet, runtime(rt.id) === rt else { return }
@@ -2310,13 +1543,12 @@ final class AppModel: ObservableObject {
             rt.finishOperation(owner)
             if self.oauthPending == rt.id {
                 self.oauthPending = nil
-                self.oauthTimer?.invalidate()
-                self.oauthTimer = nil
+                self.clipboardOAuthCoordinator.cancelOAuthTimer()
             }
             self.runtimes.removeAll { $0.id == rt.id }
             self.baseSetup?.notifyResourceAvailabilityChanged()
             self.bag[rt.id] = nil
-            self.clipboardSessions[rt.id] = nil
+            self.clipboardOAuthCoordinator.forgetSession(rt.id)
             self.clipboardPaused.remove(rt.id)
             self.gatewayRestartRequired.remove(rt.id)
             self.desktopActions[ObjectIdentifier(rt)] = nil
@@ -2387,7 +1619,7 @@ final class AppModel: ObservableObject {
                                              lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan,
                                              recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil)
         }
-        maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: AppDelegate.shared?.window)
+        maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: hostHooks.mainWindow())
     }
 
     func refreshDiskUsage() {
@@ -2399,7 +1631,7 @@ final class AppModel: ObservableObject {
     /// 「＋ 添加」: straight to the native folder chooser; the alias is generated (unique among the account's
     /// folders) and the folder is added — sensitive locations still stop at the confirmation alert.
     func pickFolder(for rt: AccountRuntime, in window: NSWindow? = nil) {
-        chooseFolder(for: rt, in: window ?? AppDelegate.shared?.window) { [weak self, weak rt] snap in
+        chooseFolder(for: rt, in: window ?? hostHooks.mainWindow()) { [weak self, weak rt] snap in
             guard let self, let rt, let snap else { return }
             let alias = FolderPolicy.shareName(for: snap.realPath, existing: rt.config.sharedFolders.map(\.shareName))
             self.confirmFolder(snap, alias: alias, to: rt)
@@ -2511,23 +1743,9 @@ final class AppModel: ObservableObject {
         })
     }
 
-    /// 概览「扩展」 启动 switch: writes the intent; a stopped account is not booted. A timeout is not an
-    /// enable error because the intent is written and the card keeps showing the live state.
+    /// 概览「扩展」 启动 switch (PluginCoordinator).
     func setPlugin(_ id: String, enabled: Bool, for rt: AccountRuntime) {
-        let selection = PluginAccountSelection(accountFlag: rt.id.rawValue)
-        Task {
-            guard runtime(rt.id) === rt else { return }
-            do {
-                if enabled {
-                    _ = try await plugins.enable(id, selection: selection)
-                } else {
-                    _ = try await plugins.disable(id, selection: selection)
-                }
-            } catch PluginControlError.timeout where enabled {
-            } catch {
-                dialog = .error("\(enabled ? "启动" : "停止")扩展失败：\(PluginManager.errorMessage(error))")
-            }
-        }
+        pluginCoordinator.setPlugin(id, enabled: enabled, for: rt)
     }
 
     // MARK: toast
@@ -2554,218 +1772,36 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: clipboard bridge (vsock only, foreground account only)
-
-    /// A programmatic focus suspends the account across boots. Deliveries belong to one VM.
-    private func clipboardSession(for rt: AccountRuntime) -> ClipboardSession {
-        if let session = clipboardSessions[rt.id], session.vm == rt.readyVM { return session }
-        let session = ClipboardSession(vm: rt.readyVM)
-        if clipboardPaused.contains(rt.id) { session.clipboard.programmaticFocus(rt.id) }
-        clipboardSessions[rt.id] = session
-        return session
-    }
-
-    private func context(for rt: AccountRuntime) -> ClipboardPolicy.Context {
-        ClipboardPolicy.Context(syncEnabled: rt.clipboardSyncEnabled,
-                                appActive: NSApp.isActive,
-                                windowKey: AppDelegate.shared?.window?.isKeyWindow ?? false,
-                                isSelectedAccount: selectedID == rt.id,
-                                browserVisible: guestDisplayVisible(for: rt))
-    }
-
-    private func guestDisplayVisible(for rt: AccountRuntime) -> Bool {
-        if visibleTab == .browser {
-            if case .app = rt.desktopAppProjection.focus { return false }
-            return true
-        }
-        if visibleTab == .application, rt.desktopAppProjection.installed?.hasWindow == true,
-           case .app = rt.desktopAppProjection.focus { return true }
-        return false
-    }
+    // MARK: clipboard bridge & OAuth (ClipboardOAuthCoordinator)
 
     /// Host → guest when the pasteboard changed since the last push. Completion always runs.
-    /// Suspended after a programmatic focus (oauth_url, terminal link) until `noteUserGesture`.
     func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
-        guard rt.lifecycleRefusal == nil else { completion?(); return }
-        sendHostClipboard(to: rt, context: context(for: rt), pasteboard: .general, completion: completion)
+        clipboardOAuthCoordinator.pushHostClipboard(to: rt, completion: completion)
     }
 
     func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
                            completion: (() -> Void)?) {
-        let session = clipboardSession(for: rt)
-        let changeCount = pasteboard.changeCount
-        let readText = { self.hostClipboardText(from: pasteboard, changeCount: changeCount) }
-        switch session.clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
-                                          changeCount: changeCount, text: readText) {
-        case .none:
-            // This pasteboard state is already on its way (focus push, timer tick): a ⌘V must not overtake it.
-            if let completion, session.waiters[changeCount] != nil {
-                session.waiters[changeCount]?.append(completion)
-            } else {
-                completion?()
-            }
-        case .tooLarge:
-            showToast("剪贴板内容编码后超过 1 MiB，未同步到环境"); completion?()
-        case .send(let req):
-            let id = rt.id
-            session.waiters[changeCount] = completion.map { [$0] } ?? []
-            // Capture this delivery's session. A later VM may already be waiting on the same changeCount.
-            rt.guest.send(req, timeout: 2) { result in
-                if case .failure = result { session.clipboard.hostPushFailed(for: id, changeCount: changeCount) }
-                session.waiters.removeValue(forKey: changeCount)?.forEach { $0() }
-            }
-        }
-    }
-
-    private func hostClipboardText(from pasteboard: NSPasteboard, changeCount: Int) -> String? {
-        guard let types = pasteboard.types else { return nil }
-        let markers = BackupPassphraseClipboard.privateMarkers
-        let text: String?
-        if !markers.isDisjoint(with: types) {
-            // The board-wide string would concatenate marked and unmarked items.
-            guard let items = pasteboard.pasteboardItems else { return nil }
-            text = items.filter { markers.isDisjoint(with: $0.types) }
-                .compactMap { $0.string(forType: .string) }
-                .joined(separator: "\n")
-        } else {
-            text = pasteboard.string(forType: .string)
-        }
-        // Another app can replace the pasteboard between inspecting its types and reading the text.
-        guard pasteboard.changeCount == changeCount else { return nil }
-        return text
+        clipboardOAuthCoordinator.sendHostClipboard(to: rt, context: context, pasteboard: pasteboard, completion: completion)
     }
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
-    func noteUserGesture(_ rt: AccountRuntime) {
-        clipboardSession(for: rt).clipboard.userGesture(rt.id)
-        if clipboardPaused.contains(rt.id) { clipboardPaused.remove(rt.id) }
-    }
-
-    /// The app focused `rt`'s browser on its own: suspend host→guest clipboard until the user acts.
-    private func programmaticFocus(_ rt: AccountRuntime) {
-        clipboardSession(for: rt).clipboard.programmaticFocus(rt.id)
-        clipboardPaused.insert(rt.id)
-    }
-
-    private func clipboardTick() {
-        guard NSApp.isActive, let rt = selected, rt.vmState == .running, guestDisplayVisible(for: rt) else { return }
-        pushHostClipboard(to: rt, completion: nil)
-    }
+    func noteUserGesture(_ rt: AccountRuntime) { clipboardOAuthCoordinator.noteUserGesture(rt) }
 
     func recordTerminalClipboardCopy(for rt: AccountRuntime, changeCount: Int) {
-        guard runtime(rt.id) === rt else { return }
-        clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: changeCount)
+        clipboardOAuthCoordinator.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
     }
 
-    private func guestEvent(_ rt: AccountRuntime, _ e: GuestProtocol.Event) {
-        switch e {
-        case .clipboardChanged(let text):
-            guard ClipboardPolicy.mayExchange(context(for: rt)), ClipboardPolicy.fits(text) else { return }
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-            clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: pb.changeCount) // don't echo it back
-        case .oauthURL:
-            // cch-guestd already opened the URL in guest Chromium; bring that browser forward — as a
-            // programmatic focus, so the host clipboard is not pushed until the user acts in it.
-            programmaticFocus(rt)
-            AppDelegate.shared?.showMainWindow()
-            selectedID = rt.id
-            oauthPending = rt.id
-            setTab(.browser, byUser: false)
-            watchOAuth(rt)
-        case .guiReady, .imeState, .pluginForward, .pluginState, .unknown:
-            break
-        }
-    }
+    func finishOAuth(_ rt: AccountRuntime) { clipboardOAuthCoordinator.finishOAuth(rt) }
 
-    /// Returns to the terminal once `claude_status` reports a login.
-    private func watchOAuth(_ rt: AccountRuntime) {
-        oauthTimer?.invalidate()
-        let started = Date()
-        oauthTimer = mainTimer(withTimeInterval: 3, repeats: true) { [weak self, weak rt] t in
-            guard let self, let rt, self.oauthPending == rt.id, self.runtime(rt.id) === rt else {
-                t.invalidate()
-                if let self, self.oauthTimer === t { self.oauthTimer = nil }
-                return
-            }
-            guard Date().timeIntervalSince(started) < 600 else {
-                t.invalidate()
-                self.oauthTimer = nil
-                self.oauthPending = nil
-                self.showToast("\(rt.config.displayName) 的登录等待已超时，可在终端重新运行 claude 登录")
-                return
-            }
-            rt.guest.send(.claudeStatus) { [weak self, weak rt] r in
-                guard let self, let rt, self.oauthTimer === t,
-                      self.runtime(rt.id) === rt,
-                      case .success(let body) = r, ClaudeStatus(body: body).loggedIn else { return }
-                self.finishOAuth(rt)
-            }
-        }
-    }
+    /// 「在终端中登录」 (#17, #233).
+    func loginInTerminal(_ rt: AccountRuntime) { clipboardOAuthCoordinator.loginInTerminal(rt) }
 
-    func finishOAuth(_ rt: AccountRuntime) {
-        guard oauthPending == rt.id else { return }
-        oauthTimer?.invalidate()
-        oauthTimer = nil
-        oauthPending = nil
-        guard runtime(rt.id) === rt else { return }
-        if selectedID == rt.id { setTab(.terminal, byUser: false) }
-        rt.refreshClaudeStatus()
-        showToast("\(rt.config.displayName) 已登录")
-    }
-
-    /// 「在终端中登录」 starts `claude` in a new terminal. An existing or connecting terminal
-    /// may have a foreground task, so bring it back and let the user start login by hand (#17):
-    /// the input gets the focus and the toast names the next step either way (#233).
-    func loginInTerminal(_ rt: AccountRuntime) {
-        guard !isQuitting, lifecycleAllowed(rt) else { return }
-        if rt.vmState != .running {
-            guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return }
-        }
-        selectedID = rt.id
-        if rt.terminal.queueCommandForNewSession("claude") {
-            setTab(.terminal)
-            return
-        }
-        tab = .terminal
-        imeVisible = false
-        noteUserGesture(rt)
-        showToast("回到命令提示符后输入 claude", duration: 6)
-        let v = rt.terminal.view
-        DispatchQueue.main.async { [weak self] in
-            guard self?.selected === rt, self?.visibleTab == .terminal else { return }
-            v.window?.makeFirstResponder(v)
-        }
-    }
-
-    /// Login banner 「取消」 (Issue #12): stop waiting, go back to that account's terminal if it is the one
-    /// on screen (never booting it), and say how to start over.
-    func cancelOAuth() {
-        let id = oauthPending
-        oauthPending = nil
-        oauthTimer?.invalidate()
-        oauthTimer = nil
-        guard let id else { return }
-        if selectedID == id, tab != .terminal {
-            if selected?.vmState == .running { setTab(.terminal, byUser: false) } else { tab = .terminal; imeVisible = false }
-        }
-        if selectedID == id, selected?.terminal.isLive == true {
-            showToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", duration: 6)
-        } else {
-            showToast("已取消登录，可在终端输入 claude 重试")
-        }
-    }
+    /// Login banner 「取消」 (Issue #12).
+    func cancelOAuth() { clipboardOAuthCoordinator.cancelOAuth() }
 
     /// Links clicked in the built-in terminal open in the guest browser.
-    /// The link comes from guest output, so this is a programmatic focus for clipboard purposes.
-    func showGuestBrowser(for rt: AccountRuntime) {
-        guard rt.lifecycleRefusal == nil else { return }
-        programmaticFocus(rt)
-        selectedID = rt.id
-        setTab(.browser, byUser: false)
-    }
+    func showGuestBrowser(for rt: AccountRuntime) { clipboardOAuthCoordinator.showGuestBrowser(for: rt) }
+
 
     // MARK: IME bar (⌘⇧I)
 
@@ -2921,6 +1957,14 @@ final class AppModel: ObservableObject {
         waiters.forEach { $0() }
     }
 
+}
+
+/// Window and menu services AppModel needs from the App host, injected instead of reaching for
+/// `AppDelegate`: AppDelegate wires `.bridging(self)` at launch; the default does nothing (tests, previews).
+struct AppHostHooks {
+    var updateWorkspaceMenu: @MainActor () -> Void = {}
+    var mainWindow: @MainActor () -> NSWindow? = { nil }
+    var showMainWindow: @MainActor () -> Void = {}
 }
 
 /// Every account's host revocation handle, for the network watcher queue (#135).

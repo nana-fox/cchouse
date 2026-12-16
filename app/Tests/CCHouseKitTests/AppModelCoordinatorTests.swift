@@ -73,7 +73,8 @@ final class AppModelCoordinatorTests: XCTestCase {
         let log = HookLog()
         model.hostHooks = recordingHooks(log)
         XCTAssertEqual(log.menuUpdates, 0)
-        model.selectedID = AccountID("cc02")
+        let other = try XCTUnwrap(model.runtimes.first { $0.id != model.selectedID })
+        model.selectedID = other.id
         XCTAssertGreaterThanOrEqual(log.menuUpdates, 1, "selection change reconciles tabs and refreshes the workspace menu")
     }
 
@@ -119,8 +120,9 @@ final class AppModelCoordinatorTests: XCTestCase {
         XCTAssertNil(model.hostHooks.mainWindow())
         model.hostHooks.updateWorkspaceMenu()
         model.hostHooks.showMainWindow()
-        model.selectedID = AccountID("cc02")
-        XCTAssertEqual(model.selectedID, AccountID("cc02"))
+        let other = try XCTUnwrap(model.runtimes.first { $0.id != model.selectedID })
+        model.selectedID = other.id
+        XCTAssertEqual(model.selectedID, other.id)
     }
 
     func testAppDelegateBridgeFollowsItsOwnWindowWeakly() throws {
@@ -221,7 +223,7 @@ final class AppModelCoordinatorTests: XCTestCase {
         let rt = try XCTUnwrap(model.runtime(AccountID("cc01")!))
         XCTAssertFalse(model.desktopRowVisible(for: rt))
         model.markDesktopReinstall(rt.id)
-        XCTAssertTrue(model.desktopCoordinator.rowVisible(for: rt))
+        XCTAssertTrue(model.desktopCoordinator.desktopRowVisible(for: rt))
         XCTAssertTrue(model.desktopRowVisible(for: rt))
     }
 
