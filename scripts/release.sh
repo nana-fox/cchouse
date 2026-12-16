@@ -242,7 +242,7 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-checkpoint_ready=no rust_pids="" smoke_pid="" l2_pid="" l2_log=""
+checkpoint_ready=no rust_pids="" smoke_pid="" l2_pid="" l2_log="" l2_started=""
 # Background jobs start under `set -m`, so each owns a process group that stop_jobs ends with its children.
 stop_jobs() {
   local p deadline=$((SECONDS + 10))
@@ -252,6 +252,19 @@ stop_jobs() {
     kill -KILL -- "-$p" 2>/dev/null || true
     wait "$p" 2>/dev/null || true
   done
+}
+# m1-gate.sh can take >22s to drain its VM/App (in a separate pgroup), detach DMG, and remove its
+# private /tmp/cch-m1-gate.* directory (with 0600 node secrets), so allow a 60s graceful shutdown window.
+stop_l2_job() {
+  local p="${1:-}" deadline
+  [ -n "$p" ] || return 0
+  deadline=$((SECONDS + 60))
+  kill -TERM -- "-$p" 2>/dev/null || true
+  while { kill -0 "$p" 2>/dev/null || kill -0 -- "-$p" 2>/dev/null; } && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.2
+  done
+  kill -KILL -- "-$p" 2>/dev/null || true
+  wait "$p" 2>/dev/null || true
 }
 release_log="" phase=preflight phase_start=$started phase_times=""
 lock_candidate() {
@@ -341,8 +354,10 @@ cleanup() {
   trap '' HUP INT TERM
   # Word splitting is intended: each PID is one argument.
   # shellcheck disable=SC2086
-  stop_jobs $rust_pids $smoke_pid $l2_pid
-  rust_pids="" smoke_pid="" l2_pid=""
+  stop_jobs $rust_pids $smoke_pid
+  rust_pids="" smoke_pid=""
+  stop_l2_job "$l2_pid"
+  l2_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
     if [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ]; then
@@ -438,16 +453,23 @@ if [ "$mode" = --publish ] && [ "$tier" = heavy ]; then
   [ "$wait_for_m1" = yes ] || die 'heavy --publish requires --wait-for-m1'
   private_dir "$evidence" || die 'heavy --publish requires a private M1 evidence directory (mktemp -d)'
 fi
-if [ "$auto_l2" = yes ]; then
-  [ "$tier" = heavy ] || die '--auto-l2 requires a heavy release'
+check_gate_nodes() {
   [ -n "$gate_nodes" ] || die 'CCH_GATE_NODES is required for --auto-l2'
   [ -f "$gate_nodes" ] && [ ! -L "$gate_nodes" ] ||
     die 'CCH_GATE_NODES must be an existing regular file'
   [ -s "$gate_nodes" ] || die 'CCH_GATE_NODES must not be empty'
   [ "$(stat -f '%Lp:%u' "$gate_nodes")" = "600:$(id -u)" ] ||
     die 'CCH_GATE_NODES must have mode 0600 owned by the current user'
+}
+if [ "$auto_l2" = yes ]; then
+  [ "$tier" = heavy ] || die '--auto-l2 requires a heavy release'
+  check_gate_nodes
+  if [ "$mode" = --resume ]; then
+    private_dir "$evidence" || die 'resumed --auto-l2 requires the original private M1 evidence directory'
+  fi
 fi
 start_auto_l2() {
+  check_gate_nodes
   private_dir "$evidence" || die 'auto-l2 requires a private 0700 M1 evidence directory'
   local l2_dmg="$work/l2-candidate.dmg"
   rm -f -- "$l2_dmg"
@@ -472,7 +494,7 @@ start_auto_l2() {
       l2_env+=("$var=${!var}")
     fi
   done
-  umask 077
+  l2_started=$SECONDS
   printf '%s START l2\n' "$(date -u +%FT%TZ)" >>"$release_log"
   set -m
   env -i "${l2_env[@]}" bash "$ROOT/scripts/m1-gate.sh" L2 >"$l2_log" 2>&1 &
@@ -481,7 +503,20 @@ start_auto_l2() {
 }
 wait_auto_l2() {
   [ -n "$l2_pid" ] || return 0
-  local l2_rc=0
+  local deadline=$((l2_started + evidence_timeout)) l2_rc=0
+  while kill -0 "$l2_pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      stop_l2_job "$l2_pid"
+      l2_pid=""
+      printf '%s END l2 rc=timeout\n' "$(date -u +%FT%TZ)" >>"$release_log"
+      echo "release: auto-l2 timed out after ${evidence_timeout}s; log: $l2_log" >&2
+      if [ -s "$l2_log" ]; then
+        tail -n 20 "$l2_log" >&2
+      fi
+      die 'auto-l2 timed out'
+    fi
+    sleep 0.2
+  done
   wait "$l2_pid" || l2_rc=$?
   l2_pid=""
   printf '%s END l2 rc=%s\n' "$(date -u +%FT%TZ)" "$l2_rc" >>"$release_log"
@@ -494,12 +529,18 @@ wait_auto_l2() {
   fi
 }
 l2_evidence_valid() {
-  python3 -I "$ROOT/scripts/release-acceptance.py" \
+  local err
+  if err="$(python3 -I "$ROOT/scripts/release-acceptance.py" \
     --plist "$work/bundle.plist" --runtime-manifest "$work/runtime-manifest.json" \
     --commit "$commit" --dmg "$name" --digest "$digest" \
     --rust "$rust_version" --cargo-lock "$cargo_pin" \
     --tier heavy --team "$release_team_id" --ci-run "$ci_run" \
-    --evidence "$evidence" --wait-timeout 0 >/dev/null 2>&1
+    --evidence "$evidence" --wait-timeout 0 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  err="$(printf '%s\n' "$err" | awk 'NF { last = $0 } END { print last }')"
+  printf 'release: existing L2 evidence rejected: %s\n' "${err:-unknown error}" >&2
+  return 1
 }
 tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
 if [ "$recovery" = yes ]; then
