@@ -263,7 +263,7 @@ fn outbound(
             settings["id"] = json!(id);
             settings["encryption"] = json!("none");
             if let Some(flow) = flow {
-                if flow != "xtls-rprx-vision" {
+                if !supports_vless_flow(&flow) {
                     return Err(Error::Config("unsupported VLESS flow"));
                 }
                 settings["flow"] = json!(flow);
@@ -345,6 +345,10 @@ fn outbound(
     Ok(json!({
         "tag": tag, "protocol": protocol, "settings": settings, "streamSettings": stream
     }))
+}
+
+fn supports_vless_flow(flow: &str) -> bool {
+    matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
 }
 
 fn supports_interface_binding(protocol: &str) -> bool {
@@ -604,7 +608,7 @@ fn validate_outbound(node: &Value, tag: &str, chained: bool) -> Result<()> {
             if settings["encryption"] != "none"
                 || settings
                     .get("flow")
-                    .is_some_and(|flow| flow != "xtls-rprx-vision")
+                    .is_some_and(|flow| !supports_vless_flow(flow.as_str().unwrap_or_default()))
             {
                 return Err(Error::Config("invalid VLESS settings"));
             }
@@ -739,6 +743,46 @@ mod tests {
         json!({"listen_port": 10808, "exit": node(), "local_auth": {
             "username": "fixture-user", "password": "fixture-password"
         }})
+    }
+
+    fn vless_request() -> Value {
+        let mut req = request();
+        req["exit"]["protocol"] = json!("vless");
+        req["exit"]["id"] = json!("11111111-2222-3333-4444-555555555555");
+        req
+    }
+
+    #[test]
+    fn renders_only_supported_vless_flows() {
+        let mut req = vless_request();
+        for flow in ["xtls-rprx-vision", "xtls-rprx-vision-udp443"] {
+            req["exit"]["flow"] = json!(flow);
+            let config = render_json(req.clone()).unwrap();
+            assert_eq!(config["outbounds"][1]["settings"]["flow"], flow);
+        }
+        req["exit"]["flow"] = json!("xtls-rprx-vision-udp444");
+        assert!(matches!(
+            render_json(req),
+            Err(Error::Config("unsupported VLESS flow"))
+        ));
+    }
+
+    #[test]
+    fn validates_only_supported_vless_flows() {
+        let mut config = render_json(vless_request()).unwrap();
+        for flow in ["xtls-rprx-vision", "xtls-rprx-vision-udp443"] {
+            config["outbounds"][1]["settings"]["flow"] = json!(flow);
+            validate(&config).unwrap();
+        }
+        for flow in [
+            json!("xtls-rprx-vision-udp444"),
+            json!(""),
+            json!(null),
+            json!(443),
+        ] {
+            config["outbounds"][1]["settings"]["flow"] = flow;
+            assert!(validate(&config).is_err());
+        }
     }
 
     #[test]
