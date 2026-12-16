@@ -2171,7 +2171,8 @@ final class AppModel: ObservableObject {
         guard canPresentGlobalSheet else { return }
         let states = runtimes.map { rt in
             DiagnosticsExporter.AccountState(config: rt.config, vmState: "\(rt.vmState)", netConnected: rt.netConnected,
-                                             lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan)
+                                             lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan,
+                                             recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil)
         }
         maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: AppDelegate.shared?.window)
     }

@@ -15,6 +15,7 @@
 | connecting | 正在连接… | 正在连接… | 正在连接… | 0 个环境在线 | neutral | 0 |
 | online-unprobed | 未检测 | 未检测 | 未检测 | 0 个环境在线 | neutral | 0 |
 | online-proxy | 东京 | 东京 | 东京 | 1 个环境在线 | online | 1 |
+| degraded-proxy | 东京 · 连接不稳定 | 东京 · 连接不稳定 | 东京 · 连接不稳定 | 1 个环境在线 | degraded | 0 |
 | online-without-location | 位置未知 | 位置未知 | 位置未知 | 1 个环境在线 | online | 1 |
 | online-local | 本机网络 | 本机网络 | 本机网络 | 1 个环境在线 | online | 1 |
 | running-offline | 已就绪 · 离线 | 已就绪 · 离线 | 已就绪 · 离线 | 0 个环境在线 | neutral | 0 |

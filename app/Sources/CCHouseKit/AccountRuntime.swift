@@ -294,14 +294,31 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                           case .skipNextOrdinaryBoot(_, true) = upgradeRetryLock {
                     upgradeRetryLock = nil
                 }
+                if vmState != .running {
+                    clearNetworkDegraded()
+                }
                 plugins.configurationChanged()
                 desktopApps.permissionChanged()
             }
         }
     }
     @Published private(set) var netConnected = false {
-        didSet { if netConnected != oldValue { desktopApps.permissionChanged() } }
+        didSet {
+            if netConnected != oldValue {
+                desktopApps.permissionChanged()
+                if netConnected {
+                    refreshNetworkDegraded()
+                } else {
+                    clearNetworkDegraded()
+                }
+            }
+        }
     }
+    /// True when the current Xray child's 60s sliding window reports high-frequency upstream/TLS/auth failures.
+    @Published private(set) var networkDegraded = false
+    /// Incremented on every committed node replacement; scopes browser banner dismissal until next swap.
+    @Published private(set) var nodeReplacementGeneration: UInt64 = 0
+    @Published private(set) var dismissedDegradedBannerGeneration: UInt64?
     @Published private(set) var retryCount = 0
     @Published private(set) var reconnecting = false
     @Published var bootText: String?
@@ -378,6 +395,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var probeHelperOverrideForTesting: URL?
     var probeSigkillGraceForTesting: TimeInterval?
     func setUpstreamForTesting(_ ep: UpstreamEndpoint?) { upstream = ep }
+    func setNetConnectedForTesting(_ connected: Bool) { netConnected = connected }
+    func launchXrayForTesting(_ p: Process, config: Data = Data()) throws {
+        try xray.launch(p, config: config)
+    }
     func runOnNetQueueForTesting(_ work: @escaping @Sendable () -> Void) {
         hasNetworkActivity = true
         netQueue.async(execute: work)
@@ -428,6 +449,63 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var gateway: Gateway? { didSet { publishHostRevocation() } }
     private var xray: XraySupervisor
     private let networkLog: NetworkEventLog
+    private let diagnosticsCoalescer = DiagnosticsRefreshCoalescer()
+    private var degradedExpiryWorkItem: DispatchWorkItem?
+
+    private final class DiagnosticsRefreshCoalescer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var scheduled = false
+
+        func schedule(onMain body: @escaping @MainActor () -> Void) {
+            let shouldDispatch = lock.withLock { () -> Bool in
+                guard !scheduled else { return false }
+                scheduled = true
+                return true
+            }
+            guard shouldDispatch else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.lock.withLock { self?.scheduled = false }
+                body()
+            }
+        }
+    }
+
+    var recentXrayFailures: XrayDiagnostics.RecentFailureSummary { xray.recentFailures }
+    var isDegradedNetworkBannerDismissed: Bool { dismissedDegradedBannerGeneration == nodeReplacementGeneration }
+
+    func dismissDegradedNetworkBanner() {
+        dismissedDegradedBannerGeneration = nodeReplacementGeneration
+    }
+
+    func refreshNetworkDegraded() {
+        degradedExpiryWorkItem?.cancel()
+        degradedExpiryWorkItem = nil
+        guard phase == .online, mode == .fixedNode, !NodeWizard.needsBinding(self) else {
+            if networkDegraded { networkDegraded = false }
+            return
+        }
+        let degraded = xray.recentFailures.isHighFrequencyDegraded
+        if networkDegraded != degraded { networkDegraded = degraded }
+        if degraded, let remaining = xray.degradedTimeRemaining {
+            let item = DispatchWorkItem { [weak self] in
+                self?.refreshNetworkDegraded()
+            }
+            degradedExpiryWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining + 0.05, execute: item)
+        }
+    }
+
+    private func clearNetworkDegraded() {
+        degradedExpiryWorkItem?.cancel()
+        degradedExpiryWorkItem = nil
+        if networkDegraded { networkDegraded = false }
+    }
+
+    private func markNodeReplaced() {
+        nodeReplacementGeneration &+= 1
+        dismissedDegradedBannerGeneration = nil
+        clearNetworkDegraded()
+    }
     /// Thread-safe registry of active `ProxyProbe` cancellation handles for this account.
     final class ActiveProbeTracker: @unchecked Sendable {
         private let lock = NSLock()
@@ -640,6 +718,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         self.restorePending = store.isRestorePending(config.id)
         self.restoredFolderNames = store.restoredFolderNames(config.id)
         super.init()
+        let coalescer = diagnosticsCoalescer
+        self.xray.onDiagnosticsUpdated = { [weak self] in
+            coalescer.schedule { [weak self] in
+                self?.refreshNetworkDegraded()
+            }
+        }
         _ = plugins // wire NetGate revocation → probe cancellation from construction
         store.desktopCatalog.attach(self)
     }
@@ -1781,6 +1865,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         activeBootNetworkOverride = nil
         transferShare = nil
         netConnected = false
+        clearNetworkDegraded()
         reconnecting = false
         liveProbe = nil
         clearRecheck()
@@ -2233,6 +2318,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         arming.reset()
         cancelReconnectStability()
         netConnected = false
+        clearNetworkDegraded()
         cancelAllProbes()
         clearRecheck()
         guard pauseGateway, !gatewayFlushFailed, let gateway else { return }
@@ -2636,6 +2722,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         bindingRetry = nil
         liveProbe = nil
+        markNodeReplaced()
         config = committed
     }
 
