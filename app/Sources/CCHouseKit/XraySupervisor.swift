@@ -119,8 +119,22 @@ final class XraySupervisor: @unchecked Sendable {
     var endpoint: UpstreamEndpoint? { lock.withLock { _endpoint } }
     private let logURL: URL
     private var _diagnostics: XrayDiagnosticLog?
+    private var _onDiagnosticsUpdated: (@Sendable () -> Void)?
+    /// Called off-lock when a new child starts or records a categorized failure.
+    var onDiagnosticsUpdated: (@Sendable () -> Void)? {
+        get { lock.withLock { _onDiagnosticsUpdated } }
+        set { lock.withLock { _onDiagnosticsUpdated = newValue } }
+    }
     /// Failure categories the current / last child reported (labels only).
     var diagnostics: [String] { lock.withLock { _diagnostics }?.failures ?? [] }
+    /// Categorized recent failure counts within the current child's 60s in-memory sliding window.
+    var recentFailures: XrayDiagnostics.RecentFailureSummary {
+        lock.withLock { _diagnostics }?.recentFailures() ?? .empty
+    }
+    /// Seconds remaining until the current child's degraded flag expires (nil when not degraded).
+    var degradedTimeRemaining: TimeInterval? {
+        lock.withLock { _diagnostics }?.degradedTimeRemaining()
+    }
     /// Entered per launched child, left once its exit line is in the log.
     private let finishing = DispatchGroup()
 
@@ -257,14 +271,18 @@ final class XraySupervisor: @unchecked Sendable {
         // termination handler is still busy after 1.5 s, append to the same file instead: own parser
         // state (partial lines never mix), shared byte cap, and no write hits an unlinked inode.
         let previous = lock.withLock { _diagnostics }
+        let onFailureRecorded: @Sendable () -> Void = { [weak self] in
+            self?.onDiagnosticsUpdated?()
+        }
         let diag: XrayDiagnosticLog
         if finishing.wait(timeout: .now() + 1.5) == .timedOut, let previous {
             diag = previous.forkAppending()
         } else {
             launchHook?(.beforeLogReplace)
-            diag = try XrayDiagnosticLog(url: logURL)
+            diag = try XrayDiagnosticLog(url: logURL, onFailureRecorded: onFailureRecorded)
         }
         lock.withLock { _diagnostics = diag }
+        onDiagnosticsUpdated?()
         let output = Pipe()
         p.standardOutput = output; p.standardError = output
         let drained = DispatchSemaphore(value: 0)

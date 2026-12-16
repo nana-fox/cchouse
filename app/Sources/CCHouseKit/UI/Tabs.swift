@@ -373,9 +373,34 @@ struct NodeCard: View {
         }
     }
 
+    static let highLatencyMessage = "延迟较高，使用中可能卡顿或断线"
+
+    static func highLatencyNote(mode: NetworkMode, probe: AccountConfig.Probe?,
+                                pendingBinding: Bool, showsDisconnect: Bool) -> String? {
+        guard mode == .fixedNode, !pendingBinding, !showsDisconnect,
+              let probe, probe.latencyMs >= NodeSheetSpec.highLatencyThresholdMs else {
+            return nil
+        }
+        return highLatencyMessage
+    }
+
+    private func highLatencyInlineNote(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.cc(.inline, weight: .medium))
+            Text(text)
+                .font(.cc(.caption))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(Palette.amber)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var fixedCard: some View {
         let probe = rt.displayedProbe
         let pending = NodeWizard.needsBinding(rt)
+        let highLatency = Self.highLatencyNote(mode: rt.mode, probe: probe,
+                                               pendingBinding: pending, showsDisconnect: rt.showsDisconnect)
         return Card(label: "网络", fillHeight: compact) {
             HStack(spacing: 8) {
                 if !pending {
@@ -389,6 +414,9 @@ struct NodeCard: View {
             let endpointTooltip = pending ? nil : rt.config.proxy?.endpointLabel
             let detailTooltip = [endpointTooltip, probe.map { "\($0.latencyMs)ms" }]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            let latencyColor = highLatency != nil && rt.phase != .stopped
+                ? Palette.amber
+                : (rt.phase == .stopped ? Palette.ink3 : Palette.ink)
             if compact {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -413,7 +441,7 @@ struct NodeCard: View {
                                 Text("\(probe.latencyMs)")
                                     .font(.cc(.numeral(.s), weight: .medium, design: .monospaced))
                                     .monospacedDigit()
-                                    .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+                                    .foregroundStyle(latencyColor)
                                 Text("ms").font(.cc(.caption)).foregroundStyle(Palette.ink2)
                             }
                             Spacer(minLength: 8)
@@ -421,37 +449,47 @@ struct NodeCard: View {
                                 RouteHopsIndicator(twoHop: true, active: rt.phase == .online)
                             }
                         }
+                        if let highLatency {
+                            highLatencyInlineNote(highLatency)
+                                .padding(.top, 8)
+                        }
                     }
                 }
                 .help(detailTooltip)
             } else {
-                HStack(alignment: .center, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定网络" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                            .font(.cc(pending ? .display : .numeral(.xl), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
-                            .monospacedDigit()
-                            .tracking(pending ? -0.27 : -0.8)
-                            .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
-                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                    }
-                    Spacer(minLength: 16)
-                    if !pending, let probe, !rt.showsDisconnect {
-                        VStack(alignment: .trailing, spacing: 8) {
-                            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                Text("\(probe.latencyMs)")
-                                    .font(.cc(.numeral(.m), weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                                Text("ms")
-                                    .font(.cc(.footnote))
-                                    .foregroundStyle(Palette.ink2)
-                            }
-                            if rt.isTwoHop {
-                                RouteHopsIndicator(twoHop: true, active: rt.phase == .online)
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: 24) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(pending ? "待绑定网络" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
+                                .font(.cc(pending ? .display : .numeral(.xl), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
+                                .monospacedDigit()
+                                .tracking(pending ? -0.27 : -0.8)
+                                .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+                            Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
+                                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                        }
+                        Spacer(minLength: 16)
+                        if !pending, let probe, !rt.showsDisconnect {
+                            VStack(alignment: .trailing, spacing: 8) {
+                                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                    Text("\(probe.latencyMs)")
+                                        .font(.cc(.numeral(.m), weight: .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(latencyColor)
+                                    Text("ms")
+                                        .font(.cc(.footnote))
+                                        .foregroundStyle(Palette.ink2)
+                                }
+                                if rt.isTwoHop {
+                                    RouteHopsIndicator(twoHop: true, active: rt.phase == .online)
+                                }
                             }
                         }
+                    }
+                    if let highLatency {
+                        highLatencyInlineNote(highLatency)
+                            .padding(.top, 10)
                     }
                 }
                 .help(detailTooltip)
@@ -496,20 +534,25 @@ struct NodeProbeButton: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
+    @MainActor
+    static func runRecheck(for rt: AccountRuntime, model: AppModel) {
+        guard rt.vmState == .running else {
+            model.dialog = .error("请先启动环境，再检测网络。")
+            return
+        }
+        guard rt.netConnected else {
+            model.dialog = .error("网络尚未连接，请恢复联网后再检测。")
+            return
+        }
+        rt.recheck { error in
+            if let error { model.dialog = .error(error) }
+            else { model.showToast("检测正常") }
+        }
+    }
+
     var body: some View {
         Button(rt.checking ? "检测中…" : "检测") {
-            guard rt.vmState == .running else {
-                model.dialog = .error("请先启动环境，再检测网络。")
-                return
-            }
-            guard rt.netConnected else {
-                model.dialog = .error("网络尚未连接，请恢复联网后再检测。")
-                return
-            }
-            rt.recheck { error in
-                if let error { model.dialog = .error(error) }
-                else { model.showToast("检测正常") }
-            }
+            Self.runRecheck(for: rt, model: model)
         }
         .buttonStyle(.ccLink)
         .gated(.probe, by: rt.overview)
@@ -840,6 +883,7 @@ struct GuestSurfaceOverlay<Content: View>: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
     var showsInteractiveChrome: Bool
+    var showsDegradedBanner: Bool = false
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -869,6 +913,8 @@ struct GuestSurfaceOverlay<Content: View>: View {
                 .foregroundStyle(Palette.amber)
                 .padding(.horizontal, 22).padding(.vertical, 6)
                 .background(Palette.amberSoft)
+            } else if showsDegradedBanner {
+                BrowserDegradedBanner(rt: rt)
             }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -900,8 +946,39 @@ struct BrowserView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
+    private var showsDegradedBanner: Bool {
+        let workspaceBannerActive =
+            (model.gatewayRestartRequired.contains(rt.id) && rt.vmState == .running)
+            || WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
+                                    error: rt.lastError,
+                                    oauthPending: model.oauthPending == rt.id,
+                                    startupError: rt.guestStartupError,
+                                    baseNeedsSetup: model.baseNeedsSetup) != nil
+        let desktopAppOverlay: Bool
+        if case .app = rt.desktopAppProjection.focus {
+            desktopAppOverlay = true
+        } else {
+            desktopAppOverlay = false
+        }
+        let bootOverlayActive = rt.workspaceBootOverlay(for: .browser) != nil || desktopAppOverlay
+        return BrowserChrome.showsDegradedBanner(
+            vmState: rt.vmState,
+            phase: rt.phase,
+            mode: rt.mode,
+            pendingBinding: NodeWizard.needsBinding(rt),
+            networkDegraded: rt.networkDegraded,
+            showsDisconnect: rt.showsDisconnect,
+            awaitingStartup: rt.awaitingGuestStartup,
+            bootOverlayActive: bootOverlayActive,
+            workspaceBannerActive: workspaceBannerActive,
+            clipboardPaused: model.clipboardPaused.contains(rt.id),
+            dismissed: rt.isDegradedNetworkBannerDismissed
+        )
+    }
+
     var body: some View {
-        GuestSurfaceOverlay(rt: rt, showsInteractiveChrome: rt.vmState == .running) {
+        GuestSurfaceOverlay(rt: rt, showsInteractiveChrome: rt.vmState == .running,
+                            showsDegradedBanner: showsDegradedBanner) {
             if rt.vmState == .stopped {
                 Image(systemName: "globe")
                     .font(.cc(.hero, weight: .light))
@@ -919,10 +996,81 @@ struct BrowserView: View {
     }
 }
 
+/// Lowest-priority dismissible amber banner on the browser tab for active high-frequency upstream failures.
+struct BrowserDegradedBanner: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    static let message = "当前网络连接不稳定，网页加载可能变慢或中断"
+
+    var body: some View {
+        HStack(spacing: 10) {
+            WarnIcon()
+            Text(Self.message)
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.natText)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                Button(rt.checking ? "检测中…" : "检测") {
+                    NodeProbeButton.runRecheck(for: rt, model: model)
+                }
+                .buttonStyle(CCLinkButtonStyle(tint: Palette.amberButton))
+                .fixedSize()
+                .gated(.probe, by: rt.overview)
+                Button("更换网络") { model.sheet = .replaceNode(rt) }
+                    .buttonStyle(.cc)
+                    .fixedSize()
+                    .gated(.network, by: rt.overview)
+                Button { rt.dismissDegradedNetworkBanner() } label: {
+                    Image(systemName: "xmark").font(.cc(.control, weight: .medium))
+                }
+                .buttonStyle(IconButtonStyle())
+                .help("关闭提示")
+                .accessibilityLabel("关闭提示")
+            }
+            .fixedSize()
+        }
+        .workspaceBanner(background: Palette.natBg, divider: Palette.natBorder)
+    }
+}
+
 /// What the browser page shows on top of the guest display.
 enum BrowserChrome {
     /// 中文输入 pill: only on a running VM whose page is not under the disconnect scrim.
     static func showsControls(vmRunning: Bool, disconnected: Bool) -> Bool { vmRunning && !disconnected }
+
+    /// Lowest-priority browser amber banner: active high-frequency upstream failure on a running, online
+    /// bound environment, never overriding disconnect/startup/stopped overlays or higher-priority banners.
+    static func showsDegradedBanner(
+        vmState: AccountRuntime.VMState,
+        phase: AccountPhase,
+        mode: NetworkMode,
+        pendingBinding: Bool = false,
+        networkDegraded: Bool,
+        showsDisconnect: Bool = false,
+        awaitingStartup: Bool = false,
+        bootOverlayActive: Bool = false,
+        workspaceBannerActive: Bool = false,
+        clipboardPaused: Bool = false,
+        dismissed: Bool = false
+    ) -> Bool {
+        guard vmState == .running,
+              phase == .online,
+              mode == .fixedNode,
+              !pendingBinding,
+              networkDegraded,
+              !showsDisconnect,
+              !awaitingStartup,
+              !bootOverlayActive,
+              !workspaceBannerActive,
+              !clipboardPaused,
+              !dismissed else {
+            return false
+        }
+        return true
+    }
 }
 
 private struct BrowserControlsPillModifier: ViewModifier {

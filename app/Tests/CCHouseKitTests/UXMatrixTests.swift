@@ -385,6 +385,7 @@ final class UXMatrixTests: XCTestCase {
             ("connecting", .derive(vmState: .running, phase: .pausedDisconnected, mode: .fixedNode, connecting: true)),
             ("online-unprobed", .derive(vmState: .running, phase: .online, mode: .fixedNode)),
             ("online-proxy", .derive(vmState: .running, phase: .online, mode: .fixedNode, probe: probe)),
+            ("degraded-proxy", .derive(vmState: .running, phase: .online, mode: .fixedNode, probe: probe, networkDegraded: true)),
             ("online-without-location", .derive(vmState: .running, phase: .online, mode: .fixedNode, probe: unlocatedProbe)),
             ("online-local", .derive(vmState: .running, phase: .online, mode: .hostDirect)),
             ("running-offline", .derive(vmState: .running, phase: .offline, mode: .offline)),
@@ -401,12 +402,18 @@ final class UXMatrixTests: XCTestCase {
         let states = Dictionary(uniqueKeysWithValues: fixtures)
         let unprobed = try XCTUnwrap(states["online-unprobed"])
         let proxy = try XCTUnwrap(states["online-proxy"])
+        let degraded = try XCTUnwrap(states["degraded-proxy"])
         let local = try XCTUnwrap(states["online-local"])
         let disconnected = try XCTUnwrap(states["disconnected"])
         XCTAssertEqual(unprobed.short, "未检测")
+        XCTAssertEqual(degraded.short, "东京 · 连接不稳定")
+        XCTAssertEqual(degraded.dot, .degraded)
         XCTAssertEqual(states["online-without-location"]?.short, "位置未知")
         XCTAssertEqual(states["online-without-location"]?.dot, .online)
         XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", unprobed), ("c", local)]).text, "2 个环境在线")
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", degraded)]).text, "2 个环境在线")
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", degraded)]).dot, .degraded)
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", degraded), ("b", disconnected)]).text, "b \(disconnected.short)")
         XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", disconnected)]).text, "b \(disconnected.short)")
         XCTAssertEqual(AccountStatusSpec.statusBarTitle([]).text, "0 个环境在线")
         try assertSheetMatrix("status-surfaces", title: "环境状态 · 侧栏、工具栏与状态栏", rows: rows,

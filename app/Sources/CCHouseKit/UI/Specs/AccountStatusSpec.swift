@@ -4,12 +4,13 @@ import SwiftUI
 
 struct AccountStatusSpec: Equatable {
     enum Dot: String, Encodable {
-        case neutral, online, disconnected
+        case neutral, online, degraded, disconnected
 
         var sidebarColor: Color {
             switch self {
             case .neutral: Palette.grayDot
             case .online: Palette.green
+            case .degraded: Palette.amber
             case .disconnected: Palette.red
             }
         }
@@ -18,6 +19,7 @@ struct AccountStatusSpec: Equatable {
             switch self {
             case .neutral: .systemGray
             case .online: .systemGreen
+            case .degraded: .systemOrange
             case .disconnected: .systemRed
             }
         }
@@ -30,7 +32,7 @@ struct AccountStatusSpec: Equatable {
 
     static func derive(vmState: AccountRuntime.VMState, phase: AccountPhase, mode: NetworkMode,
                        pendingBinding: Bool = false, probe: AccountConfig.Probe? = nil, awaitingStartup: Bool = false,
-                       startupFailed: Bool = false, connecting: Bool = false) -> Self {
+                       startupFailed: Bool = false, connecting: Bool = false, networkDegraded: Bool = false) -> Self {
         if vmState == .starting || awaitingStartup { return neutral("正在启动…") }
         if vmState == .stopping { return neutral("正在关机…") }
         if startupFailed { return neutral("未响应") }
@@ -49,6 +51,10 @@ struct AccountStatusSpec: Equatable {
             guard mode != .fixedNode || (!pendingBinding && probe != nil) else {
                 return neutral(network)
             }
+            if mode == .fixedNode, networkDegraded {
+                let text = "\(network) · 连接不稳定"
+                return .init(dot: .degraded, halo: false, short: text, long: text)
+            }
             return .init(dot: .online, halo: true, short: network, long: network)
         }
     }
@@ -57,8 +63,9 @@ struct AccountStatusSpec: Equatable {
         if let first = accounts.first(where: { $0.status.dot == .disconnected }) {
             return ("\(first.name) \(first.status.short)", first.status.dot)
         }
-        let online = accounts.filter { $0.status.dot == .online }.count
-        return ("\(online) 个环境在线", online > 0 ? .online : .neutral)
+        let online = accounts.filter { $0.status.dot == .online || $0.status.dot == .degraded }.count
+        let hasDegraded = accounts.contains { $0.status.dot == .degraded }
+        return ("\(online) 个环境在线", hasDegraded ? .degraded : (online > 0 ? .online : .neutral))
     }
 
     static func networkLabel(mode: NetworkMode, pendingBinding: Bool, probe: AccountConfig.Probe?) -> String {
@@ -91,7 +98,8 @@ extension AccountRuntime {
         return .derive(vmState: vmState, phase: phase, mode: activeMode,
                        pendingBinding: NodeWizard.needsBinding(self), probe: displayedProbe,
                        awaitingStartup: awaitingGuestStartup, startupFailed: guestStartupError != nil,
-                       connecting: phase == .pausedDisconnected && !showsDisconnect)
+                       connecting: phase == .pausedDisconnected && !showsDisconnect,
+                       networkDegraded: networkDegraded)
     }
 
     var workspaceSidebarStatus: String { accountStatus.long }

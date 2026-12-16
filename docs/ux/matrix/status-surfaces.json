@@ -99,6 +99,15 @@
     "toolbar" : "东京"
   },
   {
+    "dot" : "degraded",
+    "halo" : false,
+    "id" : "degraded-proxy",
+    "sidebar" : "东京 · 连接不稳定",
+    "statusMenu" : "东京 · 连接不稳定",
+    "statusTitle" : "1 个环境在线",
+    "toolbar" : "东京 · 连接不稳定"
+  },
+  {
     "dot" : "online",
     "halo" : true,
     "id" : "online-without-location",

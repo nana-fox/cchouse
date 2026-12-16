@@ -3122,6 +3122,15 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(running.vmState, .running)
         XCTAssertNil(running.powerControl.restartRefusal, "running account enables gateway restart button")
         try shot("banner-gateway-restart", DisconnectBanner(rt: running, restartRequired: true).frame(width: 720), model: model)
+        try shot("banner-degraded", BrowserDegradedBanner(rt: running).frame(width: 720), model: model)
+        try shot("banner-degraded-dark", BrowserDegradedBanner(rt: running).frame(width: 720), model: model, dark: true)
+
+        var highLatency = fixed
+        highLatency.lastProbe = .init(ip: "198.51.100.42", location: "东京, 日本", isp: "Example ISP",
+                                      latencyMs: 2850, checkedAt: Date())
+        let highLatencyRuntime = AccountRuntime(config: highLatency, store: model.store)
+        highLatencyRuntime.setVMStateForTesting(.running)
+        try shot("node-card-high-latency", NodeCard(rt: highLatencyRuntime, compact: true).frame(width: 420), model: model)
         let busyPermit = running.beginOperation(.reset)
         XCTAssertNotNil(busyPermit)
         XCTAssertNotNil(running.powerControl.restartRefusal, "busy account disables gateway restart button")

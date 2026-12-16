@@ -25,6 +25,54 @@ public enum XrayDiagnostics {
     /// Labels that describe a failure (shown in the wizard's error bar).
     public static var failureLabels: Set<String> { Set(causes.map(\.label)).union(["其他错误"]) }
 
+    /// Failure categories representing upstream connection / DNS errors in the in-memory sliding window.
+    public static let upstreamConnectFailureLabels: Set<String> = [
+        "连接上游失败",
+        "域名解析失败",
+    ]
+
+    /// Failure categories representing TLS/REALITY handshake, auth, or config errors in the in-memory sliding window.
+    public static let tlsOrAuthFailureLabels: Set<String> = [
+        "TLS/REALITY 握手失败",
+        "REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）",
+        "上游认证失败",
+        "配置被拒绝",
+    ]
+
+    /// In-memory sliding-window snapshot of recent categorized Xray failures (labels + counts only).
+    public struct RecentFailureSummary: Equatable, Sendable {
+        public static let defaultWindowSeconds = 60
+        public static let upstreamConnectThreshold = 5
+        public static let tlsOrAuthThreshold = 2
+
+        public let windowSeconds: Int
+        public let upstreamConnectCount: Int
+        public let tlsOrAuthCount: Int
+        public let byCategory: [String: Int]
+
+        public static let empty = RecentFailureSummary(
+            windowSeconds: defaultWindowSeconds,
+            upstreamConnectCount: 0,
+            tlsOrAuthCount: 0,
+            byCategory: [:]
+        )
+
+        public init(windowSeconds: Int = defaultWindowSeconds,
+                    upstreamConnectCount: Int,
+                    tlsOrAuthCount: Int,
+                    byCategory: [String: Int]) {
+            self.windowSeconds = windowSeconds
+            self.upstreamConnectCount = upstreamConnectCount
+            self.tlsOrAuthCount = tlsOrAuthCount
+            self.byCategory = byCategory
+        }
+
+        public var isHighFrequencyDegraded: Bool {
+            upstreamConnectCount >= Self.upstreamConnectThreshold
+                || tlsOrAuthCount >= Self.tlsOrAuthThreshold
+        }
+    }
+
     /// The category of one output line, or nil for routine lines (info, access logs).
     public static func category(of line: String) -> String? {
         let l = line.lowercased()
@@ -88,60 +136,161 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
         }
     }
 
+    private static let maxRecentFailureEvents = 4096
+
     private let lock = NSLock()
     private let sink: Sink
     private var pending = Data()
     private var last: String?
     private var seenFailures: [String] = []
+    private var recentFailureEvents: [(timestamp: Date, label: String)] = []
+    private let windowSeconds: Int
     private let clock: () -> Date
+    private let onFailureRecorded: (@Sendable () -> Void)?
 
     /// Creates/truncates `url` as 0600.
-    public convenience init(url: URL, limit: Int = 64 * 1024, clock: @escaping () -> Date = Date.init) throws {
-        self.init(sink: try Sink(url: url, limit: limit), clock: clock)
+    public convenience init(url: URL, limit: Int = 64 * 1024,
+                            windowSeconds: Int = XrayDiagnostics.RecentFailureSummary.defaultWindowSeconds,
+                            clock: @escaping () -> Date = Date.init,
+                            onFailureRecorded: (@Sendable () -> Void)? = nil) throws {
+        self.init(sink: try Sink(url: url, limit: limit), windowSeconds: max(1, windowSeconds),
+                  clock: clock, onFailureRecorded: onFailureRecorded)
     }
 
-    private init(sink: Sink, clock: @escaping () -> Date) {
+    private init(sink: Sink, windowSeconds: Int, clock: @escaping () -> Date,
+                 onFailureRecorded: (@Sendable () -> Void)?) {
         self.sink = sink
+        self.windowSeconds = windowSeconds
         self.clock = clock
+        self.onFailureRecorded = onFailureRecorded
     }
 
     /// A log for the next child that appends to this one's file under the same byte budget, with its
-    /// own line buffer and failure labels (nothing of this child's unfinished output carries over).
-    public func forkAppending() -> XrayDiagnosticLog { XrayDiagnosticLog(sink: sink, clock: clock) }
+    /// own line buffer, failure labels, and fresh sliding window (nothing carries over across children).
+    public func forkAppending() -> XrayDiagnosticLog {
+        XrayDiagnosticLog(sink: sink, windowSeconds: windowSeconds, clock: clock, onFailureRecorded: onFailureRecorded)
+    }
 
     /// Distinct failure categories seen so far, in order (memory only; labels from `XrayDiagnostics`).
     public var failures: [String] { lock.withLock { seenFailures } }
 
-    public func feed(_ data: Data) {
+    /// Categorized failure counts within the in-memory sliding window (labels + counts only).
+    public func recentFailures() -> XrayDiagnostics.RecentFailureSummary {
         lock.withLock {
+            let now = clock()
+            pruneRecentFailuresLocked(now: now)
+            var upstreamConnect = 0
+            var tlsOrAuth = 0
+            var byCategory: [String: Int] = [:]
+            for event in recentFailureEvents {
+                byCategory[event.label, default: 0] += 1
+                if XrayDiagnostics.upstreamConnectFailureLabels.contains(event.label) {
+                    upstreamConnect += 1
+                } else if XrayDiagnostics.tlsOrAuthFailureLabels.contains(event.label) {
+                    tlsOrAuth += 1
+                }
+            }
+            return XrayDiagnostics.RecentFailureSummary(
+                windowSeconds: windowSeconds,
+                upstreamConnectCount: upstreamConnect,
+                tlsOrAuthCount: tlsOrAuth,
+                byCategory: byCategory
+            )
+        }
+    }
+
+    /// Seconds remaining until `recentFailures().isHighFrequencyDegraded` expires (nil when not degraded).
+    public func degradedTimeRemaining() -> TimeInterval? {
+        lock.withLock {
+            let now = clock()
+            pruneRecentFailuresLocked(now: now)
+            let window = TimeInterval(windowSeconds)
+            let upstream = recentFailureEvents
+                .filter { XrayDiagnostics.upstreamConnectFailureLabels.contains($0.label) }
+                .map(\.timestamp)
+            let tlsOrAuth = recentFailureEvents
+                .filter { XrayDiagnostics.tlsOrAuthFailureLabels.contains($0.label) }
+                .map(\.timestamp)
+
+            var expiresAt: Date?
+            let upstreamThreshold = XrayDiagnostics.RecentFailureSummary.upstreamConnectThreshold
+            if upstream.count >= upstreamThreshold {
+                let candidate = upstream[upstream.count - upstreamThreshold].addingTimeInterval(window)
+                expiresAt = expiresAt.map { max($0, candidate) } ?? candidate
+            }
+            let tlsThreshold = XrayDiagnostics.RecentFailureSummary.tlsOrAuthThreshold
+            if tlsOrAuth.count >= tlsThreshold {
+                let candidate = tlsOrAuth[tlsOrAuth.count - tlsThreshold].addingTimeInterval(window)
+                expiresAt = expiresAt.map { max($0, candidate) } ?? candidate
+            }
+            return expiresAt.map { max(0, $0.timeIntervalSince(now)) }
+        }
+    }
+
+    public func feed(_ data: Data) {
+        let recordedFailure: Bool = lock.withLock {
+            var recorded = false
             pending.append(data)
             while let nl = pending.firstIndex(of: 0x0A) {
-                classify(pending[pending.startIndex..<nl])
+                if classify(pending[pending.startIndex..<nl]) { recorded = true }
                 pending.removeSubrange(pending.startIndex...nl)
             }
             // A runaway line is classified by its head and dropped, never buffered without bound.
-            if pending.count > 16 * 1024 { classify(pending); pending.removeAll() }
+            if pending.count > 16 * 1024 {
+                if classify(pending) { recorded = true }
+                pending.removeAll()
+            }
+            return recorded
         }
+        if recordedFailure { onFailureRecorded?() }
     }
 
     /// The child exited: classify any unterminated tail, then record the status (a number only).
     public func finish(status: Int32) {
-        lock.withLock {
-            if !pending.isEmpty { classify(pending); pending.removeAll() }
-            emit("已退出", detail: " (status \(status))")
+        let recordedFailure: Bool = lock.withLock {
+            var recorded = false
+            if !pending.isEmpty {
+                if classify(pending) { recorded = true }
+                pending.removeAll()
+            }
+            emit("已退出", detail: " (status \(status))", now: clock())
+            return recorded
+        }
+        if recordedFailure { onFailureRecorded?() }
+    }
+
+    private func pruneRecentFailuresLocked(now: Date) {
+        let cutoff = now.addingTimeInterval(-TimeInterval(windowSeconds))
+        if let firstActive = recentFailureEvents.firstIndex(where: { $0.timestamp > cutoff }) {
+            if firstActive > 0 { recentFailureEvents.removeFirst(firstActive) }
+        } else {
+            recentFailureEvents.removeAll()
         }
     }
 
-    private func classify(_ line: Data) {
-        guard let label = XrayDiagnostics.category(of: String(decoding: line, as: UTF8.self)) else { return }
-        guard label != last else { return } // collapse repeats
-        emit(label, detail: "")
+    private func classify(_ line: Data) -> Bool {
+        guard let label = XrayDiagnostics.category(of: String(decoding: line, as: UTF8.self)) else { return false }
+        let now = clock()
+        var recordedFailure = false
+        if XrayDiagnostics.failureLabels.contains(label) {
+            pruneRecentFailuresLocked(now: now)
+            recentFailureEvents.append((timestamp: now, label: label))
+            if recentFailureEvents.count > Self.maxRecentFailureEvents {
+                recentFailureEvents.removeFirst(recentFailureEvents.count - Self.maxRecentFailureEvents)
+            }
+            recordedFailure = true
+        }
+        // On-disk log collapses consecutive repeats to preserve the 64 KB cap.
+        if label != last {
+            emit(label, detail: "", now: now)
+        }
+        return recordedFailure
     }
 
-    private func emit(_ label: String, detail: String) {
+    private func emit(_ label: String, detail: String, now: Date) {
         last = label
         if XrayDiagnostics.failureLabels.contains(label), !seenFailures.contains(label) { seenFailures.append(label) }
-        let ts = ISO8601DateFormatter().string(from: clock())
+        let ts = ISO8601DateFormatter().string(from: now)
         sink.write(Data("\(ts) xray: \(label)\(detail)\n".utf8))
     }
 }

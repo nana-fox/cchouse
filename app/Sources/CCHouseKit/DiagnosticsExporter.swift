@@ -15,6 +15,7 @@ struct DiagnosticsExporter {
         var lastError: String?
         var claudeLoggedIn: Bool?
         var claudePlan: String?
+        var recentXrayFailures: XrayDiagnostics.RecentFailureSummary? = nil
     }
 
     let paths: CCHPaths
@@ -116,6 +117,20 @@ struct DiagnosticsExporter {
             if let probe = c.lastProbe {
                 o["last_probe"] = ["exit_ip": Redactor.keepsIPv4(probe.ip) ? "private" : "public(已打码)",
                                    "latency_ms": probe.latencyMs, "checked_at": ISO8601DateFormatter().string(from: probe.checkedAt)]
+            }
+            if let recent = a.recentXrayFailures {
+                var categories: [String: Int] = [:]
+                for (label, count) in recent.byCategory
+                where count > 0 && XrayDiagnostics.failureLabels.contains(label) {
+                    categories[label] = count
+                }
+                o["xray_recent_failures"] = [
+                    "window_seconds": recent.windowSeconds,
+                    "upstream_connect_count": recent.upstreamConnectCount,
+                    "tls_or_auth_count": recent.tlsOrAuthCount,
+                    "high_frequency_degraded": recent.isHighFrequencyDegraded,
+                    "by_category": categories,
+                ]
             }
             list.append(o)
             // Xray log: only well-formed category lines (XrayDiagnostics) survive; capped, and redacted again.
