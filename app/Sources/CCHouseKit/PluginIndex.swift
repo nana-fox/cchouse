@@ -77,36 +77,6 @@ struct PluginIndex: Sendable {
         }
     }
 
-    private struct Envelope: Decodable {
-        let payload: String
-        let signatures: [Signature]
-
-        private enum CodingKeys: String, CodingKey, CaseIterable { case payload, signatures }
-
-        init(from decoder: Decoder) throws {
-            let fields = try PluginJSON.closed(decoder, keys: CodingKeys.self)
-            payload = try fields.decode(String.self, forKey: .payload)
-            signatures = try fields.decode([Signature].self, forKey: .signatures)
-            guard (1...4).contains(signatures.count) else { throw PluginStoreError.pluginInvalid }
-        }
-    }
-
-    private struct Signature: Decodable {
-        let keyID: String
-        let bytes: Data
-
-        private enum CodingKeys: String, CodingKey, CaseIterable { case keyID = "key_id", sig }
-
-        init(from decoder: Decoder) throws {
-            let fields = try PluginJSON.closed(decoder, keys: CodingKeys.self)
-            keyID = try fields.decode(String.self, forKey: .keyID)
-            guard keyID.wholeMatch(of: #/[0-9a-f]{16}/#) != nil,
-                  let bytes = PluginIndex.decodeBase64URL(try fields.decode(String.self, forKey: .sig)),
-                  bytes.count == 64 else { throw PluginStoreError.pluginInvalid }
-            self.bytes = bytes
-        }
-    }
-
     private struct Payload: Decodable {
         let version: Int
         let serial: UInt64
@@ -142,28 +112,12 @@ struct PluginIndex: Sendable {
     ]
 
     static func verify(_ data: Data, keys: [Curve25519.Signing.PublicKey], now: Date) throws -> Self {
-        let envelope: Envelope
+        let envelope: SignedIndexEnvelope
         let payload: Payload
-        let raw: Data
         do {
-            envelope = try PluginJSON.decode(Envelope.self, from: data, limit: maxBytes)
-            guard let decoded = decodeBase64URL(envelope.payload) else { throw PluginStoreError.pluginInvalid }
-            raw = decoded
-            let messageV1 = Data("cchouse-plugin-index-v1\0".utf8) + raw
-            let messageV2 = Data("cchouse-plugin-index-v2\0".utf8) + raw
-            func hasValidSignature(for message: Data) -> Bool {
-                keys.contains { key in
-                    let id = String(PluginTreeDigest.hex(SHA256.hash(data: key.rawRepresentation)).prefix(16))
-                    return envelope.signatures.contains { $0.keyID == id && key.isValidSignature($0.bytes, for: message) }
-                }
-            }
-            let validV2 = hasValidSignature(for: messageV2)
-            let validV1 = hasValidSignature(for: messageV1)
-            guard validV1 || validV2 else { throw PluginStoreError.pluginInvalid }
-            payload = try PluginJSON.decode(Payload.self, from: raw, limit: maxBytes)
-            guard (payload.version == 2 && validV2) || (payload.version == 1 && validV1) else {
-                throw PluginStoreError.pluginInvalid
-            }
+            envelope = try PluginJSON.decode(SignedIndexEnvelope.self, from: data, limit: maxBytes)
+            payload = try envelope.verifiedPayload(Payload.self, version: \.version, domain: "cchouse-plugin-index",
+                                                   keys: keys, limit: maxBytes)
         } catch {
             throw PluginStoreError.pluginInvalid
         }
@@ -173,7 +127,7 @@ struct PluginIndex: Sendable {
               now >= issued.addingTimeInterval(-300) else { throw PluginStoreError.pluginInvalid }
         guard now <= expires else { throw PluginStoreError.indexExpired }
         return Self(version: payload.version, serial: payload.serial, issuedAt: payload.issuedAt, issued: issued,
-                    expiresAt: expires, payloadSHA256: PluginTreeDigest.hex(SHA256.hash(data: raw)),
+                    expiresAt: expires, payloadSHA256: PluginTreeDigest.hex(SHA256.hash(data: envelope.payload)),
                     plugins: payload.plugins)
     }
 
@@ -188,26 +142,8 @@ struct PluginIndex: Sendable {
         self.plugins = plugins
     }
 
-    private static func decodeBase64URL(_ text: String) -> Data? {
-        guard !text.isEmpty, text.utf8.allSatisfy({
-            switch $0 {
-            case 45, 48...57, 65...90, 95, 97...122: return true
-            default: return false
-            }
-        }) else { return nil }
-        let base64 = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        let padding = String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
-        guard let data = Data(base64Encoded: base64 + padding),
-              data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == text else { return nil }
-        return data
-    }
-
     static func date(_ text: String) -> Date? {
-        guard text.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z/#) != nil else { return nil }
-        let formatter = ISO8601DateFormatter()
-        guard let date = formatter.date(from: text), formatter.string(from: date) == text else { return nil }
-        return date
+        SignedIndexEnvelope.date(text)
     }
 
     static func timestamp(_ date: Date) -> String {

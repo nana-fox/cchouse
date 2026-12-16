@@ -14,29 +14,15 @@ public enum DesktopAppRules {
     public static func digest(_ data: Data) -> String { PluginTreeDigest.hex(SHA256.hash(data: data)) }
 
     public static func keyID(_ key: Curve25519.Signing.PublicKey) -> String {
-        String(digest(key.rawRepresentation).prefix(16))
+        SignedIndexEnvelope.keyID(key)
     }
 
     public static func base64URL(_ bytes: Data) -> String {
-        bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    }
-
-    static func decodeBase64URL(_ value: String) throws -> Data {
-        guard !value.isEmpty else { throw DesktopAppError.invalidDocument }
-        let base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        let padding = String(repeating: "=", count: (4 - value.utf8.count % 4) % 4)
-        guard let bytes = Data(base64Encoded: base64 + padding), base64URL(bytes) == value else {
-            throw DesktopAppError.invalidDocument
-        }
-        return bytes
+        SignedIndexEnvelope.base64URL(bytes)
     }
 
     public static func date(_ text: String) -> Date? {
-        guard text.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z/#) != nil else { return nil }
-        let formatter = ISO8601DateFormatter()
-        guard let date = formatter.date(from: text), formatter.string(from: date) == text else { return nil }
-        return date
+        SignedIndexEnvelope.date(text)
     }
 
     static func text(_ value: String, limit: Int) -> Bool {
@@ -249,37 +235,6 @@ public struct DesktopAppIndex: Sendable {
         }
     }
 
-    private struct Signature: Decodable {
-        let keyID: String
-        let bytes: Data
-
-        enum CodingKeys: String, CodingKey, CaseIterable { case keyID = "key_id", sig }
-
-        init(from decoder: Decoder) throws {
-            let c = try PluginJSON.closed(decoder, keys: CodingKeys.self)
-            keyID = try c.decode(String.self, forKey: .keyID)
-            bytes = try DesktopAppRules.decodeBase64URL(c.decode(String.self, forKey: .sig))
-            guard keyID.wholeMatch(of: #/[0-9a-f]{16}/#) != nil, bytes.count == 64 else {
-                throw DesktopAppError.invalidDocument
-            }
-        }
-    }
-
-    private struct Envelope: Decodable {
-        let payload: Data
-        let signatures: [Signature]
-
-        enum CodingKeys: String, CodingKey, CaseIterable { case payload, signatures }
-
-        init(from decoder: Decoder) throws {
-            let c = try PluginJSON.closed(decoder, keys: CodingKeys.self)
-            payload = try DesktopAppRules.decodeBase64URL(c.decode(String.self, forKey: .payload))
-            signatures = try c.decode([Signature].self, forKey: .signatures)
-            guard (1...4).contains(signatures.count), Set(signatures.map(\.keyID)).count == signatures.count
-            else { throw DesktopAppError.invalidDocument }
-        }
-    }
-
     private struct Payload: Decodable {
         let version: Int
         let serial: UInt64
@@ -314,22 +269,17 @@ public struct DesktopAppIndex: Sendable {
 
     public static func verify(_ data: Data, keys: [Curve25519.Signing.PublicKey] = productionKeys,
                               now: Date = Date()) throws -> Self {
-        let envelope = try PluginJSON.decode(Envelope.self, from: data, limit: maxBytes)
-        guard (1...2).contains(keys.count) else { throw DesktopAppError.invalidSignature }
-        let messageV1 = Data("cchouse-desktop-app-index-v1\0".utf8) + envelope.payload
-        let messageV2 = Data("cchouse-desktop-app-index-v2\0".utf8) + envelope.payload
-        func hasValidSignature(for message: Data) -> Bool {
-            keys.contains { key in
-                let id = DesktopAppRules.keyID(key)
-                return envelope.signatures.contains { $0.keyID == id && key.isValidSignature($0.bytes, for: message) }
-            }
-        }
-        let validV2 = hasValidSignature(for: messageV2)
-        let validV1 = hasValidSignature(for: messageV1)
-        guard validV1 || validV2 else { throw DesktopAppError.invalidSignature }
-
-        let payload = try PluginJSON.decode(Payload.self, from: envelope.payload, limit: maxBytes)
-        guard (payload.version == 2 && validV2) || (payload.version == 1 && validV1) else {
+        let envelope: SignedIndexEnvelope
+        let payload: Payload
+        do {
+            envelope = try PluginJSON.decode(SignedIndexEnvelope.self, from: data, limit: maxBytes)
+            guard envelope.hasUniqueKeyIDs else { throw DesktopAppError.invalidDocument }
+            guard (1...2).contains(keys.count) else { throw DesktopAppError.invalidSignature }
+            payload = try envelope.verifiedPayload(Payload.self, version: \.version, domain: "cchouse-desktop-app-index",
+                                                   keys: keys, limit: maxBytes)
+        } catch SignedIndexEnvelope.Failure.invalidDocument {
+            throw DesktopAppError.invalidDocument
+        } catch SignedIndexEnvelope.Failure.invalidSignature {
             throw DesktopAppError.invalidSignature
         }
         guard let issued = DesktopAppRules.date(payload.issuedAt), let expires = DesktopAppRules.date(payload.expiresAt),
