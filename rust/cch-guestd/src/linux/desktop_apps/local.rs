@@ -345,7 +345,7 @@ impl Runtime {
                     process::slice(self.user.uid()).join(instance.unit())
                 };
                 let instance = inner.instance.as_mut().ok_or_else(store::invalid)?;
-                if group == expected_main {
+                if group == expected_main && instance.main.is_none() {
                     instance.main = Some((pid, self.pid_start_time(pid)?));
                 }
                 self.register_process(instance, group, pid)?;
@@ -378,7 +378,7 @@ impl Runtime {
                 };
                 {
                     let instance = inner.instance.as_mut().ok_or_else(store::invalid)?;
-                    if group == expected_main {
+                    if group == expected_main && instance.main.is_none() {
                         instance.main = Some((pid, self.pid_start_time(pid)?));
                     }
                     self.register_process(instance, group.clone(), pid)?;
@@ -446,6 +446,10 @@ impl Runtime {
                 return Err(store::invalid());
             }
 
+            let cold_starting = inner.instance.as_ref().is_some_and(|instance| {
+                let main_group = process::slice(self.user.uid()).join(instance.unit());
+                inner.cold_starting(now, &main_group)
+            });
             if inner.instance.is_none() {
                 // I-8: cold start directly with URL on the main unit cch-desktop-<id>.service.
                 if self.proof(&inner, None) != super::Proof::Clear {
@@ -458,7 +462,7 @@ impl Runtime {
                 inner.deeplink_history.push_back(now);
                 self.reserve_launch(&mut inner, unit, LaunchKind::Deliver(Some(url)), true, now)
                     .map_err(|_| store::invalid())?
-            } else if !inner.window_seen {
+            } else if cold_starting {
                 // I-8: cold start still in progress -> enqueue without starting a new unit.
                 inner.deeplink_history.push_back(now);
                 inner

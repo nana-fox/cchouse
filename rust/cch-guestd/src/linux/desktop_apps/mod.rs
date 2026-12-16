@@ -225,6 +225,13 @@ impl Inner {
         self.launches.values().any(|launch| launch.in_flight)
     }
 
+    fn cold_starting(&self, now: Instant, main_group: &Path) -> bool {
+        !self.window_seen
+            && self.launches.get(main_group).is_some_and(|launch| {
+                now.saturating_duration_since(launch.reserved_at) < COLD_START_SELF_HEAL
+            })
+    }
+
     fn mime_cached_valid(&self, now: Instant) -> bool {
         self.mime_cache.as_ref().is_some_and(|cache| {
             self.session.is_some()
@@ -598,6 +605,7 @@ impl Runtime {
                             }) =>
                     {
                         inner.instance = Some(instance);
+                        inner.window_seen = true;
                     }
                     Ok(None) => {}
                     _ => inner.instance_unverified = true,
@@ -1401,6 +1409,25 @@ impl Runtime {
         if let Some((nudge_pids, instance_id, intent_gen)) = focus_nudge {
             let runtime = Arc::clone(self);
             let run_nudge = move || {
+                // Re-verify focus_intent before invoking X11 activate in case host
+                // Operation::Activate or Local::Browser cancelled it while lock was dropped.
+                let still_valid = runtime.inner.lock().is_ok_and(|inner| {
+                    inner.focus_intent.as_ref().is_some_and(|intent| {
+                        intent.instance_id == instance_id
+                            && intent.session_generation == intent_gen
+                    }) && inner
+                        .instance
+                        .as_ref()
+                        .is_some_and(|instance| instance.id == instance_id && !instance.stopping)
+                        && inner.generation == intent_gen
+                        && !inner.shutdown
+                        && inner.lease.is_none()
+                        && inner.active_job.is_none()
+                        && inner.policy.allow_launch
+                });
+                if !still_valid {
+                    return;
+                }
                 if let Ok(Some(snapshot)) = runtime.activate_window(&nudge_pids, true)
                     && let Ok(mut inner) = runtime.inner.lock()
                     && inner
@@ -2162,7 +2189,8 @@ impl Runtime {
     ) -> Result<(MutexGuard<'a, Inner>, String), &'static str> {
         let installed = self.check_launch(&inner, policy_generation)?;
         if let Some(instance) = &inner.instance {
-            if !inner.window_seen {
+            let main_group = process::slice(self.user.uid()).join(instance.unit());
+            if inner.cold_starting(Instant::now(), &main_group) {
                 // I-8: cold start in progress -> fold and return existing instance_id without starting any unit.
                 let id = instance.id.clone();
                 return Ok((inner, id));
@@ -2199,10 +2227,15 @@ impl Runtime {
                 return Err("stale_instance");
             }
             let installed = self.check_launch(&inner, policy_generation)?;
-            let reservation = if let Some(instance_id) =
-                inner.instance.as_ref().map(|instance| instance.id.clone())
+            let reservation = if let Some((instance_id, main_group)) =
+                inner.instance.as_ref().map(|instance| {
+                    (
+                        instance.id.clone(),
+                        process::slice(self.user.uid()).join(instance.unit()),
+                    )
+                })
             {
-                if !inner.window_seen {
+                if inner.cold_starting(Instant::now(), &main_group) {
                     return Ok((inner, instance_id));
                 }
                 inner.unit_seq = inner.unit_seq.saturating_add(1);
@@ -3268,7 +3301,9 @@ mod tests {
         let launch_handle = std::thread::spawn(move || rt_launch.local(1, local::Local::Launch));
         let _unit = entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Clear instance so shutdown exercises the `None` proof branch after waiting for in_flight.
+        // Clear instance BEFORE invoking shutdown so shutdown hits the `None` proof branch
+        // and genuinely blocks waiting for `in_flight` to drain.
+        h.runtime.inner.lock().unwrap().instance = None;
         let rt_shutdown = Arc::clone(&h.runtime);
         let shutdown_handle = std::thread::spawn(move || rt_shutdown.shutdown());
 
@@ -3280,14 +3315,20 @@ mod tests {
             assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // Release the in-flight launch shortly after shutdown started waiting.
-        h.runtime.inner.lock().unwrap().instance = None;
+        // Shutdown must still be waiting while the in-flight launch has not completed.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !shutdown_handle.is_finished(),
+            "shutdown must wait while a launch is still in flight"
+        );
+
         release_tx.send(()).unwrap();
         let _ = launch_handle.join().unwrap();
         assert_eq!(shutdown_handle.join().unwrap(), Ok(()));
     }
 
-    // I-6: tick() never removes a cold-starting instance while start is in flight.
+    // I-6: tick() never removes a cold-starting instance while start is in flight,
+    // even if reserved_at is older than the 10s cold-start self-heal threshold.
     #[tokio::test]
     async fn tick_never_removes_cold_starting_instance_while_start_is_in_flight() {
         let h = Harness::new();
@@ -3305,6 +3346,15 @@ mod tests {
         let rt_launch = Arc::clone(&h.runtime);
         let launch_handle = std::thread::spawn(move || rt_launch.local(1, local::Local::Launch));
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Backdate reserved_at past COLD_START_SELF_HEAL (10s) so that only `!any_in_flight`
+        // prevents tick() from removing the instance.
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            let main_group = h.group_for(&inner.instance.as_ref().unwrap().unit());
+            inner.launches.get_mut(&main_group).unwrap().reserved_at =
+                Instant::now() - Duration::from_secs(11);
+        }
 
         let mut probe = h.probe();
         h.runtime.tick(&mut probe);
@@ -3966,5 +4016,86 @@ mod tests {
             h.runtime.apply_session(&mut inner, Some("sess-new".into()));
             assert!(inner.mime_cache.is_none());
         }
+    }
+
+    // P1-1: restored windowless instance (empty launches, window_seen=false, live pids, no window)
+    // must not permanently fold Launch or queue Callback.
+    #[tokio::test]
+    async fn restored_windowless_instance_launches_act_and_link_units_without_folding() {
+        let h = Harness::new();
+        let id = "9".repeat(32);
+        let main_unit = format!("cch-desktop-{id}.service");
+        let main_group = h.group_for(&main_unit);
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            inner.instance = Some(Instance {
+                id: id.clone(),
+                version: "1.0.0-1".into(),
+                groups: BTreeMap::from([(main_group.clone(), Some(fake_identity(100)))]),
+                spawned: BTreeMap::from([(777, 777)]),
+                main: Some((777, 777)),
+                stopping: false,
+                stop_unverified: false,
+            });
+            // Simulate a restored instance with empty in-memory launches and window_seen=false.
+            inner.launches.clear();
+            inner.window_seen = false;
+        }
+        h.live_pids.lock().unwrap().insert(777);
+        *h.window_activate_result.lock().unwrap() = None;
+
+        // Launch must spawn a unique -act-<seq> unit rather than folding.
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        let (act_unit, act_body) = h.started_units.lock().unwrap().last().unwrap().clone();
+        assert!(
+            act_unit.starts_with(&format!("cch-desktop-{id}-act-")),
+            "expected -act- unit, got {act_unit}"
+        );
+        assert_eq!(
+            act_body,
+            vec!["/usr/local/bin/cch-desktop-client", "managed"]
+        );
+
+        // Callback must spawn a unique -link-<seq> unit immediately rather than queuing.
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=restored".into(),
+                },
+            )
+            .unwrap();
+        assert!(h.runtime.inner.lock().unwrap().pending_deeplinks.is_empty());
+        let (link_unit, link_body) = h.started_units.lock().unwrap().last().unwrap().clone();
+        assert!(
+            link_unit.starts_with(&format!("cch-desktop-{id}-link-")),
+            "expected -link- unit, got {link_unit}"
+        );
+        assert_eq!(
+            link_body,
+            vec!["/usr/local/bin/cch-desktop-client", "receive"]
+        );
+    }
+
+    // P2-8: Local::Managed only sets instance.main when it is None.
+    #[tokio::test]
+    async fn managed_does_not_overwrite_existing_main_pid() {
+        let h = Harness::new();
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        let (main_unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        let main_group = h.group_for(&main_unit);
+        h.pid_cgroups.lock().unwrap().insert(801, main_group.clone());
+        h.pid_cgroups.lock().unwrap().insert(802, main_group);
+
+        h.runtime.local(801, local::Local::Managed).unwrap();
+        assert_eq!(
+            h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().main,
+            Some((801, 801))
+        );
+        h.runtime.local(802, local::Local::Managed).unwrap();
+        assert_eq!(
+            h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().main,
+            Some((801, 801))
+        );
     }
 }
