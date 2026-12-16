@@ -1,5 +1,6 @@
 mod artifact;
 mod local;
+mod mime_index;
 mod process;
 mod session;
 mod store;
@@ -93,6 +94,8 @@ type BrowserOpenHook = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 type RevokedStoreHook = Arc<dyn Fn(&[String]) -> Result<(), &'static str> + Send + Sync>;
 #[cfg(test)]
 type InstalledIdentitiesHook = Arc<dyn Fn() -> BTreeSet<process::Identity> + Send + Sync>;
+#[cfg(test)]
+type MimeHealHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 #[derive(Default)]
@@ -115,6 +118,7 @@ struct TestHooks {
     browser_open: Option<BrowserOpenHook>,
     revoked_store: Option<RevokedStoreHook>,
     installed_identities: Option<InstalledIdentitiesHook>,
+    mime_heal: Option<MimeHealHook>,
 }
 
 pub(super) struct Runtime {
@@ -124,6 +128,7 @@ pub(super) struct Runtime {
     services: Arc<Supervisor>,
     chromium: Arc<ChromiumPauseController>,
     inner: Mutex<Inner>,
+    mime_heal_lock: Mutex<()>,
     reprobe: Mutex<SessionProbeBackoff>,
     reprobe_seq: AtomicU64,
     events: broadcast::Sender<(String, Value)>,
@@ -218,6 +223,8 @@ struct Inner {
     deeplink_history: VecDeque<Instant>,
     focus_intent: Option<FocusIntent>,
     mime_cache: Option<MimeCache>,
+    last_session_ready: bool,
+    mime_heal_pending: bool,
 }
 
 impl Inner {
@@ -533,6 +540,7 @@ impl Connection {
                     runtime.emit(&inner, event, payload);
                 }
             }
+            Deferred::MimeHeal => runtime.maybe_heal_mime_index(),
         });
     }
 }
@@ -543,6 +551,7 @@ enum Deferred {
     Package(Box<store::Job>, String, u64),
     Stop(String),
     Event(Event, Value),
+    MimeHeal,
 }
 
 impl Runtime {
@@ -568,6 +577,7 @@ impl Runtime {
             event_owner: watch::channel(None).0,
             capabilities: AtomicU8::new(0),
             inner: Mutex::new(Inner::default()),
+            mime_heal_lock: Mutex::new(()),
             reprobe: Mutex::new(SessionProbeBackoff::default()),
             reprobe_seq: AtomicU64::new(0),
             #[cfg(test)]
@@ -610,10 +620,16 @@ impl Runtime {
                     Ok(None) => {}
                     _ => inner.instance_unverified = true,
                 }
+                inner.mime_heal_pending = true;
             }
             let runtime = Arc::clone(&runtime);
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(artifact::mount_share).await;
+                if Path::new(session::SEED).is_file() {
+                    let active = Arc::clone(&runtime);
+                    let _ =
+                        tokio::task::spawn_blocking(move || active.maybe_heal_mime_index()).await;
+                }
                 let mut probe = None;
                 loop {
                     let active = Arc::clone(&runtime);
@@ -754,6 +770,79 @@ impl Runtime {
             } else {
                 inner.mime_cache = None;
             }
+        }
+    }
+
+    fn mime_heal_gate_open_locked(inner: &Inner) -> bool {
+        !inner.shutdown
+            && inner.active_job.is_none()
+            && inner.lease.is_none()
+            && !inner.reconciling
+    }
+
+    fn spawn_mime_heal(self: &Arc<Self>) {
+        let runtime = Arc::clone(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || runtime.maybe_heal_mime_index());
+        } else {
+            runtime.maybe_heal_mime_index();
+        }
+    }
+
+    /// I-16..I-19: Runs mimeinfo.cache hot-heal & read-only Portal diagnostics strictly outside `inner` lock.
+    fn maybe_heal_mime_index(&self) {
+        let Ok(_heal_guard) = self.mime_heal_lock.lock() else {
+            return;
+        };
+        let gate_ok = self
+            .inner
+            .lock()
+            .is_ok_and(|inner| Self::mime_heal_gate_open_locked(&inner));
+        if !gate_ok {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.mime_heal.clone()) {
+            if let Ok(mut inner) = self.inner.lock() {
+                if !Self::mime_heal_gate_open_locked(&inner) {
+                    return;
+                }
+                inner.mime_heal_pending = false;
+            }
+            hook();
+            return;
+        }
+        match store::transaction_active() {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Ok(mut inner) = self.inner.lock()
+                    && !inner.shutdown
+                {
+                    inner.mime_heal_pending = true;
+                }
+                return;
+            }
+            Err(_) => return,
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            if !Self::mime_heal_gate_open_locked(&inner) {
+                return;
+            }
+            inner.mime_heal_pending = false;
+        }
+        let installed = store::installed().ok().flatten().is_some();
+        let gate_open = || {
+            self.inner
+                .lock()
+                .is_ok_and(|inner| Self::mime_heal_gate_open_locked(&inner))
+                && store::transaction_active().is_ok_and(|active| !active)
+        };
+        let report = mime_index::reconcile_system(&self.user, installed, &gate_open);
+        if report.sys_action == Some(mime_index::CacheAction::GateBlocked)
+            && let Ok(mut inner) = self.inner.lock()
+            && !inner.shutdown
+        {
+            inner.mime_heal_pending = true;
         }
     }
 
@@ -898,6 +987,10 @@ impl Runtime {
             inner.session = token;
             inner.last_focus = None;
             inner.mime_cache = None;
+            inner.last_session_ready = false;
+            if inner.session.is_some() {
+                inner.mime_heal_pending = true;
+            }
         }
     }
 
@@ -1158,6 +1251,7 @@ impl Runtime {
 
         let mut pending_starts: Vec<LaunchReservation> = Vec::new();
         let mut focus_nudge: Option<(BTreeSet<i32>, String, u64)> = None;
+        let mut trigger_mime_heal = false;
         {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
@@ -1187,6 +1281,33 @@ impl Runtime {
             }
             let current_focus = inner.last_focus == original_focus;
             self.apply_session(&mut inner, token);
+            let now_ready = probe.session == "ready";
+            if now_ready && !inner.last_session_ready {
+                inner.mime_heal_pending = true;
+            }
+            inner.last_session_ready = now_ready;
+            let allow_mime_heal = {
+                #[cfg(test)]
+                {
+                    !self.maintenance
+                        || self
+                            .hooks
+                            .lock()
+                            .ok()
+                            .is_some_and(|h| h.mime_heal.is_some())
+                }
+                #[cfg(not(test))]
+                {
+                    !self.maintenance
+                }
+            };
+            if allow_mime_heal
+                && inner.mime_heal_pending
+                && Self::mime_heal_gate_open_locked(&inner)
+            {
+                inner.mime_heal_pending = false;
+                trigger_mime_heal = true;
+            }
             let mut capabilities = 0;
             if inner.local_available {
                 capabilities |= OAUTH_CAPABILITY;
@@ -1231,6 +1352,10 @@ impl Runtime {
                 }
             }
             if inner.link.is_none() && inner.instance.is_none() {
+                drop(inner);
+                if trigger_mime_heal {
+                    self.spawn_mime_heal();
+                }
                 return;
             }
             if pids.is_ok()
@@ -1398,6 +1523,11 @@ impl Runtime {
                 inner.window_seen = false;
                 let _ = fs::remove_file(instance_record());
             }
+        }
+
+        // I-19: run session-ready / post-package mime_index hot-heal outside inner lock.
+        if trigger_mime_heal {
+            self.spawn_mime_heal();
         }
 
         // Start any queued cold-start deeplinks outside inner lock.
@@ -1764,6 +1894,10 @@ impl Runtime {
                         }
                         inner.lease = None;
                         inner.released = Some(lease_id.clone());
+                        if inner.mime_heal_pending && Self::mime_heal_gate_open_locked(&inner) {
+                            inner.mime_cache = None;
+                            work = Some(Deferred::MimeHeal);
+                        }
                     }
                     json!({"lease_id":lease_id})
                 }
@@ -2491,10 +2625,14 @@ impl Runtime {
         if persisted {
             store::discard_stage(&job);
         }
+        let job_succeeded = result.is_ok() && persisted;
         if let Ok(mut inner) = self.inner.lock() {
             inner.active_job = None;
             // I-15: invalidate mime_verified cache immediately on package job completion.
             inner.mime_cache = None;
+            if job_succeeded {
+                inner.mime_heal_pending = true;
+            }
             if !persisted {
                 job.state = store::JobState::Unknown;
                 self.close_policy(&mut inner);
@@ -2502,6 +2640,9 @@ impl Runtime {
             if inner.link.as_ref().is_some_and(|link| link.token == owner) {
                 self.emit(&inner, Event::Job, json!({"job":job.projection()}));
             }
+        }
+        if job_succeeded && !self.maintenance {
+            self.maybe_heal_mime_index();
         }
     }
 
@@ -2526,11 +2667,20 @@ impl Runtime {
             inner.reconciling = true;
         }
         let candidate = store::settle_old_jobs();
+        let settled_now = matches!(candidate, Ok(None)) && !store::unsettled().unwrap_or(true);
         let Ok(mut inner) = self.inner.lock() else {
             return false;
         };
         inner.reconciling = false;
         let Ok(Some(mut job)) = candidate else {
+            if settled_now {
+                inner.mime_cache = None;
+                inner.mime_heal_pending = true;
+            }
+            drop(inner);
+            if settled_now && !self.maintenance {
+                self.maybe_heal_mime_index();
+            }
             return false;
         };
         if inner.instance.is_some()
@@ -2566,10 +2716,17 @@ impl Runtime {
                 session::probe_dependencies(&self.user);
             }
         }
+        let recovered_ok = admitted && job.state == store::JobState::Succeeded;
         if let Ok(mut inner) = self.inner.lock() {
             inner.active_job = None;
             // I-15: invalidate mime_verified cache immediately on package job completion.
             inner.mime_cache = None;
+            if recovered_ok {
+                inner.mime_heal_pending = true;
+            }
+        }
+        if recovered_ok && !self.maintenance {
+            self.maybe_heal_mime_index();
         }
         admitted
     }
@@ -4097,5 +4254,112 @@ mod tests {
             h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().main,
             Some((801, 801))
         );
+    }
+
+    // I-17 / I-19: Runtime gate blocks mime heal during lease/active_job/shutdown, runs outside
+    // inner lock, and triggers on session ready, session_generation advance, and lease release.
+    #[tokio::test]
+    async fn mime_heal_respects_runtime_gates_runs_outside_lock_and_triggers_on_session_and_release()
+    {
+        let h = Harness::new();
+        let heal_calls = Arc::new(AtomicU64::new(0));
+        let lock_was_free = Arc::new(AtomicBool::new(true));
+        {
+            let calls = Arc::clone(&heal_calls);
+            let free = Arc::clone(&lock_was_free);
+            let rt = Arc::clone(&h.runtime);
+            h.runtime.hooks.lock().unwrap().mime_heal = Some(Arc::new(move || {
+                // Verify inner lock is NOT held while mime_index work runs.
+                if rt.inner.try_lock().is_err() {
+                    free.store(false, AtomicOrdering::SeqCst);
+                }
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+            }));
+        }
+
+        // Gate 1: lease blocks direct heal.
+        h.runtime.inner.lock().unwrap().lease = Some(Lease {
+            id: "8".repeat(32),
+            purpose: Purpose::Backup,
+            owner: h.conn.token.clone(),
+            generation: 1,
+            last_clear: true,
+        });
+        h.runtime.inner.lock().unwrap().mime_heal_pending = true;
+        h.runtime.maybe_heal_mime_index();
+        assert_eq!(heal_calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(h.runtime.inner.lock().unwrap().mime_heal_pending);
+
+        // Releasing lease with mime_heal_pending returns Deferred::MimeHeal and triggers heal.
+        let release_frame = serde_json::to_vec(&json!({
+            "id": "rel1",
+            "guestd_boot_id": h.boot,
+            "client_session_id": h.client,
+            "session_generation": 1,
+            "op": "desktop_release",
+            "lease_id": "8".repeat(32),
+        }))
+        .unwrap();
+        let (reply, work) = h.conn.request("rel1", &release_frame, false).await;
+        assert_eq!(reply["ok"], true);
+        assert!(work.is_some());
+        h.conn.accepted(work.unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while heal_calls.load(AtomicOrdering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mime heal should run after lease release");
+        assert!(lock_was_free.load(AtomicOrdering::SeqCst));
+
+        // Gate 2: active_job blocks direct heal.
+        h.runtime.inner.lock().unwrap().active_job = Some("a".repeat(32));
+        h.runtime.maybe_heal_mime_index();
+        assert_eq!(heal_calls.load(AtomicOrdering::SeqCst), 1);
+        h.runtime.inner.lock().unwrap().active_job = None;
+
+        // Gate 3: shutdown blocks direct heal.
+        h.runtime.inner.lock().unwrap().shutdown = true;
+        h.runtime.maybe_heal_mime_index();
+        assert_eq!(heal_calls.load(AtomicOrdering::SeqCst), 1);
+        h.runtime.inner.lock().unwrap().shutdown = false;
+
+        // Trigger 3a: session transitions from non-ready -> ready on tick.
+        h.runtime.inner.lock().unwrap().last_session_ready = false;
+        h.runtime.inner.lock().unwrap().mime_heal_pending = false;
+        let mut probe = h.probe();
+        probe.as_mut().unwrap().session = "starting";
+        h.runtime.tick(&mut probe);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(heal_calls.load(AtomicOrdering::SeqCst), 1);
+
+        probe.as_mut().unwrap().session = "ready";
+        h.runtime.tick(&mut probe);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while heal_calls.load(AtomicOrdering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mime heal should run when session becomes ready");
+
+        // Staying ready on subsequent tick does NOT re-trigger unnecessarily.
+        h.runtime.tick(&mut probe);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(heal_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Trigger 3b: session_generation advances on new session token.
+        *h.session_token.lock().unwrap() = Some("sess-2".into());
+        probe.as_mut().unwrap().token = Some("sess-2".into());
+        h.runtime.tick(&mut probe);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while heal_calls.load(AtomicOrdering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mime heal should run when session_generation advances");
+        assert!(lock_was_free.load(AtomicOrdering::SeqCst));
     }
 }
