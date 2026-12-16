@@ -214,7 +214,9 @@ cp "$TEST_PARSER" "$2"
             if case == "leaked":
                 assert not (proof / "m1-result.md").exists()
             return
-        report = (proof / "m1-result.md").read_bytes()
+        report_path = proof / "m1-result.md"
+        report = report_path.read_bytes()
+        assert stat.S_IMODE(report_path.stat().st_mode) == 0o600, case
         assert stat.S_IMODE(result_path.stat().st_mode) == 0o600, case
         receipt = json.loads(result_path.read_bytes())
         verdict = {"accepted": "PASS"}.get(case, "FAIL")
@@ -238,8 +240,27 @@ cp "$TEST_PARSER" "$2"
                    "--evidence", proof, "--runtime-manifest", runtime]
         accepted = subprocess.run(command, text=True, capture_output=True, timeout=10)
         assert accepted.returncode == 0, accepted
-        l2 = json.loads(accepted.stdout)["m1_gate"]
+        record = json.loads(accepted.stdout)
+        assert record["result"] == "l2-verified" and record.get("local_tests") is None
+        l2 = record["m1_gate"]
         assert l2["base_disk_sha256"] == disk_sha and l2["report_sha256"] == digest(report), l2
+        line = f"- 公共盘 SHA-256：{disk_sha}\n".encode()
+        assert report.count(line) == 1
+        # Re-hash missing/duplicate records so the disk check must reject them independently.
+        for changed, error in ((report + line, "base_disk_sha256"),
+                               (report.replace(line, b""), "base_disk_sha256"),
+                               (report + b"- report changed\n", "report_sha256")):
+            report_path.write_bytes(changed)
+            report_hash = digest(report if error == "report_sha256" else changed)
+            result_path.write_text(json.dumps(dict(receipt, report_sha256=report_hash)))
+            rejected = subprocess.run(command, text=True, capture_output=True, timeout=10)
+            assert rejected.returncode != 0 and error in rejected.stderr, rejected
+        report_path.write_bytes(report)
+        for key, value in (("base_disk_sha256", "0" * 64), ("base_disk_sha256", "g" * 64),
+                           ("report_sha256", None), ("report_sha256", "0" * 63)):
+            result_path.write_text(json.dumps(dict(receipt, **{key: value})))
+            rejected = subprocess.run(command, text=True, capture_output=True, timeout=10)
+            assert rejected.returncode != 0 and key in rejected.stderr, (key, rejected)
         for key, value in (("dmg_sha256", "0" * 64), ("app_commit", "0" * 40), ("verdict", "FAIL")):
             result_path.write_text(json.dumps(dict(receipt, **{key: value})))
             rejected = subprocess.run(command, text=True, capture_output=True, timeout=10)

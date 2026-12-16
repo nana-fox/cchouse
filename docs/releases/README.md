@@ -18,8 +18,8 @@
 
 | 档位 | 最终 DMG 实启 | 实机 L2 | Swift 构建 | 预计耗时 |
 | --- | --- | --- | --- | --- |
-| light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 增量，加 `--clean` 全量清理 | 约 5 分钟 |
-| heavy | `full`：无缓存空目录真冷启，校验系统盘与 Claude Code 摘要，再验布局 2 拒启 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于组件下载与 L2 用时 |
+| light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 增量，加 `--clean` 全量清理 | 在打包、公证和实启之外，还需串行跑完本地测试，耗时视机器与缓存而定 |
+| heavy | `full`：无缓存空目录真冷启，校验系统盘与 Claude Code 摘要，再验布局 2 拒启 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于全量构建、本地测试、组件下载与 L2 用时 |
 
 验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`。大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官方网站，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。
 
@@ -27,7 +27,11 @@
 
 配置 Developer ID `CODESIGN_IDENTITY` 和钥匙串 `NOTARY_PROFILE`，准备版本 `VERSION`、发布说明 `NOTES` 和新的输出目录 `OUT`。两个档位都先通过薄封板 PR 仅把 `app/Resources/Info.plist` 版本号改为 `VERSION` 并合入 `main`；脚本要求 `CFBundleShortVersionString` 等于 `VERSION`，不再在构建时注入版本。开发演练用 `--dry-run`。构建需要当前 Rust 工具链装有 `aarch64-unknown-linux-musl` target 与 `rust-lld`。
 
-两个档位的正式发布都要求干净工作区、候选等于 `origin/main`、同一 SHA 的 GitHub `push` CI 已全量通过，并对工作区、发布说明和 DMG 内 App 各跑一次隐私审计。脚本复用 CI 测试结果，需要再跑本地测试时传 `--run-tests`，`--dry-run` 默认执行测试。宿主与客机 Rust 每次都在私有目录并行全新编译，任一失败立即中止另一个。正式 DMG 须通过 Developer ID 签名与 `-R` 要求校验、Apple 公证、`stapler` 与 `spctl`，并核对 plist 版本、提交、bundle id、`runtime-manifest.json` 与 guestd。
+两个档位的正式发布都要求干净工作区、候选等于 `origin/main`、同一 SHA 的 GitHub `main` 分支 `push` Linux CI 已通过，并对工作区、发布说明和 DMG 内 App 各跑一次隐私审计。宿主与客机 Rust 每次都在私有目录并行全新编译，任一失败立即中止另一个。
+
+两个档位每次新构建（含 `--dry-run`）都在 App 打包构建前串行执行本地测试。宿主 Rust 在独立目录跑 Clippy 和 release 测试，Swift 跑 App（区分大小写的 APFS）和 CLI 测试，再跑 `guest-image/tests/` 与 `scripts/tests/` 的全部 shell 测试及隐私审计。heavy 清理两个 Swift 包，light 默认增量，可传 `--clean`。原 `--run-tests` 参数仍兼容。
+
+正式 DMG 须通过 Developer ID 签名与 `-R` 要求校验、Apple 公证、`stapler` 与 `spctl`，并核对 plist 版本、提交、bundle id、`runtime-manifest.json` 与 guestd。
 
 light：
 
@@ -49,14 +53,15 @@ CCH_GATE_DMG="$DMG" CCH_GATE_NODES="$NODES" \
   CCH_GATE_REPORT_DIR="$ROUND" scripts/m1-gate.sh L2
 ```
 
-`NODES` 是私有节点文件。L2 从隔离数据目录验证固定节点、离线、本机网络的出口和隔离。默认复用 `~/Library/Caches/cchouse-gate/base/<disk_id>/` 下的公共盘。缓存缺失或校验失败时重新执行宿主首启准备，通过清单与 raw、EFI SHA-256 校验后才写入缓存。也可用 `CCH_GATE_BASE` 显式指定已匹配清单的公共盘目录，或用 `CCH_GATE_DL_CACHE` 提供已下载的 `downloads/` 目录。L2 拒绝使用 cchouse 用户数据目录。跨机器时把 `m1-result.json`（权限 0600）与 `m1-result.md` 传回发布机的 `ROUND`。
+`NODES` 是私有节点文件。L2 从隔离数据目录验证固定节点、离线、本机网络的出口和隔离。默认复用 `~/Library/Caches/cchouse-gate/base/<disk_id>/` 下的公共盘。缓存缺失或校验失败时重新执行宿主首启准备，通过清单与 raw、EFI SHA-256 校验后才写入缓存。也可用 `CCH_GATE_BASE` 显式指定已匹配清单的公共盘目录，或用 `CCH_GATE_DL_CACHE` 提供已下载的 `downloads/` 目录。L2 拒绝使用 cchouse 用户数据目录。跨机器时只把 `m1-result.json` 与 `m1-result.md` 传回发布机的 `ROUND`，两份文件权限均为 0600。raw 与 EFI 的实盘哈希由验收机核验。
 
-发布机等待 `m1-result.json`：其 DMG 摘要、App 提交、运行环境须与候选一致，且 `verdict` 为 `PASS`、失败与阻塞均为 0。默认等待 3600 秒，可用 `--evidence-timeout` 调整。
+发布机仅在 heavy 正式发布时等待 L2 回执。发布机重算 Markdown 报告的 SHA-256，与 JSON 的 `report_sha256` 比对，并核对 `base_disk_sha256` 与报告中唯一的「公共盘 SHA-256」记录。两项摘要均须为 64 位十六进制。JSON 中的 DMG 摘要、App 提交、运行环境须与候选一致，且 `verdict` 为 `PASS`、失败与阻塞均为 0。默认等待 3600 秒，可用 `--evidence-timeout` 调整。
 
 通过验收后脚本推送注释 tag，创建只含 DMG 与 `SHA256SUMS` 的草稿，核对 GitHub 计算的附件 SHA-256 与发布说明回读，确认候选版本仍新于当前 Latest 后再公开。其余材料留在私有目录。
 
 ## 中断恢复
 
-- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
+- 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要，文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
+- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
 - 如果公证提交结果不明，按日志中的上传文件名和候选 SHA-256 查 `notarytool history`，拿到 ID 后用 `notarytool info` 对账。此时尚未生成可续跑的已验证候选，重传由操作者决定。
 - 清理演练目录和挂载。各轮的阶段耗时写入私有输出目录的 `release.log`。

@@ -20,7 +20,7 @@ version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
 mode="" out="" evidence="" notes="" prev_appcast="" phased_rollout="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
-tier_reason="" run_tests=no clean=no with_smoke=no
+tier_reason="" clean=no with_smoke=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
@@ -49,7 +49,7 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] && LC_ALL=C grep -q '[^[:space:]]' <<<"$2" &&
         [[ "$2" != *$'\n'* && "$2" != *$'\r'* ]] || die '--reason requires a non-empty single line'
       tier_reason="$2"; shift 2 ;;
-    --run-tests) run_tests=yes; shift ;;
+    --run-tests) shift ;; # Compatibility flag. Every new build runs the local tests.
     --clean) clean=yes; shift ;;
     --with-smoke) with_smoke=yes; shift ;;
     *) die "unknown option: $1" ;;
@@ -173,8 +173,8 @@ else
   [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
     { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
     die 'resume, abort and dry-run do not accept publish-only M1 options'
-  [ "$recovery" = no ] || { [ "$run_tests" = no ] && [ "$clean" = no ] && [ "$with_smoke" = no ]; } ||
-    die '--run-tests, --clean and --with-smoke require a new build'
+  [ "$recovery" = no ] || { [ "$clean" = no ] && [ "$with_smoke" = no ]; } ||
+    die '--clean and --with-smoke require a new build'
   if [ "$recovery" = yes ] && { [ -n "$prev_appcast" ] || [ "$phased_rollout_set" = yes ]; }; then
     die 'resume and abort do not accept --prev-appcast or --phased-rollout'
   fi
@@ -399,8 +399,10 @@ if [ "$recovery" = yes ]; then
     IFS= read -r requested_tier
     IFS= read -r rust_version
     IFS= read -r cargo_pin
-    IFS= read -r evidence
+    IFS= read -r evidence || evidence=""
     IFS= read -r tier_reason || tier_reason=""
+    # Older checkpoints may still be aborted.
+    IFS= read -r tests_sha256 || tests_sha256=""
   } <"$state"
   [ "$saved_tag" = "$tag" ] && [ "$saved_commit" = "$commit" ] || die 'checkpoint requires its original version and commit'
   [[ "$digest" =~ ^[a-f0-9]{64}$ && "$marker" =~ ^cchouse-release-cch-release\.[a-zA-Z0-9]{6}-$commit$ ]] ||
@@ -414,6 +416,15 @@ else
 fi
 tier="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tier"])' <<<"$classification")"
 case "$tier" in heavy|light) ;; *) die 'invalid release tier' ;; esac
+if [ "$mode" = --resume ]; then
+  [[ "$tests_sha256" =~ ^[a-f0-9]{64}$ ]] || die 'checkpoint lacks release-tests.json digest'
+  # Reject unusable checkpoints before reconciling a draft or touching a tag.
+  python3 -I "$ROOT/scripts/release-acceptance.py" verify-tests "$out" "$commit" "$digest" "$tier" "$tests_sha256"
+  if [ "$tier" = heavy ]; then
+    # The directory itself can be reattached while release acceptance polls.
+    [ -n "$evidence" ] || die 'checkpoint lacks the L2 directory path'
+  fi
+fi
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
 if [ "$mode" = --publish ] && [ "$tier" = heavy ]; then
   [ "$wait_for_m1" = yes ] || die 'heavy --publish requires --wait-for-m1'
@@ -540,20 +551,11 @@ if [ "$recovery" = no ]; then
   export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
   export CCHOUSE_HOME="$build_work/test-home"
 
-  if [ "$run_tests" = yes ] || [ "$mode" = --dry-run ] || [ -z "$ci_run" ]; then
-    begin_phase tests
-    echo '== Tests and privacy audit'
-    bash "$ROOT/scripts/release-test-stage.sh"
-  else
-    begin_phase clean
-    printf 'Skipping duplicate tests after successful main push CI %s for %s\n' "$ci_run" "$commit" | tee -a "$release_log"
-    if [ "$tier" = heavy ] || [ "$clean" = yes ]; then
-      swift package --package-path app clean
-      swift package --package-path cli clean
-    else
-      echo 'Light tier keeps incremental Swift products; pass --clean for a clean Swift build' | tee -a "$release_log"
-    fi
-  fi
+  begin_phase tests
+  swift_mode=incremental
+  if [ "$tier" = heavy ] || [ "$clean" = yes ]; then swift_mode=clean; fi
+  echo "== Local release tests and privacy audit (Swift $swift_mode)"
+  bash "$ROOT/scripts/release-test-stage.sh" "--$swift_mode"
   begin_phase app-build
   echo "== Fresh App build ($version)"
   # The App version comes from the committed Info.plist on every tier.
@@ -565,6 +567,9 @@ if [ "$recovery" = no ]; then
     tee -a "$release_log"
   digest="$(sha256 "$dmg")"
   chmod a-w "$dmg"
+  python3 -I "$ROOT/scripts/release-acceptance.py" tests-receipt "$artifacts/release-tests.json" \
+    "$commit" "$digest" "$tier" "$swift_mode"
+  tests_sha256="$(sha256 "$artifacts/release-tests.json")"
 fi
 begin_phase image-check
 # The review sees the bytes produced after signing and, for publish, stapling.
@@ -673,7 +678,7 @@ if [ "$recovery" = no ]; then
   [ "$smoke_rc" -eq 0 ] || exit "$smoke_rc"
   if [ "$publish" = yes ]; then
     printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
-      "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" >"$work/release-state"
+      "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" "$tests_sha256" >"$work/release-state"
     mv "$work/release-state" "$out/release-state"
     checkpoint_ready=yes
   fi
@@ -683,7 +688,7 @@ else
     die 'resumed candidate is missing signed appcast.xml'
   printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
 fi
-acceptance=(--tier "$tier" --smoke-dir "$artifacts")
+acceptance=(--tier "$tier" --smoke-dir "$artifacts" --local-tests-sha256 "$tests_sha256")
 if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi
 if [ "$publish" = yes ]; then
   acceptance+=(--team "$release_team_id" --ci-run "$ci_run" --wait-timeout "$evidence_timeout")
