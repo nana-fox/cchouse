@@ -25,8 +25,8 @@ use crate::{
     core::{FlowId, LinkCore},
     dns,
     health::{
-        self, AdmissionOutcome, BackfillOutcome, ConfirmOutcome, Connection, DialLimiter,
-        FatalReason, Health, Timing,
+        self, AdmissionOutcome, BackfillOutcome, ConfirmOutcome, ConfirmTelemetry, ConfirmTrigger,
+        ConfirmWinner, Connection, DialLimiter, FatalReason, Health, HealthStatsStore, Timing,
     },
     link::{Frame, FrameLink, FrameSource},
     output::{self, OutputQueue},
@@ -113,6 +113,7 @@ struct Gateway {
     tasks: JoinSet<Option<FlowId>>,
     state: State,
     pause_reason: Arc<AtomicI32>,
+    health_stats: Arc<HealthStatsStore>,
     upstream: Option<Arc<Upstream>>,
     timing: Timing,
     health: Option<Health>,
@@ -130,12 +131,14 @@ pub(crate) async fn run(
     link: FrameLink,
     commands: mpsc::UnboundedReceiver<Command>,
     pause_reason: Arc<AtomicI32>,
+    health_stats: Arc<HealthStatsStore>,
     state_changed: impl Fn(State),
 ) -> io::Result<()> {
     run_inner(
         link,
         commands,
         pause_reason,
+        health_stats,
         state_changed,
         health::PRODUCTION,
         &health::STEADY_DIALS,
@@ -148,17 +151,28 @@ pub(crate) async fn run_with_probe_timing(
     link: FrameLink,
     commands: mpsc::UnboundedReceiver<Command>,
     pause_reason: Arc<AtomicI32>,
+    health_stats: Arc<HealthStatsStore>,
     state_changed: impl Fn(State),
     timing: Timing,
     limiter: &'static DialLimiter,
 ) -> io::Result<()> {
-    run_inner(link, commands, pause_reason, state_changed, timing, limiter).await
+    run_inner(
+        link,
+        commands,
+        pause_reason,
+        health_stats,
+        state_changed,
+        timing,
+        limiter,
+    )
+    .await
 }
 
 async fn run_inner(
     link: FrameLink,
     mut commands: mpsc::UnboundedReceiver<Command>,
     pause_reason: Arc<AtomicI32>,
+    health_stats: Arc<HealthStatsStore>,
     state_changed: impl Fn(State),
     timing: Timing,
     limiter: &'static DialLimiter,
@@ -176,6 +190,7 @@ async fn run_inner(
     }
     let core = Arc::new(Mutex::new(LinkCore::new(&addressing, queue.clone())));
     pause_reason.store(PauseReason::None as i32, Ordering::Release);
+    health_stats.reset(0);
     let mut gateway = Gateway {
         addressing,
         core,
@@ -185,6 +200,7 @@ async fn run_inner(
         tasks: JoinSet::new(),
         state: State::PausedDisconnected,
         pause_reason,
+        health_stats,
         upstream: None,
         timing,
         health: None,
@@ -333,6 +349,7 @@ impl Gateway {
                                 health,
                                 verified_indices,
                                 pending,
+                                admit_ms,
                             } => {
                                 for idx in verified_indices.into_iter().flatten() {
                                     upstream.dns.allow_resolver(idx);
@@ -349,6 +366,7 @@ impl Gateway {
                                 } else {
                                     self.backfill_active = false;
                                 }
+                                self.health_stats.record_admit(current_gen, admit_ms);
                                 self.pause_reason
                                     .store(PauseReason::None as i32, Ordering::Release);
                                 self.state = State::Connected;
@@ -412,16 +430,23 @@ impl Gateway {
                             }
                         };
                         match outcome {
-                            ConfirmOutcome::Verified(at) => {
+                            ConfirmOutcome::Verified {
+                                verified_at,
+                                telemetry,
+                            } => {
                                 merge_stashed(&mut health, stashed);
                                 if let Some(index) = health.primary_resolver_index() {
                                     upstream.dns.set_preferred(index);
                                 }
-                                health.mark_verified(at);
+                                health.mark_verified(verified_at);
                                 upstream.activity.on_confirmation_succeeded(fast_fail, began);
+                                self.health_stats.record_confirm(current_gen, telemetry);
                                 self.health = Some(*health);
                             }
-                            ConfirmOutcome::Failed => {
+                            ConfirmOutcome::Failed {
+                                had_warm,
+                                started_cold,
+                            } => {
                                 if let Some(at) = upstream.activity.last_received_since(began) {
                                     merge_stashed(&mut health, stashed);
                                     if let Some(index) = health.primary_resolver_index() {
@@ -429,6 +454,23 @@ impl Gateway {
                                     }
                                     health.mark_verified(at);
                                     upstream.activity.on_confirmation_succeeded(fast_fail, began);
+                                    self.health_stats.record_confirm(
+                                        current_gen,
+                                        ConfirmTelemetry {
+                                            trigger: if fast_fail {
+                                                ConfirmTrigger::FastFail
+                                            } else {
+                                                ConfirmTrigger::Stall
+                                            },
+                                            had_warm,
+                                            started_cold,
+                                            winner: ConfirmWinner::Business,
+                                            queue_wait_ms: 0,
+                                            first_proof_ms: health::duration_to_u32_ms(
+                                                at.saturating_duration_since(began),
+                                            ),
+                                        },
+                                    );
                                     self.health = Some(*health);
                                 } else if Instant::now() < cold_deadline
                                     && merge_stashed(&mut health, stashed)
@@ -526,6 +568,7 @@ impl Gateway {
         self.pending_backfill = None;
         let generation = *self.generation.borrow() + 1;
         self.generation.send_replace(generation);
+        self.health_stats.reset(generation);
         // Current-thread runtime: between changing the gate and aborting, no data task can run.
         self.core.lock().revoke(generation);
         tokio::join!(self.probes.shutdown(), self.tasks.shutdown());

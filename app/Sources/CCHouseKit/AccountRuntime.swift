@@ -54,6 +54,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let exactIP: String
     }
 
+    struct GatewayHealthPollToken: Equatable, Sendable {
+        let token: UUID
+        let gatewayID: ObjectIdentifier
+        let vmID: UUID
+        let armingEpoch: UInt64
+        let netGeneration: Int
+    }
+
     /// Single mutually-exclusive presentation state for a running fixed-node environment's network.
     enum FixedNetworkDisplayState: Equatable {
         case none
@@ -103,7 +111,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                           case .skipNextOrdinaryBoot(_, true) = upgradeRetryLock {
                     upgradeRetryLock = nil
                 }
-                if vmState != .running {
+                if vmState == .running {
+                    refreshNetworkDegraded()
+                    reconcileGatewayHealthPolling()
+                } else {
                     clearNetworkDegraded()
                 }
                 plugins.configurationChanged()
@@ -216,7 +227,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     let netQueue = DispatchQueue(label: "cchouse.net")
     let probeQueue = DispatchQueue(label: "cchouse.probe", attributes: .concurrent)
     nonisolated let probeTracker = ActiveProbeTracker()
-    var gateway: Gateway? { didSet { publishHostRevocation() } }
+    var gateway: Gateway? {
+        didSet {
+            publishHostRevocation()
+            if oldValue !== gateway {
+                stopGatewayHealthPolling()
+                reconcileGatewayHealthPolling()
+            }
+        }
+    }
     var xray: XraySupervisor
     let networkLog: NetworkEventLog
     private let diagnosticsCoalescer = DiagnosticsRefreshCoalescer()
@@ -228,6 +247,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 desktopApps.permissionChanged()
                 if netConnected {
                     refreshNetworkDegraded()
+                    reconcileGatewayHealthPolling()
                 } else {
                     clearNetworkDegraded()
                 }
@@ -265,9 +285,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// so `config` remains strictly synchronized with disk for `bindingRetry` and optimistic generation locking.
     @Published var liveProbe: AccountConfig.Probe?
     var displayedProbe: AccountConfig.Probe? { liveProbe ?? config.lastProbe }
-    /// True when the current Xray child's 60s sliding window reports high-frequency upstream/TLS/auth failures.
+    /// True when either independent degraded source is active: Xray confirmed config/REALITY/auth
+    /// latch (#518) or gateway raw health-stats weak-network evaluator (#517).
     @Published var networkDegraded = false
+    var xrayNetworkDegraded = false
+    var gatewayNetworkDegraded = false
+    var gatewayWeakNetworkState: GatewayWeakNetworkEvaluator.State?
     var degradedExpiryWorkItem: DispatchWorkItem?
+    var gatewayHealthPollTimer: Timer?
+    var gatewayHealthPollInFlight: GatewayHealthPollToken?
     /// Incremented on every committed node replacement; scopes browser banner dismissal until next swap.
     @Published var nodeReplacementGeneration: UInt64 = 0
     @Published var dismissedDegradedBannerGeneration: UInt64?
@@ -358,6 +384,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var reconnectBackoffDelayForTesting: TimeInterval?
     var initialConnectTimeoutForTesting: Duration?
     var monotonicNowForTesting: (() -> ContinuousClock.Instant)?
+    var gatewayHealthPollIntervalForTesting: TimeInterval?
+    var fetchGatewayHealthStatsForTesting: ((Gateway, @escaping @Sendable (Result<Gateway.HealthStats, Gateway.Failure>) -> Void) -> Void)?
+    var gatewayHealthPollStartCountForTesting = 0
     var runUpgradeForTesting: ((@escaping @Sendable (String) -> Void) async throws -> ProvisioningResult)?
     var wakeClockSyncDelaysForTesting: [Duration]?
     var guestClockSyncAttemptForTesting: (@MainActor () async -> Bool)?

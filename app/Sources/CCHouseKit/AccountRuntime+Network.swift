@@ -27,6 +27,8 @@ extension AccountRuntime {
         }
     }
 
+    nonisolated static let defaultGatewayHealthPollInterval: TimeInterval = 5.0
+
     var recentXrayFailures: XrayDiagnostics.RecentFailureSummary { xray.recentFailures }
     var isDegradedNetworkBannerDismissed: Bool { dismissedDegradedBannerGeneration == nodeReplacementGeneration }
 
@@ -34,28 +36,167 @@ extension AccountRuntime {
         dismissedDegradedBannerGeneration = nodeReplacementGeneration
     }
 
+    private var effectiveGatewayHealthPollInterval: TimeInterval {
+        #if DEBUG
+        if let override = gatewayHealthPollIntervalForTesting { return max(0.01, override) }
+        #endif
+        return Self.defaultGatewayHealthPollInterval
+    }
+
+    /// True only when this fixed-node account has a live online gateway session (covers both Xray
+    /// and direct SOCKS5 nodes with zero network heartbeats).
+    var isGatewayHealthPollingEligible: Bool {
+        vmState == .running
+            && bootedMode == .fixedNode
+            && mode == .fixedNode
+            && netConnected
+            && !NodeWizard.needsBinding(self)
+            && gateway != nil
+            && readyVM != nil
+            && arming.armedEpoch != nil
+            && armedGeneration == netGeneration
+            && netGate.forwardingIsCurrent(netGeneration)
+            && !gatewayFlushFailed
+            && pendingHostPath == nil
+    }
+
+    /// Idempotently reconciles the single per-account gateway health-stats polling timer across
+    /// both `vmState` and `netConnected` transitions (safe whether `.connected` precedes `.running`
+    /// or vice versa).
+    func reconcileGatewayHealthPolling() {
+        guard isGatewayHealthPollingEligible else {
+            stopGatewayHealthPolling()
+            return
+        }
+        guard gatewayHealthPollTimer == nil else { return }
+        #if DEBUG
+        gatewayHealthPollStartCountForTesting += 1
+        #endif
+        gatewayHealthPollTimer = mainTimer(withTimeInterval: effectiveGatewayHealthPollInterval, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            self.pollGatewayHealthStatsOnce()
+        }
+        pollGatewayHealthStatsOnce()
+    }
+
+    func stopGatewayHealthPolling() {
+        gatewayHealthPollTimer?.invalidate()
+        gatewayHealthPollTimer = nil
+        gatewayHealthPollInFlight = nil
+        gatewayWeakNetworkState = nil
+        if gatewayNetworkDegraded {
+            gatewayNetworkDegraded = false
+            refreshNetworkDegraded()
+        }
+    }
+
+    /// Issues at most one in-flight read-only `Gateway.healthStats()` fetch per account (busy skips sample).
+    func pollGatewayHealthStatsOnce() {
+        guard isGatewayHealthPollingEligible,
+              let gateway,
+              let vmID = readyVM,
+              let armingEpoch = arming.armedEpoch else {
+            stopGatewayHealthPolling()
+            return
+        }
+        guard gatewayHealthPollInFlight == nil else { return }
+
+        let generation = netGeneration
+        let token = GatewayHealthPollToken(
+            token: UUID(),
+            gatewayID: ObjectIdentifier(gateway),
+            vmID: vmID,
+            armingEpoch: armingEpoch,
+            netGeneration: generation
+        )
+        gatewayHealthPollInFlight = token
+
+        #if DEBUG
+        if let override = fetchGatewayHealthStatsForTesting {
+            override(gateway) { [weak self] result in
+                DispatchQueue.main.async {
+                    self?.handleGatewayHealthStatsResult(result, for: token)
+                }
+            }
+            return
+        }
+        #endif
+        gateway.healthStats(deliverOn: .main) { [weak self] result in
+            MainActor.assumeIsolated {
+                self?.handleGatewayHealthStatsResult(result, for: token)
+            }
+        }
+    }
+
+    /// Consumes a gateway health-stats snapshot only if the exact same live online session and
+    /// in-flight poll token are still current; late snapshots are silently discarded without
+    /// clearing a newer poll's in-flight marker or marking a new session degraded.
+    func handleGatewayHealthStatsResult(
+        _ result: Result<Gateway.HealthStats, Gateway.Failure>,
+        for token: GatewayHealthPollToken
+    ) {
+        guard gatewayHealthPollInFlight == token else { return }
+        gatewayHealthPollInFlight = nil
+
+        guard isGatewayHealthPollingEligible,
+              let currentGateway = gateway,
+              ObjectIdentifier(currentGateway) == token.gatewayID,
+              readyVM == token.vmID,
+              arming.armedEpoch == token.armingEpoch,
+              armedGeneration == token.netGeneration,
+              netGeneration == token.netGeneration,
+              netGate.forwardingIsCurrent(token.netGeneration) else {
+            return
+        }
+
+        guard case .success(let stats) = result else { return }
+        if let existing = gatewayWeakNetworkState, stats.generation < existing.generation {
+            return
+        }
+
+        let evaluation = GatewayWeakNetworkEvaluator.evaluate(
+            stats: stats,
+            previous: gatewayWeakNetworkState
+        )
+        gatewayWeakNetworkState = evaluation.state
+        gatewayNetworkDegraded = evaluation.state.isDegraded
+        refreshNetworkDegraded()
+    }
+
     func refreshNetworkDegraded() {
         degradedExpiryWorkItem?.cancel()
         degradedExpiryWorkItem = nil
         guard phase == .online, mode == .fixedNode, !NodeWizard.needsBinding(self) else {
+            xrayNetworkDegraded = false
+            gatewayNetworkDegraded = false
             if networkDegraded { networkDegraded = false }
             return
         }
-        let remaining = xray.degradedTimeRemaining
-        let degraded = remaining != nil
+        let xrayRemaining = xray.degradedTimeRemaining
+        xrayNetworkDegraded = xrayRemaining != nil
+        let degraded = xrayNetworkDegraded || gatewayNetworkDegraded
         if networkDegraded != degraded { networkDegraded = degraded }
-        if let remaining {
+        if let xrayRemaining {
             let item = DispatchWorkItem { [weak self] in
                 self?.refreshNetworkDegraded()
             }
             degradedExpiryWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + remaining + 0.05, execute: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + xrayRemaining + 0.05, execute: item)
         }
     }
 
     func clearNetworkDegraded() {
         degradedExpiryWorkItem?.cancel()
         degradedExpiryWorkItem = nil
+        gatewayHealthPollTimer?.invalidate()
+        gatewayHealthPollTimer = nil
+        gatewayHealthPollInFlight = nil
+        gatewayWeakNetworkState = nil
+        xrayNetworkDegraded = false
+        gatewayNetworkDegraded = false
         if networkDegraded { networkDegraded = false }
     }
 
@@ -247,8 +388,12 @@ extension AccountRuntime {
             }
             if !netConnected {
                 xray.resetDegradedWindow()
+                gatewayWeakNetworkState = nil
+                gatewayNetworkDegraded = false
                 netConnected = true
                 networkLog.record(.connected)
+            } else {
+                reconcileGatewayHealthPolling()
             }
             plugins.networkChanged(generation: generation)
             reconnecting = false
@@ -511,6 +656,7 @@ extension AccountRuntime {
         arming.reset()
         cancelReconnectStability()
         netConnected = false
+        xray.resetDegradedWindow()
         clearNetworkDegraded()
         cancelAllProbes()
         clearRecheck()

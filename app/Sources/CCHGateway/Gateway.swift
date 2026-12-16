@@ -23,6 +23,58 @@ public final class Gateway: @unchecked Sendable {
         case proxyAuth = 3
     }
 
+    public struct ConfirmSample: Equatable, Sendable {
+        public enum Trigger: UInt8, Equatable, Sendable {
+            case stall = 0
+            case fastFail = 1
+        }
+
+        public enum Winner: UInt8, Equatable, Sendable {
+            case warm = 0
+            case cold = 1
+            case business = 2
+        }
+
+        public let seq: UInt64
+        public let monotonicMs: UInt64
+        public let trigger: Trigger
+        public let hadWarm: Bool
+        public let startedCold: Bool
+        public let winner: Winner
+        public let queueWaitMs: UInt32
+        public let firstProofMs: UInt32
+
+        public init(seq: UInt64, monotonicMs: UInt64, trigger: Trigger,
+                    hadWarm: Bool, startedCold: Bool, winner: Winner,
+                    queueWaitMs: UInt32, firstProofMs: UInt32) {
+            self.seq = seq
+            self.monotonicMs = monotonicMs
+            self.trigger = trigger
+            self.hadWarm = hadWarm
+            self.startedCold = startedCold
+            self.winner = winner
+            self.queueWaitMs = queueWaitMs
+            self.firstProofMs = firstProofMs
+        }
+    }
+
+    public struct HealthStats: Equatable, Sendable {
+        public let generation: UInt64
+        public let nowMonotonicMs: UInt64
+        public let lastAdmitMs: UInt32
+        public let totalRounds: UInt64
+        public let samples: [ConfirmSample]
+
+        public init(generation: UInt64, nowMonotonicMs: UInt64, lastAdmitMs: UInt32,
+                    totalRounds: UInt64, samples: [ConfirmSample]) {
+            self.generation = generation
+            self.nowMonotonicMs = nowMonotonicMs
+            self.lastAdmitMs = lastAdmitMs
+            self.totalRounds = totalRounds
+            self.samples = samples
+        }
+    }
+
     public enum Failure: Error, Equatable, CustomStringConvertible {
         case invalid, io, flushFailed, stopped, code(Int32)
         init(_ rc: Int32) {
@@ -74,9 +126,15 @@ public final class Gateway: @unchecked Sendable {
 
     public let guestFD: Int32
     private var handle: OpaquePointer?
-    private let serial = DispatchQueue(label: "cchouse.gateway")
+    private static let serialQueueKey = DispatchSpecificKey<UUID>()
+    private let serialQueueToken = UUID()
+    private let serial: DispatchQueue
     private let flushLatch = FlushLatch()
     private let context: Unmanaged<Context>
+    #if DEBUG
+    internal var onStopOnSerialForTesting: (@Sendable () -> Void)?
+    internal var onBeforeHealthStatsReadForTesting: (@Sendable () -> Void)?
+    #endif
 
     /// Non-blocking snapshot of whether this gateway handle has permanently failed a guest reset flush.
     public var hasFlushFailed: Bool { flushLatch.failed }
@@ -133,6 +191,9 @@ public final class Gateway: @unchecked Sendable {
             close(fds[1]); ctx.release()
             throw Failure(started)
         }
+        let queue = DispatchQueue(label: "cchouse.gateway")
+        queue.setSpecific(key: Self.serialQueueKey, value: serialQueueToken)
+        serial = queue
         handle = out
         guestFD = fds[1]
         context = ctx
@@ -187,14 +248,82 @@ public final class Gateway: @unchecked Sendable {
     }
 
     /// Revokes, joins and frees the handle; closes the guest fd. Idempotent.
+    /// Safe when invoked from `deinit` while executing on `serial` (avoids same-queue `serial.sync` deadlock).
     public func stop() {
-        serial.sync {
-            guard let h = handle else { return }
-            handle = nil
-            _ = cch_gateway_stop(h)
-            context.release()
-            close(guestFD)
+        if DispatchQueue.getSpecific(key: Self.serialQueueKey) == serialQueueToken {
+            stopOnSerial()
+        } else {
+            serial.sync { stopOnSerial() }
         }
+    }
+
+    private func stopOnSerial() {
+        guard let h = handle else { return }
+        handle = nil
+        _ = cch_gateway_stop(h)
+        context.release()
+        close(guestFD)
+        #if DEBUG
+        onStopOnSerialForTesting?()
+        #endif
+    }
+
+    /// Asynchronously reads a raw per-generation health confirmation snapshot on `serial`
+    /// and delivers a pure Swift value copy on `queue`. Never touches the C handle outside
+    /// `serial` and never reads after `stop()`.
+    public func healthStats(
+        deliverOn queue: DispatchQueue = .main,
+        completion: @escaping @Sendable (Result<HealthStats, Failure>) -> Void
+    ) {
+        serial.async { [weak self] in
+            guard let self else {
+                queue.async { completion(.failure(.stopped)) }
+                return
+            }
+            #if DEBUG
+            self.onBeforeHealthStatsReadForTesting?()
+            #endif
+            let result = self.readHealthStatsOnSerial()
+            queue.async { completion(result) }
+        }
+    }
+
+    private func readHealthStatsOnSerial() -> Result<HealthStats, Failure> {
+        guard let h = handle else { return .failure(.stopped) }
+        var raw = CchGatewayHealthStats()
+        raw.struct_size = UInt32(MemoryLayout<CchGatewayHealthStats>.size)
+        let rc = cch_gateway_health_stats(h, &raw)
+        guard rc == Int32(CCH_GATEWAY_OK) else {
+            return .failure(Failure(rc))
+        }
+        let count = min(Int(raw.sample_count), Int(CCH_GATEWAY_HEALTH_STATS_CAPACITY))
+        var samples: [ConfirmSample] = []
+        samples.reserveCapacity(count)
+        withUnsafeBytes(of: raw.samples) { rawBytes in
+            let buf = rawBytes.bindMemory(to: CchGatewayConfirmSample.self)
+            for i in 0..<count {
+                let s = buf[i]
+                let trigger = ConfirmSample.Trigger(rawValue: s.trigger) ?? .stall
+                let winner = ConfirmSample.Winner(rawValue: s.winner) ?? .business
+                samples.append(ConfirmSample(
+                    seq: s.seq,
+                    monotonicMs: s.monotonic_ms,
+                    trigger: trigger,
+                    hadWarm: s.had_warm != 0,
+                    startedCold: s.started_cold != 0,
+                    winner: winner,
+                    queueWaitMs: s.queue_wait_ms,
+                    firstProofMs: s.first_proof_ms
+                ))
+            }
+        }
+        return .success(HealthStats(
+            generation: raw.generation,
+            nowMonotonicMs: raw.now_monotonic_ms,
+            lastAdmitMs: raw.last_admit_ms,
+            totalRounds: raw.total_rounds,
+            samples: samples
+        ))
     }
 
     /// Read-only query of the most recent automatic pause reason (serialized with handle calls).

@@ -116,7 +116,7 @@ impl DialLimiter {
         }
     }
 
-    async fn acquire(&self, primary: bool) {
+    async fn acquire(&self, primary: bool) -> Duration {
         let id = {
             let mut state = self.state.lock();
             let id = state.next_id;
@@ -139,6 +139,7 @@ impl DialLimiter {
             primary,
             armed: true,
         };
+        let mut queued_at: Option<Instant> = None;
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -166,7 +167,7 @@ impl DialLimiter {
                             guard.armed = false;
                             drop(state);
                             self.notify.notify_waiters();
-                            return;
+                            return queued_at.map_or(Duration::ZERO, |start| start.elapsed());
                         }
                     }
                 } else {
@@ -174,6 +175,9 @@ impl DialLimiter {
                     None
                 }
             };
+            if queued_at.is_none() {
+                queued_at = Some(Instant::now());
+            }
             if let Some(at) = wait_until {
                 tokio::select! {
                     () = sleep_until(at) => {}
@@ -220,8 +224,176 @@ impl FatalReason {
     }
 }
 
+pub(crate) const HEALTH_STATS_CAPACITY: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ConfirmTrigger {
+    Stall = 0,
+    FastFail = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ConfirmWinner {
+    Warm = 0,
+    Cold = 1,
+    Business = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConfirmTelemetry {
+    pub(crate) trigger: ConfirmTrigger,
+    pub(crate) had_warm: bool,
+    pub(crate) started_cold: bool,
+    pub(crate) winner: ConfirmWinner,
+    pub(crate) queue_wait_ms: u32,
+    pub(crate) first_proof_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CchGatewayConfirmSample {
+    pub seq: u64,
+    pub monotonic_ms: u64,
+    pub trigger: u8,
+    pub had_warm: u8,
+    pub started_cold: u8,
+    pub winner: u8,
+    pub queue_wait_ms: u32,
+    pub first_proof_ms: u32,
+    pub _reserved: u32,
+}
+
+impl CchGatewayConfirmSample {
+    pub const ZERO: Self = Self {
+        seq: 0,
+        monotonic_ms: 0,
+        trigger: 0,
+        had_warm: 0,
+        started_cold: 0,
+        winner: 0,
+        queue_wait_ms: 0,
+        first_proof_ms: 0,
+        _reserved: 0,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CchGatewayHealthStats {
+    pub struct_size: u32,
+    pub _reserved0: u32,
+    pub generation: u64,
+    pub now_monotonic_ms: u64,
+    pub last_admit_ms: u32,
+    pub sample_count: u32,
+    pub total_rounds: u64,
+    pub samples: [CchGatewayConfirmSample; HEALTH_STATS_CAPACITY],
+}
+
+struct HealthStatsState {
+    generation: u64,
+    last_admit_ms: u32,
+    total_rounds: u64,
+    last_monotonic_ms: u64,
+    samples: VecDeque<CchGatewayConfirmSample>,
+}
+
+/// Raw per-generation health confirmation ring buffer (zero policy/thresholds).
+/// Written exclusively by the single-threaded `gateway.rs` loop; read via short mutex lock.
+pub(crate) struct HealthStatsStore {
+    origin: std::time::Instant,
+    state: SyncMutex<HealthStatsState>,
+}
+
+impl HealthStatsStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            state: SyncMutex::new(HealthStatsState {
+                generation: 0,
+                last_admit_ms: 0,
+                total_rounds: 0,
+                last_monotonic_ms: 0,
+                samples: VecDeque::with_capacity(HEALTH_STATS_CAPACITY),
+            }),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.origin
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    pub(crate) fn reset(&self, generation: u64) {
+        let mut state = self.state.lock();
+        state.generation = generation;
+        state.last_admit_ms = 0;
+        state.total_rounds = 0;
+        state.samples.clear();
+    }
+
+    pub(crate) fn record_admit(&self, generation: u64, admit_ms: u32) {
+        let mut state = self.state.lock();
+        if state.generation == generation {
+            state.last_admit_ms = admit_ms;
+        }
+    }
+
+    pub(crate) fn record_confirm(&self, generation: u64, telemetry: ConfirmTelemetry) {
+        let mut state = self.state.lock();
+        if state.generation != generation {
+            return;
+        }
+        let monotonic_ms = self.elapsed_ms().max(state.last_monotonic_ms);
+        state.last_monotonic_ms = monotonic_ms;
+        state.total_rounds = state.total_rounds.saturating_add(1);
+        let sample = CchGatewayConfirmSample {
+            seq: state.total_rounds,
+            monotonic_ms,
+            trigger: telemetry.trigger as u8,
+            had_warm: u8::from(telemetry.had_warm),
+            started_cold: u8::from(telemetry.started_cold),
+            winner: telemetry.winner as u8,
+            queue_wait_ms: telemetry.queue_wait_ms,
+            first_proof_ms: telemetry.first_proof_ms,
+            _reserved: 0,
+        };
+        if state.samples.len() == HEALTH_STATS_CAPACITY {
+            state.samples.pop_front();
+        }
+        state.samples.push_back(sample);
+    }
+
+    pub(crate) fn snapshot(&self) -> CchGatewayHealthStats {
+        let state = self.state.lock();
+        let now_monotonic_ms = self.elapsed_ms().max(state.last_monotonic_ms);
+        let mut out = CchGatewayHealthStats {
+            struct_size: std::mem::size_of::<CchGatewayHealthStats>() as u32,
+            _reserved0: 0,
+            generation: state.generation,
+            now_monotonic_ms,
+            last_admit_ms: state.last_admit_ms,
+            sample_count: state.samples.len() as u32,
+            total_rounds: state.total_rounds,
+            samples: [CchGatewayConfirmSample::ZERO; HEALTH_STATS_CAPACITY],
+        };
+        for (dst, src) in out.samples.iter_mut().zip(state.samples.iter()) {
+            *dst = *src;
+        }
+        out
+    }
+}
+
+pub(crate) fn duration_to_u32_ms(duration: Duration) -> u32 {
+    duration.as_millis().min(u128::from(u32::MAX)) as u32
+}
+
 enum AttemptOutcome {
-    Ok(Connection),
+    Ok(Connection, Duration),
     Transient,
     Fatal(FatalReason),
 }
@@ -274,8 +446,8 @@ impl PendingAdmission {
             Ok(PollBatch::Fatal(reason)) => BackfillOutcome::Fatal(reason),
             Ok(PollBatch::Winners(winners)) => {
                 let mut iter = winners.into_iter();
-                let (index, connection) = iter.next().expect("non-empty winners");
-                for (_, extra) in iter {
+                let (index, connection, _) = iter.next().expect("non-empty winners");
+                for (_, extra, _) in iter {
                     extra.close();
                 }
                 BackfillOutcome::Added { index, connection }
@@ -290,6 +462,7 @@ pub(crate) enum AdmissionOutcome {
         health: Box<Health>,
         verified_indices: [Option<usize>; 2],
         pending: Option<Box<PendingAdmission>>,
+        admit_ms: u32,
     },
     Fatal(FatalReason),
     Failed,
@@ -297,8 +470,14 @@ pub(crate) enum AdmissionOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmOutcome {
-    Verified(Instant),
-    Failed,
+    Verified {
+        verified_at: Instant,
+        telemetry: ConfirmTelemetry,
+    },
+    Failed {
+        had_warm: bool,
+        started_cold: bool,
+    },
     Fatal(FatalReason),
 }
 
@@ -387,6 +566,7 @@ impl Health {
                 PollBatch::Winners(winners) => {
                     let (paths, verified_indices) = select_admitted_paths(winners);
                     let now = Instant::now();
+                    let admit_ms = duration_to_u32_ms(now.saturating_duration_since(start));
                     let pending = if paths[1].is_none() {
                         let candidate = PendingAdmission { attempts, deadline };
                         candidate.has_remaining().then(|| Box::new(candidate))
@@ -402,6 +582,7 @@ impl Health {
                         }),
                         verified_indices,
                         pending,
+                        admit_ms,
                     };
                 }
             }
@@ -530,11 +711,11 @@ impl Health {
             .run_confirm(proxy, limiter, activity, check, began, backfill_rx)
             .await;
         match outcome {
-            ConfirmOutcome::Verified(at) => {
+            ConfirmOutcome::Verified { verified_at, .. } => {
                 self.next_round = Instant::now() + self.timing.recheck;
-                self.last_verified = self.last_verified.max(at);
+                self.last_verified = self.last_verified.max(verified_at);
             }
-            ConfirmOutcome::Failed | ConfirmOutcome::Fatal(_) => {
+            ConfirmOutcome::Failed { .. } | ConfirmOutcome::Fatal(_) => {
                 self.next_round = Instant::now() + self.timing.recheck;
             }
         }
@@ -564,6 +745,17 @@ impl Health {
     ) -> ConfirmOutcome {
         let cold_deadline = check.cold_deadline;
         let fast_fail = check.fast_fail;
+        let trigger = if fast_fail {
+            ConfirmTrigger::FastFail
+        } else {
+            ConfirmTrigger::Stall
+        };
+        let had_warm = self
+            .paths
+            .iter()
+            .flatten()
+            .any(|path| path.connection.is_some());
+        let mut started_cold = false;
         let mut targets = [
             self.paths[0].as_ref().map(|path| path.target),
             self.paths[1].as_ref().map(|path| path.target),
@@ -586,12 +778,13 @@ impl Health {
         };
 
         let mut warm_ok: [Option<Instant>; 2] = [None, None];
+        let mut first_warm_proof: Option<Instant> = None;
         let mut warm_winners: [Option<Connection>; 2] = [None, None];
         let mut warm_losers: Vec<Connection> = Vec::new();
         let mut extra_conns: Vec<Connection> = Vec::new();
         let mut backfill_info: Option<usize> = None;
         let mut backfill_parked: Option<Connection> = None;
-        let mut cold_result: Option<(usize, Connection, Instant)> = None;
+        let mut cold_result: Option<(usize, Connection, Instant, Duration)> = None;
         let mut business_ok: Option<Instant> = None;
         let mut fatal_reason: Option<FatalReason> = None;
 
@@ -658,6 +851,7 @@ impl Health {
             if let Some(reason) = phase1_fatal {
                 fatal_reason = Some(reason);
             } else if let Some(first_verified) = warm_ok.into_iter().flatten().max() {
+                first_warm_proof = warm_ok.into_iter().flatten().min();
                 // One warm socket already confirmed health. Give any in-flight sibling
                 // a bounded grace window to preserve it without starving the next round.
                 let sibling_deadline = warm
@@ -713,6 +907,9 @@ impl Health {
                     make_cold_attempt(target, false, proxy, limiter, self.timing, cold_deadline)
                 }),
             ];
+            if cold_attempts.iter().any(Option::is_some) {
+                started_cold = true;
+            }
             let mut backfill_cold_hedge: Option<Pin<Box<Sleep>>> = None;
             let business = activity.wait_received_since(began);
             let deadline_sleep = sleep_until(cold_deadline);
@@ -737,6 +934,7 @@ impl Health {
                                 // backfill connection untouched and launch a fresh cold dial
                                 // for the newly admitted target within the same cold_deadline.
                                 backfill_parked = Some(conn);
+                                started_cold = true;
                                 cold_attempts[1] = Some(make_cold_attempt(
                                     target,
                                     false,
@@ -787,6 +985,7 @@ impl Health {
                                     && cold_attempts[1].is_none()
                                     && let Some(target) = targets[1]
                                 {
+                                    started_cold = true;
                                     cold_attempts[1] = Some(make_cold_attempt(
                                         target,
                                         false,
@@ -815,6 +1014,7 @@ impl Health {
                     if cold_attempts[1].is_none()
                         && let Some(target) = targets[1]
                     {
+                        started_cold = true;
                         cold_attempts[1] = Some(make_cold_attempt(
                             target,
                             false,
@@ -840,8 +1040,8 @@ impl Health {
                             AttemptOutcome::Fatal(reason) => {
                                 cold_fatal = FatalReason::merge(cold_fatal, reason);
                             }
-                            AttemptOutcome::Ok(conn) => {
-                                cold_winners.push((index, conn));
+                            AttemptOutcome::Ok(conn, queue_wait) => {
+                                cold_winners.push((index, conn, queue_wait));
                             }
                             AttemptOutcome::Transient => {}
                         }
@@ -856,7 +1056,8 @@ impl Health {
                 //    retire any same-poll cold winners and remaining cold/warm losers
                 //    synchronously with FIN (zero `.await` before drop).
                 if newly_warm {
-                    for (_, extra) in cold_winners {
+                    first_warm_proof = warm_ok.into_iter().flatten().min();
+                    for (_, extra, _) in cold_winners {
                         extra.close();
                     }
                     for attempt in cold_attempts.iter_mut().filter_map(Option::take) {
@@ -871,12 +1072,13 @@ impl Health {
                 }
 
                 if !cold_winners.is_empty() {
-                    cold_winners.sort_by_key(|(idx, _)| {
+                    cold_winners.sort_by_key(|(idx, _, _)| {
                         usize::from(targets[*idx].is_some_and(|t| t.port() == 443))
                     });
                     let mut iter = cold_winners.into_iter();
-                    let (winner_idx, winner_conn) = iter.next().expect("non-empty winners");
-                    for (_, extra) in iter {
+                    let (winner_idx, winner_conn, winner_queue_wait) =
+                        iter.next().expect("non-empty winners");
+                    for (_, extra, _) in iter {
                         extra.close();
                     }
                     for attempt in cold_attempts.iter_mut().filter_map(Option::take) {
@@ -887,7 +1089,12 @@ impl Health {
                         probe.slot.clear_linger();
                         drop(probe);
                     }
-                    cold_result = Some((winner_idx, winner_conn, Instant::now()));
+                    cold_result = Some((
+                        winner_idx,
+                        winner_conn,
+                        Instant::now(),
+                        winner_queue_wait,
+                    ));
                     return Poll::Ready(());
                 }
 
@@ -952,7 +1159,10 @@ impl Health {
                     self.paths.swap(0, 1);
                 }
             }
-            return ConfirmOutcome::Failed;
+            return ConfirmOutcome::Failed {
+                had_warm,
+                started_cold,
+            };
         }
 
         // Legal winner elected with zero fatals: install backfill path (if any), restore
@@ -977,8 +1187,8 @@ impl Health {
                 old.close();
             }
         }
-        let cold_verified = cold_result.as_ref().map(|(_, _, at)| *at);
-        if let Some((index, conn, _)) = cold_result
+        let cold_verified = cold_result.as_ref().map(|(_, _, at, wait)| (*at, *wait));
+        if let Some((index, conn, _, _)) = cold_result
             && let Some(old) = self.paths[index]
                 .as_mut()
                 .expect("verified target")
@@ -1012,23 +1222,39 @@ impl Health {
             self.paths.swap(0, 1);
         }
 
-        ConfirmOutcome::Verified(
-            cold_verified
-                .or_else(|| warm_ok.into_iter().flatten().max())
-                .or(business_ok)
-                .expect("has_winner checked above"),
-        )
+        let (verified_at, winner, first_proof_at, queue_wait) =
+            if let Some((at, wait)) = cold_verified {
+                (at, ConfirmWinner::Cold, at, wait)
+            } else if let Some(first_at) = first_warm_proof {
+                let latest = warm_ok.into_iter().flatten().max().unwrap_or(first_at);
+                (latest, ConfirmWinner::Warm, first_at, Duration::ZERO)
+            } else {
+                let at = business_ok.expect("has_winner checked above");
+                (at, ConfirmWinner::Business, at, Duration::ZERO)
+            };
+
+        ConfirmOutcome::Verified {
+            verified_at,
+            telemetry: ConfirmTelemetry {
+                trigger,
+                had_warm,
+                started_cold,
+                winner,
+                queue_wait_ms: duration_to_u32_ms(queue_wait),
+                first_proof_ms: duration_to_u32_ms(first_proof_at.saturating_duration_since(began)),
+            },
+        }
     }
 }
 
 fn select_admitted_paths(
-    winners: Vec<(usize, Connection)>,
+    winners: Vec<(usize, Connection, Duration)>,
 ) -> ([Option<Path>; 2], [Option<usize>; 2]) {
     let mut paths = [None, None];
     let mut verified_indices = [None, None];
     let mut iter = winners.into_iter();
     for slot_idx in 0..2 {
-        let Some((resolver_idx, conn)) = iter.next() else {
+        let Some((resolver_idx, conn, _)) = iter.next() else {
             break;
         };
         paths[slot_idx] = Some(Path {
@@ -1037,7 +1263,7 @@ fn select_admitted_paths(
         });
         verified_indices[slot_idx] = Some(resolver_idx);
     }
-    for (_, extra) in iter {
+    for (_, extra, _) in iter {
         extra.close();
     }
     if paths[0]
@@ -1120,13 +1346,13 @@ fn make_cold_attempt<'a>(
     let proxy = proxy.clone();
     TrackedAttempt {
         future: Box::pin(async move {
-            if timeout_at(deadline, limiter.acquire(primary))
-                .await
-                .is_err()
-            {
+            let Ok(queue_wait) = timeout_at(deadline, limiter.acquire(primary)).await else {
                 return AttemptOutcome::Transient;
+            };
+            match steady_cold_query(proxy, target, timing, deadline, dial_slot).await {
+                AttemptOutcome::Ok(conn, _) => AttemptOutcome::Ok(conn, queue_wait),
+                other => other,
             }
-            steady_cold_query(proxy, target, timing, deadline, dial_slot).await
         }),
         slot,
     }
@@ -1159,10 +1385,13 @@ async fn admit_cold_query(
     match timeout_at(deadline, dns::admit_probe_io(&mut shared, &mut next_id)).await {
         Ok(ProbeOutcome::Ok) => {
             slot.clear();
-            AttemptOutcome::Ok(Connection {
-                stream: shared.into_inner(),
-                next_id,
-            })
+            AttemptOutcome::Ok(
+                Connection {
+                    stream: shared.into_inner(),
+                    next_id,
+                },
+                Duration::ZERO,
+            )
         }
         Ok(ProbeOutcome::FatalHijack(_)) => AttemptOutcome::Fatal(FatalReason::Hijack),
         // Winnerless timeout or transient probe failure keeps SO_LINGER(0) intact (RST).
@@ -1196,10 +1425,13 @@ async fn steady_cold_query(
     match timeout_at(deadline, dns::probe_io(&mut shared, 0)).await {
         Ok(ProbeOutcome::Ok) => {
             slot.clear();
-            AttemptOutcome::Ok(Connection {
-                stream: shared.into_inner(),
-                next_id: 1,
-            })
+            AttemptOutcome::Ok(
+                Connection {
+                    stream: shared.into_inner(),
+                    next_id: 1,
+                },
+                Duration::ZERO,
+            )
         }
         Ok(ProbeOutcome::FatalHijack(_)) => AttemptOutcome::Fatal(FatalReason::Hijack),
         // Winnerless timeout or transient probe failure keeps SO_LINGER(0) intact (RST).
@@ -1208,7 +1440,7 @@ async fn steady_cold_query(
 }
 
 enum PollBatch {
-    Winners(Vec<(usize, Connection)>),
+    Winners(Vec<(usize, Connection, Duration)>),
     Fatal(FatalReason),
     Exhausted,
 }
@@ -1242,8 +1474,8 @@ async fn poll_attempts(
                     AttemptOutcome::Fatal(reason) => {
                         fatal = FatalReason::merge(fatal, reason);
                     }
-                    AttemptOutcome::Ok(conn) => {
-                        winners.push((index, conn));
+                    AttemptOutcome::Ok(conn, queue_wait) => {
+                        winners.push((index, conn, queue_wait));
                     }
                     AttemptOutcome::Transient => {}
                 }
@@ -1255,7 +1487,7 @@ async fn poll_attempts(
         }
         if !winners.is_empty() {
             // Prefer :53 ahead of :443 when multiple candidates succeed in the same poll.
-            winners.sort_by_key(|(idx, _)| usize::from(TCP_DNS_RESOLVERS[*idx].port() == 443));
+            winners.sort_by_key(|(idx, _, _)| usize::from(TCP_DNS_RESOLVERS[*idx].port() == 443));
             if winners.len() >= retire_threshold {
                 for entry in attempts.iter_mut() {
                     if let Some(loser) = entry.take() {
@@ -1573,15 +1805,15 @@ mod tests {
         let mut attempts = [
             Some(TrackedAttempt::new(
                 StreamSlot::default(),
-                async move { AttemptOutcome::Ok(c0) },
+                async move { AttemptOutcome::Ok(c0, Duration::ZERO) },
             )),
             Some(TrackedAttempt::new(
                 StreamSlot::default(),
-                async move { AttemptOutcome::Ok(c1) },
+                async move { AttemptOutcome::Ok(c1, Duration::ZERO) },
             )),
             Some(TrackedAttempt::new(
                 StreamSlot::default(),
-                async move { AttemptOutcome::Ok(c2) },
+                async move { AttemptOutcome::Ok(c2, Duration::ZERO) },
             )),
             None,
             None,
@@ -1623,7 +1855,7 @@ mod tests {
             rr::{RData, Record, rdata::A},
         };
         use socket2::SockRef;
-        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use std::net::{Ipv4Addr, SocketAddr};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -1818,7 +2050,7 @@ mod tests {
             rr::{RData, Record, rdata::A},
         };
         use socket2::SockRef;
-        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use std::net::{Ipv4Addr, SocketAddr};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -1994,5 +2226,325 @@ mod tests {
 
         let _ = warm_reader.await;
         let _ = proxy_task.await;
+    }
+
+    #[test]
+    fn health_stats_ring_buffer_wraps_at_128_and_resets_cleanly() {
+        let store = HealthStatsStore::new();
+        store.reset(3);
+        store.record_admit(3, 420);
+        // Stale generation writes are ignored.
+        store.record_admit(2, 999);
+        store.record_confirm(
+            2,
+            ConfirmTelemetry {
+                trigger: ConfirmTrigger::Stall,
+                had_warm: true,
+                started_cold: false,
+                winner: ConfirmWinner::Warm,
+                queue_wait_ms: 0,
+                first_proof_ms: 55,
+            },
+        );
+
+        for i in 1..=150u32 {
+            store.record_confirm(
+                3,
+                ConfirmTelemetry {
+                    trigger: if i % 2 == 0 {
+                        ConfirmTrigger::FastFail
+                    } else {
+                        ConfirmTrigger::Stall
+                    },
+                    had_warm: i % 3 == 0,
+                    started_cold: i % 2 == 0,
+                    winner: match i % 3 {
+                        0 => ConfirmWinner::Warm,
+                        1 => ConfirmWinner::Cold,
+                        _ => ConfirmWinner::Business,
+                    },
+                    queue_wait_ms: if i % 3 == 1 { i * 5 } else { 0 },
+                    first_proof_ms: i * 10,
+                },
+            );
+        }
+
+        let snap = store.snapshot();
+        assert_eq!(snap.struct_size as usize, std::mem::size_of::<CchGatewayHealthStats>());
+        assert_eq!(snap._reserved0, 0);
+        assert_eq!(snap.generation, 3);
+        assert_eq!(snap.last_admit_ms, 420);
+        assert_eq!(snap.total_rounds, 150);
+        assert_eq!(snap.sample_count, 128);
+        assert_eq!(snap.samples[0].seq, 23);
+        assert_eq!(snap.samples[127].seq, 150);
+        assert!(snap.now_monotonic_ms >= snap.samples[127].monotonic_ms);
+        for (idx, sample) in snap.samples.iter().enumerate() {
+            assert_eq!(sample._reserved, 0);
+            assert_eq!(sample.seq, 23 + idx as u64);
+            assert_eq!(sample.first_proof_ms, (23 + idx as u32) * 10);
+            if idx > 0 {
+                assert!(sample.monotonic_ms >= snap.samples[idx - 1].monotonic_ms);
+            }
+        }
+
+        store.reset(4);
+        let cleared = store.snapshot();
+        assert_eq!(cleared.generation, 4);
+        assert_eq!(cleared.last_admit_ms, 0);
+        assert_eq!(cleared.total_rounds, 0);
+        assert_eq!(cleared.sample_count, 0);
+        assert!(cleared.samples.iter().all(|s| *s == CchGatewayConfirmSample::ZERO));
+    }
+
+    #[tokio::test]
+    async fn warm_first_proof_ms_excludes_sibling_grace_wait() {
+        use hickory_proto::{
+            op::Message,
+            rr::{RData, Record, rdata::A},
+        };
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let build_reply = |query: &[u8]| -> Vec<u8> {
+            let parsed = Message::from_vec(query).unwrap();
+            let mut answer = parsed.into_response();
+            let name = answer.queries[0].name().clone();
+            answer.add_answer(Record::from_rdata(
+                name,
+                60,
+                RData::A(A(Ipv4Addr::new(8, 8, 4, 4))),
+            ));
+            answer.to_vec().unwrap()
+        };
+
+        let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (c0, a0) = tokio::join!(TcpStream::connect(l0.local_addr().unwrap()), l0.accept());
+        let (c1, a1) = tokio::join!(TcpStream::connect(l1.local_addr().unwrap()), l1.accept());
+        let (mut s0, _) = a0.unwrap();
+        let (mut s1, _) = a1.unwrap();
+
+        // Primary replies after 15ms; sibling stalls past the 400ms sibling_grace window.
+        let t0 = tokio::spawn(async move {
+            let len = s0.read_u16().await.unwrap();
+            let mut q = vec![0u8; usize::from(len)];
+            s0.read_exact(&mut q).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let reply = build_reply(&q);
+            s0.write_u16(reply.len() as u16).await.unwrap();
+            s0.write_all(&reply).await.unwrap();
+        });
+        let t1 = tokio::spawn(async move {
+            let len = s1.read_u16().await.unwrap();
+            let mut q = vec![0u8; usize::from(len)];
+            s1.read_exact(&mut q).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let timing = Timing {
+            connect: Duration::from_secs(2),
+            cold_query: Duration::from_secs(2),
+            cold_limit: Duration::from_secs(4),
+            stall: Duration::from_millis(50),
+            warm_head_start: Duration::from_secs(1),
+            warm_query: Duration::from_secs(2),
+            // sibling_grace = 600 * 2 / 3 = 400ms
+            recheck: Duration::from_millis(600),
+        };
+        let now = Instant::now();
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: Some(Connection {
+                        stream: c0.unwrap(),
+                        next_id: 1,
+                    }),
+                }),
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[1],
+                    connection: Some(Connection {
+                        stream: c1.unwrap(),
+                        next_id: 1,
+                    }),
+                }),
+            ],
+            next_round: now,
+            last_verified: now,
+            timing,
+        };
+        let limiter = DialLimiter::new(Duration::from_millis(1));
+        let activity = Activity::new(Arc::new(Notify::new()), timing.stall);
+        let check = Check {
+            due: now,
+            fast_fail: false,
+            warm: Some(WarmCheck {
+                hedge: now + timing.warm_head_start,
+                deadline: now + timing.warm_query,
+            }),
+            cold_deadline: now + timing.cold_limit,
+        };
+        let proxy = ProxyConfig {
+            endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1),
+            auth: None,
+        };
+
+        let total_start = Instant::now();
+        let outcome = health
+            .confirm(&proxy, &limiter, &activity, check, now, None)
+            .await;
+        let wall_ms = total_start.elapsed().as_millis();
+        // Wall time waited for ~400ms sibling grace, while first_proof_ms excluded it.
+        assert!(
+            wall_ms >= 350,
+            "expected sibling grace wait >= 350ms, got {wall_ms}ms"
+        );
+        let ConfirmOutcome::Verified { telemetry, .. } = outcome else {
+            panic!("expected verified warm outcome, got {outcome:?}");
+        };
+        assert_eq!(telemetry.trigger, ConfirmTrigger::Stall);
+        assert!(telemetry.had_warm);
+        assert!(!telemetry.started_cold);
+        assert_eq!(telemetry.winner, ConfirmWinner::Warm);
+        assert_eq!(telemetry.queue_wait_ms, 0);
+        assert!(
+            telemetry.first_proof_ms < 200,
+            "first_proof_ms ({}) must exclude sibling grace wait ({wall_ms}ms)",
+            telemetry.first_proof_ms
+        );
+
+        let _ = t0.await;
+        t1.abort();
+        let _ = t1.await;
+        let _ = SocketAddr::V4(proxy.endpoint);
+    }
+
+    #[tokio::test]
+    async fn cold_confirm_records_exact_queue_wait_and_zero_when_unqueued() {
+        use hickory_proto::{
+            op::Message,
+            rr::{RData, Record, rdata::A},
+        };
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(proxy_endpoint) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 3];
+                    sock.read_exact(&mut greeting).await.unwrap();
+                    sock.write_all(&[5, 0]).await.unwrap();
+                    let mut req = [0u8; 10];
+                    sock.read_exact(&mut req).await.unwrap();
+                    sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    let len = sock.read_u16().await.unwrap();
+                    let mut q = vec![0u8; usize::from(len)];
+                    sock.read_exact(&mut q).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let parsed = Message::from_vec(&q).unwrap();
+                    let mut answer = parsed.into_response();
+                    let name = answer.queries[0].name().clone();
+                    answer.add_answer(Record::from_rdata(
+                        name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(8, 8, 4, 4))),
+                    ));
+                    let body = answer.to_vec().unwrap();
+                    sock.write_u16(body.len() as u16).await.unwrap();
+                    sock.write_all(&body).await.unwrap();
+                });
+            }
+        });
+
+        let timing = Timing {
+            connect: Duration::from_secs(2),
+            cold_query: Duration::from_secs(2),
+            cold_limit: Duration::from_secs(4),
+            stall: Duration::from_millis(50),
+            warm_head_start: Duration::from_millis(50),
+            warm_query: Duration::from_secs(1),
+            recheck: Duration::from_millis(50),
+        };
+        let proxy = ProxyConfig {
+            endpoint: proxy_endpoint,
+            auth: None,
+        };
+        let activity = Activity::new(Arc::new(Notify::new()), timing.stall);
+        let limiter = DialLimiter::new(Duration::from_millis(220));
+
+        // Round 1: unqueued cold confirm -> queue_wait_ms == 0.
+        let now = Instant::now();
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: None,
+                }),
+                None,
+            ],
+            next_round: now,
+            last_verified: now,
+            timing,
+        };
+        let check1 = Check {
+            due: now,
+            fast_fail: false,
+            warm: None,
+            cold_deadline: now + timing.cold_limit,
+        };
+        let ConfirmOutcome::Verified { telemetry: t1, .. } = health
+            .confirm(&proxy, &limiter, &activity, check1, now, None)
+            .await
+        else {
+            panic!("expected round 1 cold verify");
+        };
+        assert_eq!(t1.winner, ConfirmWinner::Cold);
+        assert!(!t1.had_warm);
+        assert!(t1.started_cold);
+        assert_eq!(t1.queue_wait_ms, 0, "unqueued cold dial must report 0ms queue wait");
+        assert!(t1.first_proof_ms >= 20 && t1.first_proof_ms < 200);
+
+        // Round 2: immediately after Round 1 (within 220ms limiter spacing) -> queued!
+        let _ = health.paths[0].as_mut().unwrap().connection.take();
+        let now2 = Instant::now();
+        let check2 = Check {
+            due: now2,
+            fast_fail: true,
+            warm: None,
+            cold_deadline: now2 + timing.cold_limit,
+        };
+        let ConfirmOutcome::Verified { telemetry: t2, .. } = health
+            .confirm(&proxy, &limiter, &activity, check2, now2, None)
+            .await
+        else {
+            panic!("expected round 2 cold verify");
+        };
+        assert_eq!(t2.trigger, ConfirmTrigger::FastFail);
+        assert_eq!(t2.winner, ConfirmWinner::Cold);
+        assert!(!t2.had_warm);
+        assert!(t2.started_cold);
+        assert!(
+            t2.queue_wait_ms >= 100,
+            "queued cold dial must record limiter wait >= 100ms, got {}ms",
+            t2.queue_wait_ms
+        );
+        assert!(
+            t2.first_proof_ms >= t2.queue_wait_ms + 20,
+            "first_proof_ms ({}) must include queue_wait_ms ({}) + dial/probe time",
+            t2.first_proof_ms,
+            t2.queue_wait_ms
+        );
+
+        let _ = server.await;
     }
 }
