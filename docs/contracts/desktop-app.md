@@ -79,7 +79,7 @@
 - 空口令钥匙环依赖客机文件权限（客机用户持有的 0600），对同 UID/root 无静态加密承诺。Desktop 专属 profile（含 `~/.config/Claude/`）、Cookie、登录态和 keyring 不进备份，代理凭据契约维持原样。Chromium 保持 `--password-store=basic` 和 `v11` 备份门禁。CLI 既有白名单按 CLI 逻辑态保留，Desktop 专属数据即使由内置 Code 生成也不能混入。上线前以授权账号和合成哨兵核对 `~/.claude/`、`~/.claude.json`、凭据和 `statusLine`。无账号启动只验证这些文件在观察窗口内未变。
 - Openbox 以真实 `WM_CLASS`、`_OB_APP_TYPE`、`_NET_WM_WINDOW_TYPE` 与 `WM_TRANSIENT_FOR` 判窗。`StartupWMClass=com.anthropic.Claude`。去边框和最大化仅匹配相应 Chromium / Desktop 主窗且 `type="normal"`，`dialog` / `utility` 和 portal 子窗保留标题栏、居中且可关闭。单 scanout，guestd 以 EWMH `_NET_ACTIVE_WINDOW` 为真实焦点的唯一来源。窗口使用所有者进程、XID、transient 链和会话代次核验，忽略无法归属的窗口。
 - 从宿主请求浏览器或应用焦点时，仅向当前 VM 的已识别窗口发 EWMH 请求，回执和事件反映 X 的实际焦点。模态优先激活对应子窗，窗口未创建/消失时进入可见的启动或无窗状态。`⌘W` 关闭客机窗口，进程可留存。再次明确「打开」经同一启动入口激活原实例，折叠并发启动，不循环保活。宿主菜单/分段器更新抑制回环、后台账号抢前台和过时代次。保留已有 IME、缩放、剪贴板用户手势边界。
-- Desktop OAuth 发起、客机 Chromium 打开与 `x-scheme-handler/claude` 回调归当前托管实例及 X 会话。安装器检查 `xdg-utils` 与实际默认处理器，应用 desktop 项、MIME 启动和二次激活均经 guestd 冻结和准入。安装及升级都确认厂商 autostart 条目与服务未被启用。guestd 以进程/连接身份（peer credentials、pidfd、cgroup、当前实例）和客机内有界一次性授权状态校验来源。禁止把 `claude://`、授权码、state 或完整登录 URL 发到宿主、日志或遥测。后端需要宿主切页时仅发握手后独立的 typed 事件，旧 CLI `oauth_url` / `watchOAuth` 逻辑保留原语义。来源不明、过期、已消费、导出冻结或其他账号的回调不激活。见[控制协议 §2.5](guest-vsock.md#25-桌面应用控制)。
+- Desktop 发起浏览器打开与 `x-scheme-handler/claude` 深链路由归当前托管实例及 X 会话。安装器检查 `xdg-utils` 与 Portal/GIO 唯一注册的实际默认处理器，应用 desktop 项、MIME 深链投递和二次激活均经 guestd 冻结和准入。安装及升级都确认厂商 autostart 条目与服务未被启用。guestd 以协议无关深链路由处理 `claude://`（不依赖 `oauth_state` 配对或浏览器祖先进程链，兼容 Google 登录、Magic Link、SSO、MCP 及应用深链），通过进程/连接身份（`SO_PEERCRED`、pidfd、cgroup 精确绑定与一次性交付）及运行闸门校验来源与卫生约束，并逐字节原样交付原始 URL。禁止把 `claude://`、授权码、state 或完整登录 URL 写入持久状态或发到宿主、日志或遥测。宿主切页统一由 EWMH 实际焦点驱动的 `desktop_focus` 事件触发，旧 CLI `oauth_url` / `watchOAuth` 逻辑保留原语义。格式非法、错 cgroup、过期、已消费、超限流、导出冻结或其他账号的深链不激活。见[控制协议 §2.5](guest-vsock.md#25-桌面应用控制)。
 - 桌面集成可由 Chromium 把回调 URL 作为初始 MIME 处理器参数。处理器只经私有路径 socket 把回调交给受控流程，不把 URL 传给子进程 argv、环境变量或 systemd 单元属性。厂商入口确需 argv 时，由已在受控 service 中的固定参数接收器经私有 fd 收取，完成准入后以同一 PID 的 exec 直接交给厂商入口。仅此最后一跳允许厂商 argv。浏览器回调与 OAuth 打开阶段的其他本地传递经私有 IPC。以真实服务 UID 验证 MIME 处理器及厂商入口的 `/proc/<pid>/cmdline` 不可读。桌面应用宣告就绪前须确认没有遗留的、未挂载 `hidepid=invisible` procfs 的服务实例。新服务实例在执行前也须通过隔离探针。隔离验证失败时关闭桌面应用准入，保留退出与停净能力。
 
 ## 5. cgroup、停止和导出
@@ -113,7 +113,7 @@
 | 版本和事务 | `1:2.0~rc1-1 < 1:2.0-1 < 1:2.0-1+b1 < 2:1.0-1`。实测 79 包方案、安装/升级 APT 源与有效配置、唯一 keyring 差异、近满字节/低 inode/APFS 峰值。中断后按持久作业与 dpkg 对账。同作业重试不重复执行 |
 | 兼容和网络 | 旧宿主/旧 guestd、旧盘缺 seed、已启动 VM 缺设备、离线热绑定、6144/3072 MiB、`fixed_node/host_direct/offline` 与待绑定分别验证。真实流量验 TCP、DNS、UDP/QUIC、既有流和新流、明确及静默撤流 |
 | 会话和进程 | 双应用中文输入、密码上下文、Keyring 可用与锁定、合成和授权登录重启保持、Chromium v11 守卫。初开/复开采样所有角色及 Code 后代。带 Chromium/CLI/服务与 Desktop Code 实测 PSI 与 memcg OOM、Xorg/guestd 存活。另测预算外整机压力，按内核事件区分全局 OOM 与 memcg OOM，整机 OOM 不作为共同父预算的通过证据 |
-| 窗口和授权 | 主窗/模态/关窗残留，1×/2× resize 与 50 次切换，应用与浏览器焦点不回环。旧客户端无新事件，OAuth 帧和日志零回调素材，CLI 与 Desktop 同时授权、切账号、弹窗/冻结时无误切。以真实服务 UID 验证合成回调 argv 与新会话抽象地址不可达 |
+| 窗口和深链 | 主窗/模态/关窗残留，1×/2× resize 与 50 次切换，应用与浏览器焦点不回环。旧客户端无新事件，事件帧、持久状态与日志零深链素材；验证 Portal/GIO 唯一注册与真实 `claude://` 深链正例（Google/Magic Link/SSO/MCP/应用内深链及冷启深链）逐字节交付，CLI 与 Desktop 同时授权、切账号、弹窗/冻结时无误切。以真实服务 UID 验证合成回调 argv 与新会话抽象地址不可达 |
 | 关机排序 | 记录 ACPI、inhibitor、生效的 `PrepareForShutdown`、`readyForQuit`、停净、释放 fd、keyring/portal/Xorg 退出及 VM 停止。覆盖正常关机、宿主 `⌘Q`、guestd 重启、8 秒耗尽及 12 秒硬停。正常分支要求 Desktop 先停净再退出会话 |
 | 停净和恢复 | 导出/升级/深链与终端直启争用、ACK 丢失、guestd 重启、账号同名重建、丢失登记、清理失败停机分别验证。可识别的非托管实例在其他 cgroup 或同父 slice 内均拒绝停净。传输共享全窗口禁启托管入口。用解密的 v1 TLV 和脱敏哨兵证明应用专属资料不入备份，恢复无自动安装和启动 |
 

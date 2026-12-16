@@ -11,12 +11,12 @@ pub(super) const MAX_FRAME: usize = wire::MAX_FRAME;
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -36,6 +36,17 @@ const DENIED: &str = "not_allowed";
 const UNVERIFIED: &str = "stop_unverified";
 const OAUTH_CAPABILITY: u8 = 1;
 const APPS_CAPABILITY: u8 = 2;
+const DEEPLINK_TTL: Duration = Duration::from_secs(60);
+const LAUNCH_PRUNE_AGE: Duration = Duration::from_secs(5);
+const COLD_START_SELF_HEAL: Duration = Duration::from_secs(10);
+const DEEPLINK_DEDUP_WINDOW: Duration = Duration::from_secs(1);
+const DEEPLINK_RATE_WINDOW: Duration = Duration::from_secs(10);
+const DEEPLINK_RATE_LIMIT: usize = 8;
+const DEEPLINK_MAX_INFLIGHT: usize = 4;
+const FOCUS_NUDGE_DELAY: Duration = Duration::from_secs(1);
+const FOCUS_INTENT_TTL: Duration = Duration::from_secs(10);
+const MIME_CACHE_TTL: Duration = Duration::from_secs(30);
+const SHUTDOWN_INFLIGHT_WAIT: Duration = Duration::from_millis(3500);
 const REPROBE_DELAYS: [Duration; 5] = [
     Duration::from_secs(5),
     Duration::from_secs(10),
@@ -43,6 +54,68 @@ const REPROBE_DELAYS: [Duration; 5] = [
     Duration::from_secs(40),
     Duration::from_secs(60),
 ];
+
+#[cfg(test)]
+type StartHook = Arc<dyn Fn(&str, &[&str]) -> io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type StopUnitHook = Arc<dyn Fn(&str) + Send + Sync>;
+#[cfg(test)]
+type PopulatedHook = Arc<dyn Fn(&Path) -> io::Result<bool> + Send + Sync>;
+#[cfg(test)]
+type MimeHook = Arc<dyn Fn() -> bool + Send + Sync>;
+#[cfg(test)]
+type WindowSampleHook = Arc<dyn Fn(&BTreeSet<i32>) -> io::Result<window::Snapshot> + Send + Sync>;
+#[cfg(test)]
+type WindowActivateHook =
+    Arc<dyn Fn(&BTreeSet<i32>, bool) -> io::Result<Option<window::Snapshot>> + Send + Sync>;
+#[cfg(test)]
+type LaunchPrereqHook = Arc<dyn Fn(&Inner) -> Result<(), &'static str> + Send + Sync>;
+#[cfg(test)]
+type LaunchInstalledHook =
+    Arc<dyn Fn(&Inner) -> Result<store::Installed, &'static str> + Send + Sync>;
+#[cfg(test)]
+type ProofClearHook = Arc<dyn Fn() -> Option<Proof> + Send + Sync>;
+#[cfg(test)]
+type PersistInstanceHook = Arc<dyn Fn(&Instance) -> io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type PidCgroupHook = Arc<dyn Fn(i32) -> io::Result<PathBuf> + Send + Sync>;
+#[cfg(test)]
+type PidStartTimeHook = Arc<dyn Fn(i32) -> io::Result<u64> + Send + Sync>;
+#[cfg(test)]
+type RegisterHook = Arc<dyn Fn(&mut Instance, PathBuf, i32) -> io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type SessionTokenHook = Arc<dyn Fn() -> io::Result<String> + Send + Sync>;
+#[cfg(test)]
+type ScanInstanceHook = Arc<dyn Fn(&mut Instance) -> io::Result<BTreeSet<i32>> + Send + Sync>;
+#[cfg(test)]
+type BrowserOpenHook = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type RevokedStoreHook = Arc<dyn Fn(&[String]) -> Result<(), &'static str> + Send + Sync>;
+#[cfg(test)]
+type InstalledIdentitiesHook = Arc<dyn Fn() -> BTreeSet<process::Identity> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    start: Option<StartHook>,
+    stop_unit: Option<StopUnitHook>,
+    populated: Option<PopulatedHook>,
+    mime_verified: Option<MimeHook>,
+    window_sample: Option<WindowSampleHook>,
+    window_activate: Option<WindowActivateHook>,
+    launch_prereq: Option<LaunchPrereqHook>,
+    launch_installed: Option<LaunchInstalledHook>,
+    proof_clear: Option<ProofClearHook>,
+    persist_instance: Option<PersistInstanceHook>,
+    pid_cgroup: Option<PidCgroupHook>,
+    pid_start_time: Option<PidStartTimeHook>,
+    register: Option<RegisterHook>,
+    session_token: Option<SessionTokenHook>,
+    scan_instance: Option<ScanInstanceHook>,
+    browser_open: Option<BrowserOpenHook>,
+    revoked_store: Option<RevokedStoreHook>,
+    installed_identities: Option<InstalledIdentitiesHook>,
+}
 
 pub(super) struct Runtime {
     user: Arc<GuestUser>,
@@ -56,6 +129,8 @@ pub(super) struct Runtime {
     events: broadcast::Sender<(String, Value)>,
     event_owner: watch::Sender<Option<String>>,
     capabilities: AtomicU8,
+    #[cfg(test)]
+    hooks: Mutex<TestHooks>,
 }
 
 #[derive(Default)]
@@ -135,8 +210,69 @@ struct Inner {
     local_available: bool,
     last_state: Option<Value>,
     last_focus: Option<Value>,
-    oauth: Option<OAuth>,
-    callback_pending: Option<Instant>,
+    launches: BTreeMap<PathBuf, Launch>,
+    launch_epoch: u64,
+    unit_seq: u64,
+    window_seen: bool,
+    pending_deeplinks: VecDeque<PendingDeeplink>,
+    deeplink_history: VecDeque<Instant>,
+    focus_intent: Option<FocusIntent>,
+    mime_cache: Option<MimeCache>,
+}
+
+impl Inner {
+    fn any_in_flight(&self) -> bool {
+        self.launches.values().any(|launch| launch.in_flight)
+    }
+
+    fn mime_cached_valid(&self, now: Instant) -> bool {
+        self.mime_cache.as_ref().is_some_and(|cache| {
+            self.session.is_some()
+                && cache.session_generation == self.generation
+                && now.saturating_duration_since(cache.verified_at) < MIME_CACHE_TTL
+        })
+    }
+
+    fn active_deliver_count(&self, now: Instant) -> usize {
+        let in_launches = self
+            .launches
+            .values()
+            .filter(|launch| match &launch.kind {
+                LaunchKind::Deliver(Some(_)) => {
+                    now.saturating_duration_since(launch.reserved_at) < DEEPLINK_TTL
+                        || launch.in_flight
+                }
+                LaunchKind::Deliver(None) => launch.in_flight,
+                LaunchKind::Managed => false,
+            })
+            .count();
+        let queued = self
+            .pending_deeplinks
+            .iter()
+            .filter(|item| now.saturating_duration_since(item.queued_at) < DEEPLINK_TTL)
+            .count();
+        in_launches + queued
+    }
+
+    fn expire_deeplinks(&mut self, now: Instant) {
+        for launch in self.launches.values_mut() {
+            if let LaunchKind::Deliver(slot) = &mut launch.kind
+                && slot.is_some()
+                && now.saturating_duration_since(launch.reserved_at) >= DEEPLINK_TTL
+            {
+                *slot = None;
+            }
+        }
+        self.pending_deeplinks
+            .retain(|item| now.saturating_duration_since(item.queued_at) < DEEPLINK_TTL);
+        while self
+            .deeplink_history
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= DEEPLINK_RATE_WINDOW)
+        {
+            self.deeplink_history.pop_front();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -161,10 +297,47 @@ struct Lease {
     last_clear: bool,
 }
 
-struct OAuth {
-    key: String,
-    until: Instant,
-    callback: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LaunchKind {
+    Managed,
+    Deliver(Option<String>),
+}
+
+#[derive(Clone, Debug)]
+struct Launch {
+    kind: LaunchKind,
+    session_generation: u64,
+    reserved_at: Instant,
+    in_flight: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingDeeplink {
+    url: String,
+    queued_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct FocusIntent {
+    instance_id: String,
+    session_generation: u64,
+    served_at: Instant,
+    active_at_serve: Option<Value>,
+    nudged: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MimeCache {
+    session_generation: u64,
+    verified_at: Instant,
+}
+
+struct LaunchReservation {
+    instance_id: String,
+    session_generation: u64,
+    unit: String,
+    group: PathBuf,
+    is_deliver: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -191,6 +364,7 @@ struct PlatformProbe {
     at: Instant,
     job: Option<String>,
     reprobe_seq: u64,
+    mime_checked_at: Option<Instant>,
 }
 
 struct PackageProbe {
@@ -221,9 +395,6 @@ impl Instance {
     fn unit(&self) -> String {
         format!("cch-desktop-{}.service", self.id)
     }
-    fn activation(&self) -> String {
-        format!("cch-desktop-{}-activate.service", self.id)
-    }
     fn tracks(&self, group: &Path) -> bool {
         self.groups.iter().any(|(parent, stamp)| {
             process::under(group, parent)
@@ -242,7 +413,7 @@ fn instance_record() -> PathBuf {
     Path::new(session::RUNTIME).join("instance.json")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Proof {
     Clear,
@@ -392,6 +563,8 @@ impl Runtime {
             inner: Mutex::new(Inner::default()),
             reprobe: Mutex::new(SessionProbeBackoff::default()),
             reprobe_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            hooks: Mutex::new(TestHooks::default()),
         });
         if Path::new(session::SEED).is_file() {
             let worker = Arc::clone(&runtime);
@@ -494,19 +667,198 @@ impl Runtime {
         });
     }
 
+    fn clear_deeplink_delivery(&self, inner: &mut Inner) {
+        for launch in inner.launches.values_mut() {
+            if let LaunchKind::Deliver(slot) = &mut launch.kind {
+                *slot = None;
+            }
+        }
+        inner.pending_deeplinks.clear();
+        inner.focus_intent = None;
+    }
+
     fn close_policy(&self, inner: &mut Inner) {
         inner.policy.allow_launch = false;
         inner.policy.allow_install = false;
-        inner.oauth = None;
-        inner.callback_pending = None;
+        self.clear_deeplink_delivery(inner);
         if let Some(job) = &inner.active_job {
             let _admission_lock = admission_lock().ok();
             let _ = fs::remove_file(permit(job));
         }
     }
 
+    fn start_unit(&self, unit: &str, body: &[&str]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.start.clone()) {
+            return hook(unit, body);
+        }
+        session::start(&self.user, unit, body)
+    }
+
+    fn stop_unit(&self, unit: &str) {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.stop_unit.clone()) {
+            hook(unit);
+            return;
+        }
+        session::stop_unit(&self.user, unit);
+    }
+
+    fn group_populated(&self, group: &Path) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.populated.clone()) {
+            return hook(group);
+        }
+        process::populated(group)
+    }
+
+    fn probe_mime_verified(&self) -> bool {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.mime_verified.clone()) {
+            return hook();
+        }
+        session::mime_verified(&self.user)
+    }
+
+    fn refresh_mime_cache_if_needed(&self) {
+        let (generation, session, job) = {
+            let Ok(inner) = self.inner.lock() else { return };
+            if inner.shutdown || inner.session.is_none() || inner.mime_cached_valid(Instant::now())
+            {
+                return;
+            }
+            (
+                inner.generation,
+                inner.session.clone(),
+                inner.active_job.clone(),
+            )
+        };
+        let ok = self.probe_mime_verified();
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if inner.generation == generation && inner.session == session && inner.active_job == job {
+            if ok {
+                inner.mime_cache = Some(MimeCache {
+                    session_generation: generation,
+                    verified_at: Instant::now(),
+                });
+            } else {
+                inner.mime_cache = None;
+            }
+        }
+    }
+
+    fn activate_window(
+        &self,
+        pids: &BTreeSet<i32>,
+        app: bool,
+    ) -> io::Result<Option<window::Snapshot>> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .hooks
+            .lock()
+            .ok()
+            .and_then(|h| h.window_activate.clone())
+        {
+            return hook(pids, app);
+        }
+        window::activate(&self.user, pids, app)
+    }
+
+    fn persist_instance(&self, instance: &Instance) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .hooks
+            .lock()
+            .ok()
+            .and_then(|h| h.persist_instance.clone())
+        {
+            return hook(instance);
+        }
+        instance.persist()
+    }
+
+    fn pid_cgroup(&self, pid: i32) -> io::Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.pid_cgroup.clone()) {
+            return hook(pid);
+        }
+        process::cgroup(pid)
+    }
+
+    fn pid_start_time(&self, pid: i32) -> io::Result<u64> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .hooks
+            .lock()
+            .ok()
+            .and_then(|h| h.pid_start_time.clone())
+        {
+            return hook(pid);
+        }
+        process::start_time(pid)
+    }
+
+    fn register_process(
+        &self,
+        instance: &mut Instance,
+        group: PathBuf,
+        pid: i32,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.register.clone()) {
+            return hook(instance, group, pid);
+        }
+        local::register(instance, group, pid)
+    }
+
+    fn open_browser(&self, url: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.browser_open.clone()) {
+            return hook(url);
+        }
+        crate::linux::desktop::open_via_singleton(&self.user, url)
+    }
+
+    fn instance_tracks(&self, instance: &Instance, group: &Path) -> bool {
+        #[cfg(test)]
+        if self.hooks.lock().ok().is_some_and(|h| h.register.is_some()) {
+            return instance
+                .groups
+                .iter()
+                .any(|(parent, stamp)| process::under(group, parent) && stamp.is_some());
+        }
+        instance.tracks(group)
+    }
+
+    fn installed_identities(&self) -> BTreeSet<process::Identity> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .hooks
+            .lock()
+            .ok()
+            .and_then(|h| h.installed_identities.clone())
+        {
+            return hook();
+        }
+        store::installed_record()
+            .ok()
+            .flatten()
+            .map(|record| record.identities)
+            .unwrap_or_default()
+    }
+
+    fn read_session_token(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.session_token.clone()) {
+            return hook().ok();
+        }
+        session::token(&self.user).ok()
+    }
+
     fn refresh(&self, inner: &mut Inner) -> &'static str {
-        let token = session::token(&self.user).ok();
+        let token = self.read_session_token();
         let readiness = self.session_state(token.is_some());
         self.apply_session(inner, token);
         readiness
@@ -537,6 +889,7 @@ impl Runtime {
             inner.generation = inner.generation.saturating_add(1).min(wire::MAX_SERIAL);
             inner.session = token;
             inner.last_focus = None;
+            inner.mime_cache = None;
         }
     }
 
@@ -593,7 +946,7 @@ impl Runtime {
         let before = instance.clone();
         let pids = self.scan_instance(instance, records)?;
         if *instance != before {
-            instance.persist()?;
+            self.persist_instance(instance)?;
         }
         Ok(pids)
     }
@@ -603,6 +956,10 @@ impl Runtime {
         instance: &mut Instance,
         records: &BTreeSet<process::Identity>,
     ) -> io::Result<BTreeSet<i32>> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.scan_instance.clone()) {
+            return hook(instance);
+        }
         let parent = process::slice(self.user.uid());
         let processes = process::scan(records)?;
         for task in &processes {
@@ -670,6 +1027,10 @@ impl Runtime {
             return None;
         }
         let pids = pids.as_ref().ok()?;
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.window_sample.clone()) {
+            return hook(pids).ok();
+        }
         window::sample(&self.user, pids).ok()
     }
 
@@ -715,7 +1076,8 @@ impl Runtime {
     }
 
     fn tick(self: &Arc<Self>, cached: &mut Option<PlatformProbe>) {
-        let (original, job, generation, original_focus, tracking) = {
+        let now_before = Instant::now();
+        let (original, job, generation, original_focus, tracking, launch_epoch_before, need_mime) = {
             let Ok(inner) = self.inner.lock() else { return };
             (
                 inner.instance.clone(),
@@ -723,9 +1085,13 @@ impl Runtime {
                 inner.generation,
                 inner.last_focus.clone(),
                 inner.link.is_some() || inner.instance.is_some(),
+                inner.launch_epoch,
+                !inner.shutdown
+                    && inner.session.is_some()
+                    && !inner.mime_cached_valid(now_before),
             )
         };
-        let token = session::token(&self.user).ok();
+        let token = self.read_session_token();
         let reprobe_seq = self.reprobe_seq.load(AtomicOrdering::Acquire);
         // Package state and the underlying device/resource checks change much
         // less often than the EWMH focus. Never sample either with inner held.
@@ -753,9 +1119,24 @@ impl Runtime {
                 at: Instant::now(),
                 job: job.clone(),
                 reprobe_seq,
+                mime_checked_at: None,
             });
         }
-        let probe = cached.as_ref().expect("platform sampled");
+        let probe = cached.as_mut().expect("platform sampled");
+        // I-15: refresh mime_verified cache strictly outside inner lock.
+        let mime_probe_result = if token.is_some()
+            && need_mime
+            && probe
+                .mime_checked_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            let ok = self.probe_mime_verified();
+            let checked_at = Instant::now();
+            probe.mime_checked_at = Some(checked_at);
+            Some((ok, checked_at))
+        } else {
+            None
+        };
         let mut observed = original.clone();
         let mut pids = observed.as_mut().map_or_else(
             || Ok(BTreeSet::new()),
@@ -766,136 +1147,284 @@ impl Runtime {
         } else {
             None
         };
-        let stopped = pids.as_ref().is_ok_and(BTreeSet::is_empty)
-            && observed.as_ref().is_some_and(|instance| {
-                !instance.stopping
+
+        let mut pending_starts: Vec<LaunchReservation> = Vec::new();
+        let mut focus_nudge: Option<(BTreeSet<i32>, String, u64)> = None;
+        {
+            let mut inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(_) => return,
+            };
+            if let Some((ok, checked_at)) = mime_probe_result
+                && inner.generation == generation
+                && inner.session == token
+                && inner.active_job == job
+            {
+                if ok {
+                    inner.mime_cache = Some(MimeCache {
+                        session_generation: generation,
+                        verified_at: checked_at,
+                    });
+                } else {
+                    inner.mime_cache = None;
+                }
+            }
+            // A request may have installed a new instance, started a package job
+            // or already noticed a new session while the probes were in flight.
+            if inner.instance != original
+                || inner.active_job != job
+                || inner.generation != generation
+            {
+                return;
+            }
+            let current_focus = inner.last_focus == original_focus;
+            self.apply_session(&mut inner, token);
+            let mut capabilities = 0;
+            if inner.local_available {
+                capabilities |= OAUTH_CAPABILITY;
+                if !inner.shutdown && probe.base_ready {
+                    capabilities |= APPS_CAPABILITY;
+                }
+            }
+            self.capabilities
+                .store(capabilities, AtomicOrdering::Release);
+            if !self.maintenance
+                && !inner.shutdown
+                && Path::new("/usr/bin/gnome-keyring-daemon").is_file()
+                && Path::new("/usr/local/bin/cch-desktop-session-probe").is_file()
+            {
+                let should_reprobe = self
+                    .reprobe
+                    .lock()
+                    .map(|mut backoff| {
+                        backoff.observe(
+                            probe.token.as_deref(),
+                            probe.base_ready,
+                            probe.session == "ready",
+                            Instant::now(),
+                        )
+                    })
+                    .unwrap_or(false);
+                if should_reprobe {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let runtime = Arc::clone(self);
+                        handle.spawn_blocking(move || {
+                            if session::mime_verified(&runtime.user) {
+                                session::probe_dependencies(&runtime.user);
+                            }
+                            if let Ok(mut backoff) = runtime.reprobe.lock() {
+                                backoff.finish(Instant::now());
+                            }
+                            runtime.reprobe_seq.fetch_add(1, AtomicOrdering::Release);
+                        });
+                    } else if let Ok(mut backoff) = self.reprobe.lock() {
+                        backoff.finish(Instant::now());
+                    }
+                }
+            }
+            if inner.link.is_none() && inner.instance.is_none() {
+                return;
+            }
+            if pids.is_ok()
+                && observed != original
+                && let Some(instance) = observed
+            {
+                // Persist only new lineage, before using it as authority to
+                // signal or accept an instance on a subsequent request.
+                match self.persist_instance(&instance) {
+                    Ok(()) => inner.instance = Some(instance),
+                    Err(error) => pids = Err(error),
+                }
+            }
+            let now_locked = Instant::now();
+            // I-7: safe pruning of finished/failed non-main launch entries after 5s.
+            self.prune_launches(&mut inner, now_locked);
+
+            let window = window.unwrap_or_default();
+            if inner.instance.is_some() && window.has_window {
+                inner.window_seen = true;
+            }
+
+            let snapshot = Self::projection(
+                &inner,
+                probe.session,
+                probe.resource,
+                probe.device,
+                &probe.package,
+                &pids,
+                &window,
+            );
+            if let Some(instance) = &mut inner.instance
+                && !instance.stopping
+                && (snapshot["resource"] != "ready"
+                    || snapshot["entries"][0]["run_state"] == "unknown")
+            {
+                instance.stopping = true;
+                let id = instance.id.clone();
+                self.close_policy(&mut inner);
+                let runtime = Arc::clone(self);
+                tokio::task::spawn_blocking(move || {
+                    let _ = runtime.stop(&id);
+                });
+            }
+            let focus =
+                window.focus(inner.instance.as_ref().map(|instance| instance.id.as_str()));
+            if inner.last_state.as_ref() != Some(&snapshot) {
+                self.emit(&inner, Event::State, snapshot.clone());
+                inner.last_state = Some(snapshot);
+            }
+            if current_focus && inner.last_focus.as_ref() != Some(&focus) {
+                self.emit(&inner, Event::Focus, json!({"focus":focus}));
+                inner.last_focus = Some(focus.clone());
+            }
+
+            // I-13: focus recovery intent evaluated on tick; X11 activate runs lock-free.
+            if let Some(intent) = inner.focus_intent.as_ref() {
+                let valid = inner.instance.as_ref().is_some_and(|instance| {
+                    instance.id == intent.instance_id && !instance.stopping
+                }) && inner.generation == intent.session_generation
+                    && !inner.shutdown
+                    && inner.lease.is_none()
+                    && inner.active_job.is_none()
+                    && inner.policy.allow_launch;
+                let clear = !valid
+                    || window.active_app()
+                    || now_locked.saturating_duration_since(intent.served_at) >= FOCUS_INTENT_TTL;
+                if clear {
+                    inner.focus_intent = None;
+                } else if let Some(intent) = inner.focus_intent.as_mut() {
+                    if intent.active_at_serve.is_none() {
+                        intent.active_at_serve = Some(focus.clone());
+                    }
+                    if window.has_window
+                        && !intent.nudged
+                        && now_locked.saturating_duration_since(intent.served_at)
+                            >= FOCUS_NUDGE_DELAY
+                        && intent.active_at_serve.as_ref() == Some(&focus)
+                        && let Ok(live_pids) = &pids
+                    {
+                        intent.nudged = true;
+                        focus_nudge = Some((
+                            live_pids.clone(),
+                            intent.instance_id.clone(),
+                            intent.session_generation,
+                        ));
+                    }
+                }
+            }
+
+            // I-8: once window_seen becomes true, reserve queued cold-start deeplinks
+            // so their unique -link-<seq> units start outside inner lock.
+            if inner.window_seen && !inner.pending_deeplinks.is_empty() {
+                let can_flush = inner.policy.allow_launch
+                    && !inner.shutdown
+                    && inner.lease.is_none()
+                    && inner.active_job.is_none()
+                    && inner.link.as_ref().is_some_and(|link| {
+                        self.event_owner.borrow().as_deref() == Some(&link.token)
+                    })
+                    && inner.instance.as_ref().is_some_and(|instance| {
+                        !instance.stopping
+                            && !revoked_version(&inner.policy.revoked, &instance.version)
+                    });
+                if !can_flush {
+                    inner.pending_deeplinks.clear();
+                } else {
+                    while let Some(item) = inner.pending_deeplinks.pop_front() {
+                        if now_locked.saturating_duration_since(item.queued_at) >= DEEPLINK_TTL {
+                            continue;
+                        }
+                        let Some(instance_id) =
+                            inner.instance.as_ref().map(|instance| instance.id.clone())
+                        else {
+                            break;
+                        };
+                        inner.unit_seq = inner.unit_seq.saturating_add(1);
+                        let unit =
+                            format!("cch-desktop-{instance_id}-link-{}.service", inner.unit_seq);
+                        if let Ok(reservation) = self.reserve_launch(
+                            &mut inner,
+                            unit,
+                            LaunchKind::Deliver(Some(item.url)),
+                            false,
+                            now_locked,
+                        ) {
+                            pending_starts.push(reservation);
+                        }
+                    }
+                }
+            }
+
+            // I-6 & I-8: verify launch_epoch, !any_in_flight, live group population,
+            // and 10s cold-start self-heal upper bound under lock before removing instance.
+            let can_remove_instance = if let Some(instance) = &inner.instance {
+                pids.as_ref().is_ok_and(BTreeSet::is_empty)
+                    && !instance.stopping
                     && instance.spawned.is_empty()
+                    && inner.launch_epoch == launch_epoch_before
+                    && !inner.any_in_flight()
                     && instance
                         .groups
                         .keys()
-                        .all(|group| process::populated(group).is_ok_and(|value| !value))
-            });
-        let mut inner = match self.inner.lock() {
-            Ok(inner) => inner,
-            Err(_) => return,
-        };
-        // A request may have installed a new instance, started a package job
-        // or already noticed a new session while the probes were in flight.
-        if inner.instance != original || inner.active_job != job || inner.generation != generation {
-            return;
-        }
-        let current_focus = inner.last_focus == original_focus;
-        self.apply_session(&mut inner, token);
-        let mut capabilities = 0;
-        if inner.local_available {
-            capabilities |= OAUTH_CAPABILITY;
-            if !inner.shutdown && probe.base_ready {
-                capabilities |= APPS_CAPABILITY;
-            }
-        }
-        self.capabilities
-            .store(capabilities, AtomicOrdering::Release);
-        if !self.maintenance
-            && !inner.shutdown
-            && Path::new("/usr/bin/gnome-keyring-daemon").is_file()
-            && Path::new("/usr/local/bin/cch-desktop-session-probe").is_file()
-        {
-            let should_reprobe = self
-                .reprobe
-                .lock()
-                .map(|mut backoff| {
-                    backoff.observe(
-                        probe.token.as_deref(),
-                        probe.base_ready,
-                        probe.session == "ready",
-                        Instant::now(),
-                    )
-                })
-                .unwrap_or(false);
-            if should_reprobe {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let runtime = Arc::clone(self);
-                    handle.spawn_blocking(move || {
-                        if session::mime_verified(&runtime.user) {
-                            session::probe_dependencies(&runtime.user);
+                        .all(|group| self.group_populated(group).is_ok_and(|value| !value))
+                    && {
+                        if inner.window_seen || instance.main.is_some() {
+                            true
+                        } else {
+                            let main_group =
+                                process::slice(self.user.uid()).join(instance.unit());
+                            inner.launches.get(&main_group).is_none_or(|launch| {
+                                now_locked.saturating_duration_since(launch.reserved_at)
+                                    >= COLD_START_SELF_HEAL
+                            })
                         }
-                        if let Ok(mut backoff) = runtime.reprobe.lock() {
-                            backoff.finish(Instant::now());
-                        }
-                        runtime.reprobe_seq.fetch_add(1, AtomicOrdering::Release);
-                    });
-                } else if let Ok(mut backoff) = self.reprobe.lock() {
-                    backoff.finish(Instant::now());
-                }
+                    }
+            } else {
+                false
+            };
+            if can_remove_instance && let Some(instance) = inner.instance.take() {
+                inner.last_stopped = Some(instance.id);
+                inner.launches.clear();
+                inner.pending_deeplinks.clear();
+                inner.focus_intent = None;
+                inner.window_seen = false;
+                let _ = fs::remove_file(instance_record());
             }
         }
-        if inner.link.is_none() && inner.instance.is_none() {
-            return;
+
+        // Start any queued cold-start deeplinks outside inner lock.
+        for reservation in pending_starts {
+            let _ = self.execute_reservation(reservation);
         }
-        if pids.is_ok()
-            && observed != original
-            && let Some(instance) = observed
-        {
-            // Persist only new lineage, before using it as authority to
-            // signal or accept an instance on a subsequent request.
-            match instance.persist() {
-                Ok(()) => inner.instance = Some(instance),
-                Err(error) => pids = Err(error),
-            }
-        }
-        let window = window.unwrap_or_default();
-        let snapshot = Self::projection(
-            &inner,
-            probe.session,
-            probe.resource,
-            probe.device,
-            &probe.package,
-            &pids,
-            &window,
-        );
-        if let Some(instance) = &mut inner.instance
-            && !instance.stopping
-            && (snapshot["resource"] != "ready" || snapshot["entries"][0]["run_state"] == "unknown")
-        {
-            instance.stopping = true;
-            let id = instance.id.clone();
-            self.close_policy(&mut inner);
+
+        // I-13: focus recovery X11 activate outside inner lock via spawn_blocking.
+        if let Some((nudge_pids, instance_id, intent_gen)) = focus_nudge {
             let runtime = Arc::clone(self);
-            tokio::task::spawn_blocking(move || {
-                let _ = runtime.stop(&id);
-            });
-        }
-        let focus = window.focus(inner.instance.as_ref().map(|instance| instance.id.as_str()));
-        if inner.last_state.as_ref() != Some(&snapshot) {
-            self.emit(&inner, Event::State, snapshot.clone());
-            inner.last_state = Some(snapshot);
-        }
-        if current_focus && inner.last_focus.as_ref() != Some(&focus) {
-            self.emit(&inner, Event::Focus, json!({"focus":focus}));
-            inner.last_focus = Some(focus);
-        }
-        if let Some(until) = inner.callback_pending {
-            if until <= Instant::now() {
-                inner.callback_pending = None;
-            } else if current_focus
-                && window.active_app()
-                && let Some(instance) = &inner.instance
-            {
-                self.emit(
-                    &inner,
-                    Event::Oauth,
-                    json!({"app_id":APP, "instance_id":instance.id, "stage":"app_activated"}),
-                );
-                inner.callback_pending = None;
+            let run_nudge = move || {
+                if let Ok(Some(snapshot)) = runtime.activate_window(&nudge_pids, true)
+                    && let Ok(mut inner) = runtime.inner.lock()
+                    && inner
+                        .instance
+                        .as_ref()
+                        .is_some_and(|instance| instance.id == instance_id)
+                    && inner.generation == intent_gen
+                    && inner.focus_intent.is_some()
+                {
+                    let focus = snapshot.focus(Some(&instance_id));
+                    if inner.last_focus.as_ref() != Some(&focus) {
+                        runtime.emit(&inner, Event::Focus, json!({"focus": focus}));
+                        inner.last_focus = Some(focus);
+                    }
+                    if snapshot.active_app() {
+                        inner.focus_intent = None;
+                    }
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(run_nudge);
+            } else {
+                run_nudge();
             }
-        }
-        if stopped
-            && pids.is_ok()
-            && let Some(instance) = inner.instance.take()
-        {
-            inner.last_stopped = Some(instance.id);
-            inner.oauth = None;
-            let _ = fs::remove_file(instance_record());
         }
     }
 
@@ -906,12 +1435,31 @@ impl Runtime {
         if inner.reconciling {
             return Proof::Busy;
         }
+        // I-5: any in-flight systemd-run launch must report Busy.
+        if inner.any_in_flight() {
+            return Proof::Busy;
+        }
         if inner
             .active_job
             .as_deref()
             .is_some_and(|id| Some(id) != except_job)
         {
             return Proof::Busy;
+        }
+        if let Some(instance) = &inner.instance {
+            for group in instance.groups.keys() {
+                match self.group_populated(group) {
+                    Ok(true) => return Proof::Busy,
+                    Err(_) => return Proof::Unknown,
+                    Ok(false) => {}
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.proof_clear.clone())
+            && let Some(proof) = hook()
+        {
+            return proof;
         }
         match store::transaction_active() {
             Ok(true) => return Proof::Busy,
@@ -922,13 +1470,6 @@ impl Runtime {
             return Proof::Unknown;
         }
         if let Some(instance) = &inner.instance {
-            for group in instance.groups.keys() {
-                match process::populated(group) {
-                    Ok(true) => return Proof::Busy,
-                    Err(_) => return Proof::Unknown,
-                    Ok(false) => {}
-                }
-            }
             match process::lineage(&instance.spawned) {
                 Ok(live) if live.is_empty() => {}
                 Ok(_) => return Proof::Busy,
@@ -955,6 +1496,10 @@ impl Runtime {
     ) -> Result<(Value, Option<Deferred>), &'static str> {
         if request.guestd_boot_id != self.boot {
             return Err(STALE);
+        }
+        // I-15: pre-refresh mime_verified cache strictly outside inner lock for launch/package ops.
+        if matches!(request.op, Operation::Launch { .. } | Operation::Package { .. }) {
+            self.refresh_mime_cache_if_needed();
         }
         let mut inner = self.inner.lock().map_err(|_| "unsupported")?;
         if !live.load(AtomicOrdering::Acquire) {
@@ -1035,8 +1580,8 @@ impl Runtime {
                     allow_install,
                     revoked,
                 } => {
-                    self.close_policy(&mut inner);
                     if policy_generation <= inner.policy.generation {
+                        self.close_policy(&mut inner);
                         return Err(STALE);
                     }
                     let revoked = revoked
@@ -1046,23 +1591,29 @@ impl Runtime {
                             entry.app_version
                         })
                         .collect::<Vec<_>>();
-                    let state = store::data().map_err(|_| DENIED)?.join("revoked.json");
-                    let prior = store::read::<Vec<String>>(&state).map_err(|_| DENIED)?;
-                    if prior.as_ref().is_some_and(|prior| {
-                        prior.len() > 256 || prior.iter().any(|old| !revoked_version(&revoked, old))
-                    }) {
-                        return Err(DENIED);
+                    if let Err(code) = self.persist_revoked(&revoked) {
+                        self.close_policy(&mut inner);
+                        return Err(code);
                     }
-                    store::write(&state, &revoked).map_err(|_| DENIED)?;
                     inner.policy = Policy {
                         generation: policy_generation,
                         allow_launch,
                         allow_install,
                         revoked,
                     };
-                    if let Some(instance) = &inner.instance
-                        && revoked_version(&inner.policy.revoked, &instance.version)
-                    {
+                    let instance_revoked = inner.instance.as_ref().is_some_and(|instance| {
+                        revoked_version(&inner.policy.revoked, &instance.version)
+                    });
+                    // I-9: only clear pending deeplink delivery & focus_intent when
+                    // allow_launch is false or the running instance version is revoked.
+                    if !allow_launch || instance_revoked {
+                        self.clear_deeplink_delivery(&mut inner);
+                    }
+                    if !allow_install && let Some(job) = &inner.active_job {
+                        let _admission_lock = admission_lock().ok();
+                        let _ = fs::remove_file(permit(job));
+                    }
+                    if instance_revoked && let Some(instance) = &inner.instance {
                         work = Some(Deferred::Stop(instance.id.clone()));
                     }
                     json!({"policy_generation":policy_generation})
@@ -1071,8 +1622,9 @@ impl Runtime {
                     app_id: wire::AppId::ClaudeDesktop,
                     policy_generation,
                 } => {
-                    self.check_launch(&inner, policy_generation)?;
-                    let instance = self.launch(&mut inner)?;
+                    let (next_inner, instance) =
+                        self.launch_managed(inner, policy_generation, Some((token, live)))?;
+                    inner = next_inner;
                     json!({"instance_id":instance, "state":"starting"})
                 }
                 Operation::Exit {
@@ -1087,7 +1639,7 @@ impl Runtime {
                         }
                         instance.stopping = true;
                         instance.stop_unverified = false;
-                        inner.oauth = None;
+                        self.clear_deeplink_delivery(&mut inner);
                         json!({"state":"stopping"})
                     } else if inner.last_stopped.as_deref() == Some(&instance_id) {
                         json!({"state":"stopped"})
@@ -1105,26 +1657,23 @@ impl Runtime {
                     if generation == 0 {
                         return Err(STALE);
                     }
+                    // I-13: host Operation::Activate (any target) immediately cancels focus_intent.
+                    inner.focus_intent = None;
                     let app = target == wire::Target::App;
                     if app {
-                        self.check_launch(&inner, policy_generation.ok_or(STALE)?)?;
-                        if inner
-                            .instance
-                            .as_ref()
-                            .is_none_or(|instance| Some(&instance.id) != instance_id.as_ref())
-                        {
-                            return Err("stale_instance");
-                        }
+                        // I-14: lightweight gate (no check_launch / mime_verified / keyring / dpkg).
+                        self.check_activate_app(
+                            &inner,
+                            instance_id.as_deref(),
+                            policy_generation.ok_or(STALE)?,
+                        )?;
                     }
-                    let identities = store::installed_record()
-                        .ok()
-                        .flatten()
-                        .map(|record| record.identities)
-                        .unwrap_or_default();
+                    let identities = self.installed_identities();
                     let pids = self
                         .pids(&mut inner, &identities)
                         .map_err(|_| "no_window")?;
-                    let window = window::activate(&self.user, &pids, app)
+                    let window = self
+                        .activate_window(&pids, app)
                         .map_err(|_| "no_window")?
                         .ok_or("no_window")?;
                     let focus =
@@ -1144,8 +1693,7 @@ impl Runtime {
                     {
                         return Err("busy");
                     }
-                    inner.oauth = None;
-                    inner.callback_pending = None;
+                    self.clear_deeplink_delivery(&mut inner);
                     inner.released = None;
                     inner.lease = Some(Lease {
                         id: lease_id.clone(),
@@ -1155,7 +1703,9 @@ impl Runtime {
                         last_clear: false,
                     });
                     let until = Instant::now() + Duration::from_secs(9);
-                    while (inner.active_job.is_some() || inner.reconciling)
+                    while (inner.active_job.is_some()
+                        || inner.reconciling
+                        || inner.any_in_flight())
                         && Instant::now() < until
                     {
                         drop(inner);
@@ -1272,6 +1822,21 @@ impl Runtime {
         Ok((response, work))
     }
 
+    fn persist_revoked(&self, revoked: &[String]) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.revoked_store.clone()) {
+            return hook(revoked);
+        }
+        let state = store::data().map_err(|_| DENIED)?.join("revoked.json");
+        let prior = store::read::<Vec<String>>(&state).map_err(|_| DENIED)?;
+        if prior.as_ref().is_some_and(|prior| {
+            prior.len() > 256 || prior.iter().any(|old| !revoked_version(revoked, old))
+        }) {
+            return Err(DENIED);
+        }
+        store::write(&state, &revoked).map_err(|_| DENIED)
+    }
+
     fn check_install(
         &self,
         inner: &Inner,
@@ -1288,13 +1853,91 @@ impl Runtime {
             return Err("authorization_expired");
         }
         self.prerequisites(inner)?;
-        if !session::mime_verified(&self.user) {
+        if !inner.mime_cached_valid(Instant::now()) {
             return Err(DENIED);
         }
         Ok(())
     }
 
-    fn check_launch(&self, inner: &Inner, policy: u64) -> Result<(), &'static str> {
+    fn check_activate_app(
+        &self,
+        inner: &Inner,
+        instance_id: Option<&str>,
+        policy: u64,
+    ) -> Result<(), &'static str> {
+        if inner.policy.generation != policy {
+            return Err(STALE);
+        }
+        if inner
+            .link
+            .as_ref()
+            .is_none_or(|link| self.event_owner.borrow().as_deref() != Some(&link.token))
+        {
+            return Err(STALE);
+        }
+        if inner.shutdown || inner.lease.is_some() || inner.active_job.is_some() {
+            return Err(DENIED);
+        }
+        let Some(instance) = &inner.instance else {
+            return Err("stale_instance");
+        };
+        if Some(instance.id.as_str()) != instance_id {
+            return Err("stale_instance");
+        }
+        if instance.stopping || revoked_version(&inner.policy.revoked, &instance.version) {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    fn check_launch_prerequisites(&self, inner: &Inner) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.launch_prereq.clone()) {
+            return hook(inner);
+        }
+        self.prerequisites(inner)?;
+        let session = session::ready(&self.user).map_err(|_| "keyring_unavailable")?;
+        if !session.keyring || Some(&session.token) != inner.session.as_ref() {
+            return Err("keyring_unavailable");
+        }
+        Ok(())
+    }
+
+    fn check_launch_installed(&self, inner: &Inner) -> Result<store::Installed, &'static str> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .hooks
+            .lock()
+            .ok()
+            .and_then(|h| h.launch_installed.clone())
+        {
+            return hook(inner);
+        }
+        if store::unsettled().unwrap_or(true) {
+            return Err("package_failed");
+        }
+        let record = store::installed()
+            .map_err(|_| "package_failed")?
+            .ok_or(DENIED)?;
+        let ledger =
+            store::read::<Vec<String>>(&store::data().map_err(|_| DENIED)?.join("revoked.json"))
+                .map_err(|_| DENIED)?
+                .ok_or(DENIED)?;
+        if ledger.len() > 256
+            || ledger.iter().any(|v| wire::version_parts(v).is_none())
+            || revoked_version(&ledger, &record.version)
+        {
+            return Err(DENIED);
+        }
+        let _ = inner;
+        Ok(record)
+    }
+
+    fn check_launch(
+        &self,
+        inner: &Inner,
+        policy: u64,
+    ) -> Result<store::Installed, &'static str> {
         if inner.policy.generation != policy {
             return Err(STALE);
         }
@@ -1313,83 +1956,292 @@ impl Runtime {
         {
             return Err(DENIED);
         }
-        self.prerequisites(inner)?;
-        let session = session::ready(&self.user).map_err(|_| "keyring_unavailable")?;
-        if !session.keyring || Some(&session.token) != inner.session.as_ref() {
-            return Err("keyring_unavailable");
-        }
-        if !session::mime_verified(&self.user) {
+        self.check_launch_prerequisites(inner)?;
+        // I-15: read cached mime verification only; never spawn subprocess under inner lock.
+        if !inner.mime_cached_valid(Instant::now()) {
             return Err(DENIED);
         }
-        if store::unsettled().unwrap_or(true) {
-            return Err("package_failed");
-        }
-        let record = store::installed()
-            .map_err(|_| "package_failed")?
-            .ok_or(DENIED)?;
-        let ledger =
-            store::read::<Vec<String>>(&store::data().map_err(|_| DENIED)?.join("revoked.json"))
-                .map_err(|_| DENIED)?
-                .ok_or(DENIED)?;
-        if ledger.len() > 256
-            || ledger.iter().any(|v| wire::version_parts(v).is_none())
-            || revoked_version(&ledger, &record.version)
-            || revoked_version(&inner.policy.revoked, &record.version)
+        let record = self.check_launch_installed(inner)?;
+        if revoked_version(&inner.policy.revoked, &record.version)
+            || inner
+                .instance
+                .as_ref()
+                .is_some_and(|instance| revoked_version(&inner.policy.revoked, &instance.version))
         {
             return Err(DENIED);
         }
-        Ok(())
+        Ok(record)
     }
 
-    fn launch(&self, inner: &mut Inner) -> Result<String, &'static str> {
-        let installed = store::installed()
-            .map_err(|_| "package_failed")?
-            .ok_or(DENIED)?;
-        if inner.instance.is_some() {
-            let pids = self
-                .pids(inner, &installed.identities)
-                .map_err(|_| "resource_unverified")?;
-            if let Ok(Some(_)) = window::activate(&self.user, &pids, true) {
-                return Ok(inner.instance.as_ref().unwrap().id.clone());
+    fn create_cold_instance(
+        &self,
+        inner: &mut Inner,
+        version: String,
+    ) -> Result<String, &'static str> {
+        let instance = Instance {
+            id: boot_id().map_err(|_| "unsupported")?,
+            version,
+            groups: BTreeMap::new(),
+            spawned: BTreeMap::new(),
+            main: None,
+            stopping: false,
+            stop_unverified: false,
+        };
+        let unit = instance.unit();
+        inner.instance = Some(instance);
+        inner.window_seen = false;
+        inner.unit_seq = 0;
+        inner.launches.clear();
+        inner.pending_deeplinks.clear();
+        inner.focus_intent = None;
+        Ok(unit)
+    }
+
+    fn reserve_launch(
+        &self,
+        inner: &mut Inner,
+        unit: String,
+        kind: LaunchKind,
+        created_instance: bool,
+        now: Instant,
+    ) -> Result<LaunchReservation, &'static str> {
+        let group = process::slice(self.user.uid()).join(&unit);
+        let is_deliver = matches!(kind, LaunchKind::Deliver(_));
+        let session_generation = inner.generation;
+        let instance_id = {
+            let instance = inner.instance.as_mut().ok_or("stale_instance")?;
+            instance.groups.insert(group.clone(), None);
+            if self.persist_instance(instance).is_err() {
+                instance.groups.remove(&group);
+                if created_instance {
+                    inner.instance = None;
+                    inner.window_seen = false;
+                }
+                return Err("resource_unverified");
             }
-        } else if self.proof(inner, None) != Proof::Clear {
+            instance.id.clone()
+        };
+        inner.launches.insert(
+            group.clone(),
+            Launch {
+                kind,
+                session_generation,
+                reserved_at: now,
+                in_flight: true,
+            },
+        );
+        inner.launch_epoch = inner.launch_epoch.wrapping_add(1);
+        Ok(LaunchReservation {
+            instance_id,
+            session_generation,
+            unit,
+            group,
+            is_deliver,
+        })
+    }
+
+    fn execute_reservation(
+        &self,
+        reservation: LaunchReservation,
+    ) -> Result<String, &'static str> {
+        let already_frozen = {
+            let mut inner = self.inner.lock().map_err(|_| "resource_unverified")?;
+            let frozen = self.reservation_frozen(&inner, &reservation);
+            if frozen {
+                self.finish_reservation_locked(&mut inner, &reservation, false, true);
+            }
+            frozen
+        };
+        if already_frozen {
+            return Err(DENIED);
+        }
+
+        let body: [&str; 2] = if reservation.is_deliver {
+            ["/usr/local/bin/cch-desktop-client", "receive"]
+        } else {
+            ["/usr/local/bin/cch-desktop-client", "managed"]
+        };
+        // I-5: run systemd-run strictly outside inner lock.
+        let start_result = self.start_unit(&reservation.unit, &body);
+
+        let should_stop = {
+            let mut inner = self.inner.lock().map_err(|_| "resource_unverified")?;
+            let frozen = self.reservation_frozen(&inner, &reservation);
+            self.finish_reservation_locked(&mut inner, &reservation, start_result.is_ok(), frozen);
+            frozen
+        };
+        if should_stop {
+            self.stop_unit(&reservation.unit);
+        }
+        start_result.map_err(|_| "resource_unverified")?;
+        if should_stop {
+            return Err(DENIED);
+        }
+        Ok(reservation.instance_id)
+    }
+
+    fn reservation_frozen(&self, inner: &Inner, reservation: &LaunchReservation) -> bool {
+        inner.shutdown
+            || inner.lease.is_some()
+            || inner.active_job.is_some()
+            || !inner.policy.allow_launch
+            || inner.generation != reservation.session_generation
+            || inner.instance.as_ref().is_none_or(|instance| {
+                instance.id != reservation.instance_id
+                    || instance.stopping
+                    || revoked_version(&inner.policy.revoked, &instance.version)
+            })
+    }
+
+    fn finish_reservation_locked(
+        &self,
+        inner: &mut Inner,
+        reservation: &LaunchReservation,
+        start_ok: bool,
+        frozen: bool,
+    ) {
+        if let Some(launch) = inner.launches.get_mut(&reservation.group) {
+            launch.in_flight = false;
+            if (!start_ok || frozen)
+                && let LaunchKind::Deliver(slot) = &mut launch.kind
+            {
+                *slot = None;
+            }
+        }
+        inner.launch_epoch = inner.launch_epoch.wrapping_add(1);
+    }
+
+    fn prune_launches(&self, inner: &mut Inner, now: Instant) {
+        inner.expire_deeplinks(now);
+        let main_group = inner
+            .instance
+            .as_ref()
+            .map(|instance| process::slice(self.user.uid()).join(instance.unit()));
+        let mut stale = Vec::new();
+        for (group, launch) in &inner.launches {
+            if main_group.as_ref() == Some(group) {
+                continue;
+            }
+            if launch.in_flight {
+                continue;
+            }
+            if matches!(launch.kind, LaunchKind::Deliver(Some(_))) {
+                continue;
+            }
+            if now.saturating_duration_since(launch.reserved_at) < LAUNCH_PRUNE_AGE {
+                continue;
+            }
+            if self.group_populated(group).is_ok_and(|populated| !populated) {
+                stale.push(group.clone());
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        let mut groups_changed = false;
+        for group in stale {
+            inner.launches.remove(&group);
+            if let Some(instance) = &mut inner.instance
+                && instance.groups.remove(&group).is_some()
+            {
+                groups_changed = true;
+            }
+        }
+        if groups_changed
+            && let Some(instance) = &inner.instance
+        {
+            let _ = self.persist_instance(instance);
+        }
+    }
+
+    fn launch_managed<'a>(
+        &'a self,
+        mut inner: MutexGuard<'a, Inner>,
+        policy_generation: u64,
+        owner_check: Option<(&str, &AtomicBool)>,
+    ) -> Result<(MutexGuard<'a, Inner>, String), &'static str> {
+        let installed = self.check_launch(&inner, policy_generation)?;
+        if let Some(instance) = &inner.instance {
+            if !inner.window_seen {
+                // I-8: cold start in progress -> fold and return existing instance_id without starting any unit.
+                let id = instance.id.clone();
+                return Ok((inner, id));
+            }
+            let instance_id = instance.id.clone();
+            let generation = inner.generation;
+            let pids = self
+                .pids(&mut inner, &installed.identities)
+                .map_err(|_| "resource_unverified")?;
+            drop(inner);
+            let activated = self.activate_window(&pids, true);
+            inner = self.inner.lock().map_err(|_| "resource_unverified")?;
+            if let Some((token, live)) = owner_check
+                && (!live.load(AtomicOrdering::Acquire)
+                    || inner.link.as_ref().is_none_or(|link| link.token != token))
+            {
+                return Err(STALE);
+            }
+            if let Ok(Some(snapshot)) = activated {
+                if inner
+                    .instance
+                    .as_ref()
+                    .is_some_and(|inst| inst.id == instance_id)
+                    && inner.generation == generation
+                {
+                    inner.focus_intent = None;
+                    let focus = snapshot.focus(Some(&instance_id));
+                    if inner.last_focus.as_ref() != Some(&focus) {
+                        self.emit(&inner, Event::Focus, json!({"focus": focus}));
+                        inner.last_focus = Some(focus);
+                    }
+                    return Ok((inner, instance_id));
+                }
+                return Err("stale_instance");
+            }
+            let installed = self.check_launch(&inner, policy_generation)?;
+            let reservation = if let Some(instance_id) =
+                inner.instance.as_ref().map(|instance| instance.id.clone())
+            {
+                if !inner.window_seen {
+                    return Ok((inner, instance_id));
+                }
+                inner.unit_seq = inner.unit_seq.saturating_add(1);
+                let unit = format!("cch-desktop-{instance_id}-act-{}.service", inner.unit_seq);
+                self.reserve_launch(&mut inner, unit, LaunchKind::Managed, false, Instant::now())?
+            } else {
+                if self.proof(&inner, None) != Proof::Clear {
+                    return Err("busy");
+                }
+                let unit = self.create_cold_instance(&mut inner, installed.version)?;
+                self.reserve_launch(&mut inner, unit, LaunchKind::Managed, true, Instant::now())?
+            };
+            drop(inner);
+            let id = self.execute_reservation(reservation)?;
+            inner = self.inner.lock().map_err(|_| "resource_unverified")?;
+            if let Some((token, live)) = owner_check
+                && (!live.load(AtomicOrdering::Acquire)
+                    || inner.link.as_ref().is_none_or(|link| link.token != token))
+            {
+                return Err(STALE);
+            }
+            return Ok((inner, id));
+        }
+        if self.proof(&inner, None) != Proof::Clear {
             return Err("busy");
         }
-        let parent = process::slice(self.user.uid());
-        let existed = inner.instance.is_some();
-        if !existed {
-            inner.instance = Some(Instance {
-                id: boot_id().map_err(|_| "unsupported")?,
-                version: installed.version,
-                groups: BTreeMap::new(),
-                spawned: BTreeMap::new(),
-                main: None,
-                stopping: false,
-                stop_unverified: false,
-            });
+        let unit = self.create_cold_instance(&mut inner, installed.version)?;
+        let reservation =
+            self.reserve_launch(&mut inner, unit, LaunchKind::Managed, true, Instant::now())?;
+        drop(inner);
+        let id = self.execute_reservation(reservation)?;
+        inner = self.inner.lock().map_err(|_| "resource_unverified")?;
+        if let Some((token, live)) = owner_check
+            && (!live.load(AtomicOrdering::Acquire)
+                || inner.link.as_ref().is_none_or(|link| link.token != token))
+        {
+            return Err(STALE);
         }
-        let instance = inner.instance.as_mut().unwrap();
-        let unit = if existed {
-            instance.activation()
-        } else {
-            instance.unit()
-        };
-        let group = parent.join(&unit);
-        if process::populated(&group).unwrap_or(true) {
-            return Ok(instance.id.clone());
-        }
-        instance.groups.insert(group, None);
-        instance.persist().map_err(|_| "resource_unverified")?;
-        session::start(
-            &self.user,
-            &unit,
-            &["/usr/local/bin/cch-desktop-client", "managed"],
-        )
-        .map_err(|_| "resource_unverified")?;
-        let id = instance.id.clone();
-        self.pids(inner, &installed.identities)
-            .map_err(|_| "resource_unverified")?;
-        Ok(id)
+        Ok((inner, id))
     }
 
     fn stop(&self, id: &str) -> Result<(), &'static str> {
@@ -1452,8 +2304,7 @@ impl Runtime {
             instance.stopping = true;
             let groups = instance.groups.clone();
             let main = instance.main;
-            inner.oauth = None;
-            inner.callback_pending = None;
+            self.clear_deeplink_delivery(&mut inner);
             for task in process::scan(&record.identities).map_err(|_| UNVERIFIED)? {
                 if main == Some((task.pid, task.start))
                     && record.identities.contains(&task.identity)
@@ -1478,13 +2329,18 @@ impl Runtime {
                         .map(|(group, stamp)| (group.clone(), *stamp)),
                 );
             }
-            if groups
-                .keys()
-                .all(|group| process::populated(group).is_ok_and(|populated| !populated))
+            if !inner.any_in_flight()
+                && groups
+                    .keys()
+                    .all(|group| self.group_populated(group).is_ok_and(|populated| !populated))
                 && process::scan(&records).is_ok_and(|matches| matches.is_empty())
             {
                 inner.instance = None;
                 inner.last_stopped = Some(id.into());
+                inner.launches.clear();
+                inner.pending_deeplinks.clear();
+                inner.focus_intent = None;
+                inner.window_seen = false;
                 let _ = fs::remove_file(instance_record());
                 return Ok(());
             }
@@ -1538,6 +2394,9 @@ impl Runtime {
             }
         };
         let result = run().and_then(|stage| {
+            if job.target.is_some() {
+                self.refresh_mime_cache_if_needed();
+            }
             {
                 let inner = self.inner.lock().map_err(|_| "package_failed")?;
                 if inner
@@ -1601,6 +2460,8 @@ impl Runtime {
         }
         if let Ok(mut inner) = self.inner.lock() {
             inner.active_job = None;
+            // I-15: invalidate mime_verified cache immediately on package job completion.
+            inner.mime_cache = None;
             if !persisted {
                 job.state = store::JobState::Unknown;
                 self.close_policy(&mut inner);
@@ -1674,6 +2535,8 @@ impl Runtime {
         }
         if let Ok(mut inner) = self.inner.lock() {
             inner.active_job = None;
+            // I-15: invalidate mime_verified cache immediately on package job completion.
+            inner.mime_cache = None;
         }
         admitted
     }
@@ -1877,5 +2740,1231 @@ mod tests {
         let t_new = t_recover + Duration::from_secs(11);
         assert!(!backoff.observe(Some("tok2"), true, false, t_new));
         assert!(backoff.observe(Some("tok2"), true, false, t_new + REPROBE_DELAYS[0]));
+    }
+
+    fn fake_installed(version: &str) -> store::Installed {
+        serde_json::from_value(json!({
+            "version": version,
+            "manifest_sha256": "a".repeat(64),
+            "identities": [],
+            "sandbox": "/usr/lib/claude-desktop/chrome-sandbox",
+            "peak_bytes": 1024,
+            "peak_inodes": 16,
+        }))
+        .unwrap()
+    }
+
+    fn fake_identity(ino: u64) -> process::Identity {
+        serde_json::from_value(json!({"dev": 1, "ino": ino})).unwrap()
+    }
+
+    type StartedUnits = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+    struct Harness {
+        runtime: Arc<Runtime>,
+        conn: Arc<Connection>,
+        boot: String,
+        client: String,
+        started_units: StartedUnits,
+        stopped_units: Arc<Mutex<Vec<String>>>,
+        populated_groups: Arc<Mutex<BTreeSet<PathBuf>>>,
+        pid_cgroups: Arc<Mutex<BTreeMap<i32, PathBuf>>>,
+        mime_ok: Arc<AtomicBool>,
+        mime_calls: Arc<AtomicU64>,
+        window_snapshot: Arc<Mutex<window::Snapshot>>,
+        window_activate_result: Arc<Mutex<Option<window::Snapshot>>>,
+        window_activate_calls: Arc<AtomicU64>,
+        session_token: Arc<Mutex<Option<String>>>,
+        live_pids: Arc<Mutex<BTreeSet<i32>>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let (boot, client, _) = connection_ids();
+            let user = Arc::new(GuestUser::current(PathBuf::from("/nonexistent")));
+            let chromium = ChromiumPauseController::new(Arc::clone(&user));
+            let runtime = Runtime::new(
+                user,
+                boot.clone(),
+                true,
+                Arc::new(Supervisor::new(boot.clone(), None)),
+                chromium,
+            );
+            let conn = Connection::new(Arc::clone(&runtime)).unwrap();
+
+            let started_units: StartedUnits = Arc::default();
+            let stopped_units: Arc<Mutex<Vec<String>>> = Arc::default();
+            let populated_groups: Arc<Mutex<BTreeSet<PathBuf>>> = Arc::default();
+            let pid_cgroups: Arc<Mutex<BTreeMap<i32, PathBuf>>> = Arc::default();
+            let mime_ok = Arc::new(AtomicBool::new(true));
+            let mime_calls = Arc::new(AtomicU64::new(0));
+            let window_snapshot = Arc::new(Mutex::new(window::Snapshot::test_none(false)));
+            let window_activate_result: Arc<Mutex<Option<window::Snapshot>>> =
+                Arc::new(Mutex::new(None));
+            let window_activate_calls = Arc::new(AtomicU64::new(0));
+            let session_token = Arc::new(Mutex::new(Some("sess-1".to_owned())));
+            let live_pids: Arc<Mutex<BTreeSet<i32>>> = Arc::default();
+
+            {
+                let mut hooks = runtime.hooks.lock().unwrap();
+                let started = Arc::clone(&started_units);
+                hooks.start = Some(Arc::new(move |unit, body| {
+                    started.lock().unwrap().push((
+                        unit.to_owned(),
+                        body.iter().map(|s| (*s).to_owned()).collect(),
+                    ));
+                    Ok(())
+                }));
+                let stopped = Arc::clone(&stopped_units);
+                hooks.stop_unit = Some(Arc::new(move |unit| {
+                    stopped.lock().unwrap().push(unit.to_owned());
+                }));
+                let populated = Arc::clone(&populated_groups);
+                hooks.populated = Some(Arc::new(move |group| {
+                    Ok(populated.lock().unwrap().contains(group))
+                }));
+                let m_ok = Arc::clone(&mime_ok);
+                let m_calls = Arc::clone(&mime_calls);
+                hooks.mime_verified = Some(Arc::new(move || {
+                    m_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    m_ok.load(AtomicOrdering::SeqCst)
+                }));
+                let snap = Arc::clone(&window_snapshot);
+                hooks.window_sample = Some(Arc::new(move |_| {
+                    let s = snap.lock().unwrap();
+                    Ok(if s.active_app() {
+                        window::Snapshot::test_app()
+                    } else if s.focus(None)["target"] == "browser" {
+                        if s.has_window {
+                            window::Snapshot::test_browser_with_app_window()
+                        } else {
+                            window::Snapshot::test_browser()
+                        }
+                    } else {
+                        window::Snapshot::test_none(s.has_window)
+                    })
+                }));
+                let act_res = Arc::clone(&window_activate_result);
+                let act_calls = Arc::clone(&window_activate_calls);
+                hooks.window_activate = Some(Arc::new(move |_, _| {
+                    act_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    let guard = act_res.lock().unwrap();
+                    Ok(guard.as_ref().map(|s| {
+                        if s.active_app() {
+                            window::Snapshot::test_app()
+                        } else if s.focus(None)["target"] == "browser" {
+                            if s.has_window {
+                                window::Snapshot::test_browser_with_app_window()
+                            } else {
+                                window::Snapshot::test_browser()
+                            }
+                        } else {
+                            window::Snapshot::test_none(s.has_window)
+                        }
+                    }))
+                }));
+                hooks.launch_prereq = Some(Arc::new(|inner| {
+                    if inner.session.is_none() {
+                        Err(STALE)
+                    } else {
+                        Ok(())
+                    }
+                }));
+                hooks.launch_installed = Some(Arc::new(|_| Ok(fake_installed("1.0.0-1"))));
+                hooks.proof_clear = Some(Arc::new(|| Some(Proof::Clear)));
+                hooks.persist_instance = Some(Arc::new(|_| Ok(())));
+                let cgroups = Arc::clone(&pid_cgroups);
+                hooks.pid_cgroup = Some(Arc::new(move |pid| {
+                    cgroups
+                        .lock()
+                        .unwrap()
+                        .get(&pid)
+                        .cloned()
+                        .ok_or_else(store::invalid)
+                }));
+                hooks.pid_start_time = Some(Arc::new(|pid| Ok(u64::try_from(pid).unwrap_or(1))));
+                hooks.register = Some(Arc::new(|instance, group, pid| {
+                    let stamp = instance.groups.get_mut(&group).ok_or_else(store::invalid)?;
+                    let id = fake_identity(100);
+                    if stamp.is_some_and(|existing| existing != id) {
+                        return Err(store::invalid());
+                    }
+                    *stamp = Some(id);
+                    instance
+                        .spawned
+                        .insert(pid, u64::try_from(pid).unwrap_or(1));
+                    Ok(())
+                }));
+                let tok = Arc::clone(&session_token);
+                hooks.session_token = Some(Arc::new(move || {
+                    tok.lock().unwrap().clone().ok_or_else(store::invalid)
+                }));
+                let lp = Arc::clone(&live_pids);
+                hooks.scan_instance = Some(Arc::new(move |_| Ok(lp.lock().unwrap().clone())));
+                hooks.browser_open = Some(Arc::new(|_| Ok(())));
+                hooks.revoked_store = Some(Arc::new(|_| Ok(())));
+                hooks.installed_identities = Some(Arc::new(BTreeSet::new));
+            }
+
+            {
+                let mut inner = runtime.inner.lock().unwrap();
+                inner.local_available = true;
+                inner.session = Some("sess-1".into());
+                inner.generation = 1;
+                inner.policy = Policy {
+                    generation: 1,
+                    allow_launch: true,
+                    allow_install: true,
+                    revoked: vec![],
+                };
+                inner.link = Some(Link {
+                    token: conn.token.clone(),
+                    client: client.clone(),
+                    events: vec![
+                        Event::State,
+                        Event::Focus,
+                        Event::Job,
+                        Event::Quiesced,
+                        Event::Oauth,
+                    ],
+                });
+                inner.mime_cache = Some(MimeCache {
+                    session_generation: 1,
+                    verified_at: Instant::now(),
+                });
+            }
+            runtime.event_owner.send_replace(Some(conn.token.clone()));
+
+            Self {
+                runtime,
+                conn,
+                boot,
+                client,
+                started_units,
+                stopped_units,
+                populated_groups,
+                pid_cgroups,
+                mime_ok,
+                mime_calls,
+                window_snapshot,
+                window_activate_result,
+                window_activate_calls,
+                session_token,
+                live_pids,
+            }
+        }
+
+        fn probe(&self) -> Option<PlatformProbe> {
+            Some(PlatformProbe {
+                token: self.session_token.lock().unwrap().clone(),
+                session: "ready",
+                resource: "ready",
+                device: "ready",
+                base_ready: true,
+                package: PackageProbe {
+                    state: "installed",
+                    installed: Some(fake_installed("1.0.0-1")),
+                },
+                at: Instant::now(),
+                job: None,
+                reprobe_seq: 0,
+                mime_checked_at: None,
+            })
+        }
+
+        fn group_for(&self, unit: &str) -> PathBuf {
+            process::slice(self.runtime.user.uid()).join(unit)
+        }
+    }
+
+    // I-1 & I-2: protocol-agnostic portal/open/browser deeplink entry & exact raw byte delivery.
+    #[tokio::test]
+    async fn deeplink_accepts_portal_callback_open_and_browser_claude_url_byte_for_byte() {
+        let h = Harness::new();
+        let corpus = [
+            "claude://login/google-auth?code=abc&hop_nonce=xyz",
+            "claude://claude.ai/magic-link#part1:part2",
+            "claude://claude.ai/sso-callback?code=c&state=s",
+            "claude://claude.ai/mcp-auth-callback/sdk?state=s&code=c",
+            "claude://claude.ai/new?q=hello&surface=chat",
+            "claude://code/new?source=desktop_action",
+        ];
+
+        // Cold start directly via Callback from arbitrary non-Chromium (Portal) PID.
+        h.runtime
+            .local(
+                99_001,
+                local::Local::Callback {
+                    url: corpus[0].into(),
+                },
+            )
+            .unwrap();
+        let (first_unit, first_body) = h.started_units.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            first_body,
+            vec!["/usr/local/bin/cch-desktop-client", "receive"]
+        );
+        let main_group = h.group_for(&first_unit);
+        h.pid_cgroups.lock().unwrap().insert(500, main_group);
+        let delivered = h.runtime.local(500, local::Local::Receive).unwrap();
+        assert_eq!(delivered.as_deref(), Some(corpus[0]));
+        assert_eq!(
+            h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().main,
+            Some((500, 500))
+        );
+
+        // Mark window_seen = true so subsequent deeplinks spawn unique -link-<seq> units immediately.
+        h.runtime.inner.lock().unwrap().window_seen = true;
+
+        // Exercise Open, Browser(claude://...), and Callback across the rest of the golden corpus.
+        for (idx, raw) in corpus.iter().enumerate().skip(1) {
+            let op = match idx % 3 {
+                0 => local::Local::Callback {
+                    url: (*raw).to_owned(),
+                },
+                1 => local::Local::Open {
+                    url: (*raw).to_owned(),
+                },
+                _ => local::Local::Browser {
+                    url: (*raw).to_owned(),
+                },
+            };
+            h.runtime.local(99_000 + idx as i32, op).unwrap();
+            let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+            let group = h.group_for(&unit);
+            let pid = 500 + idx as i32;
+            h.pid_cgroups.lock().unwrap().insert(pid, group);
+            let got = h.runtime.local(pid, local::Local::Receive).unwrap();
+            assert_eq!(got.as_deref(), Some(*raw), "must deliver exact bytes for {raw}");
+        }
+    }
+
+    // I-3: exact cgroup binding, one-shot consumption, and 60s TTL.
+    #[tokio::test]
+    async fn receive_enforces_exact_cgroup_one_shot_and_60s_ttl() {
+        let h = Harness::new();
+        let raw = "claude://claude.ai/magic-link#one-shot:token";
+        h.runtime
+            .local(
+                10,
+                local::Local::Callback {
+                    url: raw.into(),
+                },
+            )
+            .unwrap();
+        let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        let right_group = h.group_for(&unit);
+        let wrong_group = h.group_for("cch-desktop-other.service");
+
+        h.pid_cgroups.lock().unwrap().insert(101, wrong_group);
+        assert!(h.runtime.local(101, local::Local::Receive).is_err());
+
+        h.pid_cgroups.lock().unwrap().insert(102, right_group.clone());
+        assert_eq!(
+            h.runtime.local(102, local::Local::Receive).unwrap().as_deref(),
+            Some(raw)
+        );
+        // Duplicate Receive on the same cgroup must be rejected.
+        assert!(h.runtime.local(102, local::Local::Receive).is_err());
+
+        // Expired record (> 60s) must be rejected.
+        h.runtime.inner.lock().unwrap().window_seen = true;
+        h.runtime
+            .local(
+                10,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=expired".into(),
+                },
+            )
+            .unwrap();
+        let (unit2, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        let group2 = h.group_for(&unit2);
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            inner.launches.get_mut(&group2).unwrap().reserved_at =
+                Instant::now() - Duration::from_secs(61);
+        }
+        h.pid_cgroups.lock().unwrap().insert(103, group2);
+        assert!(h.runtime.local(103, local::Local::Receive).is_err());
+    }
+
+    // I-4: Receive & Managed kind separation and full running gate under lock.
+    #[tokio::test]
+    async fn receive_and_managed_enforce_kind_separation_and_all_runtime_gates() {
+        let h = Harness::new();
+        // Cold start Managed -> Receive on Managed cgroup must fail.
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        let (main_unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        let main_group = h.group_for(&main_unit);
+        h.pid_cgroups.lock().unwrap().insert(200, main_group.clone());
+        assert!(h.runtime.local(200, local::Local::Receive).is_err());
+        assert!(h.runtime.local(200, local::Local::Managed).is_ok());
+
+        // Window seen -> Deliver cgroup -> Managed on Deliver cgroup must fail.
+        h.runtime.inner.lock().unwrap().window_seen = true;
+        let setup_deliver = |h: &Harness, url: &str, pid: i32| -> PathBuf {
+            h.runtime
+                .local(1, local::Local::Callback { url: url.into() })
+                .unwrap();
+            let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+            let group = h.group_for(&unit);
+            h.pid_cgroups.lock().unwrap().insert(pid, group.clone());
+            group
+        };
+        let _g1 = setup_deliver(&h, "claude://claude.ai/new?q=1", 201);
+        assert!(h.runtime.local(201, local::Local::Managed).is_err());
+        assert!(h.runtime.local(201, local::Local::Receive).is_ok());
+
+        // Gate 1: Quiesce (lease) blocks both Receive and Managed.
+        let _g2 = setup_deliver(&h, "claude://claude.ai/new?q=2", 202);
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            inner.lease = Some(Lease {
+                id: "4".repeat(32),
+                purpose: Purpose::Backup,
+                owner: h.conn.token.clone(),
+                generation: 1,
+                last_clear: false,
+            });
+        }
+        assert!(h.runtime.local(202, local::Local::Receive).is_err());
+        assert!(h.runtime.local(200, local::Local::Managed).is_err());
+        h.runtime.inner.lock().unwrap().lease = None;
+
+        // Gate 2: Exit (stopping) blocks both Receive and Managed.
+        let _g3 = setup_deliver(&h, "claude://claude.ai/new?q=3", 203);
+        h.runtime
+            .inner
+            .lock()
+            .unwrap()
+            .instance
+            .as_mut()
+            .unwrap()
+            .stopping = true;
+        assert!(h.runtime.local(203, local::Local::Receive).is_err());
+        assert!(h.runtime.local(200, local::Local::Managed).is_err());
+        h.runtime
+            .inner
+            .lock()
+            .unwrap()
+            .instance
+            .as_mut()
+            .unwrap()
+            .stopping = false;
+
+        // Gate 3: shutdown blocks both Receive and Managed.
+        let _g4 = setup_deliver(&h, "claude://claude.ai/new?q=4", 204);
+        h.runtime.inner.lock().unwrap().shutdown = true;
+        assert!(h.runtime.local(204, local::Local::Receive).is_err());
+        assert!(h.runtime.local(200, local::Local::Managed).is_err());
+        h.runtime.inner.lock().unwrap().shutdown = false;
+
+        // Gate 4: session generation change blocks both Receive and Managed.
+        let _g5 = setup_deliver(&h, "claude://claude.ai/new?q=5", 205);
+        *h.session_token.lock().unwrap() = Some("sess-2".into());
+        assert!(h.runtime.local(205, local::Local::Receive).is_err());
+        assert!(h.runtime.local(200, local::Local::Managed).is_err());
+    }
+
+    // I-5: deterministic barrier test for lock-free systemd-run, proof() == Busy, quiesce wait & cancel.
+    #[tokio::test]
+    async fn inflight_start_keeps_proof_busy_waits_in_quiesce_and_cancels_on_freeze() {
+        let h = Harness::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+
+        h.runtime.hooks.lock().unwrap().start = Some(Arc::new(move |unit, _| {
+            entered_tx.lock().unwrap().send(unit.to_owned()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Ok(())
+        }));
+
+        let rt_launch = Arc::clone(&h.runtime);
+        let launch_handle = std::thread::spawn(move || {
+            rt_launch.local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/sso-callback?code=c&state=s".into(),
+                },
+            )
+        });
+
+        // Wait deterministically until systemd-run is executing outside inner lock.
+        let unit = entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // inner lock MUST be acquirable while start is blocked, and proof() MUST return Busy!
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert!(inner.any_in_flight());
+            assert_eq!(h.runtime.proof(&inner, None), Proof::Busy);
+        }
+
+        // Start Operation::Quiesce concurrently; it must wait while in_flight == true.
+        let quiesce_conn = Arc::clone(&h.conn);
+        let quiesce_payload = serde_json::to_vec(&json!({
+            "id": "q1",
+            "guestd_boot_id": h.boot,
+            "client_session_id": h.client,
+            "session_generation": 1,
+            "op": "desktop_quiesce",
+            "lease_id": "4".repeat(32),
+            "purpose": "backup",
+        }))
+        .unwrap();
+        let quiesce_task = tokio::spawn(async move {
+            quiesce_conn.request("q1", &quiesce_payload, false).await
+        });
+
+        // Wait until Quiesce has recorded the lease and entered the wait loop.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if h.runtime.inner.lock().unwrap().lease.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "quiesce did not register lease");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Quiesce must STILL be waiting (not settled with Clear) while start is in flight.
+        assert!(!quiesce_task.is_finished());
+
+        // Release start -> commit detects freeze, clears URL, retains group, stops unit outside lock.
+        release_tx.send(()).unwrap();
+        assert!(launch_handle.join().unwrap().is_err());
+
+        let (reply, _) = quiesce_task.await.unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["quiescence"]["state"], "clear");
+        assert_eq!(
+            h.stopped_units.lock().unwrap().as_slice(),
+            std::slice::from_ref(&unit)
+        );
+
+        let group = h.group_for(&unit);
+        let inner = h.runtime.inner.lock().unwrap();
+        assert!(inner.instance.as_ref().unwrap().groups.contains_key(&group));
+        let launch = inner.launches.get(&group).unwrap();
+        assert!(!launch.in_flight);
+        assert_eq!(launch.kind, LaunchKind::Deliver(None));
+    }
+
+    // I-5: shutdown() waits up to 3.5s for in-flight launch before taking proof.
+    #[tokio::test]
+    async fn shutdown_waits_for_inflight_start_before_proof() {
+        let h = Harness::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+
+        h.runtime.hooks.lock().unwrap().start = Some(Arc::new(move |unit, _| {
+            entered_tx.lock().unwrap().send(unit.to_owned()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Ok(())
+        }));
+
+        let rt_launch = Arc::clone(&h.runtime);
+        let launch_handle = std::thread::spawn(move || rt_launch.local(1, local::Local::Launch));
+        let _unit = entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Clear instance so shutdown exercises the `None` proof branch after waiting for in_flight.
+        let rt_shutdown = Arc::clone(&h.runtime);
+        let shutdown_handle = std::thread::spawn(move || rt_shutdown.shutdown());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if h.runtime.inner.lock().unwrap().shutdown {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Release the in-flight launch shortly after shutdown started waiting.
+        h.runtime.inner.lock().unwrap().instance = None;
+        release_tx.send(()).unwrap();
+        let _ = launch_handle.join().unwrap();
+        assert_eq!(shutdown_handle.join().unwrap(), Ok(()));
+    }
+
+    // I-6: tick() never removes a cold-starting instance while start is in flight.
+    #[tokio::test]
+    async fn tick_never_removes_cold_starting_instance_while_start_is_in_flight() {
+        let h = Harness::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+
+        h.runtime.hooks.lock().unwrap().start = Some(Arc::new(move |_, _| {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Ok(())
+        }));
+
+        let rt_launch = Arc::clone(&h.runtime);
+        let launch_handle = std::thread::spawn(move || rt_launch.local(1, local::Local::Launch));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+        assert!(
+            h.runtime.inner.lock().unwrap().instance.is_some(),
+            "tick must never drop instance while start is in flight"
+        );
+
+        release_tx.send(()).unwrap();
+        launch_handle.join().unwrap().unwrap();
+        assert!(h.runtime.inner.lock().unwrap().instance.is_some());
+    }
+
+    // I-7: failed/timed-out start retains group & launch, reports Busy if late process populates, prunes >= 5s.
+    #[tokio::test]
+    async fn failed_launch_retains_tracking_reports_busy_on_late_process_and_prunes_after_5s() {
+        let h = Harness::new();
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        h.runtime.inner.lock().unwrap().window_seen = true;
+
+        // Fail next start (simulating systemd-run timeout).
+        let failed_unit = Arc::new(Mutex::new(String::new()));
+        let fu = Arc::clone(&failed_unit);
+        h.runtime.hooks.lock().unwrap().start = Some(Arc::new(move |unit, _| {
+            *fu.lock().unwrap() = unit.to_owned();
+            Err(io::Error::other("timeout"))
+        }));
+
+        assert!(
+            h.runtime
+                .local(
+                    1,
+                    local::Local::Callback {
+                        url: "claude://claude.ai/new?q=timeout".into(),
+                    }
+                )
+                .is_err()
+        );
+        let unit = failed_unit.lock().unwrap().clone();
+        let group = h.group_for(&unit);
+
+        // URL cleared, group & launch retained.
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert!(inner.instance.as_ref().unwrap().groups.contains_key(&group));
+            let launch = inner.launches.get(&group).unwrap();
+            assert!(!launch.in_flight);
+            assert_eq!(launch.kind, LaunchKind::Deliver(None));
+        }
+
+        // Before 5s: prune_launches keeps it even when unpopulated.
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            h.runtime
+                .prune_launches(&mut inner, Instant::now() + Duration::from_secs(4));
+            assert!(inner.launches.contains_key(&group));
+            assert!(inner.instance.as_ref().unwrap().groups.contains_key(&group));
+        }
+
+        // Late-arriving process makes group populated -> proof() MUST return Busy and prune skips it.
+        h.populated_groups.lock().unwrap().insert(group.clone());
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            assert_eq!(h.runtime.proof(&inner, None), Proof::Busy);
+            h.runtime
+                .prune_launches(&mut inner, Instant::now() + Duration::from_secs(6));
+            assert!(inner.launches.contains_key(&group));
+            assert!(inner.instance.as_ref().unwrap().groups.contains_key(&group));
+        }
+
+        // Once unpopulated and >= 5s old -> safely pruned from both launches and instance.groups.
+        h.populated_groups.lock().unwrap().remove(&group);
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            h.runtime
+                .prune_launches(&mut inner, Instant::now() + Duration::from_secs(6));
+            assert!(!inner.launches.contains_key(&group));
+            assert!(!inner.instance.as_ref().unwrap().groups.contains_key(&group));
+            // Main unit is never pruned by prune_launches.
+            let main_group = h.group_for(&inner.instance.as_ref().unwrap().unit());
+            assert!(inner.launches.contains_key(&main_group));
+        }
+    }
+
+    // I-8: cold-start folding, queued secondary deeplinks flushed on window_seen, unique units, 10s self-heal.
+    #[tokio::test]
+    async fn cold_start_folds_launch_queues_secondary_deeplinks_uses_unique_units_and_self_heals_after_10s() {
+        let h = Harness::new();
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        let first_id = h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().id.clone();
+        assert_eq!(h.started_units.lock().unwrap().len(), 1);
+
+        // Duplicate Launch while !window_seen folds without starting a second unit.
+        let launch_payload = serde_json::to_vec(&json!({
+            "id": "l2",
+            "guestd_boot_id": h.boot,
+            "client_session_id": h.client,
+            "session_generation": 1,
+            "op": "desktop_launch",
+            "app_id": "claude-desktop",
+            "policy_generation": 1,
+        }))
+        .unwrap();
+        let (reply, _) = h.conn.request("l2", &launch_payload, false).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["instance_id"], first_id);
+        assert_eq!(h.started_units.lock().unwrap().len(), 1);
+
+        // Secondary Callback while !window_seen is queued without starting a unit.
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=queued".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 1);
+        assert_eq!(h.runtime.inner.lock().unwrap().pending_deeplinks.len(), 1);
+
+        // tick observes window.has_window == true -> sets window_seen and flushes queued deeplink.
+        *h.window_snapshot.lock().unwrap() = window::Snapshot::test_app();
+        h.live_pids.lock().unwrap().insert(42);
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+        assert!(h.runtime.inner.lock().unwrap().window_seen);
+        assert!(h.runtime.inner.lock().unwrap().pending_deeplinks.is_empty());
+        assert_eq!(h.started_units.lock().unwrap().len(), 2);
+        let (link_unit, _) = h.started_units.lock().unwrap()[1].clone();
+        assert!(link_unit.contains("-link-1.service"), "got {link_unit}");
+
+        // Windowless resident state (Cmd+W): activate returns None -> Launch starts unique -act-<seq> units.
+        *h.window_activate_result.lock().unwrap() = None;
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        let units: Vec<String> = h
+            .started_units
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        assert!(units[2].contains("-act-2.service"), "got {}", units[2]);
+        assert!(units[3].contains("-act-3.service"), "got {}", units[3]);
+
+        // Self-heal upper bound: cold-starting instance (!window_seen && main.is_none()) removed after 10s.
+        let h2 = Harness::new();
+        h2.runtime.local(1, local::Local::Launch).unwrap();
+        let main_group = {
+            let inner = h2.runtime.inner.lock().unwrap();
+            h2.group_for(&inner.instance.as_ref().unwrap().unit())
+        };
+        let mut probe2 = h2.probe();
+        // Before 10s -> kept.
+        h2.runtime.tick(&mut probe2);
+        assert!(h2.runtime.inner.lock().unwrap().instance.is_some());
+        // After 10s -> self-healed (removed).
+        h2.runtime
+            .inner
+            .lock()
+            .unwrap()
+            .launches
+            .get_mut(&main_group)
+            .unwrap()
+            .reserved_at = Instant::now() - Duration::from_secs(11);
+        h2.runtime.tick(&mut probe2);
+        assert!(h2.runtime.inner.lock().unwrap().instance.is_none());
+    }
+
+    // I-9: Policy refresh with allow_launch == true preserves pending deeplinks; allow_launch == false clears.
+    #[tokio::test]
+    async fn policy_refresh_preserves_pending_deeplinks_when_allowed_and_clears_when_disallowed() {
+        let h = Harness::new();
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=first".into(),
+                },
+            )
+            .unwrap();
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=second".into(),
+                },
+            )
+            .unwrap();
+        let instance_id = h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().id.clone();
+        h.runtime.inner.lock().unwrap().focus_intent = Some(FocusIntent {
+            instance_id: instance_id.clone(),
+            session_generation: 1,
+            served_at: Instant::now(),
+            active_at_serve: Some(json!({"target": "browser"})),
+            nudged: false,
+        });
+
+        // Policy generation +1 with allow_launch = true preserves pending deeplinks & focus_intent.
+        let allow_frame = serde_json::to_vec(&json!({
+            "id": "p2",
+            "guestd_boot_id": h.boot,
+            "client_session_id": h.client,
+            "session_generation": 1,
+            "op": "desktop_policy",
+            "policy_generation": 2,
+            "allow_launch": true,
+            "allow_install": true,
+            "revoked": [],
+        }))
+        .unwrap();
+        let (reply, _) = h.conn.request("p2", &allow_frame, true).await;
+        assert_eq!(reply["ok"], true);
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert_eq!(inner.pending_deeplinks.len(), 1);
+            assert!(inner.focus_intent.is_some());
+            assert!(inner.launches.values().any(|l| matches!(l.kind, LaunchKind::Deliver(Some(_)))));
+        }
+
+        // Policy generation +2 with allow_launch = false clears pending deeplinks & focus_intent.
+        let deny_frame = serde_json::to_vec(&json!({
+            "id": "p3",
+            "guestd_boot_id": h.boot,
+            "client_session_id": h.client,
+            "session_generation": 1,
+            "op": "desktop_policy",
+            "policy_generation": 3,
+            "allow_launch": false,
+            "allow_install": false,
+            "revoked": [],
+        }))
+        .unwrap();
+        let (reply, _) = h.conn.request("p3", &deny_frame, true).await;
+        assert_eq!(reply["ok"], true);
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert!(inner.pending_deeplinks.is_empty());
+            assert!(inner.focus_intent.is_none());
+            assert!(inner.launches.values().all(|l| !matches!(l.kind, LaunchKind::Deliver(Some(_)))));
+        }
+    }
+
+    // I-10: serialized Instance never contains any claude:// URL.
+    #[tokio::test]
+    async fn instance_serialization_never_contains_deeplink_url() {
+        let h = Harness::new();
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://login/google-auth?code=secret_code&hop_nonce=secret_nonce".into(),
+                },
+            )
+            .unwrap();
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/magic-link#secret_frag".into(),
+                },
+            )
+            .unwrap();
+        let serialized = serde_json::to_string(
+            h.runtime.inner.lock().unwrap().instance.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert!(!serialized.contains("claude://"));
+        assert!(!serialized.contains("secret_code"));
+        assert!(!serialized.contains("secret_frag"));
+    }
+
+    // I-11: bounded queue (<= 4), 10s rate limit (<= 8), and 1s exact-URL dedup.
+    #[tokio::test]
+    async fn deeplink_queue_bound_rate_limit_and_1s_dedup() {
+        let h = Harness::new();
+        // 1. Exact duplicate within 1s folds and returns Ok without starting a new unit.
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=dup".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 1);
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=dup".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 1);
+        assert_eq!(h.runtime.inner.lock().unwrap().deeplink_history.len(), 1);
+
+        // 2. Bounded in-flight + queued Deliver total <= 4.
+        for i in 2..=4 {
+            h.runtime
+                .local(
+                    1,
+                    local::Local::Callback {
+                        url: format!("claude://claude.ai/new?q={i}"),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            h.runtime
+                .local(
+                    1,
+                    local::Local::Callback {
+                        url: "claude://claude.ai/new?q=5".into(),
+                    }
+                )
+                .is_err()
+        );
+
+        // 3. Sliding 10s rate limit <= 8 (consume queued items so queue stays < 4).
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            inner.window_seen = true;
+            inner.pending_deeplinks.clear();
+            for launch in inner.launches.values_mut() {
+                if let LaunchKind::Deliver(slot) = &mut launch.kind {
+                    *slot = None;
+                }
+            }
+        }
+        // History currently has 4 accepted entries; 4 more succeed (total 8), 9th fails.
+        for i in 5..=8 {
+            h.runtime
+                .local(
+                    1,
+                    local::Local::Callback {
+                        url: format!("claude://claude.ai/new?q={i}"),
+                    },
+                )
+                .unwrap();
+            let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+            let group = h.group_for(&unit);
+            let pid = 600 + i;
+            h.pid_cgroups.lock().unwrap().insert(pid, group);
+            h.runtime.local(pid, local::Local::Receive).unwrap();
+        }
+        assert!(
+            h.runtime
+                .local(
+                    1,
+                    local::Local::Callback {
+                        url: "claude://claude.ai/new?q=9".into(),
+                    }
+                )
+                .is_err()
+        );
+    }
+
+    // I-12: complete browser + deeplink + receive + tick flow never emits Event::Oauth.
+    #[tokio::test]
+    async fn full_deeplink_and_browser_flow_never_emits_desktop_oauth() {
+        let h = Harness::new();
+        let mut events = h.conn.receiver();
+
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        let (main_unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        let main_group = h.group_for(&main_unit);
+        h.pid_cgroups.lock().unwrap().insert(300, main_group);
+        h.runtime.local(300, local::Local::Managed).unwrap();
+        h.runtime.inner.lock().unwrap().window_seen = true;
+
+        // Browser outbound OAuth URL must NOT emit Event::Oauth.
+        *h.window_activate_result.lock().unwrap() = Some(window::Snapshot::test_browser());
+        h.runtime
+            .local(
+                300,
+                local::Local::Browser {
+                    url: "https://claude.ai/oauth/authorize?state=abc".into(),
+                },
+            )
+            .unwrap();
+
+        // Callback + Receive + tick with active app must NOT emit Event::Oauth.
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/sso-callback?code=c&state=abc".into(),
+                },
+            )
+            .unwrap();
+        let (link_unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        h.pid_cgroups.lock().unwrap().insert(301, h.group_for(&link_unit));
+        h.runtime.local(301, local::Local::Receive).unwrap();
+        *h.window_snapshot.lock().unwrap() = window::Snapshot::test_app();
+        h.live_pids.lock().unwrap().insert(300);
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+
+        while let Ok((_, event)) = events.try_recv() {
+            assert_ne!(event["event"], "desktop_oauth", "must never emit desktop_oauth");
+        }
+    }
+
+    // I-13: focus recovery intent via tick (self-focus 0 calls, 1s delayed 1 call, cancel on Activate/Browser).
+    #[tokio::test]
+    async fn focus_recovery_self_focus_delayed_nudge_and_cancellation() {
+        // Case A: app self-focuses -> activate called 0 times and intent cleared.
+        let h = Harness::new();
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=self".into(),
+                },
+            )
+            .unwrap();
+        let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        h.pid_cgroups.lock().unwrap().insert(400, h.group_for(&unit));
+        h.runtime.inner.lock().unwrap().last_focus = Some(json!({"target": "browser"}));
+        h.runtime.local(400, local::Local::Receive).unwrap();
+        assert!(h.runtime.inner.lock().unwrap().focus_intent.is_some());
+
+        *h.window_snapshot.lock().unwrap() = window::Snapshot::test_app();
+        h.live_pids.lock().unwrap().insert(400);
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+        assert!(h.runtime.inner.lock().unwrap().focus_intent.is_none());
+        assert_eq!(h.window_activate_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // Case B: still unfocused on browser after 1s -> activate called exactly once.
+        let h = Harness::new();
+        let nudged = Arc::new(tokio::sync::Notify::new());
+        let nudged_sig = Arc::clone(&nudged);
+        let act_calls = Arc::clone(&h.window_activate_calls);
+        h.runtime.hooks.lock().unwrap().window_activate = Some(Arc::new(move |_, app| {
+            assert!(app);
+            act_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            nudged_sig.notify_one();
+            Ok(Some(window::Snapshot::test_app()))
+        }));
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=delayed".into(),
+                },
+            )
+            .unwrap();
+        let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        h.pid_cgroups.lock().unwrap().insert(401, h.group_for(&unit));
+        h.runtime.inner.lock().unwrap().last_focus = Some(json!({"target": "browser"}));
+        h.runtime.local(401, local::Local::Receive).unwrap();
+        h.runtime
+            .inner
+            .lock()
+            .unwrap()
+            .focus_intent
+            .as_mut()
+            .unwrap()
+            .served_at = Instant::now() - Duration::from_millis(1200);
+
+        *h.window_snapshot.lock().unwrap() = window::Snapshot::test_browser_with_app_window();
+        h.live_pids.lock().unwrap().insert(401);
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+        tokio::time::timeout(Duration::from_secs(2), nudged.notified())
+            .await
+            .expect("focus nudge did not run");
+        // Second tick must NOT re-nudge.
+        h.runtime.tick(&mut probe);
+        tokio::task::yield_now().await;
+        assert_eq!(h.window_activate_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Case C: host Operation::Activate immediately cancels focus_intent.
+        let h = Harness::new();
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=cancel1".into(),
+                },
+            )
+            .unwrap();
+        let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        h.pid_cgroups.lock().unwrap().insert(402, h.group_for(&unit));
+        h.runtime.local(402, local::Local::Receive).unwrap();
+        assert!(h.runtime.inner.lock().unwrap().focus_intent.is_some());
+
+        *h.window_activate_result.lock().unwrap() = Some(window::Snapshot::test_browser());
+        let act_frame = serde_json::to_vec(&json!({
+            "id": "a1",
+            "guestd_boot_id": h.boot,
+            "client_session_id": h.client,
+            "session_generation": 1,
+            "op": "desktop_activate",
+            "focus_id": "5".repeat(32),
+            "target": "browser",
+        }))
+        .unwrap();
+        let (reply, _) = h.conn.request("a1", &act_frame, false).await;
+        assert_eq!(reply["ok"], true);
+        assert!(h.runtime.inner.lock().unwrap().focus_intent.is_none());
+
+        // Case D: Local::Browser immediately cancels focus_intent.
+        h.runtime.inner.lock().unwrap().window_seen = true;
+        h.runtime
+            .local(
+                1,
+                local::Local::Callback {
+                    url: "claude://claude.ai/new?q=cancel2".into(),
+                },
+            )
+            .unwrap();
+        let (unit2, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        h.pid_cgroups.lock().unwrap().insert(403, h.group_for(&unit2));
+        h.runtime.local(403, local::Local::Receive).unwrap();
+        assert!(h.runtime.inner.lock().unwrap().focus_intent.is_some());
+        h.runtime
+            .local(
+                402,
+                local::Local::Browser {
+                    url: "https://claude.ai/chats".into(),
+                },
+            )
+            .unwrap();
+        assert!(h.runtime.inner.lock().unwrap().focus_intent.is_none());
+    }
+
+    // I-14: Operation::Activate(App) succeeds when mime_cache is absent and rejects lease/stopping/revoked.
+    #[tokio::test]
+    async fn activate_app_uses_lightweight_gate_without_mime_cache_and_rejects_blocked_states() {
+        let h = Harness::new();
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        let instance_id = h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().id.clone();
+
+        // Remove mime cache AND make mime_verified fail if ever called!
+        h.runtime.inner.lock().unwrap().mime_cache = None;
+        h.mime_ok.store(false, AtomicOrdering::SeqCst);
+        *h.window_activate_result.lock().unwrap() = Some(window::Snapshot::test_app());
+
+        let req = |id: &str| {
+            serde_json::to_vec(&json!({
+                "id": id,
+                "guestd_boot_id": h.boot,
+                "client_session_id": h.client,
+                "session_generation": 1,
+                "op": "desktop_activate",
+                "focus_id": "6".repeat(32),
+                "target": "app",
+                "app_id": "claude-desktop",
+                "instance_id": instance_id,
+                "policy_generation": 1,
+            }))
+            .unwrap()
+        };
+
+        let (ok_reply, _) = h.conn.request("act1", &req("act1"), false).await;
+        assert_eq!(ok_reply["ok"], true);
+        assert_eq!(h.mime_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // Rejected during lease.
+        h.runtime.inner.lock().unwrap().lease = Some(Lease {
+            id: "7".repeat(32),
+            purpose: Purpose::Backup,
+            owner: h.conn.token.clone(),
+            generation: 1,
+            last_clear: false,
+        });
+        let (lease_reply, _) = h.conn.request("act2", &req("act2"), false).await;
+        assert_eq!(lease_reply["ok"], false);
+        assert_eq!(lease_reply["code"], DENIED);
+        h.runtime.inner.lock().unwrap().lease = None;
+
+        // Rejected while stopping.
+        h.runtime
+            .inner
+            .lock()
+            .unwrap()
+            .instance
+            .as_mut()
+            .unwrap()
+            .stopping = true;
+        let (stop_reply, _) = h.conn.request("act3", &req("act3"), false).await;
+        assert_eq!(stop_reply["ok"], false);
+        assert_eq!(stop_reply["code"], DENIED);
+        h.runtime
+            .inner
+            .lock()
+            .unwrap()
+            .instance
+            .as_mut()
+            .unwrap()
+            .stopping = false;
+
+        // Rejected when installed version is revoked.
+        h.runtime.inner.lock().unwrap().policy.revoked = vec!["1.0.0-1".into()];
+        let (rev_reply, _) = h.conn.request("act4", &req("act4"), false).await;
+        assert_eq!(rev_reply["ok"], false);
+        assert_eq!(rev_reply["code"], DENIED);
+    }
+
+    // I-15: mime_verified is cached outside lock; check_launch runs zero subprocesses; negative not cached.
+    #[tokio::test]
+    async fn mime_verified_cached_outside_lock_zero_subprocesses_under_check_launch_and_invalidated() {
+        let h = Harness::new();
+        h.runtime.inner.lock().unwrap().mime_cache = None;
+
+        // Holding inner lock: check_launch reads cache only -> 0 subprocess calls.
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert_eq!(h.runtime.check_launch(&inner, 1).err(), Some(DENIED));
+        }
+        assert_eq!(h.mime_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // tick refreshes cache outside lock (positive cached).
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+        assert_eq!(h.mime_calls.load(AtomicOrdering::SeqCst), 1);
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert!(h.runtime.check_launch(&inner, 1).is_ok());
+        }
+        assert_eq!(h.mime_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Second tick while cache valid -> 0 additional subprocess calls.
+        h.runtime.tick(&mut probe);
+        assert_eq!(h.mime_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Expired cache (> 30s) is not valid.
+        h.runtime
+            .inner
+            .lock()
+            .unwrap()
+            .mime_cache
+            .as_mut()
+            .unwrap()
+            .verified_at = Instant::now() - Duration::from_secs(31);
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert_eq!(h.runtime.check_launch(&inner, 1).err(), Some(DENIED));
+        }
+        assert_eq!(h.mime_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Negative result is NEVER cached.
+        h.mime_ok.store(false, AtomicOrdering::SeqCst);
+        probe.as_mut().unwrap().mime_checked_at = Some(Instant::now() - Duration::from_secs(3));
+        h.runtime.tick(&mut probe);
+        assert_eq!(h.mime_calls.load(AtomicOrdering::SeqCst), 2);
+        assert!(h.runtime.inner.lock().unwrap().mime_cache.is_none());
+
+        // Session generation change invalidates cached positive result immediately.
+        h.mime_ok.store(true, AtomicOrdering::SeqCst);
+        probe.as_mut().unwrap().mime_checked_at = Some(Instant::now() - Duration::from_secs(3));
+        h.runtime.tick(&mut probe);
+        assert!(h.runtime.inner.lock().unwrap().mime_cache.is_some());
+        {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            h.runtime.apply_session(&mut inner, Some("sess-new".into()));
+            assert!(inner.mime_cache.is_none());
+        }
     }
 }

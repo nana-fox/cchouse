@@ -92,7 +92,7 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 
 ### 2.5 桌面应用控制
 
-桌面应用原语走 `1024`，只接受对端 CID 为 `VMADDR_CID_HOST` 的连接。`ping.capabilities` 可独立宣告 `desktop_control_v1`（认识本节协议，提供核对、停止和停净），`desktop_apps_v1`（当前客机探针确认设备、统一会话、会话隔离、关机延迟与有效 cgroup 限额），`desktop_oauth_v1`（支持独立 OAuth 导航事件）。无应用就绪能力时，仍支持核对和退出。宿主单独核对 VM 实际设备、账号档位、网络与许可。应用可在没有 `plugin_host` 时运行，已有服务实例仍须满足应用契约的会话隔离前提。
+桌面应用原语走 `1024`，只接受对端 CID 为 `VMADDR_CID_HOST` 的连接。`ping.capabilities` 可独立宣告 `desktop_control_v1`（认识本节协议，提供核对、停止和停净），`desktop_apps_v1`（当前客机探针确认设备、统一会话、会话隔离、关机延迟与有效 cgroup 限额），`desktop_oauth_v1`（保留握手与解码兼容，guestd 不再发送 `desktop_oauth` 事件）。无应用就绪能力时，仍支持核对和退出。宿主单独核对 VM 实际设备、账号档位、网络与许可。应用可在没有 `plugin_host` 时运行，已有服务实例仍须满足应用契约的会话隔离前提。
 
 #### 握手、代次与报文边界
 
@@ -134,9 +134,9 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 | `desktop_focus` | `focus,focus_id?` | 活动窗口已改变。宿主请求引起的事件附该 `focus_id`，本地变化无此字段 |
 | `desktop_job` | `job` | 与查询同型的作业状态，旧连接的迟到结果须重查 |
 | `desktop_quiesced` | `quiescence` | 与冻结请求同型，可作为相同 lease、用途与代次的停止回执 |
-| `desktop_oauth` | `app_id,instance_id,stage`，`stage` 为 `browser_opened` 或 `app_activated` | 已在客机完成相应动作，可同步同账号的工作区选择。帧无 `claude://`、授权码、state 值、完整登录 URL 或用户数据 |
+| `desktop_oauth` | `app_id,instance_id,stage`，`stage` 为 `browser_opened` 或 `app_activated` | **兼容保留（已退役发送）**：`desktop_oauth_v1` 能力位、握手协商与宿主闭集合解码保持兼容，但 `cch-guestd` 不再发送此事件；宿主浏览器/应用切页统一由 EWMH 驱动的 `desktop_focus` 驱动。帧无 `claude://`、授权码、state 值、完整登录 URL 或用户数据 |
 
-同一控制连接上，由请求引起的事件在其应答写出后发送。宿主忽略非当前连接/会话/账号/VM/实例与过时代次的事件。焦点事件仅确认或更新实际选择，不反向再发同一次激活。OAuth 导航只用于当前前台账号且无弹窗或操作冻结时，独立于 CLI `oauth_url`，不调用 `watchOAuth`、不触发宿主外部客户端，不获得剪贴板权限。
+同一控制连接上，由请求引起的事件在其应答写出后发送。宿主忽略非当前连接/会话/账号/VM/实例与过时代次的事件。焦点事件仅确认或更新实际选择，不反向再发同一次激活。桌面应用与浏览器间切页统一由 `desktop_focus` 驱动（仅用于当前前台账号且无弹窗或操作冻结时），独立于 CLI `oauth_url`，不调用 `watchOAuth`、不触发宿主外部客户端，不获得剪贴板权限。
 
 [共同 wire 向量](desktop-wire.tsv)每行以唯一名称和一个 TAB 开头，之后是原始 JSON 字节和一个 LF。按名称取样，保留重复键、指数写法和末尾 LF。`versions` 是撤回版本的等价对与升序样本。各帧独立验报文，不构成连续作业。
 
