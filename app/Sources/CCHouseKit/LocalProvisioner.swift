@@ -74,6 +74,7 @@ struct LocalProvisioner: LocalProvisionerProtocol {
 
         progress(.init(stage: .installingPackages, fractionCompleted: 0.45))
         // An unconfirmed stop keeps the whole staging directory claimed; see `MediaOccupancy`.
+        try BaseSetup.requireProvisioningMediaFree(paths)
         let vm = await ProvisioningVM()
         let result = try await vm.run(disk: disk, seed: seed, repository: repo, bootFiles: bootFiles,
                                       media: [stagingDir]) { step in

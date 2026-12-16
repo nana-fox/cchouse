@@ -220,6 +220,138 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertNil(rt.lifecycleRefusal)
     }
 
+    private func waitUntil(_ timeout: Duration = .seconds(4), _ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            if ContinuousClock.now >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return true
+    }
+
+    private func wedgeTarget(_ rt: AccountRuntime, _ machine: UnstoppedMachine) {
+        rt.setVMStateForTesting(.running)
+        rt.stopGraceForTesting = 0.02
+        rt.hardStopRetryLimitForTesting = .milliseconds(150)
+        rt.hardStopRetryIntervalForTesting = 0.02
+        rt.stopTargetForTesting = AccountRuntime.StopTarget(
+            id: ObjectIdentifier(machine),
+            state: { machine.stopped ? .stopped : .running },
+            canStop: { false },
+            stop: { _ in }
+        )
+    }
+
+    /// Real `runStoppedOperation`: the failure reaches the caller once, but the permit stays with the
+    /// unstopped VM, plugin edits cannot take the account, and the poll alone settles everything.
+    func testRunStoppedOperationWedgeKeepsPermitRefusesPluginEditAndPollSettlesOnce() async throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        wedgeTarget(rt, machine)
+        var failures: [String] = []
+        XCTAssertTrue(rt.runStoppedOperation(.reset, onFailure: { failures.append(String(describing: $0)) }) { _ in
+            XCTFail("reset ran against an unstopped disk")
+        })
+        let permit = try XCTUnwrap(rt.operation)
+        let failed = await waitUntil { !failures.isEmpty }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(failures, ["环境尚未停止，磁盘未更改"])
+        XCTAssertTrue(rt.stopWedged)
+
+        XCTAssertEqual(rt.operation, permit, "the failure callback no longer releases the permit")
+        XCTAssertEqual(store.state(of: id), .operating(permit))
+        XCTAssertNil(rt.beginPluginEdit("demo"), "plugin requests cannot re-acquire the account")
+        XCTAssertNil(store.reserve(.configurePlugin, for: id))
+        XCTAssertFalse(rt.runStoppedOperation(.delete, onFailure: { _ in XCTFail("second failure") }) { _ in
+            XCTFail("delete ran against an unstopped disk")
+        })
+
+        // No delegate and no stop callback: only the occupancy poll sees the terminal state.
+        machine.stopped = true
+        let settled = await waitUntil { rt.vmState == .stopped }
+        XCTAssertTrue(settled, "poll-only terminal detection must close `stopping`")
+        XCTAssertNil(rt.operation)
+        XCTAssertEqual(store.state(of: id), .idle)
+        XCTAssertFalse(rt.stopWedged)
+        XCTAssertNil(rt.lifecycleRefusal)
+        XCTAssertEqual(failures.count, 1, "settled once")
+    }
+
+    func testForceStopWhileStoppingKeepsPermitUntilConfirmedStop() throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        wedgeTarget(rt, machine)
+        rt.stopGraceForTesting = 60
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
+        XCTAssertTrue(rt.stop(owner: permit))
+        XCTAssertEqual(rt.vmState, .stopping)
+
+        XCTAssertTrue(rt.stop(force: true))
+        XCTAssertEqual(rt.operation, permit, "a forced stop before the timeout keeps the permit")
+        XCTAssertEqual(store.state(of: id), .operating(permit))
+        XCTAssertNil(rt.beginPluginEdit("demo"))
+
+        machine.stopped = true
+        XCTAssertTrue(rt.stop(force: true, immediate: true))
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertNil(rt.operation)
+        XCTAssertEqual(store.state(of: id), .idle)
+    }
+
+    /// The export path: `stopForBackup` returns at the wedge and the coordinator hands the permit back.
+    func testUnstoppedBackupExportHoldsPermitUntilLateStopThenSettles() async throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        wedgeTarget(rt, machine)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        await rt.stopForBackup(owner: permit)
+        XCTAssertTrue(rt.stopWedged)
+        rt.finishOperation(permit)
+        XCTAssertEqual(rt.operation, permit)
+        XCTAssertEqual(store.state(of: id), .operating(permit))
+
+        settle(machine)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertNil(rt.operation)
+        XCTAssertEqual(store.state(of: id), .idle)
+        XCTAssertNil(rt.lifecycleRefusal)
+    }
+
+    /// Between `ProvisioningVM` claiming the maintenance VM and `runOffline` throwing, nothing joins.
+    func testSecondStartCannotJoinUpgradeOnceItsVMIsClaimed() async throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        final class Gate: @unchecked Sendable { var claimed = false; var open = false }
+        let gate = Gate()
+        let accountDir = store.paths.accountDir(id)
+        rt.runUpgradeForTesting = { _ in
+            await MainActor.run {
+                _ = MediaOccupancy.shared.hold(instance: ObjectIdentifier(machine), media: [accountDir], permit: nil,
+                                               retaining: [machine], isTerminal: { machine.stopped })
+                gate.claimed = true
+            }
+            // Stands in for draining the serial console after the claim.
+            while !gate.open { try await Task.sleep(for: .milliseconds(10)) }
+            throw ProvisioningError.stopUnconfirmed
+        }
+        var first: [String] = []
+        rt.start { if case .failure(let error) = $0 { first.append(String(describing: error)) } }
+        let claimed = await waitUntil { gate.claimed }
+        XCTAssertTrue(claimed)
+        XCTAssertTrue(rt.isUpgrading)
+        XCTAssertFalse(rt.canJoinUpgrade)
+
+        var second: [String] = []
+        rt.start { if case .failure(let error) = $0 { second.append(String(describing: error)) } }
+        XCTAssertEqual(second, ["环境未能停止，请重启 cchouse"], "refused at once, not queued on the upgrade")
+
+        gate.open = true
+        let done = await waitUntil { !first.isEmpty }
+        XCTAssertTrue(done)
+        XCTAssertEqual(first, ["环境未能停止，请重启 cchouse"])
+        XCTAssertEqual(second.count, 1)
+    }
+
     func testOccupancyJoinsOneClaimPerInstanceAndMatchesNestedPaths() {
         let machine = UnstoppedMachine()
         defer { settle(machine) }

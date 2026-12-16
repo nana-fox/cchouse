@@ -17,14 +17,18 @@ final class MediaOccupancy: @unchecked Sendable {
         let permit: AccountTxn.Permit?
         fileprivate let retained: [AnyObject]
         fileprivate let isTerminal: @MainActor () -> Bool
+        /// Runs once, when this instance is first seen terminal (delegate, stop callback or poll).
+        fileprivate let onSettle: (@MainActor () -> Void)?
 
         fileprivate init(instance: ObjectIdentifier, media: [String], permit: AccountTxn.Permit?,
-                         retained: [AnyObject], isTerminal: @escaping @MainActor () -> Bool) {
+                         retained: [AnyObject], isTerminal: @escaping @MainActor () -> Bool,
+                         onSettle: (@MainActor () -> Void)?) {
             self.instance = instance
             self.media = media
             self.permit = permit
             self.retained = retained
             self.isTerminal = isTerminal
+            self.onSettle = onSettle
         }
     }
 
@@ -46,11 +50,12 @@ final class MediaOccupancy: @unchecked Sendable {
     /// one VM never settles twice.
     @MainActor @discardableResult
     func hold(instance: ObjectIdentifier, media: [URL], permit: AccountTxn.Permit?,
-              retaining: [AnyObject], isTerminal: @escaping @MainActor () -> Bool) -> Claim {
+              retaining: [AnyObject], isTerminal: @escaping @MainActor () -> Bool,
+              onSettle: (@MainActor () -> Void)? = nil) -> Claim {
         let claim: Claim = lock.withLock {
             if let existing = claims[instance] { return existing }
             let claim = Claim(instance: instance, media: media.map(Self.key), permit: permit,
-                              retained: retaining, isTerminal: isTerminal)
+                              retained: retaining, isTerminal: isTerminal, onSettle: onSettle)
             claims[instance] = claim
             return claim
         }
@@ -77,13 +82,16 @@ final class MediaOccupancy: @unchecked Sendable {
     }
 
     /// Settles claims whose VM reached a terminal state, then wakes waiters whose media is free.
+    /// Each claim settles once: it leaves the table under the lock before its owner hears of it.
     @MainActor
     func refresh() {
         let current = lock.withLock { Array(claims.values) }
-        let settled = current.filter { $0.isTerminal() }
+        let terminal = current.filter { $0.isTerminal() }
+        var settled: [Claim] = []
         let ready: [@MainActor () -> Void] = lock.withLock {
-            for claim in settled where claims[claim.instance] === claim {
+            for claim in terminal where claims[claim.instance] === claim {
                 claims[claim.instance] = nil
+                settled.append(claim)
             }
             let free = waiters.filter { _, waiter in
                 !claims.values.contains { $0.media.contains { Self.overlaps($0, waiter.path) } }
@@ -91,6 +99,7 @@ final class MediaOccupancy: @unchecked Sendable {
             free.keys.forEach { waiters[$0] = nil }
             return free.values.map(\.body)
         }
+        settled.forEach { $0.onSettle?() }
         ready.forEach { $0() }
     }
 

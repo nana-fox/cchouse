@@ -271,6 +271,8 @@ final class BaseSetup: ObservableObject {
             var succeeded = false
             do {
                 try Task.checkCancellation()
+                // The drained background VM may have gone unstopped while cancelling.
+                guard !self.provisioningMediaOccupied else { throw ProvisioningError.stopUnconfirmed }
                 let claude = try await Self.prepare(inputs, store: store, systemNeeded: systemNeeded, claudeNeeded: claudeNeeded,
                     systemProgress: downloadCallback(id, total: total, claude: false),
                     claudeProgress: downloadCallback(id, total: total, claude: true),
@@ -750,6 +752,7 @@ final class BaseSetup: ObservableObject {
         let staging = store.paths.baseStagingDir(UUID())
         defer { removeStaging(staging) }
         let bin = try await inputs.guestBin.prepareGuestBin()
+        try requireProvisioningMediaFree(store.paths)
         let result = try await inputs.provisioner.provision(components, stagingDir: staging, guestBinDir: bin,
                                                             progress: onProgress)
         guard result.succeeded else { throw ProvisioningError.invalidImage }
@@ -798,6 +801,7 @@ final class BaseSetup: ObservableObject {
                     let components = try await inputs.downloader.prepareSystemComponents(manifest, progress: systemProgress)
                     await onProvisionStart()
                     let bin = try await inputs.guestBin.prepareGuestBin()
+                    try requireProvisioningMediaFree(store.paths)
                     let result = try await inputs.provisioner.provision(components, stagingDir: staging, guestBinDir: bin,
                                                                 progress: installProgress)
                     guard result.succeeded else { throw ProvisioningError.invalidImage }
@@ -932,6 +936,11 @@ final class BaseSetup: ObservableObject {
         }
     }
 
+    /// Checked immediately before any provisioning VM boots: never start one beside an unstopped VM.
+    nonisolated static func requireProvisioningMediaFree(_ paths: CCHPaths) throws {
+        if MediaOccupancy.shared.occupies(paths.runDir) { throw ProvisioningError.stopUnconfirmed }
+    }
+
     /// Staging media stays in place while an unstopped VM may still write it.
     private nonisolated static func removeStaging(_ staging: URL) {
         guard !MediaOccupancy.shared.occupies(staging) else { return }
@@ -949,6 +958,8 @@ final class BaseSetup: ObservableObject {
             detail = sources.map { "\($0.host)（\($0.statusOrReason)）" }.joined(separator: "\n")
         case let error as ComponentDownloader.Failure:
             message = error.localizedDescription
+        case ProvisioningError.stopUnconfirmed:
+            message = unstoppedMessage
         case let error as ProvisioningError:
             message = "安装未完成，请重试。"
             detail = error.localizedDescription

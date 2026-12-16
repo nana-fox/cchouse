@@ -440,6 +440,34 @@ final class BaseBackgroundSetupTests: XCTestCase {
         XCTAssertFalse(model.baseSetup.needsYieldForAccountStart)
     }
 
+    func testForegroundTakeoverRefusesWhenDrainedBackgroundVMGoesUnstopped() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let machine = UnstoppedProvisioningMachine()
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                unstoppedOnCancel: machine)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer {
+            machine.stopped = true
+            MediaOccupancy.shared.refresh()
+            dispose(model, rt, root)
+        }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.provisionCalls == 1 }
+        XCTAssertFalse(model.baseSetup.provisioningMediaOccupied, "free when the takeover starts")
+
+        // The claim appears only while the foreground drains the cancelled background VM.
+        model.baseSetup.start()
+        try await waitUntil(timeout: .seconds(10)) { !model.baseSetup.hasActiveWork }
+        XCTAssertTrue(model.baseSetup.provisioningMediaOccupied)
+        let calls = await worker.provisionCalls
+        XCTAssertEqual(calls, 1, "no second provisioning VM beside the unstopped one")
+        XCTAssertEqual(model.baseSetup.state, .failed(BaseSetup.unstoppedMessage, detail: nil))
+        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+    }
+
     func testQuitWithUnstoppedProvisioningVMIsBounded() async throws {
         let oldDiskID = String(repeating: "1", count: 64)
         let newDiskID = String(repeating: "2", count: 64)
@@ -1588,6 +1616,8 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
     let claudeMedia: Data?
     /// The next provisioning VM never confirms its stop (#480).
     var unstoppedOnce: UnstoppedProvisioningMachine?
+    /// The suspended provisioning VM goes unstopped only when cancelled (takeover/shutdown).
+    var unstoppedOnCancel: UnstoppedProvisioningMachine?
 
     var downloadCalls = 0
     var provisionCalls = 0
@@ -1602,7 +1632,8 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
          delayCancelRelease: Bool = false, downloadError: Error? = nil,
          corruptProvision: Bool = false, transientDownloadFailures: Int = 0,
          throwBusyYieldOnce: Bool = false, claudeMedia: Data? = nil,
-         unstoppedOnce: UnstoppedProvisioningMachine? = nil) {
+         unstoppedOnce: UnstoppedProvisioningMachine? = nil,
+         unstoppedOnCancel: UnstoppedProvisioningMachine? = nil) {
         self.newDiskID = newDiskID
         self.suspendDownload = suspendDownload
         self.suspendStage = suspendStage
@@ -1613,6 +1644,7 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
         self.throwBusyYieldOnce = throwBusyYieldOnce
         self.claudeMedia = claudeMedia
         self.unstoppedOnce = unstoppedOnce
+        self.unstoppedOnCancel = unstoppedOnCancel
     }
 
     func releaseProvision() {
@@ -1722,6 +1754,14 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
                     await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                         if cancelReleased { c.resume() } else { cancelReleaseContinuation = c }
                     }
+                }
+                if let machine = unstoppedOnCancel {
+                    unstoppedOnCancel = nil
+                    await MainActor.run {
+                        _ = MediaOccupancy.shared.hold(instance: ObjectIdentifier(machine), media: [stagingDir], permit: nil,
+                                                       retaining: [machine], isTerminal: { machine.stopped })
+                    }
+                    throw ProvisioningError.stopUnconfirmed
                 }
                 throw CancellationError()
             }

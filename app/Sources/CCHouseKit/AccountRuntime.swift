@@ -962,7 +962,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
-    var canJoinUpgrade: Bool { !admissionClosed && !stopWedged && upgradeTask != nil && vmState == .starting }
+    /// A maintenance VM that is already claimed as unstopped cannot be joined, even before its
+    /// `runOffline` call returns and the upgrade task marks the account wedged.
+    var canJoinUpgrade: Bool {
+        !admissionClosed && !stopWedged && upgradeTask != nil && vmState == .starting &&
+            !MediaOccupancy.shared.occupies(paths.accountDir(id))
+    }
     var operationStatus: String? {
         if upgradeTask != nil { return vmState == .stopping ? "正在关机…" : "正在启动…" }
         return operation?.kind.status
@@ -1394,6 +1399,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return true
         }
         if force {
+            // Outside quit a forced stop still waits for VZ before the permit is released.
+            if !admissionClosed, hasLiveStopTarget,
+               vmState == .running || vmState == .starting || vmState == .stopping {
+                permitReleaseAwaitsStop = true
+            }
             plugins.networkChanged(generation: nil)
             cancelActiveOperation()
             if let operation { finishOperation(operation) }
@@ -1599,7 +1609,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
-    /// Binds the unstopped instance, its delegate, the account media and the owning permit.
+    private var hasLiveStopTarget: Bool {
+        if vm != nil { return true }
+        #if DEBUG
+        if stopTargetForTesting != nil { return true }
+        #endif
+        return false
+    }
+
+    /// Binds the unstopped instance, its delegate, the account media and the owning permit. A
+    /// terminal state seen by any route, including the poll alone, tears this VM down once.
     private func holdUnstopped(_ target: StopTarget) {
         var retained: [AnyObject] = [self]
         if let vm { retained.append(vm) }
@@ -1607,6 +1626,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                    retaining: retained, isTerminal: {
             let state = target.state()
             return state == .stopped || state == .error
+        }, onSettle: { [weak self] in
+            guard let self, self.isCurrentStopTarget(target), self.vmState == .stopping else { return }
+            self.teardown(error: nil)
         })
     }
 
@@ -1643,6 +1665,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func closeAdmission() {
         admissionClosed = true
+        // account-txn: quit revokes every write permit now, including one held for an unconfirmed stop.
+        permitReleaseAwaitsStop = false
+        releaseAfterStop = nil
         cancelWakeClockSync()
         cancelWakeRecheck()
         cancelPendingStartYield(error: RuntimeError("cchouse 正在退出"))
@@ -1756,7 +1781,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Share the store's write exclusion with lifecycle operations, while gating only the edited
     /// extension. An extension edit leaves VM, terminal, browser and SSH admission alone.
     func beginPluginEdit(_ id: String) -> OperationPermit? {
-        guard !admissionClosed, let permit = store.reserve(.configurePlugin, for: self.id) else { return nil }
+        guard !admissionClosed, !stopWedged, !MediaOccupancy.shared.occupies(paths.accountDir(self.id)),
+              let permit = store.reserve(.configurePlugin, for: self.id) else { return nil }
         pluginEdit = (id, permit)
         plugins.pluginEditBegan()
         return permit
@@ -1777,9 +1803,20 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
+    /// Permit whose owner finished (or failed) while VZ had not confirmed the stop. Outside quit it
+    /// stays reserved until teardown proves the VM stopped, so no other writer can take the account.
+    private var releaseAfterStop: OperationPermit?
+    /// Set by a forced stop of a live VM outside quit; cleared by teardown.
+    private var permitReleaseAwaitsStop = false
+
     func finishOperation(_ permit: OperationPermit) {
         guard operation == permit else { return }
         operationCancel = nil
+        if !admissionClosed, stopWedged || vmState == .stopping || permitReleaseAwaitsStop {
+            releaseAfterStop = permit
+            return
+        }
+        releaseAfterStop = nil
         store.release(permit)
         operation = nil
         plugins.permissionChanged()
@@ -1945,6 +1982,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         if let stoppedVM {
             flushStartWaiters(for: stoppedVM, error.map { .failure(RuntimeError($0)) } ?? .failure(RuntimeError("已关机")))
         }
+        // VZ confirmed the stop (or quit already revoked writes): hand back a permit held for it.
+        permitReleaseAwaitsStop = false
+        if let held = releaseAfterStop { finishOperation(held) }
+        releaseAfterStop = nil
         // A confirmed stop releases its disk claim; a quit teardown of an unstopped VM keeps it.
         MediaOccupancy.shared.refresh()
         // Last: a waiter may start the next VM (restart).
