@@ -122,7 +122,7 @@ elif tool == "gh":
     if args[:2] == ["run", "list"]:
         assert args[2:14] == ["--repo", "github.com/nana-fox/cchouse", "--workflow", "ci.yml",
                               "--branch", "main", "--event", "push", "--commit", commit, "--limit", "1"]
-        assert "--json" in args
+        assert args[14:17] == ["--json", "databaseId,headSha,headBranch,event,status,conclusion", "--jq"]
         status = "in_progress" if case == "ci-pending" else "completed"
         failure = case == "ci-failure"
         # Return malformed fields despite correct request filters.
@@ -189,7 +189,7 @@ elif tool == "gh":
             if case == "recovery-kill" and not state.get("resume"):
                 os.kill(os.getppid(), signal.SIGKILL)
                 sys.exit(1)
-            if case == "upload-fails" or (case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume")):
+            if case in ("upload-fails", "light-missing-tests") or (case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume")):
                 sys.exit(1)
         else:
             sys.exit(97)
@@ -279,13 +279,17 @@ with tempfile.TemporaryDirectory() as temp:
                   "release-network.py", "sparkle-tools.sh", "sparkle-appcast.py"):
         shutil.copy2(source / "scripts" / name_, root / "scripts")
     # Obtain the real pinned Sparkle 2.10.1 archive once for all test cases in this run.
+    archive_path = "app/.cache/sparkle/2.10.1/Sparkle-2.10.1.tar.xz"
+    sparkle_env = dict(os.environ, ROOT=str(root))
+    if not sparkle_env.get("CCH_SPARKLE_ARCHIVE") and (source / archive_path).is_file():
+        sparkle_env["CCH_SPARKLE_ARCHIVE"] = str(source / archive_path)
     sign_update_bin = Path(subprocess.check_output(
         ["bash", str(source / "scripts/sparkle-tools.sh")],
-        env=dict(os.environ, ROOT=str(source)),
+        env=sparkle_env,
         text=True,
         timeout=120,
     ).strip())
-    sparkle_archive = source / "app/.cache/sparkle/2.10.1/Sparkle-2.10.1.tar.xz"
+    sparkle_archive = Path(sparkle_env.get("CCH_SPARKLE_ARCHIVE") or root / archive_path).absolute()
     assert sparkle_archive.is_file() and sign_update_bin.is_file()
 
     def ed25519_keypair():
@@ -392,19 +396,40 @@ fi
 printf '{"tier":"%s","reason":"fixture","previous_tag":"v0.1.6","previous_commit":"4444444444444444444444444444444444444444"}\n' "$tier"
 ''')
     script("scripts/with-case-sensitive-apfs.sh", '''
-[[ "$1 $2 $3 $4" == 'swift test --package-path app' ]]
+[ "$1 $2 $3 $4" = 'swift test --package-path app' ]
+[ "$(umask)" = 0022 ]
+export APFS_FIXTURE=1
 exec "$@"
 ''')
     script("tools/swift", '''
 [ "$CCH_NETHELPER" = "$CCH_GATEWAY_LIB_DIR/cch-nethelper" ] && [ -x "$CCH_NETHELPER" ]
 [[ "$CCHOUSE_HOME" == /tmp/cch-release-build.*/test-home ]]
 if [ "$1" = package ]; then
-  echo cleaned-swift-products
+  [ "$4" = clean ]
+  echo "cleaned-swift-products $3"
 else
-  echo reached-tests
+  [ "$1" = test ]
+  if [ "$3" = app ]; then [ "$APFS_FIXTURE" = 1 ]; fi
+  if [ "$3" = cli ]; then [ "$(umask)" = 0077 ]; fi
+  echo "reached-tests $3"
 fi
 ''')
     script("tools/cargo", '''
+if [ "$1" = clippy ] || [ "$1" = test ]; then
+  [ -x "$CCH_NETHELPER" ]
+  [ "$CCH_NETHELPER" = "$CCH_GATEWAY_LIB_DIR/cch-nethelper" ]
+  [ -d "$CARGO_TARGET_DIR" ] && [ "$(stat -f %Lp "$CARGO_TARGET_DIR")" = 700 ] || exit 1
+  [ "$CARGO_TARGET_DIR/release" != "$CCH_GATEWAY_LIB_DIR" ]
+  common="--manifest-path rust/Cargo.toml --workspace --exclude cch-guestd --locked"
+  if [ "$1" = clippy ]; then
+    [ "$*" = "clippy $common --all-targets -- -D warnings" ]
+  else
+    [ "$*" = "test $common --release" ]
+    if [ "$CASE" = light-rust-test-fails ]; then echo "host test failed" >&2; exit 1; fi
+  fi
+  echo "checked-rust $1"
+  exit 0
+fi
 [[ "$*" == *"build --manifest-path "* && "$*" == *"--locked --release --target "* ]] || exit 1
 case "$*" in
   *"--target aarch64-apple-darwin "*) platform=aarch64-apple-darwin ;;
@@ -446,15 +471,19 @@ else
     "$artifacts/cch-guestd" "$artifacts/cch-open-url"
 fi
 ''')
-    for test in ("guest-image/tests/test-first-use-claude.sh", "scripts/tests/test-build-dmg.sh",
-                 "scripts/tests/test-release.sh"):
-        script(test, ':')
+    shell_tests = [str(p.relative_to(source)) for folder in ("guest-image/tests", "scripts/tests")
+                   for p in (source / folder).glob("test-*.sh")]
+    for test in shell_tests:
+        script(test, '[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
+    with (root / "scripts/tests/test-run-shell-tests.sh").open("a") as stub:
+        stub.write("python3 -I -c 'import sys; assert sys.dont_write_bytecode'\n")
     script("scripts/privacy-audit.sh", '''
 if [ "${1:-}" = --text ]; then
   exec python3 -I "$TEST_PRIVACY_AUDIT" "$@"
 fi
 ''')
-    script("app/scripts/build-app.sh", '''
+    script("app/scripts/build-app.sh", r'''
+echo reached-app-build
 [ "$1" = --release ]
 [ -z "$CCH_RELEASE_VERSION" ]
 test -f "$CCH_RELEASE_BUILD_MARKER"
@@ -546,13 +575,17 @@ echo "PASS packaged runtime smoke"
             base_version = runtime["manifest_version"]
             disk_sha = "e" * 64
             report = (f"# M1 gate report fixture\n- levels: L2\n- 候选 App 提交：{evidence_commit}\n"
-                      f"- 结果：**{verdict}**\n")
+                      f"- 公共盘 SHA-256：{disk_sha}\n- 结果：**{verdict}**\n")
             data = dict(dmg_sha256=evidence_digest, app_commit=evidence_commit, levels="L2", verdict=verdict,
                         passes=31, fails=int(verdict == "FAIL"), blocked=int(verdict == "BLOCKED"),
                         report_sha256=hashlib.sha256(report.encode()).hexdigest(),
                         disk_id=evidence_base, guestd_commit=commit, base_version=base_version, base_disk_sha256=disk_sha)
             if case == "incomplete-evidence":
                 del data["verdict"]
+            if case == "tampered-report":
+                report += "changed\n"
+            if case == "wrong-disk-sha":
+                data["base_disk_sha256"] = "a" * 64
         if case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg"):
             if case == "light-wrong-pin":
                 smoke["runtime"]["disk_id"] = "e" * 64
@@ -612,7 +645,7 @@ echo "PASS packaged runtime smoke"
                 if not rounds:
                     stop.wait(0.02)
                     continue
-                if case in ("missing-l2", "resume-evidence"):
+                if case in ("missing-l2", "resume-evidence", "resume-wrong-tests", "resume-legacy"):
                     return
                 if case == "late-evidence" and stop.wait(0.5):
                     return
@@ -620,7 +653,10 @@ echo "PASS packaged runtime smoke"
                 return
 
         def save_evidence(round_dir):
-            (round_dir / "m1-result.md").write_text(report)
+            if case != "missing-report":
+                report_path = round_dir / "m1-result.md"
+                report_path.write_text(report)
+                report_path.chmod(0o644 if case == "public-report" else 0o600)
             temporary = round_dir / "result.tmp"
             temporary.write_text(json.dumps(data))
             temporary.chmod(0o644 if case == "public-l2" else 0o600)
@@ -639,9 +675,21 @@ echo "PASS packaged runtime smoke"
             assert result.returncode != 0 and (output / name).read_bytes() == b"dmg stapled", result
             prior_events = events.read_text().splitlines()
             before = json.loads(state.read_text())
-            if case == "resume-evidence":
+            if case in ("resume-evidence", "resume-wrong-tests", "resume-legacy"):
                 round_dir, = proof.glob("cch-proof.*")
                 save_evidence(round_dir)
+            checkpoint = output / "release-state"
+            tests = output / "release-tests.json"
+            if case in ("resume-legacy", "abort-interrupt"):
+                checkpoint.write_text("\n".join(checkpoint.read_text().splitlines()[:10]) + "\n")
+                tests.unlink()
+            if case == "light-missing-tests":
+                tests.unlink()
+            if case == "resume-wrong-tests":
+                tests.write_text(json.dumps(dict(json.loads(tests.read_bytes()), dmg_sha256="0" * 64)))
+                lines = checkpoint.read_text().splitlines()
+                lines[-1] = hashlib.sha256(tests.read_bytes()).hexdigest()
+                checkpoint.write_text("\n".join(lines) + "\n")
             if case in ("recovery-interrupt", "recovery-kill", "abort-interrupt"):
                 assert before["draft"] and before["local"] and before["remote"], before
             state.write_text(json.dumps(dict(before, resume=True)))
@@ -651,7 +699,12 @@ echo "PASS packaged runtime smoke"
             recovery_events = [json.loads(line) for line in events.read_text().splitlines()[len(prior_events):]]
             assert not any(e[:3] == ["xcrun", "notarytool", "submit"] for e in recovery_events), recovery_events
             assert not any(e[:2] == ["hdiutil", "create"] for e in recovery_events), recovery_events
-            assert result.returncode == 0, (case, result)
+            if case in ("light-missing-tests", "resume-wrong-tests", "resume-legacy"):
+                assert result.returncode != 0 and "release-tests" in result.stderr, (case, result)
+                assert not git_mutations(recovery_events), recovery_events
+                assert not any(e[0] == "gh" for e in recovery_events), recovery_events
+            else:
+                assert result.returncode == 0, (case, result)
         activity = [json.loads(line) for line in events.read_text().splitlines()]
         # Single-maintainer publishing: no cross-host lock ref, no asset download readback.
         assert not any("refs/notes" in " ".join(e) for e in activity), activity
@@ -660,6 +713,22 @@ echo "PASS packaged runtime smoke"
 
     def git_mutations(events):
         return [event for event in events if event[:2] in [["git", "tag"], ["git", "push"], ["git", "update-ref"]]]
+
+    def assert_local_tests(result, output, tier, mode):
+        lines = result.stdout.splitlines()
+        start = lines.index("reached-app-build")
+        for step in ("checked-rust clippy", "checked-rust test", "reached-tests app", "reached-tests cli",
+                     *(f"ran {test}" for test in shell_tests)):
+            assert lines.count(step) == 1 and lines.index(step) < start, (step, lines)
+        for package in ("app", "cli"):
+            assert lines.count(f"cleaned-swift-products {package}") == int(mode == "clean"), result
+        record = json.loads((output / "release-acceptance.json").read_bytes())
+        receipt = output / "release-tests.json"
+        assert receipt.stat().st_mode & 0o777 == 0o600
+        assert record["local_tests"] == json.loads(receipt.read_bytes()) == dict(
+            result="pass", app_commit=commit, dmg_sha256=record["dmg_sha256"], tier=tier, swift_mode=mode)
+        if record["result"] == "accepted":
+            assert (output / "release-state").read_text().splitlines()[-1] == hashlib.sha256(receipt.read_bytes()).hexdigest()
 
     guards = {
         "dirty-before-tag": ("git worktree is dirty", False),
@@ -727,6 +796,7 @@ echo "PASS packaged runtime smoke"
     if review == "light-scope":
         result, output, _, state = run("light-success", publish=True, version_tag="v0.1.8")
         assert result.returncode == 0 and state["public"], result
+        assert "reached-tests app" in result.stdout, result
         record = json.loads((output / "release-acceptance.json").read_text())
         assert record["real_mac"] == dict(fresh_install="not-covered", layout_2_refusal="pass", m1_l2="not-covered")
         assert record["release_smoke"]["mode"] == "layout-only"
@@ -747,6 +817,7 @@ echo "PASS packaged runtime smoke"
         record = json.loads((output / "release-acceptance.json").read_text())
         assert record["result"] == "dry-run" and record["signing_team"] is None
         light = case == "light-dry-run"
+        assert_local_tests(result, output, "light" if light else "heavy", "incremental" if light else "clean")
         assert record["real_mac"]["m1_l2"] == ("not-covered" if light else "pending")
         assert record["release_smoke"]["mode"] == ("layout-only" if light else "full")
         assert record["real_mac"]["fresh_install"] == ("not-covered" if light else "pass")
@@ -786,6 +857,9 @@ echo "PASS packaged runtime smoke"
         assert result.returncode != 0 and message in result.stderr, (case, result)
         assert not output.exists() and not git_mutations(events) and "built-rust" not in result.stdout, result
     print("PASS publish preflight refuses wrong main, CI, versions, missing heavy proof options and signing configuration")
+    failed, _, events, _ = run("light-rust-test-fails", publish=True)
+    assert failed.returncode != 0 and "host test failed" in failed.stderr, failed
+    assert "reached-app-build" not in failed.stdout and not git_mutations(events)
 
     evidence_refusals = {
         "blocked-result": "M1 L2 must be PASS",
@@ -795,6 +869,10 @@ echo "PASS packaged runtime smoke"
         "wrong-evidence-base": "M1 runtime disk ID, version or guestd commit does not match",
         "missing-l2": "missing regular evidence file: m1-result.json",
         "public-l2": "M1 result must have mode 0600",
+        "missing-report": "missing regular evidence file: m1-result.md",
+        "public-report": "M1 report must have mode 0600",
+        "tampered-report": "report_sha256",
+        "wrong-disk-sha": "base_disk_sha256",
         "incomplete-evidence": "M1 L2 must be PASS",
         "heavy-layout-only-smoke": "heavy release requires a full smoke",
     }
@@ -901,8 +979,8 @@ echo "PASS packaged runtime smoke"
     assert dry_items[1].find("enclosure").attrib["url"] == "https://cchouse.app/downloads/releases/v0.1.7/cchouse-v0.1.7-arm64.dmg"
     assert dry_items[0].find(f"{sparkle_ns}phasedRolloutInterval") is None
     assert dry_items[1].findtext(f"{sparkle_ns}phasedRolloutInterval") == "86400"
-    assert "cleaned-swift-products" in result.stdout and "reached-tests" not in result.stdout, result
-    assert "Skipping duplicate tests after successful main push CI 12345" in log
+    assert_local_tests(result, output, "heavy", "clean")
+    assert log.index("END tests") < log.index("START app-build")
     assert not list((root / "docs/releases").iterdir())
     steps = [["git", "tag"], ["git", "push"], ["gh", "release", "create"],
              ["gh", "api", "--hostname", "github.com", "repos/nana-fox/cchouse/releases/42/assets"],
@@ -923,7 +1001,7 @@ echo "PASS packaged runtime smoke"
     assert (output / "SHA256SUMS").read_text() == f"{digest}  {name}\n"
     assert (output / "release-smoke.log").read_text().splitlines()[-1] == "PASS packaged runtime smoke"
     forced, _, _, remote = run("requested-tests", publish=True, extra_flags=("--run-tests",))
-    assert forced.returncode == 0 and remote["public"] and "reached-tests" in forced.stdout, forced
+    assert forced.returncode == 0 and remote["public"] and forced.stdout.count("reached-tests app") == 1, forced
     reviewed, _, _, remote = run("review", publish=True)
     assert reviewed.returncode == 0 and remote["public"] and "Waiting for heavy evidence" in reviewed.stderr, (reviewed, remote)
     assert "Evidence dir " in reviewed.stdout and "SHA-256 " in reviewed.stdout, reviewed.stdout
@@ -934,8 +1012,8 @@ echo "PASS packaged runtime smoke"
         assert not state["public"] and not git_mutations(events)
         assert result.returncode != 0 and "release evidence:" in result.stderr, result
     light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8")
-    assert light.returncode == 0 and remote["public"] and "reached-tests" not in light.stdout, light
-    assert "cleaned-swift-products" not in light.stdout and "keeps incremental Swift products" in light.stdout, light
+    assert light.returncode == 0 and remote["public"], light
+    assert_local_tests(light, output, "light", "incremental")
     assert "Evidence dir " not in light.stdout and "Waiting for heavy evidence" not in light.stderr, light
     record = json.loads((output / "release-acceptance.json").read_text())
     assert record["tier"] == "light" and record["m1_gate"] is None
@@ -946,6 +1024,7 @@ echo "PASS packaged runtime smoke"
     full, output, _, remote = run("light-with-smoke", publish=True, version_tag="v0.1.8",
                                   extra_flags=("--with-smoke", "--clean"))
     assert full.returncode == 0 and remote["public"] and "cleaned-swift-products" in full.stdout, full
+    assert_local_tests(full, output, "light", "clean")
     record = json.loads((output / "release-acceptance.json").read_text())
     assert record["release_smoke"]["mode"] == "full"
     assert record["real_mac"] == dict(fresh_install="pass", layout_2_refusal="pass", m1_l2="not-covered")
@@ -1000,6 +1079,8 @@ echo "PASS packaged runtime smoke"
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     for case in ("recovery-interrupt", "recovery-kill"):
         assert run(case, publish=True, recovery_mode="--resume")[3]["public"]
+    for case in ("light-missing-tests", "resume-wrong-tests", "resume-legacy"):
+        assert not run(case, publish=True, recovery_mode="--resume")[3]["public"]
     # A kill before upload leaves no tag; the same signed image accepts delayed heavy evidence.
     result, output, _, state = run("resume-evidence", publish=True, recovery_mode="--resume")
     assert state["public"] and (output / name).read_bytes() == b"dmg stapled", result

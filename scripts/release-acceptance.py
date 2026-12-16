@@ -97,6 +97,25 @@ def verify_private_directory(directory):
         raise ValueError("evidence directory must be private")
 
 
+def local_tests_result(commit, digest, tier, mode):
+    if mode != "clean" and not (tier == "light" and mode == "incremental"):
+        raise ValueError("invalid Swift mode in release-tests.json")
+    return {"app_commit": commit, "dmg_sha256": digest, "tier": tier, "swift_mode": mode, "result": "pass"}
+
+
+def verify_local_tests(directory, commit, digest, tier, expected_sha256):
+    path = regular_file(directory / "release-tests.json")
+    if path.stat().st_mode & 0o7777 != 0o600:
+        raise ValueError("release-tests.json must have mode 0600")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("release-tests.json does not match the checkpoint")
+    receipt = json_document(data)
+    if not isinstance(receipt, dict) or receipt != local_tests_result(commit, digest, tier, receipt.get("swift_mode")):
+        raise ValueError("release-tests.json does not match the candidate")
+    return receipt
+
+
 def verify_smoke_evidence(directory, commit, digest, pin, tier):
     path = regular_file(directory / "release-smoke.json")
     if path.stat().st_mode & 0o777 != 0o600:
@@ -142,6 +161,21 @@ def verify_mac_evidence(directory, commit, digest, pin):
     }.items()):
         raise ValueError("M1 runtime disk ID, version or guestd commit does not match the candidate")
 
+    # The L2 host hashes raw and EFI. Only the report and JSON travel to the release host.
+    report_path = regular_file(directory / "m1-result.md")
+    if report_path.stat().st_mode & 0o7777 != 0o600:
+        raise ValueError("M1 report must have mode 0600")
+    report = report_path.read_bytes()
+    for key in ("report_sha256", "base_disk_sha256"):
+        if not isinstance(result.get(key), str) or not re.fullmatch(r"[a-fA-F0-9]{64}", result[key]):
+            raise ValueError(f"invalid M1 {key}")
+    if hashlib.sha256(report).hexdigest() != result["report_sha256"].lower():
+        raise ValueError("M1 report_sha256 does not match m1-result.md")
+    prefix = "- 公共盘 SHA-256："
+    records = [line[len(prefix):] for line in report.decode().splitlines() if line.startswith(prefix)]
+    if len(records) != 1 or records[0].lower() != result["base_disk_sha256"].lower():
+        raise ValueError("M1 base_disk_sha256 must match a unique record in m1-result.md")
+
     fields = ("levels", "verdict", "passes", "fails", "blocked", "report_sha256",
               "disk_id", "base_version", "base_disk_sha256", "guestd_commit")
     return {key: result.get(key) for key in fields}
@@ -159,6 +193,7 @@ def main():
     parser.add_argument("--tier", choices=("heavy", "light"), default="heavy")
     parser.add_argument("--tier-reason")
     parser.add_argument("--smoke-dir", type=Path)
+    parser.add_argument("--local-tests-sha256")
     parser.add_argument("--wait-timeout", type=int, default=0)
     parser.add_argument("--runtime-manifest", type=Path, required=True)
     parser.add_argument("--evidence", type=Path)
@@ -170,11 +205,12 @@ def main():
     pin = runtime_pin(json_document(args.runtime_manifest.read_bytes()), info)
     # A standalone L2 check can verify an existing report without issuing a release receipt.
     standalone_l2 = args.smoke_dir is None and bool(args.team) and args.tier == "heavy"
-    smoke = None
+    smoke = local_tests = None
     result = {"fresh_install": "not-covered", "layout_2_refusal": "not-covered",
               "m1_l2": "not-covered" if args.tier == "light" else "pending"}
     if args.smoke_dir:
         verify_private_directory(args.smoke_dir)
+        local_tests = verify_local_tests(args.smoke_dir, args.commit, args.digest, args.tier, args.local_tests_sha256)
         smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin, args.tier)
         result.update(smoke["scenarios"])
     elif not standalone_l2:
@@ -211,6 +247,7 @@ def main():
         "ci_run_id": args.ci_run,
         "tier": args.tier,
         "tier_reason": args.tier_reason,
+        "local_tests": local_tests,
         "release_smoke": smoke,
         "real_mac": result,
         "m1_gate": m1,
@@ -231,6 +268,12 @@ if __name__ == "__main__":
         elif len(sys.argv) > 1 and sys.argv[1] == "smoke-receipt":
             receipt, commit, digest, pin, mode = sys.argv[2:]
             atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin), mode))
+        elif len(sys.argv) > 1 and sys.argv[1] == "tests-receipt":
+            receipt, commit, digest, tier, mode = sys.argv[2:]
+            atomic_receipt(Path(receipt), local_tests_result(commit, digest, tier, mode))
+        elif len(sys.argv) > 1 and sys.argv[1] == "verify-tests":
+            directory, commit, digest, tier, tests_sha256 = sys.argv[2:]
+            verify_local_tests(Path(directory), commit, digest, tier, tests_sha256)
         else:
             main()
     except (OSError, ValueError, KeyError) as error:
