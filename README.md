@@ -41,17 +41,19 @@ curl -fsSL https://cchouse.app/install.sh | bash
 
 保持 App 打开。在「偏好设置 → 终端命令 cch」点「启用」，新开终端运行 `cch list`，从首列复制实际环境 ID。用 `cch use` 查看默认环境，用 `cch use <环境ID>` 设置默认环境（用实际 ID 替换整个占位符）。进入已授权的项目目录后运行 `cch claude`；如果提示找不到命令，请对照偏好设置中显示的路径检查 `PATH`。设置了 `CCH_ACCOUNT` 时优先使用该环境。
 
-外部工具可调用 `cch-claude`。服务扩展需在已绑定独立网络的环境中开启。勾选「接入本机 Claude Code」会修改 Mac 上的 Claude Code 设置。
+外部工具可调用 `cch-claude`。服务扩展需在已绑定独立网络的环境中开启。勾选「接入本机 Claude Code」会通过本地 `ANTHROPIC_BASE_URL`（`127.0.0.1`）代理修改 Mac 上的 Claude Code 设置；若希望尽量贴近官方 CLI 直连行为，建议优先在环境内置终端或通过 `cch claude` 在环境内运行。
 
 [CLI 命令](https://cchouse.app/docs/cli) · [外部工具接入](https://cchouse.app/docs/integrations) · [扩展管理](https://cchouse.app/docs/extensions)
 
 ## 网络与数据边界
 
 - **独立网络**只走绑定的网络，断开时暂停联网，不回退直连。不同线路可能共用出口，需隔离 IP 时请选不同出口，并在「概览 → 网络」核对。绑定网络后不能改回本机网络。
-- **本机网络**通过 macOS `VZNAT` 共享 Mac 出口，不隔离出口 IP。同一 NAT 子网的环境可互访监听服务。**离线**禁用环境联网，之后可绑定网络。文件夹授权另行控制，剪贴板同步内置开启并受前台焦点保护。
+- **本机网络（`host_direct`）**仅隔离环境内的文件与本地工作状态，通过 macOS `VZNAT` 共享 Mac 出口，**不隔离出口 IP**，也不提供零直连断网保护；其出口 IP 与 IPv6 行为完全取决于 Mac 本机的网络或代理配置。同一 NAT 子网的环境可互访监听服务。**离线**禁用环境联网，之后可绑定网络。文件夹授权另行控制，剪贴板同步内置开启并受前台焦点保护。
 - 暂停、更换环境网络、网络组件退出或 Mac 换网后，独立网络在 1 秒内停止转发。上游静默失联时，从首笔等待回包的业务请求起 20 秒内判定，确认后 1 秒内停止转发。空闲时绿点表示最近状态。[网络设置与检测](https://cchouse.app/docs/network)
+- **环境内运行与扩展本机接入**：在环境内置终端或通过 `cch claude` 运行时，请求直接经环境的独立网络网关与固定出口节点发出，不修改 `ANTHROPIC_BASE_URL`，也不在 Mac 暴露本地代理入口；服务扩展的「接入本机 Claude Code」则经本地 `127.0.0.1` 代理将本机请求转发进环境，二者隔离边界不同（详见[使用扩展](docs/plugins-user-guide.md)）。
 - 环境配置保存在本机。正式版客户端默认每天通过 Mac 本机网络向 `https://cchouse.app/appcast.xml` 自动检查一次更新（仅带常规 User-Agent，不收集设备或系统画像 `SUEnableSystemProfiling=NO`，不经过任何环境网关；可在「偏好设置」随时关闭）。此外，Mac 会联网下载组件、生成备份链接时上传加密后的备份文件，环境内的浏览器、Claude 和其他工具会向所用服务发送请求。
 - 项目文件夹允许读写。请只授权需要的目录。环境写入的 `.git/hooks`、`.envrc` 和 `.vscode/tasks.json` 等文件可能在 Mac 上被执行。
+- **职责边界**：cchouse 提供隔离环境与零直连网络路由；Claude 账号的注册、计费与支付环境卫生由用户自行负责。
 
 ## 备份、恢复与卸载
 
