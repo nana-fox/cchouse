@@ -116,6 +116,8 @@ struct Gateway {
     upstream: Option<Arc<Upstream>>,
     timing: Timing,
     health: Option<Health>,
+    backfill_active: bool,
+    confirm_backfill_tx: Option<oneshot::Sender<(usize, Connection)>>,
     pending_backfill: Option<(usize, Connection)>,
     fatal_tx: mpsc::UnboundedSender<(u64, FatalReason)>,
     fatal_rx: mpsc::UnboundedReceiver<(u64, FatalReason)>,
@@ -186,6 +188,8 @@ async fn run_inner(
         upstream: None,
         timing,
         health: None,
+        backfill_active: false,
+        confirm_backfill_tx: None,
         pending_backfill: None,
         fatal_tx,
         fatal_rx,
@@ -338,9 +342,12 @@ impl Gateway {
                                 }
                                 self.health = Some(*health);
                                 if let Some(pending) = pending {
+                                    self.backfill_active = true;
                                     self.probes.spawn(async move {
                                         ProbeResult::Backfill(pending.complete().await)
                                     });
+                                } else {
+                                    self.backfill_active = false;
                                 }
                                 self.pause_reason
                                     .store(PauseReason::None as i32, Ordering::Release);
@@ -362,6 +369,7 @@ impl Gateway {
 
                     for outcome in backfills {
                         let upstream = Arc::clone(self.upstream.as_ref().expect("backfill has an upstream"));
+                        self.backfill_active = false;
                         match outcome {
                             BackfillOutcome::Added { index, connection } => {
                                 upstream.dns.allow_resolver(index);
@@ -369,27 +377,35 @@ impl Gateway {
                                     if health.merge_backfill(index, connection) {
                                         upstream.dns.set_preferred(index);
                                     }
+                                } else if let Some(tx) = self.confirm_backfill_tx.take() {
+                                    if let Err((index, connection)) = tx.send((index, connection))
+                                        && let Some((_, old)) =
+                                            self.pending_backfill.replace((index, connection))
+                                    {
+                                        old.close();
+                                    }
                                 } else if let Some((_, old)) =
                                     self.pending_backfill.replace((index, connection))
                                 {
-                                    // Stash without interrupting in-flight confirm; merge when it ends.
                                     old.close();
                                 }
                             }
-                            BackfillOutcome::Exhausted => {}
+                            BackfillOutcome::Exhausted => {
+                                // Drop sender so any in-flight confirm stops waiting for backfill.
+                                self.confirm_backfill_tx = None;
+                            }
                             BackfillOutcome::Fatal(_) => unreachable!("handled above"),
                         }
                     }
 
                     for (mut health, began, fast_fail, cold_deadline, outcome) in confirmations {
                         let upstream = Arc::clone(self.upstream.as_ref().expect("confirm has an upstream"));
+                        self.confirm_backfill_tx = None;
                         let stashed = self.pending_backfill.take();
                         let merge_stashed = |h: &mut Health, s: Option<(usize, Connection)>| -> bool {
                             if let Some((index, connection)) = s {
                                 upstream.dns.allow_resolver(index);
-                                if h.merge_backfill(index, connection) {
-                                    upstream.dns.set_preferred(index);
-                                }
+                                let _ = h.merge_backfill(index, connection);
                                 true
                             } else {
                                 false
@@ -398,6 +414,9 @@ impl Gateway {
                         match outcome {
                             ConfirmOutcome::Verified(at) => {
                                 merge_stashed(&mut health, stashed);
+                                if let Some(index) = health.primary_resolver_index() {
+                                    upstream.dns.set_preferred(index);
+                                }
                                 health.mark_verified(at);
                                 upstream.activity.on_confirmation_succeeded(fast_fail, began);
                                 self.health = Some(*health);
@@ -405,40 +424,26 @@ impl Gateway {
                             ConfirmOutcome::Failed => {
                                 if let Some(at) = upstream.activity.last_received_since(began) {
                                     merge_stashed(&mut health, stashed);
+                                    if let Some(index) = health.primary_resolver_index() {
+                                        upstream.dns.set_preferred(index);
+                                    }
                                     health.mark_verified(at);
                                     upstream.activity.on_confirmation_succeeded(fast_fail, began);
                                     self.health = Some(*health);
-                                } else if merge_stashed(&mut health, stashed) {
-                                    // Backfill arrived while confirm ran on a single broken path:
-                                    // merge without refreshing last_verified and verify the newly
-                                    // merged path before deciding to revoke.
-                                    if Instant::now() < cold_deadline {
-                                        health.clear_recheck_delay();
-                                        self.health = Some(*health);
-                                    } else if health.has_reusable_warm() {
-                                        let warm_deadline = Instant::now() + health.warm_query_timeout();
-                                        self.probes.spawn(async move {
-                                            let outcome = health
-                                                .verify_warm_backfill(
-                                                    &upstream.activity,
-                                                    warm_deadline,
-                                                    began,
-                                                )
-                                                .await;
-                                            ProbeResult::Confirmation {
-                                                health,
-                                                began,
-                                                fast_fail,
-                                                cold_deadline,
-                                                outcome,
-                                            }
-                                        });
-                                    } else {
-                                        self.revoke(None, PauseReason::ProbeFailed).await;
-                                        state_changed(self.state);
-                                        break;
+                                } else if Instant::now() < cold_deadline
+                                    && merge_stashed(&mut health, stashed)
+                                {
+                                    // Stashed backfill arrived just as confirm returned early
+                                    // while original cold_deadline has not elapsed yet: re-check
+                                    // strictly within the SAME cold_deadline (never extended).
+                                    if let Some(index) = health.primary_resolver_index() {
+                                        upstream.dns.set_preferred(index);
                                     }
+                                    health.clear_recheck_delay();
+                                    self.health = Some(*health);
                                 } else {
+                                    // Original cold_deadline expired or no remaining path:
+                                    // drop any stashed socket with SO_LINGER(0) (RST) and revoke.
                                     self.revoke(None, PauseReason::ProbeFailed).await;
                                     state_changed(self.state);
                                     break;
@@ -457,6 +462,13 @@ impl Gateway {
                             && check.due <= began
                         {
                             let limiter = self.limiter;
+                            let backfill_rx = if self.backfill_active {
+                                let (tx, rx) = oneshot::channel();
+                                self.confirm_backfill_tx = Some(tx);
+                                Some(rx)
+                            } else {
+                                None
+                            };
                             self.probes.spawn(async move {
                                 let outcome = health
                                     .confirm(
@@ -465,6 +477,7 @@ impl Gateway {
                                         &upstream.activity,
                                         check,
                                         began,
+                                        backfill_rx,
                                     )
                                     .await;
                                 ProbeResult::Confirmation {
@@ -508,6 +521,8 @@ impl Gateway {
         // Both idle and in-flight DNS/backfill sockets are gone before ACK/RST.
         self.upstream = None;
         self.health = None;
+        self.backfill_active = false;
+        self.confirm_backfill_tx = None;
         self.pending_backfill = None;
         let generation = *self.generation.borrow() + 1;
         self.generation.send_replace(generation);

@@ -4,6 +4,7 @@ use std::{
     io::ErrorKind,
     net::SocketAddrV4,
     pin::Pin,
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
@@ -11,8 +12,8 @@ use std::{
 use parking_lot::Mutex as SyncMutex;
 use tokio::{
     net::TcpStream,
-    sync::Notify,
-    time::{Instant, sleep_until, timeout_at},
+    sync::{Notify, oneshot},
+    time::{Instant, Sleep, sleep_until, timeout_at},
 };
 
 use crate::{
@@ -191,14 +192,6 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    async fn query(&mut self, deadline: Instant) -> ProbeOutcome {
-        let id = self.next_id;
-        self.next_id = id.wrapping_add(1);
-        timeout_at(deadline, dns::probe_io(&mut self.stream, id))
-            .await
-            .unwrap_or(ProbeOutcome::Transient)
-    }
-
     fn can_reuse(&self) -> bool {
         // A readable idle socket means EOF or unexpected bytes. A new
         // exchange never consumes bytes from a previous exchange.
@@ -392,32 +385,7 @@ impl Health {
                 PollBatch::Fatal(reason) => return AdmissionOutcome::Fatal(reason),
                 PollBatch::Exhausted => return AdmissionOutcome::Failed,
                 PollBatch::Winners(winners) => {
-                    let mut paths = [None, None];
-                    let mut verified_indices = [None, None];
-                    let mut iter = winners.into_iter();
-                    for slot_idx in 0..2 {
-                        let Some((resolver_idx, conn)) = iter.next() else {
-                            break;
-                        };
-                        paths[slot_idx] = Some(Path {
-                            target: TCP_DNS_RESOLVERS[resolver_idx],
-                            connection: Some(conn),
-                        });
-                        verified_indices[slot_idx] = Some(resolver_idx);
-                    }
-                    for (_, extra) in iter {
-                        extra.close();
-                    }
-                    if paths[0]
-                        .as_ref()
-                        .is_some_and(|p| p.target.port() == 443)
-                        && paths[1]
-                            .as_ref()
-                            .is_some_and(|p| p.target.port() == 53)
-                    {
-                        paths.swap(0, 1);
-                        verified_indices.swap(0, 1);
-                    }
+                    let (paths, verified_indices) = select_admitted_paths(winners);
                     let now = Instant::now();
                     let pending = if paths[1].is_none() {
                         let candidate = PendingAdmission { attempts, deadline };
@@ -445,17 +413,6 @@ impl Health {
         TCP_DNS_RESOLVERS
             .iter()
             .position(|&resolver| resolver == target)
-    }
-
-    pub(crate) fn warm_query_timeout(&self) -> Duration {
-        self.timing.warm_query
-    }
-
-    pub(crate) fn has_reusable_warm(&self) -> bool {
-        self.paths
-            .iter()
-            .flatten()
-            .any(|path| path.connection.as_ref().is_some_and(Connection::can_reuse))
     }
 
     /// Merges a background backfill path into the backup slot (promoting a late
@@ -567,14 +524,11 @@ impl Health {
         activity: &Activity,
         check: Check,
         began: Instant,
+        backfill_rx: Option<oneshot::Receiver<(usize, Connection)>>,
     ) -> ConfirmOutcome {
-        let outcome = if let Some(warm) = check.warm {
-            self.confirm_warm(proxy, limiter, activity, warm, check.cold_deadline, began)
-                .await
-        } else {
-            self.confirm_cold(proxy, limiter, activity, check.cold_deadline, began)
-                .await
-        };
+        let outcome = self
+            .run_confirm(proxy, limiter, activity, check, began, backfill_rx)
+            .await;
         match outcome {
             ConfirmOutcome::Verified(at) => {
                 self.next_round = Instant::now() + self.timing.recheck;
@@ -587,248 +541,114 @@ impl Health {
         outcome
     }
 
-    /// Probes newly merged warm backfill connection(s) once without starting new
-    /// cold dials, used only when an in-flight single-path confirm ran to its
-    /// deadline while a same-generation backfill became ready.
-    pub(crate) async fn verify_warm_backfill(
-        &mut self,
-        activity: &Activity,
-        deadline: Instant,
-        began: Instant,
-    ) -> ConfirmOutcome {
-        let [mut first_conn, mut second_conn] = [
-            self.paths[0]
-                .as_mut()
-                .and_then(|path| path.connection.take()),
-            self.paths[1]
-                .as_mut()
-                .and_then(|path| path.connection.take()),
-        ];
-        let mut warm_ok = [None, None];
-        let mut business_ok = None;
-        let mut fatal = None;
-
-        {
-            let mut warm_done = [first_conn.is_none(), second_conn.is_none()];
-            let first = probe_slot(&mut first_conn, deadline);
-            let second = probe_slot(&mut second_conn, deadline);
-            let business = activity.wait_received_since(began);
-            tokio::pin!(first);
-            tokio::pin!(second);
-            tokio::pin!(business);
-
-            poll_fn(|cx| {
-                if !warm_done[0]
-                    && let Poll::Ready(res) = first.as_mut().poll(cx)
-                {
-                    warm_done[0] = true;
-                    match res {
-                        ProbeSlotResult::Verified(at) => warm_ok[0] = Some(at),
-                        ProbeSlotResult::Fatal(reason) => {
-                            fatal = FatalReason::merge(fatal, reason);
-                            return Poll::Ready(());
-                        }
-                        ProbeSlotResult::Transient => {}
-                    }
-                }
-                if !warm_done[1]
-                    && let Poll::Ready(res) = second.as_mut().poll(cx)
-                {
-                    warm_done[1] = true;
-                    match res {
-                        ProbeSlotResult::Verified(at) => warm_ok[1] = Some(at),
-                        ProbeSlotResult::Fatal(reason) => {
-                            fatal = FatalReason::merge(fatal, reason);
-                            return Poll::Ready(());
-                        }
-                        ProbeSlotResult::Transient => {}
-                    }
-                }
-                if warm_ok.iter().any(Option::is_some) {
-                    return Poll::Ready(());
-                }
-                if let Poll::Ready(at) = business.as_mut().poll(cx) {
-                    business_ok = Some(at);
-                    return Poll::Ready(());
-                }
-                if warm_done[0] && warm_done[1] {
-                    return Poll::Ready(());
-                }
-                Poll::Pending
-            })
-            .await;
-        }
-
-        if let Some(reason) = fatal {
-            self.next_round = Instant::now() + self.timing.recheck;
-            return ConfirmOutcome::Fatal(reason);
-        }
-        let verified = warm_ok.into_iter().flatten().max().or(business_ok);
-        if let Some(at) = verified {
-            for (index, conn) in [first_conn, second_conn].into_iter().enumerate() {
-                if let Some(conn) = conn {
-                    if warm_ok[index].is_some() {
-                        self.paths[index]
-                            .as_mut()
-                            .expect("verified target")
-                            .connection = Some(conn);
-                    } else {
-                        conn.close();
-                    }
-                }
-            }
-            self.next_round = Instant::now() + self.timing.recheck;
-            self.last_verified = self.last_verified.max(at);
-            ConfirmOutcome::Verified(at)
-        } else {
-            // Winnerless timeout/failure: keep SO_LINGER(0) intact (RST).
-            self.next_round = Instant::now() + self.timing.recheck;
-            ConfirmOutcome::Failed
-        }
-    }
-
-    async fn confirm_cold(
+    /// Runs a single confirmation round strictly bounded by `check.cold_deadline`.
+    ///
+    /// - When `check.fast_fail == true`, warm sockets (including any arriving
+    ///   backfill warm connection) are NEVER probed; only fresh cold dials
+    ///   (including any newly merged backfill target) or business progress may
+    ///   verify the round.
+    /// - When a same-generation backfill arrives via `backfill_rx` before
+    ///   `check.cold_deadline`, it is adopted concurrently without interrupting
+    ///   in-flight probes or cold dials and without extending `check.cold_deadline`.
+    /// - Linger is cleared (FIN) ONLY in the synchronous winner-election branch
+    ///   when a legal winner exists with zero fatals; fatal errors, winnerless
+    ///   timeouts, and cancellations always preserve `SO_LINGER(0)` (RST).
+    async fn run_confirm(
         &mut self,
         proxy: &ProxyConfig,
         limiter: &DialLimiter,
         activity: &Activity,
-        deadline: Instant,
+        check: Check,
         began: Instant,
+        mut backfill_rx: Option<oneshot::Receiver<(usize, Connection)>>,
     ) -> ConfirmOutcome {
-        let targets = [
+        let cold_deadline = check.cold_deadline;
+        let fast_fail = check.fast_fail;
+        let mut targets = [
             self.paths[0].as_ref().map(|path| path.target),
             self.paths[1].as_ref().map(|path| path.target),
         ];
-        enum ColdRace {
-            Connected(usize, Connection, Instant),
-            Business(Instant),
-            Failed,
-            Fatal(FatalReason),
-        }
 
-        let race = {
-            let cold_slots = [StreamSlot::default(), StreamSlot::default()];
-            let wake = wake_targets(
-                targets,
-                proxy,
-                limiter,
-                self.timing,
-                deadline,
-                cold_slots.clone(),
-            );
-            let business = activity.wait_received_since(began);
-            tokio::pin!(wake);
-            tokio::pin!(business);
-
-            poll_fn(|cx| {
-                let wake_poll = wake.as_mut().poll(cx);
-                if let Poll::Ready(WakeOutcome::Fatal(reason)) = wake_poll {
-                    return Poll::Ready(ColdRace::Fatal(reason));
-                }
-                if let Poll::Ready(WakeOutcome::Connected(index, conn, at)) = wake_poll {
-                    return Poll::Ready(ColdRace::Connected(index, conn, at));
-                }
-                if let Poll::Ready(at) = business.as_mut().poll(cx) {
-                    for slot in &cold_slots {
-                        slot.clear_linger();
-                    }
-                    return Poll::Ready(ColdRace::Business(at));
-                }
-                if matches!(wake_poll, Poll::Ready(WakeOutcome::Failed)) {
-                    return Poll::Ready(ColdRace::Failed);
-                }
-                Poll::Pending
-            })
-            .await
+        let mut warm_probes: [Option<TrackedWarmProbe>; 2] = if let Some(warm) = check.warm {
+            debug_assert!(!fast_fail, "fast_fail rounds must never run warm probes");
+            [
+                self.paths[0]
+                    .as_mut()
+                    .and_then(|path| path.connection.take())
+                    .map(|conn| TrackedWarmProbe::new(conn, warm.deadline)),
+                self.paths[1]
+                    .as_mut()
+                    .and_then(|path| path.connection.take())
+                    .map(|conn| TrackedWarmProbe::new(conn, warm.deadline)),
+            ]
+        } else {
+            [None, None]
         };
 
-        match race {
-            ColdRace::Connected(index, connection, at) => {
-                if let Some(old) = self.paths[index]
-                    .as_mut()
-                    .expect("verified target")
-                    .connection
-                    .replace(connection)
-                {
-                    old.close();
-                }
-                ConfirmOutcome::Verified(at)
-            }
-            ColdRace::Business(at) => ConfirmOutcome::Verified(at),
-            ColdRace::Failed => ConfirmOutcome::Failed,
-            ColdRace::Fatal(reason) => ConfirmOutcome::Fatal(reason),
-        }
-    }
+        let mut warm_ok: [Option<Instant>; 2] = [None, None];
+        let mut warm_winners: [Option<Connection>; 2] = [None, None];
+        let mut warm_losers: Vec<Connection> = Vec::new();
+        let mut extra_conns: Vec<Connection> = Vec::new();
+        let mut backfill_info: Option<usize> = None;
+        let mut backfill_parked: Option<Connection> = None;
+        let mut cold_result: Option<(usize, Connection, Instant)> = None;
+        let mut business_ok: Option<Instant> = None;
+        let mut fatal_reason: Option<FatalReason> = None;
 
-    async fn confirm_warm(
-        &mut self,
-        proxy: &ProxyConfig,
-        limiter: &DialLimiter,
-        activity: &Activity,
-        warm: WarmCheck,
-        cold_deadline: Instant,
-        began: Instant,
-    ) -> ConfirmOutcome {
-        let targets = [
-            self.paths[0].as_ref().map(|path| path.target),
-            self.paths[1].as_ref().map(|path| path.target),
-        ];
-        let [mut first_conn, mut second_conn] = [
-            self.paths[0]
-                .as_mut()
-                .and_then(|path| path.connection.take()),
-            self.paths[1]
-                .as_mut()
-                .and_then(|path| path.connection.take()),
-        ];
-        let mut warm_ok = [None, None];
-        let mut cold_result = None;
-        let mut business_ok = None;
-        let mut fatal_reason = None;
-
-        {
-            let mut warm_done = [first_conn.is_none(), second_conn.is_none()];
-            let first = probe_slot(&mut first_conn, warm.deadline);
-            let second = probe_slot(&mut second_conn, warm.deadline);
-            tokio::pin!(first);
-            tokio::pin!(second);
+        // Phase 1 (warm-only head-start) runs only when `check.warm` is set (`!fast_fail`).
+        let mut enter_phase2 = check.warm.is_none();
+        if let Some(warm) = check.warm {
             let hedge_sleep = sleep_until(warm.hedge);
             tokio::pin!(hedge_sleep);
 
-            // Phase 1: give warm sockets an exclusive head-start before hedging cold dials.
-            // Short-circuit immediately on any fatal result without clearing linger.
             let phase1_fatal = poll_fn(|cx| {
+                if let Some(rx) = backfill_rx.as_mut()
+                    && let Poll::Ready(res) = Pin::new(rx).poll(cx)
+                {
+                    backfill_rx = None;
+                    if let Ok((index, conn)) = res {
+                        let now = Instant::now();
+                        if targets[1].is_none() && now < cold_deadline {
+                            let target = TCP_DNS_RESOLVERS[index];
+                            targets[1] = Some(target);
+                            backfill_info = Some(index);
+                            let warm_deadline = (now + self.timing.warm_query).min(cold_deadline);
+                            warm_probes[1] = Some(TrackedWarmProbe::new(conn, warm_deadline));
+                        } else {
+                            extra_conns.push(conn);
+                        }
+                    }
+                }
+
                 let mut fatal = None;
-                if !warm_done[0]
-                    && let Poll::Ready(res) = first.as_mut().poll(cx)
-                {
-                    warm_done[0] = true;
-                    match res {
-                        ProbeSlotResult::Verified(at) => warm_ok[0] = Some(at),
-                        ProbeSlotResult::Fatal(reason) => {
-                            fatal = FatalReason::merge(fatal, reason);
-                            return Poll::Ready(fatal);
+                for i in 0..2 {
+                    if let Some(probe) = warm_probes[i].as_mut()
+                        && let Poll::Ready((res, conn)) = probe.future.as_mut().poll(cx)
+                    {
+                        warm_probes[i] = None;
+                        match res {
+                            ProbeSlotResult::Verified(at) => {
+                                warm_ok[i] = Some(at);
+                                warm_winners[i] = conn;
+                            }
+                            ProbeSlotResult::Fatal(reason) => {
+                                fatal = FatalReason::merge(fatal, reason);
+                            }
+                            ProbeSlotResult::Transient => {
+                                if let Some(c) = conn {
+                                    warm_losers.push(c);
+                                }
+                            }
                         }
-                        ProbeSlotResult::Transient => {}
                     }
                 }
-                if !warm_done[1]
-                    && let Poll::Ready(res) = second.as_mut().poll(cx)
+                if fatal.is_some() {
+                    return Poll::Ready(fatal);
+                }
+                if warm_ok.iter().any(Option::is_some)
+                    || warm_probes.iter().all(Option::is_none)
+                    || hedge_sleep.as_mut().poll(cx).is_ready()
                 {
-                    warm_done[1] = true;
-                    match res {
-                        ProbeSlotResult::Verified(at) => warm_ok[1] = Some(at),
-                        ProbeSlotResult::Fatal(reason) => {
-                            fatal = FatalReason::merge(fatal, reason);
-                            return Poll::Ready(fatal);
-                        }
-                        ProbeSlotResult::Transient => {}
-                    }
-                }
-                if warm_ok.iter().any(Option::is_some) || (warm_done[0] && warm_done[1]) {
-                    return Poll::Ready(None);
-                }
-                if hedge_sleep.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(None);
                 }
                 Poll::Pending
@@ -838,136 +658,264 @@ impl Health {
             if let Some(reason) = phase1_fatal {
                 fatal_reason = Some(reason);
             } else if let Some(first_verified) = warm_ok.into_iter().flatten().max() {
-                // One warm socket already confirmed health. Give the sibling a bounded
-                // grace window to preserve it without starving the next round's budget.
+                // One warm socket already confirmed health. Give any in-flight sibling
+                // a bounded grace window to preserve it without starving the next round.
                 let sibling_deadline = warm
                     .deadline
                     .min(first_verified + self.timing.sibling_grace());
-                if !warm_done[0]
-                    && let Ok(res) = timeout_at(sibling_deadline, &mut first).await
-                {
-                    match res {
-                        ProbeSlotResult::Verified(at) => warm_ok[0] = Some(at),
-                        ProbeSlotResult::Fatal(reason) => {
-                            fatal_reason = FatalReason::merge(fatal_reason, reason);
-                        }
-                        ProbeSlotResult::Transient => {}
+                for i in 0..2 {
+                    if fatal_reason.is_some() {
+                        break;
                     }
-                }
-                if fatal_reason.is_none()
-                    && !warm_done[1]
-                    && let Ok(res) = timeout_at(sibling_deadline, &mut second).await
-                {
-                    match res {
-                        ProbeSlotResult::Verified(at) => warm_ok[1] = Some(at),
-                        ProbeSlotResult::Fatal(reason) => {
-                            fatal_reason = FatalReason::merge(fatal_reason, reason);
+                    if let Some(mut probe) = warm_probes[i].take() {
+                        match timeout_at(sibling_deadline, &mut probe.future).await {
+                            Ok((ProbeSlotResult::Verified(at), conn)) => {
+                                warm_ok[i] = Some(at);
+                                warm_winners[i] = conn;
+                            }
+                            Ok((ProbeSlotResult::Fatal(reason), _)) => {
+                                fatal_reason = FatalReason::merge(fatal_reason, reason);
+                            }
+                            Ok((ProbeSlotResult::Transient, conn)) => {
+                                if let Some(c) = conn {
+                                    warm_losers.push(c);
+                                }
+                            }
+                            Err(_) => {
+                                // Grace timed out with legal winner already elected and
+                                // zero fatals: retire losing warm probe cleanly with FIN.
+                                probe.slot.clear_linger();
+                                drop(probe);
+                            }
                         }
-                        ProbeSlotResult::Transient => {}
                     }
                 }
             } else if let Some(at) = activity.last_received_since(began) {
+                for probe in warm_probes.iter_mut().filter_map(Option::take) {
+                    probe.slot.clear_linger();
+                    drop(probe);
+                }
                 business_ok = Some(at);
             } else {
-                // Phase 2: warm sockets failed early (EOF/RST) or remained silent past
-                // warm_head_start. Hedge cold dials concurrently while any still-pending
-                // warm probes keep running up to warm_deadline.
-                // Warm fatals short-circuit BEFORE polling the cold group so the cold
-                // group can never clear linger on a losing sibling on a revocation path.
-                let cold_slots = [StreamSlot::default(), StreamSlot::default()];
-                let cold = wake_targets(
-                    targets,
-                    proxy,
-                    limiter,
-                    self.timing,
-                    cold_deadline,
-                    cold_slots.clone(),
-                );
-                let business = activity.wait_received_since(began);
-                tokio::pin!(cold);
-                tokio::pin!(business);
-                let mut cold_done = false;
-                poll_fn(|cx| {
-                    let mut newly_warm = false;
-                    let mut newly_cold = None;
-
-                    if !warm_done[0]
-                        && let Poll::Ready(res) = first.as_mut().poll(cx)
-                    {
-                        warm_done[0] = true;
-                        match res {
-                            ProbeSlotResult::Verified(at) => {
-                                warm_ok[0] = Some(at);
-                                newly_warm = true;
-                            }
-                            ProbeSlotResult::Fatal(reason) => {
-                                fatal_reason = FatalReason::merge(fatal_reason, reason);
-                                return Poll::Ready(());
-                            }
-                            ProbeSlotResult::Transient => {}
-                        }
-                    }
-                    if !warm_done[1]
-                        && let Poll::Ready(res) = second.as_mut().poll(cx)
-                    {
-                        warm_done[1] = true;
-                        match res {
-                            ProbeSlotResult::Verified(at) => {
-                                warm_ok[1] = Some(at);
-                                newly_warm = true;
-                            }
-                            ProbeSlotResult::Fatal(reason) => {
-                                fatal_reason = FatalReason::merge(fatal_reason, reason);
-                                return Poll::Ready(());
-                            }
-                            ProbeSlotResult::Transient => {}
-                        }
-                    }
-                    if !cold_done
-                        && let Poll::Ready(res) = cold.as_mut().poll(cx)
-                    {
-                        cold_done = true;
-                        match res {
-                            WakeOutcome::Connected(index, conn, at) => {
-                                newly_cold = Some((index, conn, at));
-                            }
-                            WakeOutcome::Fatal(reason) => {
-                                fatal_reason = FatalReason::merge(fatal_reason, reason);
-                                return Poll::Ready(());
-                            }
-                            WakeOutcome::Failed => {}
-                        }
-                    }
-
-                    if newly_warm {
-                        // Legal winner elected with zero fatals in this synchronous poll
-                        // branch (zero `.await` before `cold` drops): retire losing cold dials with FIN.
-                        for slot in &cold_slots {
-                            slot.clear_linger();
-                        }
-                        if let Some((_, conn, _)) = newly_cold {
-                            conn.close();
-                        }
-                        return Poll::Ready(());
-                    }
-                    if let Some(cold_winner) = newly_cold {
-                        cold_result = Some(cold_winner);
-                        return Poll::Ready(());
-                    }
-                    if let Poll::Ready(at) = business.as_mut().poll(cx) {
-                        for slot in &cold_slots {
-                            slot.clear_linger();
-                        }
-                        business_ok = Some(at);
-                        return Poll::Ready(());
-                    }
-                    if warm_done[0] && warm_done[1] && cold_done {
-                        return Poll::Ready(());
-                    }
-                    Poll::Pending
-                })
-                .await;
+                enter_phase2 = true;
             }
+        }
+
+        // Phase 2: concurrent warm probes (when `!fast_fail`), cold dials,
+        // same-generation backfill adoption, and business activity, strictly
+        // bounded by `cold_deadline`.
+        if enter_phase2 && fatal_reason.is_none() {
+            let mut cold_attempts: [Option<TrackedAttempt<'_>>; 2] = [
+                targets[0].map(|target| {
+                    make_cold_attempt(target, true, proxy, limiter, self.timing, cold_deadline)
+                }),
+                targets[1].map(|target| {
+                    make_cold_attempt(target, false, proxy, limiter, self.timing, cold_deadline)
+                }),
+            ];
+            let mut backfill_cold_hedge: Option<Pin<Box<Sleep>>> = None;
+            let business = activity.wait_received_since(began);
+            let deadline_sleep = sleep_until(cold_deadline);
+            tokio::pin!(business);
+            tokio::pin!(deadline_sleep);
+
+            poll_fn(|cx| {
+                // 1. Adopt same-generation backfill concurrently within `cold_deadline`
+                //    without interrupting any in-flight warm probe or cold dial.
+                if let Some(rx) = backfill_rx.as_mut()
+                    && let Poll::Ready(res) = Pin::new(rx).poll(cx)
+                {
+                    backfill_rx = None;
+                    if let Ok((index, conn)) = res {
+                        let now = Instant::now();
+                        if targets[1].is_none() && now < cold_deadline {
+                            let target = TCP_DNS_RESOLVERS[index];
+                            targets[1] = Some(target);
+                            backfill_info = Some(index);
+                            if fast_fail {
+                                // Fast-fail rounds strictly forbid warm rescue: park the
+                                // backfill connection untouched and launch a fresh cold dial
+                                // for the newly admitted target within the same cold_deadline.
+                                backfill_parked = Some(conn);
+                                cold_attempts[1] = Some(make_cold_attempt(
+                                    target,
+                                    false,
+                                    proxy,
+                                    limiter,
+                                    self.timing,
+                                    cold_deadline,
+                                ));
+                            } else {
+                                let warm_deadline =
+                                    (now + self.timing.warm_query).min(cold_deadline);
+                                let hedge_at =
+                                    (now + self.timing.warm_head_start).min(cold_deadline);
+                                warm_probes[1] = Some(TrackedWarmProbe::new(conn, warm_deadline));
+                                backfill_cold_hedge = Some(Box::pin(sleep_until(hedge_at)));
+                            }
+                        } else {
+                            extra_conns.push(conn);
+                        }
+                    }
+                }
+
+                // 2. Poll ALL active warm probes BEFORE polling cold attempts so a warm
+                //    fatal immediately short-circuits without letting the cold group
+                //    clear linger on any losing cold sibling.
+                let mut newly_warm = false;
+                let mut warm_fatal = None;
+                for i in 0..2 {
+                    if let Some(probe) = warm_probes[i].as_mut()
+                        && let Poll::Ready((res, conn)) = probe.future.as_mut().poll(cx)
+                    {
+                        warm_probes[i] = None;
+                        match res {
+                            ProbeSlotResult::Verified(at) => {
+                                warm_ok[i] = Some(at);
+                                warm_winners[i] = conn;
+                                newly_warm = true;
+                            }
+                            ProbeSlotResult::Fatal(reason) => {
+                                warm_fatal = FatalReason::merge(warm_fatal, reason);
+                            }
+                            ProbeSlotResult::Transient => {
+                                if let Some(c) = conn {
+                                    warm_losers.push(c);
+                                }
+                                if i == 1
+                                    && backfill_cold_hedge.take().is_some()
+                                    && cold_attempts[1].is_none()
+                                    && let Some(target) = targets[1]
+                                {
+                                    cold_attempts[1] = Some(make_cold_attempt(
+                                        target,
+                                        false,
+                                        proxy,
+                                        limiter,
+                                        self.timing,
+                                        cold_deadline,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(reason) = warm_fatal {
+                    fatal_reason = FatalReason::merge(fatal_reason, reason);
+                    return Poll::Ready(());
+                }
+
+                // 3. Fire delayed cold hedge for a non-fast-fail backfill once its warm
+                //    head-start elapses.
+                if let Some(hedge) = backfill_cold_hedge.as_mut()
+                    && hedge.as_mut().poll(cx).is_ready()
+                {
+                    backfill_cold_hedge = None;
+                    if cold_attempts[1].is_none()
+                        && let Some(target) = targets[1]
+                    {
+                        cold_attempts[1] = Some(make_cold_attempt(
+                            target,
+                            false,
+                            proxy,
+                            limiter,
+                            self.timing,
+                            cold_deadline,
+                        ));
+                    }
+                }
+
+                // 4. Legal warm winner with zero fatals -> retire remaining cold/warm
+                //    losers synchronously with FIN (zero `.await` before drop).
+                if newly_warm {
+                    for attempt in cold_attempts.iter_mut().filter_map(Option::take) {
+                        attempt.slot.clear_linger();
+                        drop(attempt);
+                    }
+                    for probe in warm_probes.iter_mut().filter_map(Option::take) {
+                        probe.slot.clear_linger();
+                        drop(probe);
+                    }
+                    return Poll::Ready(());
+                }
+
+                // 5. Poll ALL active cold attempts in one pass before deciding any winner,
+                //    so a simultaneous fatal overrides any Ok and preserves SO_LINGER(0).
+                let mut cold_fatal = None;
+                let mut cold_winners = Vec::new();
+                for (index, slot) in cold_attempts.iter_mut().enumerate() {
+                    if let Some(attempt) = slot.as_mut()
+                        && let Poll::Ready(outcome) = attempt.future.as_mut().poll(cx)
+                    {
+                        *slot = None;
+                        match outcome {
+                            AttemptOutcome::Fatal(reason) => {
+                                cold_fatal = FatalReason::merge(cold_fatal, reason);
+                            }
+                            AttemptOutcome::Ok(conn) => {
+                                cold_winners.push((index, conn));
+                            }
+                            AttemptOutcome::Transient => {}
+                        }
+                    }
+                }
+                if let Some(reason) = cold_fatal {
+                    fatal_reason = FatalReason::merge(fatal_reason, reason);
+                    return Poll::Ready(());
+                }
+                if !cold_winners.is_empty() {
+                    cold_winners.sort_by_key(|(idx, _)| {
+                        usize::from(targets[*idx].is_some_and(|t| t.port() == 443))
+                    });
+                    let mut iter = cold_winners.into_iter();
+                    let (winner_idx, winner_conn) = iter.next().expect("non-empty winners");
+                    for (_, extra) in iter {
+                        extra.close();
+                    }
+                    for attempt in cold_attempts.iter_mut().filter_map(Option::take) {
+                        attempt.slot.clear_linger();
+                        drop(attempt);
+                    }
+                    for probe in warm_probes.iter_mut().filter_map(Option::take) {
+                        probe.slot.clear_linger();
+                        drop(probe);
+                    }
+                    cold_result = Some((winner_idx, winner_conn, Instant::now()));
+                    return Poll::Ready(());
+                }
+
+                // 6. Business progress observed since `began` (zero fatals).
+                if let Poll::Ready(at) = business.as_mut().poll(cx) {
+                    for attempt in cold_attempts.iter_mut().filter_map(Option::take) {
+                        attempt.slot.clear_linger();
+                        drop(attempt);
+                    }
+                    for probe in warm_probes.iter_mut().filter_map(Option::take) {
+                        probe.slot.clear_linger();
+                        drop(probe);
+                    }
+                    business_ok = Some(at);
+                    return Poll::Ready(());
+                }
+
+                // 7. Strict original `cold_deadline`: never extend confirmation past it,
+                //    and never clear linger on winnerless timeout (RST).
+                if deadline_sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+
+                // 8. All active attempts finished transiently and no backfill is pending.
+                if warm_probes.iter().all(Option::is_none)
+                    && cold_attempts.iter().all(Option::is_none)
+                    && backfill_cold_hedge.is_none()
+                    && backfill_rx.is_none()
+                {
+                    return Poll::Ready(());
+                }
+
+                Poll::Pending
+            })
+            .await;
         }
 
         if let Some(reason) = fatal_reason {
@@ -978,38 +926,124 @@ impl Health {
         let has_winner =
             cold_result.is_some() || warm_ok.iter().any(Option::is_some) || business_ok.is_some();
         if !has_winner {
-            // Winnerless timeout/failure: keep SO_LINGER(0) intact (RST).
+            // Winnerless timeout/failure: keep SO_LINGER(0) intact (RST) on every socket.
+            // Still record a verified backfill target (without connection or last_verified
+            // bump) in case gateway.rs rescues via a concurrent business reply.
+            if let Some(index) = backfill_info
+                && self.paths[1].is_none()
+            {
+                let target = TCP_DNS_RESOLVERS[index];
+                self.paths[1] = Some(Path {
+                    target,
+                    connection: None,
+                });
+                if self.paths[0]
+                    .as_ref()
+                    .is_some_and(|path| path.target.port() == 443)
+                    && target.port() == 53
+                {
+                    self.paths.swap(0, 1);
+                }
+            }
             return ConfirmOutcome::Failed;
         }
 
-        for (index, conn) in [first_conn, second_conn].into_iter().enumerate() {
-            if let Some(conn) = conn {
-                if warm_ok[index].is_some() {
-                    self.paths[index]
-                        .as_mut()
-                        .expect("verified target")
-                        .connection = Some(conn);
-                } else {
-                    conn.close();
-                }
+        // Legal winner elected with zero fatals: install backfill path (if any), restore
+        // verified connections, close defeated connections cleanly with FIN, and promote
+        // late `:53` ahead of `:443`.
+        if let Some(index) = backfill_info
+            && self.paths[1].is_none()
+        {
+            self.paths[1] = Some(Path {
+                target: TCP_DNS_RESOLVERS[index],
+                connection: None,
+            });
+        }
+        for (index, conn) in warm_winners.into_iter().enumerate() {
+            if let Some(conn) = conn
+                && let Some(old) = self.paths[index]
+                    .as_mut()
+                    .expect("verified target")
+                    .connection
+                    .replace(conn)
+            {
+                old.close();
             }
         }
-        if let Some((index, conn, at)) = cold_result {
-            self.paths[index]
+        let cold_verified = cold_result.as_ref().map(|(_, _, at)| *at);
+        if let Some((index, conn, _)) = cold_result
+            && let Some(old) = self.paths[index]
                 .as_mut()
                 .expect("verified target")
-                .connection = Some(conn);
-            return ConfirmOutcome::Verified(at);
+                .connection
+                .replace(conn)
+        {
+            old.close();
         }
+        if let Some(conn) = backfill_parked {
+            if let Some(path) = self.paths[1].as_mut()
+                && path.connection.is_none()
+            {
+                path.connection = Some(conn);
+            } else {
+                conn.close();
+            }
+        }
+        for conn in warm_losers {
+            conn.close();
+        }
+        for conn in extra_conns {
+            conn.close();
+        }
+        if self.paths[0]
+            .as_ref()
+            .is_some_and(|path| path.target.port() == 443)
+            && self.paths[1]
+                .as_ref()
+                .is_some_and(|path| path.target.port() == 53)
+        {
+            self.paths.swap(0, 1);
+        }
+
         ConfirmOutcome::Verified(
-            warm_ok
-                .into_iter()
-                .flatten()
-                .max()
+            cold_verified
+                .or_else(|| warm_ok.into_iter().flatten().max())
                 .or(business_ok)
                 .expect("has_winner checked above"),
         )
     }
+}
+
+fn select_admitted_paths(
+    winners: Vec<(usize, Connection)>,
+) -> ([Option<Path>; 2], [Option<usize>; 2]) {
+    let mut paths = [None, None];
+    let mut verified_indices = [None, None];
+    let mut iter = winners.into_iter();
+    for slot_idx in 0..2 {
+        let Some((resolver_idx, conn)) = iter.next() else {
+            break;
+        };
+        paths[slot_idx] = Some(Path {
+            target: TCP_DNS_RESOLVERS[resolver_idx],
+            connection: Some(conn),
+        });
+        verified_indices[slot_idx] = Some(resolver_idx);
+    }
+    for (_, extra) in iter {
+        extra.close();
+    }
+    if paths[0]
+        .as_ref()
+        .is_some_and(|p| p.target.port() == 443)
+        && paths[1]
+            .as_ref()
+            .is_some_and(|p| p.target.port() == 53)
+    {
+        paths.swap(0, 1);
+        verified_indices.swap(0, 1);
+    }
+    (paths, verified_indices)
 }
 
 enum ProbeSlotResult {
@@ -1018,73 +1052,76 @@ enum ProbeSlotResult {
     Fatal(FatalReason),
 }
 
-async fn probe_slot(slot: &mut Option<Connection>, deadline: Instant) -> ProbeSlotResult {
-    let Some(conn) = slot.as_mut() else {
-        return ProbeSlotResult::Transient;
-    };
-    match conn.query(deadline).await {
-        ProbeOutcome::Ok => ProbeSlotResult::Verified(Instant::now()),
-        ProbeOutcome::FatalHijack(_) => {
-            // Keep SO_LINGER(0) intact on hijack.
-            let _ = slot.take();
-            ProbeSlotResult::Fatal(FatalReason::Hijack)
-        }
-        ProbeOutcome::Transient => {
-            // Leave connection ownership in `slot`: confirm_warm clears linger ONLY
-            // when the round elects a legal winner without any fatal error.
-            ProbeSlotResult::Transient
-        }
+struct TrackedWarmProbe {
+    slot: StreamSlot,
+    future: Pin<Box<dyn Future<Output = (ProbeSlotResult, Option<Connection>)> + Send>>,
+}
+
+impl TrackedWarmProbe {
+    fn new(conn: Connection, deadline: Instant) -> Self {
+        let slot = StreamSlot::default();
+        let arc = Arc::new(conn.stream);
+        slot.bind(&arc);
+        let mut shared = socks5::SharedStream::from_arc(arc);
+        let id = conn.next_id;
+        let next_id = id.wrapping_add(1);
+        let clear_slot = slot.clone();
+        let future = Box::pin(async move {
+            match timeout_at(deadline, dns::probe_io(&mut shared, id)).await {
+                Ok(ProbeOutcome::Ok) => {
+                    clear_slot.clear();
+                    (
+                        ProbeSlotResult::Verified(Instant::now()),
+                        Some(Connection {
+                            stream: shared.into_inner(),
+                            next_id,
+                        }),
+                    )
+                }
+                Ok(ProbeOutcome::FatalHijack(_)) => {
+                    // Keep SO_LINGER(0) intact on hijack.
+                    (ProbeSlotResult::Fatal(FatalReason::Hijack), None)
+                }
+                Ok(ProbeOutcome::Transient) | Err(_) => {
+                    // Preserve SO_LINGER(0): caller clears linger (FIN) ONLY when the
+                    // round elects a legal winner with zero fatals.
+                    clear_slot.clear();
+                    (
+                        ProbeSlotResult::Transient,
+                        Some(Connection {
+                            stream: shared.into_inner(),
+                            next_id,
+                        }),
+                    )
+                }
+            }
+        });
+        Self { slot, future }
     }
 }
 
-enum WakeOutcome {
-    Connected(usize, Connection, Instant),
-    Failed,
-    Fatal(FatalReason),
-}
-
-async fn wake_targets(
-    targets: [Option<SocketAddrV4>; 2],
+fn make_cold_attempt<'a>(
+    target: SocketAddrV4,
+    primary: bool,
     proxy: &ProxyConfig,
-    limiter: &DialLimiter,
+    limiter: &'a DialLimiter,
     timing: Timing,
     deadline: Instant,
-    slots: [StreamSlot; 2],
-) -> WakeOutcome {
-    let [first, second] = targets;
-    let [slot0, slot1] = slots;
-    let mut attempts = [(first, true, slot0), (second, false, slot1)].map(
-        |(target, primary, slot)| {
-            target.map(|target| {
-                let proxy = proxy.clone();
-                let dial_slot = slot.clone();
-                TrackedAttempt {
-                    future: Box::pin(async move {
-                        if timeout_at(deadline, limiter.acquire(primary))
-                            .await
-                            .is_err()
-                        {
-                            return AttemptOutcome::Transient;
-                        }
-                        steady_cold_query(proxy, target, timing, deadline, dial_slot).await
-                    }),
-                    slot,
-                }
-            })
-        },
-    );
-
-    match poll_attempts(&mut attempts, 2, 1).await {
-        PollBatch::Fatal(reason) => WakeOutcome::Fatal(reason),
-        PollBatch::Winners(winners) => {
-            let mut iter = winners.into_iter();
-            let (index, conn) = iter.next().expect("non-empty winners");
-            for (_, extra) in iter {
-                extra.close();
+) -> TrackedAttempt<'a> {
+    let slot = StreamSlot::default();
+    let dial_slot = slot.clone();
+    let proxy = proxy.clone();
+    TrackedAttempt {
+        future: Box::pin(async move {
+            if timeout_at(deadline, limiter.acquire(primary))
+                .await
+                .is_err()
+            {
+                return AttemptOutcome::Transient;
             }
-            WakeOutcome::Connected(index, conn, Instant::now())
-        }
-        PollBatch::Exhausted => WakeOutcome::Failed,
+            steady_cold_query(proxy, target, timing, deadline, dial_slot).await
+        }),
+        slot,
     }
 }
 
@@ -1549,15 +1586,9 @@ mod tests {
         };
         assert_eq!(winners.len(), 3);
 
-        // Mirror Health::admit()'s selection loop: keep top 2 and explicitly close 3rd+ with FIN.
-        let mut kept = Vec::new();
-        let mut iter = winners.into_iter();
-        for _ in 0..2 {
-            kept.push(iter.next().unwrap());
-        }
-        for (_, extra) in iter {
-            extra.close();
-        }
+        // Exercise the production selection helper directly: keep top 2 and close 3rd+ with FIN.
+        let (paths, verified) = select_admitted_paths(winners);
+        assert!(verified[0].is_some() && verified[1].is_some());
 
         // Peer of the 3rd winner must see clean EOF (FIN), not ConnectionReset (RST).
         let mut third_peer = servers.remove(2);
@@ -1571,8 +1602,205 @@ mod tests {
         );
 
         // Clean up the 2 kept connections cleanly too.
-        for (_, conn) in kept {
-            conn.close();
+        for path in paths.into_iter().flatten() {
+            if let Some(conn) = path.connection {
+                conn.close();
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn warm_fatal_same_poll_with_ready_cold_winner_and_stalled_cold_loser_sends_rst() {
+        use hickory_proto::{
+            op::Message,
+            rr::{RData, Record, rdata::A},
+        };
+        use socket2::SockRef;
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let build_reply = |query: &[u8], ip: Ipv4Addr| -> Vec<u8> {
+            let parsed = Message::from_vec(query).unwrap();
+            let mut answer = parsed.into_response();
+            let name = answer.queries[0].name().clone();
+            answer.add_answer(Record::from_rdata(name, 60, RData::A(A(ip))));
+            answer.to_vec().unwrap()
+        };
+
+        // Dedicated warm connection for slot 0 (with SO_LINGER(0) armed).
+        let warm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let warm_addr = warm_listener.local_addr().unwrap();
+        let (warm_client, warm_accepted) =
+            tokio::join!(TcpStream::connect(warm_addr), warm_listener.accept());
+        let warm_client = warm_client.unwrap();
+        SockRef::from(&warm_client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        let (mut warm_server, _) = warm_accepted.unwrap();
+
+        // Local SOCKS5 listener serving Phase 2 cold dials: slot 0 succeeds cleanly,
+        // slot 1 stalls in DNS-wait.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(proxy_endpoint) = proxy_listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+
+        let cold0_ready = Arc::new(Notify::new());
+        let cold1_stalled = Arc::new(Notify::new());
+        let release_cold0 = Arc::new(Notify::new());
+        let (cold0_close_tx, cold0_close_rx) = oneshot::channel::<bool>();
+        let (cold1_close_tx, cold1_close_rx) = oneshot::channel::<bool>();
+
+        let c0_ready = Arc::clone(&cold0_ready);
+        let c1_stalled = Arc::clone(&cold1_stalled);
+        let c0_release = Arc::clone(&release_cold0);
+        let proxy_task = tokio::spawn(async move {
+            let mut c0_tx = Some(cold0_close_tx);
+            let mut c1_tx = Some(cold1_close_tx);
+            let mut joins = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = proxy_listener.accept().await.unwrap();
+                let mut greeting = [0u8; 3];
+                sock.read_exact(&mut greeting).await.unwrap();
+                sock.write_all(&[5, 0]).await.unwrap();
+                let mut req = [0u8; 10];
+                sock.read_exact(&mut req).await.unwrap();
+                let dst = SocketAddrV4::new(
+                    Ipv4Addr::new(req[4], req[5], req[6], req[7]),
+                    u16::from_be_bytes([req[8], req[9]]),
+                );
+                sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                if dst == TCP_DNS_RESOLVERS[0] {
+                    let ready = Arc::clone(&c0_ready);
+                    let release = Arc::clone(&c0_release);
+                    let tx = c0_tx.take().unwrap();
+                    joins.push(tokio::spawn(async move {
+                        let len = sock.read_u16().await.unwrap();
+                        let mut q = vec![0u8; usize::from(len)];
+                        sock.read_exact(&mut q).await.unwrap();
+                        ready.notify_one();
+                        release.notified().await;
+                        let reply = build_reply(&q, Ipv4Addr::new(8, 8, 4, 4));
+                        let _ = sock.write_u16(reply.len() as u16).await;
+                        let _ = sock.write_all(&reply).await;
+                        let mut buf = [0u8; 1];
+                        let is_reset = matches!(
+                            sock.read(&mut buf).await,
+                            Err(ref e) if e.kind() == ErrorKind::ConnectionReset
+                        );
+                        let _ = tx.send(is_reset);
+                    }));
+                } else {
+                    assert_eq!(dst, TCP_DNS_RESOLVERS[1]);
+                    let stalled = Arc::clone(&c1_stalled);
+                    let tx = c1_tx.take().unwrap();
+                    joins.push(tokio::spawn(async move {
+                        let len = sock.read_u16().await.unwrap();
+                        let mut q = vec![0u8; usize::from(len)];
+                        sock.read_exact(&mut q).await.unwrap();
+                        stalled.notify_one();
+                        let mut buf = [0u8; 1];
+                        let is_reset = matches!(
+                            sock.read(&mut buf).await,
+                            Err(ref e) if e.kind() == ErrorKind::ConnectionReset
+                        );
+                        let _ = tx.send(is_reset);
+                    }));
+                }
+            }
+            for handle in joins {
+                let _ = handle.await;
+            }
+        });
+
+        let warm_task = tokio::spawn(async move {
+            let len = warm_server.read_u16().await.unwrap();
+            let mut q = vec![0u8; usize::from(len)];
+            warm_server.read_exact(&mut q).await.unwrap();
+            // Wait until BOTH cold dials are live in Phase 2 (slot 0 ready to win,
+            // slot 1 stalled in DNS-wait), then fire warm FatalHijack alongside slot 0.
+            cold0_ready.notified().await;
+            cold1_stalled.notified().await;
+            let hijack = build_reply(&q, Ipv4Addr::new(198, 18, 0, 1));
+            warm_server.write_u16(hijack.len() as u16).await.unwrap();
+            warm_server.write_all(&hijack).await.unwrap();
+            release_cold0.notify_one();
+        });
+
+        let timing = Timing {
+            connect: Duration::from_secs(2),
+            cold_query: Duration::from_secs(2),
+            cold_limit: Duration::from_secs(4),
+            stall: Duration::from_millis(50),
+            warm_head_start: Duration::from_millis(50),
+            warm_query: Duration::from_secs(2),
+            recheck: Duration::from_millis(200),
+        };
+        let now = Instant::now();
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: Some(Connection {
+                        stream: warm_client,
+                        next_id: 1,
+                    }),
+                }),
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[1],
+                    connection: None,
+                }),
+            ],
+            next_round: now,
+            last_verified: now,
+            timing,
+        };
+        let limiter = DialLimiter::new(Duration::from_millis(1));
+        let activity = Activity::new(Arc::new(Notify::new()), timing.stall);
+        let check = Check {
+            due: now,
+            fast_fail: false,
+            warm: Some(WarmCheck {
+                hedge: now + timing.warm_head_start,
+                deadline: now + timing.warm_query,
+            }),
+            cold_deadline: now + timing.cold_limit,
+        };
+        let proxy = ProxyConfig {
+            endpoint: proxy_endpoint,
+            auth: None,
+        };
+
+        let outcome = health
+            .confirm(&proxy, &limiter, &activity, check, now, None)
+            .await;
+        assert_eq!(
+            outcome,
+            ConfirmOutcome::Fatal(FatalReason::Hijack),
+            "warm FatalHijack must override same-poll ready cold winner"
+        );
+
+        let cold1_rst = tokio::time::timeout(Duration::from_secs(1), cold1_close_rx)
+            .await
+            .expect("stalled cold loser closed promptly")
+            .unwrap();
+        assert!(
+            cold1_rst,
+            "stalled cold sibling must close with RST (never FIN) when warm FatalHijack arrives alongside ready cold winner"
+        );
+        let cold0_rst = tokio::time::timeout(Duration::from_secs(1), cold0_close_rx)
+            .await
+            .expect("ready cold sibling closed promptly")
+            .unwrap();
+        assert!(
+            cold0_rst,
+            "ready cold sibling aborted by warm FatalHijack must also close with RST"
+        );
+
+        let _ = warm_task.await;
+        let _ = proxy_task.await;
     }
 }

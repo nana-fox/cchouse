@@ -635,9 +635,12 @@ impl Pool {
                 DnsReply::Reply(answer)
             }
             Ok(Err(ExchangeError::FatalAuth)) => DnsReply::FatalAuth,
-            Ok(Err(ExchangeError::ReservedAddress(_)))
-            | Ok(Err(ExchangeError::Transient(_)))
-            | Err(_) => {
+            Ok(Err(ExchangeError::ReservedAddress(_))) => {
+                // Do not count business reserved-IP answers as fast failures so
+                // private/ad-block hostnames cannot burn cold-confirm budgets.
+                local_reply(query, false).map_or(DnsReply::Drop, DnsReply::Reply)
+            }
+            Ok(Err(ExchangeError::Transient(_))) | Err(_) => {
                 if started.elapsed() < activity.fast_fail_max_age() {
                     activity.record_fast_failure();
                 }
@@ -1651,14 +1654,21 @@ mod tests {
                 .is_none(),
             "reserved DNS reply must never be cached"
         );
-        // Through Pool::udp, reserved business reply surfaces as SERVFAIL (not FatalAuth).
-        let (w3, _) = make_query(63, "local-alias-udp.example.");
-        let DnsReply::Reply(udp_wire) = pool.udp(&proxy, &w3, 1500, &activity).await else {
-            panic!("expected local SERVFAIL reply for reserved business DNS");
-        };
-        let udp_msg = Message::from_vec(&udp_wire).unwrap();
-        assert_eq!(udp_msg.metadata.response_code, ResponseCode::ServFail);
-        assert!(udp_msg.answers.is_empty());
+        // Through Pool::udp, reserved business reply surfaces as SERVFAIL (not FatalAuth)
+        // and must NOT record fast failures that would waste cold-confirm budgets.
+        for id in [63u16, 64, 65] {
+            let (w_udp, _) = make_query(id, "local-alias-udp.example.");
+            let DnsReply::Reply(udp_wire) = pool.udp(&proxy, &w_udp, 1500, &activity).await else {
+                panic!("expected local SERVFAIL reply for reserved business DNS");
+            };
+            let udp_msg = Message::from_vec(&udp_wire).unwrap();
+            assert_eq!(udp_msg.metadata.response_code, ResponseCode::ServFail);
+            assert!(udp_msg.answers.is_empty());
+        }
+        assert!(
+            activity.pending().and_then(|p| p.fast_fail).is_none(),
+            "business reserved-IP SERVFAIL replies must not trigger fast_fail"
+        );
         server.abort();
     }
 

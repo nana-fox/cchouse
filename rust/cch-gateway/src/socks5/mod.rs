@@ -71,6 +71,10 @@ impl StreamSlot {
 pub(crate) struct SharedStream(Arc<TcpStream>);
 
 impl SharedStream {
+    pub(crate) fn from_arc(stream: Arc<TcpStream>) -> Self {
+        Self(stream)
+    }
+
     pub(crate) fn into_inner(self) -> TcpStream {
         Arc::try_unwrap(self.0).expect("candidate future is sole strong owner")
     }
