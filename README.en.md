@@ -49,17 +49,19 @@ Leave the app open. In **Preferences → Terminal command** (偏好设置 → �
 2. Run `cch use` to check the default or `cch use <environment-id>` to set it. Replace the entire placeholder with the ID. If set, `CCH_ACCOUNT` takes precedence for Claude Code.
 3. Change to an authorized project directory and run `cch claude`. If the command is missing, check the path shown in Preferences.
 
-External tools can use `cch-claude`. Service extensions require a bound dedicated network. Selecting **Connect local Claude Code** (接入本机 Claude Code) changes your Mac’s Claude Code settings.
+External tools can use `cch-claude`. Service extensions require a bound dedicated network. Selecting **Connect local Claude Code** (接入本机 Claude Code) changes your Mac’s Claude Code settings to route via a local `ANTHROPIC_BASE_URL` (`127.0.0.1`) proxy; if you want maximum fidelity to official direct CLI behavior, prefer running `cch claude` inside the environment’s built-in terminal or VM.
 
 Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https://cchouse.app/docs/integrations) · [Extensions](https://cchouse.app/docs/extensions)
 
 ## Network and data boundaries
 
 - **Dedicated network** routes the environment through the bound network with no direct fallback. Different links can share an exit. Choose distinct exits and verify their IPs under **Overview → Network** (概览 → 网络). Binding a network prevents switching back to Local Network.
-- **Local Network** uses macOS `VZNAT` and **does not isolate your exit IP**. Environments share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables environment networking until you bind a network. Folder access is controlled separately; clipboard sync is built in and gated by foreground focus.
+- **Local Network (`host_direct`)** isolates files and local workspace state only; it uses macOS `VZNAT`, **does not isolate your exit IP**, and provides no zero-direct kill-switch protection. Its egress IP and IPv6 behavior depend entirely on the host Mac’s network or proxy configuration. Environments share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables environment networking until you bind a network. Folder access is controlled separately; clipboard sync is built in and gated by foreground focus.
 - For dedicated networks, forwarding stops within one second of a pause, network switch, network-component exit or a change in the Mac’s network. While waiting for a response, silent loss is detected within 20 seconds of the first unanswered request. Forwarding stops within one second of confirmation. An idle green dot reflects the last known state.
+- **In-environment CLI vs. local extension proxy**: Running `claude` in the built-in terminal or `cch claude` inside the environment routes directly through the environment’s isolated gateway and fixed exit node without altering `ANTHROPIC_BASE_URL` or exposing a local proxy endpoint on the Mac. Enabling **Connect local Claude Code** (接入本机 Claude Code) on a service extension forwards host requests through a local `127.0.0.1` proxy into the environment; the two paths have different isolation boundaries (see [Using extensions (Chinese)](docs/plugins-user-guide.md)).
 - Environment settings stay on the Mac. By default, official builds check `https://cchouse.app/appcast.xml` once a day over the Mac’s own network (standard User-Agent only; no device or system profiling, `SUEnableSystemProfiling=NO`; never routed through any environment gateway; can be turned off anytime in **Preferences**). The Mac also downloads components and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
 - Share only necessary folders. Files written by the environment, including `.git/hooks`, `.envrc` and `.vscode/tasks.json`, may run on the host when you use Git, load an environment or run IDE tasks.
+- **Scope boundary**: cchouse provides isolated environments and zero-direct network routing; Claude account registration, billing, and payment environment hygiene remain the user’s responsibility.
 
 ## Back up and restore
 
