@@ -37,28 +37,6 @@ SCRIPT_EXACT_PATHS = frozenset({
 })
 FAST_PUSH_SCOPES = frozenset({"docs", "version-bump", "scripts"})
 
-MAC_SHELL_PREFIXES = (
-    "scripts/",
-    "app/scripts/",
-    "app/Resources/",
-    ".github/",
-    "guest-image/scripts/",
-)
-MAC_SHELL_EXACT_PATHS = frozenset({
-    "install.sh",
-    "app/Sources/CCHCore/BaseManifest.swift",
-    "guest-image/files/claude",
-})
-# Guest shell tests verified in the Linux lane (kept in sync with run-shell-tests.py).
-LINUX_GUEST_SHELL_TESTS = frozenset({
-    "guest-image/tests/test-color-scheme.sh",
-    "guest-image/tests/test-desktop-package.sh",
-    "guest-image/tests/test-display-scale.sh",
-    "guest-image/tests/test-guest-scripts.sh",
-    "guest-image/tests/test-ime-bridge.sh",
-    "guest-image/tests/test-initramfs-fsck.sh",
-})
-
 REQUIRED_FULL_STEPS = (
     ("Preflight & privacy", "Audit the worktree"),
     ("Preflight & privacy", "Audit commit history"),
@@ -167,19 +145,7 @@ def is_script(path: str) -> bool:
     return path.startswith(("scripts/", "guest-image/tests/")) and path.endswith((".sh", ".py"))
 
 
-def needs_mac_shell(path: str) -> bool:
-    if path in MAC_SHELL_EXACT_PATHS or path.startswith(MAC_SHELL_PREFIXES):
-        return True
-    if (
-        path.startswith("guest-image/tests/")
-        and path.endswith(".sh")
-        and PurePosixPath(path).name.startswith("test-")
-    ):
-        return path not in LINUX_GUEST_SHELL_TESTS
-    return False
-
-
-def classify_range_details(base: str, head: str, *, allow_swift: bool) -> tuple[str, bool]:
+def classify_range(base: str, head: str, *, allow_swift: bool) -> str:
     raw = subprocess.check_output(
         [
             "git",
@@ -197,51 +163,45 @@ def classify_range_details(base: str, head: str, *, allow_swift: bool) -> tuple[
     )
     fields = raw.split(b"\0")[:-1]
     if not fields or len(fields) % 2 != 0:
-        return "full", True
+        return "full"
     entries: list[tuple[set[bytes], str]] = []
     for metadata, raw_path in zip(fields[::2], fields[1::2]):
         parts = metadata.split()
         if len(parts) != 5 or not parts[0].startswith(b":") or parts[4] not in {b"A", b"M", b"D"}:
-            return "full", True
+            return "full"
         modes = {parts[0][1:], parts[1]} - {b"000000"}
         if not modes:
-            return "full", True
+            return "full"
         path = raw_path.decode()
         if not path or path.startswith("/") or ".." in PurePosixPath(path).parts:
-            return "full", True
+            return "full"
         entries.append((modes, path))
 
     all_plain_files = all(modes == {b"100644"} for modes, _ in entries)
-    all_regular_files = all(modes in ({b"100644"}, {b"100755"}) for modes, _ in entries)
     paths = [path for _, path in entries]
-    mac_shell = (not all_regular_files) or any(needs_mac_shell(path) for path in paths)
 
     if all_plain_files and all(is_doc(path) for path in paths):
-        return "docs", mac_shell
+        return "docs"
     if (
         all_plain_files
         and INFO_PLIST in paths
         and all(path == INFO_PLIST or is_doc(path) for path in paths)
         and version_only(base, head)
     ):
-        return "version-bump", mac_shell
+        return "version-bump"
     if all(
         (is_script(path) and modes in ({b"100644"}, {b"100755"}))
         or ((is_doc(path) or is_readme_doc(path)) and modes == {b"100644"})
         for modes, path in entries
     ):
-        return "scripts", mac_shell
+        return "scripts"
     if allow_swift and all_plain_files and all(
         path.endswith(".swift")
         and path.startswith(("app/Sources/", "app/Tests/", "cli/Sources/", "cli/Tests/"))
         for path in paths
     ):
-        return "swift", mac_shell
-    return "full", mac_shell
-
-
-def classify_range(base: str, head: str, *, allow_swift: bool) -> str:
-    return classify_range_details(base, head, allow_swift=allow_swift)[0]
+        return "swift"
+    return "full"
 
 
 def first_parent(commit: str) -> str | None:
@@ -356,27 +316,27 @@ def has_verified_full_main_ci(anchor_sha: str) -> bool:
         return False
 
 
-def scope() -> tuple[str, bool]:
+def scope() -> str:
     event_name = os.environ.get("EVENT_NAME", "")
     try:
         if event_name == "pull_request":
             pr_base = os.environ.get("PR_BASE", "")
             pr_head = os.environ.get("PR_HEAD", "")
             if not (HEX40.fullmatch(pr_base) and HEX40.fullmatch(pr_head)):
-                return "full", True
+                return "full"
             bases = subprocess.check_output(
                 ["git", "merge-base", "--all", pr_base, pr_head],
                 timeout=30,
             ).splitlines()
             if len(bases) != 1:
-                return "full", True
-            return classify_range_details(bases[0].decode(), pr_head, allow_swift=True)
+                return "full"
+            return classify_range(bases[0].decode(), pr_head, allow_swift=True)
 
         if event_name == "push":
             base = os.environ.get("PUSH_BEFORE", "")
             head = os.environ.get("PUSH_AFTER", "")
             if not (HEX40.fullmatch(base) and HEX40.fullmatch(head)) or base == "0" * 40:
-                return "full", True
+                return "full"
             subprocess.check_call(
                 ["git", "merge-base", "--is-ancestor", base, head],
                 stderr=subprocess.DEVNULL,
@@ -384,20 +344,20 @@ def scope() -> tuple[str, bool]:
             )
             push_kind = classify_range(base, head, allow_swift=False)
             if push_kind not in FAST_PUSH_SCOPES:
-                return "full", True
+                return "full"
             anchor = find_code_anchor(base)
             if not anchor:
-                return "full", True
+                return "full"
             anchor_kind = classify_range(anchor, head, allow_swift=False)
             if anchor_kind not in FAST_PUSH_SCOPES:
-                return "full", True
+                return "full"
             if not has_verified_full_main_ci(anchor):
-                return "full", True
-            return anchor_kind, True
+                return "full"
+            return anchor_kind
 
-        return "full", True
+        return "full"
     except (OSError, ValueError, subprocess.SubprocessError):
-        return "full", True
+        return "full"
 
 
 if __name__ == "__main__":
@@ -410,6 +370,4 @@ if __name__ == "__main__":
             sys.exit(f"{INFO_PLIST}: {error}")
         print(f"{INFO_PLIST}: OK")
     else:
-        kind, mac_shell = scope()
-        print(f"kind={kind}")
-        print(f"mac_shell={'true' if mac_shell else 'false'}")
+        print(f"kind={scope()}")
