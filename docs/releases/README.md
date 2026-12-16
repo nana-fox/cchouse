@@ -62,6 +62,6 @@ CCH_GATE_DMG="$DMG" CCH_GATE_NODES="$NODES" \
 ## 中断恢复
 
 - 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要，文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
-- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
+- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
 - 如果公证提交结果不明，按日志中的上传文件名和候选 SHA-256 查 `notarytool history`，拿到 ID 后用 `notarytool info` 对账。此时尚未生成可续跑的已验证候选，重传由操作者决定。
 - 清理演练目录和挂载。各轮的阶段耗时写入私有输出目录的 `release.log`。

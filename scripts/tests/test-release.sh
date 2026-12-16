@@ -675,11 +675,27 @@ echo "PASS packaged runtime smoke"
             assert result.returncode != 0 and (output / name).read_bytes() == b"dmg stapled", result
             prior_events = events.read_text().splitlines()
             before = json.loads(state.read_text())
-            if case in ("resume-evidence", "resume-wrong-tests", "resume-legacy"):
+            if case in ("resume-wrong-tests", "resume-legacy"):
                 round_dir, = proof.glob("cch-proof.*")
                 save_evidence(round_dir)
             checkpoint = output / "release-state"
             tests = output / "release-tests.json"
+            if case == "resume-evidence":
+                # A later release tool may append fields and reattach the L2 directory while we wait.
+                checkpoint.write_text(checkpoint.read_text() + "future-field=value\n")
+                round_dir, = proof.glob("cch-proof.*")
+                round_dir.rmdir()
+                stop.clear()
+
+                def reattach():
+                    while not stop.wait(0.05):
+                        if any("START acceptance" in log.read_text() for log in area.glob("output.release.*")):
+                            round_dir.mkdir(mode=0o700)
+                            save_evidence(round_dir)
+                            return
+
+                writer = threading.Thread(target=reattach, daemon=True)
+                writer.start()
             if case in ("resume-legacy", "abort-interrupt"):
                 checkpoint.write_text("\n".join(checkpoint.read_text().splitlines()[:10]) + "\n")
                 tests.unlink()
@@ -694,8 +710,13 @@ echo "PASS packaged runtime smoke"
                 assert before["draft"] and before["local"] and before["remote"], before
             state.write_text(json.dumps(dict(before, resume=True)))
             result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, recovery_mode, "--out", output,
-                                     "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env,
+                                     "--run-tests", "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env,
                                     text=True, capture_output=True, timeout=30)
+            if case == "resume-evidence":
+                stop.set()
+                writer.join()
+                assert "Waiting for heavy evidence" in result.stderr, result
+            assert "reached-tests" not in result.stdout, result
             recovery_events = [json.loads(line) for line in events.read_text().splitlines()[len(prior_events):]]
             assert not any(e[:3] == ["xcrun", "notarytool", "submit"] for e in recovery_events), recovery_events
             assert not any(e[:2] == ["hdiutil", "create"] for e in recovery_events), recovery_events
@@ -769,6 +790,10 @@ echo "PASS packaged runtime smoke"
         sys.exit(0)
 
     review = os.environ.get("TEST_RELEASE_REVIEW")
+    if review == "resume-evidence":
+        assert run("resume-evidence", publish=True, recovery_mode="--resume")[3]["public"]
+        print("PASS resume waits for the original L2 directory to return")
+        sys.exit(0)
     if review == "recovery-kill":
         _, output, _, state = run("recovery-kill", publish=True, recovery_mode="--resume")
         assert state["public"] and (output / name).read_bytes() == b"dmg stapled"

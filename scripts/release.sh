@@ -20,7 +20,7 @@ version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
 mode="" out="" evidence="" notes="" prev_appcast="" phased_rollout="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
-tier_reason="" run_tests=no clean=no with_smoke=no
+tier_reason="" clean=no with_smoke=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
@@ -49,7 +49,7 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] && LC_ALL=C grep -q '[^[:space:]]' <<<"$2" &&
         [[ "$2" != *$'\n'* && "$2" != *$'\r'* ]] || die '--reason requires a non-empty single line'
       tier_reason="$2"; shift 2 ;;
-    --run-tests) run_tests=yes; shift ;;
+    --run-tests) shift ;; # Compatibility flag. Every new build runs the local tests.
     --clean) clean=yes; shift ;;
     --with-smoke) with_smoke=yes; shift ;;
     *) die "unknown option: $1" ;;
@@ -173,8 +173,8 @@ else
   [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
     { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
     die 'resume, abort and dry-run do not accept publish-only M1 options'
-  [ "$recovery" = no ] || { [ "$run_tests" = no ] && [ "$clean" = no ] && [ "$with_smoke" = no ]; } ||
-    die '--run-tests, --clean and --with-smoke require a new build'
+  [ "$recovery" = no ] || { [ "$clean" = no ] && [ "$with_smoke" = no ]; } ||
+    die '--clean and --with-smoke require a new build'
   if [ "$recovery" = yes ] && { [ -n "$prev_appcast" ] || [ "$phased_rollout_set" = yes ]; }; then
     die 'resume and abort do not accept --prev-appcast or --phased-rollout'
   fi
@@ -421,7 +421,8 @@ if [ "$mode" = --resume ]; then
   # Reject unusable checkpoints before reconciling a draft or touching a tag.
   python3 -I "$ROOT/scripts/release-acceptance.py" verify-tests "$out" "$commit" "$digest" "$tier" "$tests_sha256"
   if [ "$tier" = heavy ]; then
-    private_dir "$evidence" || die 'checkpoint lacks a private L2 evidence directory'
+    # The directory itself can be reattached while release acceptance polls.
+    [ -n "$evidence" ] || die 'checkpoint lacks the L2 directory path'
   fi
 fi
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
