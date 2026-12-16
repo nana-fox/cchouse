@@ -1,7 +1,6 @@
 use std::{
     future::pending,
     io,
-    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicI32, Ordering},
@@ -26,8 +25,8 @@ use crate::{
     core::{FlowId, LinkCore},
     dns,
     health::{
-        self, AdmissionOutcome, BackfillOutcome, ConfirmOutcome, Connection, DialLimiter, Health,
-        Timing,
+        self, AdmissionOutcome, BackfillOutcome, ConfirmOutcome, Connection, DialLimiter,
+        FatalReason, Health, Timing,
     },
     link::{Frame, FrameLink, FrameSource},
     output::{self, OutputQueue},
@@ -56,6 +55,16 @@ pub(crate) enum PauseReason {
     None = 0,
     ProbeFailed = 1,
     DnsHijack = 2,
+    ProxyAuth = 3,
+}
+
+impl PauseReason {
+    fn from_fatal(reason: FatalReason) -> Self {
+        match reason {
+            FatalReason::Hijack => Self::DnsHijack,
+            FatalReason::Auth => Self::ProxyAuth,
+        }
+    }
 }
 
 pub(crate) enum Change {
@@ -86,12 +95,12 @@ struct Upstream {
     dns: dns::Pool,
     activity: Activity,
     generation: u64,
-    hijack: mpsc::UnboundedSender<(u64, IpAddr)>,
+    fatal: mpsc::UnboundedSender<(u64, FatalReason)>,
 }
 
 impl Upstream {
-    fn report_hijack(&self, ip: IpAddr) {
-        let _ = self.hijack.send((self.generation, ip));
+    fn report_fatal(&self, reason: FatalReason) {
+        let _ = self.fatal.send((self.generation, reason));
     }
 }
 
@@ -108,9 +117,8 @@ struct Gateway {
     timing: Timing,
     health: Option<Health>,
     pending_backfill: Option<(usize, Connection)>,
-    confirm_backfill_tx: Option<oneshot::Sender<()>>,
-    hijack_tx: mpsc::UnboundedSender<(u64, IpAddr)>,
-    hijack_rx: mpsc::UnboundedReceiver<(u64, IpAddr)>,
+    fatal_tx: mpsc::UnboundedSender<(u64, FatalReason)>,
+    fatal_rx: mpsc::UnboundedReceiver<(u64, FatalReason)>,
     probes: JoinSet<ProbeResult>,
     limiter: &'static DialLimiter,
     udp_dns_slots: Arc<Semaphore>,
@@ -155,7 +163,7 @@ async fn run_inner(
 ) -> io::Result<()> {
     let (queue, outgoing) = mpsc::channel(FRAME_QUEUE);
     let (generation, read_generation) = watch::channel(0);
-    let (hijack_tx, hijack_rx) = mpsc::unbounded_channel();
+    let (fatal_tx, fatal_rx) = mpsc::unbounded_channel();
     let addressing =
         Addressing::from_spec(&LinkSpec::vm("vm", LinkSpec::MAC)).map_err(io::Error::other)?;
     if addressing.mtu != link.mtu {
@@ -179,9 +187,8 @@ async fn run_inner(
         timing,
         health: None,
         pending_backfill: None,
-        confirm_backfill_tx: None,
-        hijack_tx,
-        hijack_rx,
+        fatal_tx,
+        fatal_rx,
         probes: JoinSet::new(),
         limiter,
         udp_dns_slots: Arc::new(Semaphore::new(MAX_DNS)),
@@ -249,9 +256,16 @@ impl Gateway {
                     }
                 }
                 terminated = &mut *writer => return terminated.map_err(io::Error::other)?,
-                Some((epoch_gen, _ip)) = self.hijack_rx.recv() => {
-                    if epoch_gen == *self.generation.borrow() {
-                        self.revoke(None, PauseReason::DnsHijack).await;
+                Some((epoch_gen, reason)) = self.fatal_rx.recv() => {
+                    let current_gen = *self.generation.borrow();
+                    if epoch_gen == current_gen {
+                        let mut fatal = Some(reason);
+                        while let Ok((next_gen, next_reason)) = self.fatal_rx.try_recv() {
+                            if next_gen == current_gen {
+                                fatal = FatalReason::merge(fatal, next_reason);
+                            }
+                        }
+                        self.revoke(None, PauseReason::from_fatal(fatal.unwrap())).await;
                         state_changed(self.state);
                     }
                 }
@@ -265,25 +279,27 @@ impl Gateway {
                         results.push(item.map_err(io::Error::other)?);
                     }
                     let current_gen = *self.generation.borrow();
-                    let mut pending_hijack = false;
-                    while let Ok((epoch_gen, _ip)) = self.hijack_rx.try_recv() {
+                    let mut fatal: Option<FatalReason> = None;
+                    while let Ok((epoch_gen, reason)) = self.fatal_rx.try_recv() {
                         if epoch_gen == current_gen {
-                            pending_hijack = true;
+                            fatal = FatalReason::merge(fatal, reason);
                         }
                     }
-                    let saw_probe_hijack = results.iter().any(|res| {
-                        matches!(
-                            res,
-                            ProbeResult::Admission(AdmissionOutcome::FatalHijack)
-                                | ProbeResult::Backfill(BackfillOutcome::FatalHijack)
-                                | ProbeResult::Confirmation {
-                                    outcome: ConfirmOutcome::FatalHijack,
-                                    ..
-                                }
-                        )
-                    });
-                    if pending_hijack || saw_probe_hijack {
-                        self.revoke(None, PauseReason::DnsHijack).await;
+                    for res in &results {
+                        match res {
+                            ProbeResult::Admission(AdmissionOutcome::Fatal(reason))
+                            | ProbeResult::Backfill(BackfillOutcome::Fatal(reason))
+                            | ProbeResult::Confirmation {
+                                outcome: ConfirmOutcome::Fatal(reason),
+                                ..
+                            } => {
+                                fatal = FatalReason::merge(fatal, *reason);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(reason) = fatal {
+                        self.revoke(None, PauseReason::from_fatal(reason)).await;
                         state_changed(self.state);
                         continue;
                     }
@@ -337,7 +353,7 @@ impl Gateway {
                                 revoked = true;
                                 break;
                             }
-                            AdmissionOutcome::FatalHijack => unreachable!("handled above"),
+                            AdmissionOutcome::Fatal(_) => unreachable!("handled above"),
                         }
                     }
                     if revoked {
@@ -353,24 +369,19 @@ impl Gateway {
                                     if health.merge_backfill(index, connection) {
                                         upstream.dns.set_preferred(index);
                                     }
-                                } else {
-                                    if let Some((_, old)) =
-                                        self.pending_backfill.replace((index, connection))
-                                    {
-                                        old.close();
-                                    }
-                                    if let Some(tx) = self.confirm_backfill_tx.take() {
-                                        let _ = tx.send(());
-                                    }
+                                } else if let Some((_, old)) =
+                                    self.pending_backfill.replace((index, connection))
+                                {
+                                    // Stash without interrupting in-flight confirm; merge when it ends.
+                                    old.close();
                                 }
                             }
                             BackfillOutcome::Exhausted => {}
-                            BackfillOutcome::FatalHijack => unreachable!("handled above"),
+                            BackfillOutcome::Fatal(_) => unreachable!("handled above"),
                         }
                     }
 
                     for (mut health, began, fast_fail, cold_deadline, outcome) in confirmations {
-                        self.confirm_backfill_tx = None;
                         let upstream = Arc::clone(self.upstream.as_ref().expect("confirm has an upstream"));
                         let stashed = self.pending_backfill.take();
                         let merge_stashed = |h: &mut Health, s: Option<(usize, Connection)>| -> bool {
@@ -391,32 +402,49 @@ impl Gateway {
                                 upstream.activity.on_confirmation_succeeded(fast_fail, began);
                                 self.health = Some(*health);
                             }
-                            ConfirmOutcome::RetryWithBackfill => {
-                                merge_stashed(&mut health, stashed);
-                                health.clear_recheck_delay();
-                                self.health = Some(*health);
-                            }
                             ConfirmOutcome::Failed => {
                                 if let Some(at) = upstream.activity.last_received_since(began) {
                                     merge_stashed(&mut health, stashed);
                                     health.mark_verified(at);
                                     upstream.activity.on_confirmation_succeeded(fast_fail, began);
                                     self.health = Some(*health);
-                                } else if merge_stashed(&mut health, stashed)
-                                    && Instant::now() < cold_deadline
-                                {
-                                    // Backfill arrived while confirm was running on a single broken
-                                    // path: merge without refreshing last_verified and verify the
-                                    // newly added path within the original cold_deadline.
-                                    health.clear_recheck_delay();
-                                    self.health = Some(*health);
+                                } else if merge_stashed(&mut health, stashed) {
+                                    // Backfill arrived while confirm ran on a single broken path:
+                                    // merge without refreshing last_verified and verify the newly
+                                    // merged path before deciding to revoke.
+                                    if Instant::now() < cold_deadline {
+                                        health.clear_recheck_delay();
+                                        self.health = Some(*health);
+                                    } else if health.has_reusable_warm() {
+                                        let warm_deadline = Instant::now() + health.warm_query_timeout();
+                                        self.probes.spawn(async move {
+                                            let outcome = health
+                                                .verify_warm_backfill(
+                                                    &upstream.activity,
+                                                    warm_deadline,
+                                                    began,
+                                                )
+                                                .await;
+                                            ProbeResult::Confirmation {
+                                                health,
+                                                began,
+                                                fast_fail,
+                                                cold_deadline,
+                                                outcome,
+                                            }
+                                        });
+                                    } else {
+                                        self.revoke(None, PauseReason::ProbeFailed).await;
+                                        state_changed(self.state);
+                                        break;
+                                    }
                                 } else {
                                     self.revoke(None, PauseReason::ProbeFailed).await;
                                     state_changed(self.state);
                                     break;
                                 }
                             }
-                            ConfirmOutcome::FatalHijack => unreachable!("handled above"),
+                            ConfirmOutcome::Fatal(_) => unreachable!("handled above"),
                         }
                     }
                 }
@@ -429,14 +457,6 @@ impl Gateway {
                             && check.due <= began
                         {
                             let limiter = self.limiter;
-                            let backfill_rx = if health.needs_backfill() {
-                                let (tx, rx) = oneshot::channel();
-                                self.confirm_backfill_tx = Some(tx);
-                                Some(rx)
-                            } else {
-                                self.confirm_backfill_tx = None;
-                                None
-                            };
                             self.probes.spawn(async move {
                                 let outcome = health
                                     .confirm(
@@ -445,7 +465,6 @@ impl Gateway {
                                         &upstream.activity,
                                         check,
                                         began,
-                                        backfill_rx,
                                     )
                                     .await;
                                 ProbeResult::Confirmation {
@@ -490,13 +509,12 @@ impl Gateway {
         self.upstream = None;
         self.health = None;
         self.pending_backfill = None;
-        self.confirm_backfill_tx = None;
         let generation = *self.generation.borrow() + 1;
         self.generation.send_replace(generation);
         // Current-thread runtime: between changing the gate and aborting, no data task can run.
         self.core.lock().revoke(generation);
         tokio::join!(self.probes.shutdown(), self.tasks.shutdown());
-        while self.hijack_rx.try_recv().is_ok() {}
+        while self.fatal_rx.try_recv().is_ok() {}
         let delivered = timeout(RESET_FLUSH_TIMEOUT, async {
             loop {
                 let (blocked, _) = self.core.lock().egress();
@@ -522,7 +540,7 @@ impl Gateway {
                 dns: dns::Pool::default(),
                 activity: Activity::new(Arc::clone(&self.notify), self.timing.stall),
                 generation,
-                hijack: self.hijack_tx.clone(),
+                fatal: self.fatal_tx.clone(),
             });
             self.upstream = Some(Arc::clone(&upstream));
             let timing = self.timing;
@@ -630,8 +648,8 @@ impl Gateway {
                         // (already in `LastAck`) return `Ok(0)` immediately.
                         let _ = timeout(Duration::from_secs(1), guest.read(&mut [0u8; 1])).await;
                     }
-                    Err(dns::TcpDnsError::FatalHijack(ip)) => {
-                        upstream.report_hijack(ip);
+                    Err(dns::TcpDnsError::FatalAuth) => {
+                        upstream.report_fatal(FatalReason::Auth);
                         guest.abort();
                     }
                     Err(dns::TcpDnsError::Io) => {
@@ -644,11 +662,18 @@ impl Gateway {
                 dialing.waiting();
                 let result = socks5::connect(&upstream.proxy, dst).await;
                 drop(dialing);
-                let Ok(socket) = result else {
-                    if dial_started.elapsed() < upstream.activity.fast_fail_max_age() {
-                        upstream.activity.record_fast_failure();
+                let socket = match result {
+                    Ok(socket) => socket,
+                    Err(err) => {
+                        if err.is_auth_failure() {
+                            upstream.report_fatal(FatalReason::Auth);
+                            return Some(flow);
+                        }
+                        if dial_started.elapsed() < upstream.activity.fast_fail_max_age() {
+                            upstream.activity.record_fast_failure();
+                        }
+                        return Some(flow);
                     }
-                    return Some(flow);
                 };
                 let mut socket = Stream::new(socket, &upstream.activity);
                 if !link.lock().activate(flow) {
@@ -695,8 +720,8 @@ impl Gateway {
                     output::enqueue(&queue, generation, packet::udp(l2, from, to, &reply));
                 }
                 dns::DnsReply::Drop => {}
-                dns::DnsReply::FatalHijack(ip) => {
-                    upstream.report_hijack(ip);
+                dns::DnsReply::FatalAuth => {
+                    upstream.report_fatal(FatalReason::Auth);
                 }
             }
             None

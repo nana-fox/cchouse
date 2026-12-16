@@ -18,7 +18,8 @@ enum {
 enum {
     CCH_GATEWAY_PAUSE_REASON_NONE = 0,
     CCH_GATEWAY_PAUSE_REASON_PROBE_FAILED = 1,
-    CCH_GATEWAY_PAUSE_REASON_DNS_HIJACK = 2
+    CCH_GATEWAY_PAUSE_REASON_DNS_HIJACK = 2,
+    CCH_GATEWAY_PAUSE_REASON_PROXY_AUTH = 3
 };
 typedef void (*CchGatewayStateCallback)(int state, void *context);
 

@@ -74,10 +74,6 @@ impl SharedStream {
     pub(crate) fn into_inner(self) -> TcpStream {
         Arc::try_unwrap(self.0).expect("candidate future is sole strong owner")
     }
-
-    pub(crate) fn clear_linger(&self) {
-        clear_linger(&self.0);
-    }
 }
 
 impl AsyncRead for SharedStream {
@@ -177,7 +173,9 @@ pub(crate) async fn connect_until(
             .set_linger(Some(Duration::ZERO))
             .map_err(ConnectError::io(Stage::ProxyTcp))?;
         if let Err(error) = handshake::negotiate(&mut stream, proxy.auth.as_ref()).await {
-            clear_linger(&stream);
+            if !error.is_auth_failure() {
+                clear_linger(&stream);
+            }
             return Err(error);
         }
         if let Err(error) = handshake::connect(&mut stream, destination).await {

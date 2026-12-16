@@ -78,6 +78,45 @@ final class GatewayArmingTests: XCTestCase {
         XCTAssertEqual(stale.callback(.pausedDisconnected, epoch: 11, pauseReason: .dnsHijack), .ignore)
         XCTAssertEqual(stale.armed(12), .ignore)
         XCTAssertEqual(stale.callback(.pausedDisconnected, epoch: 12, pauseReason: .probeFailed), .failed)
+
+        var authAfter = GatewayArming()
+        XCTAssertEqual(authAfter.armed(15), .ignore)
+        XCTAssertEqual(authAfter.callback(.pausedDisconnected, epoch: 15, pauseReason: .proxyAuth), .failedProxyAuth)
+        XCTAssertNil(authAfter.armedEpoch)
+
+        var authEarly = GatewayArming()
+        XCTAssertEqual(authEarly.callback(.pausedDisconnected, epoch: 19, pauseReason: .proxyAuth), .ignore)
+        XCTAssertEqual(authEarly.armed(19), .failedProxyAuth)
+        XCTAssertNil(authEarly.armedEpoch)
+    }
+
+    @MainActor
+    func testAccountRuntimeHoldsForUserOnGatewayProxyAuthWithoutAutoReconnect() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cch-gw-auth-\(UUID().uuidString)", isDirectory: true)
+        try DataLayout.prepare(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
+        for d in [store.paths.baseDir, store.paths.accountsDir, store.paths.runDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        let config = AccountConfig(id: AccountID("gw-auth")!, displayName: "Auth test",
+                                   macAddress: "02:00:00:00:00:01", cpus: 2, memoryMiB: 2048,
+                                   network: .fixedNode, proxy: nil, createdAt: Date(), machineIdB64: "AAAA")
+        let gate = NetGate()
+        let runtime = AccountRuntime(config: config, store: store, netGate: gate)
+        defer { runtime.teardown(error: nil) }
+        let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+
+        runtime.gatewayDidArm(6, generation: gate.current)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 6, pauseReason: .proxyAuth, instance: instance)
+
+        XCTAssertTrue(runtime.holdForUser, "gateway proxy auth rejection must hold for user instead of retrying")
+        XCTAssertFalse(runtime.reconnecting)
+        XCTAssertFalse(runtime.netConnected)
+        XCTAssertEqual(runtime.retryCount, 0)
+        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayProxyAuthFailure)
+        XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
     }
 
     @MainActor
@@ -238,6 +277,67 @@ final class GatewayEpochFFITests: XCTestCase {
         q.sync { XCTAssertFalse(events.contains { $0.0 == .connected }) }
 
         // Explicit pause clears the last pause reason.
+        XCTAssertNil(gw.pause())
+        XCTAssertEqual(gw.lastPauseReason, .none)
+    }
+
+    func testProxyAuthRejectionReportsProxyAuthPauseReasonOverRealFFI() throws {
+        // Minimal loopback SOCKS5 server rejecting auth method (0xFF).
+        let serverFD = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        defer { close(serverFD) }
+        var yes: Int32 = 1
+        setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        XCTAssertEqual(withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(serverFD, $0, len) }
+        }, 0)
+        XCTAssertEqual(Darwin.listen(serverFD, 16), 0)
+        XCTAssertEqual(withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(serverFD, $0, &len) }
+        }, 0)
+        let port = UInt16(bigEndian: addr.sin_port)
+
+        let acceptQueue = DispatchQueue(label: "auth-reject-socks", attributes: .concurrent)
+        acceptQueue.async {
+            while true {
+                let client = Darwin.accept(serverFD, nil, nil)
+                if client < 0 { break }
+                acceptQueue.async {
+                    defer { close(client) }
+                    var buf = [UInt8](repeating: 0, count: 3)
+                    let n = buf.withUnsafeMutableBytes { Darwin.recv(client, $0.baseAddress!, 3, 0) }
+                    guard n == 3 else { return }
+                    let reply: [UInt8] = [5, 0xFF]
+                    _ = reply.withUnsafeBytes { Darwin.send(client, $0.baseAddress!, 2, 0) }
+                }
+            }
+        }
+
+        let q = DispatchQueue(label: "epoch-auth")
+        var events: [(Gateway.State, UInt64, Gateway.PauseReason)] = []
+        let gw = try Gateway(callbackQueue: q) { s, e, r in events.append((s, e, r)) }
+        defer { gw.stop() }
+
+        let epoch = try gw.setProxy(ipv4: "127.0.0.1", port: port, user: nil, pass: nil)
+        let deadline = Date().addingTimeInterval(10)
+        var sawAuth = false
+        while Date() < deadline, !sawAuth {
+            q.sync {
+                sawAuth = events.contains {
+                    $0.0 == .pausedDisconnected && $0.1 == epoch && $0.2 == .proxyAuth
+                }
+            }
+            if !sawAuth { usleep(25_000) }
+        }
+        XCTAssertTrue(sawAuth, "expected .proxyAuth for arming epoch \(epoch): \(q.sync { events })")
+        XCTAssertEqual(gw.lastPauseReason, .proxyAuth)
+        q.sync { XCTAssertFalse(events.contains { $0.0 == .connected }) }
+
         XCTAssertNil(gw.pause())
         XCTAssertEqual(gw.lastPauseReason, .none)
     }

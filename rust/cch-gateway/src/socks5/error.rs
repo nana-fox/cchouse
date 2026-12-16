@@ -111,6 +111,10 @@ impl ConnectError {
     pub(crate) fn io(stage: Stage) -> impl FnOnce(io::Error) -> Self {
         move |source| Self::ProxyIo { stage, source }
     }
+
+    pub(crate) fn is_auth_failure(&self) -> bool {
+        matches!(self, Self::AuthRejected | Self::NoAcceptableMethod)
+    }
 }
 
 #[cfg(test)]

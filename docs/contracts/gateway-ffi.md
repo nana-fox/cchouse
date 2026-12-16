@@ -40,7 +40,8 @@ enum {
 enum {
     CCH_GATEWAY_PAUSE_REASON_NONE = 0,
     CCH_GATEWAY_PAUSE_REASON_PROBE_FAILED = 1,
-    CCH_GATEWAY_PAUSE_REASON_DNS_HIJACK = 2
+    CCH_GATEWAY_PAUSE_REASON_DNS_HIJACK = 2,
+    CCH_GATEWAY_PAUSE_REASON_PROXY_AUTH = 3
 };
 
 typedef void (*CchGatewayStateCallback)(int state, void *context);
@@ -65,7 +66,7 @@ int cch_gateway_set_proxy(CchGateway *gateway, const char *ipv4, uint16_t port,
 int cch_gateway_pause(CchGateway *gateway);
 
 /* 只读查询最近一次自动暂停原因（CCH_GATEWAY_PAUSE_REASON_*）；遵循句柄串行契约。
- * 启动、显式 pause、set_proxy 或进入 CONNECTED 后归零（NONE）；DNS 劫持撤流置为 DNS_HIJACK。 */
+ * 启动、显式 pause、set_proxy 或进入 CONNECTED 后归零（NONE）；DNS 劫持撤流置为 DNS_HIJACK，代理认证拒绝置为 PROXY_AUTH。 */
 int cch_gateway_last_pause_reason(const CchGateway *gateway);
 
 /* 撤流、join 后台线程并释放句柄（即使返回错误也会消费句柄）。 */

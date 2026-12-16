@@ -20,6 +20,7 @@ public final class Gateway: @unchecked Sendable {
         case none = 0
         case probeFailed = 1
         case dnsHijack = 2
+        case proxyAuth = 3
     }
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
