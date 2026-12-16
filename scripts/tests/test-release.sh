@@ -277,8 +277,8 @@ with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust", "docs/releases"):
         (root / directory).mkdir(parents=True)
-    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "dmg-package.sh",
-                  "release-network.py", "sparkle-tools.sh", "sparkle-appcast.py"):
+    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "run-shell-tests.py",
+                  "dmg-package.sh", "release-network.py", "sparkle-tools.sh", "sparkle-appcast.py"):
         shutil.copy2(source / "scripts" / name_, root / "scripts")
     # Obtain the real pinned Sparkle 2.10.1 archive once for all test cases in this run.
     archive_path = "app/.cache/sparkle/2.10.1/Sparkle-2.10.1.tar.xz"
@@ -476,13 +476,15 @@ fi
     shell_tests = [str(p.relative_to(source)) for folder in ("guest-image/tests", "scripts/tests")
                    for p in (source / folder).glob("test-*.sh")]
     for test in shell_tests:
-        script(test, '[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
+        script(test, '[ "$(umask)" = 0077 ]\n[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
     with (root / "scripts/tests/test-run-shell-tests.sh").open("a") as stub:
         stub.write("python3 -I -c 'import sys; assert sys.dont_write_bytecode'\n")
+        stub.write('if [ "${CASE:-}" = light-shell-test-fails ]; then echo "shell test failed" >&2; exit 7; fi\n')
     script("scripts/privacy-audit.sh", '''
 if [ "${1:-}" = --text ]; then
   exec python3 -I "$TEST_PRIVACY_AUDIT" "$@"
 fi
+echo "ran-privacy-audit"
 ''')
     script("app/scripts/build-app.sh", r'''
 echo reached-app-build
@@ -740,6 +742,7 @@ STUB_PY
             env.pop("SPARKLE_ED_KEY_FILE", None)
         env.pop("CCH_ALLOW_ADHOC", None)
         env.pop("CCH_RELEASE_VERSION", None)
+        env.pop("CCH_HOSTILE", None)
         env.update(overrides)
         flags = ["--publish"] if publish else (["--dry-run"] if case in ("explicit", "light-dry-run", "dry-run-with-sparkle", "dry-run-with-sparkle-ok") else [])
         if publish and m1_evidence:
@@ -854,6 +857,10 @@ STUB_PY
         for step in ("checked-rust clippy", "checked-rust test", "reached-tests app", "reached-tests cli",
                      *(f"ran {test}" for test in shell_tests)):
             assert lines.count(step) == 1 and lines.index(step) < start, (step, lines)
+        cli_idx = lines.index("reached-tests cli")
+        last_shell_idx = max(lines.index(f"ran {test}") for test in shell_tests)
+        stage_audits = [i for i, line in enumerate(lines) if line == "ran-privacy-audit" and cli_idx < i < start]
+        assert len(stage_audits) == 1 and last_shell_idx < stage_audits[0] < start, (stage_audits, last_shell_idx, start, lines)
         for package in ("app", "cli"):
             assert lines.count(f"cleaned-swift-products {package}") == int(mode == "clean"), result
         record = json.loads((output / "release-acceptance.json").read_bytes())
@@ -998,6 +1005,40 @@ STUB_PY
     failed, _, events, _ = run("light-rust-test-fails", publish=True)
     assert failed.returncode != 0 and "host test failed" in failed.stderr, failed
     assert "reached-app-build" not in failed.stdout and not git_mutations(events)
+    failed_shell, _, events, _ = run("light-shell-test-fails", publish=True)
+    assert failed_shell.returncode != 0, failed_shell
+    assert "FAILED: scripts/tests/test-run-shell-tests.sh (exit 7," in failed_shell.stderr, failed_shell
+    assert "shell test failed" in failed_shell.stdout, failed_shell
+    assert "reached-app-build" not in failed_shell.stdout and not git_mutations(events), (failed_shell, events)
+    shell_fail_lines = failed_shell.stdout.splitlines()
+    assert "ran-privacy-audit" not in shell_fail_lines[shell_fail_lines.index("reached-tests cli") + 1:], shell_fail_lines
+    for missing_dir in ("guest-image/tests", "scripts/tests"):
+        stage_root = root / f"empty-{missing_dir.replace('/', '-')}"
+        for sub in ("scripts/tests", "guest-image/tests", "app", "cli"):
+            (stage_root / sub).mkdir(parents=True)
+        for name_ in ("release-test-stage.sh", "run-shell-tests.py", "with-case-sensitive-apfs.sh", "privacy-audit.sh"):
+            shutil.copy2(root / "scripts" / name_, stage_root / "scripts")
+        other_dir = "scripts/tests" if missing_dir == "guest-image/tests" else "guest-image/tests"
+        stub_file = stage_root / other_dir / "test-only.sh"
+        stub_file.write_text("#!/usr/bin/env bash\necho ok\n")
+        stub_file.chmod(0o755)
+        stage_lib = stage_root / "lib"
+        stage_lib.mkdir()
+        stage_helper = stage_lib / "cch-nethelper"
+        stage_helper.write_text("#!/usr/bin/env bash\nexit 0\n")
+        stage_helper.chmod(0o755)
+        stage_home = Path(tempfile.mkdtemp(prefix="cch-release-build.", dir="/tmp")) / "test-home"
+        stage_home.mkdir(mode=0o700)
+        try:
+            stage_env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE="empty-shell-dir",
+                             CCH_GATEWAY_LIB_DIR=str(stage_lib), CCHOUSE_HOME=str(stage_home))
+            stage_env.pop("CCH_HOSTILE", None)
+            stage_res = subprocess.run(["bash", stage_root / "scripts/release-test-stage.sh", "--incremental"],
+                                       stdin=subprocess.DEVNULL, env=stage_env, text=True, capture_output=True, timeout=15)
+        finally:
+            shutil.rmtree(stage_home.parent, ignore_errors=True)
+        assert stage_res.returncode != 0 and f"no shell tests found in {missing_dir}" in stage_res.stderr, (missing_dir, stage_res)
+        assert "ran-privacy-audit" not in stage_res.stdout, stage_res
 
     evidence_refusals = {
         "blocked-result": "M1 L2 must be PASS",
