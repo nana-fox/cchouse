@@ -704,7 +704,7 @@ final class AccountDesktopApps {
         await catalog.refreshBeforeOpen(forDiskID: runtime?.config.desktopDiskID)
         guard binding?.vm == vm else { throw DesktopGuest.Code.staleGeneration }
         _ = try await status(nil)
-        try await focusApp()
+        try await focusApp(requireNetworkTicket: true)
     }
 
     /// The latest guest-confirmed focus target (`applyFocus` and `receive(.focus)`).
@@ -721,6 +721,12 @@ final class AccountDesktopApps {
 
     func focusApp(timeout: TimeInterval = 10,
                   while current: @escaping @Sendable () -> Bool = { true }) async throws {
+        try await focusApp(timeout: timeout, requireNetworkTicket: false, while: current)
+    }
+
+    private func focusApp(timeout: TimeInterval = 10,
+                          requireNetworkTicket: Bool,
+                          while current: @escaping @Sendable () -> Bool = { true }) async throws {
         await updateTask?.value
         guard current(), let entry = state?.entry, entry.hasWindow else { throw DesktopGuest.Code.noWindow }
         guard let instance = entry.instance, admission == .available,
@@ -729,7 +735,7 @@ final class AccountDesktopApps {
         guard record.pending == nil, !record.neverAdmitted, let installed = record.apps.first,
               installed.version == entry.version, installed.digest == entry.manifest
         else { throw DesktopAppError.corruptState }
-        let ticket = launchTicket()
+        let ticket = requireNetworkTicket ? launchTicket() : gate.ticket()
         try await applyFocus(.app(instance: instance, policy: acknowledgedPolicy),
                              timeout: timeout, while: { current() && ticket() })
     }

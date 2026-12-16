@@ -756,6 +756,65 @@ final class GuestDisplayHostTests: XCTestCase {
         XCTAssertFalse(traffic.contains("desktop_activate"), "timeout must not trigger a second attempt: \(traffic)")
     }
 
+    func testLegacyOnOAuthIgnoredWhileFocusSwitchRequestInFlight() async throws {
+        let f = try DesktopFixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), rt = f.runtime
+        let instance = DesktopGuest.newID()
+        try await handshakeWithAppWindow(f, instance: instance)
+
+        model.setTab(.application)
+        let initReq = try await f.guest.request("desktop_activate")
+        try await f.guest.reply(
+            initReq,
+            focusReplyPayload(focusID: try XCTUnwrap(initReq["focus_id"]?.string), target: "app", instance: instance)
+        )
+        try await eventually { rt.desktopAppProjection.focus == .app(instance: instance) }
+
+        // Part A: user switches to .browser; while desktopFocusRequest is in flight, legacy onOAuth(.appActivated)
+        // must neither cancel the in-flight request nor yank the tab back to .application.
+        model.setTab(.browser)
+        let browserReq = try await f.guest.request("desktop_activate")
+        XCTAssertEqual(browserReq["target"]?.string, "browser")
+
+        rt.desktopApps.onOAuth?(.appActivated)
+        XCTAssertEqual(model.tab, .browser, "legacy onOAuth must not yank tab while focus request is in flight")
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id), "ignored legacy onOAuth must not pause clipboard")
+
+        // The original in-flight request must remain uncancelled and complete normally.
+        try await f.guest.reply(
+            browserReq,
+            focusReplyPayload(focusID: try XCTUnwrap(browserReq["focus_id"]?.string), target: "browser")
+        )
+        try await eventually { rt.desktopAppProjection.focus == .browser }
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertFalse(model.desktopCoordinator.hasBrowserFocusSwitchFailure(for: rt))
+
+        // Part B: reverse direction — user switches to .application; legacy onOAuth(.browserOpened)
+        // arriving mid-flight must neither cancel the request nor yank the tab back to .browser.
+        model.setTab(.application)
+        let appReq = try await f.guest.request("desktop_activate")
+        XCTAssertEqual(appReq["target"]?.string, "app")
+
+        rt.desktopApps.onOAuth?(.browserOpened)
+        XCTAssertEqual(model.tab, .application, "legacy onOAuth must not yank tab back to browser mid-flight")
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
+
+        try await f.guest.reply(
+            appReq,
+            focusReplyPayload(focusID: try XCTUnwrap(appReq["focus_id"]?.string), target: "app", instance: instance)
+        )
+        try await eventually { rt.desktopAppProjection.focus == .app(instance: instance) }
+        XCTAssertEqual(model.tab, .application)
+
+        // Part C: once idle (no focus request in flight), legacy onOAuth fallback still switches tabs.
+        // Wait for the completed focusDesktopWorkspace task's defer block to clear desktopFocusRequest.
+        try await Task.sleep(for: .milliseconds(30))
+        rt.desktopApps.onOAuth?(.browserOpened)
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertTrue(model.clipboardPaused.contains(rt.id))
+    }
+
     func testRootViewRemovesTabSwitchWithAnimation() throws {
         let kit = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

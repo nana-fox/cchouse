@@ -443,6 +443,161 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertEqual(runtime.desktopAppProjection.focus, .app(instance: instance))
     }
 
+    func testFocusAppDecoupledFromNetworkTicketWhilePreservingGates() async throws {
+        let fixture = try Fixture(installed: true, share: true, fixed: true)
+        defer { fixture.close() }
+        let runtime = fixture.runtime
+        let vm = try XCTUnwrap(runtime.readyVM)
+        let gate = runtime.hostRevocation.netGate
+        let generation = gate.current
+        runtime.gatewayDidArm(4, generation: generation)
+        runtime.gatewayStateChanged(.connected, epoch: 4, instance: vm)
+        XCTAssertTrue(runtime.desktopNetworkReady)
+        XCTAssertTrue(runtime.desktopNetworkTicket()())
+
+        fixture.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+        let instance = DesktopGuest.newID()
+        let hello = try await fixture.guest.request("desktop_hello")
+        try await fixture.guest.reply(hello, ["events": ["desktop_state"]])
+        let initial = try await fixture.guest.request("desktop_status")
+        try await fixture.guest.reply(initial, fixture.guest.snapshot(installed: true, window: instance))
+        let allowed = try await fixture.guest.request("desktop_policy")
+        XCTAssertEqual(allowed["allow_launch"]?.bool, true)
+        try await eventually { runtime.desktopAppProjection.admission == .available }
+
+        // Transient forwarding revocation makes desktopNetworkTicket() return false while the app
+        // window already exists and admission stays available: focusApp() must still succeed.
+        gate.revokeForwarding(ifCurrent: generation)
+        XCTAssertFalse(runtime.desktopNetworkTicket()())
+        let focus = Task { try await runtime.desktopApps.focusApp() }
+        let activation = try await fixture.guest.request("desktop_activate")
+        XCTAssertEqual(activation["target"]?.string, "app")
+        XCTAssertEqual(activation["instance_id"]?.string, instance)
+        XCTAssertEqual(activation["policy_generation"], allowed["policy_generation"])
+        try await fixture.guest.reply(activation, [
+            "focus_id": try XCTUnwrap(activation["focus_id"]?.string),
+            "focus": ["target": "app", "app_id": DesktopGuest.appID, "instance_id": instance],
+        ])
+        try await focus.value
+        XCTAssertEqual(runtime.desktopAppProjection.focus, .app(instance: instance))
+
+        // Re-arm network gate before lifecycle/policy checks so post-backup policy sync succeeds.
+        let nextGen = gate.advance()
+        runtime.gatewayDidArm(5, generation: nextGen)
+        runtime.gatewayStateChanged(.connected, epoch: 5, instance: vm)
+        XCTAssertTrue(runtime.desktopNetworkTicket()())
+
+        // Backup lease (operation + quiesce) must still refuse focusApp().
+        let backupPermit = try XCTUnwrap(runtime.beginOperation(.exportBackup))
+        let freezeTask = Task { try await runtime.desktopApps.freezeForBackup(backupPermit) }
+        let quiesce = try await fixture.guest.request("desktop_quiesce")
+        let lease = try XCTUnwrap(quiesce["lease_id"]?.string)
+        try await fixture.guest.reply(quiesce, [
+            "quiescence": ["lease_id": lease, "purpose": "backup", "state": "clear"],
+        ])
+        try await freezeTask.value
+        do {
+            try await runtime.desktopApps.focusApp()
+            XCTFail("focusApp must reject while backup lease is active")
+        } catch {
+            XCTAssertEqual(error as? DesktopGuest.Code, .notAllowed)
+        }
+        let releaseTask = Task { try await runtime.desktopApps.releaseBackup(backupPermit) }
+        let releaseReq = try await fixture.guest.request("desktop_release")
+        try await fixture.guest.reply(releaseReq, ["lease_id": lease])
+        try await releaseTask.value
+        runtime.finishOperation(backupPermit)
+        let afterBackupPolicy = try await fixture.guest.request("desktop_policy")
+        try await eventually { runtime.desktopAppProjection.admission == .available }
+
+        // Dropping the window (hasWindow == false) must still refuse focusApp() with .noWindow.
+        try await fixture.guest.state(afterBackupPolicy, window: nil, installed: true)
+        try await eventually { runtime.desktopAppProjection.installed?.hasWindow == false }
+        do {
+            try await runtime.desktopApps.focusApp()
+            XCTFail("focusApp must reject when hasWindow == false")
+        } catch {
+            XCTAssertEqual(error as? DesktopGuest.Code, .noWindow)
+        }
+
+        // Restore window, then revoke the installed version: focusApp() must reject with .notAllowed.
+        try await fixture.guest.state(afterBackupPolicy, window: instance, installed: true)
+        try await eventually { runtime.desktopAppProjection.installed?.hasWindow == true }
+        let revokedLedger: [String: Any] = [
+            "version": 1,
+            "serial": 2,
+            "payload_sha256": String(repeating: "a", count: 64),
+            "issued_at": "2026-01-01T00:00:00Z",
+            "revoked": [["id": DesktopGuest.appID, "version": "1.0"]],
+        ]
+        try FileOps.writeAtomically(
+            JSONSerialization.data(withJSONObject: revokedLedger),
+            to: runtime.paths.appIndexStateFile,
+            mode: 0o600
+        )
+        runtime.store.desktopCatalog.reload()
+        runtime.desktopApps.catalogChanged()
+        _ = try await fixture.guest.request("desktop_policy")
+        try await eventually { runtime.desktopAppProjection.admission == .revoked }
+        do {
+            try await runtime.desktopApps.focusApp()
+            XCTFail("focusApp must reject a revoked version")
+        } catch {
+            XCTAssertEqual(error as? DesktopGuest.Code, .notAllowed)
+        }
+    }
+
+    private final class OfflineURLProtocol: URLProtocol, @unchecked Sendable {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        }
+    }
+
+    func testActivateAppStillRequiresNetworkTicket() async throws {
+        let fixture = try Fixture(installed: true, share: true, fixed: true)
+        defer { fixture.close() }
+        let runtime = fixture.runtime
+        let vm = try XCTUnwrap(runtime.readyVM)
+        let gate = runtime.hostRevocation.netGate
+        let generation = gate.current
+        runtime.gatewayDidArm(4, generation: generation)
+        runtime.gatewayStateChanged(.connected, epoch: 4, instance: vm)
+
+        let catalog = runtime.store.desktopCatalog
+        catalog.artifacts = DesktopArtifactStore(
+            paths: runtime.paths,
+            https: PluginHTTPS(testProtocol: OfflineURLProtocol.self)
+        )
+        catalog.reload()
+
+        fixture.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+        let instance = DesktopGuest.newID()
+        try await fixture.guest.handshake(installed: true, window: instance)
+        _ = try await fixture.guest.request("desktop_policy")
+        try await eventually { runtime.desktopAppProjection.admission == .available }
+
+        let activateTask = Task { try await runtime.desktopApps.activateApp() }
+        let statusReq = try await fixture.guest.request("desktop_status")
+        // Answer any policy sync triggered by refreshBeforeOpen before revoking forwarding so
+        // activateApp reaches focusApp(requireNetworkTicket: true) with admission == .available.
+        _ = try await fixture.guest.drain()
+        gate.revokeForwarding(ifCurrent: generation)
+        XCTAssertFalse(runtime.desktopNetworkTicket()())
+        try await fixture.guest.reply(statusReq, fixture.guest.snapshot(installed: true, window: instance))
+
+        do {
+            try await activateTask.value
+            XCTFail("activateApp must still require launchTicket/network ticket")
+        } catch {
+            XCTAssertEqual(error as? DesktopGuest.Code, .stopUnverified)
+        }
+        let extra = try await fixture.guest.drain()
+        XCTAssertFalse(extra.contains("desktop_activate"), "activateApp must not transmit desktop_activate when network ticket is revoked: \(extra)")
+    }
+
     func testGlobalRemovalResumesOnlyBusyAccountAfterRestart() async throws {
         _ = NSApplication.shared
         let a = try Fixture(installed: true)
