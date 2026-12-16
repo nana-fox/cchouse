@@ -33,6 +33,7 @@ final class AccountStore {
         case deleteCleanup(AccountID, String)
         case mediaBackupPermissionDenied(AccountID, committed: Bool)
         case transactionPending(AccountID), staleConfig(AccountID), quitting
+        case mediaInUse(AccountID)
         case idMismatch(dir: AccountID, config: AccountID)
         case emptyDisplayName, displayNameTooLong(Int), duplicateDisplayName(String)
         var description: String {
@@ -58,6 +59,7 @@ final class AccountStore {
             case .transactionPending(let id): return "环境 \(id) 有未完成的操作，暂无法执行"
             case .staleConfig(let id): return "环境 \(id) 配置已更新，请按当前配置重试"
             case .quitting: return "cchouse 正在退出"
+            case .mediaInUse(let id): return "环境 \(id) 未能停止，磁盘未更改，请重启 cchouse"
             case .deleteCleanup(let id, let reason):
                 return "环境 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
             case .mediaBackupPermissionDenied(let id, let committed):
@@ -507,6 +509,9 @@ final class AccountStore {
             owners.removeAll()
         }
     }
+
+    /// False once quit has revoked every write permit (`closeAccountWrites`).
+    var accountWritesOpen: Bool { accountLock.withLock { writesOpen } }
 
     private func requireWritesOpen() throws {
         if !writesOpen { throw StoreError.quitting }
@@ -1555,6 +1560,8 @@ final class AccountStore {
     func recoverAccount(_ id: AccountID, owner: AccountTxn.Permit) throws -> AccountConfig? {
         try accountLock.withLock {
             try requireOwner(id, owner)
+            // A VM whose stop was never confirmed may still write this disk; never swap it back.
+            guard !MediaOccupancy.shared.occupies(paths.accountDir(id)) else { throw StoreError.mediaInUse(id) }
             try ensureLayout()
             guard transactionPending(id) else { return nil }
             let record = try journal(id)

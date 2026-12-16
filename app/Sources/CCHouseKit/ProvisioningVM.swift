@@ -5,6 +5,9 @@ import Virtualization
 enum ProvisioningError: LocalizedError {
     case unsafeConfiguration, invalidImage, invalidArchive, invalidStaging, invalidComponents
     case commandFailed(String, Int32), timedOut
+    /// Virtualization.framework never confirmed a terminal state: the writable media may still be
+    /// open, so callers must not recover, swap or delete it (see `MediaOccupancy`).
+    case stopUnconfirmed
 
     var errorDescription: String? {
         switch self {
@@ -15,21 +18,29 @@ enum ProvisioningError: LocalizedError {
         case .invalidComponents: return "安装组件缺失或校验失败"
         case .commandFailed(let name, let status): return "\(name) 退出（状态 \(status)）"
         case .timedOut: return "离线装盘超时"
+        case .stopUnconfirmed: return "装盘虚拟机未能确认停止，磁盘仍被占用，请重启 cchouse"
         }
     }
 }
 
 /// Each invocation owns its VM, delegate and console pipe until the machine is stopped and the pipe is drained.
+/// A VM whose stop is never confirmed is handed, with this delegate, to `MediaOccupancy` instead.
 @MainActor
 final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
     private var stopped: Result<Void, Error>?
 
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        MainActor.assumeIsolated { stopped = .success(()) }
+        MainActor.assumeIsolated {
+            stopped = .success(())
+            MediaOccupancy.shared.refresh()
+        }
     }
 
     nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        MainActor.assumeIsolated { stopped = .failure(error) }
+        MainActor.assumeIsolated {
+            stopped = .failure(error)
+            MediaOccupancy.shared.refresh()
+        }
     }
 
     nonisolated static func assertOfflineIsolation(_ config: VZVirtualMachineConfiguration) throws {
@@ -90,18 +101,19 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
         return config
     }
 
-    func run(disk: URL, seed: URL, repository: URL, bootFiles: LinuxBootFiles,
+    func run(disk: URL, seed: URL, repository: URL, bootFiles: LinuxBootFiles, media: [URL],
              onStep: @escaping @Sendable (String) -> Void) async throws -> ProvisioningResult {
         try Task.checkCancellation()
         let pipe = Pipe()
         let cfg = try Self.configuration(disk: disk, seed: seed, repository: repository,
                                          bootFiles: bootFiles, output: pipe.fileHandleForWriting)
         try Self.assertOfflineIsolation(cfg)
-        return try await runOffline(cfg, pipe: pipe, onStep: onStep)
+        return try await runOffline(cfg, pipe: pipe, media: media, permit: nil, onStep: onStep)
     }
 
     /// Caller validates the device set (seed + repository or single account disk).
-    func runOffline(_ cfg: VZVirtualMachineConfiguration, pipe: Pipe,
+    /// `media` lists every writable path this VM may hold; `permit` is the owning account operation.
+    func runOffline(_ cfg: VZVirtualMachineConfiguration, pipe: Pipe, media: [URL], permit: AccountTxn.Permit?,
                     onStep: @escaping @Sendable (String) -> Void) async throws -> ProvisioningResult {
         try Task.checkCancellation()
         try cfg.validate()
@@ -133,12 +145,19 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
             canStop: { vm.canStop },
             stop: { try await vm.stop() }
         )
+        if !reachedTerminal {
+            // Keep the instance and its delegate alive past this frame: releasing them would not
+            // release the disk, only the last proof that it is still in use.
+            MediaOccupancy.shared.hold(instance: ObjectIdentifier(vm), media: media, permit: permit,
+                                       retaining: [vm, self],
+                                       isTerminal: { vm.state == .stopped || vm.state == .error })
+        }
         try? pipe.fileHandleForWriting.close()
         drain.begin()
         let events = await serial.result
         // Report unstopped storage before Task cancellation so callers never treat a still-mounted
         // disk as cleanly released.
-        guard reachedTerminal else { throw ProvisioningError.timedOut }
+        guard reachedTerminal else { throw ProvisioningError.stopUnconfirmed }
         try Task.checkCancellation()
         try outcome.get()
         let cleanShutdown = if case .success? = stopped { true } else { false }
