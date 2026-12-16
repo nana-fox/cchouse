@@ -98,8 +98,7 @@ extension AccountStore {
     func recoverAccount(_ id: AccountID, owner: AccountTxn.Permit) throws -> AccountConfig? {
         try withAccountLock {
             try requireOwner(id, owner)
-            // A VM whose stop was never confirmed may still write this disk; never swap it back.
-            guard !MediaOccupancy.shared.occupies(paths.accountDir(id)) else { throw StoreError.mediaInUse(id) }
+            try requireMediaAvailable(id)
             try ensureLayout()
             guard transactionPending(id) else { return nil }
             let record = try journal(id)
@@ -157,6 +156,7 @@ extension AccountStore {
         let id = record.account
         let target = try snapshot(record.target, id: id)
         let stage = transactionDirectory(id).appendingPathComponent("new-account")
+        guard !MediaOccupancy.shared.occupies(stage) else { throw StoreError.mediaInUse(id) }
         let aliases = try accountAliases()
         guard aliases[id] == nil else { throw StoreError.transactionPending(id) }
         let result: AccountConfig?
@@ -190,6 +190,7 @@ extension AccountStore {
 
     func settleReset(_ record: AccountTxn.Journal,
                      checkpoint: (ResetCheckpoint) throws -> Void = { _ in }) throws -> AccountConfig {
+        try requireMediaAvailable(record.account)
         if record.phase == .cleanup { return try settleMediaCleanup(record) }
         let id = record.account
         let original = try snapshot(record.before, id: id)
@@ -275,6 +276,8 @@ extension AccountStore {
         let id = record.account
         let before = try snapshot(record.before, id: id)
         let stage = deletionDirectory(record.id).appendingPathComponent("removed-account", isDirectory: true)
+        // The live ID may already belong to a new account. Only the detached media is removed here.
+        guard !MediaOccupancy.shared.occupies(stage) else { throw StoreError.mediaInUse(id) }
         if record.phase != .cleanup, try isDefinitelyAbsent(stage) {
             guard try readConfig(id) == before else { throw StoreError.staleConfig(id) }
             try retireTxn(record)
@@ -325,6 +328,7 @@ extension AccountStore {
     }
 
     private func settleUpgrade(_ record: AccountTxn.Journal) throws -> AccountConfig {
+        try requireMediaAvailable(record.account)
         let id = record.account, config = try readConfig(id)
         let before = try snapshot(record.before, id: id), target = try snapshot(record.target, id: id)
         var expected = try nextGeneration(before)

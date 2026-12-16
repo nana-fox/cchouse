@@ -4,6 +4,11 @@ import Foundation
 import Virtualization
 
 extension AccountStore {
+    /// Caller holds accountLock. A VM whose stop was never confirmed may still write this disk.
+    func requireMediaAvailable(_ id: AccountID) throws {
+        guard !MediaOccupancy.shared.occupies(paths.accountDir(id)) else { throw StoreError.mediaInUse(id) }
+    }
+
     // MARK: - Durable v1 journals
 
     var transactionsDir: URL { paths.accountsDir.appendingPathComponent(".txn", isDirectory: true) }
@@ -51,6 +56,7 @@ extension AccountStore {
         try requireOwner(id, owner, kind: kind)
         guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
         guard !transactionPending(id) else { throw StoreError.transactionPending(id) }
+        if kind == .reset || kind == .desktopApps { try requireMediaAvailable(id) }
         let nonce = owner?.id ?? UUID()
         let credential = kind == .bind || (target?.network == .fixedNode && target?.proxy?.isPendingBinding != true && kind == .create) ? nonce : credential
         let record = AccountTxn.Journal(account: id, id: nonce, kind: kind, before: try before?.encoded(),
@@ -190,6 +196,7 @@ extension AccountStore {
             let fm = FileManager.default
             let destination = paths.accountDir(id)
             guard !takenAccountIDs.contains(id.rawValue) else { throw StoreError.exists(id) }
+            try requireMediaAvailable(id)
             if try secrets.load(id) != nil {
                 guard let identity = try secrets.credentialID(id, assigningIfMissing: false),
                       try deletionRecords().contains(where: { $0.account == id && $0.artifacts.credential == identity && isCommittedDeletion($0) }) else {
@@ -570,6 +577,7 @@ extension AccountStore {
         try withAccountLock {
             try requireOwner(id, owner, kind: .delete)
             try ensureLayout()
+            try requireMediaAvailable(id)
             let current = try load(id)
             let pluginInstance: UUID?
             switch AccountPluginSettings.read(id, in: paths) {
@@ -704,6 +712,7 @@ extension AccountStore {
         try withAccountLock {
             try ensureLayout()
             let before = try upgradeConfig(permit)
+            try requireMediaAvailable(permit.account)
             var after = try nextGeneration(before)
             after.effectiveBaseDiskID = target
             guard before.needsSystemUpgrade(to: target),
