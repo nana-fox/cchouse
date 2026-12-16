@@ -74,6 +74,15 @@
   {
     "dot" : "neutral",
     "halo" : false,
+    "id" : "verifying-exit",
+    "sidebar" : "正在核对出口…",
+    "statusMenu" : "正在核对出口…",
+    "statusTitle" : "0 个环境在线",
+    "toolbar" : "正在核对出口…"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
     "id" : "connecting",
     "sidebar" : "正在连接…",
     "statusMenu" : "正在连接…",

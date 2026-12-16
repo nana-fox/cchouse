@@ -236,15 +236,18 @@ extension AccountRuntime {
 enum WorkspaceBanner: Equatable {
     case disconnect
     case wakeVerifying
+    case connecting
     case startupError(String)
     case error(String)
     case oauth
     case baseSetup
 
-    static func pick(disconnected: Bool, wakeVerifying: Bool = false, error: String?, oauthPending: Bool,
+    static func pick(disconnected: Bool, wakeVerifying: Bool = false, connecting: Bool = false,
+                     error: String?, oauthPending: Bool,
                      startupError: String? = nil, baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
         if let startupError { return .startupError(startupError) }
         if wakeVerifying { return .wakeVerifying }
+        if connecting { return .connecting }
         if disconnected { return .disconnect }
         if let error { return .error(error) }
         if oauthPending { return .oauth }
@@ -259,18 +262,21 @@ struct WorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // At most one banner: 启动未确认 > 断开 > 错误 > 登录中.
+            // At most one banner: 网关终态 > 启动未确认 > 唤醒核对 > 首连中 > 断开 > 错误 > 登录中 > 系统组件.
             if model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
                 DisconnectBanner(rt: rt, restartRequired: true)
             } else {
                 switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
                                             wakeVerifying: rt.showsWakeVerification,
+                                            connecting: rt.showsConnecting,
                                             error: rt.lastError,
                                             oauthPending: model.oauthPending == rt.id,
                                             startupError: rt.guestStartupError,
                                             baseNeedsSetup: model.baseNeedsSetup) {
                 case .wakeVerifying?:
                     WakeVerifyingBanner()
+                case .connecting?:
+                    ConnectingBanner(rt: rt)
                 case .disconnect?:
                     DisconnectBanner(rt: rt)
                 case .startupError(let err)?:
@@ -631,8 +637,8 @@ struct DisconnectBanner: View {
     /// Trailing status suffix appended after `title` (retrying count and/or concise failure reason).
     static func detailText(reconnecting: Bool, retryCount: Int, lastError: String?) -> String {
         var parts: [String] = []
-        if reconnecting {
-            parts.append("重试中（\(max(retryCount, 1))）")
+        if reconnecting, retryCount > 0 {
+            parts.append("重试中（\(retryCount)）")
         }
         if let reason = inlineReason(from: lastError) {
             parts.append(reason)
@@ -656,6 +662,33 @@ struct WakeVerifyingBanner: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 0)
+        }
+        .font(.cc(.footnote))
+        .foregroundStyle(Palette.infoText)
+        .workspaceBanner(background: Palette.infoBg, divider: Palette.infoBorder)
+    }
+}
+
+/// Neutral workspace banner shown during initial connection after booting or hot-binding a fixed node.
+struct ConnectingBanner: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    static let message = "正在连接网络…"
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.mini)
+                Text(Self.message)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+            Button("更换") { model.sheet = .replaceNode(rt) }
+                .buttonStyle(.cc)
+                .fixedSize()
+                .gated(.network, by: rt.overview)
         }
         .font(.cc(.footnote))
         .foregroundStyle(Palette.infoText)

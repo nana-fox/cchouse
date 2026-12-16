@@ -12,6 +12,7 @@
 | starting | 正在启动… | 正在启动… | 正在启动… | 0 个环境在线 | neutral | 0 |
 | waiting-for-guest | 正在启动… | 正在启动… | 正在启动… | 0 个环境在线 | neutral | 0 |
 | startup-timeout | 未响应 | 未响应 | 未响应 | 0 个环境在线 | neutral | 0 |
+| verifying-exit | 正在核对出口… | 正在核对出口… | 正在核对出口… | 0 个环境在线 | neutral | 0 |
 | connecting | 正在连接… | 正在连接… | 正在连接… | 0 个环境在线 | neutral | 0 |
 | online-unprobed | 未检测 | 未检测 | 未检测 | 0 个环境在线 | neutral | 0 |
 | online-proxy | 东京 | 东京 | 东京 | 1 个环境在线 | online | 1 |

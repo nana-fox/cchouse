@@ -562,8 +562,10 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         wait(for: [settled], timeout: 1)
         XCTAssertFalse(runtime.netConnected)
 
+        XCTAssertNotNil(runtime.pendingHostPath)
         runtime.reconnectNow()
-        XCTAssertEqual(runtime.retryCount, 1, "the manual retry reached node selection")
+        XCTAssertNil(runtime.pendingHostPath, "the manual retry ended the host outage")
+        XCTAssertEqual(runtime.retryCount, 0, "zero-failure host-switch retry must not fabricate retryCount")
         connect(runtime, gate, epoch: 8, instance: instance)
         XCTAssertTrue(runtime.netConnected)
         let rearmed = gate.current

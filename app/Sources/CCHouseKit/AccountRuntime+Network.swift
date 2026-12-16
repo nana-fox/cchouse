@@ -115,6 +115,8 @@ extension AccountRuntime {
     func hostNetworkInvalidated(_ signature: NetworkChangeFilter.Signature,
                                 reason: HostOutageReason = .network) {
         guard hasLiveFixedNetwork else { return }
+        clearPendingAcceptedIP()
+        clearInitialConnect()
         let alreadyRevoked = pendingHostPath != nil
         pendingHostPath = signature
         if alreadyRevoked {
@@ -132,7 +134,6 @@ extension AccountRuntime {
             lastError = nil
         }
         networkLog.record(reason == .sleep ? .hostSleepGated : .hostNetworkInvalidated)
-        acceptIPChange = false
         upstream = nil
         pauseNetwork(revokeGate: false, pauseGateway: !revokedOffMain)
         reconnecting = false
@@ -178,6 +179,10 @@ extension AccountRuntime {
               !gatewayFlushFailed else { return }
         gatewayFlushFailed = true
         hostOutageReason = .network
+        clearInitialConnect()
+        pendingConnectProbe = nil
+        clearPendingAcceptedIP()
+        clearPendingExitConfirmation()
         netGate.close()
         bindingRetry = nil
         upstream = nil
@@ -192,8 +197,9 @@ extension AccountRuntime {
         handle(arming.callback(state, epoch: epoch))
     }
 
-    func gatewayDidArm(_ epoch: UInt64, generation: Int) {
-        guard netGeneration == generation, netGate.acceptsTraffic, pendingHostPath == nil else { return }
+    func gatewayDidArm(_ epoch: UInt64, generation: Int, instance: UUID? = nil) {
+        guard instance.map({ $0 == readyVM }) ?? (readyVM != nil),
+              netGeneration == generation, netGate.acceptsTraffic, pendingHostPath == nil else { return }
         if arming.armedEpoch != epoch { cancelReconnectStability() }
         armedGeneration = generation
         handle(self.arming.armed(epoch))
@@ -206,18 +212,36 @@ extension AccountRuntime {
         switch verdict {
         case .ignore: return
         case .connected:
+            guard readyVM != nil,
+                  arming.armedEpoch != nil,
+                  let generation = armedGeneration,
+                  generation == netGeneration,
+                  netGate.forwardingIsCurrent(generation),
+                  !gatewayFlushFailed,
+                  pendingHostPath == nil else {
+                return
+            }
+            let pendingProbe = takePendingConnectProbe(for: generation)
+            clearInitialConnect(matchingGeneration: generation)
+            clearPendingAcceptedIP()
+            clearPendingExitConfirmation()
+            if let pendingProbe {
+                recordProbe(pendingProbe.result, checkedAt: pendingProbe.sampledAt)
+            }
             if !netConnected {
                 xray.resetDegradedWindow()
                 netConnected = true
                 networkLog.record(.connected)
             }
-            plugins.networkChanged(generation: armedGeneration)
+            plugins.networkChanged(generation: generation)
             reconnecting = false
             hostOutageReason = nil
             lastError = nil
             startReconnectStabilityCheck()
         case .failed:
             guard vmState == .running || vmState == .starting else { return }
+            pendingConnectProbe = nil
+            clearInitialConnect()
             if hostOutageReason == .sleep { hostOutageReason = .network }
             networkLog.record(.gatewayPaused)
             plugins.networkChanged(generation: nil)
@@ -229,6 +253,89 @@ extension AccountRuntime {
 
     static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
     static let gatewayFlushFailure = "网络连接未能及时重置，已暂停联网。请关机后重新启动环境。"
+    static let initialConnectTimeoutFailure = "连接耗时过长，仍在自动重试。"
+    nonisolated static let defaultInitialConnectTimeout: Duration = .seconds(60)
+
+    private var effectiveInitialConnectTimeout: Duration {
+        #if DEBUG
+        if let override = initialConnectTimeoutForTesting { return override }
+        #endif
+        return Self.defaultInitialConnectTimeout
+    }
+
+    func clearInitialConnect(matchingGeneration generation: Int? = nil) {
+        if let generation, let current = initialConnectAttempt, current.generation != generation {
+            return
+        }
+        initialConnectWatchdog?.cancel()
+        initialConnectWatchdog = nil
+        if initialConnectAttempt != nil {
+            initialConnectAttempt = nil
+        }
+    }
+
+    private func beginInitialConnectWatchdog(vmID: UUID, generation: Int) {
+        clearInitialConnect()
+        let token = UUID()
+        let deadline = ContinuousClock.now + effectiveInitialConnectTimeout
+        initialConnectAttempt = InitialConnectAttempt(
+            vmID: vmID,
+            requestToken: token,
+            generation: generation,
+            deadline: deadline
+        )
+        initialConnectWatchdog = Task { @MainActor [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.handleInitialConnectTimeout(vmID: vmID, requestToken: token, generation: generation)
+        }
+    }
+
+    func handleInitialConnectTimeout(vmID: UUID, requestToken: UUID, generation: Int) {
+        guard let attempt = initialConnectAttempt,
+              attempt.vmID == vmID,
+              attempt.requestToken == requestToken,
+              attempt.generation == generation,
+              readyVM == vmID,
+              netGeneration == generation,
+              !netConnected,
+              hasLiveFixedNetwork,
+              netGate.acceptsTraffic,
+              pendingHostPath == nil,
+              !holdForUser,
+              !gatewayFlushFailed else {
+            return
+        }
+        clearInitialConnect(matchingGeneration: generation)
+        if hostOutageReason == .sleep { hostOutageReason = .network }
+        lastError = Self.initialConnectTimeoutFailure
+        scheduleReconnect(reason: Self.initialConnectTimeoutFailure)
+    }
+
+    func clearPendingAcceptedIP() {
+        pendingAcceptedIP = nil
+    }
+
+    func clearPendingExitConfirmation() {
+        pendingExitConfirmation = nil
+    }
+
+    private func isExitIPAccepted(_ ip: String, hostEpoch: UInt64) -> Bool {
+        guard let grant = pendingAcceptedIP,
+              let vmID = readyVM,
+              grant.vmID == vmID,
+              grant.nodeBindingGeneration == nodeReplacementGeneration,
+              grant.hostPathEpoch == hostEpoch else {
+            return false
+        }
+        return grant.exactIP == ip
+    }
+
+    private func takePendingConnectProbe(for generation: Int) -> PendingConnectProbe? {
+        guard let pending = pendingConnectProbe, pending.generation == generation else { return nil }
+        pendingConnectProbe = nil
+        return pending
+    }
 
     private func startReconnectStabilityCheck() {
         guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
@@ -263,6 +370,11 @@ extension AccountRuntime {
     }
 
     func requireExitConfirmation(expected: String, observed: String) {
+        clearInitialConnect()
+        clearPendingAcceptedIP()
+        pendingExitConfirmation = readyVM.map {
+            PendingExitConfirmation(vmID: $0, nodeBindingGeneration: nodeReplacementGeneration, observedIP: observed)
+        }
         networkLog.record(.exitIPChanged)
         hostOutageReason = nil
         lastError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「重试」。"
@@ -278,6 +390,9 @@ extension AccountRuntime {
         guard vmState == .running, mode == .fixedNode, bootedMode == .fixedNode, netConnected else {
             return false
         }
+        clearInitialConnect()
+        clearPendingAcceptedIP()
+        clearPendingExitConfirmation()
         hostOutageReason = nil
         holdForUser = true
         lastError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
@@ -336,6 +451,8 @@ extension AccountRuntime {
         clearNetworkDegraded()
         cancelAllProbes()
         clearRecheck()
+        pendingConnectProbe = nil
+        clearInitialConnect()
         guard pauseGateway, !gatewayFlushFailed, let gateway else { return }
         if gateway.hasFlushFailed {
             hostRevocation.markFlushFailed(vm: readyVM)
@@ -356,13 +473,16 @@ extension AccountRuntime {
     }
 
     /// `hostEpoch` binds the attempt to the host path it was decided on (nil: the current one).
-    func connectNetwork(secret: ProxySecret, userInitiated: Bool, hostEpoch: UInt64? = nil) {
+    /// `initialIntent` is true only for one-shot initial boot or fresh hot-bind connections (#516).
+    func connectNetwork(secret: ProxySecret, userInitiated: Bool, hostEpoch: UInt64? = nil, initialIntent: Bool = false) {
         guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, let gw = gateway else {
             if hostOutageReason == .sleep && pendingHostPath == nil { hostOutageReason = nil }
             return
         }
         let authorization = hostRevocation.beginConnect(expectedHostEpoch: hostEpoch)
         guard case .granted(let gen, let admittedEpoch) = authorization else {
+            clearInitialConnect()
+            clearPendingAcceptedIP()
             if case .hostPathUnusable = authorization {
                 // E.g. a boot while the Mac is offline: the watcher's restoration and recovery resume it.
                 pendingHostPath = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
@@ -372,6 +492,8 @@ extension AccountRuntime {
         }
         hasNetworkActivity = true
         cancelAllProbes()
+        pendingConnectProbe = nil
+        clearInitialConnect()
         let gate = netGate
         let revocation = hostRevocation
         let commands = gatewayQueue
@@ -385,8 +507,11 @@ extension AccountRuntime {
         let startUpstream = startUpstreamForTesting
         let onSetProxy = onGatewaySetProxyForTesting
         #endif
+        if initialIntent, let vmID {
+            beginInitialConnectWatchdog(vmID: vmID, generation: gen)
+        }
         reconnecting = true
-        if userInitiated { acceptIPChange = true; holdForUser = false }
+        if userInitiated { holdForUser = false }
         let expectedIP = config.lastProbe?.ip
         let onUnexpectedExit: @Sendable (Int32) -> Void = { [weak self] code in
             guard let revoked = gate.advance(ifCurrent: gen) else { return }
@@ -415,11 +540,15 @@ extension AccountRuntime {
                 case .failure(is CancellationError):
                     return
                 case .failure(let e):
+                    self.pendingConnectProbe = nil
+                    self.clearInitialConnect(matchingGeneration: gen)
                     if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
                     self.networkLog.record(.connectProbeFailed)
                     self.lastError = "\(e)"
                     if let pe = e as? ProxyProbe.ProbeError, pe.needsUserAction {
                         // Retrying the same node cannot fix this (e.g. fake-ip DNS); wait for the user.
+                        self.clearPendingAcceptedIP()
+                        self.clearPendingExitConfirmation()
                         self.holdForUser = true
                         self.reconnecting = false
                         self.pauseNetwork()
@@ -427,12 +556,11 @@ extension AccountRuntime {
                     }
                     self.scheduleReconnect(reason: "\(e)")
                 case .success(let (ep, probe)):
-                    if let expectedIP, expectedIP != probe.ip, !self.acceptIPChange {
+                    if let expectedIP, expectedIP != probe.ip, !self.isExitIPAccepted(probe.ip, hostEpoch: admittedEpoch) {
                         self.requireExitConfirmation(expected: expectedIP, observed: probe.ip)
                         return
                     }
-                    self.acceptIPChange = false
-                    self.recordProbe(probe)
+                    self.pendingConnectProbe = PendingConnectProbe(generation: gen, result: probe, sampledAt: Date())
                     self.upstream = ep
                     guard self.hasLiveFixedNetwork else { self.pauseNetwork(); return }
                     commands.async {
@@ -449,7 +577,7 @@ extension AccountRuntime {
                             DispatchQueue.main.async {
                                 // Waits for the gateway's first probe: `.connected` clears the error, a
                                 // PAUSED for this epoch (even one that already arrived) schedules the retry.
-                                self.gatewayDidArm(epoch, generation: gen)
+                                self.gatewayDidArm(epoch, generation: gen, instance: vmID)
                             }
                         } catch is NetGate.Revoked, is HostRevocationHandle.HostPathSuperseded, is HostRevocationHandle.FlushFailed {
                             // The superseding attempt or terminal flush failure owns the pause; this arm never entered setProxy.
@@ -463,6 +591,8 @@ extension AccountRuntime {
                                     return
                                 }
                                 guard self.netGeneration == gen else { return }
+                                self.pendingConnectProbe = nil
+                                self.clearInitialConnect(matchingGeneration: gen)
                                 if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
                                 self.networkLog.record(.connectSetProxyFailed)
                                 let formatted = UserErrorFormatter.message(error)
@@ -517,6 +647,7 @@ extension AccountRuntime {
     }
 
     private func scheduleReconnect(reason: String) {
+        clearInitialConnect()
         guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, !holdForUser else { return }
         pauseNetwork()
         guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return }
@@ -543,9 +674,27 @@ extension AccountRuntime {
     /// 重试 button / retry loop: same node, fresh Xray, fresh credentials.
     func reconnectNow(userInitiated: Bool = true) {
         guard hasLiveFixedNetwork else { return }
+        // Coalesce/ignore redundant manual retries while a zero-failure initial connect is still in flight.
+        if userInitiated, isInitialConnectActive, reconnectBackoff.attempts == 0,
+           !holdForUser, !gatewayFlushFailed, pendingHostPath == nil, bindingRetry == nil {
+            return
+        }
         let hostEpoch = hostRevocation.currentHostEpoch
+        let confirmedExit = userInitiated ? pendingExitConfirmation : nil
         guard let secret = networkRetrySecret(userInitiated: userInitiated) else { return }
         if userInitiated {
+            if let confirmed = confirmedExit,
+               let vmID = readyVM,
+               confirmed.vmID == vmID,
+               confirmed.nodeBindingGeneration == nodeReplacementGeneration {
+                pendingAcceptedIP = PendingAcceptedIP(
+                    vmID: vmID,
+                    nodeBindingGeneration: nodeReplacementGeneration,
+                    hostPathEpoch: hostEpoch,
+                    exactIP: confirmed.observedIP
+                )
+            }
+            clearPendingExitConfirmation()
             networkLog.record(.manualRetry)
             pendingHostPath = nil
             hostOutageReason = nil
@@ -598,8 +747,11 @@ extension AccountRuntime {
             netGate.open()
         }
         if userInitiated {
-            _ = reconnectBackoff.failed()
-            retryCount = reconnectBackoff.attempts
+            let hadNetworkFailure = reconnectBackoff.attempts > 0 || holdForUser
+            if hadNetworkFailure {
+                _ = reconnectBackoff.failed()
+                retryCount = reconnectBackoff.attempts
+            }
             holdForUser = false
         }
         return secret
@@ -610,7 +762,7 @@ extension AccountRuntime {
     /// third-party IP lookup APIs.
     nonisolated static let periodicRecheckInterval: TimeInterval = 900
 
-    func recordProbe(_ p: ProxyProbe.Result) {
+    func recordProbe(_ p: ProxyProbe.Result, checkedAt: Date = Date()) {
         guard !admissionClosed else { return }
         let persistedForSameIP = config.lastProbe?.ip == p.ip ? config.lastProbe?.timezone : nil
         let effectiveTimezone = GeoTimeZone.validated(p.timezone) ?? persistedForSameIP
@@ -619,7 +771,7 @@ extension AccountRuntime {
             location: p.location,
             isp: p.isp,
             latencyMs: p.latencyMs,
-            checkedAt: Date(),
+            checkedAt: checkedAt,
             timezone: effectiveTimezone
         )
         liveProbe = next
@@ -672,6 +824,8 @@ extension AccountRuntime {
                     self.requireExitConfirmation(expected: exp, observed: obs)
                     completion?(self.lastError)
                 case .holdForUser(let reason):
+                    self.clearPendingAcceptedIP()
+                    self.clearPendingExitConfirmation()
                     self.networkLog.record(.recheckNeedsAction)
                     self.lastError = "检测失败：\(reason)"
                     self.holdForUser = true

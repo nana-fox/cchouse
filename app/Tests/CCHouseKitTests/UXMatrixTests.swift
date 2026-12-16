@@ -348,10 +348,14 @@ final class UXMatrixTests: XCTestCase {
                 }
             }
             let banner: String
-            switch WorkspaceBanner.pick(disconnected: runtime.showsDisconnect, error: runtime.lastError,
+            switch WorkspaceBanner.pick(disconnected: runtime.showsDisconnect,
+                                        wakeVerifying: runtime.showsWakeVerification,
+                                        connecting: runtime.showsConnecting,
+                                        error: runtime.lastError,
                                         oauthPending: false, startupError: runtime.guestStartupError) {
             case .startupError(let error), .error(let error): banner = error
             case .wakeVerifying: banner = WakeVerifyingBanner.message
+            case .connecting: banner = ConnectingBanner.message
             case .disconnect: banner = DisconnectBanner.title
             case .oauth: banner = "登录中"
             case .baseSetup: banner = "系统组件未就绪"
@@ -428,6 +432,7 @@ final class UXMatrixTests: XCTestCase {
             ("starting", .derive(vmState: .starting, phase: .stopped, mode: .fixedNode)),
             ("waiting-for-guest", .derive(vmState: .running, phase: .online, mode: .hostDirect, awaitingStartup: true)),
             ("startup-timeout", .derive(vmState: .running, phase: .online, mode: .hostDirect, startupFailed: true)),
+            ("verifying-exit", .derive(vmState: .running, phase: .pausedDisconnected, mode: .fixedNode, probe: probe, verifyingExit: true)),
             ("connecting", .derive(vmState: .running, phase: .pausedDisconnected, mode: .fixedNode, connecting: true)),
             ("online-unprobed", .derive(vmState: .running, phase: .online, mode: .fixedNode)),
             ("online-proxy", .derive(vmState: .running, phase: .online, mode: .fixedNode, probe: probe)),

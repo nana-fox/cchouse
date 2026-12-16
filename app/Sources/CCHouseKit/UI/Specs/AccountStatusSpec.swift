@@ -37,8 +37,8 @@ struct AccountStatusSpec: Equatable {
         if vmState == .starting || awaitingStartup { return neutral("正在启动…") }
         if vmState == .stopping { return neutral("正在关机…") }
         if startupFailed { return neutral("未响应") }
-        if connecting { return neutral("正在连接…") }
         if verifyingExit { return neutral("正在核对出口…") }
+        if connecting { return neutral("正在连接…") }
 
         let network = networkLabel(mode: mode, pendingBinding: pendingBinding, probe: probe)
         switch phase {
@@ -97,11 +97,12 @@ extension AccountRuntime {
         // The running VM can still be offline after a hot binding.
         let activeMode = vmState == .running ? bootedMode ?? mode : mode
         let phase = self.phase
+        let networkDisplay = fixedNetworkDisplayState
         return .derive(vmState: vmState, phase: phase, mode: activeMode,
                        pendingBinding: NodeWizard.needsBinding(self), probe: displayedProbe,
                        awaitingStartup: awaitingGuestStartup, startupFailed: guestStartupError != nil,
-                       connecting: phase == .pausedDisconnected && !showsDisconnect,
-                       verifyingExit: showsWakeVerification,
+                       connecting: networkDisplay == .connecting,
+                       verifyingExit: networkDisplay == .wakeVerifying,
                        networkDegraded: networkDegraded)
     }
 
