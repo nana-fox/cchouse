@@ -947,12 +947,12 @@ final class AccountSafetyTests: XCTestCase {
         let failed = try await runCLIStart(cli, root: store.paths.root)
         XCTAssertEqual(failed.status, 1)
         XCTAssertTrue(failed.output.isEmpty)
-        XCTAssertEqual(failed.error, "cch: 账号环境服务未响应。可关机后重新启动。\n")
+        XCTAssertEqual(failed.error, "cch: 环境未响应，请重启后再试。\n")
 
         runtime.confirmGuestStartup(for: instance, desktopReady: false)
         let recovered = try await runCLIStart(cli, root: store.paths.root)
         XCTAssertEqual(recovered.status, 0)
-        XCTAssertEqual(recovered.output, "safety 已启动 · 未联网\n")
+        XCTAssertEqual(recovered.output, "safety 已启动 · 离线\n")
         XCTAssertTrue(recovered.error.isEmpty)
     }
 
