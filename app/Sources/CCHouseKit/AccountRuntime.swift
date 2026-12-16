@@ -357,6 +357,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var onGatewaySetProxyForTesting: (@Sendable (UpstreamEndpoint) -> Void)?
     var reconnectBackoffDelayForTesting: TimeInterval?
     var initialConnectTimeoutForTesting: Duration?
+    var monotonicNowForTesting: (() -> ContinuousClock.Instant)?
     var runUpgradeForTesting: ((@escaping @Sendable (String) -> Void) async throws -> ProvisioningResult)?
     var wakeClockSyncDelaysForTesting: [Duration]?
     var guestClockSyncAttemptForTesting: (@MainActor () async -> Bool)?
@@ -472,6 +473,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var showsWakeVerification: Bool { fixedNetworkDisplayState == .wakeVerifying }
     /// Neutral initial-connect state for a newly booted or freshly hot-bound fixed node.
     var showsConnecting: Bool { fixedNetworkDisplayState == .connecting }
+    /// Workspace-level `ConnectingBanner`: suppressed while the initial boot overlay (`bootText != nil`)
+    /// is still covering the workspace so two neutral progress indicators never stack on screen.
+    /// Real failures (`showsDisconnect` / `guestStartupError`) still surface immediately.
+    var showsConnectingBanner: Bool { showsConnecting && bootText == nil }
     var awaitingGuestStartup: Bool { vmState == .starting || (vmState == .running && guestStartup == .waiting) }
     var guestStartupError: String? { guestStartupTimeout?.description }
     var guestStartupTimeout: GuestStartupTimeout? {

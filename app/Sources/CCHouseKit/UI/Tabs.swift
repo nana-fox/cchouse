@@ -1131,7 +1131,7 @@ struct BrowserView: View {
             (model.gatewayRestartRequired.contains(rt.id) && rt.vmState == .running)
             || WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
                                     wakeVerifying: rt.showsWakeVerification,
-                                    connecting: rt.showsConnecting,
+                                    connecting: rt.showsConnectingBanner,
                                     error: rt.lastError,
                                     oauthPending: model.oauthPending == rt.id,
                                     startupError: rt.guestStartupError,

@@ -268,7 +268,7 @@ struct WorkspaceView: View {
             } else {
                 switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
                                             wakeVerifying: rt.showsWakeVerification,
-                                            connecting: rt.showsConnecting,
+                                            connecting: rt.showsConnectingBanner,
                                             error: rt.lastError,
                                             oauthPending: model.oauthPending == rt.id,
                                             startupError: rt.guestStartupError,

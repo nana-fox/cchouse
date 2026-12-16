@@ -44,16 +44,18 @@ private final class InitialConnectLoopbackSocksDNSServer: @unchecked Sendable {
     deinit { stop() }
 
     func stop() {
-        let toClose: [Int32] = lock.withLock {
-            guard !stopped else { return [] }
+        let (clients, listener): ([Int32], Int32?) = lock.withLock {
+            guard !stopped else { return ([], nil) }
             stopped = true
-            let fds = acceptedFDs
-            acceptedFDs.removeAll()
-            return fds + [listenerFD]
+            return (acceptedFDs, listenerFD)
         }
-        for fd in toClose {
+        // Only signal shutdown on client sockets; `serve(_:)` owns closing each client FD once.
+        for fd in clients {
             shutdown(fd, SHUT_RDWR)
-            close(fd)
+        }
+        if let listener {
+            shutdown(listener, SHUT_RDWR)
+            close(listener)
         }
     }
 
@@ -666,5 +668,289 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertFalse(rt.netConnected)
         XCTAssertNil(rt.pendingConnectProbe)
         XCTAssertEqual(rt.config.lastProbe?.isp, "OldISP")
+    }
+
+    // MARK: 8. P1-1: Timeout uses advance(ifCurrent:) atomically so off-main revocation prevents double advance/backoff
+
+    func testTimeoutLosesAtomicallyToOffMainRevocationWithoutDoubleAdvanceOrBackoff() throws {
+        let root = makeRoot("cch-516-p1-1")
+        let (rt, _, instance) = try makeFixedRuntime(root: root)
+        defer { rt.teardown(error: nil) }
+
+        let now = ContinuousClock.now
+        let gen = rt.netGeneration
+        let token = UUID()
+        let deadline = now + .seconds(60)
+        rt.initialConnectAttempt = .init(vmID: instance, requestToken: token, generation: gen, deadline: deadline)
+
+        // Simulate off-main HostRevocationHandle.hostPathChanged revoking the gate first.
+        rt.publishHostRevocation()
+        let revokedOffMain = rt.hostRevocation.hostPathChanged(.init(epoch: 1, usable: true, revokes: true))
+        XCTAssertTrue(revokedOffMain)
+        let revokedGen = rt.netGeneration
+        XCTAssertEqual(revokedGen, gen + 1)
+
+        // Timeout fires after off-main revocation already advanced netGate.
+        rt.handleInitialConnectTimeout(vmID: instance, requestToken: token, generation: gen, now: deadline)
+
+        XCTAssertEqual(rt.netGeneration, revokedGen, "timeout must not advance netGate a second time")
+        XCTAssertEqual(rt.retryCount, 0, "lost timeout must not increment reconnectBackoff")
+        XCTAssertNil(rt.initialConnectAttempt, "stale matching initialConnectAttempt must be cleared")
+        XCTAssertNil(rt.lastError, "lost timeout must not overwrite lastError with timeout failure")
+    }
+
+    // MARK: 9. P1-2: .connected synchronously checks off-main gateway flush failure before committing probe
+
+    func testConnectedIgnoredWhenFlushFailedOffMainBeforeMainActorReconciles() throws {
+        let root = makeRoot("cch-516-p1-2")
+        let baseline = AccountConfig.Probe(
+            ip: "203.0.113.10", location: "Tokyo, JP", isp: "BaselineISP",
+            latencyMs: 45, checkedAt: Date(timeIntervalSinceNow: -600)
+        )
+        let (rt, _, instance) = try makeFixedRuntime(root: root, baseline: baseline)
+        defer { rt.teardown(error: nil) }
+
+        // Attach a real gateway whose onFlushFailure hasn't closed netGate yet (the exact race window
+        // between Rust latching `flushLatch.failed` and the async queue closing netGate / setting gatewayFlushFailed).
+        let gw = try Gateway { _ in }
+        rt.attachGatewayForTesting(gw)
+
+        let staged = ProxyProbe.Result(ip: "203.0.113.10", location: "Tokyo, JP", isp: "FreshISP", latencyMs: 18)
+        let gen = rt.netGeneration
+        rt.pendingConnectProbe = .init(generation: gen, result: staged, sampledAt: Date())
+        rt.gatewayDidArm(11, generation: gen, instance: instance)
+
+        // Trigger real Rust flushLatch failure while netGate is still open and main-actor gatewayFlushFailed is still false.
+        let fd = gw.guestFD
+        var receiveBuffer: Int32 = 1024
+        XCTAssertEqual(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receiveBuffer, socklen_t(MemoryLayout<Int32>.size)), 0)
+        let arp: [UInt8] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 2, 0x08, 0x06,
+            0, 1, 0x08, 0, 6, 4, 0, 1, 2, 0, 0, 0, 0, 2, 10, 98, 0, 2,
+            0, 0, 0, 0, 0, 0, 10, 98, 0, 1
+        ]
+        for _ in 0..<128 {
+            XCTAssertEqual(arp.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }, arp.count)
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        var failure: Gateway.Failure?
+        while failure == nil && ContinuousClock.now < deadline {
+            failure = gw.pause()
+            if failure == nil { usleep(10_000) }
+        }
+        XCTAssertEqual(failure, .flushFailed)
+        XCTAssertTrue(gw.hasFlushFailed)
+        XCTAssertTrue(rt.netGate.acceptsTraffic, "netGate is still open before async flush handler runs")
+        XCTAssertFalse(rt.gatewayFlushFailed, "main-actor flag not reconciled yet")
+
+        // Queued .connected arrives in this exact window -> must drop without persisting or going online.
+        rt.gatewayStateChanged(.connected, epoch: 11, instance: instance)
+        XCTAssertFalse(rt.netConnected)
+        XCTAssertNil(rt.liveProbe)
+        XCTAssertNil(rt.pendingConnectProbe)
+        XCTAssertEqual(rt.config.lastProbe?.isp, "BaselineISP")
+    }
+
+    // MARK: 10. P2-3: 59s/60s/61s deadline boundary & late .connected arbitration under main-thread stall
+
+    func testInitialConnectDeadline59_60_61AndLateConnectedArbitration() throws {
+        let root = makeRoot("cch-516-deadline")
+        let baseline = AccountConfig.Probe(
+            ip: "203.0.113.10", location: "Tokyo, JP", isp: "OldISP",
+            latencyMs: 50, checkedAt: Date(timeIntervalSinceNow: -600)
+        )
+        let (rt, _, instance) = try makeFixedRuntime(root: root, baseline: baseline)
+        defer { rt.teardown(error: nil) }
+
+        let t0 = ContinuousClock.now
+        var fakeNow = t0
+        rt.monotonicNowForTesting = { fakeNow }
+        rt.reconnectBackoffDelayForTesting = 10
+
+        // Case A: 59s (< 60s) -> early timeout call ignored; .connected at 59s wins and commits probe.
+        let gen59 = rt.netGeneration
+        let token59 = UUID()
+        let deadline59 = t0 + .seconds(60)
+        rt.initialConnectAttempt = .init(vmID: instance, requestToken: token59, generation: gen59, deadline: deadline59)
+        let staged59 = ProxyProbe.Result(ip: "203.0.113.10", location: "Tokyo, JP", isp: "ISP59", latencyMs: 22)
+        rt.pendingConnectProbe = .init(generation: gen59, result: staged59, sampledAt: Date())
+        rt.gatewayDidArm(21, generation: gen59, instance: instance)
+
+        fakeNow = t0 + .seconds(59)
+        rt.handleInitialConnectTimeout(vmID: instance, requestToken: token59, generation: gen59, now: fakeNow)
+        XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting, "59s must not expire 60s deadline")
+        XCTAssertEqual(rt.retryCount, 0)
+
+        rt.gatewayStateChanged(.connected, epoch: 21, instance: instance)
+        XCTAssertTrue(rt.netConnected, ".connected at 59s must win")
+        XCTAssertEqual(rt.config.lastProbe?.isp, "ISP59")
+        XCTAssertNil(rt.initialConnectAttempt)
+        XCTAssertEqual(rt.retryCount, 0)
+
+        // Case B: 60s (exact deadline, simulated main-thread stall so .connected runs before watchdog) -> deadline wins!
+        rt.pauseNetwork()
+        let gen60 = rt.netGeneration
+        let token60 = UUID()
+        let deadline60 = t0 + .seconds(60)
+        rt.initialConnectAttempt = .init(vmID: instance, requestToken: token60, generation: gen60, deadline: deadline60)
+        let staged60 = ProxyProbe.Result(ip: "203.0.113.10", location: "Tokyo, JP", isp: "ISP60Late", latencyMs: 20)
+        rt.pendingConnectProbe = .init(generation: gen60, result: staged60, sampledAt: Date())
+        rt.gatewayDidArm(22, generation: gen60, instance: instance)
+
+        fakeNow = t0 + .seconds(60)
+        rt.gatewayStateChanged(.connected, epoch: 22, instance: instance)
+        XCTAssertFalse(rt.netConnected, "late .connected at 60s must lose to monotonic deadline")
+        XCTAssertEqual(rt.lastError, AccountRuntime.initialConnectTimeoutFailure)
+        XCTAssertEqual(rt.retryCount, 1)
+        XCTAssertEqual(rt.netGeneration, gen60 + 1)
+        XCTAssertEqual(rt.config.lastProbe?.isp, "ISP59", "late .connected must not persist probe")
+        XCTAssertNil(rt.initialConnectAttempt)
+
+        // Subsequent watchdog tick for token60 must be a no-op (no double backoff).
+        rt.handleInitialConnectTimeout(vmID: instance, requestToken: token60, generation: gen60, now: t0 + .seconds(61))
+        XCTAssertEqual(rt.retryCount, 1)
+
+        // Case C: 61s (> 60s) -> late .connected also loses identically.
+        rt.resetReconnectBackoff()
+        rt.lastError = nil
+        rt.pauseNetwork()
+        let gen61 = rt.netGeneration
+        let token61 = UUID()
+        rt.initialConnectAttempt = .init(vmID: instance, requestToken: token61, generation: gen61, deadline: t0 + .seconds(60))
+        let staged61 = ProxyProbe.Result(ip: "203.0.113.10", location: "Tokyo, JP", isp: "ISP61Late", latencyMs: 19)
+        rt.pendingConnectProbe = .init(generation: gen61, result: staged61, sampledAt: Date())
+        rt.gatewayDidArm(23, generation: gen61, instance: instance)
+
+        fakeNow = t0 + .seconds(61)
+        rt.gatewayStateChanged(.connected, epoch: 23, instance: instance)
+        XCTAssertFalse(rt.netConnected, "late .connected at 61s must lose to monotonic deadline")
+        XCTAssertEqual(rt.lastError, AccountRuntime.initialConnectTimeoutFailure)
+        XCTAssertEqual(rt.retryCount, 1)
+        XCTAssertEqual(rt.config.lastProbe?.isp, "ISP59")
+    }
+
+    // MARK: 11. P2-3: Stale timer after hot-rebind with same IP & duplicate .connected idempotency
+
+    func testStaleTimerIgnoredAfterHotRebindSameIPAndDuplicateConnectedCommitsOnce() throws {
+        let root = makeRoot("cch-516-rebind-dup")
+        let sameIP = "203.0.113.10"
+        let baseline = AccountConfig.Probe(
+            ip: sameIP, location: "Tokyo, JP", isp: "OldISP",
+            latencyMs: 50, checkedAt: Date(timeIntervalSinceNow: -600)
+        )
+        let (rt, store, instance) = try makeFixedRuntime(root: root, baseline: baseline)
+        defer { rt.teardown(error: nil) }
+
+        let oldGen = rt.netGeneration
+        let oldToken = UUID()
+        rt.initialConnectAttempt = .init(vmID: instance, requestToken: oldToken, generation: oldGen,
+                                         deadline: ContinuousClock.now + .seconds(60))
+
+        // Hot-rebind to a replacement node that probes the exact same exit IP.
+        let gateFile = root.appendingPathComponent("hold-rebind")
+        let holdHelper = try writeHelper(in: root, script: """
+        #!/bin/sh
+        while [ ! -f "\(gateFile.path)" ]; do sleep 0.05; done
+        echo '{"ok":true,"ip":"203.0.113.10","location":"Tokyo, JP","isp":"SameIPNewNode","latency_ms":25}'
+        """)
+        rt.probeHelperOverrideForTesting = holdHelper
+        rt.startUpstreamForTesting = { _, _ in UpstreamEndpoint(ipv4: "127.0.0.1", port: 65001, user: nil, pass: nil) }
+
+        let nextSecret = ProxySecret(exit: "socks5://198.51.100.30:1080")
+        let nextNode = try NodeURI.parse(nextSecret.exit).get()
+        let wizardProbe = ProxyProbe.Result(ip: sameIP, location: "Tokyo, JP", isp: "WizardISP", latencyMs: 40)
+        try rt.applyNewNode(secret: nextSecret, node: nextNode, probe: wizardProbe)
+
+        let newAttempt = try XCTUnwrap(rt.initialConnectAttempt)
+        XCTAssertNotEqual(newAttempt.requestToken, oldToken)
+        XCTAssertNotEqual(newAttempt.generation, oldGen)
+
+        // Old timer fires well past deadline -> must NOT touch the hot-rebound attempt.
+        rt.handleInitialConnectTimeout(vmID: instance, requestToken: oldToken, generation: oldGen,
+                                       now: ContinuousClock.now + .seconds(120))
+        XCTAssertEqual(rt.initialConnectAttempt, newAttempt)
+        XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting)
+        XCTAssertEqual(rt.retryCount, 0)
+        XCTAssertNil(rt.lastError)
+
+        // Duplicate .connected callbacks for the same epoch must persist config.lastProbe exactly once.
+        let sampledAt = Date()
+        let freshProbe = ProxyProbe.Result(ip: sameIP, location: "Tokyo, JP", isp: "CommittedOnceISP", latencyMs: 28)
+        let currentGen = rt.netGeneration
+        rt.pendingConnectProbe = .init(generation: currentGen, result: freshProbe, sampledAt: sampledAt)
+        let diskGenBefore = try store.load(rt.id).generation
+        rt.gatewayDidArm(31, generation: currentGen, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 31, instance: instance)
+        XCTAssertTrue(rt.netConnected)
+        XCTAssertEqual(try store.load(rt.id).generation, diskGenBefore + 1)
+        XCTAssertEqual(rt.liveProbe?.checkedAt, sampledAt)
+        XCTAssertNil(rt.pendingConnectProbe)
+
+        // Second duplicate .connected must be completely idempotent (no second save, no probe change).
+        rt.gatewayStateChanged(.connected, epoch: 31, instance: instance)
+        XCTAssertTrue(rt.netConnected)
+        XCTAssertEqual(try store.load(rt.id).generation, diskGenBefore + 1)
+        XCTAssertEqual(rt.liveProbe?.checkedAt, sampledAt)
+        FileManager.default.createFile(atPath: gateFile.path, contents: Data())
+    }
+
+    // MARK: 12. P2-4: Same-generation CancellationError clears initialConnectAttempt immediately
+
+    func testSameGenerationCancellationErrorClearsInitialConnectState() async throws {
+        let root = makeRoot("cch-516-cancel")
+        let (rt, _, _) = try makeFixedRuntime(root: root)
+        defer { rt.teardown(error: nil) }
+
+        rt.startUpstreamForTesting = { _, _ in throw CancellationError() }
+        let secret = ProxySecret(exit: "socks5://192.0.2.10:1080")
+        rt.connectNetwork(secret: secret, userInitiated: false, initialIntent: true)
+        XCTAssertNotNil(rt.initialConnectAttempt)
+
+        let cleared = await waitUntil(timeout: .seconds(2)) {
+            rt.initialConnectAttempt == nil
+        }
+        XCTAssertTrue(cleared, "same-generation CancellationError must clear initialConnectAttempt immediately")
+        XCTAssertNil(rt.pendingConnectProbe)
+        XCTAssertEqual(rt.retryCount, 0)
+        XCTAssertFalse(rt.showsConnecting)
+    }
+
+    // MARK: 13. P2-6: ConnectingBanner suppressed while bootText overlay is active; real disconnect still surfaces
+
+    func testConnectingBannerSuppressedDuringBootTextWhileDisconnectStillSurfaces() throws {
+        let root = makeRoot("cch-516-boot-banner")
+        let (rt, _, instance) = try makeFixedRuntime(root: root)
+        defer { rt.teardown(error: nil) }
+
+        rt.bootText = "正在启动…"
+        rt.initialConnectAttempt = .init(
+            vmID: instance, requestToken: UUID(), generation: rt.netGeneration,
+            deadline: ContinuousClock.now + .seconds(60)
+        )
+        XCTAssertTrue(rt.showsConnecting)
+        XCTAssertFalse(rt.showsConnectingBanner, "ConnectingBanner must not stack above BootOverlay")
+        XCTAssertNil(
+            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
+                                 connecting: rt.showsConnectingBanner, error: rt.lastError, oauthPending: false)
+        )
+
+        // Real failure during bootText != nil still surfaces DisconnectBanner immediately.
+        rt.lastError = "上游连接失败"
+        XCTAssertTrue(rt.showsDisconnect)
+        XCTAssertEqual(
+            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
+                                 connecting: rt.showsConnectingBanner, error: rt.lastError, oauthPending: false),
+            .disconnect
+        )
+
+        // Clearing bootText with active initial connect reveals ConnectingBanner.
+        rt.lastError = nil
+        rt.bootText = nil
+        XCTAssertTrue(rt.showsConnectingBanner)
+        XCTAssertEqual(
+            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
+                                 connecting: rt.showsConnectingBanner, error: rt.lastError, oauthPending: false),
+            .connecting
+        )
     }
 }

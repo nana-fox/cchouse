@@ -212,13 +212,27 @@ extension AccountRuntime {
         switch verdict {
         case .ignore: return
         case .connected:
-            guard readyVM != nil,
+            if gateway?.hasFlushFailed == true || hostRevocation.isFlushFailed(for: readyVM) {
+                pendingConnectProbe = nil
+                clearInitialConnect()
+                return
+            }
+            guard let vmID = readyVM,
                   arming.armedEpoch != nil,
                   let generation = armedGeneration,
                   generation == netGeneration,
                   netGate.forwardingIsCurrent(generation),
                   !gatewayFlushFailed,
                   pendingHostPath == nil else {
+                return
+            }
+            let now = currentMonotonicNow()
+            if let attempt = initialConnectAttempt,
+               attempt.vmID == vmID,
+               attempt.generation == generation,
+               now >= attempt.deadline {
+                handleInitialConnectTimeout(vmID: vmID, requestToken: attempt.requestToken,
+                                            generation: generation, now: now)
                 return
             }
             let pendingProbe = takePendingConnectProbe(for: generation)
@@ -263,6 +277,13 @@ extension AccountRuntime {
         return Self.defaultInitialConnectTimeout
     }
 
+    private func currentMonotonicNow() -> ContinuousClock.Instant {
+        #if DEBUG
+        if let override = monotonicNowForTesting { return override() }
+        #endif
+        return .now
+    }
+
     func clearInitialConnect(matchingGeneration generation: Int? = nil) {
         if let generation, let current = initialConnectAttempt, current.generation != generation {
             return
@@ -277,7 +298,7 @@ extension AccountRuntime {
     private func beginInitialConnectWatchdog(vmID: UUID, generation: Int) {
         clearInitialConnect()
         let token = UUID()
-        let deadline = ContinuousClock.now + effectiveInitialConnectTimeout
+        let deadline = currentMonotonicNow() + effectiveInitialConnectTimeout
         initialConnectAttempt = InitialConnectAttempt(
             vmID: vmID,
             requestToken: token,
@@ -286,30 +307,39 @@ extension AccountRuntime {
         )
         initialConnectWatchdog = Task { @MainActor [weak self] in
             do { try await ContinuousClock().sleep(until: deadline) } catch { return }
-            guard !Task.isCancelled else { return }
-            self?.handleInitialConnectTimeout(vmID: vmID, requestToken: token, generation: generation)
+            guard !Task.isCancelled, let self else { return }
+            self.handleInitialConnectTimeout(vmID: vmID, requestToken: token,
+                                             generation: generation, now: self.currentMonotonicNow())
         }
     }
 
-    func handleInitialConnectTimeout(vmID: UUID, requestToken: UUID, generation: Int) {
+    func handleInitialConnectTimeout(vmID: UUID, requestToken: UUID, generation: Int,
+                                     now: ContinuousClock.Instant = .now) {
         guard let attempt = initialConnectAttempt,
               attempt.vmID == vmID,
               attempt.requestToken == requestToken,
               attempt.generation == generation,
+              now >= attempt.deadline,
               readyVM == vmID,
-              netGeneration == generation,
               !netConnected,
               hasLiveFixedNetwork,
-              netGate.acceptsTraffic,
               pendingHostPath == nil,
               !holdForUser,
-              !gatewayFlushFailed else {
+              !gatewayFlushFailed,
+              !hostRevocation.isFlushFailed(for: vmID),
+              gateway?.hasFlushFailed != true else {
+            return
+        }
+        // Atomically compete with off-main revocations (HostRevocationHandle / xray exit).
+        // Returning nil means a revoker already advanced or closed the gate: exit without backoff.
+        guard netGate.advance(ifCurrent: generation) != nil else {
+            clearInitialConnect(matchingGeneration: generation)
             return
         }
         clearInitialConnect(matchingGeneration: generation)
         if hostOutageReason == .sleep { hostOutageReason = .network }
         lastError = Self.initialConnectTimeoutFailure
-        scheduleReconnect(reason: Self.initialConnectTimeoutFailure)
+        scheduleReconnect(reason: Self.initialConnectTimeoutFailure, revokeGate: false)
     }
 
     func clearPendingAcceptedIP() {
@@ -538,6 +568,8 @@ extension AccountRuntime {
                 guard let self, self.netGeneration == gen else { return }
                 switch outcome {
                 case .failure(is CancellationError):
+                    self.pendingConnectProbe = nil
+                    self.clearInitialConnect(matchingGeneration: gen)
                     return
                 case .failure(let e):
                     self.pendingConnectProbe = nil
@@ -646,10 +678,10 @@ extension AccountRuntime {
         }
     }
 
-    private func scheduleReconnect(reason: String) {
+    private func scheduleReconnect(reason: String, revokeGate: Bool = true) {
         clearInitialConnect()
         guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, !holdForUser else { return }
-        pauseNetwork()
+        pauseNetwork(revokeGate: revokeGate)
         guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return }
         reconnecting = true
         let delay = reconnectBackoff.failed()

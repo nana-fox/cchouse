@@ -350,7 +350,7 @@ final class UXMatrixTests: XCTestCase {
             let banner: String
             switch WorkspaceBanner.pick(disconnected: runtime.showsDisconnect,
                                         wakeVerifying: runtime.showsWakeVerification,
-                                        connecting: runtime.showsConnecting,
+                                        connecting: runtime.showsConnectingBanner,
                                         error: runtime.lastError,
                                         oauthPending: false, startupError: runtime.guestStartupError) {
             case .startupError(let error), .error(let error): banner = error
