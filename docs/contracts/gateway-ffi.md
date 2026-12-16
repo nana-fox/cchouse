@@ -37,6 +37,12 @@ enum {
     CCH_GATEWAY_FLUSH_FAILED = -3
 };
 
+enum {
+    CCH_GATEWAY_PAUSE_REASON_NONE = 0,
+    CCH_GATEWAY_PAUSE_REASON_PROBE_FAILED = 1,
+    CCH_GATEWAY_PAUSE_REASON_DNS_HIJACK = 2
+};
+
 typedef void (*CchGatewayStateCallback)(int state, void *context);
 
 /* 返回一对 AF_UNIX SOCK_DGRAM fd（调用方拥有关闭权）：
@@ -57,6 +63,10 @@ int cch_gateway_set_proxy(CchGateway *gateway, const char *ipv4, uint16_t port,
 /* ≤1 秒内取消所有上游连接并向客机发送 reset 批次。
  * 返回 FLUSH_FAILED 表示客机链路未在时限内收完 reset，但网关仍保持 PAUSED_DISCONNECTED。 */
 int cch_gateway_pause(CchGateway *gateway);
+
+/* 只读查询最近一次自动暂停原因（CCH_GATEWAY_PAUSE_REASON_*）；遵循句柄串行契约。
+ * 启动、显式 pause、set_proxy 或进入 CONNECTED 后归零（NONE）；DNS 劫持撤流置为 DNS_HIJACK。 */
+int cch_gateway_last_pause_reason(const CchGateway *gateway);
 
 /* 撤流、join 后台线程并释放句柄（即使返回错误也会消费句柄）。 */
 int cch_gateway_stop(CchGateway *gateway);

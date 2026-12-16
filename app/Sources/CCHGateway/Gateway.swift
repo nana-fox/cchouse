@@ -16,6 +16,12 @@ public final class Gateway: @unchecked Sendable {
         case pausedDisconnected = 0, connected = 1
     }
 
+    public enum PauseReason: Int32, Equatable, Sendable {
+        case none = 0
+        case probeFailed = 1
+        case dnsHijack = 2
+    }
+
     public enum Failure: Error, Equatable, CustomStringConvertible {
         case invalid, io, flushFailed, stopped, code(Int32)
         init(_ rc: Int32) {
@@ -46,12 +52,13 @@ public final class Gateway: @unchecked Sendable {
     /// Boxed callback context; kept alive until `cch_gateway_stop` returns.
     private final class Context {
         let queue: DispatchQueue
-        let handler: (State, UInt64) -> Void
+        let handler: (State, UInt64, PauseReason) -> Void
         let onFlushFailure: (() -> Void)?
         let flushLatch: FlushLatch
         private let lock = NSLock()
         private var _epoch: UInt64 = 0
-        init(queue: DispatchQueue, handler: @escaping (State, UInt64) -> Void, onFlushFailure: (() -> Void)?,
+        private weak var _gateway: Gateway?
+        init(queue: DispatchQueue, handler: @escaping (State, UInt64, PauseReason) -> Void, onFlushFailure: (() -> Void)?,
              flushLatch: FlushLatch) {
             self.queue = queue
             self.handler = handler
@@ -59,6 +66,8 @@ public final class Gateway: @unchecked Sendable {
             self.flushLatch = flushLatch
         }
         var epoch: UInt64 { lock.withLock { _epoch } }
+        var currentGateway: Gateway? { lock.withLock { _gateway } }
+        func attach(_ gateway: Gateway) { lock.withLock { _gateway = gateway } }
         func advance() -> UInt64 { lock.withLock { _epoch &+= 1; return _epoch } }
     }
 
@@ -78,13 +87,21 @@ public final class Gateway: @unchecked Sendable {
 
     /// A flush failure is permanent for this handle, regardless of arming epoch. Callers without
     /// a terminal failure handler still observe the gateway as paused.
+    public convenience init(callbackQueue: DispatchQueue = .main, onFlushFailure: (() -> Void)? = nil,
+                            onStateEpoch: @escaping (State, UInt64) -> Void) throws {
+        try self.init(callbackQueue: callbackQueue, onFlushFailure: onFlushFailure,
+                      onStateChange: { state, epoch, _ in onStateEpoch(state, epoch) })
+    }
+
+    /// A flush failure is permanent for this handle, regardless of arming epoch. Callers receive
+    /// the gateway's pause reason when `.pausedDisconnected` is reported for the active epoch.
     public init(callbackQueue: DispatchQueue = .main, onFlushFailure: (() -> Void)? = nil,
-                onStateEpoch: @escaping (State, UInt64) -> Void) throws {
+                onStateChange: @escaping (State, UInt64, PauseReason) -> Void) throws {
         var fds: [Int32] = [-1, -1]
         let rc = fds.withUnsafeMutableBufferPointer { cch_gateway_socketpair($0.baseAddress) }
         guard rc == Int32(CCH_GATEWAY_OK) else { throw Failure(rc) }
         let latch = self.flushLatch
-        let ctx = Unmanaged.passRetained(Context(queue: callbackQueue, handler: onStateEpoch,
+        let ctx = Unmanaged.passRetained(Context(queue: callbackQueue, handler: onStateChange,
                                                  onFlushFailure: onFlushFailure, flushLatch: latch))
         var out: OpaquePointer?
         let callback: CchGatewayStateCallback = { state, raw in
@@ -99,7 +116,15 @@ public final class Gateway: @unchecked Sendable {
             }
             let s = State(rawValue: state) ?? .pausedDisconnected
             let epoch = ctx.epoch // read on the Rust thread, at emission time
-            ctx.queue.async { ctx.handler(s, epoch) }
+            ctx.queue.async {
+                let reason: PauseReason
+                if s == .pausedDisconnected, let gw = ctx.currentGateway, ctx.epoch == epoch {
+                    reason = gw.lastPauseReason
+                } else {
+                    reason = .none
+                }
+                ctx.handler(s, epoch, reason)
+            }
         }
         let started = cch_gateway_start(fds[0], callback, ctx.toOpaque(), &out)
         close(fds[0]) // start dup()s it (or failed); our copy is no longer needed
@@ -110,6 +135,7 @@ public final class Gateway: @unchecked Sendable {
         handle = out
         guestFD = fds[1]
         context = ctx
+        ctx.takeUnretainedValue().attach(self)
     }
 
     deinit { stop() }
@@ -167,6 +193,14 @@ public final class Gateway: @unchecked Sendable {
             _ = cch_gateway_stop(h)
             context.release()
             close(guestFD)
+        }
+    }
+
+    /// Read-only query of the most recent automatic pause reason (serialized with handle calls).
+    public var lastPauseReason: PauseReason {
+        serial.sync {
+            guard let h = handle else { return .none }
+            return PauseReason(rawValue: cch_gateway_last_pause_reason(h)) ?? .none
         }
     }
 

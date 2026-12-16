@@ -1,4 +1,13 @@
-use std::{future::pending, io, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    io,
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicI32, Ordering},
+    },
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use smoltcp::wire::Icmpv4DstUnreachable;
@@ -16,7 +25,10 @@ use crate::{
     config::{LinkSpec, ProxyConfig},
     core::{FlowId, LinkCore},
     dns,
-    health::{self, DialLimiter, Health, Timing},
+    health::{
+        self, AdmissionOutcome, BackfillOutcome, ConfirmOutcome, Connection, DialLimiter, Health,
+        Timing,
+    },
     link::{Frame, FrameLink, FrameSource},
     output::{self, OutputQueue},
     packet::{self, L2},
@@ -38,6 +50,14 @@ pub(crate) enum State {
     FlushFailed = -3,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(i32)]
+pub(crate) enum PauseReason {
+    None = 0,
+    ProbeFailed = 1,
+    DnsHijack = 2,
+}
+
 pub(crate) enum Change {
     SetProxy(ProxyConfig),
     Pause,
@@ -50,12 +70,14 @@ pub(crate) struct Command {
 }
 
 enum ProbeResult {
-    Admission(Option<Health>),
+    Admission(AdmissionOutcome),
+    Backfill(BackfillOutcome),
     Confirmation {
-        health: Health,
+        health: Box<Health>,
         began: Instant,
         fast_fail: bool,
-        verified: Option<Instant>,
+        cold_deadline: Instant,
+        outcome: ConfirmOutcome,
     },
 }
 
@@ -63,6 +85,14 @@ struct Upstream {
     proxy: ProxyConfig,
     dns: dns::Pool,
     activity: Activity,
+    generation: u64,
+    hijack: mpsc::UnboundedSender<(u64, IpAddr)>,
+}
+
+impl Upstream {
+    fn report_hijack(&self, ip: IpAddr) {
+        let _ = self.hijack.send((self.generation, ip));
+    }
 }
 
 struct Gateway {
@@ -73,9 +103,14 @@ struct Gateway {
     generation: watch::Sender<u64>,
     tasks: JoinSet<Option<FlowId>>,
     state: State,
+    pause_reason: Arc<AtomicI32>,
     upstream: Option<Arc<Upstream>>,
     timing: Timing,
     health: Option<Health>,
+    pending_backfill: Option<(usize, Connection)>,
+    confirm_backfill_tx: Option<oneshot::Sender<()>>,
+    hijack_tx: mpsc::UnboundedSender<(u64, IpAddr)>,
+    hijack_rx: mpsc::UnboundedReceiver<(u64, IpAddr)>,
     probes: JoinSet<ProbeResult>,
     limiter: &'static DialLimiter,
     udp_dns_slots: Arc<Semaphore>,
@@ -84,11 +119,13 @@ struct Gateway {
 pub(crate) async fn run(
     link: FrameLink,
     commands: mpsc::UnboundedReceiver<Command>,
+    pause_reason: Arc<AtomicI32>,
     state_changed: impl Fn(State),
 ) -> io::Result<()> {
     run_inner(
         link,
         commands,
+        pause_reason,
         state_changed,
         health::PRODUCTION,
         &health::STEADY_DIALS,
@@ -100,22 +137,25 @@ pub(crate) async fn run(
 pub(crate) async fn run_with_probe_timing(
     link: FrameLink,
     commands: mpsc::UnboundedReceiver<Command>,
+    pause_reason: Arc<AtomicI32>,
     state_changed: impl Fn(State),
     timing: Timing,
     limiter: &'static DialLimiter,
 ) -> io::Result<()> {
-    run_inner(link, commands, state_changed, timing, limiter).await
+    run_inner(link, commands, pause_reason, state_changed, timing, limiter).await
 }
 
 async fn run_inner(
     link: FrameLink,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    pause_reason: Arc<AtomicI32>,
     state_changed: impl Fn(State),
     timing: Timing,
     limiter: &'static DialLimiter,
 ) -> io::Result<()> {
     let (queue, outgoing) = mpsc::channel(FRAME_QUEUE);
     let (generation, read_generation) = watch::channel(0);
+    let (hijack_tx, hijack_rx) = mpsc::unbounded_channel();
     let addressing =
         Addressing::from_spec(&LinkSpec::vm("vm", LinkSpec::MAC)).map_err(io::Error::other)?;
     if addressing.mtu != link.mtu {
@@ -125,6 +165,7 @@ async fn run_inner(
         ));
     }
     let core = Arc::new(Mutex::new(LinkCore::new(&addressing, queue.clone())));
+    pause_reason.store(PauseReason::None as i32, Ordering::Release);
     let mut gateway = Gateway {
         addressing,
         core,
@@ -133,9 +174,14 @@ async fn run_inner(
         generation,
         tasks: JoinSet::new(),
         state: State::PausedDisconnected,
+        pause_reason,
         upstream: None,
         timing,
         health: None,
+        pending_backfill: None,
+        confirm_backfill_tx: None,
+        hijack_tx,
+        hijack_rx,
         probes: JoinSet::new(),
         limiter,
         udp_dns_slots: Arc::new(Semaphore::new(MAX_DNS)),
@@ -148,7 +194,7 @@ async fn run_inner(
         .await;
     if gateway.upstream.is_some() {
         // Link failure must also close all upstream TCP and DNS, even if sending RST is impossible.
-        gateway.revoke(None).await;
+        gateway.revoke(None, PauseReason::ProbeFailed).await;
         state_changed(gateway.state);
     }
     writer.abort();
@@ -181,7 +227,7 @@ impl Gateway {
                 command = commands.recv() => {
                     let Some(Command { change, done }) = command else {
                         let previous = self.state;
-                        self.revoke(None).await;
+                        self.revoke(None, PauseReason::None).await;
                         if previous != State::FlushFailed {
                             state_changed(self.state);
                         }
@@ -193,7 +239,7 @@ impl Gateway {
                         Change::SetProxy(proxy) => Some(proxy),
                         Change::Pause | Change::Stop => None,
                     };
-                    let delivered = self.revoke(proxy).await;
+                    let delivered = self.revoke(proxy, PauseReason::None).await;
                     if self.state != previous {
                         state_changed(self.state);
                     }
@@ -203,38 +249,174 @@ impl Gateway {
                     }
                 }
                 terminated = &mut *writer => return terminated.map_err(io::Error::other)?,
-                Some(result) = self.probes.join_next() => {
-                    let result = result.map_err(io::Error::other)?;
-                    let upstream = self.upstream.as_ref().expect("probe has an upstream");
-                    match result {
-                        ProbeResult::Admission(Some(health)) => {
-                            if let Some(index) = health.primary_resolver_index() {
-                                upstream.dns.set_preferred(index);
-                            }
-                            self.health = Some(health);
-                            self.state = State::Connected;
-                            state_changed(self.state);
+                Some((epoch_gen, _ip)) = self.hijack_rx.recv() => {
+                    if epoch_gen == *self.generation.borrow() {
+                        self.revoke(None, PauseReason::DnsHijack).await;
+                        state_changed(self.state);
+                    }
+                }
+                Some(first) = self.probes.join_next() => {
+                    let mut ready = vec![first];
+                    while let Some(next) = self.probes.try_join_next() {
+                        ready.push(next);
+                    }
+                    let mut results = Vec::with_capacity(ready.len());
+                    for item in ready {
+                        results.push(item.map_err(io::Error::other)?);
+                    }
+                    let current_gen = *self.generation.borrow();
+                    let mut pending_hijack = false;
+                    while let Ok((epoch_gen, _ip)) = self.hijack_rx.try_recv() {
+                        if epoch_gen == current_gen {
+                            pending_hijack = true;
                         }
-                        ProbeResult::Confirmation {
-                            mut health,
-                            began,
-                            fast_fail,
-                            verified,
-                        } if verified.is_some()
-                            || upstream.activity.last_received_since(began).is_some() =>
-                        {
-                            if let Some(at) = verified
-                                .or_else(|| upstream.activity.last_received_since(began))
-                            {
+                    }
+                    let saw_probe_hijack = results.iter().any(|res| {
+                        matches!(
+                            res,
+                            ProbeResult::Admission(AdmissionOutcome::FatalHijack)
+                                | ProbeResult::Backfill(BackfillOutcome::FatalHijack)
+                                | ProbeResult::Confirmation {
+                                    outcome: ConfirmOutcome::FatalHijack,
+                                    ..
+                                }
+                        )
+                    });
+                    if pending_hijack || saw_probe_hijack {
+                        self.revoke(None, PauseReason::DnsHijack).await;
+                        state_changed(self.state);
+                        continue;
+                    }
+
+                    let mut admissions = Vec::new();
+                    let mut backfills = Vec::new();
+                    let mut confirmations = Vec::new();
+                    for res in results {
+                        match res {
+                            ProbeResult::Admission(outcome) => admissions.push(outcome),
+                            ProbeResult::Backfill(outcome) => backfills.push(outcome),
+                            ProbeResult::Confirmation {
+                                health,
+                                began,
+                                fast_fail,
+                                cold_deadline,
+                                outcome,
+                            } => confirmations.push((health, began, fast_fail, cold_deadline, outcome)),
+                        }
+                    }
+
+                    let mut revoked = false;
+                    for outcome in admissions {
+                        let upstream = Arc::clone(self.upstream.as_ref().expect("probe has an upstream"));
+                        match outcome {
+                            AdmissionOutcome::Connected {
+                                health,
+                                verified_indices,
+                                pending,
+                            } => {
+                                for idx in verified_indices.into_iter().flatten() {
+                                    upstream.dns.allow_resolver(idx);
+                                }
+                                if let Some(index) = health.primary_resolver_index() {
+                                    upstream.dns.set_preferred(index);
+                                }
+                                self.health = Some(*health);
+                                if let Some(pending) = pending {
+                                    self.probes.spawn(async move {
+                                        ProbeResult::Backfill(pending.complete().await)
+                                    });
+                                }
+                                self.pause_reason
+                                    .store(PauseReason::None as i32, Ordering::Release);
+                                self.state = State::Connected;
+                                state_changed(self.state);
+                            }
+                            AdmissionOutcome::Failed => {
+                                self.revoke(None, PauseReason::ProbeFailed).await;
+                                state_changed(self.state);
+                                revoked = true;
+                                break;
+                            }
+                            AdmissionOutcome::FatalHijack => unreachable!("handled above"),
+                        }
+                    }
+                    if revoked {
+                        continue;
+                    }
+
+                    for outcome in backfills {
+                        let upstream = Arc::clone(self.upstream.as_ref().expect("backfill has an upstream"));
+                        match outcome {
+                            BackfillOutcome::Added { index, connection } => {
+                                upstream.dns.allow_resolver(index);
+                                if let Some(health) = self.health.as_mut() {
+                                    if health.merge_backfill(index, connection) {
+                                        upstream.dns.set_preferred(index);
+                                    }
+                                } else {
+                                    if let Some((_, old)) =
+                                        self.pending_backfill.replace((index, connection))
+                                    {
+                                        old.close();
+                                    }
+                                    if let Some(tx) = self.confirm_backfill_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                            }
+                            BackfillOutcome::Exhausted => {}
+                            BackfillOutcome::FatalHijack => unreachable!("handled above"),
+                        }
+                    }
+
+                    for (mut health, began, fast_fail, cold_deadline, outcome) in confirmations {
+                        self.confirm_backfill_tx = None;
+                        let upstream = Arc::clone(self.upstream.as_ref().expect("confirm has an upstream"));
+                        let stashed = self.pending_backfill.take();
+                        let merge_stashed = |h: &mut Health, s: Option<(usize, Connection)>| -> bool {
+                            if let Some((index, connection)) = s {
+                                upstream.dns.allow_resolver(index);
+                                if h.merge_backfill(index, connection) {
+                                    upstream.dns.set_preferred(index);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        match outcome {
+                            ConfirmOutcome::Verified(at) => {
+                                merge_stashed(&mut health, stashed);
                                 health.mark_verified(at);
+                                upstream.activity.on_confirmation_succeeded(fast_fail, began);
+                                self.health = Some(*health);
                             }
-                            upstream.activity.on_confirmation_succeeded(fast_fail, began);
-                            self.health = Some(health);
-                        }
-                        _ => {
-                            // Wait for explicit reconfiguration after a failed admission or confirmation.
-                            self.revoke(None).await;
-                            state_changed(self.state);
+                            ConfirmOutcome::RetryWithBackfill => {
+                                merge_stashed(&mut health, stashed);
+                                health.clear_recheck_delay();
+                                self.health = Some(*health);
+                            }
+                            ConfirmOutcome::Failed => {
+                                if let Some(at) = upstream.activity.last_received_since(began) {
+                                    merge_stashed(&mut health, stashed);
+                                    health.mark_verified(at);
+                                    upstream.activity.on_confirmation_succeeded(fast_fail, began);
+                                    self.health = Some(*health);
+                                } else if merge_stashed(&mut health, stashed)
+                                    && Instant::now() < cold_deadline
+                                {
+                                    // Backfill arrived while confirm was running on a single broken
+                                    // path: merge without refreshing last_verified and verify the
+                                    // newly added path within the original cold_deadline.
+                                    health.clear_recheck_delay();
+                                    self.health = Some(*health);
+                                } else {
+                                    self.revoke(None, PauseReason::ProbeFailed).await;
+                                    state_changed(self.state);
+                                    break;
+                                }
+                            }
+                            ConfirmOutcome::FatalHijack => unreachable!("handled above"),
                         }
                     }
                 }
@@ -247,21 +429,31 @@ impl Gateway {
                             && check.due <= began
                         {
                             let limiter = self.limiter;
+                            let backfill_rx = if health.needs_backfill() {
+                                let (tx, rx) = oneshot::channel();
+                                self.confirm_backfill_tx = Some(tx);
+                                Some(rx)
+                            } else {
+                                self.confirm_backfill_tx = None;
+                                None
+                            };
                             self.probes.spawn(async move {
-                                let verified = health
+                                let outcome = health
                                     .confirm(
                                         &upstream.proxy,
                                         limiter,
                                         &upstream.activity,
                                         check,
                                         began,
+                                        backfill_rx,
                                     )
                                     .await;
                                 ProbeResult::Confirmation {
-                                    health,
+                                    health: Box::new(health),
                                     began,
                                     fast_fail: check.fast_fail,
-                                    verified,
+                                    cold_deadline: check.cold_deadline,
+                                    outcome,
                                 }
                             });
                         } else {
@@ -285,21 +477,26 @@ impl Gateway {
         }
     }
 
-    async fn revoke(&mut self, proxy: Option<ProxyConfig>) -> bool {
+    async fn revoke(&mut self, proxy: Option<ProxyConfig>, reason: PauseReason) -> bool {
         // The old streams are already gone. This guest link can never be armed again.
         if self.state == State::FlushFailed {
             return false;
         }
+        self.pause_reason.store(reason as i32, Ordering::Release);
         self.state = State::PausedDisconnected;
-        // Drop the pool owner, then join cancellation of every remaining pool
-        // borrower. Both idle and in-flight DNS sockets are gone before ACK/RST.
+        // Drop the pool owner, stashed backfill socket (keeping SO_LINGER(0) -> RST),
+        // then join cancellation of every remaining pool borrower and background probe.
+        // Both idle and in-flight DNS/backfill sockets are gone before ACK/RST.
         self.upstream = None;
         self.health = None;
+        self.pending_backfill = None;
+        self.confirm_backfill_tx = None;
         let generation = *self.generation.borrow() + 1;
         self.generation.send_replace(generation);
         // Current-thread runtime: between changing the gate and aborting, no data task can run.
         self.core.lock().revoke(generation);
         tokio::join!(self.probes.shutdown(), self.tasks.shutdown());
+        while self.hijack_rx.try_recv().is_ok() {}
         let delivered = timeout(RESET_FLUSH_TIMEOUT, async {
             loop {
                 let (blocked, _) = self.core.lock().egress();
@@ -324,6 +521,8 @@ impl Gateway {
                 proxy,
                 dns: dns::Pool::default(),
                 activity: Activity::new(Arc::clone(&self.notify), self.timing.stall),
+                generation,
+                hijack: self.hijack_tx.clone(),
             });
             self.upstream = Some(Arc::clone(&upstream));
             let timing = self.timing;
@@ -419,19 +618,25 @@ impl Gateway {
         let task = self.tasks.spawn(async move {
             let mut guest = SmolTcpStream::new(Arc::clone(&link), flow, Arc::clone(&notify));
             if dns {
-                if upstream
+                match upstream
                     .dns
                     .tcp(&upstream.proxy, &mut guest, &upstream.activity)
                     .await
-                    .is_ok()
                 {
-                    let _ = guest.shutdown().await;
-                    // Allow an idle keep-alive guest to reply with FIN so `core.finished`
-                    // does not abort a `FinWait1`/`FinWait2` socket. Half-closing guests
-                    // (already in `LastAck`) return `Ok(0)` immediately.
-                    let _ = timeout(Duration::from_secs(1), guest.read(&mut [0u8; 1])).await;
-                } else {
-                    guest.abort();
+                    Ok(()) => {
+                        let _ = guest.shutdown().await;
+                        // Allow an idle keep-alive guest to reply with FIN so `core.finished`
+                        // does not abort a `FinWait1`/`FinWait2` socket. Half-closing guests
+                        // (already in `LastAck`) return `Ok(0)` immediately.
+                        let _ = timeout(Duration::from_secs(1), guest.read(&mut [0u8; 1])).await;
+                    }
+                    Err(dns::TcpDnsError::FatalHijack(ip)) => {
+                        upstream.report_hijack(ip);
+                        guest.abort();
+                    }
+                    Err(dns::TcpDnsError::Io) => {
+                        guest.abort();
+                    }
                 }
             } else {
                 let dial_started = Instant::now();
@@ -481,12 +686,18 @@ impl Gateway {
         let generation = *self.generation.borrow();
         self.tasks.spawn(async move {
             let _slot = slot;
-            if let Some(reply) = upstream
+            match upstream
                 .dns
                 .udp(&upstream.proxy, &query, limit, &upstream.activity)
                 .await
             {
-                output::enqueue(&queue, generation, packet::udp(l2, from, to, &reply));
+                dns::DnsReply::Reply(reply) => {
+                    output::enqueue(&queue, generation, packet::udp(l2, from, to, &reply));
+                }
+                dns::DnsReply::Drop => {}
+                dns::DnsReply::FatalHijack(ip) => {
+                    upstream.report_hijack(ip);
+                }
             }
             None
         });

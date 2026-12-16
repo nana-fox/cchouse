@@ -18,7 +18,7 @@ mod socks5;
 mod stream;
 
 pub use config::TCP_DNS_RESOLVERS;
-pub use policy::is_blocked_ip as is_reserved_ipv4;
+pub use policy::{is_blocked_ip as is_reserved_ipv4, is_reserved_ip};
 
 #[cfg(test)]
 mod e2e;
