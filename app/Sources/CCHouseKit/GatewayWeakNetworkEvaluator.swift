@@ -164,11 +164,16 @@ struct GatewayWeakNetworkEvaluator {
 
         // Require strictly consecutive healthy recovery proofs after `lastSlowSeq`:
         // any intervening non-healthy sample (e.g. `.business`, warm-after-cold-hedge, or slow warm)
-        // resets the consecutive counter to 0.
+        // resets the consecutive counter to 0. Once `recoveryHealthyCount` consecutive healthy proofs
+        // are observed (with no later slow cold sample), break immediately so a trailing `.business`
+        // sample arriving before the next poll cannot make batched vs split polling disagree.
         var consecutiveHealthy = 0
         for sample in activeSamples where sample.seq > lastSlowSeq {
             if isHealthyRecoverySample(sample, lastAdmitMs: stats.lastAdmitMs, thresholds: thresholds) {
                 consecutiveHealthy += 1
+                if consecutiveHealthy >= thresholds.recoveryHealthyCount {
+                    break
+                }
             } else {
                 consecutiveHealthy = 0
             }

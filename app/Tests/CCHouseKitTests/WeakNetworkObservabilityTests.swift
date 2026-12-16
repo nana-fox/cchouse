@@ -728,6 +728,54 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         XCTAssertFalse(evalConsecutiveRecovered.state.isDegraded, "2 consecutive healthy proofs must clear degraded")
         XCTAssertEqual(evalConsecutiveRecovered.state.recoveredAfterSeq, 11)
         XCTAssertEqual(evalConsecutiveRecovered.state.recoveredAtMonotonicMs, 80_000)
+
+        // Poll-phase invariance: "3 slow -> healthy -> healthy -> business" must yield identical
+        // recovery whether observed in a single batched poll or split across two polls, and stay green on next poll.
+        let splitPoll1Stats = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 42_000,
+            lastAdmitMs: 910,
+            totalRounds: 5,
+            samples: degraded300.samples + [
+                sample(seq: 4, ms: 36_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 300),
+                sample(seq: 5, ms: 40_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 290),
+            ]
+        )
+        let trailingBusinessStats = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 45_000,
+            lastAdmitMs: 910,
+            totalRounds: 6,
+            samples: splitPoll1Stats.samples + [
+                sample(seq: 6, ms: 44_000, hadWarm: true, startedCold: false, winner: .business, firstProofMs: 110),
+            ]
+        )
+        let nextPollStats = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 50_000,
+            lastAdmitMs: 910,
+            totalRounds: 6,
+            samples: trailingBusinessStats.samples
+        )
+
+        // Split path: poll 1 sees seq 1..5 (recovers), poll 2 sees seq 1..6 (trailing business), poll 3 repeats.
+        let split1 = GatewayWeakNetworkEvaluator.evaluate(stats: splitPoll1Stats, previous: eval5a.state)
+        XCTAssertFalse(split1.state.isDegraded)
+        let split2 = GatewayWeakNetworkEvaluator.evaluate(stats: trailingBusinessStats, previous: split1.state)
+        XCTAssertFalse(split2.state.isDegraded)
+        XCTAssertEqual(split2.activeSlowColdCount, 0)
+        let split3 = GatewayWeakNetworkEvaluator.evaluate(stats: nextPollStats, previous: split2.state)
+        XCTAssertFalse(split3.state.isDegraded)
+        XCTAssertEqual(split3.activeSlowColdCount, 0)
+
+        // Batched path: single poll sees seq 1..6 directly (healthy -> healthy -> business), poll 2 repeats.
+        let batched1 = GatewayWeakNetworkEvaluator.evaluate(stats: trailingBusinessStats, previous: eval5a.state)
+        XCTAssertFalse(batched1.state.isDegraded, "batched healthy -> healthy -> business must match split recovery")
+        XCTAssertEqual(batched1.activeSlowColdCount, 0)
+        XCTAssertEqual(batched1.state.recoveredAfterSeq, 6)
+        let batched2 = GatewayWeakNetworkEvaluator.evaluate(stats: nextPollStats, previous: batched1.state)
+        XCTAssertFalse(batched2.state.isDegraded, "next poll after batched recovery must remain green")
+        XCTAssertEqual(batched2.activeSlowColdCount, 0)
     }
 
     @MainActor
