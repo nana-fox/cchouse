@@ -234,6 +234,28 @@ public enum FileOps {
             guard fsync(fd) == 0 else { throw POSIXError(op: "fsync", code: errno) }
         }
 
+        /// Atomically renames `oldName` to `newName` without overwriting any existing entry
+        /// (including case-insensitive aliases on APFS). Never falls back to non-exclusive `renameat`;
+        /// throws `POSIXError(code: EEXIST)` if taken or `POSIXError(code: ENOTSUP)` if unsupported.
+        public func renameEntryExclusive(from oldName: String, to newName: String) throws {
+            try renameEntryExclusive(from: oldName, to: newName) { dirFD, from, to in
+                renameatx_np(dirFD, from, dirFD, to, UInt32(RENAME_EXCL))
+            }
+        }
+
+        internal func renameEntryExclusive(
+            from oldName: String,
+            to newName: String,
+            renameSyscall: (Int32, String, String) -> Int32
+        ) throws {
+            try Self.validateComponent(oldName)
+            try Self.validateComponent(newName)
+            guard renameSyscall(fd, oldName, newName) == 0 else {
+                throw POSIXError(op: "renameatx_np", code: errno)
+            }
+            guard fsync(fd) == 0 else { throw POSIXError(op: "fsync", code: errno) }
+        }
+
         public func unlinkEntry(_ name: String) throws {
             try Self.validateComponent(name)
             if unlinkat(fd, name, 0) != 0 {

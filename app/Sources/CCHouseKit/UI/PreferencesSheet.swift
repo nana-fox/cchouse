@@ -12,10 +12,18 @@ struct PreferencesSheet: View {
     /// Offscreen snapshots pin the machine-dependent rows.
     var previewCLIStatus: CLIInstaller.Status? = nil
     var previewUsage: MaintenanceCenter.DiskReport? = nil
+    var previewRelayPresets: [RelayPresetSummary]? = nil
+
+    @State private var renamingPresetID: UUID? = nil
+    @State private var renameDraft = ""
+    @State private var presetActionError: String? = nil
 
     var body: some View {
         CCSheet("偏好设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
             CCGroupBox { AppearancePreferenceRows() }
+            if !relayPresets.isEmpty {
+                CCGroupBox { relayPresetsSection }
+            }
             CCGroupBox {
                 if model.baseNeedsSetup {
                     baseSetupRow
@@ -43,6 +51,7 @@ struct PreferencesSheet: View {
     }
 
     private var usage: MaintenanceCenter.DiskReport? { previewUsage ?? model.maintenance.usage }
+    private var relayPresets: [RelayPresetSummary] { previewRelayPresets ?? model.relayPresetSummaries }
 
     static let width: CGFloat = SheetLayout.standardWidth
     static let horizontalPadding: CGFloat = SheetLayout.horizontalPadding
@@ -174,6 +183,93 @@ struct PreferencesSheet: View {
                 .font(.cc(.footnote))
                 .monospacedDigit()
                 .foregroundStyle(Palette.ink2)
+        }
+    }
+
+    @ViewBuilder private var relayPresetsSection: some View {
+        HStack {
+            Text("常用前置中转")
+                .font(.cc(.footnote, weight: .medium))
+                .foregroundStyle(Palette.ink2)
+            Spacer()
+            Text("\(relayPresets.count) 个")
+                .font(.cc(.caption))
+                .monospacedDigit()
+                .foregroundStyle(Palette.ink3)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 9)
+        .padding(.bottom, 6)
+        ForEach(Array(relayPresets.enumerated()), id: \.element.id) { index, preset in
+            if index > 0 { CCGroupDivider() }
+            relayPresetRow(preset)
+        }
+        if let error = presetActionError {
+            NoteBox(tone: .red, text: error)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+        }
+    }
+
+    @ViewBuilder private func relayPresetRow(_ preset: RelayPresetSummary) -> some View {
+        if renamingPresetID == preset.id {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    CCTextField(text: $renameDraft, placeholder: "输入预设名称", accessibilityLabel: "预设名称",
+                                selectAllOnAppear: true)
+                    Button("保存") { commitPresetRename(preset.id) }
+                        .buttonStyle(.cc)
+                        .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("取消") {
+                        renamingPresetID = nil
+                        renameDraft = ""
+                        presetActionError = nil
+                    }
+                    .buttonStyle(.ccLinkQuiet)
+                }
+                Text(preset.detailLabel)
+                    .font(.cc(.caption, design: .monospaced))
+                    .foregroundStyle(Palette.ink3)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+        } else {
+            CCSettingsRow(title: preset.name, subtitle: preset.detailLabel, mono: true) {
+                HStack(spacing: 6) {
+                    Button("重命名") {
+                        presetActionError = nil
+                        renameDraft = preset.name
+                        renamingPresetID = preset.id
+                    }
+                    .buttonStyle(.ccLink)
+                    Button("删除") { deletePreset(preset.id) }
+                        .buttonStyle(.ccLinkQuiet)
+                }
+            }
+        }
+    }
+
+    private func commitPresetRename(_ id: UUID) {
+        do {
+            _ = try model.renameRelayPreset(id, to: renameDraft)
+            renamingPresetID = nil
+            renameDraft = ""
+            presetActionError = nil
+        } catch {
+            presetActionError = AccountErrorPresentation.message(error)
+        }
+    }
+
+    private func deletePreset(_ id: UUID) {
+        do {
+            _ = try model.deleteRelayPreset(id)
+            if renamingPresetID == id {
+                renamingPresetID = nil
+                renameDraft = ""
+            }
+            presetActionError = nil
+        } catch {
+            presetActionError = AccountErrorPresentation.message(error)
         }
     }
 

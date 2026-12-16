@@ -60,6 +60,8 @@
 │   ├── host-activation/        # 宿主激活专用目录（0700）
 │   │   ├── .host-activation.lock # 宿主激活记录锁（0600）
 │   │   └── state.json           # 宿主激活的原配置快照与已应用值指纹（0600）
+│   ├── relay-presets/          # 前置中转预设专用目录（0700，排除系统备份）
+│   │   └── presets.json         # 已保存的前置中转预设与中转链接（0600 原子写，不进诊断包或备份）
 │   └── backup-links/            # 备份链接撤销凭据与待核实激活记录（目录 0700、文件 0600）
 │       └── <account-id>.json    # 含账号代次与机器标识、active 与 activation_pending（不含密码）
 └── run/
@@ -92,6 +94,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 - `secrets/plugins/<account-id>/<plugin-id>.json` 按账号目录、扩展文件两级分层，避免含连字符的 ID 拼接歧义。文件记录 `account_instance_uuid`、稳定 `host_port`、令牌与令牌版本，与 `plugins.json` 实例 UUID 不符的文件视为孤儿，按 [账号事务契约](account-txn.md#扩展清理) 清扫。令牌不进入配置、日志、`argv`、诊断包或备份。
 - `secrets/plugins/` 的端口与令牌在停用、停机、重启、App 升级与重置后保持不变，只在卸载、删号或孤儿清扫时删除。
 - `secrets/host-activation/state.json` 保存宿主 Claude Code 的激活记录，包含用于还原的原配置值，可能含凭据。扩展令牌的孤儿清扫不扫描此目录。
+- `secrets/relay-presets/presets.json` 保存可复用的双跳前置中转预设（不升 `layout-version`，仍为 `3`）。目录固定 `0700`（校验非符号链接与属主并排除系统备份）、文件 `0600` 原子写入且总大小不超过 256 KiB；测试模式（`SecretStoreKind.memory`）仅驻留内存不落盘。独立子目录使其与顶层 `secrets/<account-id>.json` 及扩展令牌清扫完全隔离；解析失败时以防覆盖方式归档为 `presets.json.corrupt`（或带时间戳后缀，`0600`）并回退空列表，若归档失败则中止写入并保留原件。`secrets/relay-presets/presets.json` 预设库本身绝不进入备份与诊断包；若某环境已选用该中转链接作为自身的 `front`，则该环境自身的网络凭据遵循原有加密备份开关（`CCHBK01` 可选导出加密网络凭据，不导明文）。
 - App 启动时确保 `plugins/sha256/` 是属主为当前用户、无符号链接组件的 `0755` 真实目录，未安装扩展时为空目录。构建 VM 时只给本次以 `fixed_node` 开机的账号附加只读 VirtioFS 设备 tag `cchplugins`（独立于 `cchshare`），校验失败则不附加，账号照常开机，扩展显示存储异常。`host_direct`、`offline`、待绑定账号与备份/恢复的离线临时 VM 不附加该设备；运行中从 `offline` 热绑定的账号须重启后才有该设备，运行时按构建时记录的 `pluginDeviceAttached` 判断。
 - 客机以 `ro,nosuid,nodev,noexec` 挂载到 `/mnt/cchplugins`，不直接执行其中文件：复制前以挂载 ID 与 `fstatfs` 标志确认源目录仍来自已核验的 `noexec` 挂载，复制到客机本地 `/var/lib/cch-plugins/.store/<tree_sha256>/`（root 所有、只读），按宿主下发的树摘要核验后再执行；摘要不符拒绝启动。
 - 客机扩展数据位于客机盘 `/var/lib/cch-plugins/<plugin-id>/`（专属用户 `0700`），不在 `/home/claude` 下，重置账号时与本地存储一起随客机盘清空。

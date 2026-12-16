@@ -469,6 +469,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(sheet.contains("wizard.spec.warning"), "升级 / 更换 warnings come from NodeSheetSpec")
         XCTAssertTrue(sheet.contains("wizard.spec.latencyNote"), "the passed-state latency warning comes from NodeSheetSpec")
         XCTAssertTrue(sheet.contains("wizard.spec.exitRisks"), "the passed-state exit risk advisories come from NodeSheetSpec")
+        XCTAssertTrue(sheet.contains("wizard.spec.exitIPVerification"), "swap-relay exit IP verification comes from NodeSheetSpec")
         XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连接网络", "固定 IP", "网址解析"])
     }
 
@@ -1771,6 +1772,22 @@ final class UXSnapshotTests: XCTestCase {
                                                           previewCLIStatus: .installed(CLIInstaller.userLink),
                                                           previewUsage: Self.usageFixture),
                  model: workspace)
+        let samplePresets = [
+            RelayPresetSummary(id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+                               name: "东京中转", proto: "vless", endpointLabel: "relay-jp.example.com:443",
+                               createdAt: Date(timeIntervalSince1970: 1_760_000_100)),
+            RelayPresetSummary(id: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!,
+                               name: "备用中转", proto: "trojan", endpointLabel: "198.51.100.10:443",
+                               createdAt: Date(timeIntervalSince1970: 1_760_000_000)),
+        ]
+        let prefsPresets = PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+                                            previewUpdate: .availableDefault,
+                                            previewCLIStatus: .notInstalled,
+                                            previewUsage: Self.usageFixture,
+                                            previewRelayPresets: samplePresets)
+        XCTAssertLessThanOrEqual(fitting(prefsPresets, model: workspace).height, Self.sheetLimit)
+        try shot("preferences-relay-presets", prefsPresets, model: workspace)
+        try shot("preferences-relay-presets-dark", prefsPresets, model: workspace, dark: true)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
         let (updatingWelcome, updatingWelcomeRoot) = try makeModel(readyBase: true)
         defer { dispose(updatingWelcome, updatingWelcomeRoot) }
@@ -1793,6 +1810,47 @@ final class UXSnapshotTests: XCTestCase {
         replace.steps = [.ok("已连接"), .ok("192.0.2.10"), .ok("正常")]
         XCTAssertEqual(replace.spec.applyTitle, "更换")
         try shot("node-replace-confirm", NodeSheet(wizard: replace), model: model)
+
+        // #472: swap-relay-only edit, unchanged IP confirmation, and drifted IP warning.
+        var twoHop = fixed
+        twoHop.proxy = .init(mode: "two_hop", proto: "socks5", endpointLabel: "SOCKS5 · 192.0.2.10:1080",
+                             keychainRef: AccountConfig.keychainRef(for: twoHop.id))
+        twoHop.lastProbe = .init(ip: "203.0.113.42", location: "Los Angeles, US", isp: "Residential ISP",
+                                 latencyMs: 112, checkedAt: Date())
+        let (swapModel, swapRoot) = try makeModel(readyBase: true, account: twoHop)
+        defer { dispose(swapModel, swapRoot) }
+        try swapModel.store.secrets.save(
+            ProxySecret(exit: "socks5://exit_u:exit_p@192.0.2.10:1080", front: "trojan://old@198.51.100.10:443"),
+            for: twoHop.id
+        )
+        _ = try swapModel.saveRelayPreset(name: "东京中转", uri: "vless://9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d@relay-jp.example.com:443")
+        let swapRuntime = try XCTUnwrap(swapModel.selected)
+        let swapEdit = NodeWizard(model: swapModel, kind: .replace(swapRuntime), prefill: nil)
+        swapEdit.replacePath = .swapRelay
+        let swapEditSheet = NodeSheet(wizard: swapEdit)
+        XCTAssertLessThanOrEqual(fitting(swapEditSheet, model: swapModel).height, Self.sheetLimit)
+        try shot("node-replace-swap-relay", swapEditSheet, model: swapModel)
+        try shot("node-replace-swap-relay-dark", swapEditSheet, model: swapModel, dark: true)
+
+        let swapUnchanged = NodeWizard(model: swapModel, kind: .replace(swapRuntime), prefill: nil,
+                                       result: .init(ip: "203.0.113.42", location: "Los Angeles, US", isp: "Residential ISP", latencyMs: 96))
+        swapUnchanged.replacePath = .swapRelay
+        swapUnchanged.phase = .passed
+        swapUnchanged.steps = [.ok("96ms"), .ok("Los Angeles, US"), .ok("正常")]
+        XCTAssertEqual(swapUnchanged.spec.exitIPVerification?.tone, .unchanged)
+        let swapUnchangedSheet = NodeSheet(wizard: swapUnchanged)
+        XCTAssertLessThanOrEqual(fitting(swapUnchangedSheet, model: swapModel).height, Self.sheetLimit)
+        try shot("node-replace-swap-relay-unchanged", swapUnchangedSheet, model: swapModel)
+
+        let swapDrifted = NodeWizard(model: swapModel, kind: .replace(swapRuntime), prefill: nil,
+                                     result: .init(ip: "198.51.100.250", location: "Tokyo, JP", isp: "Other ISP", latencyMs: 118))
+        swapDrifted.replacePath = .swapRelay
+        swapDrifted.phase = .passed
+        swapDrifted.steps = [.ok("118ms"), .ok("Tokyo, JP"), .ok("正常")]
+        XCTAssertEqual(swapDrifted.spec.exitIPVerification?.tone, .drifted)
+        let swapDriftedSheet = NodeSheet(wizard: swapDrifted)
+        XCTAssertLessThanOrEqual(fitting(swapDriftedSheet, model: swapModel).height, Self.sheetLimit)
+        try shot("node-replace-swap-relay-drifted", swapDriftedSheet, model: swapModel)
         try shot("export-form", ExportBackupSheet(rt: runtime), model: model)
         try shot("export-done", ExportBackupSheet(rt: runtime, previewPhase: .done(URL(fileURLWithPath: "/tmp/audit-20261206.cchbackup"))),
                  model: model)
