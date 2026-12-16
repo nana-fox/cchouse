@@ -45,7 +45,11 @@ final class DisconnectBannerTests: XCTestCase {
         )
         XCTAssertEqual(
             DisconnectBanner.detailText(reconnecting: true, retryCount: 0, lastError: nil),
-            " · 重试中（1）"
+            ""
+        )
+        XCTAssertEqual(
+            DisconnectBanner.detailText(reconnecting: true, retryCount: 0, lastError: "TLS/REALITY 握手失败"),
+            " · TLS/REALITY 握手失败"
         )
         XCTAssertEqual(
             DisconnectBanner.detailText(reconnecting: true, retryCount: 3, lastError: nil),
@@ -96,5 +100,9 @@ final class DisconnectBannerTests: XCTestCase {
         wakeHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(wakeHost.fittingSize.height, 20)
         XCTAssertLessThanOrEqual(wakeHost.fittingSize.height, baselineHeight + 4)
+
+        let connectingHost = NSHostingView(rootView: ConnectingBanner(rt: rt).frame(width: 460).environmentObject(model))
+        connectingHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(connectingHost.fittingSize.height, baselineHeight, accuracy: 2.0)
     }
 }

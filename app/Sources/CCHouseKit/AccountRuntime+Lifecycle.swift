@@ -192,6 +192,10 @@ extension AccountRuntime {
         pendingHostPath = nil
         hostOutageReason = nil
         gatewayFlushFailed = false
+        clearInitialConnect()
+        pendingConnectProbe = nil
+        clearPendingAcceptedIP()
+        clearPendingExitConfirmation()
         netGate.open()
         guiReady = false
         claude = nil
@@ -428,7 +432,7 @@ extension AccountRuntime {
                                             pluginShare: built.pluginShareRoot,
                                             pluginStoreUnavailable: built.pluginDeviceUnavailableReason != nil,
                                             completion: completion)
-            if let secret { connectNetwork(secret: secret, userInitiated: false) }
+            if let secret { connectNetwork(secret: secret, userInitiated: false, initialIntent: true) }
             machine.start { [weak self] r in
                 // In particular a host_direct VM can finish starting after a fixed_node upgrade
                 // closed its lifecycle. Only its original .starting state may publish readiness.
@@ -813,8 +817,11 @@ extension AccountRuntime {
         guestStartup = .waiting
         guestBuild = nil
         // Per-boot network decisions never carry over: a new boot reconnects and re-checks the exit IP.
+        clearInitialConnect()
+        pendingConnectProbe = nil
+        clearPendingAcceptedIP()
+        clearPendingExitConfirmation()
         holdForUser = false
-        acceptIPChange = false
         if let error { lastError = error }
         if let stoppedVM {
             flushStartWaiters(for: stoppedVM, error.map { .failure(RuntimeError($0)) } ?? .failure(RuntimeError("已关机")))

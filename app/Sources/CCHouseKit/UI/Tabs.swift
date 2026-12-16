@@ -373,6 +373,36 @@ struct NodeCard: View {
         }
     }
 
+    struct FixedCardDisplay: Equatable {
+        let primaryText: String
+        let usesStatusStyle: Bool
+        let showsLastChecked: Bool
+        let showsLatency: Bool
+    }
+
+    static func fixedCardDisplay(pendingBinding: Bool,
+                                 networkDisplay: AccountRuntime.FixedNetworkDisplayState,
+                                 probe: AccountConfig.Probe?) -> FixedCardDisplay {
+        if pendingBinding {
+            return .init(primaryText: "待绑定网络", usesStatusStyle: true,
+                         showsLastChecked: false, showsLatency: false)
+        }
+        switch networkDisplay {
+        case .none:
+            return .init(primaryText: probe?.ip ?? "—", usesStatusStyle: false,
+                         showsLastChecked: true, showsLatency: probe != nil)
+        case .wakeVerifying:
+            return .init(primaryText: WakeVerifyingBanner.message, usesStatusStyle: true,
+                         showsLastChecked: false, showsLatency: false)
+        case .connecting:
+            return .init(primaryText: "正在连接…", usesStatusStyle: true,
+                         showsLastChecked: false, showsLatency: false)
+        case .disconnected:
+            return .init(primaryText: AccountPhase.pausedDisconnected.label, usesStatusStyle: true,
+                         showsLastChecked: false, showsLatency: false)
+        }
+    }
+
     static let highLatencyMessage = "延迟较高，使用中可能卡顿或断线"
 
     static func highLatencyNote(mode: NetworkMode, probe: AccountConfig.Probe?,
@@ -382,6 +412,13 @@ struct NodeCard: View {
             return nil
         }
         return highLatencyMessage
+    }
+
+    static func highLatencyNote(mode: NetworkMode, probe: AccountConfig.Probe?,
+                                pendingBinding: Bool,
+                                networkDisplay: AccountRuntime.FixedNetworkDisplayState) -> String? {
+        highLatencyNote(mode: mode, probe: probe, pendingBinding: pendingBinding,
+                        showsDisconnect: networkDisplay.blocksGuestSurface)
     }
 
     private func highLatencyInlineNote(_ text: String) -> some View {
@@ -419,16 +456,22 @@ struct NodeCard: View {
     private var fixedCard: some View {
         let probe = rt.displayedProbe
         let pending = NodeWizard.needsBinding(rt)
+        let networkDisplay = rt.fixedNetworkDisplayState
+        let display = Self.fixedCardDisplay(pendingBinding: pending,
+                                            networkDisplay: networkDisplay,
+                                            probe: probe)
         let flagged = pending ? nil : model.flaggedExitRecord(for: probe?.ip)
         let flaggableIP = pending ? nil : probe.flatMap { FlaggedExitStore.normalizeIP($0.ip) }
         let highLatency = Self.highLatencyNote(mode: rt.mode, probe: probe,
-                                               pendingBinding: pending, showsDisconnect: rt.showsDisconnect)
+                                               pendingBinding: pending, networkDisplay: networkDisplay)
         return Card(label: "网络", fillHeight: compact) {
             HStack(spacing: 8) {
                 if !pending {
-                    Text(probe.map { "上次检测 \(Fmt.relative($0.checkedAt))" } ?? "未检测")
-                        .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
-                        .lineLimit(1)
+                    if display.showsLastChecked {
+                        Text(probe.map { "上次检测 \(Fmt.relative($0.checkedAt))" } ?? "未检测")
+                            .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
+                            .lineLimit(1)
+                    }
                     if rt.phase == .online { NodeProbeButton(rt: rt) }
                     if let flaggableIP {
                         ExitRiskMenuButton(ip: flaggableIP, flagged: flagged, rt: rt)
@@ -438,7 +481,7 @@ struct NodeCard: View {
             }
         } content: {
             let endpointTooltip = pending ? nil : rt.config.proxy?.endpointLabel
-            let detailTooltip = [endpointTooltip, probe.map { "\($0.latencyMs)ms" }]
+            let detailTooltip = [endpointTooltip, display.showsLatency ? probe.map { "\($0.latencyMs)ms" } : nil]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             let latencyColor = highLatency != nil && rt.phase != .stopped
                 ? Palette.amber
@@ -446,10 +489,12 @@ struct NodeCard: View {
             if compact {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定网络" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                            .font(.cc(pending ? .display : .numeral(.l), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
+                        Text(display.primaryText)
+                            .font(.cc(display.usesStatusStyle ? .display : .numeral(.l),
+                                      weight: display.usesStatusStyle ? .semibold : .medium,
+                                      design: display.usesStatusStyle ? .default : .monospaced))
                             .monospacedDigit()
-                            .tracking(pending ? -0.27 : -0.7)
+                            .tracking(display.usesStatusStyle ? -0.27 : -0.7)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                             .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
@@ -461,7 +506,7 @@ struct NodeCard: View {
                             flaggedExitBadge(flagged)
                         }
                     }
-                    if !pending, let probe, !rt.showsDisconnect {
+                    if display.showsLatency, let probe {
                         Spacer(minLength: 14)
                         Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.bottom, 12)
                         HStack(alignment: .center) {
@@ -489,10 +534,14 @@ struct NodeCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .center, spacing: 24) {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(pending ? "待绑定网络" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                                .font(.cc(pending ? .display : .numeral(.xl), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
+                            Text(display.primaryText)
+                                .font(.cc(display.usesStatusStyle ? .display : .numeral(.xl),
+                                          weight: display.usesStatusStyle ? .semibold : .medium,
+                                          design: display.usesStatusStyle ? .default : .monospaced))
                                 .monospacedDigit()
-                                .tracking(pending ? -0.27 : -0.8)
+                                .tracking(display.usesStatusStyle ? -0.27 : -0.8)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                                 .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
                             Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
                                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
@@ -502,7 +551,7 @@ struct NodeCard: View {
                             }
                         }
                         Spacer(minLength: 16)
-                        if !pending, let probe, !rt.showsDisconnect {
+                        if display.showsLatency, let probe {
                             VStack(alignment: .trailing, spacing: 8) {
                                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                                     Text("\(probe.latencyMs)")
@@ -1019,11 +1068,11 @@ struct GuestSurfaceOverlay<Content: View>: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             content()
-            if showsInteractiveChrome, model.imeVisible, !rt.showsDisconnect, rt.vmState == .running {
+            if showsInteractiveChrome, model.imeVisible, !rt.showsGuestNetworkScrim, rt.vmState == .running {
                 IMEBar().padding(.bottom, 70)
             }
-            if rt.showsDisconnect {
-                Text(rt.showsWakeVerification ? WakeVerifyingBanner.message : AccountPhase.pausedDisconnected.label)
+            if let scrimTitle = BrowserChrome.networkScrimTitle(for: rt.fixedNetworkDisplayState) {
+                Text(scrimTitle)
                     .font(.cc(.title, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1034,7 +1083,7 @@ struct GuestSurfaceOverlay<Content: View>: View {
         }
         .background(Palette.canvas)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if showsInteractiveChrome, model.clipboardPaused.contains(rt.id), !rt.showsDisconnect {
+            if showsInteractiveChrome, model.clipboardPaused.contains(rt.id), !rt.showsGuestNetworkScrim {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.tap")
                     Text("点击页面后可粘贴")
@@ -1049,11 +1098,11 @@ struct GuestSurfaceOverlay<Content: View>: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            // The pill sits above the ZStack, so it must go away with the 已暂停联网 scrim (UX-1):
-            // nothing on the paused page may stay clickable except the banner's 重试 / 更换.
+            // The pill sits above the ZStack, so it must go away with the guest network scrim (UX-1):
+            // nothing on the blocked page may stay clickable except the workspace banner actions.
             // Placed at bottom-trailing (14pt inset) to stay clear of Chromium's top tab bar & window buttons.
             if showsInteractiveChrome,
-               BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsDisconnect) {
+               BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsGuestNetworkScrim) {
                 Button { model.toggleIME() } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "keyboard").font(.cc(.control))
@@ -1082,6 +1131,7 @@ struct BrowserView: View {
             (model.gatewayRestartRequired.contains(rt.id) && rt.vmState == .running)
             || WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
                                     wakeVerifying: rt.showsWakeVerification,
+                                    connecting: rt.showsConnectingBanner,
                                     error: rt.lastError,
                                     oauthPending: model.oauthPending == rt.id,
                                     startupError: rt.guestStartupError,
@@ -1099,7 +1149,7 @@ struct BrowserView: View {
             mode: rt.mode,
             pendingBinding: NodeWizard.needsBinding(rt),
             networkDegraded: rt.networkDegraded,
-            showsDisconnect: rt.showsDisconnect,
+            showsDisconnect: rt.showsGuestNetworkScrim,
             awaitingStartup: rt.awaitingGuestStartup,
             bootOverlayActive: bootOverlayActive,
             workspaceBannerActive: workspaceBannerActive,
@@ -1178,7 +1228,17 @@ struct BrowserDegradedBanner: View {
 
 /// What the browser page shows on top of the guest display.
 enum BrowserChrome {
-    /// 中文输入 pill: only on a running VM whose page is not under the disconnect scrim.
+    /// Scrim label covering the guest display whenever fixed-node networking is blocked.
+    static func networkScrimTitle(for displayState: AccountRuntime.FixedNetworkDisplayState) -> String? {
+        switch displayState {
+        case .none: return nil
+        case .wakeVerifying: return WakeVerifyingBanner.message
+        case .connecting: return ConnectingBanner.message
+        case .disconnected: return AccountPhase.pausedDisconnected.label
+        }
+    }
+
+    /// 中文输入 pill: only on a running VM whose page is not under the guest network scrim.
     static func showsControls(vmRunning: Bool, disconnected: Bool) -> Bool { vmRunning && !disconnected }
 
     /// Lowest-priority browser amber banner: active high-frequency upstream failure on a running, online

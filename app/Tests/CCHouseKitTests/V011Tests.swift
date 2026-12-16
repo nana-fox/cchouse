@@ -506,18 +506,28 @@ final class RuntimeNetworkEntryTests: XCTestCase {
     }
 
     func testManualRetryDuringUsableHostDebounceReachesNodeSelection() throws {
-        let (runtime, _, store, _) = try fixture()
+        let (runtime, gate, store, instance) = try fixture()
         defer { clean(runtime, store) }
         try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+        let gw = try runtime.makeGateway(for: instance)
+        runtime.attachGatewayForTesting(gw)
+        runtime.startUpstreamForTesting = { _, _ in throw CancellationError() }
         runtime.hostNetworkInvalidated(switched)
+        XCTAssertEqual(runtime.pendingHostPath, switched)
+        let revoked = gate.current
         runtime.reconnectNow()
-        XCTAssertEqual(runtime.retryCount, 1)
+        XCTAssertNil(runtime.pendingHostPath)
+        XCTAssertGreaterThan(gate.current, revoked, "manual retry must authorize a new connect generation")
+        XCTAssertEqual(runtime.retryCount, 0, "zero-failure host-switch retry must not fabricate retryCount")
     }
 
     func testWatcherRestorationAllowsManualRetryBeforeAutomaticRecovery() throws {
-        let (runtime, _, store, instance) = try fixture()
+        let (runtime, gate, store, instance) = try fixture()
         defer { clean(runtime, store) }
         try persistOriginalNode(runtime, store: store)
+        let gw = try runtime.makeGateway(for: instance)
+        runtime.attachGatewayForTesting(gw)
+        runtime.startUpstreamForTesting = { _, _ in throw CancellationError() }
         runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
         var recovered = false
         let watcher = HostNetworkWatcher(pathActions: .init(
@@ -531,14 +541,19 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         defer { watcher.stop() }
         watcher.observe(.init(satisfied: true, interfaces: ["en0"]))
         watcher.observe(lost)
+        let lostGen = gate.current
         runtime.reconnectNow()
+        XCTAssertEqual(gate.current, lostGen)
         XCTAssertEqual(runtime.retryCount, 0)
         XCTAssertTrue(runtime.lastError?.contains("这台 Mac 尚未联网") == true)
 
         watcher.observe(switched)
         XCTAssertFalse(recovered)
+        XCTAssertEqual(runtime.pendingHostPath, switched)
         runtime.reconnectNow()
-        XCTAssertEqual(runtime.retryCount, 1)
+        XCTAssertNil(runtime.pendingHostPath)
+        XCTAssertGreaterThan(gate.current, lostGen, "manual retry on restored path must authorize a new generation")
+        XCTAssertEqual(runtime.retryCount, 0, "zero-failure restored-path retry must not fabricate retryCount")
     }
 
     private func persistOriginalNode(_ runtime: AccountRuntime, store: AccountStore) throws {

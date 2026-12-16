@@ -103,15 +103,17 @@ extension AccountRuntime {
         netGate.open()
         resetReconnectBackoff()
         holdForUser = false
+        clearPendingAcceptedIP()
+        clearPendingExitConfirmation()
         if pendingHostPath?.satisfied == false {
-            acceptIPChange = true  // This binding was confirmed by the user. Apply it when the path returns.
             lastError = "网络设置已保存，等待这台 Mac 重新联网。"
             return
         }
         pendingHostPath = nil
         hostOutageReason = nil
+        lastError = nil
         hostRevocation.endOutage(expectedHostEpoch: hostEpoch)
-        connectNetwork(secret: secret, userInitiated: true, hostEpoch: hostEpoch)
+        connectNetwork(secret: secret, userInitiated: false, hostEpoch: hostEpoch, initialIntent: true)
     }
 
     /// Commits the binding after the old VM's stop acknowledgement, then starts the new VM.
@@ -160,6 +162,9 @@ extension AccountRuntime {
         }
         bindingRetry = nil
         liveProbe = nil
+        pendingConnectProbe = nil
+        clearPendingAcceptedIP()
+        clearPendingExitConfirmation()
         markNodeReplaced()
         config = committed
     }
