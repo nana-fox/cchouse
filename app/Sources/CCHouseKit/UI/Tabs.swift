@@ -1109,7 +1109,11 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        GuestSurfaceOverlay(rt: rt, showsInteractiveChrome: rt.vmState == .running,
+        let isAppFocused: Bool = {
+            if case .app = rt.desktopAppProjection.focus { return true }
+            return false
+        }()
+        GuestSurfaceOverlay(rt: rt, showsInteractiveChrome: rt.vmState == .running && !isAppFocused,
                             showsDegradedBanner: showsDegradedBanner) {
             if rt.vmState == .stopped {
                 Image(systemName: "globe")
@@ -1119,10 +1123,14 @@ struct BrowserView: View {
                     .stoppedPageAction(rt, model: model, titleColor: Palette.ink)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Palette.canvas)
-            } else if case .app = rt.desktopAppProjection.focus {
-                BootOverlay(text: "正在准备…")
+            } else if isAppFocused {
+                if model.desktopCoordinator.hasBrowserFocusSwitchFailure(for: rt) {
+                    BrowserFocusFallbackView(rt: rt)
+                } else {
+                    BootOverlay(text: "正在准备…")
+                }
             } else {
-                GuestDisplayRepresentable(rt: rt)
+                GuestDisplayRepresentable(rt: rt, tab: .browser)
             }
         }
     }
@@ -1218,28 +1226,55 @@ private struct BrowserControlsPillModifier: ViewModifier {
     }
 }
 
-struct GuestDisplayRepresentable: NSViewRepresentable {
+private struct BrowserFocusFallbackView: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
-    func makeNSView(context: Context) -> NSView {
-        let container = NSView()
-        attach(to: container)
-        return container
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "globe")
+                .font(.cc(.hero, weight: .light))
+                .foregroundStyle(Palette.ink3)
+                .accessibilityHidden(true)
+            Text("未能切换到浏览器")
+                .font(.cc(.title, weight: .semibold))
+                .foregroundStyle(Palette.ink)
+            Text("桌面应用窗口仍在前台，可重试切换或返回应用。")
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.ink2)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            HStack(spacing: 10) {
+                Button("返回应用") {
+                    model.setTab(.application)
+                }
+                .buttonStyle(.cc)
+                .disabled(!model.canSelectWorkspaceTab(.application))
+                Button("重试") {
+                    model.desktopCoordinator.focusDesktopWorkspace(.browser, in: rt)
+                }
+                .buttonStyle(.ccPrimary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Palette.canvas)
+    }
+}
+
+struct GuestDisplayRepresentable: NSViewRepresentable {
+    @ObservedObject var rt: AccountRuntime
+    var tab: AppModel.Tab = .application
+
+    func makeNSView(context: Context) -> GuestDisplayHost {
+        GuestDisplayHost(runtime: rt, sourceTab: tab)
     }
 
-    func updateNSView(_ container: NSView, context: Context) { attach(to: container) }
+    func updateNSView(_ host: GuestDisplayHost, context: Context) {
+        host.bind(runtime: rt, sourceTab: tab)
+    }
 
-    private func attach(to container: NSView) {
-        let v = rt.displayView()
-        guard v.superview !== container else { return }
-        v.removeFromSuperview()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(v)
-        NSLayoutConstraint.activate([
-            v.leadingAnchor.constraint(equalTo: container.leadingAnchor), v.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            v.topAnchor.constraint(equalTo: container.topAnchor), v.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        DispatchQueue.main.async { v.window?.makeFirstResponder(v) }
+    static func dismantleNSView(_ host: GuestDisplayHost, coordinator: ()) {
+        host.dismantle()
     }
 }
 
@@ -1636,6 +1671,9 @@ struct TerminalRepresentable: NSViewRepresentable {
             v.leadingAnchor.constraint(equalTo: container.leadingAnchor), v.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             v.topAnchor.constraint(equalTo: container.topAnchor), v.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
-        DispatchQueue.main.async { v.window?.makeFirstResponder(v) }
+        DispatchQueue.main.async { [weak container, weak v, weak session] in
+            guard let container, let v, let session, v.superview === container else { return }
+            _ = AppModel.shared?.focusTerminalIfAllowed(v, for: session)
+        }
     }
 }
