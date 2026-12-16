@@ -14,9 +14,35 @@ import sys
 import time
 
 
-def kill_fixture_group(pid):
+REAP_GRACE_SECONDS = 0.25
+REAP_POLL_INTERVAL_SECONDS = 0.01
+
+
+def wait_for_group_exit(pid, *, grace=REAP_GRACE_SECONDS, interval=REAP_POLL_INTERVAL_SECONDS):
+    # Wait briefly for PID 1 to finish reaping grandchildren that were already
+    # SIGKILLed before the watchdog exited, avoiding false leak reports on
+    # loaded Linux runners while still catching genuine leaks.
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # On macOS (XNU), killpg(pid, 0) can transiently return EPERM while
+            # the last member of the process group is mid-exit awaiting reap.
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval, remaining))
+
+
+def kill_fixture_group(pid, *, grace=REAP_GRACE_SECONDS):
     # The test shell leads a private session. Orphaned watchdogs and the
     # monitored command still belong to its process group after it exits.
+    if grace > 0 and wait_for_group_exit(pid, grace=grace):
+        return False
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -24,8 +50,9 @@ def kill_fixture_group(pid):
     return True
 
 
-def run_fixture(name, commands, *, limit, deadline):
+def run_fixture(name, commands, *, limit, deadline, expect_leak=False):
     started = time.monotonic()
+    timed_out = False
     child = subprocess.Popen(
         ["/bin/bash", "-c", "set -uo pipefail\n" + sys.argv[1] + "\n" + commands],
         stdin=subprocess.DEVNULL,
@@ -37,15 +64,20 @@ def run_fixture(name, commands, *, limit, deadline):
         output, errors = child.communicate(timeout=deadline)
         elapsed = time.monotonic() - started
     except subprocess.TimeoutExpired:
+        timed_out = True
         raise SystemExit(f"FAIL: {name} did not complete within {deadline}s")
     finally:
-        leaked = kill_fixture_group(child.pid)
+        leaked = kill_fixture_group(child.pid, grace=0 if timed_out else REAP_GRACE_SECONDS)
         child.wait()
 
     if elapsed >= limit:
         raise SystemExit(f"FAIL: {name} took {elapsed:.3f}s (expected < {limit}s)")
-    if leaked:
+    if leaked != expect_leak:
+        if expect_leak:
+            raise SystemExit(f"FAIL: {name} did not detect an intentionally leaked process")
         raise SystemExit(f"FAIL: {name} left processes in its fixture group")
+    if expect_leak and not wait_for_group_exit(child.pid, grace=1.0):
+        raise SystemExit(f"FAIL: {name} did not clean up leaked process group")
     return output, errors, child.returncode, elapsed
 
 
@@ -118,4 +150,14 @@ for batch in range(1, 21):
         raise SystemExit(f"FAIL: {name} expected 25 timings under 1.5s, got {timings}")
     max_elapsed = max(max_elapsed, max(timings))
 print(f"PASS: 500 pipeline command substitutions (max {max_elapsed:.3f}s, no residual processes)")
+
+# Sanity-check that the reap grace window still catches genuinely leaked children.
+run_fixture(
+    "leak detector catches orphaned background process",
+    r"""/bin/sleep 5 </dev/null >/dev/null 2>&1 &""",
+    limit=2,
+    deadline=5,
+    expect_leak=True,
+)
+print("PASS: leak detector catches orphaned background process (caught and cleaned up)")
 PY
