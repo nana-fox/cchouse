@@ -157,13 +157,34 @@ impl Paths {
     }
 }
 
+pub(super) struct WriteGuard<'a>(Option<Box<dyn FnOnce() + 'a>>);
+
+impl<'a> WriteGuard<'a> {
+    pub(super) fn new(on_drop: impl FnOnce() + 'a) -> Self {
+        Self(Some(Box::new(on_drop)))
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
+pub(super) trait WriteGate {
+    fn is_open(&self) -> bool;
+    fn begin_write(&self) -> Option<WriteGuard<'_>>;
+}
+
 pub(super) fn reconcile_system(
     user: &GuestUser,
     installed: bool,
-    gate_open: &dyn Fn() -> bool,
+    gate: &dyn WriteGate,
 ) -> Report {
     let paths = Paths::system(user);
-    reconcile(&paths, installed, gate_open, &|| {
+    reconcile(&paths, installed, gate, &|| {
         probe_permission_store_system(user)
     })
 }
@@ -171,12 +192,12 @@ pub(super) fn reconcile_system(
 pub(super) fn reconcile(
     paths: &Paths,
     installed: bool,
-    gate_open: &dyn Fn() -> bool,
+    gate: &dyn WriteGate,
     permission_store_probe: &dyn Fn() -> Option<bool>,
 ) -> Report {
     let mut report = Report::default();
 
-    if !gate_open() {
+    if !gate.is_open() {
         report.sys_action = Some(CacheAction::GateBlocked);
         report.local_action = Some(CacheAction::GateBlocked);
         report.diag(DiagCode::GateBlocked);
@@ -189,19 +210,17 @@ pub(super) fn reconcile(
             if installed {
                 match verify_preconditions(&sys_dir, paths) {
                     Ok(()) => {
-                        let action =
-                            set_sys_mime_cache(&sys_dir, paths, gate_open, &mut report);
+                        let action = set_sys_mime_cache(&sys_dir, paths, gate, &mut report);
                         report.sys_action = Some(action);
                     }
                     Err(code) => {
                         report.diag(code);
-                        let action =
-                            revoke_sys_mime_cache(&sys_dir, paths, gate_open, &mut report);
+                        let action = revoke_sys_mime_cache(&sys_dir, paths, gate, &mut report);
                         report.sys_action = Some(action);
                     }
                 }
             } else {
-                let action = revoke_sys_mime_cache(&sys_dir, paths, gate_open, &mut report);
+                let action = revoke_sys_mime_cache(&sys_dir, paths, gate, &mut report);
                 report.sys_action = Some(action);
             }
         }
@@ -214,7 +233,7 @@ pub(super) fn reconcile(
     }
 
     // Step 2 (I-18): Clean conflicting cch-desktop.desktop from /usr/local/share/applications/mimeinfo.cache.
-    let local_action = clean_local_mime_cache(paths, gate_open, &mut report);
+    let local_action = clean_local_mime_cache(paths, gate, &mut report);
     report.local_action = Some(local_action);
 
     // Step 3 (I-18): Read-only merged registration diagnostic (only check strict singleton when installed).
@@ -263,6 +282,7 @@ fn verify_preconditions(sys_dir: &File, paths: &Paths) -> Result<(), DiagCode> {
         .map_err(|_| DiagCode::DesktopEntryUntrusted)?;
     if !meta.is_file()
         || meta.uid() != paths.root_uid
+        || meta.mode() & 0o022 != 0
         || meta.nlink() != 1
         || meta.len() > MAX_DESKTOP_BYTES
     {
@@ -322,7 +342,8 @@ fn verify_desktop_entry_content(content: &str) -> Result<(), DiagCode> {
         };
         let key = key.trim();
         if key.eq_ignore_ascii_case("DBusActivatable") {
-            if value.trim().eq_ignore_ascii_case("true") {
+            // Fail-closed: GLib parses both "true" and "1" as TRUE; allow only explicit "false" or "0".
+            if !matches!(value.trim(), "false" | "0") {
                 return Err(DiagCode::DesktopEntryDbusActivatable);
             }
         } else if key == "Exec" {
@@ -412,7 +433,12 @@ fn verify_wrapper_and_diversion(paths: &Paths) -> Result<(), DiagCode> {
     let meta = wrapper_file
         .metadata()
         .map_err(|_| DiagCode::WrapperUntrusted)?;
-    if !meta.is_file() || meta.uid() != paths.root_uid {
+    if !meta.is_file()
+        || meta.uid() != paths.root_uid
+        || meta.gid() != paths.root_gid
+        || meta.mode() & 0o022 != 0
+        || meta.nlink() != 1
+    {
         return Err(DiagCode::WrapperUntrusted);
     }
     let expected = store::ENTRY_WRAPPER;
@@ -523,7 +549,7 @@ fn unlink_cache(dir: &File) -> io::Result<()> {
 fn set_sys_mime_cache(
     sys_dir: &File,
     paths: &Paths,
-    gate_open: &dyn Fn() -> bool,
+    gate: &dyn WriteGate,
     report: &mut Report,
 ) -> CacheAction {
     let existing = match read_trusted_cache(sys_dir, paths.root_uid) {
@@ -544,10 +570,10 @@ fn set_sys_mime_cache(
     if unchanged {
         return CacheAction::Unchanged;
     }
-    if !gate_open() {
+    let Some(_write_guard) = gate.begin_write() else {
         report.diag(DiagCode::GateBlocked);
         return CacheAction::GateBlocked;
-    }
+    };
     match fs_safe::replace_file(
         sys_dir,
         MIMEINFO_CACHE_FILE,
@@ -568,7 +594,7 @@ fn set_sys_mime_cache(
 fn revoke_sys_mime_cache(
     sys_dir: &File,
     paths: &Paths,
-    gate_open: &dyn Fn() -> bool,
+    gate: &dyn WriteGate,
     report: &mut Report,
 ) -> CacheAction {
     let current = match read_trusted_cache(sys_dir, paths.root_uid) {
@@ -582,10 +608,10 @@ fn revoke_sys_mime_cache(
     let Some(next) = edit_remove_claude_handler(&current) else {
         return CacheAction::Unchanged;
     };
-    if !gate_open() {
+    let Some(_write_guard) = gate.begin_write() else {
         report.diag(DiagCode::GateBlocked);
         return CacheAction::GateBlocked;
-    }
+    };
     if is_empty_minimal_mime_cache(&next) {
         match unlink_cache(sys_dir) {
             Ok(()) => {
@@ -618,7 +644,7 @@ fn revoke_sys_mime_cache(
 
 fn clean_local_mime_cache(
     paths: &Paths,
-    gate_open: &dyn Fn() -> bool,
+    gate: &dyn WriteGate,
     report: &mut Report,
 ) -> CacheAction {
     let local_dir = match open_trusted_dir(&paths.local_apps_dir, paths.root_uid, paths.root_gid) {
@@ -640,10 +666,10 @@ fn clean_local_mime_cache(
     let Some(next) = edit_strip_cch_desktop(&current) else {
         return CacheAction::Unchanged;
     };
-    if !gate_open() {
+    let Some(_write_guard) = gate.begin_write() else {
         report.diag(DiagCode::GateBlocked);
         return CacheAction::GateBlocked;
-    }
+    };
     if next.trim().is_empty() || is_empty_minimal_mime_cache(&next) {
         match unlink_cache(&local_dir) {
             Ok(()) => {
@@ -1088,6 +1114,21 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    struct TestGate(bool);
+
+    impl WriteGate for TestGate {
+        fn is_open(&self) -> bool {
+            self.0
+        }
+
+        fn begin_write(&self) -> Option<WriteGuard<'_>> {
+            self.0.then(|| WriteGuard::new(|| {}))
+        }
+    }
+
+    const OPEN_GATE: TestGate = TestGate(true);
+    const CLOSED_GATE: TestGate = TestGate(false);
+
     struct Fixture {
         root: PathBuf,
         paths: Paths,
@@ -1158,7 +1199,8 @@ mod tests {
         fn write_desktop(&self, content: &str) {
             let path = self.paths.sys_apps_dir.join("com.anthropic.Claude.desktop");
             let _ = fs::remove_file(&path);
-            fs::write(path, content).unwrap();
+            fs::write(&path, content).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
         }
 
         fn sys_cache_path(&self) -> PathBuf {
@@ -1212,7 +1254,7 @@ mod tests {
         )
         .unwrap();
         fx.write_desktop("[Desktop Entry]\nName=Claude\nExec=/var/evil %U\n");
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryInvalidExec));
         assert_eq!(report.sys_action, Some(CacheAction::Written));
         assert_eq!(
@@ -1227,7 +1269,7 @@ mod tests {
         fx.write_desktop(
             "[Desktop Entry]\nName=Claude\nExec=\"claude-desktop\" %u\nDBusActivatable = True \r\n",
         );
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(
             report
                 .diagnostics
@@ -1241,7 +1283,7 @@ mod tests {
         fx.install_valid_claude();
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         fs::write(&fx.paths.entry_path, b"#!/bin/sh\nexec /bin/evil \"$@\"\n").unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::WrapperMismatch));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1254,7 +1296,7 @@ mod tests {
         fs::write(&decoy, store::ENTRY_WRAPPER).unwrap();
         fs::remove_file(&fx.paths.entry_path).unwrap();
         symlink(&decoy, &fx.paths.entry_path).unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::WrapperUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1264,7 +1306,7 @@ mod tests {
         fx.install_valid_claude();
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         fs::remove_file(&fx.paths.real_entry_path).unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::DiversionMissing));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1282,7 +1324,7 @@ mod tests {
         let desktop = fx.paths.sys_apps_dir.join("com.anthropic.Claude.desktop");
         fs::remove_file(&desktop).unwrap();
         symlink(&target, &desktop).unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1293,7 +1335,7 @@ mod tests {
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         let desktop = fx.paths.sys_apps_dir.join("com.anthropic.Claude.desktop");
         fs::hard_link(&desktop, fx.root.join("extra-link.desktop")).unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1303,11 +1345,25 @@ mod tests {
     fn i16_accepts_quoted_and_unquoted_exec_variants_and_rejects_ambiguous_entries() {
         for valid in [
             "[Desktop Entry]\nExec=claude-desktop %U\nDBusActivatable=false\n",
+            "[Desktop Entry]\nExec=claude-desktop %U\nDBusActivatable=0\n",
             "[Desktop Entry]\nExec=/usr/bin/claude-desktop %u\n",
             "[Desktop Entry]\nExec=\"claude-desktop\" %u\n",
             "[Desktop Entry]\nExec=\"/usr/bin/claude-desktop\"\n",
         ] {
             assert_eq!(verify_desktop_entry_content(valid), Ok(()), "case: {valid}");
+        }
+        for bad_dbus in [
+            "[Desktop Entry]\nExec=claude-desktop %U\nDBusActivatable=1\n",
+            "[Desktop Entry]\nExec=claude-desktop %U\nDBusActivatable=yes\n",
+            "[Desktop Entry]\nExec=claude-desktop %U\nDBusActivatable=true\n",
+            "[Desktop Entry]\nExec=claude-desktop %U\nDBusActivatable=True\n",
+            "[Desktop Entry]\nExec=claude-desktop %U\nDBusActivatable=\n",
+        ] {
+            assert_eq!(
+                verify_desktop_entry_content(bad_dbus),
+                Err(DiagCode::DesktopEntryDbusActivatable),
+                "case: {bad_dbus}"
+            );
         }
         for invalid in [
             "[Desktop Entry]\nExec=\"/usr/bin/claude-desktop\"evil %u\n",
@@ -1335,7 +1391,7 @@ mod tests {
         fs::write(&outside, b"do-not-touch\n").unwrap();
         symlink(&outside, fx.sys_cache_path()).unwrap();
 
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert_eq!(report.writes, 0);
         assert!(report.diagnostics.contains(&DiagCode::SysMimeCacheUntrusted));
@@ -1348,7 +1404,7 @@ mod tests {
         fs::write(fx.sys_cache_path(), b"[MIME Cache]\ntext/html=chromium.desktop;\n").unwrap();
         fs::hard_link(fx.sys_cache_path(), fx.root.join("mime-hardlink")).unwrap();
 
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert_eq!(report.writes, 0);
         assert!(report.diagnostics.contains(&DiagCode::SysMimeCacheUntrusted));
@@ -1366,7 +1422,7 @@ mod tests {
         let initial = "# header comment\n[MIME Cache]\ntext/html=chromium.desktop;\nimage/png=viewer.desktop;\n\n[Other Section]\nx-scheme-handler/claude=untouched.desktop;\n";
         fs::write(fx.sys_cache_path(), initial).unwrap();
 
-        let first = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let first = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(first.sys_action, Some(CacheAction::Written));
         assert_eq!(first.writes, 1);
         assert!(first.diagnostics.is_empty());
@@ -1376,14 +1432,14 @@ mod tests {
         assert_eq!(meta1.mode() & 0o7777, 0o644);
 
         // Second run must be completely zero-write (same inode and 0 writes).
-        let second = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let second = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(second.sys_action, Some(CacheAction::Unchanged));
         assert_eq!(second.writes, 0);
         let meta2 = fs::symlink_metadata(fx.sys_cache_path()).unwrap();
         assert_eq!(meta1.ino(), meta2.ino());
 
         // Uninstall cleanup on mixed file preserves all other lines byte-for-byte.
-        let uninstall = reconcile(&fx.paths, false, &|| true, &|| Some(false));
+        let uninstall = reconcile(&fx.paths, false, &OPEN_GATE, &|| Some(false));
         assert_eq!(uninstall.sys_action, Some(CacheAction::Written));
         assert_eq!(uninstall.writes, 1);
         assert_eq!(fs::read_to_string(fx.sys_cache_path()).unwrap(), initial);
@@ -1391,7 +1447,7 @@ mod tests {
         // Fresh install creates minimal file; uninstall deletes minimal file completely.
         let fx_min = Fixture::new("i17-minimal");
         fx_min.install_valid_claude();
-        let created = reconcile(&fx_min.paths, true, &|| true, &|| Some(false));
+        let created = reconcile(&fx_min.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(created.sys_action, Some(CacheAction::Written));
         assert_eq!(created.writes, 1);
         assert_eq!(
@@ -1399,17 +1455,17 @@ mod tests {
             MINIMAL_MIME_CACHE
         );
         let meta_a = fs::symlink_metadata(fx_min.sys_cache_path()).unwrap();
-        let noop = reconcile(&fx_min.paths, true, &|| true, &|| Some(false));
+        let noop = reconcile(&fx_min.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(noop.writes, 0);
         assert_eq!(meta_a.ino(), fs::symlink_metadata(fx_min.sys_cache_path()).unwrap().ino());
 
-        let removed = reconcile(&fx_min.paths, false, &|| true, &|| Some(false));
+        let removed = reconcile(&fx_min.paths, false, &OPEN_GATE, &|| Some(false));
         assert_eq!(removed.sys_action, Some(CacheAction::Removed));
         assert_eq!(removed.writes, 1);
         assert!(!fx_min.sys_cache_path().exists());
 
         // Second uninstall on already-absent file does 0 writes.
-        let removed_again = reconcile(&fx_min.paths, false, &|| true, &|| Some(false));
+        let removed_again = reconcile(&fx_min.paths, false, &OPEN_GATE, &|| Some(false));
         assert_eq!(removed_again.sys_action, Some(CacheAction::Unchanged));
         assert_eq!(removed_again.writes, 0);
     }
@@ -1430,7 +1486,7 @@ mod tests {
         fs::write(&cch_desktop, "[Desktop Entry]\nName=cch\n").unwrap();
         let cch_ino = fs::symlink_metadata(&cch_desktop).unwrap().ino();
 
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(report.local_action, Some(CacheAction::Removed));
         assert!(!fx.local_cache_path().exists());
         assert!(report.diagnostics.is_empty());
@@ -1444,7 +1500,7 @@ mod tests {
             "[MIME Cache]\ntext/plain=editor.desktop;\nx-scheme-handler/claude=cch-desktop.desktop;extra.desktop;\n",
         )
         .unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(report.local_action, Some(CacheAction::Written));
         assert_eq!(
             fs::read_to_string(fx.local_cache_path()).unwrap(),
@@ -1469,7 +1525,7 @@ mod tests {
         let user_cache_before = fs::read(&user_cache).unwrap();
         fx.setup_portal(4242, b"HOME=/home/claude\0DISPLAY=:0\0");
 
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(true));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(true));
         assert!(
             report
                 .diagnostics
@@ -1495,7 +1551,7 @@ mod tests {
             4243,
             b"HOME=/home/claude\0XDG_CURRENT_DESKTOP=Openbox\0DISPLAY=:0\0",
         );
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.is_empty());
 
         // 4. ~/.config/mimeapps.list [Removed Associations] removing Claude triggers MergedRegistryMismatch.
@@ -1504,7 +1560,7 @@ mod tests {
             "[Removed Associations]\nx-scheme-handler/claude=com.anthropic.Claude.desktop;\n",
         )
         .unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(
             report
                 .diagnostics
@@ -1538,7 +1594,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = reconcile(&fx.paths, true, &|| false, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &CLOSED_GATE, &|| Some(false));
         assert_eq!(report.writes, 0);
         assert_eq!(report.sys_action, Some(CacheAction::GateBlocked));
         assert_eq!(report.local_action, Some(CacheAction::GateBlocked));
@@ -1553,7 +1609,7 @@ mod tests {
         let fx = Fixture::new("dir-mode");
         fx.install_valid_claude();
         fs::set_permissions(&fx.paths.sys_apps_dir, Permissions::from_mode(0o777)).unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert!(report.diagnostics.contains(&DiagCode::SysAppsDirUntrusted));
         assert!(!fx.sys_cache_path().exists());
@@ -1563,7 +1619,7 @@ mod tests {
         let mut fx = Fixture::new("wrong-uid");
         fx.install_valid_claude();
         fx.paths.root_uid = fx.paths.root_uid.wrapping_add(1);
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert!(report.diagnostics.contains(&DiagCode::SysAppsDirUntrusted));
         assert!(!fx.sys_cache_path().exists());
@@ -1577,7 +1633,7 @@ mod tests {
             "x".repeat(MAX_DESKTOP_BYTES as usize)
         );
         fx.write_desktop(&big);
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
         assert!(!fx.sys_cache_path().exists());
 
@@ -1587,7 +1643,7 @@ mod tests {
             b"[Desktop Entry]\nExec=/usr/bin/claude-desktop\n\xff\xfe\n",
         )
         .unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryInvalidUtf8));
         assert!(!fx.sys_cache_path().exists());
 
@@ -1601,7 +1657,7 @@ mod tests {
         )
         .unwrap();
         symlink(&outside, fx.local_cache_path()).unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert_eq!(report.local_action, Some(CacheAction::Refused));
         assert!(report.diagnostics.contains(&DiagCode::LocalMimeCacheUntrusted));
         assert_eq!(
@@ -1617,11 +1673,80 @@ mod tests {
             "[Added Associations]\nx-scheme-handler/claude=other.desktop;\n",
         )
         .unwrap();
-        let report = reconcile(&fx.paths, true, &|| true, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
         assert!(
             report
                 .diagnostics
                 .contains(&DiagCode::MergedRegistryMismatch)
         );
+    }
+
+    #[test]
+    fn p1_1_dbus_activatable_numeric_and_non_false_values_reject_and_revoke() {
+        for bad_val in ["1", "yes"] {
+            let fx = Fixture::new("p1-1-dbus-bad");
+            fx.install_valid_claude();
+            fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
+            fx.write_desktop(&format!(
+                "[Desktop Entry]\nExec=/usr/bin/claude-desktop %u\nDBusActivatable={bad_val}\n"
+            ));
+            let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+            assert!(
+                report
+                    .diagnostics
+                    .contains(&DiagCode::DesktopEntryDbusActivatable),
+                "DBusActivatable={bad_val} must be rejected"
+            );
+            assert_eq!(report.sys_action, Some(CacheAction::Removed));
+            assert!(!fx.sys_cache_path().exists());
+        }
+
+        // DBusActivatable=0 is explicitly false and allowed.
+        let fx = Fixture::new("p1-1-dbus-zero");
+        fx.install_valid_claude();
+        fx.write_desktop(
+            "[Desktop Entry]\nExec=/usr/bin/claude-desktop %u\nDBusActivatable=0\n",
+        );
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        assert_eq!(report.sys_action, Some(CacheAction::Written));
+        assert!(report.diagnostics.is_empty());
+        assert_eq!(
+            fs::read_to_string(fx.sys_cache_path()).unwrap(),
+            MINIMAL_MIME_CACHE
+        );
+    }
+
+    #[test]
+    fn p2_1_and_p2_2_reject_writable_desktop_and_writable_hardlinked_wrapper() {
+        // P2-2: group/world-writable .desktop rejected and revokes mimeinfo.cache.
+        let fx = Fixture::new("p2-2-desktop-mode");
+        fx.install_valid_claude();
+        fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
+        let desktop = fx.paths.sys_apps_dir.join("com.anthropic.Claude.desktop");
+        fs::set_permissions(&desktop, Permissions::from_mode(0o664)).unwrap();
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
+        assert_eq!(report.sys_action, Some(CacheAction::Removed));
+        assert!(!fx.sys_cache_path().exists());
+
+        // P2-1a: group-writable wrapper (0o775) rejected and revokes mimeinfo.cache.
+        let fx = Fixture::new("p2-1-wrapper-mode");
+        fx.install_valid_claude();
+        fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
+        fs::set_permissions(&fx.paths.entry_path, Permissions::from_mode(0o775)).unwrap();
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        assert!(report.diagnostics.contains(&DiagCode::WrapperUntrusted));
+        assert_eq!(report.sys_action, Some(CacheAction::Removed));
+        assert!(!fx.sys_cache_path().exists());
+
+        // P2-1b: hardlinked wrapper (nlink == 2) rejected and revokes mimeinfo.cache.
+        let fx = Fixture::new("p2-1-wrapper-hardlink");
+        fx.install_valid_claude();
+        fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
+        fs::hard_link(&fx.paths.entry_path, fx.root.join("wrapper-hardlink")).unwrap();
+        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        assert!(report.diagnostics.contains(&DiagCode::WrapperUntrusted));
+        assert_eq!(report.sys_action, Some(CacheAction::Removed));
+        assert!(!fx.sys_cache_path().exists());
     }
 }

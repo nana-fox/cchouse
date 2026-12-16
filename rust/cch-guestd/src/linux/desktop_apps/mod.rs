@@ -225,6 +225,8 @@ struct Inner {
     mime_cache: Option<MimeCache>,
     last_session_ready: bool,
     mime_heal_pending: bool,
+    mime_heal_writing: bool,
+    mime_heal_backoff_until: Option<Instant>,
 }
 
 impl Inner {
@@ -778,6 +780,31 @@ impl Runtime {
             && inner.active_job.is_none()
             && inner.lease.is_none()
             && !inner.reconciling
+            && !inner.mime_heal_writing
+    }
+
+    fn transaction_inactive(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .hooks
+            .lock()
+            .ok()
+            .is_some_and(|h| h.mime_heal.is_some())
+        {
+            return true;
+        }
+        store::transaction_active().is_ok_and(|active| !active)
+    }
+
+    fn rearm_mime_heal_pending(&self, backoff: Option<Duration>) {
+        if let Ok(mut inner) = self.inner.lock()
+            && !inner.shutdown
+        {
+            inner.mime_heal_pending = true;
+            if let Some(delay) = backoff {
+                inner.mime_heal_backoff_until = Some(Instant::now() + delay);
+            }
+        }
     }
 
     fn spawn_mime_heal(self: &Arc<Self>) {
@@ -799,50 +826,51 @@ impl Runtime {
             .lock()
             .is_ok_and(|inner| Self::mime_heal_gate_open_locked(&inner));
         if !gate_ok {
+            self.rearm_mime_heal_pending(None);
             return;
         }
+        let gate = RuntimeWriteGate { runtime: self };
         #[cfg(test)]
         if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.mime_heal.clone()) {
+            let Some(_write_guard) = mime_index::WriteGate::begin_write(&gate) else {
+                self.rearm_mime_heal_pending(None);
+                return;
+            };
             if let Ok(mut inner) = self.inner.lock() {
-                if !Self::mime_heal_gate_open_locked(&inner) {
-                    return;
-                }
                 inner.mime_heal_pending = false;
+                inner.mime_heal_backoff_until = None;
             }
             hook();
             return;
         }
-        match store::transaction_active() {
-            Ok(false) => {}
-            Ok(true) => {
-                if let Ok(mut inner) = self.inner.lock()
-                    && !inner.shutdown
-                {
+        if !self.transaction_inactive() {
+            self.rearm_mime_heal_pending(Some(Duration::from_secs(2)));
+            return;
+        }
+        let installed = match store::installed() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => {
+                // Transient package state read error: never revoke mimeinfo.cache; retry later.
+                self.rearm_mime_heal_pending(Some(Duration::from_secs(2)));
+                return;
+            }
+        };
+        if let Ok(mut inner) = self.inner.lock() {
+            if !Self::mime_heal_gate_open_locked(&inner) {
+                if !inner.shutdown {
                     inner.mime_heal_pending = true;
                 }
                 return;
             }
-            Err(_) => return,
-        }
-        if let Ok(mut inner) = self.inner.lock() {
-            if !Self::mime_heal_gate_open_locked(&inner) {
-                return;
-            }
             inner.mime_heal_pending = false;
+            inner.mime_heal_backoff_until = None;
         }
-        let installed = store::installed().ok().flatten().is_some();
-        let gate_open = || {
-            self.inner
-                .lock()
-                .is_ok_and(|inner| Self::mime_heal_gate_open_locked(&inner))
-                && store::transaction_active().is_ok_and(|active| !active)
-        };
-        let report = mime_index::reconcile_system(&self.user, installed, &gate_open);
+        let report = mime_index::reconcile_system(&self.user, installed, &gate);
         if report.sys_action == Some(mime_index::CacheAction::GateBlocked)
-            && let Ok(mut inner) = self.inner.lock()
-            && !inner.shutdown
+            || report.local_action == Some(mime_index::CacheAction::GateBlocked)
         {
-            inner.mime_heal_pending = true;
+            self.rearm_mime_heal_pending(None);
         }
     }
 
@@ -990,6 +1018,7 @@ impl Runtime {
             inner.last_session_ready = false;
             if inner.session.is_some() {
                 inner.mime_heal_pending = true;
+                inner.mime_heal_backoff_until = None;
             }
         }
     }
@@ -1284,6 +1313,7 @@ impl Runtime {
             let now_ready = probe.session == "ready";
             if now_ready && !inner.last_session_ready {
                 inner.mime_heal_pending = true;
+                inner.mime_heal_backoff_until = None;
             }
             inner.last_session_ready = now_ready;
             let allow_mime_heal = {
@@ -1303,6 +1333,9 @@ impl Runtime {
             };
             if allow_mime_heal
                 && inner.mime_heal_pending
+                && inner
+                    .mime_heal_backoff_until
+                    .is_none_or(|until| Instant::now() >= until)
                 && Self::mime_heal_gate_open_locked(&inner)
             {
                 inner.mime_heal_pending = false;
@@ -1589,7 +1622,7 @@ impl Runtime {
         if inner.instance_unverified {
             return Proof::Unknown;
         }
-        if inner.reconciling {
+        if inner.reconciling || inner.mime_heal_writing {
             return Proof::Busy;
         }
         // I-5: any in-flight systemd-run launch must report Busy.
@@ -1862,7 +1895,8 @@ impl Runtime {
                     let until = Instant::now() + Duration::from_secs(9);
                     while (inner.active_job.is_some()
                         || inner.reconciling
-                        || inner.any_in_flight())
+                        || inner.any_in_flight()
+                        || inner.mime_heal_writing)
                         && Instant::now() < until
                     {
                         drop(inner);
@@ -1896,6 +1930,7 @@ impl Runtime {
                         inner.released = Some(lease_id.clone());
                         if inner.mime_heal_pending && Self::mime_heal_gate_open_locked(&inner) {
                             inner.mime_cache = None;
+                            inner.mime_heal_backoff_until = None;
                             work = Some(Deferred::MimeHeal);
                         }
                     }
@@ -2632,6 +2667,7 @@ impl Runtime {
             inner.mime_cache = None;
             if job_succeeded {
                 inner.mime_heal_pending = true;
+                inner.mime_heal_backoff_until = None;
             }
             if !persisted {
                 job.state = store::JobState::Unknown;
@@ -2676,6 +2712,7 @@ impl Runtime {
             if settled_now {
                 inner.mime_cache = None;
                 inner.mime_heal_pending = true;
+                inner.mime_heal_backoff_until = None;
             }
             drop(inner);
             if settled_now && !self.maintenance {
@@ -2723,12 +2760,42 @@ impl Runtime {
             inner.mime_cache = None;
             if recovered_ok {
                 inner.mime_heal_pending = true;
+                inner.mime_heal_backoff_until = None;
             }
         }
         if recovered_ok && !self.maintenance {
             self.maybe_heal_mime_index();
         }
         admitted
+    }
+}
+
+struct RuntimeWriteGate<'a> {
+    runtime: &'a Runtime,
+}
+
+impl mime_index::WriteGate for RuntimeWriteGate<'_> {
+    fn is_open(&self) -> bool {
+        self.runtime
+            .inner
+            .lock()
+            .is_ok_and(|inner| Runtime::mime_heal_gate_open_locked(&inner))
+            && self.runtime.transaction_inactive()
+    }
+
+    fn begin_write(&self) -> Option<mime_index::WriteGuard<'_>> {
+        let mut inner = self.runtime.inner.lock().ok()?;
+        if !Runtime::mime_heal_gate_open_locked(&inner) || !self.runtime.transaction_inactive() {
+            return None;
+        }
+        inner.mime_heal_writing = true;
+        drop(inner);
+        let runtime = self.runtime;
+        Some(mime_index::WriteGuard::new(move || {
+            if let Ok(mut inner) = runtime.inner.lock() {
+                inner.mime_heal_writing = false;
+            }
+        }))
     }
 }
 
@@ -4361,5 +4428,103 @@ mod tests {
         .await
         .expect("mime heal should run when session_generation advances");
         assert!(lock_was_free.load(AtomicOrdering::SeqCst));
+    }
+
+    // P1-2 & P2-5: Quiesce waits for in-flight mime_heal_writing, proof() reports Busy until
+    // WriteGuard drops, and blocked gate re-arms mime_heal_pending so triggers are never lost.
+    #[tokio::test]
+    async fn quiesce_and_proof_wait_for_inflight_mime_heal_write_and_blocked_gate_rearms() {
+        let h = Harness::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        {
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let release_rx = Arc::clone(&release_rx);
+            h.runtime.hooks.lock().unwrap().mime_heal = Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }));
+        }
+
+        // Start mime heal on a worker thread so it blocks inside the RAII WriteGuard section.
+        let rt_heal = Arc::clone(&h.runtime);
+        let heal_thread = std::thread::spawn(move || {
+            rt_heal.maybe_heal_mime_index();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("mime heal hook should enter write section");
+
+        // While write is in flight, proof() MUST return Busy and mime_heal_writing MUST be true.
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert!(inner.mime_heal_writing);
+            assert_eq!(h.runtime.proof(&inner, None), Proof::Busy);
+        }
+
+        // Start Operation::Quiesce concurrently; it must NOT return Clear while write is in flight.
+        let quiesce_done = Arc::new(AtomicBool::new(false));
+        let quiesce_frame = serde_json::to_vec(&json!({
+            "id": "q-mime-1",
+            "guestd_boot_id": h.boot,
+            "client_session_id": h.client,
+            "session_generation": 1,
+            "op": "desktop_quiesce",
+            "lease_id": "9".repeat(32),
+            "purpose": "backup",
+        }))
+        .unwrap();
+        let conn = Arc::clone(&h.conn);
+        let done_flag = Arc::clone(&quiesce_done);
+        let quiesce_task = tokio::spawn(async move {
+            let (reply, _work) = conn.request("q-mime-1", &quiesce_frame, false).await;
+            done_flag.store(true, AtomicOrdering::SeqCst);
+            reply
+        });
+
+        // Wait until Quiesce has installed the lease, then verify it stays blocked in its wait loop.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while h.runtime.inner.lock().unwrap().lease.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("quiesce should install lease");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !quiesce_done.load(AtomicOrdering::SeqCst),
+            "quiesce must not return Clear while mime_heal_writing is active"
+        );
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert_eq!(h.runtime.proof(&inner, None), Proof::Busy);
+        }
+
+        // Release the blocked mime heal write; WriteGuard drops and Quiesce completes with Clear.
+        release_tx.send(()).unwrap();
+        heal_thread.join().unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), quiesce_task)
+            .await
+            .expect("quiesce should finish promptly after write completes")
+            .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["quiescence"]["state"], "clear");
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            assert!(!inner.mime_heal_writing);
+            assert_eq!(h.runtime.proof(&inner, None), Proof::Clear);
+        }
+
+        // P2-5: Even if mime_heal_pending was cleared before a lease arrived, maybe_heal_mime_index
+        // re-arms mime_heal_pending = true when blocked by the first gate.
+        h.runtime.inner.lock().unwrap().mime_heal_pending = false;
+        h.runtime.maybe_heal_mime_index();
+        assert!(h.runtime.inner.lock().unwrap().mime_heal_pending);
     }
 }
