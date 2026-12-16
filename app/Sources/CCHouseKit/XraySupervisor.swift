@@ -135,6 +135,11 @@ final class XraySupervisor: @unchecked Sendable {
     var degradedTimeRemaining: TimeInterval? {
         lock.withLock { _diagnostics }?.degradedTimeRemaining()
     }
+    /// Clears any active degraded latch on the current child and advances its alert baseline so
+    /// pre-online / superseded failures cannot trigger post-online degraded banners.
+    func resetDegradedWindow() {
+        lock.withLock { _diagnostics }?.resetDegradedWindow()
+    }
     /// Entered per launched child, left once its exit line is in the log.
     private let finishing = DispatchGroup()
 

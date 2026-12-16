@@ -50,7 +50,7 @@ final class WeakNetworkObservabilityTests: XCTestCase {
             byCategory: [
                 "连接上游失败": 5,
                 "域名解析失败": 1,
-                "TLS/REALITY 握手失败": 2,
+                "上游认证失败": 2,
                 // Non-allowlisted raw string must never be exported.
                 "raw \(secretNeedle) https://secret.invalid": 9,
             ]
@@ -86,7 +86,61 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         XCTAssertEqual(byCategory, [
             "连接上游失败": 5,
             "域名解析失败": 1,
-            "TLS/REALITY 握手失败": 2,
+            "上游认证失败": 2,
+        ])
+    }
+
+    func testDiagnosticsExporterKeepsUpstreamConnectCountsWithDegradedFalse() throws {
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let config = makeFixedConfig(latencyMs: 95)
+        try store.save(config)
+
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        let log = try XrayDiagnosticLog(url: root.appendingPathComponent("xray-export.log"), clock: { now })
+        for line in [
+            "[Error] failed to dial 192.0.2.1: EOF\n",
+            "[Error] failed to dial 192.0.2.2: connection reset\n",
+            "[Error] failed to dial 192.0.2.3: i/o timeout\n",
+            "[Error] dns lookup failed for example.invalid\n",
+            "[Error] failed to open connection: timeout\n",
+            "[Error] failed to dial 192.0.2.4: connection reset\n",
+            "[Error] failed to dial 192.0.2.5: eof\n",
+            "[Error] dns lookup failed for two.example.invalid\n",
+            "[Error] failed to dial 192.0.2.6: timeout\n",
+            "[Error] failed to dial 192.0.2.7: connection refused\n",
+        ] {
+            now = now.addingTimeInterval(1)
+            log.feed(Data(line.utf8))
+        }
+        let recent = log.recentFailures()
+        XCTAssertFalse(recent.isHighFrequencyDegraded)
+
+        var exporter = DiagnosticsExporter(
+            paths: paths,
+            accounts: [.init(config: config, vmState: "running", netConnected: true,
+                             lastError: nil, claudeLoggedIn: nil, claudePlan: nil,
+                             recentXrayFailures: recent)],
+            secretStore: .file,
+            appVersion: "0.1.40",
+            appBuild: "1"
+        )
+        exporter.routingTable = { "" }
+
+        let out = root.appendingPathComponent("diag-upstream-only")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        try exporter.collect(into: out)
+
+        let accountsData = try Data(contentsOf: out.appendingPathComponent("accounts.json"))
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: accountsData) as? [[String: Any]])
+        let recentJSON = try XCTUnwrap(parsed.first?["xray_recent_failures"] as? [String: Any])
+        XCTAssertEqual(recentJSON["upstream_connect_count"] as? Int, 10)
+        XCTAssertEqual(recentJSON["tls_or_auth_count"] as? Int, 0)
+        XCTAssertEqual(recentJSON["high_frequency_degraded"] as? Bool, false)
+        XCTAssertEqual(recentJSON["by_category"] as? [String: Int], [
+            "连接上游失败": 8,
+            "域名解析失败": 2,
         ])
     }
 
@@ -250,13 +304,37 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         rt.confirmGuestStartup(for: attempt, desktopReady: true)
         rt.setNetConnectedForTesting(true)
 
-        // Launch a stand-in process that emits 5 upstream connect failures and stays alive briefly.
+        // 1) Broad upstream connect / DNS / TLS handshake noise must NOT mark runtime degraded.
+        let noise = Process()
+        noise.executableURL = URL(fileURLWithPath: "/bin/sh")
+        noise.arguments = ["-c", """
+        for i in 1 2 3 4 5 6 7 8; do
+          echo "[Error] failed to dial 192.0.2.$i: connection reset"
+        done
+        echo "[Error] dns lookup failed for example.invalid"
+        echo "[Error] reality: handshake failed"
+        echo "[Warning] common/errors: tls handshake rejected"
+        sleep 5
+        """]
+        try rt.launchXrayForTesting(noise)
+        defer { noise.terminate() }
+
+        let noiseDeadline = Date().addingTimeInterval(3)
+        while rt.recentXrayFailures.byCategory["TLS/REALITY 握手失败", default: 0] < 2 && Date() < noiseDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertGreaterThanOrEqual(rt.recentXrayFailures.upstreamConnectCount, 9)
+        XCTAssertEqual(rt.recentXrayFailures.byCategory["TLS/REALITY 握手失败"], 2)
+        XCTAssertFalse(rt.networkDegraded, "upstream connect / DNS / broad TLS noise must not set networkDegraded")
+        noise.terminate()
+
+        // 2) Confirmed auth/config/REALITY failures mark runtime degraded and clear on markNodeReplaced/teardown.
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", """
-        for i in 1 2 3 4 5; do
-          echo "[Error] failed to dial 192.0.2.$i: i/o timeout"
-        done
+        echo "[Error] tls handshake: upstream auth failed"
+        echo "[Error] upstream auth failed: invalid user"
         sleep 5
         """]
         try rt.launchXrayForTesting(p)
@@ -266,12 +344,65 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         while !rt.networkDegraded && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
-        XCTAssertTrue(rt.networkDegraded, "5 upstream connect failures must mark runtime networkDegraded")
+        XCTAssertTrue(rt.networkDegraded, "2 confirmed auth failures must mark runtime networkDegraded")
         XCTAssertEqual(rt.accountStatus.dot, .degraded)
-        XCTAssertGreaterThanOrEqual(rt.recentXrayFailures.upstreamConnectCount, 5)
+        XCTAssertGreaterThanOrEqual(rt.recentXrayFailures.tlsOrAuthCount, 2)
 
-        // Teardown immediately clears networkDegraded.
+        // markNodeReplaced clears degraded state and prevents stale child latch from re-lighting it.
+        rt.markNodeReplaced()
+        XCTAssertFalse(rt.networkDegraded)
+        rt.refreshNetworkDegraded()
+        XCTAssertFalse(rt.networkDegraded)
+
+        // Teardown keeps networkDegraded cleared.
         rt.teardown(error: nil)
+        XCTAssertFalse(rt.networkDegraded)
+    }
+
+    @MainActor
+    func testPreOnlineProbeFailuresResetOnConnected() throws {
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let config = makeFixedConfig(latencyMs: 90)
+        try store.save(config)
+        let rt = AccountRuntime(config: config, store: store)
+        defer { rt.teardown(error: nil) }
+
+        // Running VM with guest ready, but network is NOT yet connected (probe/connect phase).
+        let attempt = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        let instance = try XCTUnwrap(rt.readyVM)
+        XCTAssertFalse(rt.netConnected)
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", """
+        echo "[Error] received real certificate from fallback host"
+        echo "[Error] received real certificate from fallback host"
+        sleep 5
+        """]
+        try rt.launchXrayForTesting(p)
+        defer { p.terminate() }
+
+        let probeDeadline = Date().addingTimeInterval(3)
+        while !rt.recentXrayFailures.isHighFrequencyDegraded && Date() < probeDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(rt.recentXrayFailures.isHighFrequencyDegraded, "pre-online child recorded 2 confirmed failures")
+        XCTAssertFalse(rt.networkDegraded, "must stay false before .connected")
+
+        // Gateway reports `.connected`: pre-online noise window must reset so online status starts clean.
+        rt.gatewayDidArm(4, generation: rt.hostRevocation.netGate.current)
+        rt.gatewayStateChanged(.connected, epoch: 4, instance: instance)
+
+        XCTAssertTrue(rt.netConnected)
+        XCTAssertEqual(rt.phase, .online)
+        XCTAssertFalse(rt.networkDegraded, "pre-online failures must not trigger post-online degraded banner")
+        XCTAssertFalse(rt.recentXrayFailures.isHighFrequencyDegraded)
+
+        rt.refreshNetworkDegraded()
         XCTAssertFalse(rt.networkDegraded)
     }
 

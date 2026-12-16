@@ -41,9 +41,10 @@ extension AccountRuntime {
             if networkDegraded { networkDegraded = false }
             return
         }
-        let degraded = xray.recentFailures.isHighFrequencyDegraded
+        let remaining = xray.degradedTimeRemaining
+        let degraded = remaining != nil
         if networkDegraded != degraded { networkDegraded = degraded }
-        if degraded, let remaining = xray.degradedTimeRemaining {
+        if let remaining {
             let item = DispatchWorkItem { [weak self] in
                 self?.refreshNetworkDegraded()
             }
@@ -61,6 +62,7 @@ extension AccountRuntime {
     func markNodeReplaced() {
         nodeReplacementGeneration &+= 1
         dismissedDegradedBannerGeneration = nil
+        xray.resetDegradedWindow()
         clearNetworkDegraded()
     }
     /// Thread-safe registry of active `ProxyProbe` cancellation handles for this account.
@@ -205,6 +207,7 @@ extension AccountRuntime {
         case .ignore: return
         case .connected:
             if !netConnected {
+                xray.resetDegradedWindow()
                 netConnected = true
                 networkLog.record(.connected)
             }
