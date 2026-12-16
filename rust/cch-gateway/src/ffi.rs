@@ -5,6 +5,10 @@ use std::{
     os::fd::{FromRawFd, IntoRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicI32, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -13,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     config::{LinkSpec, ProxyAuth, ProxyConfig},
-    gateway::{self, Change, Command, State},
+    gateway::{self, Change, Command, PauseReason, State},
     link::{FrameLink, socket_pair},
     policy::{BLOCKED, CchReservedIpv4Range},
 };
@@ -27,6 +31,7 @@ type StateCallback = unsafe extern "C" fn(c_int, *mut c_void);
 
 pub struct CchGateway {
     commands: mpsc::UnboundedSender<Command>,
+    pause_reason: Arc<AtomicI32>,
     thread: JoinHandle<io::Result<()>>,
 }
 
@@ -99,6 +104,8 @@ pub unsafe extern "C" fn cch_gateway_start(
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let (commands, rx) = mpsc::unbounded_channel();
         let (ready, result) = std::sync::mpsc::sync_channel(0);
+        let pause_reason = Arc::new(AtomicI32::new(PauseReason::None as i32));
+        let worker_pause_reason = Arc::clone(&pause_reason);
         let context = context as usize;
         let thread = thread::Builder::new()
             .name("cch-gateway".into())
@@ -109,7 +116,7 @@ pub unsafe extern "C" fn cch_gateway_start(
                 runtime.block_on(async move {
                     let link = FrameLink::unix_datagram(fd, LinkSpec::MTU)?;
                     let _ = ready.send(());
-                    gateway::run(link, rx, |state: State| {
+                    gateway::run(link, rx, worker_pause_reason, |state: State| {
                         if let Some(callback) = callback {
                             // SAFETY: caller keeps its function and context alive until stop returns.
                             unsafe {
@@ -129,7 +136,11 @@ pub unsafe extern "C" fn cch_gateway_start(
         }
         // SAFETY: out is writable and the handle transfers to the caller.
         unsafe {
-            *out = Box::into_raw(Box::new(CchGateway { commands, thread }));
+            *out = Box::into_raw(Box::new(CchGateway {
+                commands,
+                pause_reason,
+                thread,
+            }));
         }
         OK
     })
@@ -197,6 +208,17 @@ pub unsafe extern "C" fn cch_gateway_pause(gateway: *mut CchGateway) -> c_int {
         }
         // SAFETY: caller owns a valid handle and serializes calls.
         unsafe { &*gateway }.command(Change::Pause)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cch_gateway_last_pause_reason(gateway: *const CchGateway) -> c_int {
+    guard(|| {
+        if gateway.is_null() {
+            return INVALID;
+        }
+        // SAFETY: caller owns a valid handle and serializes calls.
+        unsafe { &*gateway }.pause_reason.load(Ordering::Acquire) as c_int
     })
 }
 

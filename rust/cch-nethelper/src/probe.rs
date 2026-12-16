@@ -214,11 +214,25 @@ fn probe_checks(
         .map_err(|_| Error::Io)?;
 
     let first = match receiver.recv().map_err(|_| Error::Io)? {
-        ProbeCheck::Https(Err(
-            error @ (Error::TlsHandshake | Error::ProxyAuth | Error::DnsHijackFakeIp(_)),
-        ))
+        ProbeCheck::Https(Err(error @ (Error::ProxyAuth | Error::DnsHijackFakeIp(_))))
         | ProbeCheck::Dns(Err(error @ (Error::ProxyAuth | Error::DnsHijackFakeIp(_)))) => {
+            if matches!(error, Error::ProxyAuth)
+                && let Ok(
+                    ProbeCheck::Https(Err(hijack @ Error::DnsHijackFakeIp(_)))
+                    | ProbeCheck::Dns(Err(hijack @ Error::DnsHijackFakeIp(_))),
+                ) = receiver.try_recv()
+            {
+                return Err(hijack);
+            }
             return Err(error);
+        }
+        ProbeCheck::Https(Err(Error::TlsHandshake)) => {
+            if let Ok(ProbeCheck::Dns(Err(fatal @ (Error::ProxyAuth | Error::DnsHijackFakeIp(_))))) =
+                receiver.try_recv()
+            {
+                return Err(fatal);
+            }
+            return Err(Error::TlsHandshake);
         }
         first => first,
     };
@@ -229,8 +243,10 @@ fn probe_checks(
         _ => return Err(Error::Io),
     };
     match (https, dns) {
+        (Err(error @ Error::DnsHijackFakeIp(_)), _)
+        | (_, Err(error @ Error::DnsHijackFakeIp(_))) => Err(error),
+        (Err(Error::ProxyAuth), _) | (_, Err(Error::ProxyAuth)) => Err(Error::ProxyAuth),
         (Ok(result), dns) => dns.map(|()| result),
-        (Err(Error::UpstreamConnect), Err(Error::ProxyAuth)) => Err(Error::ProxyAuth),
         (Err(error), _) => Err(error),
     }
 }
@@ -536,6 +552,92 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(Error::ProxyAuth)), "{result:?}");
+    }
+
+    #[test]
+    fn fatal_dns_hijack_and_proxy_auth_are_never_masked_by_ordinary_https_errors() {
+        let fake: IpAddr = "198.18.0.7".parse().unwrap();
+        for https_error in [Error::UpstreamConnect, Error::Probe] {
+            let (https_started, dns_wait) = mpsc::channel();
+            let result = probe_checks(
+                move || {
+                    https_started.send(()).unwrap();
+                    Err(https_error)
+                },
+                move || {
+                    dns_wait.recv().unwrap();
+                    thread::sleep(Duration::from_millis(30));
+                    Err(Error::DnsHijackFakeIp(fake))
+                },
+            );
+            assert!(
+                matches!(result, Err(Error::DnsHijackFakeIp(ip)) if ip == fake),
+                "expected DnsHijackFakeIp over ordinary HTTPS error, got {result:?}"
+            );
+        }
+
+        let (https_started, dns_wait) = mpsc::channel();
+        let result = probe_checks(
+            move || {
+                https_started.send(()).unwrap();
+                Err(Error::Probe)
+            },
+            move || {
+                dns_wait.recv().unwrap();
+                thread::sleep(Duration::from_millis(30));
+                Err(Error::ProxyAuth)
+            },
+        );
+        assert!(matches!(result, Err(Error::ProxyAuth)), "{result:?}");
+    }
+
+    #[test]
+    fn dns_probe_rejects_reserved_address_in_additional_section() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let fake: IpAddr = "198.18.0.42".parse().unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut client, _) = listener.accept().unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut hello = [0; 3];
+                client.read_exact(&mut hello).unwrap();
+                client.write_all(&[5, 0]).unwrap();
+                let mut request = [0; 10];
+                client.read_exact(&mut request).unwrap();
+                client
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .unwrap();
+                let mut query = read_dns(&mut client);
+                query.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    10,
+                    RData::A(A("8.8.4.4".parse().unwrap())),
+                ));
+                query.add_additional(Record::from_rdata(
+                    hickory_proto::rr::Name::from_ascii("glue.gstatic.com.").unwrap(),
+                    10,
+                    RData::A(A("198.18.0.42".parse().unwrap())),
+                ));
+                let reply = query.into_response().to_vec().unwrap();
+                client
+                    .write_all(&(reply.len() as u16).to_be_bytes())
+                    .unwrap();
+                client.write_all(&reply).unwrap();
+            });
+            let result = probe_dns(&ProbeRequest {
+                proxy,
+                auth: None,
+                timeout_ms: Some(1200),
+            });
+            server.join().unwrap();
+            assert!(
+                matches!(result, Err(Error::DnsHijackFakeIp(ip)) if ip == fake),
+                "expected additional-section reserved IP rejection, got {result:?}"
+            );
+        });
     }
 
     fn dns_peer(proxy: &TcpListener, fake: Option<IpAddr>, authenticate: bool) {

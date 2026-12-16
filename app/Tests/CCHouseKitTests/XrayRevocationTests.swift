@@ -549,7 +549,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         let (runtime, gate, store, instance) = try fixture()
         defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
         try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
-        let watcher = watcher(runtime)
+        let watcher = watcher(runtime, debounce: 10)
         defer { watcher.stop() }
         watcher.observe(wifi)
         let first = gate.current

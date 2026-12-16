@@ -1,7 +1,7 @@
 // Adapted and modified for cchouse S1 from Claude Manager cm-netstack. See MODIFICATIONS.md.
 //! IPv4 destinations blocked before any proxy CONNECT can be created.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
 #[repr(C)]
 pub struct CchReservedIpv4Range {
@@ -42,6 +42,35 @@ pub fn is_blocked_ip(ip: Ipv4Addr) -> bool {
     BLOCKED
         .iter()
         .any(|range| ip & mask(range.prefix) == range.network)
+}
+
+/// Whether an IPv4 or IPv6 address belongs to a reserved, private, loopback,
+/// link-local, documentation, benchmarking, multicast, or synthetic (NAT64/6to4)
+/// range that must never appear in public DNS answers.
+pub fn is_reserved_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => is_blocked_ip(ip),
+        IpAddr::V6(ip) => match ip.segments() {
+            // NAT64 well-known prefix. Apply the IPv4 policy to the embedded address.
+            [0x64, 0xff9b, 0, 0, 0, 0, ..] => {
+                is_blocked_ip(Ipv4Addr::from_bits(ip.to_bits() as u32))
+            }
+            [0x64, 0xff9b, 1, ..] // local-use NAT64
+            | [0x2001, 0x0db8, ..] | [0x3fff, 0..=0x0fff, ..] // documentation
+            | [0x2001, 2, 0, ..] // benchmarking
+            | [0x100, 0, 0, 0, ..] // discard-only
+            | [0xfec0..=0xfeff, ..] // deprecated site-local
+            | [0x2002, ..] => true, // 6to4
+            _ => {
+                ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.to_ipv4_mapped().is_some_and(is_blocked_ip)
+            }
+        },
+    }
 }
 
 pub(crate) fn is_blocked_tcp(dst: SocketAddrV4) -> bool {
@@ -122,5 +151,53 @@ mod tests {
         assert!(is_blocked_tcp(SocketAddrV4::new(ip("1.1.1.1"), 0)));
         assert!(!is_blocked_tcp(SocketAddrV4::new(ip("1.1.1.1"), 443)));
         assert!(is_blocked_tcp(SocketAddrV4::new(ip("10.0.2.2"), 22)));
+    }
+
+    #[test]
+    fn reserved_ip_blocks_ipv4_ipv6_nat64_and_mapped_ranges() {
+        for reserved in [
+            "198.18.0.1",
+            "10.0.0.1",
+            "127.0.0.1",
+            "100.64.0.1",
+            "203.0.113.1",
+            "::",
+            "::1",
+            "::ffff:198.18.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::198.18.0.1",
+            "64:ff9b:1::1",
+            "2001:db8::1",
+            "3fff:fff:ffff::1",
+            "2001:2:0:ffff::1",
+            "100::ffff:ffff:ffff:ffff",
+            "fec0::1",
+            "feff::1",
+            "2002:808:808::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            let addr: IpAddr = reserved.parse().unwrap();
+            assert!(is_reserved_ip(addr), "expected reserved: {reserved}");
+        }
+        use std::net::Ipv6Addr;
+
+        for public in [
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)),
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0808, 0x0808)),
+            IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0x0808, 0x0808)),
+            IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 2, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db9, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x3fff, 0x1000, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 2, 1, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 2, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2003, 0, 0, 0, 0, 0, 0, 1)),
+        ] {
+            assert!(!is_reserved_ip(public), "expected public: {public}");
+        }
     }
 }

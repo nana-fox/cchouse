@@ -167,10 +167,12 @@ extension AccountRuntime {
             revocation.gatewayPaused(vm: instance)
             revocation.markFlushFailed(vm: instance)
             DispatchQueue.main.async { [weak self] in self?.recordGatewayFlushFailure(for: instance) }
-        }) { [weak self] state, epoch in
+        }, onStateChange: { [weak self] state, epoch, pauseReason in
             if state == .pausedDisconnected { revocation.gatewayPaused(vm: instance, epoch: epoch) }
-            DispatchQueue.main.async { [weak self] in self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
-        }
+            DispatchQueue.main.async { [weak self] in
+                self?.gatewayStateChanged(state, epoch: epoch, pauseReason: pauseReason, instance: instance)
+            }
+        })
     }
 
     func recordGatewayFlushFailure(for instance: UUID?) {
@@ -192,9 +194,10 @@ extension AccountRuntime {
         lastError = Self.gatewayFlushFailure
     }
 
-    func gatewayStateChanged(_ state: Gateway.State, epoch: UInt64, instance: UUID) {
+    func gatewayStateChanged(_ state: Gateway.State, epoch: UInt64,
+                             pauseReason: Gateway.PauseReason = .none, instance: UUID) {
         guard instance == readyVM, netGate.acceptsTraffic, pendingHostPath == nil else { return }
-        handle(arming.callback(state, epoch: epoch))
+        handle(arming.callback(state, epoch: epoch, pauseReason: pauseReason))
     }
 
     func gatewayDidArm(_ epoch: UInt64, generation: Int, instance: UUID? = nil) {
@@ -262,11 +265,41 @@ extension AccountRuntime {
             netConnected = false
             lastError = Self.gatewayProbeFailure
             scheduleReconnect(reason: Self.gatewayProbeFailure)
+        case .failedDnsHijack:
+            guard vmState == .running || vmState == .starting else { return }
+            pendingConnectProbe = nil
+            clearInitialConnect()
+            clearPendingAcceptedIP()
+            clearPendingExitConfirmation()
+            if hostOutageReason == .sleep { hostOutageReason = .network }
+            networkLog.record(.gatewayPaused)
+            plugins.networkChanged(generation: nil)
+            netConnected = false
+            holdForUser = true
+            reconnecting = false
+            lastError = Self.gatewayDnsHijackFailure
+            pauseNetwork()
+        case .failedProxyAuth:
+            guard vmState == .running || vmState == .starting else { return }
+            pendingConnectProbe = nil
+            clearInitialConnect()
+            clearPendingAcceptedIP()
+            clearPendingExitConfirmation()
+            if hostOutageReason == .sleep { hostOutageReason = .network }
+            networkLog.record(.gatewayPaused)
+            plugins.networkChanged(generation: nil)
+            netConnected = false
+            holdForUser = true
+            reconnecting = false
+            lastError = Self.gatewayProxyAuthFailure
+            pauseNetwork()
         }
     }
 
     static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
     static let gatewayFlushFailure = "网络连接未能及时重置，已暂停联网。请关机后重新启动环境。"
+    static let gatewayDnsHijackFailure = "网址解析被改写（fake-ip），已暂停联网。若连接的是本机 Clash / Surge 等软件端口，请关闭其 fake-ip，或更换远程网络后点「重试」。"
+    static let gatewayProxyAuthFailure = "代理用户名或密码被拒绝，已暂停联网。请核对节点凭据后点「重试」。"
     static let initialConnectTimeoutFailure = "连接耗时过长，仍在自动重试。"
     nonisolated static let defaultInitialConnectTimeout: Duration = .seconds(60)
 

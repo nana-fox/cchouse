@@ -29,11 +29,16 @@ class Socks(socketserver.StreamRequestHandler):
             return
 
     def dns(self):
-        length = struct.unpack("!H", read_exact(self.rfile, 2))[0]
-        request = bytearray(read_exact(self.rfile, length))
-        request[2] |= 0x80
-        request[3] |= 0x80
-        self.wfile.write(struct.pack("!H", length) + request)
+        while True:
+            length = struct.unpack("!H", read_exact(self.rfile, 2))[0]
+            request = bytearray(read_exact(self.rfile, length))
+            request[2] |= 0x80
+            request[3] |= 0x80
+            qtype = struct.unpack("!H", request[length - 4 : length - 2])[0]
+            if qtype == 1:
+                request[6:8] = struct.pack("!H", 1)
+                request += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x08\x08\x04\x04"
+            self.wfile.write(struct.pack("!H", len(request)) + request)
 
 
 class Server(socketserver.ThreadingTCPServer):

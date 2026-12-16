@@ -13,27 +13,45 @@ import CCHGateway
 /// failure can arrive *before* `armed(_:)`; it is remembered and reported by `armed(_:)` instead of
 /// being dropped (which used to leave the UI on 「正在重试（第 1 次）」 forever).
 struct GatewayArming: Equatable {
-    enum Verdict: Equatable { case ignore, connected, failed }
+    enum Verdict: Equatable { case ignore, connected, failed, failedDnsHijack, failedProxyAuth }
 
     private(set) var armedEpoch: UInt64?
     /// Latest paused epoch seen while nothing (or something older) was armed.
     private var earlyFailure: UInt64?
+    private var earlyFailureReason: Gateway.PauseReason = .none
     private var earlyConnected: UInt64?
+
+    private static func failureVerdict(for reason: Gateway.PauseReason) -> Verdict {
+        switch reason {
+        case .dnsHijack: return .failedDnsHijack
+        case .proxyAuth: return .failedProxyAuth
+        case .none, .probeFailed: return .failed
+        }
+    }
 
     /// `setProxy` returned `epoch` for the current network generation.
     mutating func armed(_ epoch: UInt64) -> Verdict {
         armedEpoch = epoch
-        defer { earlyFailure = nil; earlyConnected = nil }
-        if earlyFailure == epoch { armedEpoch = nil; return .failed }
+        let reason = earlyFailureReason
+        defer { earlyFailure = nil; earlyFailureReason = .none; earlyConnected = nil }
+        if earlyFailure == epoch {
+            armedEpoch = nil
+            return Self.failureVerdict(for: reason)
+        }
         if earlyConnected == epoch { return .connected }
         return .ignore
     }
 
-    mutating func callback(_ state: Gateway.State, epoch: UInt64) -> Verdict {
+    mutating func callback(_ state: Gateway.State, epoch: UInt64, pauseReason: Gateway.PauseReason = .none) -> Verdict {
         guard let armed = armedEpoch, armed == epoch else {
             // Possibly the arming we are about to learn about; anything older is noise.
             if armedEpoch.map({ epoch > $0 }) ?? true {
-                if state == .pausedDisconnected { earlyFailure = epoch } else { earlyConnected = epoch }
+                if state == .pausedDisconnected {
+                    earlyFailure = epoch
+                    earlyFailureReason = pauseReason
+                } else {
+                    earlyConnected = epoch
+                }
             }
             return .ignore
         }
@@ -41,7 +59,7 @@ struct GatewayArming: Equatable {
         case .connected: return .connected
         case .pausedDisconnected:
             armedEpoch = nil // report a failure once; the retry arms a new epoch
-            return .failed
+            return Self.failureVerdict(for: pauseReason)
         }
     }
 

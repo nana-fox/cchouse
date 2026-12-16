@@ -9,14 +9,17 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use hickory_proto::{
-    op::{Message, MessageType},
-    rr::{RData, Record, rdata::A},
+    op::{Message, MessageType, ResponseCode},
+    rr::{
+        Name, RData, Record, RecordType,
+        rdata::{A, AAAA},
+    },
 };
 use smoltcp::wire::{
     ArpOperation, EthernetFrame, EthernetProtocol, Icmpv4Packet, IpProtocol, Ipv4Packet,
@@ -30,9 +33,12 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+use zeroize::Zeroizing;
+
 use crate::{
-    config::{LinkSpec, ProxyConfig},
-    gateway::{self, Change, Command, State},
+    config::{LinkSpec, ProxyAuth, ProxyConfig},
+    dns::{CHECK_NAME, DnsReply},
+    gateway::{self, Change, Command, PauseReason, State},
     health::{DialLimiter, PRODUCTION, Timing},
     link::{Frame, FrameLink, FrameSink, socket_pair},
     testing::*,
@@ -64,10 +70,15 @@ enum ProxyEvent {
     GuestDnsOpened,
     Probe(SocketAddrV4),
     ColdDial(SocketAddrV4, Instant),
+    ColdDialConn {
+        conn_id: usize,
+        dst: SocketAddrV4,
+    },
     BlackholedProbeClosed(Instant),
     // EOF or RST as seen by a live proxy peer, independent of the guest reset.
     Closed(SocketAddrV4),
     PeerClose {
+        conn_id: usize,
         dst: SocketAddrV4,
         tail: Vec<u8>,
         reset: bool,
@@ -90,14 +101,26 @@ struct Health {
     refuse_business: AtomicBool,
     handshake_delay_ms: AtomicU64,
     alternate_delay_ms: AtomicU64,
+    target_delay_ms: [AtomicU64; 5],
+    target_handshake_delay_ms: [AtomicU64; 5],
+    hijack_a_mask: AtomicUsize,
+    hijack_aaaa_mask: AtomicUsize,
+    hijack_additional_mask: AtomicUsize,
+    hijack_business_mask: AtomicUsize,
+    accepts: AtomicUsize,
+    reject_auth_all: AtomicBool,
+    reject_auth_accept_mask: AtomicUsize,
+    reject_auth_delay_ms: AtomicU64,
     record_dials: AtomicBool,
     record_peer_close: AtomicBool,
+    record_probe_close: AtomicBool,
     blackhole: AtomicBool,
     skip_next: AtomicBool,
     skip_probes: AtomicUsize,
     expire_health: watch::Sender<u64>,
     delay_ms: AtomicU64,
     replies: AtomicUsize,
+    admitted_aaaa: AtomicUsize,
 }
 
 impl Default for Health {
@@ -111,14 +134,26 @@ impl Default for Health {
             refuse_business: AtomicBool::new(false),
             handshake_delay_ms: AtomicU64::new(0),
             alternate_delay_ms: AtomicU64::new(0),
+            target_delay_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            target_handshake_delay_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            hijack_a_mask: AtomicUsize::new(0),
+            hijack_aaaa_mask: AtomicUsize::new(0),
+            hijack_additional_mask: AtomicUsize::new(0),
+            hijack_business_mask: AtomicUsize::new(0),
+            accepts: AtomicUsize::new(0),
+            reject_auth_all: AtomicBool::new(false),
+            reject_auth_accept_mask: AtomicUsize::new(0),
+            reject_auth_delay_ms: AtomicU64::new(0),
             record_dials: AtomicBool::new(false),
             record_peer_close: AtomicBool::new(false),
+            record_probe_close: AtomicBool::new(false),
             blackhole: AtomicBool::new(false),
             skip_next: AtomicBool::new(false),
             skip_probes: AtomicUsize::new(0),
             expire_health: watch::channel(0).0,
             delay_ms: AtomicU64::new(0),
             replies: AtomicUsize::new(0),
+            admitted_aaaa: AtomicUsize::new(0),
         }
     }
 }
@@ -169,6 +204,18 @@ impl Proxy {
         .expect("proxy event");
     }
 
+    async fn wait_for_replies(&self, target: usize) {
+        timeout(Duration::from_secs(5), async {
+            while self.health.admitted_aaaa.load(Ordering::SeqCst) < target {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected admission replies");
+        // Allow the gateway event loop to merge the completed backfill before the test injects faults.
+        sleep(Duration::from_millis(10)).await;
+    }
+
     fn assert_only_probes(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             assert!(
@@ -198,8 +245,39 @@ async fn serve(
 ) -> io::Result<()> {
     let mut greeting = [0; 3];
     socket.read_exact(&mut greeting).await?;
-    assert_eq!(greeting, [5, 1, 0]);
-    socket.write_all(&[5, 0]).await?;
+    let accept_idx = health.accepts.fetch_add(1, Ordering::SeqCst);
+    let reject_auth = health.reject_auth_all.load(Ordering::SeqCst)
+        || (accept_idx < usize::BITS as usize
+            && (health.reject_auth_accept_mask.load(Ordering::SeqCst) & (1 << accept_idx)) != 0);
+    if reject_auth {
+        let delay = health.reject_auth_delay_ms.load(Ordering::SeqCst);
+        if delay != 0 {
+            sleep(Duration::from_millis(delay)).await;
+        }
+    }
+    if greeting == [5, 1, 2] {
+        socket.write_all(&[5, 2]).await?;
+        let mut hdr = [0; 2];
+        socket.read_exact(&mut hdr).await?;
+        assert_eq!(hdr[0], 1);
+        let mut user = vec![0; usize::from(hdr[1])];
+        socket.read_exact(&mut user).await?;
+        let plen = socket.read_u8().await?;
+        let mut pass = vec![0; usize::from(plen)];
+        socket.read_exact(&mut pass).await?;
+        if reject_auth {
+            socket.write_all(&[1, 1]).await?;
+            return Ok(());
+        }
+        socket.write_all(&[1, 0]).await?;
+    } else {
+        assert_eq!(greeting, [5, 1, 0]);
+        if reject_auth {
+            socket.write_all(&[5, 0xFF]).await?;
+            return Ok(());
+        }
+        socket.write_all(&[5, 0]).await?;
+    }
     let mut request = [0; 10];
     socket.read_exact(&mut request).await?;
     assert_eq!(&request[..4], &[5, 1, 0, 1]);
@@ -222,12 +300,23 @@ async fn serve(
     if let Some(target) = target {
         if health.record_dials.load(Ordering::SeqCst) {
             let _ = events.send(ProxyEvent::ColdDial(dst, Instant::now()));
+            let _ = events.send(ProxyEvent::ColdDialConn {
+                conn_id: accept_idx,
+                dst,
+            });
         }
         if health.silent_connect.load(Ordering::SeqCst) & (1 << target) != 0 {
-            assert!(
-                socket.read_u8().await.is_err(),
-                "pending CONNECT carried DNS bytes"
-            );
+            let close = socket.read_u8().await;
+            assert!(close.is_err(), "pending CONNECT carried DNS bytes");
+            if health.record_probe_close.load(Ordering::SeqCst) {
+                let reset = matches!(close, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset);
+                let _ = events.send(ProxyEvent::PeerClose {
+                    conn_id: accept_idx,
+                    dst,
+                    tail: Vec::new(),
+                    reset,
+                });
+            }
             return Ok(());
         }
         if health.reset_connect.load(Ordering::SeqCst) & (1 << target) != 0 {
@@ -239,6 +328,7 @@ async fn serve(
             return Ok(());
         }
         let delay = health.handshake_delay_ms.load(Ordering::SeqCst)
+            + health.target_handshake_delay_ms[target].load(Ordering::SeqCst)
             + if target == 0 {
                 0
             } else {
@@ -260,12 +350,21 @@ async fn serve(
                 let reset =
                     matches!(result, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset);
                 let _ = events.send(ProxyEvent::PeerClose {
+                    conn_id: accept_idx,
                     dst,
                     tail: Vec::new(),
                     reset,
                 });
             }
             let _ = events.send(ProxyEvent::Closed(dst));
+        } else if health.record_probe_close.load(Ordering::SeqCst) {
+            let reset = matches!(result, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset);
+            let _ = events.send(ProxyEvent::PeerClose {
+                conn_id: accept_idx,
+                dst,
+                tail: Vec::new(),
+                reset,
+            });
         }
         result
     } else if dst == CLOSE_AFTER_REQUEST {
@@ -285,7 +384,12 @@ async fn serve(
                 read_result,
                 Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset
             );
-            let _ = events.send(ProxyEvent::PeerClose { dst, tail, reset });
+            let _ = events.send(ProxyEvent::PeerClose {
+                conn_id: accept_idx,
+                dst,
+                tail,
+                reset,
+            });
         }
         read_result.map(|_| ())
     } else {
@@ -293,6 +397,7 @@ async fn serve(
         if health.record_peer_close.load(Ordering::SeqCst) {
             let reset = matches!(result, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset);
             let _ = events.send(ProxyEvent::PeerClose {
+                conn_id: accept_idx,
                 dst,
                 tail: Vec::new(),
                 reset,
@@ -326,10 +431,18 @@ async fn respond_dns(
         };
         let mut query = vec![0; usize::from(len)];
         socket.read_exact(&mut query).await?;
-        let probe = query.get(12..) == Some(&[0, 0, 2, 0, 1]);
+        let parsed = Message::from_vec(&query).unwrap();
+        let q = &parsed.queries[0];
+        let qname = q.name().to_ascii();
+        let qtype = q.query_type();
+        let probe = qname.eq_ignore_ascii_case(CHECK_NAME)
+            && matches!(qtype, RecordType::A | RecordType::AAAA);
+        let probe_a = probe && qtype == RecordType::A;
         if probe {
             health_connection = true;
-            let _ = events.send(ProxyEvent::Probe(TEST_TARGETS[target]));
+            if probe_a {
+                let _ = events.send(ProxyEvent::Probe(TEST_TARGETS[target]));
+            }
         }
         if !probe {
             if !*guest_dns {
@@ -341,30 +454,69 @@ async fn respond_dns(
         let blackholed_probe = probe
             && (health.blackhole.load(Ordering::SeqCst)
                 || health.blocked.load(Ordering::SeqCst) & (1 << target) != 0
-                || health.skip_next.swap(false, Ordering::SeqCst)
-                || health
-                    .skip_probes
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok());
+                || (probe_a
+                    && (health.skip_next.swap(false, Ordering::SeqCst)
+                        || health
+                            .skip_probes
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok())));
         if query.starts_with(&HELD_ID) || blackholed_probe {
             let closure = socket.read_u8().await;
             assert!(closure.is_err(), "held DNS handle still carried bytes");
             if blackholed_probe {
                 let _ = events.send(ProxyEvent::BlackholedProbeClosed(Instant::now()));
             }
-            return Ok(());
+            return closure.map(|_| ());
         }
+        if probe_a {
+            let delay = health.delay_ms.load(Ordering::SeqCst)
+                + health.target_delay_ms[target].load(Ordering::SeqCst);
+            if delay != 0 {
+                sleep(Duration::from_millis(delay)).await;
+            }
+        }
+        let mut answer = parsed.into_response();
+        let name = answer.queries[0].name().clone();
         if probe {
-            sleep(Duration::from_millis(
-                health.delay_ms.load(Ordering::SeqCst),
-            ))
-            .await;
-        }
-        let mut answer = Message::from_vec(&query).unwrap().into_response();
-        let name = answer.queries[0].name();
-        if matches!(name.to_ascii().as_str(), "cache.invalid." | "tcp.invalid.") {
+            match qtype {
+                RecordType::A => {
+                    let ip = if health.hijack_a_mask.load(Ordering::SeqCst) & (1 << target) != 0 {
+                        Ipv4Addr::new(198, 18, 0, (target + 1) as u8)
+                    } else {
+                        Ipv4Addr::new(8, 8, 4, 4)
+                    };
+                    answer.add_answer(Record::from_rdata(name, 60, RData::A(A(ip))));
+                    if health.hijack_additional_mask.load(Ordering::SeqCst) & (1 << target) != 0 {
+                        answer.add_additional(Record::from_rdata(
+                            Name::from_ascii("glue.gstatic.com.").unwrap(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(198, 18, 0, 99))),
+                        ));
+                    }
+                }
+                RecordType::AAAA => {
+                    let ip = if health.hijack_aaaa_mask.load(Ordering::SeqCst) & (1 << target) != 0
+                    {
+                        "64:ff9b::198.18.0.1".parse().unwrap()
+                    } else {
+                        "2001:4860:4860::8844".parse().unwrap()
+                    };
+                    answer.add_answer(Record::from_rdata(name, 60, RData::AAAA(AAAA(ip))));
+                }
+                _ => {}
+            }
+        } else if health.hijack_business_mask.load(Ordering::SeqCst) & (1 << target) != 0 {
             answer.add_answer(Record::from_rdata(
-                name.clone(),
+                name,
+                1,
+                RData::A(A(Ipv4Addr::new(198, 18, 0, 77))),
+            ));
+        } else if matches!(
+            qname.as_str(),
+            "cache.invalid." | "tcp.invalid." | "evil.invalid."
+        ) {
+            answer.add_answer(Record::from_rdata(
+                name,
                 1,
                 RData::A(A(Ipv4Addr::new(1, 1, 1, 1))),
             ));
@@ -372,8 +524,10 @@ async fn respond_dns(
         let bytes = answer.to_vec().unwrap();
         socket.write_u16(bytes.len().try_into().unwrap()).await?;
         socket.write_all(&bytes).await?;
-        if probe {
+        if probe_a {
             health.replies.fetch_add(1, Ordering::SeqCst);
+        } else if probe && qtype == RecordType::AAAA {
+            health.admitted_aaaa.fetch_add(1, Ordering::SeqCst);
         }
         if query.starts_with(&CLOSE_AFTER_REPLY_ID) {
             socket.shutdown().await?;
@@ -404,6 +558,7 @@ struct Harness {
     nic: UnixDatagram,
     commands: mpsc::UnboundedSender<Command>,
     states: mpsc::UnboundedReceiver<State>,
+    pause_reason: Arc<AtomicI32>,
     task: JoinHandle<io::Result<()>>,
 }
 
@@ -460,20 +615,31 @@ impl Harness {
         let nic = UnixDatagram::from_std(guest).unwrap();
         let (commands, rx) = mpsc::unbounded_channel();
         let (states, state_rx) = mpsc::unbounded_channel();
+        let pause_reason = Arc::new(AtomicI32::new(PauseReason::None as i32));
+        let worker_pause_reason = Arc::clone(&pause_reason);
         let task = tokio::spawn(async move {
             let report_state = move |state| {
                 let _ = states.send(state);
             };
             if let Some(timing) = timing {
-                gateway::run_with_probe_timing(link, rx, report_state, timing, limiter).await
+                gateway::run_with_probe_timing(
+                    link,
+                    rx,
+                    worker_pause_reason,
+                    report_state,
+                    timing,
+                    limiter,
+                )
+                .await
             } else {
-                gateway::run(link, rx, report_state).await
+                gateway::run(link, rx, worker_pause_reason, report_state).await
             }
         });
         let mut h = Self {
             nic,
             commands,
             states: state_rx,
+            pause_reason,
             task,
         };
         h.state(State::PausedDisconnected).await;
@@ -502,11 +668,31 @@ impl Harness {
         .await;
     }
 
+    async fn configure_auth(&mut self, endpoint: SocketAddrV4, username: &str, password: &str) {
+        self.command(Change::SetProxy(ProxyConfig {
+            endpoint,
+            auth: Some(ProxyAuth {
+                username: username.to_string(),
+                password: Zeroizing::new(password.to_string()),
+            }),
+        }))
+        .await;
+    }
+
     async fn state(&mut self, expected: State) {
         let actual = timeout(SECOND, self.states.recv())
             .await
             .expect("state callback deadline");
         assert_eq!(actual, Some(expected));
+    }
+
+    fn pause_reason(&self) -> PauseReason {
+        match self.pause_reason.load(Ordering::Acquire) {
+            1 => PauseReason::ProbeFailed,
+            2 => PauseReason::DnsHijack,
+            3 => PauseReason::ProxyAuth,
+            _ => PauseReason::None,
+        }
     }
 
     async fn send(&self, frame: &[u8]) {
@@ -1257,6 +1443,7 @@ async fn production_gateway_revokes_within_one_second_of_confirmation() {
     let mut h = Harness::with_timing(None).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     let mut business = active(&h, 42201).await;
     let dns = held_queries(&h, &mut proxy, 42202).await;
     // The health socket remains open without a reply, FIN or RST. Leave the old
@@ -1290,7 +1477,7 @@ async fn production_gateway_revokes_within_one_second_of_confirmation() {
                         _ => {}
                     }
                     if let Some(at) = last_probe_closed
-                        .filter(|_| probes_closed == 4 && tcp_closed && dns_closed == 2)
+                        .filter(|_| probes_closed == 4 && tcp_closed && dns_closed >= 2)
                     {
                         break (at, Instant::now());
                     }
@@ -1617,13 +1804,16 @@ async fn unseeded_dns_pool_keeps_time_for_slow_port_443_after_port_53_failures()
         };
         let activity = Activity::new(Arc::new(tokio::sync::Notify::new()), PRODUCTION.stall);
         let pool = Pool::default();
-        let response = timeout(
+        pool.allow_all_for_test();
+        let DnsReply::Reply(response) = timeout(
             Duration::from_secs(8),
             pool.udp(&config, QUERY, 1500, &activity),
         )
         .await
         .unwrap()
-        .unwrap();
+        else {
+            panic!("expected DNS reply from verified pool");
+        };
         let answer = Message::from_vec(&response).unwrap();
         assert_eq!(
             answer.metadata.response_code,
@@ -1815,6 +2005,7 @@ async fn five_accounts_share_cold_backup_rate_without_losing_their_io_budget() {
             let mut h = Harness::with_sink(Some(timing), None, &DIALS).await;
             h.configure(proxy.endpoint).await;
             h.state(State::Connected).await;
+            proxy.wait_for_replies(2).await;
             sleep(Duration::from_millis(30)).await;
 
             while proxy.events.try_recv().is_ok() {}
@@ -1970,6 +2161,7 @@ async fn real_business_progress_during_a_failed_confirmation_keeps_the_account_o
     let mut h = Harness::new().await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     let mut flow = active(&h, 42512).await;
     while proxy.events.try_recv().is_ok() {}
     proxy.health.hold_business.store(true, Ordering::SeqCst);
@@ -2000,6 +2192,7 @@ async fn production_cold_wake_confirms_within_twenty_seconds_of_first_request() 
     let mut h = Harness::with_timing(None).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     let mut flow = active(&h, 42513).await;
     proxy.health.expire_health.send_modify(|n| *n += 1);
     sleep(Duration::from_millis(100)).await;
@@ -2076,6 +2269,7 @@ async fn warm_rtt_jump_keeps_a_healthy_connection_without_cold_dialing() {
     let mut h = Harness::new().await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     let mut flow = active(&h, 42514).await;
     let admitted = proxy.health.replies.load(Ordering::SeqCst);
     proxy.health.hold_business.store(true, Ordering::SeqCst);
@@ -2426,6 +2620,7 @@ async fn high_rtt_normal_turn_and_healthy_warm_probe_avoid_premature_probes_and_
     let mut h = Harness::with_timing(Some(timing)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     let admitted = proxy.health.replies.load(Ordering::SeqCst);
     while proxy.events.try_recv().is_ok() {}
 
@@ -2496,6 +2691,7 @@ async fn high_rtt_warm_jitter_spike_recovers_on_warm_socket_during_cold_hedge() 
     let mut h = Harness::with_timing(Some(timing)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     let admitted = proxy.health.replies.load(Ordering::SeqCst);
 
     let mut flow = active(&h, 42613).await;
@@ -2566,6 +2762,7 @@ async fn fast_failing_socks_connect_revokes_even_with_open_warm_sockets() {
     let mut h = Harness::with_timing(Some(PRODUCTION)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     assert_eq!(proxy.health.replies.load(Ordering::SeqCst), 2);
 
     // Keep existing warm sockets open and responsive, while rejecting all new
@@ -2603,6 +2800,7 @@ async fn fast_zero_byte_eof_after_connect_revokes_even_with_open_warm_sockets() 
     let mut h = Harness::with_timing(Some(PRODUCTION)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     assert_eq!(proxy.health.replies.load(Ordering::SeqCst), 2);
 
     // Simulate Xray accepting local SOCKS5 CONNECT then immediately closing with
@@ -2638,6 +2836,7 @@ async fn fast_dns_exchange_failures_revoke_even_with_open_warm_sockets() {
     let mut h = Harness::with_timing(Some(PRODUCTION)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
     assert_eq!(proxy.health.replies.load(Ordering::SeqCst), 2);
 
     // Keep warm health sockets open, reject all new guest DNS & cold health dials.
@@ -2836,14 +3035,17 @@ async fn clean_close_sends_fin_while_revocation_sends_rst() {
     })
     .await
     .expect("clean close peer event");
-    assert_eq!(
-        close_event,
-        ProxyEvent::PeerClose {
-            dst: CLEAN_CLOSE_TAIL,
-            tail: tail.to_vec(),
-            reset: false,
-        },
-        "ordinary TCP teardown must deliver tail bytes and FIN, not RST"
+    assert!(
+        matches!(
+            close_event,
+            ProxyEvent::PeerClose {
+                dst: CLEAN_CLOSE_TAIL,
+                tail: ref received_tail,
+                reset: false,
+                ..
+            } if received_tail.as_slice() == tail
+        ),
+        "ordinary TCP teardown must deliver tail bytes and FIN, not RST; got {close_event:?}"
     );
 
     // Part 1b: Ordinary flow teardown while the upstream proxy socket is still ESTABLISHED
@@ -2870,14 +3072,17 @@ async fn clean_close_sends_fin_while_revocation_sends_rst() {
     })
     .await
     .expect("ordinary flow close peer event");
-    assert_eq!(
-        single_close,
-        ProxyEvent::PeerClose {
-            dst: BUSINESS,
-            tail: Vec::new(),
-            reset: false,
-        },
-        "ordinary non-revoked flow close must send FIN (EOF) to local proxy, not RST"
+    assert!(
+        matches!(
+            single_close,
+            ProxyEvent::PeerClose {
+                dst: BUSINESS,
+                ref tail,
+                reset: false,
+                ..
+            } if tail.is_empty()
+        ),
+        "ordinary non-revoked flow close must send FIN (EOF) to local proxy, not RST; got {single_close:?}"
     );
 
     // Part 2: Revocation must keep SO_LINGER(0) and send instant RST to both
@@ -2978,6 +3183,1002 @@ async fn half_closing_tcp_dns_client_receives_full_reply_without_rst() {
     assert_eq!(reply.metadata.message_type, MessageType::Response);
     assert_eq!(reply.metadata.id, u16::from_be_bytes([QUERY[0], QUERY[1]]));
 
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn single_surviving_path_connects_immediately_without_waiting_sixteen_seconds() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00001, Ordering::SeqCst);
+    proxy.health.silent_connect.store(0b11110, Ordering::SeqCst);
+    let mut h = Harness::with_timing(None).await;
+    let began = Instant::now();
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "single surviving path waited too long to connect: {:?}",
+        began.elapsed()
+    );
+
+    while proxy.events.try_recv().is_ok() {}
+    let reply = udp_dns_round_trip(&h, 43201, QUERY).await;
+    assert_eq!(reply.metadata.message_type, MessageType::Response);
+    // Verify the guest DNS query itself went to the verified primary (DNS) and
+    // never to any unverified resolver (which are still in silent_connect).
+    let mut saw_guest_dns = false;
+    while let Ok(event) = proxy.events.try_recv() {
+        if matches!(event, ProxyEvent::GuestDnsOpened | ProxyEvent::Dns(_)) {
+            saw_guest_dns = true;
+        }
+    }
+    assert!(saw_guest_dns, "expected guest DNS query on verified DNS path");
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn delayed_third_dns_hijack_4s_6s_8s_revokes_with_dns_hijack_reason() {
+    async fn run_case(delay_secs: u64) {
+        let proxy = Proxy::start().await;
+        // DNS (0) and BACKUP_DNS (1) refused; THIRD_DNS (2 = 9.9.9.9:53) delayed & hijacked;
+        // DNS_443 (3) healthy, BACKUP_DNS_443 (4) refused.
+        proxy.health.allowed.store(0b01100, Ordering::SeqCst);
+        proxy.health.target_delay_ms[2].store(delay_secs * 1000, Ordering::SeqCst);
+        proxy.health.hijack_a_mask.store(1 << 2, Ordering::SeqCst);
+        let mut h = Harness::with_timing(None).await;
+        h.configure(proxy.endpoint).await;
+
+        let deadline = Duration::from_secs(delay_secs + 4);
+        let mut saw_paused = false;
+        timeout(deadline, async {
+            while let Some(state) = h.states.recv().await {
+                if state == State::PausedDisconnected {
+                    saw_paused = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("delayed 9.9.9.9:53 hijack must revoke gateway");
+        assert!(saw_paused, "delay={delay_secs}s did not pause");
+        assert_eq!(
+            h.pause_reason(),
+            PauseReason::DnsHijack,
+            "delay={delay_secs}s must report DnsHijack pause reason"
+        );
+        h.command(Change::Stop).await;
+        h.task.await.unwrap().unwrap();
+    }
+
+    tokio::join!(run_case(4), run_case(6), run_case(8));
+}
+
+#[tokio::test]
+async fn admission_rejects_aaaa_hijack_even_when_a_record_is_public() {
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    proxy.health.hijack_aaaa_mask.store(0b00011, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(h.pause_reason(), PauseReason::DnsHijack);
+    h.refuses(43210).await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn steady_state_confirm_hijack_is_not_rescued_by_business_progress() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
+
+    let mut flow = active(&h, 43220).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.hijack_a_mask.store(0b00001, Ordering::SeqCst);
+    proxy.health.delay_ms.store(60, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    // Wait until warm probe starts, then release real business reply simultaneously.
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Probe(DNS)))
+        .await;
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(
+        h.pause_reason(),
+        PauseReason::DnsHijack,
+        "business progress must never rescue a FatalHijack during confirm"
+    );
+    resets(&h, &[&flow], None).await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn business_dns_reserved_reply_returns_servfail_without_dos_while_fixed_probe_hijack_revokes()
+{
+    // Part 1: UDP business DNS reply containing a reserved IP must NOT trigger whole-VM
+    // revocation / holdForUser (prevents remote DoS from domains resolving to 127/8, 10/8, etc.).
+    // Instead the gateway returns SERVFAIL, never delivers the reserved IP, never caches it,
+    // and never credits business progress.
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.stall = Duration::from_millis(120);
+    timing.warm_head_start = Duration::from_millis(80);
+    timing.warm_query = Duration::from_millis(200);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
+
+    let mut flow = active(&h, 43230).await;
+    let mut good_query = Message::from_vec(QUERY).unwrap();
+    good_query.queries[0].set_name(Name::from_ascii("cache.invalid.").unwrap());
+    let good_wire = good_query.to_vec().unwrap();
+    let good_reply = udp_dns_round_trip(&h, 43231, &good_wire).await;
+    assert_eq!(good_reply.answers.len(), 1);
+
+    // Inject reserved-IP reply on DNS (reused lane) while BACKUP_DNS remains clean.
+    proxy.health.hijack_business_mask.store(0b00001, Ordering::SeqCst);
+    let mut evil_query = Message::from_vec(QUERY).unwrap();
+    evil_query.metadata.id = 0x55AA;
+    evil_query.queries[0].set_name(Name::from_ascii("evil.invalid.").unwrap());
+    let evil_wire = evil_query.to_vec().unwrap();
+    h.send(&udp(guest(43232), GUEST_DNS, &evil_wire)).await;
+    let servfail = timeout(
+        SECOND,
+        h.frames_until(|frame| {
+            let ip = ipv4(frame, IpProtocol::Udp)?;
+            let packet = UdpPacket::new_checked(ip.payload()).ok()?;
+            if packet.dst_port() != 43232 {
+                return None;
+            }
+            let answer = Message::from_vec(packet.payload()).unwrap();
+            assert_eq!(answer.metadata.message_type, MessageType::Response);
+            assert_eq!(answer.metadata.id, 0x55AA);
+            Some(answer)
+        }),
+    )
+    .await
+    .expect("guest received synthesized SERVFAIL");
+    assert_eq!(
+        servfail.metadata.response_code,
+        ResponseCode::ServFail,
+        "business reserved-IP UDP answer must synthesize SERVFAIL instead of forwarding"
+    );
+    assert!(
+        servfail.answers.is_empty() && servfail.additionals.is_empty(),
+        "SERVFAIL reply must carry no reserved IP records"
+    );
+    // Environment stays connected and active TCP flow keeps working.
+    assert!(
+        h.states.try_recv().is_err(),
+        "business reserved-IP reply must not revoke a healthy gateway"
+    );
+    assert_eq!(h.pause_reason(), PauseReason::None);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+
+    // Clear the reserved-IP fault and re-query the same name: must get a fresh public answer,
+    // proving the reserved/SERVFAIL reply was NOT cached.
+    proxy.health.hijack_business_mask.store(0, Ordering::SeqCst);
+    let recovered = udp_dns_round_trip(&h, 43234, &evil_wire).await;
+    assert_eq!(recovered.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(recovered.answers.len(), 1);
+
+    // Part 2: TCP business DNS reply containing a reserved IP also returns SERVFAIL
+    // without delivering the reserved IP or tearing down the gateway.
+    proxy.health.hijack_business_mask.store(0b00011, Ordering::SeqCst);
+    let mut evil_tcp_query = Message::from_vec(QUERY).unwrap();
+    evil_tcp_query.metadata.id = 0x55AB;
+    evil_tcp_query.queries[0].set_name(Name::from_ascii("evil-tcp.invalid.").unwrap());
+    let evil_tcp_wire = evil_tcp_query.to_vec().unwrap();
+    let mut tcp_dns = h.tcp(43233, GUEST_DNS).await;
+    tcp_dns.write(&h, &dns_wire(&evil_tcp_wire)).await;
+    let tcp_raw = tcp_dns.receive(&h, evil_tcp_wire.len() + 2).await;
+    let tcp_len = usize::from(u16::from_be_bytes([tcp_raw[0], tcp_raw[1]]));
+    let tcp_reply = Message::from_vec(&tcp_raw[2..2 + tcp_len]).unwrap();
+    assert_eq!(tcp_reply.metadata.id, 0x55AB);
+    assert_eq!(tcp_reply.metadata.response_code, ResponseCode::ServFail);
+    assert!(tcp_reply.answers.is_empty() && tcp_reply.additionals.is_empty());
+    assert!(
+        h.states.try_recv().is_err(),
+        "TCP business reserved-IP reply must not revoke a healthy gateway"
+    );
+
+    // Part 3: When the fixed-name probe itself is hijacked during runtime confirmation,
+    // the gateway revokes with PauseReason::DnsHijack, resets active flows, and leaks no
+    // hijacked DNS frame before or after the RST.
+    proxy.health.hijack_a_mask.store(0b00011, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(h.pause_reason(), PauseReason::DnsHijack);
+
+    // Inspect EVERY frame up through the guest RST (do not drain RST before checking leaks).
+    let mut saw_flow_rst = false;
+    timeout(SECOND, async {
+        let mut buf = [0; 1600];
+        while !saw_flow_rst {
+            let n = h.nic.recv(&mut buf).await.unwrap();
+            let frame = &buf[..n];
+            if let Some(ip) = ipv4(frame, IpProtocol::Udp)
+                && let Ok(packet) = UdpPacket::new_checked(ip.payload())
+                && packet.src_port() == GUEST_DNS.port()
+            {
+                let msg = Message::from_vec(packet.payload()).unwrap();
+                panic!("unexpected leaked UDP DNS frame before/during RST: {msg:?}");
+            }
+            if let Some(ip) = ipv4(frame, IpProtocol::Tcp)
+                && let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+                && tcp.dst_port() == flow.local_port
+                && tcp.rst()
+            {
+                saw_flow_rst = true;
+            }
+        }
+    })
+    .await
+    .expect("active flow RST without leaked DNS frames");
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn first_path_dies_and_backfill_succeeds_during_confirm_avoids_false_revoke() {
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    // Primary (DNS) connects immediately; BACKUP_DNS completes backfill during confirm.
+    proxy.health.target_handshake_delay_ms[1].store(320, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.connect = Duration::from_secs(2);
+    timing.cold_query = Duration::from_secs(2);
+    timing.cold_limit = Duration::from_millis(900);
+    timing.stall = Duration::from_millis(120);
+    timing.warm_head_start = Duration::from_millis(120);
+    timing.warm_query = Duration::from_millis(240);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    // Establish active flow, then immediately break primary (DNS) and hold business past
+    // cold_limit so business progress CANNOT mask a failed backfill merge.
+    let mut flow = active(&h, 43240).await;
+    proxy.health.blocked.store(0b00001, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    // Wait for BACKUP_DNS backfill (2nd admitted AAAA) and confirm follow-up probe (>=3 replies),
+    // staying past cold_limit while hold_business is STILL true.
+    proxy.wait_for_replies(2).await;
+    timeout(Duration::from_millis(1500), async {
+        while proxy.health.replies.load(Ordering::SeqCst) < 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("confirm should verify the merged BACKUP_DNS backfill");
+    sleep(Duration::from_millis(750)).await;
+    assert!(
+        h.states.try_recv().is_err(),
+        "gateway must stay connected past cold_limit once merged backfill is verified"
+    );
+
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn in_flight_confirm_is_not_interrupted_when_backfill_arrives() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    // Primary (DNS) wins admission immediately; BACKUP_DNS completes backfill at ~360ms
+    // right in the middle of an in-flight confirm cold dial to DNS, and its warm/cold
+    // follow-up probes also incur the 360ms reply delay (> warm_query 100ms), so only
+    // DNS's uninterrupted in-flight cold dial can confirm within cold_limit.
+    proxy.health.target_delay_ms[1].store(360, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.stall = Duration::from_millis(80);
+    timing.warm_head_start = Duration::from_millis(60);
+    timing.warm_query = Duration::from_millis(100);
+    timing.connect = Duration::from_millis(650);
+    timing.cold_query = Duration::from_millis(650);
+    timing.cold_limit = Duration::from_millis(900);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let mut flow = active(&h, 43245).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    // Warm DNS probe fails silently, and confirm's cold dial to DNS takes 480ms
+    // (starts ~140ms, finishes ~620ms < 900ms cold_limit). If backfill at 360ms interrupted
+    // the in-flight confirm, restarting the 480ms dial after 360ms would miss cold_limit.
+    proxy.health.skip_next.store(true, Ordering::SeqCst);
+    proxy.health.target_handshake_delay_ms[0].store(480, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    proxy.wait_for_replies(2).await;
+
+    // Wait past cold_limit while business is still held; confirm must succeed without restarting.
+    sleep(Duration::from_millis(650)).await;
+    assert!(
+        h.states.try_recv().is_err(),
+        "in-flight confirm must not be interrupted and falsely revoked when backfill arrives"
+    );
+    let mut dns_cold_dials = 0;
+    while let Ok(event) = proxy.events.try_recv() {
+        if matches!(event, ProxyEvent::ColdDial(DNS, _)) {
+            dns_cold_dials += 1;
+        }
+    }
+    assert_eq!(
+        dns_cold_dials, 1,
+        "in-flight confirm cold dial to DNS must complete without being restarted by backfill"
+    );
+
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn backfill_arriving_during_confirm_then_blackholing_still_revokes_within_cold_deadline() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    // Primary (DNS) wins admission immediately; BACKUP_DNS completes backfill at ~450ms
+    // while confirm is ALREADY running on the broken primary, then every probe_a goes blackhole.
+    proxy.health.target_handshake_delay_ms[1].store(420, Ordering::SeqCst);
+    proxy.health.target_delay_ms[1].store(30, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.stall = Duration::from_millis(180);
+    timing.warm_head_start = Duration::from_millis(180);
+    timing.warm_query = Duration::from_millis(900);
+    timing.connect = Duration::from_millis(1400);
+    timing.cold_query = Duration::from_millis(1400);
+    timing.cold_limit = Duration::from_millis(1600);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let mut flow = active(&h, 43247).await;
+    while proxy.events.try_recv().is_ok() {}
+    // Break primary immediately and stall business so confirm starts at ~180ms.
+    proxy.health.blocked.store(0b00001, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    flow.write(&h, ECHO).await;
+
+    // As soon as BACKUP_DNS's admission A probe is accepted (in its 30ms reply delay),
+    // arm skip_probes so its admission A+AAAA still completes and delivers into in-flight
+    // confirm, while its subsequent warm/cold confirm probes are immediately blackholed
+    // with no EOF and zero test-side race.
+    proxy
+        .expect(|e| matches!(e, ProxyEvent::Probe(BACKUP_DNS)))
+        .await;
+    proxy.health.skip_probes.store(100, Ordering::SeqCst);
+    timeout(Duration::from_secs(2), async {
+        while proxy.health.admitted_aaaa.load(Ordering::SeqCst) < 2 {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("BACKUP_DNS backfill completed during confirm");
+
+    let paused = timeout(Duration::from_millis(2200), h.states.recv()).await;
+    assert_eq!(
+        paused.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "silent loss after mid-confirm backfill must revoke"
+    );
+    let elapsed = began.elapsed();
+    assert_eq!(
+        proxy.health.replies.load(Ordering::SeqCst),
+        2,
+        "blackholed backfill must not reply to confirm probes"
+    );
+    assert!(
+        elapsed <= Duration::from_millis(1850),
+        "mid-confirm backfill extended revocation past original 1600ms cold_limit: {elapsed:?}"
+    );
+    assert_eq!(h.pause_reason(), PauseReason::ProbeFailed);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn fast_fail_round_with_live_warm_sockets_and_backfill_revokes_when_cold_dials_fail() {
+    // Part A: Existing warm sockets stay open and healthy, while all new connections fail.
+    // A fast_fail confirm MUST NOT probe warm sockets and must revoke when cold dials fail.
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
+    let replies_before = proxy.health.replies.load(Ordering::SeqCst);
+
+    proxy.health.refuse_business.store(true, Ordering::SeqCst);
+    proxy.health.allowed.store(0, Ordering::SeqCst);
+    for port in [43248u16, 43249, 43251] {
+        assert!(h.try_tcp(port, BUSINESS).await.is_none());
+    }
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(h.pause_reason(), PauseReason::ProbeFailed);
+    assert_eq!(
+        proxy.health.replies.load(Ordering::SeqCst),
+        replies_before,
+        "fast_fail round must never rescue using existing live warm sockets"
+    );
+
+    // Part B: A live backfill warm connection arrives DURING a fast_fail confirm while
+    // all fresh cold dials fail. fast_fail MUST NOT rescue with the backfill warm socket.
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    proxy.health.target_handshake_delay_ms[1].store(140, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.connect = Duration::from_millis(600);
+    timing.cold_query = Duration::from_millis(600);
+    timing.cold_limit = Duration::from_millis(1200);
+    let mut h2 = Harness::with_timing(Some(timing)).await;
+    h2.configure(proxy.endpoint).await;
+    h2.state(State::Connected).await;
+
+    // Wait until BACKUP_DNS's admission connection has passed the `allowed` check and entered
+    // its 140ms handshake delay, then reject all NEW cold dials and trigger fast_fail.
+    proxy
+        .expect(|e| matches!(e, ProxyEvent::Connected(BACKUP_DNS)))
+        .await;
+    sleep(Duration::from_millis(15)).await;
+    proxy.health.allowed.store(0, Ordering::SeqCst);
+    proxy.health.refuse_business.store(true, Ordering::SeqCst);
+    for port in [43252u16, 43253, 43254] {
+        assert!(h2.try_tcp(port, BUSINESS).await.is_none());
+    }
+
+    h2.state(State::PausedDisconnected).await;
+    assert_eq!(h2.pause_reason(), PauseReason::ProbeFailed);
+    assert!(
+        proxy.health.replies.load(Ordering::SeqCst) <= 2,
+        "fast_fail round must never probe warm backfill socket to rescue failed cold dials"
+    );
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+    h2.command(Change::Stop).await;
+    h2.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn backfill_completion_does_not_extend_silent_loss_deadline() {
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    // Primary (DNS) connects immediately; BACKUP_DNS completes backfill at 550ms
+    // (before stall=750ms triggers confirm, so confirm has not yet probed BACKUP_DNS).
+    proxy.health.target_handshake_delay_ms[1].store(550, Ordering::SeqCst);
+    let mut timing = scaled_production(10); // cold_limit = 1950ms
+    timing.stall = Duration::from_millis(750);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let mut flow = active(&h, 43250).await;
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    flow.write(&h, ECHO).await;
+
+    // Wait for BACKUP_DNS backfill to finish at ~550ms, then blackhole everything
+    // before stall (750ms) triggers confirm. If backfill had refreshed last_verified
+    // to 550ms, revocation would be pushed to ~2500ms instead of <= 1950ms.
+    proxy.wait_for_replies(2).await;
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+
+    let paused = timeout(Duration::from_millis(2300), h.states.recv()).await;
+    assert_eq!(
+        paused.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "silent loss after backfill exceeded original cold_limit"
+    );
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed <= Duration::from_millis(2150),
+        "backfill pushed silent-loss deadline past original 1950ms window: {elapsed:?}"
+    );
+    assert_eq!(h.pause_reason(), PauseReason::ProbeFailed);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn late_port_53_backfill_promotes_primary_without_overwriting_inflight_slot() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b01001, Ordering::SeqCst); // DNS (:53) + DNS_443 (:443)
+    // Delay :53 past the fixture head_start so :443 wins admission first, then :53 arrives in backfill.
+    let mut timing = fixture_timing();
+    timing.connect = Duration::from_millis(900);
+    timing.cold_query = Duration::from_millis(900); // budget = 1800ms, head_start = 600ms
+    proxy.health.target_handshake_delay_ms[0].store(750, Ordering::SeqCst);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    // While :53 is still backfilling, issue a guest DNS query (uses :443).
+    let first = udp_dns_round_trip(&h, 43260, QUERY).await;
+    assert_eq!(first.metadata.message_type, MessageType::Response);
+
+    // Wait for late :53 backfill to complete and promote to primary.
+    proxy.wait_for_replies(2).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    // Expire pooled guest DNS lane via CLOSE_AFTER_REPLY_ID so the next fresh dial uses preferred (:53).
+    let mut close_q = QUERY.to_vec();
+    close_q[..2].copy_from_slice(&CLOSE_AFTER_REPLY_ID);
+    let _ = udp_dns_round_trip(&h, 43261, &close_q).await;
+    sleep(Duration::from_millis(20)).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    let mut fresh_q = QUERY.to_vec();
+    fresh_q[..2].copy_from_slice(&[0x77, 0x01]);
+    let _ = udp_dns_round_trip(&h, 43262, &fresh_q).await;
+    let mut dialed = Vec::new();
+    while let Ok(event) = proxy.events.try_recv() {
+        if let ProxyEvent::Connected(dst) = event {
+            dialed.push(dst);
+        }
+    }
+    assert!(
+        dialed.contains(&DNS),
+        "expected promoted late :53 to become preferred resolver, got {dialed:?}"
+    );
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reconfiguration_cancels_in_flight_backfill_and_ignores_stale_generation_hijack() {
+    let bad_proxy = Proxy::start().await;
+    bad_proxy.health.allowed.store(0b00101, Ordering::SeqCst);
+    bad_proxy.health.target_delay_ms[2].store(250, Ordering::SeqCst);
+    bad_proxy.health.hijack_a_mask.store(1 << 2, Ordering::SeqCst);
+
+    let good_proxy = Proxy::start().await;
+    good_proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+
+    let mut h = Harness::new().await;
+    h.configure(bad_proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    // Immediately switch to good_proxy while bad_proxy's THIRD_DNS backfill is still in flight.
+    h.configure(good_proxy.endpoint).await;
+    h.state(State::PausedDisconnected).await;
+    h.state(State::Connected).await;
+    good_proxy.wait_for_replies(2).await;
+
+    // Even well past bad_proxy's 250ms hijack delay, good_proxy stays connected cleanly.
+    sleep(Duration::from_millis(350)).await;
+    assert!(
+        h.states.try_recv().is_err(),
+        "stale generation backfill must not disturb new generation"
+    );
+    assert_eq!(h.pause_reason(), PauseReason::None);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn candidate_interleaving_sends_fin_on_normal_win_and_rst_on_revocation() {
+    // Part A: Normal admission/backfill win sends FIN (reset=false) to losing candidates
+    // in BOTH handshake stage (silent_connect) and DNS-wait stage (blocked).
+    let mut proxy = Proxy::start().await;
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.allowed.store(0b01011, Ordering::SeqCst); // DNS, BACKUP_DNS, DNS_443
+    proxy.health.silent_connect.store(1 << 2, Ordering::SeqCst); // THIRD_DNS stalls in SOCKS5 CONNECT
+    proxy.health.blocked.store(1 << 3, Ordering::SeqCst); // DNS_443 stalls waiting for DNS reply
+    // Ensure THIRD_DNS & DNS_443 have reached their stall points before BACKUP_DNS wins backfill.
+    proxy.health.target_handshake_delay_ms[1].store(80, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.connect = Duration::from_secs(3);
+    timing.cold_query = Duration::from_secs(3);
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
+
+    let mut saw_handshake_fin = false;
+    let mut saw_dns_wait_fin = false;
+    timeout(Duration::from_secs(2), async {
+        while !(saw_handshake_fin && saw_dns_wait_fin) {
+            if let ProxyEvent::PeerClose { dst, reset, .. } = proxy.events.recv().await.unwrap() {
+                if dst == THIRD_DNS {
+                    assert!(!reset, "defeated handshake candidate must close with FIN");
+                    saw_handshake_fin = true;
+                } else if dst == DNS_443 {
+                    assert!(!reset, "defeated DNS-wait candidate must close with FIN");
+                    saw_dns_wait_fin = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("defeated admission candidates closed with FIN");
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+
+    // Part B: Revocation (Pause) while candidates are in handshake & DNS-wait stages
+    // during background backfill MUST keep SO_LINGER(0) and send RST (reset=true).
+    let mut proxy = Proxy::start().await;
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst); // DNS wins fast, BACKUP_DNS stalls in DNS-wait
+    proxy.health.blocked.store(1 << 1, Ordering::SeqCst); // BACKUP_DNS stalls in DNS-wait
+    proxy.health.silent_connect.store(1 << 2, Ordering::SeqCst); // THIRD_DNS stalls in handshake
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    // Wait until BACKUP_DNS is in DNS-wait and THIRD_DNS is connected in handshake.
+    let mut backup_probed = false;
+    let mut third_connected = false;
+    timeout(Duration::from_secs(2), async {
+        while !(backup_probed && third_connected) {
+            match proxy.events.recv().await.unwrap() {
+                ProxyEvent::Probe(BACKUP_DNS) => backup_probed = true,
+                ProxyEvent::Connected(THIRD_DNS) => third_connected = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("backfill candidates reached handshake & DNS-wait stages");
+
+    h.command(Change::Pause).await;
+    h.state(State::PausedDisconnected).await;
+
+    let mut saw_handshake_rst = false;
+    let mut saw_dns_wait_rst = false;
+    timeout(Duration::from_secs(2), async {
+        while !(saw_handshake_rst && saw_dns_wait_rst) {
+            if let ProxyEvent::PeerClose { dst, reset, .. } = proxy.events.recv().await.unwrap() {
+                if dst == THIRD_DNS {
+                    assert!(reset, "revoked handshake backfill candidate must send RST");
+                    saw_handshake_rst = true;
+                } else if dst == BACKUP_DNS {
+                    assert!(reset, "revoked DNS-wait backfill candidate must send RST");
+                    saw_dns_wait_rst = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("revoked backfill candidates sent RST");
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+
+    // Part C1: confirm_warm Phase 2 — warm socket wins during cold hedge -> losing cold dial
+    // closes with FIN (reset=false).
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00001, Ordering::SeqCst);
+    let mut confirm_timing = fixture_timing();
+    confirm_timing.stall = Duration::from_millis(80);
+    confirm_timing.warm_head_start = Duration::from_millis(80);
+    confirm_timing.warm_query = Duration::from_millis(500);
+    confirm_timing.cold_limit = Duration::from_secs(4);
+    let mut h = Harness::with_timing(Some(confirm_timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(1).await;
+
+    let mut flow = active(&h, 43270).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    // Warm probe replies at 220ms (> warm_head_start 80ms, < warm_query 500ms);
+    // hedged cold dial stalls in handshake (silent_connect = 1) so it is alive when warm wins.
+    proxy.health.delay_ms.store(220, Ordering::SeqCst);
+    proxy.health.silent_connect.store(0b00001, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    let mut saw_cold_dial = false;
+    let mut saw_cold_fin = false;
+    timeout(Duration::from_secs(2), async {
+        while !(saw_cold_dial && saw_cold_fin) {
+            match proxy.events.recv().await.unwrap() {
+                ProxyEvent::ColdDial(DNS, _) => saw_cold_dial = true,
+                ProxyEvent::PeerClose { dst: DNS, reset, .. } if saw_cold_dial => {
+                    assert!(
+                        !reset,
+                        "losing cold dial retired when warm socket won confirm_warm must send FIN"
+                    );
+                    saw_cold_fin = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("losing cold dial retired with FIN when warm socket won");
+    assert!(h.states.try_recv().is_err());
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+
+    // Part C2: confirm_warm Phase 2 — business activity wins during cold hedge -> losing cold
+    // dial closes with FIN (reset=false).
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00001, Ordering::SeqCst);
+    let mut h = Harness::with_timing(Some(confirm_timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(1).await;
+
+    let mut flow = active(&h, 43271).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.delay_ms.store(900, Ordering::SeqCst);
+    proxy.health.silent_connect.store(0b00001, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    // Wait for confirm_warm Phase 2 to start the hedged cold dial, then let business echo win.
+    proxy
+        .expect(|e| matches!(e, ProxyEvent::ColdDial(DNS, _)))
+        .await;
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let ProxyEvent::PeerClose { dst: DNS, reset, .. } = proxy.events.recv().await.unwrap()
+            {
+                assert!(
+                    !reset,
+                    "losing cold dial retired when business activity won confirm_warm must send FIN"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("losing cold dial retired with FIN when business activity won");
+    assert!(h.states.try_recv().is_err());
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+
+    // Part C3: Pause during confirm_warm Phase 2 MUST keep SO_LINGER(0) and send RST (reset=true).
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00001, Ordering::SeqCst);
+    let mut h = Harness::with_timing(Some(confirm_timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(1).await;
+
+    let mut flow = active(&h, 43272).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.delay_ms.store(900, Ordering::SeqCst);
+    proxy.health.silent_connect.store(0b00001, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    proxy
+        .expect(|e| matches!(e, ProxyEvent::ColdDial(DNS, _)))
+        .await;
+    h.command(Change::Pause).await;
+    h.state(State::PausedDisconnected).await;
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let ProxyEvent::PeerClose { dst: DNS, reset, .. } = proxy.events.recv().await.unwrap()
+            {
+                assert!(
+                    reset,
+                    "Pause during confirm_warm Phase 2 must revoke hedged cold dial with RST"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("hedged cold dial sent RST on Pause during confirm_warm");
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_auth_rejection_revokes_with_proxy_auth_reason_even_when_peer_succeeds() {
+    // Part 1: During admission/backfill, first candidate succeeds with RFC 1929 auth while
+    // second candidate returns AuthRejected ([1, 1]). FatalAuth must override the OK peer
+    // and immediately revoke with PauseReason::ProxyAuth.
+    let proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    proxy.health.reject_auth_accept_mask.store(1 << 1, Ordering::SeqCst);
+    proxy.health.reject_auth_delay_ms.store(80, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure_auth(proxy.endpoint, "user", "secret").await;
+    h.state(State::Connected).await;
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(
+        h.pause_reason(),
+        PauseReason::ProxyAuth,
+        "AuthRejected on backfill peer must override OK primary and report ProxyAuth"
+    );
+
+    // Part 2: Post-admission business TCP SOCKS5 AuthRejected immediately revokes the
+    // generation with PauseReason::ProxyAuth (not a silent retry).
+    proxy.health.reject_auth_accept_mask.store(0, Ordering::SeqCst);
+    proxy.health.reject_auth_delay_ms.store(0, Ordering::SeqCst);
+    h.configure_auth(proxy.endpoint, "user", "secret").await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
+
+    let flow = active(&h, 43280).await;
+    proxy.health.reject_auth_all.store(true, Ordering::SeqCst);
+    h.send(&tcp(guest(43281), BUSINESS, TcpControl::Syn, false))
+        .await;
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(
+        h.pause_reason(),
+        PauseReason::ProxyAuth,
+        "business TCP AuthRejected must immediately revoke with ProxyAuth"
+    );
+    resets(&h, &[&flow], None).await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn winnerless_timeout_and_fatal_warm_keep_rst_without_clearing_linger() {
+    // Part 1a: Winnerless admission timeout during SOCKS5 handshake must NOT clear linger —
+    // stalled candidate must close with RST (reset=true), never FIN.
+    let mut proxy = Proxy::start().await;
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.allowed.store(0b00001, Ordering::SeqCst);
+    proxy.health.silent_connect.store(0b00001, Ordering::SeqCst);
+    let mut timeout_timing = fixture_timing();
+    timeout_timing.connect = Duration::from_millis(120);
+    timeout_timing.cold_query = Duration::from_millis(120);
+    let mut h = Harness::with_timing(Some(timeout_timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(h.pause_reason(), PauseReason::ProbeFailed);
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let ProxyEvent::PeerClose {
+                dst: DNS, reset, ..
+            } = proxy.events.recv().await.unwrap()
+            {
+                assert!(
+                    reset,
+                    "winnerless handshake admission timeout must keep SO_LINGER(0) and send RST"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("winnerless handshake admission timeout sent RST");
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+
+    // Part 1b: Winnerless admission timeout AFTER handshake completes (during DNS-wait)
+    // must ALSO keep SO_LINGER(0) and send RST (reset=true), never FIN.
+    let mut proxy = Proxy::start().await;
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.allowed.store(0b00001, Ordering::SeqCst);
+    proxy.health.blocked.store(0b00001, Ordering::SeqCst);
+    let mut h = Harness::with_timing(Some(timeout_timing)).await;
+    h.configure(proxy.endpoint).await;
+    proxy
+        .expect(|e| matches!(e, ProxyEvent::Probe(DNS)))
+        .await;
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(h.pause_reason(), PauseReason::ProbeFailed);
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let ProxyEvent::PeerClose {
+                dst: DNS, reset, ..
+            } = proxy.events.recv().await.unwrap()
+            {
+                assert!(
+                    reset,
+                    "winnerless post-handshake DNS timeout must keep SO_LINGER(0) and send RST"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("winnerless DNS-wait admission timeout sent RST");
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+
+    // Part 2: Warm FatalHijack during confirm_warm Phase 2 with two cold targets (DNS stalled
+    // in handshake, BACKUP_DNS stalled in DNS-wait) must immediately short-circuit and close
+    // EACH cold dial connection (distinguished by conn_id) with RST, never FIN.
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    let mut confirm_timing = fixture_timing();
+    confirm_timing.stall = Duration::from_millis(80);
+    confirm_timing.warm_head_start = Duration::from_millis(80);
+    confirm_timing.warm_query = Duration::from_millis(500);
+    confirm_timing.cold_limit = Duration::from_secs(4);
+    let mut h = Harness::with_timing(Some(confirm_timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    proxy.wait_for_replies(2).await;
+
+    let mut flow = active(&h, 43285).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.record_probe_close.store(true, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    // Warm DNS replies FatalHijack at 220ms; warm BACKUP_DNS & cold BACKUP_DNS wait in DNS-wait;
+    // cold DNS stalls in SOCKS5 handshake.
+    proxy.health.target_delay_ms[0].store(220, Ordering::SeqCst);
+    proxy.health.hijack_a_mask.store(0b00001, Ordering::SeqCst);
+    proxy.health.silent_connect.store(0b00001, Ordering::SeqCst);
+    proxy.health.blocked.store(0b00010, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    let mut cold_dns_id = None;
+    let mut cold_backup_id = None;
+    let mut saw_cold_dns_rst = false;
+    let mut saw_cold_backup_rst = false;
+    timeout(Duration::from_secs(2), async {
+        while !(saw_cold_dns_rst && saw_cold_backup_rst) {
+            match proxy.events.recv().await.unwrap() {
+                ProxyEvent::ColdDialConn { conn_id, dst: DNS } => cold_dns_id = Some(conn_id),
+                ProxyEvent::ColdDialConn {
+                    conn_id,
+                    dst: BACKUP_DNS,
+                } => cold_backup_id = Some(conn_id),
+                ProxyEvent::PeerClose {
+                    conn_id,
+                    dst,
+                    reset,
+                    ..
+                } => {
+                    assert!(
+                        reset,
+                        "connection {conn_id} ({dst}) aborted by warm FatalHijack must send RST, never FIN"
+                    );
+                    if Some(conn_id) == cold_dns_id {
+                        saw_cold_dns_rst = true;
+                    } else if Some(conn_id) == cold_backup_id {
+                        saw_cold_backup_rst = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both cold dial connections closed with RST on warm FatalHijack");
+    h.state(State::PausedDisconnected).await;
+    assert_eq!(h.pause_reason(), PauseReason::DnsHijack);
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
 }

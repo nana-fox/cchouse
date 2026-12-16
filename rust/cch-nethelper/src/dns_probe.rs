@@ -66,7 +66,7 @@ fn check_resolver(
         query.metadata.recursion_desired = true;
         query.add_query(Query::query(name.clone(), kind));
         let reply = exchange(&mut tunnel, &query).map_err(|_| Error::DnsProbe)?;
-        for record in &reply.answers {
+        for record in reply.answers.iter().chain(&reply.additionals) {
             let addr = match &record.data {
                 RData::A(addr) => IpAddr::V4(addr.0),
                 RData::AAAA(addr) => IpAddr::V6(addr.0),
@@ -121,29 +121,7 @@ pub(crate) fn check_address(address: IpAddr) -> Result<()> {
 }
 
 pub(crate) fn is_reserved_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => cch_gateway::is_reserved_ipv4(ip),
-        IpAddr::V6(ip) => match ip.segments() {
-            // NAT64 well-known prefix. Apply the IPv4 policy to the embedded address.
-            [0x64, 0xff9b, 0, 0, 0, 0, ..] => {
-                cch_gateway::is_reserved_ipv4(Ipv4Addr::from_bits(ip.to_bits() as u32))
-            }
-            [0x64, 0xff9b, 1, ..] // local-use NAT64
-            | [0x2001, 0x0db8, ..] | [0x3fff, 0..=0x0fff, ..] // documentation
-            | [0x2001, 2, 0, ..] // benchmarking
-            | [0x100, 0, 0, 0, ..] // discard-only
-            | [0xfec0..=0xfeff, ..] // deprecated site-local
-            | [0x2002, ..] => true, // 6to4
-            _ => {
-                ip.is_loopback()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-                    || ip.to_ipv4_mapped().is_some_and(cch_gateway::is_reserved_ipv4)
-            }
-        },
-    }
+    cch_gateway::is_reserved_ip(address)
 }
 
 fn tunnel(

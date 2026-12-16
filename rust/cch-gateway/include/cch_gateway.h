@@ -15,6 +15,12 @@ enum {
     CCH_GATEWAY_IO = -2,
     CCH_GATEWAY_FLUSH_FAILED = -3
 };
+enum {
+    CCH_GATEWAY_PAUSE_REASON_NONE = 0,
+    CCH_GATEWAY_PAUSE_REASON_PROBE_FAILED = 1,
+    CCH_GATEWAY_PAUSE_REASON_DNS_HIJACK = 2,
+    CCH_GATEWAY_PAUSE_REASON_PROXY_AUTH = 3
+};
 typedef void (*CchGatewayStateCallback)(int state, void *context);
 
 typedef struct {
@@ -50,6 +56,12 @@ int cch_gateway_set_proxy(CchGateway *gateway, const char *ipv4, uint16_t port,
 /* Cancels upstream connections before returning. FLUSH_FAILED means the guest
  * link did not accept the reset batch within its deadline and remains paused. */
 int cch_gateway_pause(CchGateway *gateway);
+
+/* Returns the reason for the most recent automatic pause
+ * (CCH_GATEWAY_PAUSE_REASON_*), or CCH_GATEWAY_PAUSE_REASON_NONE after start,
+ * explicit pause, set_proxy, or once connected. Returns CCH_GATEWAY_INVALID if
+ * gateway is NULL. Follow the same serialized handle contract as other calls. */
+int cch_gateway_last_pause_reason(const CchGateway *gateway);
 
 /* Revokes, joins the worker, consumes the handle, even on failure. */
 int cch_gateway_stop(CchGateway *gateway);

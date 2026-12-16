@@ -132,6 +132,18 @@ private final class InitialConnectLoopbackSocksDNSServer: @unchecked Sendable {
             var reply = query
             reply[2] = 0x81
             reply[3] = 0x80
+            if reply.count >= 16 {
+                let qtype = (UInt16(reply[reply.count - 4]) << 8) | UInt16(reply[reply.count - 3])
+                if qtype == 1 {
+                    reply[6] = 0x00
+                    reply[7] = 0x01 // ANCOUNT = 1
+                    reply.append(contentsOf: [
+                        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
+                        0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+                        8, 8, 4, 4,
+                    ])
+                }
+            }
             let rlen: [UInt8] = [UInt8((reply.count >> 8) & 0xff), UInt8(reply.count & 0xff)]
             guard sendAll(fd, bytes: rlen + reply) else { return }
         }

@@ -30,8 +30,16 @@ where
             Ok(Some(joined)) => joined,
             Ok(None) => return Err(previous),
             Err(_) => {
+                let mut fatal = None;
+                while let Some(ready) = tasks.try_join_next() {
+                    if let Ok(Err(error @ (Error::ProxyAuth | Error::DnsHijackFakeIp(_)))) = ready
+                        && (fatal.is_none() || matches!(error, Error::DnsHijackFakeIp(_)))
+                    {
+                        fatal = Some(error);
+                    }
+                }
                 abort_and_drain(&mut tasks).await;
-                return Err(previous);
+                return Err(fatal.unwrap_or(previous));
             }
         };
         let outcome = match next {
@@ -39,12 +47,25 @@ where
             Err(_) => Err(Error::Probe),
         };
         match outcome {
-            Ok(first) => {
-                let merged = match tasks.try_join_next() {
-                    Some(Ok(Ok(second))) => crate::probe::merge_dual_probe_results(first, &second),
-                    _ => first,
-                };
+            Ok(mut merged) => {
+                let mut fatal = None;
+                while let Some(ready) = tasks.try_join_next() {
+                    match ready {
+                        Ok(Err(error @ (Error::ProxyAuth | Error::DnsHijackFakeIp(_)))) => {
+                            if fatal.is_none() || matches!(error, Error::DnsHijackFakeIp(_)) {
+                                fatal = Some(error);
+                            }
+                        }
+                        Ok(Ok(second)) if fatal.is_none() => {
+                            merged = crate::probe::merge_dual_probe_results(merged, &second);
+                        }
+                        _ => {}
+                    }
+                }
                 abort_and_drain(&mut tasks).await;
+                if let Some(error) = fatal {
+                    return Err(error);
+                }
                 return Ok(merged);
             }
             result @ Err(Error::ProxyAuth | Error::DnsHijackFakeIp(_)) => {
@@ -427,37 +448,42 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_valid_ip_first_reserved_ip_second_keeps_valid_and_drains_loser() {
+    fn conflicting_valid_ip_first_reserved_ip_second_fails_closed_when_both_ready() {
         run_async(async {
-            // (b1) Backup valid IP submits first, primary reserved IP submits second.
+            // (b1) Backup valid IP submits first, primary reserved IP submits second; both ready
+            // before arbitration -> observed DnsHijackFakeIp overrides same-round OK.
             let (outcome, submitted, dropped) = run_scripted_race(
                 PRIMARY_FAKE_IP_JSON,
                 BACKUP_PUBLIC_JSON,
                 ReleaseOrder::BackupThenPrimary,
             )
             .await;
-            let result = outcome.unwrap();
+            let error = outcome.unwrap_err();
             assert_eq!(submitted, 2);
             assert_eq!(dropped, 2);
-            assert_eq!(result.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
-            assert_eq!(result.location, "Portland, US");
-            assert_eq!(result.isp, "Winner Backup ISP");
+            assert!(
+                matches!(error, Error::DnsHijackFakeIp(ip) if ip == "198.18.0.1".parse::<IpAddr>().unwrap()),
+                "{error:?}"
+            );
 
-            // (b2) Primary valid IP submits first, backup reserved IP submits second.
+            // (b2) Primary valid IP submits first, backup reserved IP submits second; both ready
+            // before arbitration -> observed DnsHijackFakeIp overrides same-round OK.
             let (outcome, submitted, dropped) = run_scripted_race(
                 PRIMARY_PUBLIC_JSON,
                 BACKUP_FAKE_IP_JSON,
                 ReleaseOrder::PrimaryThenBackup,
             )
             .await;
-            let result = outcome.unwrap();
+            let error = outcome.unwrap_err();
             assert_eq!(submitted, 2);
             assert_eq!(dropped, 2);
-            assert_eq!(result.ip, "8.8.4.4".parse::<IpAddr>().unwrap());
-            assert_eq!(result.location, "Tokyo, JP");
-            assert_eq!(result.isp, "Conflicting Primary ISP");
+            assert!(
+                matches!(error, Error::DnsHijackFakeIp(ip) if ip == "198.18.0.1".parse::<IpAddr>().unwrap()),
+                "{error:?}"
+            );
 
-            // (b3) Valid IP submits while reserved-IP peer is still in flight; peer is aborted.
+            // (b3) Valid IP submits while reserved-IP peer is still in flight; peer is aborted
+            // without observing a hijack.
             let (outcome, submitted, dropped) = run_scripted_race(
                 PRIMARY_FAKE_IP_JSON,
                 BACKUP_PUBLIC_JSON,
@@ -468,6 +494,52 @@ mod tests {
             assert_eq!(submitted, 1);
             assert_eq!(dropped, 2);
             assert_eq!(result.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+        });
+    }
+
+    #[test]
+    fn proxy_auth_ready_alongside_valid_ip_overrides_ok() {
+        run_async(async {
+            let ok_gate = Gate::new();
+            let auth_gate = Gate::new();
+            let ok_done = Gate::new();
+            let auth_done = Gate::new();
+            let dropped = Arc::new(AtomicUsize::new(0));
+
+            let mut race = std::pin::pin!(race_lookups(
+                LOOKUPS,
+                Instant::now() + Duration::from_secs(4),
+                |source, _| {
+                    let ok_gate = ok_gate.clone();
+                    let auth_gate = auth_gate.clone();
+                    let ok_done = ok_done.clone();
+                    let auth_done = auth_done.clone();
+                    let dropped = Arc::clone(&dropped);
+                    async move {
+                        let _drop_guard = DropCounter(dropped);
+                        match source {
+                            Lookup::IpWho => {
+                                let _done = OpenOnDrop(ok_done);
+                                ok_gate.wait().await;
+                                source.parse(PRIMARY_PUBLIC_JSON, 10)
+                            }
+                            Lookup::IpInfo => {
+                                let _done = OpenOnDrop(auth_done);
+                                auth_gate.wait().await;
+                                Err(Error::ProxyAuth)
+                            }
+                        }
+                    }
+                },
+            ));
+
+            assert!(poll_once(race.as_mut()).is_pending());
+            wait_for_ready_submission(&ok_gate, &ok_done).await;
+            wait_for_ready_submission(&auth_gate, &auth_done).await;
+
+            let error = race.await.unwrap_err();
+            assert!(matches!(error, Error::ProxyAuth), "{error:?}");
+            assert_eq!(dropped.load(Ordering::SeqCst), 2);
         });
     }
 
