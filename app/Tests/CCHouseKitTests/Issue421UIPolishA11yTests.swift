@@ -213,6 +213,36 @@ final class Issue421UIPolishA11yTests: XCTestCase {
         } else {
             XCTFail("Expected .replace for normal path, got \(normal)")
         }
+
+        let blocked = try FolderPolicy.inspectInPlace(rawPath: FolderPolicy.normalize(dataRoot.path))
+        let denied = FolderPolicy.makeFolder(blocked, existing: [], sensitiveAck: true)
+        XCTAssertEqual(
+            FolderRow.planReauthorization(existing: denied, picked: blocked, in: [denied],
+                                          shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                          dataRoot: dataRoot.path, home: fakeHome.path),
+            .blocked(FolderPolicy.Warning.dataDirectory.message)
+        )
+
+        let unacked = FolderPolicy.makeFolder(snapSSH, existing: [])
+        let fresh = try FolderPolicy.inspectInPlace(rawPath: unacked.hostPath)
+        func plan(_ confirmation: FolderPolicy.Warning?) -> FolderRow.ReauthorizeDecision {
+            FolderRow.planReauthorization(existing: unacked, picked: fresh, in: [unacked],
+                                          shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                          dataRoot: dataRoot.path, home: fakeHome.path, confirmedWarning: confirmation)
+        }
+        XCTAssertEqual(plan(nil), .needsSensitiveConfirmation(.sensitive("~/.ssh")))
+        guard case .replace(_, let confirmed) = plan(.sensitive("~/.ssh")) else {
+            return XCTFail("Expected explicit confirmation to allow replacement")
+        }
+        XCTAssertTrue(confirmed.sensitiveAck)
+
+        // Resolving the old path now must not transfer consent to a symlink target.
+        try FileManager.default.removeItem(at: awsDir)
+        try FileManager.default.createSymbolicLink(at: awsDir, withDestinationURL: sshDir)
+        let redirected = FolderRow.planReauthorization(existing: existingAWS, picked: snapSSH, in: [existingAWS],
+                                                        shareRoot: FolderPolicy.guestShareRoot, samePath: false,
+                                                        dataRoot: dataRoot.path, home: fakeHome.path)
+        guard case .needsSensitiveConfirmation = redirected else { return XCTFail("Consent followed a link") }
     }
 
     // MARK: 4. Built-in Terminal (M-52)

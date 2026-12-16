@@ -283,31 +283,43 @@ public enum FolderPolicy {
         try pin(f, home: home, dataRoot: dataRoot).path
     }
 
-    /// Opens the approved directory itself and proves it is still the one the user approved:
-    /// `open(O_RDONLY|O_DIRECTORY|O_NOFOLLOW)` (a final-component symlink fails), `fstat` identity ==
-    /// the stored st_dev/st_ino, and `fcntl(F_GETPATH)` — the kernel's path for *that* vnode, which
-    /// exposes any swapped intermediate link — must equal the approved realpath. The sensitivity and
-    /// data-directory rules then run again on that kernel path. The returned fd stays open for as long
-    /// as the caller keeps the `PinnedFolder`.
-    public static func pin(_ f: AccountConfig.SharedFolder, home: String = NSHomeDirectory(),
-                           dataRoot: String = FolderPolicy.defaultDataRoot) throws -> PinnedFolder {
-        guard let approved = f.identity else { throw FolderCheckError.needsReauth(f.hostPath) }
-        let fd = Darwin.open(f.hostPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    /// A stored path was canonical at approval. Refuse links in every component before
+    /// realpath can follow them, then compare both kernel spellings to the stored bytes.
+    public static func inspectInPlace(rawPath: String) throws -> FolderSnapshot {
+        let pinned = try openCanonical(rawPath)
+        guard pinned.path.utf8.elementsEqual(normalize(rawPath).utf8) else {
+            throw FolderCheckError.changed(rawPath)
+        }
+        return FolderSnapshot(realPath: pinned.path, identity: pinned.identity)
+    }
+
+    private static func openCanonical(_ path: String) throws -> PinnedFolder {
+        guard path.utf8.first == 0x2F, !path.utf8.contains(0) else { throw FolderCheckError.changed(path) }
+        let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard fd >= 0 else {
-            if errno == ENOENT { throw FolderCheckError.missing(f.hostPath) }
-            throw FolderCheckError.changed(f.hostPath) // ELOOP (now a link), ENOTDIR (now a file), …
+            if errno == ENOENT { throw FolderCheckError.missing(path) }
+            throw FolderCheckError.changed(path)
         }
         let pinned = PinnedFolder(fd: fd)
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { throw FolderCheckError.changed(f.hostPath) }
         var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard fcntl(fd, F_GETPATH, &buf) != -1 else { throw FolderCheckError.changed(f.hostPath) }
-        let canonical = String(cString: buf)
-        let identity = Self.identity(st)
-        guard canonical == f.hostPath, identity == approved else { throw FolderCheckError.changed(f.hostPath) }
-        try check(FolderSnapshot(realPath: canonical, identity: identity), acknowledged: f.sensitiveAck, home: home, dataRoot: dataRoot)
-        pinned.path = canonical
-        pinned.identity = identity
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
+              fcntl(fd, F_GETPATH, &buf) != -1,
+              String(cString: buf).utf8.elementsEqual(path.utf8) else { throw FolderCheckError.changed(path) }
+        pinned.path = path
+        pinned.identity = identity(st)
+        return pinned
+    }
+
+    /// Reopen without following links, verify the approved identity, and recheck policy
+    /// on the kernel path. The returned fd stays open for the lifetime of the pin.
+    public static func pin(_ f: AccountConfig.SharedFolder, home: String = NSHomeDirectory(),
+                           dataRoot: String = FolderPolicy.defaultDataRoot) throws -> PinnedFolder {
+        guard let approved = f.identity else { throw FolderCheckError.needsReauth(f.hostPath) }
+        let pinned = try openCanonical(f.hostPath)
+        guard pinned.identity == approved else { throw FolderCheckError.changed(f.hostPath) }
+        try check(FolderSnapshot(realPath: pinned.path, identity: pinned.identity),
+                  acknowledged: f.sensitiveAck, home: home, dataRoot: dataRoot)
         pinned.sensitiveAck = f.sensitiveAck
         return pinned
     }
