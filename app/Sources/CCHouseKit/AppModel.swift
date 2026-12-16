@@ -545,7 +545,9 @@ final class AppModel: ObservableObject {
             #else
             limit = Self.sleepGatewayDrainLimit
             #endif
-            _ = group.wait(timeout: .now() + limit)
+            if group.wait(timeout: .now() + limit) == .timedOut {
+                NSLog("cchouse: sleep gateway pause barrier timed out after %.2fs", limit)
+            }
         }
     }
 

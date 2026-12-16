@@ -478,8 +478,22 @@ final class WakeGateTests: XCTestCase {
         _ = try bootOnline(rt, mode: .fixedNode, socksPort: server.port, probeHelper: helper, setProxyCounter: setProxyCount)
 
         model.handleSystemWillSleep()
+        XCTAssertEqual(rt.hostOutageReason, .sleep)
+        XCTAssertTrue(rt.showsWakeVerification)
+
         pathBox.value = offline
         model.handleSystemWake()
+
+        // Waking while Mac has no usable path must escalate from neutral sleep verification to real
+        // disconnect UI so the user is not stuck on a spinner without a retry button.
+        XCTAssertEqual(rt.hostOutageReason, .network)
+        XCTAssertFalse(rt.showsWakeVerification)
+        XCTAssertEqual(
+            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
+                                 error: rt.lastError, oauthPending: false),
+            .disconnect
+        )
+        XCTAssertEqual(rt.accountStatus.dot, .disconnected)
 
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertFalse(rt.netConnected)
@@ -492,7 +506,7 @@ final class WakeGateTests: XCTestCase {
         pathBox.value = wifi
         model.handleHostPathUpdateForTesting(wifi)
         let reconnected = await waitUntil(timeout: .seconds(4)) {
-            rt.netConnected && rt.lastError == nil
+            rt.netConnected && rt.lastError == nil && rt.hostOutageReason == nil
         }
         XCTAssertTrue(reconnected)
         XCTAssertEqual(setProxyCount.value, 1)
@@ -931,10 +945,13 @@ final class WakeGateTests: XCTestCase {
         """)
         let rt = try XCTUnwrap(model.runtime(AccountID("fixed-log")!))
         _ = try bootOnline(rt, mode: .fixedNode, socksPort: server.port, probeHelper: helper)
+        // Stale non-held error before sleep must be cleared on sleep gating so wake shows neutral banner.
+        rt.lastError = "上次连接曾超时"
 
         model.handleSystemWillSleep()
 
         // During sleep / wake verification: neutral info banner + neutral status spec.
+        XCTAssertNil(rt.lastError)
         XCTAssertEqual(rt.hostOutageReason, .sleep)
         XCTAssertTrue(rt.showsWakeVerification)
         XCTAssertEqual(

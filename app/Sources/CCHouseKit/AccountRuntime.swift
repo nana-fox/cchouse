@@ -2234,6 +2234,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard revokedOffMain || netGate.acceptsTraffic else { return }
         if !revokedOffMain { _ = netGate.advance() }
         hostOutageReason = reason
+        if reason == .sleep && !holdForUser && !gatewayFlushFailed {
+            lastError = nil
+        }
         networkLog.record(reason == .sleep ? .hostSleepGated : .hostNetworkInvalidated)
         acceptIPChange = false
         upstream = nil
@@ -2473,6 +2476,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             if case .hostPathUnusable = authorization {
                 // E.g. a boot while the Mac is offline: the watcher's restoration and recovery resume it.
                 pendingHostPath = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
+                if hostOutageReason == .sleep { hostOutageReason = .network }
             }
             return
         }

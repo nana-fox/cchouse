@@ -296,6 +296,8 @@ final class HostNetworkWatcher: @unchecked Sendable {
         }
         if let wake = outcome.wakeTransition {
             reconcile(wake, outcome.wakeSig, reason: .sleep)
+        } else if !outcome.wakeSig.satisfied, !isStopped {
+            pathActions.invalidate(outcome.wakeSig, .network)
         }
     }
 
