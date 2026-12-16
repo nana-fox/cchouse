@@ -468,6 +468,7 @@ final class UXSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(sheet.contains("wizard.spec.warning"), "升级 / 更换 warnings come from NodeSheetSpec")
         XCTAssertTrue(sheet.contains("wizard.spec.latencyNote"), "the passed-state latency warning comes from NodeSheetSpec")
+        XCTAssertTrue(sheet.contains("wizard.spec.exitRisks"), "the passed-state exit risk advisories come from NodeSheetSpec")
         XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连接网络", "固定 IP", "网址解析"])
     }
 
@@ -1730,6 +1731,20 @@ final class UXSnapshotTests: XCTestCase {
         slow.phase = .passed
         slow.steps = [.ok("2500ms"), .ok("Boston"), .ok("正常")]
         try shot("node-passed-high-latency", AccountEntrySheet(wizard: slow, restoreFlow: RestoreFlow(model: ready)), model: ready)
+        let riskDate = ISO8601DateFormatter().date(from: "2026-12-01T00:00:00Z")!
+        ready.commitFlagExitIP(ip: "198.51.100.7", reason: .banned, sourceEnvName: "示例环境",
+                               affectedIDs: [], pauseAffected: false, at: riskDate)
+        let risky = NodeWizard(model: ready, kind: .new, prefill: "socks5://192.0.2.10:1080",
+                               result: .init(ip: "198.51.100.7", location: "Hong Kong", isp: "DigitalOcean, LLC",
+                                             latencyMs: 142, countryCode: "HK"))
+        risky.phase = .passed
+        risky.steps = [.ok("142ms"), .ok("Hong Kong"), .ok("正常")]
+        XCTAssertEqual(risky.spec.exitRisks?.map(\.kind), [.flaggedIP, .unsupportedRegion, .datacenterISP])
+        let riskySheet = AccountEntrySheet(wizard: risky, restoreFlow: RestoreFlow(model: ready))
+        XCTAssertLessThanOrEqual(fitting(riskySheet, model: ready).height, Self.sheetLimit)
+        try shot("node-passed-exit-risk", riskySheet, model: ready)
+        try shot("node-passed-exit-risk-dark", riskySheet, model: ready, dark: true)
+        ready.unflagExitIP("198.51.100.7")
         for (name, mode) in [("node-bind-hostdirect", NetworkMode.hostDirect), ("node-bind-offline", .offline)] {
             let config = fixtureAccount(mode)
             let account = AccountRuntime(config: config, store: AccountStore(paths: CCHPaths(root: readyRoot)))
@@ -3131,6 +3146,17 @@ final class UXSnapshotTests: XCTestCase {
         let highLatencyRuntime = AccountRuntime(config: highLatency, store: model.store)
         highLatencyRuntime.setVMStateForTesting(.running)
         try shot("node-card-high-latency", NodeCard(rt: highLatencyRuntime, compact: true).frame(width: 420), model: model)
+
+        var flaggedCfg = fixed
+        flaggedCfg.lastProbe = .init(ip: "198.51.100.77", location: "东京, 日本", isp: "Example ISP",
+                                     latencyMs: 118, checkedAt: Date())
+        let flaggedRuntime = AccountRuntime(config: flaggedCfg, store: model.store)
+        flaggedRuntime.setVMStateForTesting(.running)
+        model.commitFlagExitIP(ip: "198.51.100.77", reason: .banned, sourceEnvName: flaggedCfg.displayName,
+                               affectedIDs: [], pauseAffected: false)
+        try shot("node-card-flagged-exit", NodeCard(rt: flaggedRuntime, compact: true).frame(width: 420), model: model)
+        try shot("node-card-flagged-exit-dark", NodeCard(rt: flaggedRuntime, compact: true).frame(width: 420), model: model, dark: true)
+        model.unflagExitIP("198.51.100.77")
         let busyPermit = running.beginOperation(.reset)
         XCTAssertNotNil(busyPermit)
         XCTAssertNotNil(running.powerControl.restartRefusal, "busy account disables gateway restart button")

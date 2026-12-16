@@ -9,6 +9,7 @@ struct NodeSheetSnapshot {
     var duplicateName: String? = nil
     var hasExitText = false
     var latencyMs: Int? = nil
+    var exitRisks: [ExitRiskAdvisory] = []
 }
 
 struct NodeSheetSpec: Equatable, Encodable {
@@ -48,6 +49,7 @@ struct NodeSheetSpec: Equatable, Encodable {
     var duplicateNote: String? = nil
     var getNodeLinkTitle: String? = nil
     var latencyNote: String? = nil
+    var exitRisks: [ExitRiskAdvisory]? = nil
 
     static func duplicateNote(_ name: String) -> String { "与「\(name)」IP 相同" }
 
@@ -101,7 +103,8 @@ struct NodeSheetSpec: Equatable, Encodable {
             }
             return Self(title: title, showModePicker: false, warning: bindsExisting ? warning : nil,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil, applyTitle: action,
-                        secondaryTitle: "返回", duplicateNote: duplicate, latencyNote: latencyNote)
+                        secondaryTitle: "返回", duplicateNote: duplicate, latencyNote: latencyNote,
+                        exitRisks: snapshot.exitRisks.isEmpty ? nil : snapshot.exitRisks)
         case .checking:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil, secondaryTitle: "取消")

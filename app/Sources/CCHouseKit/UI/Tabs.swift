@@ -396,9 +396,31 @@ struct NodeCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    static func flaggedExitBadgeTitle(for record: FlaggedExitRecord) -> String {
+        "已标记：\(record.reason.shortLabel)"
+    }
+
+    private func flaggedExitBadge(_ record: FlaggedExitRecord) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "flag.fill")
+                .font(.cc(.micro, weight: .semibold))
+            Text(Self.flaggedExitBadgeTitle(for: record))
+                .font(.cc(.caption, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(Palette.dangerText)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(Palette.dangerBg))
+        .hairlineBorder(Capsule(), Palette.dangerBorder)
+        .help(ExitRiskAdvisor.flaggedIPAdvisory(record)?.message ?? "")
+    }
+
     private var fixedCard: some View {
         let probe = rt.displayedProbe
         let pending = NodeWizard.needsBinding(rt)
+        let flagged = pending ? nil : model.flaggedExitRecord(for: probe?.ip)
+        let flaggableIP = pending ? nil : probe.flatMap { FlaggedExitStore.normalizeIP($0.ip) }
         let highLatency = Self.highLatencyNote(mode: rt.mode, probe: probe,
                                                pendingBinding: pending, showsDisconnect: rt.showsDisconnect)
         return Card(label: "网络", fillHeight: compact) {
@@ -406,7 +428,11 @@ struct NodeCard: View {
                 if !pending {
                     Text(probe.map { "上次检测 \(Fmt.relative($0.checkedAt))" } ?? "未检测")
                         .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
+                        .lineLimit(1)
                     if rt.phase == .online { NodeProbeButton(rt: rt) }
+                    if let flaggableIP {
+                        ExitRiskMenuButton(ip: flaggableIP, flagged: flagged, rt: rt)
+                    }
                 }
                 networkButton
             }
@@ -431,6 +457,9 @@ struct NodeCard: View {
                             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                             .lineLimit(1)
+                        if let flagged {
+                            flaggedExitBadge(flagged)
+                        }
                     }
                     if !pending, let probe, !rt.showsDisconnect {
                         Spacer(minLength: 14)
@@ -468,6 +497,9 @@ struct NodeCard: View {
                             Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
                                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                                 .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                            if let flagged {
+                                flaggedExitBadge(flagged)
+                            }
                         }
                         Spacer(minLength: 16)
                         if !pending, let probe, !rt.showsDisconnect {
@@ -525,6 +557,54 @@ private struct RouteHopsIndicator: View {
                         .foregroundStyle(Palette.ink3)
                 }
             }
+        }
+    }
+}
+
+/// Compact menu entry on the 网络 card for flagging/clearing exit IP risk.
+private struct ExitRiskMenuButton: View {
+    @EnvironmentObject var model: AppModel
+    let ip: String
+    let flagged: FlaggedExitRecord?
+    let rt: AccountRuntime
+
+    var body: some View {
+        Menu {
+            Button(FlaggedExitReason.kyc.menuTitle) {
+                model.requestFlagExitIP(ip, reason: .kyc, from: rt)
+            }
+            Button(FlaggedExitReason.banned.menuTitle) {
+                model.requestFlagExitIP(ip, reason: .banned, from: rt)
+            }
+            if flagged != nil {
+                Divider()
+                Button("清除风险标记") {
+                    model.unflagExitIP(ip)
+                }
+            }
+        } label: {
+            Image(systemName: flagged != nil ? "flag.fill" : "flag")
+                .font(.cc(.control, weight: .medium))
+                .foregroundStyle(flagged != nil ? Palette.dangerText : Palette.ink2)
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(flagged != nil ? Palette.dangerBg : .clear)
+                )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(flagged.map { "出口风险标记：\($0.reason.label)" } ?? "标记出口风险")
+        .accessibilityLabel("标记出口风险")
+    }
+}
+
+private extension FlaggedExitReason {
+    var menuTitle: String {
+        switch self {
+        case .kyc: return "标记为已触发验证（KYC）"
+        case .banned: return "标记为已封禁"
         }
     }
 }

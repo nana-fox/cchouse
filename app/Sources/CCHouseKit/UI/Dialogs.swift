@@ -61,6 +61,10 @@ struct DialogsModifier: ViewModifier {
                 } else {
                     Button("安装并打开") { model.acceptDesktopOpen(prompt, install: true) }
                 }
+            case .flagExitIP(let prompt):
+                Button("取消", role: .cancel) {}
+                Button("仅标记") { model.commitFlagExitIP(prompt, pauseAffected: false) }
+                Button("标记并暂停这些环境联网", role: .destructive) { model.commitFlagExitIP(prompt, pauseAffected: true) }
             }
         } message: { d in
             switch d {
@@ -71,6 +75,8 @@ struct DialogsModifier: ViewModifier {
             case .folderWarning(_, _, let w, _): Text(w.message)
             case .error(let m), .recoveryError(let m): Text(m)
             case .desktopOpen(let prompt):
+                Text(prompt.message)
+            case .flagExitIP(let prompt):
                 Text(prompt.message)
             }
         }
@@ -102,6 +108,7 @@ struct DialogsModifier: ViewModifier {
         case .error?: return Self.errorTitle
         case .recoveryError?: return Self.recoveryTitle
         case .desktopOpen(let prompt)?: return prompt.title
+        case .flagExitIP(let prompt)?: return prompt.title
         case nil: return ""
         }
     }

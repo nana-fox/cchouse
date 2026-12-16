@@ -46,6 +46,7 @@ public struct CCHPaths: Sendable, Equatable {
     }
 
     public var stateFile: URL { root.appendingPathComponent("state.json") }
+    public var flaggedExitsFile: URL { root.appendingPathComponent("flagged-exits.json") }
     public var baseDir: URL { root.appendingPathComponent("base", isDirectory: true) }
     public var baseDisk: URL { baseDir.appendingPathComponent(BaseManifest.diskName) }
     public var baseEFI: URL { baseDir.appendingPathComponent(BaseManifest.efiName) }

@@ -93,6 +93,8 @@ final class NodeWizard: ObservableObject {
             rt.$vmState.combineLatest(rt.$bootedMode).dropFirst()
                 .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
         }
+        model.$flaggedExitRecords.dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
         if prefill != nil { netMode = .fixedNode }
         Publishers.CombineLatest($exit, $front)
             .debounce(for: .milliseconds(450), scheduler: DispatchQueue.main)
@@ -126,10 +128,16 @@ final class NodeWizard: ObservableObject {
         return rt.willRestartWhenApplyingNode
     }
 
+    var exitRisks: [ExitRiskAdvisory] {
+        guard phase == .passed, let result else { return [] }
+        return ExitRiskAdvisor.evaluate(probe: result, flaggedRecord: model.flaggedExitRecord(for: result.ip))
+    }
+
     var spec: NodeSheetSpec {
         NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase,
                                                willRestart: willRestart, duplicateName: duplicateOf?.config.displayName,
-                                               hasExitText: !trimmedExit.isEmpty, latencyMs: result?.latencyMs))
+                                               hasExitText: !trimmedExit.isEmpty, latencyMs: result?.latencyMs,
+                                               exitRisks: exitRisks))
     }
     var title: String { spec.title }
 
@@ -628,6 +636,11 @@ struct NodeSheetPage {
                 StepRow(title: row.step.title, state: row.state)
             }
             if case .failed(let msg) = wizard.phase { ErrorNote(text: msg) }
+            if case .passed = wizard.phase, let exitRisks = wizard.spec.exitRisks {
+                ForEach(exitRisks) { advisory in
+                    ExitRiskAdvisoryBox(advisory: advisory)
+                }
+            }
             if case .passed = wizard.phase, let warning = wizard.spec.warning {
                 NoteBox(tone: .amber, text: warning)
             }
@@ -700,6 +713,33 @@ struct NodeSheetPage {
         case .valid: return Palette.green
         case .warning: return Palette.amber
         case .error: return Palette.red
+        }
+    }
+}
+
+private struct ExitRiskAdvisoryBox: View {
+    let advisory: ExitRiskAdvisory
+
+    var body: some View {
+        switch advisory.severity {
+        case .high:
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: advisory.kind == .flaggedIP ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .font(.cc(.control, weight: .semibold))
+                    .padding(.top, 2)
+                Text(advisory.message)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.cc(.footnote))
+            .lineSpacing(2)
+            .foregroundStyle(Palette.dangerText)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.dangerBg))
+            .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous), Palette.dangerBorder)
+        case .medium:
+            NoteBox(tone: .amber, text: advisory.message)
         }
     }
 }

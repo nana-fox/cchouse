@@ -2264,10 +2264,24 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func requireExitConfirmation(expected: String, observed: String) {
         networkLog.record(.exitIPChanged)
-        lastError = "出口 IP 已变化（\(expected) → \(observed)），已暂停联网。确认无误后点「重试」。"
+        lastError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「重试」。"
         holdForUser = true
         pauseNetwork()
         reconnecting = false
+    }
+
+    /// User-confirmed pause when the exit IP is flagged as risky (KYC / banned).
+    /// Immediately revokes gateway traffic and holds reconnection until the user replaces the network or explicitly retries.
+    @discardableResult
+    func pauseNetworkForFlaggedExit(ip: String, reason: FlaggedExitReason) -> Bool {
+        guard vmState == .running, mode == .fixedNode, bootedMode == .fixedNode, netConnected else {
+            return false
+        }
+        holdForUser = true
+        lastError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
+        pauseNetwork()
+        reconnecting = false
+        return true
     }
 
     func cancelAllProbes() {
