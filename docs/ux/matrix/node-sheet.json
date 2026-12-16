@@ -116,6 +116,60 @@
       "willRestart" : false
     },
     {
+      "duplicateIP" : false,
+      "exitRiskCase" : "datacenter-isp",
+      "flavor" : "new",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "创建",
+        "exitRisks" : [
+          {
+            "kind" : "datacenter_isp",
+            "message" : "当前出口识别为常见机房网络（DigitalOcean, LLC），直连风险较高，建议仅用作前置中转。",
+            "severity" : "medium"
+          }
+        ],
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "新建环境"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "exitRiskCase" : "flagged-and-region",
+      "flavor" : "new",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "创建",
+        "exitRisks" : [
+          {
+            "kind" : "flagged_ip",
+            "message" : "该出口 IP 曾被标记为「已封禁」（2026-12-01），继续复用可能触发关联风控。",
+            "severity" : "high"
+          },
+          {
+            "kind" : "unsupported_region",
+            "message" : "当前出口地区（HK）不在常见 AI 服务支持范围内，直连可能受限或触发验证。",
+            "severity" : "high"
+          },
+          {
+            "kind" : "datacenter_isp",
+            "message" : "当前出口识别为常见机房网络（DigitalOcean, LLC），直连风险较高，建议仅用作前置中转。",
+            "severity" : "medium"
+          }
+        ],
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "新建环境"
+      },
+      "willRestart" : false
+    },
+    {
       "duplicateIP" : true,
       "flavor" : "new",
       "hasExitText" : false,

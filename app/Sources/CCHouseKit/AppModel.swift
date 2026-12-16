@@ -36,6 +36,19 @@ final class AppModel: ObservableObject {
         case restart = "重启"
     }
 
+    struct FlagExitIPPrompt: Equatable {
+        let ip: String
+        let reason: FlaggedExitReason
+        let sourceEnvName: String?
+        let affectedIDs: [AccountID]
+        let affectedNames: [String]
+
+        var title: String { "标记出口风险？" }
+        var message: String {
+            "检测到以下正在运行的环境也使用同一出口 IP（\(ip)）：\(affectedNames.joined(separator: "、"))。是否同时暂停它们的联网以防关联？"
+        }
+    }
+
     enum Dialog: Identifiable {
         case activeTerminal(AccountRuntime, ActiveTerminalAction, vm: UUID)
         case reset(AccountRuntime)
@@ -45,6 +58,7 @@ final class AppModel: ObservableObject {
         case error(String)
         case recoveryError(String)
         case desktopOpen(DesktopOpenPrompt)
+        case flagExitIP(FlagExitIPPrompt)
 
         var id: String {
             switch self {
@@ -56,6 +70,7 @@ final class AppModel: ObservableObject {
             case .error(let m): return "error-\(m)"
             case .recoveryError: return "recovery-error"
             case .desktopOpen: return "desktop-open"
+            case .flagExitIP(let p): return "flag-exit-\(p.ip)-\(p.reason.rawValue)"
             }
         }
     }
@@ -202,6 +217,8 @@ final class AppModel: ObservableObject {
     var cliPrivilegedRunner: @Sendable (String?) async throws -> Void = { try await CLIInstaller.runPrivileged(link: $0) }
 
     let store: AccountStore
+    let flaggedExits: FlaggedExitStore
+    @Published private(set) var flaggedExitRecords: [String: FlaggedExitRecord] = [:]
     lazy var plugins = PluginManager(model: self)
     /// The 扩展 sheet's index, installs and removals; outlives the sheet so work continues in the background.
     lazy var extensionsCatalog = ExtensionsCatalog(model: self)
@@ -259,6 +276,8 @@ final class AppModel: ObservableObject {
         let recovery = Self.performStartupRecovery(paths: paths, store: store)
         #endif
         global = store.loadState()
+        flaggedExits = FlaggedExitStore(paths: paths)
+        flaggedExitRecords = Dictionary(uniqueKeysWithValues: flaggedExits.allRecords().map { ($0.ip, $0) })
         maintenance = MaintenanceCenter(paths: paths)
         self.updater = updater ?? DisabledAppUpdater()
         claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
@@ -708,6 +727,108 @@ final class AppModel: ObservableObject {
 
     var selected: AccountRuntime? { runtimes.first { $0.id == selectedID } }
     func runtime(_ id: AccountID) -> AccountRuntime? { runtimes.first { $0.id == id } }
+
+    func flaggedExitRecord(for ip: String?) -> FlaggedExitRecord? {
+        guard let ip, let normalized = FlaggedExitStore.normalizeIP(ip) else { return nil }
+        return flaggedExitRecords[normalized]
+    }
+
+    /// Other running online `fixed_node` environments sharing the exact same exit IP.
+    func otherOnlineFixedRuntimesSharingExitIP(_ ip: String, excluding sourceID: AccountID) -> [AccountRuntime] {
+        guard let normalized = FlaggedExitStore.normalizeIP(ip) else { return [] }
+        return runtimes.filter { rt in
+            rt.id != sourceID
+                && rt.mode == .fixedNode
+                && rt.phase == .online
+                && rt.displayedProbe.flatMap { FlaggedExitStore.normalizeIP($0.ip) } == normalized
+        }
+    }
+
+    /// Flags `ip` as risky. If other running online environments share the same exit IP,
+    /// prompts the user to optionally pause their network together; otherwise flags immediately.
+    func requestFlagExitIP(_ ip: String, reason: FlaggedExitReason, from source: AccountRuntime, note: String? = nil) {
+        guard !isQuitting, let normalized = FlaggedExitStore.normalizeIP(ip) else { return }
+        let affected = otherOnlineFixedRuntimesSharingExitIP(normalized, excluding: source.id)
+        if affected.isEmpty {
+            commitFlagExitIP(ip: normalized, reason: reason, note: note, sourceEnvName: source.config.displayName,
+                             affectedIDs: [], pauseAffected: false)
+        } else {
+            dialog = .flagExitIP(FlagExitIPPrompt(
+                ip: normalized,
+                reason: reason,
+                sourceEnvName: source.config.displayName,
+                affectedIDs: affected.map(\.id),
+                affectedNames: affected.map(\.config.displayName)
+            ))
+        }
+    }
+
+    @discardableResult
+    func commitFlagExitIP(_ prompt: FlagExitIPPrompt, pauseAffected: Bool) -> Int {
+        commitFlagExitIP(
+            ip: prompt.ip,
+            reason: prompt.reason,
+            note: nil,
+            sourceEnvName: prompt.sourceEnvName,
+            affectedIDs: prompt.affectedIDs,
+            pauseAffected: pauseAffected
+        )
+    }
+
+    @discardableResult
+    func commitFlagExitIP(
+        ip: String,
+        reason: FlaggedExitReason,
+        note: String? = nil,
+        sourceEnvName: String? = nil,
+        affectedIDs: [AccountID] = [],
+        pauseAffected: Bool,
+        at date: Date = Date()
+    ) -> Int {
+        guard !isQuitting else { return 0 }
+        do {
+            try store.ensureLayout()
+            let record = try flaggedExits.flag(ip: ip, reason: reason, note: note, envName: sourceEnvName, at: date)
+            flaggedExitRecords[record.ip] = record
+            var pausedCount = 0
+            if pauseAffected {
+                for id in affectedIDs {
+                    guard let rt = runtime(id),
+                          rt.mode == .fixedNode,
+                          rt.phase == .online,
+                          rt.displayedProbe.flatMap({ FlaggedExitStore.normalizeIP($0.ip) }) == record.ip else {
+                        continue
+                    }
+                    if rt.pauseNetworkForFlaggedExit(ip: record.ip, reason: reason) {
+                        pausedCount += 1
+                    }
+                }
+            }
+            if pauseAffected, pausedCount > 0 {
+                showToast("已标记出口 IP 为「\(reason.shortLabel)」，并暂停 \(pausedCount) 个同出口环境的联网")
+            } else {
+                showToast("已标记出口 IP 为「\(reason.shortLabel)」")
+            }
+            return pausedCount
+        } catch {
+            dialog = .error("保存出口风险标记失败：\(AccountErrorPresentation.message(error))")
+            return 0
+        }
+    }
+
+    func unflagExitIP(_ ip: String) {
+        guard !isQuitting, let normalized = FlaggedExitStore.normalizeIP(ip) else { return }
+        do {
+            try store.ensureLayout()
+            let removed = try flaggedExits.unflag(ip: normalized)
+            flaggedExitRecords.removeValue(forKey: normalized)
+            if removed {
+                showToast("已清除出口 IP 风险标记")
+            }
+        } catch {
+            dialog = .error("清除出口风险标记失败：\(AccountErrorPresentation.message(error))")
+        }
+    }
 
     private func wire(_ rt: AccountRuntime) {
         rt.setColorScheme(guestColorScheme)

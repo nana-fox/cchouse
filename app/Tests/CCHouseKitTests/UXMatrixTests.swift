@@ -26,6 +26,7 @@ private struct NodeRow: Encodable {
     let hasExitText: Bool
     let duplicateIP: Bool
     let latencyMs: Int?
+    let exitRiskCase: String?
     let spec: NodeSheetSpec
 }
 
@@ -71,16 +72,34 @@ private enum UXMatrix {
                 } else {
                     combos = [(false, false)]
                 }
+                let utc = TimeZone(secondsFromGMT: 0)!
+                let sampleFlaggedDate = ISO8601DateFormatter().date(from: "2026-12-01T00:00:00Z")!
+                let datacenterOnly = [ExitRiskAdvisor.datacenterISPAdvisory(isp: "DigitalOcean, LLC")!]
+                let flaggedAndRegion = ExitRiskAdvisor.evaluate(
+                    probe: .init(ip: "198.51.100.7", location: "Hong Kong", isp: "DigitalOcean, LLC",
+                                 latencyMs: 120, countryCode: "HK"),
+                    flaggedRecord: FlaggedExitRecord(ip: "198.51.100.7", reason: .banned, flaggedAt: sampleFlaggedDate),
+                    timeZone: utc
+                )
                 return restartStates.flatMap { willRestart in
                     combos.flatMap { hasExitText, duplicateIP in
-                        let samples: [Int?] = flavor == .new && phase == .passed && !duplicateIP ? [2499, 2500] : [nil]
-                        return samples.map { latencyMs in
+                        let samples: [(latencyMs: Int?, riskCase: String?, risks: [ExitRiskAdvisory])] =
+                            flavor == .new && phase == .passed && !duplicateIP
+                            ? [
+                                (2499, nil, []),
+                                (2500, nil, []),
+                                (nil, "datacenter-isp", datacenterOnly),
+                                (nil, "flagged-and-region", flaggedAndRegion),
+                              ]
+                            : [(nil, nil, [])]
+                        return samples.map { latencyMs, riskCase, risks in
                             NodeRow(flavor: name, netMode: wizardMode, accountMode: flavor == .new ? nil : mode,
                                     phase: phaseName, willRestart: willRestart, hasExitText: hasExitText,
-                                    duplicateIP: duplicateIP, latencyMs: latencyMs,
+                                    duplicateIP: duplicateIP, latencyMs: latencyMs, exitRiskCase: riskCase,
                                     spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase,
                                                         willRestart: willRestart, duplicateName: duplicateIP ? "已有环境" : nil,
-                                                        hasExitText: hasExitText, latencyMs: latencyMs)))
+                                                        hasExitText: hasExitText, latencyMs: latencyMs,
+                                                        exitRisks: risks)))
                         }
                     }
                 }
@@ -135,8 +154,8 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
-        | 用途 | 向导网络模式 | 已有环境网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 用途 | 向导网络模式 | 已有环境网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 出口风险提示 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
@@ -144,8 +163,9 @@ final class UXMatrixTests: XCTestCase {
             let inputs: [String] = [row.flavor, row.netMode.rawValue, row.accountMode?.rawValue ?? "—",
                                     row.phase, bit(row.willRestart), bit(row.hasExitText)]
             let latency = row.latencyMs.map { String($0) } ?? "—"
+            let exitRisks = spec.exitRisks?.map(\.message).joined(separator: "；") ?? "—"
             let labels: [String] = [spec.title, bit(spec.showModePicker), spec.modeDescription ?? "—",
-                                    spec.warning ?? "—", spec.duplicateNote ?? "—", latency, spec.latencyNote ?? "—"]
+                                    spec.warning ?? "—", spec.duplicateNote ?? "—", latency, spec.latencyNote ?? "—", exitRisks]
             let actions: [String] = [spec.getNodeLinkTitle ?? "—", spec.checkTitle ?? "—",
                                      spec.applyTitle ?? "—", spec.secondaryTitle ?? "—",
                                      spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
@@ -1842,6 +1862,19 @@ final class UXInvariantTests: XCTestCase {
         for phase: NodeWizard.Phase in [.edit, .checking, .failed("检查失败")] {
             XCTAssertNil(NodeSheetSpec.derive(.init(flavor: .new, netMode: .fixedNode, phase: phase,
                                                    latencyMs: 2500)).latencyNote)
+        }
+    }
+
+    func testNodeSheetExitRiskAdvisoriesAreLimitedToPassedState() {
+        let rows = UXMatrix.node.filter { $0.exitRiskCase != nil }
+        XCTAssertEqual(rows.compactMap(\.exitRiskCase), ["datacenter-isp", "flagged-and-region"])
+        XCTAssertEqual(rows.first?.spec.exitRisks?.map(\.kind), [.datacenterISP])
+        XCTAssertEqual(rows.last?.spec.exitRisks?.map(\.kind), [.flaggedIP, .unsupportedRegion, .datacenterISP])
+        XCTAssertEqual(rows.last?.spec.applyTitle, "创建")
+        let sample = [ExitRiskAdvisor.unsupportedRegionAdvisory(countryCode: "CN")!]
+        for phase: NodeWizard.Phase in [.edit, .checking, .failed("检查失败")] {
+            XCTAssertNil(NodeSheetSpec.derive(.init(flavor: .new, netMode: .fixedNode, phase: phase,
+                                                   exitRisks: sample)).exitRisks)
         }
     }
 
