@@ -155,17 +155,6 @@ assert (linux_set | macos_set) == all_set, f"union mismatch: {(linux_set | macos
 assert mod.LINUX_LANE_TESTS <= all_set, f"stale LINUX_LANE_TESTS entries: {mod.LINUX_LANE_TESTS - all_set}"
 assert linux_set == mod.LINUX_LANE_TESTS
 
-# Ensure ci-scope.py's guest-image Linux-lane list stays in sync with run-shell-tests.py.
-scope_spec = importlib.util.spec_from_file_location("ci_scope", root / "scripts/ci-scope.py")
-assert scope_spec and scope_spec.loader
-scope_mod = importlib.util.module_from_spec(scope_spec)
-scope_spec.loader.exec_module(scope_mod)
-runner_linux_guest = {p for p in mod.LINUX_LANE_TESTS if p.startswith("guest-image/tests/")}
-assert scope_mod.LINUX_GUEST_SHELL_TESTS == runner_linux_guest, (
-    f"ci-scope LINUX_GUEST_SHELL_TESTS mismatch: "
-    f"{scope_mod.LINUX_GUEST_SHELL_TESTS ^ runner_linux_guest}"
-)
-
 # Representative checks across A/B/C classes
 for expected_linux in (
     "scripts/tests/test-ci-workflows.sh",
