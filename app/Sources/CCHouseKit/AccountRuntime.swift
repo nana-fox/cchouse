@@ -28,6 +28,43 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     enum GuestStartup: Equatable { case waiting, ready, timedOut(GuestStartupTimeout) }
 
+    struct InitialConnectAttempt: Equatable {
+        let vmID: UUID
+        let requestToken: UUID
+        let generation: Int
+        let deadline: ContinuousClock.Instant
+    }
+
+    struct PendingConnectProbe: Equatable {
+        let generation: Int
+        let result: ProxyProbe.Result
+        let sampledAt: Date
+    }
+
+    struct PendingExitConfirmation: Equatable {
+        let vmID: UUID
+        let nodeBindingGeneration: UInt64
+        let observedIP: String
+    }
+
+    struct PendingAcceptedIP: Equatable {
+        let vmID: UUID
+        let nodeBindingGeneration: UInt64
+        let hostPathEpoch: UInt64
+        let exactIP: String
+    }
+
+    /// Single mutually-exclusive presentation state for a running fixed-node environment's network.
+    enum FixedNetworkDisplayState: Equatable {
+        case none
+        case wakeVerifying
+        case connecting
+        case disconnected
+
+        /// Whether the guest canvas must stay covered by a network scrim with interactive controls disabled.
+        var blocksGuestSurface: Bool { self != .none }
+    }
+
     typealias OperationKind = AccountTxn.Kind
     typealias OperationPermit = AccountTxn.Permit
 
@@ -205,9 +242,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// This VM's gateway failed a reset flush: networking stays paused until the VM stops. Typed so
     /// observers never match the `gatewayFlushFailure` copy; cleared by the next boot and teardown.
     @Published var gatewayFlushFailed = false
-    /// Set when the exit IP changed: stay paused until the user explicitly retries.
-    var holdForUser = false
-    var acceptIPChange = false
+    /// Set when the exit IP changed or a risky exit / user-action error paused networking: stay paused until the user explicitly retries.
+    @Published var holdForUser = false
+    /// Active one-shot initial connect attempt (boot / hot-bind only) with monotonic deadline.
+    @Published var initialConnectAttempt: InitialConnectAttempt?
+    var initialConnectWatchdog: Task<Void, Never>?
+    /// Probe result for the current in-flight connect generation, committed only upon `.connected`.
+    var pendingConnectProbe: PendingConnectProbe?
+    /// Observed exit IP awaiting explicit user confirmation via「重试」.
+    var pendingExitConfirmation: PendingExitConfirmation?
+    /// Exact exit IP approved by the user for the current VM, binding generation, and host path epoch.
+    var pendingAcceptedIP: PendingAcceptedIP?
     /// Which gateway callbacks belong to the current upstream (see GatewayArming).
     var arming = GatewayArming()
     var armedGeneration: Int?
@@ -263,6 +308,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Guest IBus bridge state (`ping.ime_bridge` + `ime_state` events); `.inactive` until this guestd says otherwise.
     var imeState: GuestIMEState = .inactive
     var vmView: GuestDisplayView?
+    let displayHostCoordinator = GuestDisplayHostCoordinator()
 
     // MARK: share engine state
 
@@ -310,6 +356,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var startUpstreamForTesting: (@Sendable (ProxySecret, @escaping @Sendable (Int32) -> Void) throws -> UpstreamEndpoint)?
     var onGatewaySetProxyForTesting: (@Sendable (UpstreamEndpoint) -> Void)?
     var reconnectBackoffDelayForTesting: TimeInterval?
+    var initialConnectTimeoutForTesting: Duration?
+    var monotonicNowForTesting: (() -> ContinuousClock.Instant)?
     var runUpgradeForTesting: ((@escaping @Sendable (String) -> Void) async throws -> ProvisioningResult)?
     var wakeClockSyncDelaysForTesting: [Duration]?
     var guestClockSyncAttemptForTesting: (@MainActor () async -> Bool)?
@@ -378,18 +426,57 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard bootedMode == .fixedNode else { return .online }
         return netConnected ? .online : .pausedDisconnected
     }
-    /// The 已暂停联网 banner: fixed-node VM running, gateway paused, and not still in first boot.
-    var showsDisconnect: Bool { vmState == .running && bootedMode == .fixedNode && !netConnected && bootText == nil }
+    /// Base predicate: fixed-node VM is running and gateway has not confirmed connectivity.
+    var isFixedNetworkBlocked: Bool {
+        vmState == .running && bootedMode == .fixedNode && !netConnected
+    }
+
+    /// True while a granted one-shot initial connect attempt (boot or hot-bind) is still in flight for the live VM & generation.
+    var isInitialConnectActive: Bool {
+        guard let attempt = initialConnectAttempt,
+              let vmID = readyVM,
+              attempt.vmID == vmID,
+              attempt.generation == netGeneration,
+              netGate.acceptsTraffic,
+              !netConnected else {
+            return false
+        }
+        return true
+    }
+
+    /// Unified, non-recursive presentation projection for a running fixed-node network.
+    /// Priority: terminal/explicit block > sleep/wake verification > granted initial connect > real disconnect.
+    var fixedNetworkDisplayState: FixedNetworkDisplayState {
+        guard isFixedNetworkBlocked else { return .none }
+        if gatewayFlushFailed || holdForUser || lastError != nil {
+            return .disconnected
+        }
+        if hostOutageReason == .sleep && (pendingHostPath != nil || reconnecting) {
+            return .wakeVerifying
+        }
+        if pendingHostPath != nil {
+            return .disconnected
+        }
+        if isInitialConnectActive {
+            return .connecting
+        }
+        return .disconnected
+    }
+
+    /// Public guest-surface network scrim predicate: covers the guest canvas and disables interactive controls
+    /// across wake verification, initial connect, and real disconnect.
+    var showsGuestNetworkScrim: Bool { fixedNetworkDisplayState.blocksGuestSurface }
+    /// Red disconnect state (excludes neutral wake verification and initial connect).
+    var showsDisconnect: Bool { fixedNetworkDisplayState == .disconnected }
     /// Neutral wake-verification state: running fixed-node environment paused solely by Mac
     /// sleep/wake while awaiting path settle or exit-IP verification.
-    var showsWakeVerification: Bool {
-        showsDisconnect
-            && hostOutageReason == .sleep
-            && (pendingHostPath != nil || reconnecting)
-            && !holdForUser
-            && !gatewayFlushFailed
-            && lastError == nil
-    }
+    var showsWakeVerification: Bool { fixedNetworkDisplayState == .wakeVerifying }
+    /// Neutral initial-connect state for a newly booted or freshly hot-bound fixed node.
+    var showsConnecting: Bool { fixedNetworkDisplayState == .connecting }
+    /// Workspace-level `ConnectingBanner`: suppressed while the initial boot overlay (`bootText != nil`)
+    /// is still covering the workspace so two neutral progress indicators never stack on screen.
+    /// Real failures (`showsDisconnect` / `guestStartupError`) still surface immediately.
+    var showsConnectingBanner: Bool { showsConnecting && bootText == nil }
     var awaitingGuestStartup: Bool { vmState == .starting || (vmState == .running && guestStartup == .waiting) }
     var guestStartupError: String? { guestStartupTimeout?.description }
     var guestStartupTimeout: GuestStartupTimeout? {

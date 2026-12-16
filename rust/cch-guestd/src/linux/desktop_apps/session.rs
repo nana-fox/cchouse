@@ -317,6 +317,12 @@ pub(super) fn start(user: &GuestUser, unit: &str, body: &[&str]) -> io::Result<(
     }
 }
 
+pub(super) fn stop_unit(user: &GuestUser, unit: &str) {
+    let _ = user_command(user, "/usr/bin/timeout")
+        .args(["2", "/usr/bin/systemctl", "--user", "stop", unit])
+        .status();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

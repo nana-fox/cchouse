@@ -549,7 +549,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         let (runtime, gate, store, instance) = try fixture()
         defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
         try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
-        let watcher = watcher(runtime)
+        let watcher = watcher(runtime, debounce: 10)
         defer { watcher.stop() }
         watcher.observe(wifi)
         let first = gate.current
@@ -562,8 +562,10 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         wait(for: [settled], timeout: 1)
         XCTAssertFalse(runtime.netConnected)
 
+        XCTAssertNotNil(runtime.pendingHostPath)
         runtime.reconnectNow()
-        XCTAssertEqual(runtime.retryCount, 1, "the manual retry reached node selection")
+        XCTAssertNil(runtime.pendingHostPath, "the manual retry ended the host outage")
+        XCTAssertEqual(runtime.retryCount, 0, "zero-failure host-switch retry must not fabricate retryCount")
         connect(runtime, gate, epoch: 8, instance: instance)
         XCTAssertTrue(runtime.netConnected)
         let rearmed = gate.current

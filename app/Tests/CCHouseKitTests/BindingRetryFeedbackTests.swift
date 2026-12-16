@@ -37,12 +37,16 @@ final class BindingRetryFeedbackTests: XCTestCase {
     func testUnchangedProofAllowsOnlyManualRetryOnTheSameVM() throws {
         try withRollback { model, rt in
             let gate = rt.hostRevocation.netGate
+            let revoked = gate.current
             rt.reconnectNow(userInitiated: false)
             XCTAssertFalse(gate.acceptsTraffic)
+            XCTAssertEqual(gate.current, revoked)
             XCTAssertNil(model.toast)
             rt.reconnectNow()
             XCTAssertTrue(gate.acceptsTraffic)
-            XCTAssertEqual(rt.retryCount, 1)
+            XCTAssertGreaterThan(gate.current, revoked, "manual retry must reopen NetGate at a fresh generation")
+            XCTAssertNil(rt.bindingRetry, "bindingRetry proof must be consumed on manual resume")
+            XCTAssertEqual(rt.retryCount, 0, "zero-failure binding rollback resume must not fabricate retryCount")
             XCTAssertNil(model.toast)
         }
     }

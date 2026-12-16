@@ -640,15 +640,21 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// The workspace shows at most one banner: 未响应 > 断开 > 错误 > 登录中.
+    /// The workspace shows at most one banner: 未响应 > 唤醒核对 > 首连中 > 断开 > 错误 > 登录中 > 系统组件.
     func testOneBannerAtATime() {
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true,
-                                           startupError: "未响应"), .startupError("未响应"))
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, error: nil, oauthPending: true),
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, connecting: true,
+                                           error: "x", oauthPending: true,
+                                           startupError: "未响应", baseNeedsSetup: true), .startupError("未响应"))
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, connecting: true,
+                                           error: "x", oauthPending: true, baseNeedsSetup: true),
                        .wakeVerifying)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true), .disconnect)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", oauthPending: true), .error("x"))
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: true), .oauth)
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: false, connecting: true,
+                                           error: "x", oauthPending: true, baseNeedsSetup: true),
+                       .connecting)
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true, baseNeedsSetup: true), .disconnect)
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", oauthPending: true, baseNeedsSetup: true), .error("x"))
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: true, baseNeedsSetup: true), .oauth)
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: false, baseNeedsSetup: true), .baseSetup)
         XCTAssertNil(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: false))
     }
 
@@ -3205,6 +3211,9 @@ final class UXSnapshotTests: XCTestCase {
         let disconnected = AccountRuntime(config: fixed, store: model.store)
         disconnected.lastError = AccountRuntime.gatewayProbeFailure
         try shot("banner-disconnect", DisconnectBanner(rt: disconnected).frame(width: 720), model: model)
+        try shot("banner-connecting", ConnectingBanner(rt: disconnected).frame(width: 720), model: model)
+        try shot("banner-connecting-dark", ConnectingBanner(rt: disconnected).frame(width: 720), model: model, dark: true)
+        try shot("banner-wake-verifying", WakeVerifyingBanner().frame(width: 720), model: model)
         let running = AccountRuntime(config: fixed, store: model.store)
         running.setVMStateForTesting(.running)
         XCTAssertEqual(running.vmState, .running)

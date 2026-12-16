@@ -22,8 +22,12 @@ use tokio::{
 };
 use url::Url;
 
-use super::{APP, Event, OAuth, Runtime, process, session, store, window};
-use crate::{linux::desktop::open_via_singleton, protocol::read_line};
+use super::{
+    DEEPLINK_DEDUP_WINDOW, DEEPLINK_MAX_INFLIGHT, DEEPLINK_RATE_LIMIT, DEEPLINK_TTL, Event,
+    FocusIntent, Launch, LaunchKind, PendingDeeplink, Runtime, SHUTDOWN_INFLIGHT_WAIT, process,
+    session, store, window,
+};
+use crate::protocol::read_line;
 
 pub(super) fn listen(runtime: &Arc<Runtime>) -> io::Result<()> {
     let path = Path::new(session::RUNTIME);
@@ -134,21 +138,95 @@ fn bind(path: PathBuf, gid: u32, mode: u32) -> io::Result<UnixListener> {
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Local {
+pub(super) enum Local {
     Launch,
     Managed,
     Browser { url: String },
     Callback { url: String },
+    Open { url: String },
     Receive,
 }
 
-async fn serve(runtime: Arc<Runtime>, mut stream: UnixStream) -> io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeeplinkReject {
+    EmptyOrTooLong,
+    InvalidScheme,
+    InvalidChars,
+    InvalidUrl,
+    MissingHost,
+    DisallowedAuthority,
+    RateLimited,
+    QueueFull,
+    NotAllowed,
+    Busy,
+}
+
+impl DeeplinkReject {
+    fn code(self) -> &'static str {
+        match self {
+            Self::EmptyOrTooLong => "length",
+            Self::InvalidScheme => "scheme",
+            Self::InvalidChars => "chars",
+            Self::InvalidUrl => "parse",
+            Self::MissingHost => "host",
+            Self::DisallowedAuthority => "authority",
+            Self::RateLimited => "rate_limited",
+            Self::QueueFull => "queue_full",
+            Self::NotAllowed => "not_allowed",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+fn log_deeplink_reject(reason: DeeplinkReject) {
+    // I-10: emit fixed reason code only; never log URL bytes.
+    eprintln!("cch-guestd: desktop deeplink rejected: {}", reason.code());
+}
+
+pub(super) fn validate_deeplink(raw: &str) -> Result<(), DeeplinkReject> {
+    if raw.is_empty() || raw.len() > 8192 {
+        return Err(DeeplinkReject::EmptyOrTooLong);
+    }
+    if !raw.starts_with("claude://") {
+        return Err(DeeplinkReject::InvalidScheme);
+    }
+    if !raw.bytes().all(|byte| matches!(byte, 0x21..=0x7E)) {
+        return Err(DeeplinkReject::InvalidChars);
+    }
+    let url = Url::parse(raw).map_err(|_| DeeplinkReject::InvalidUrl)?;
+    if url.scheme() != "claude" {
+        return Err(DeeplinkReject::InvalidScheme);
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(DeeplinkReject::MissingHost);
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return Err(DeeplinkReject::DisallowedAuthority);
+    }
+    let rest = &raw["claude://".len()..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err(DeeplinkReject::DisallowedAuthority);
+    }
+    Ok(())
+}
+
+pub(super) async fn serve(runtime: Arc<Runtime>, stream: UnixStream) -> io::Result<()> {
+    let expected_uid = runtime.user.uid();
+    serve_for_uid(runtime, stream, expected_uid).await
+}
+
+async fn serve_for_uid(
+    runtime: Arc<Runtime>,
+    mut stream: UnixStream,
+    expected_uid: u32,
+) -> io::Result<()> {
     let credentials = stream.peer_cred()?;
     let pid = credentials
         .pid()
         .filter(|pid| *pid > 0)
         .ok_or_else(store::invalid)?;
-    if credentials.uid() != runtime.user.uid() {
+    if credentials.uid() != expected_uid {
         return Err(store::invalid());
     }
     let fd = process::pidfd(pid)?;
@@ -167,7 +245,7 @@ async fn serve(runtime: Arc<Runtime>, mut stream: UnixStream) -> io::Result<()> 
     .await
     .map_err(io::Error::other)??;
     if let Some(url) = result {
-        // Only the already-admitted receiver sees the callback bytes.
+        // Only the already-admitted receiver sees the deep-link bytes.
         stream.write_all(url.as_bytes()).await?;
         stream.write_all(b"\n").await?;
     } else {
@@ -177,11 +255,18 @@ async fn serve(runtime: Arc<Runtime>, mut stream: UnixStream) -> io::Result<()> 
 }
 
 impl Runtime {
-    fn shutdown(&self) -> Result<(), &'static str> {
+    pub(super) fn shutdown(&self) -> Result<(), &'static str> {
         let id = {
             let mut inner = self.inner.lock().map_err(|_| "stop_unverified")?;
             inner.shutdown = true;
             self.close_policy(&mut inner);
+            // I-5: wait up to 3.5s for in-flight systemd-run launches to drain before proof.
+            let deadline = Instant::now() + SHUTDOWN_INFLIGHT_WAIT;
+            while inner.any_in_flight() && Instant::now() < deadline {
+                drop(inner);
+                std::thread::sleep(Duration::from_millis(25));
+                inner = self.inner.lock().map_err(|_| "stop_unverified")?;
+            }
             match &inner.instance {
                 Some(instance) => instance.id.clone(),
                 None if self.proof(&inner, None) == super::Proof::Clear => return Ok(()),
@@ -191,117 +276,220 @@ impl Runtime {
         self.stop(&id)
     }
 
-    fn local(&self, pid: i32, request: Local) -> io::Result<Option<String>> {
-        let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
-        self.refresh(&mut inner);
-        self.check_launch(&inner, inner.policy.generation)
-            .map_err(|_| store::invalid())?;
-        let Some(instance) = &inner.instance else {
-            return if matches!(request, Local::Launch) {
-                self.launch(&mut inner)
-                    .map(|_| None)
-                    .map_err(|_| store::invalid())
-            } else {
-                Err(store::invalid())
-            };
-        };
-        let id = instance.id.clone();
+    pub(super) fn local(&self, pid: i32, request: Local) -> io::Result<Option<String>> {
         match request {
             Local::Launch => {
-                self.launch(&mut inner).map_err(|_| store::invalid())?;
+                self.refresh_mime_cache_if_needed();
+                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                self.refresh(&mut inner);
+                let policy = inner.policy.generation;
+                self.launch_managed(inner, policy, None)
+                    .map(|_| None)
+                    .map_err(|_| store::invalid())
             }
-            Local::Managed => {
-                let instance = inner.instance.as_mut().ok_or_else(store::invalid)?;
-                let group = process::cgroup(pid)?;
-                let expected = process::slice(self.user.uid());
-                let initial = group == expected.join(instance.unit());
-                if !initial && group != expected.join(instance.activation()) {
-                    return Err(store::invalid());
-                }
-                if initial {
-                    instance.main = Some((pid, process::start_time(pid)?));
-                }
-                register(instance, group, pid)?;
-            }
+            Local::Callback { url } | Local::Open { url } => self.deliver_deeplink(url),
+            Local::Browser { url } if url.starts_with("claude://") => self.deliver_deeplink(url),
             Local::Browser { url } => {
-                if !instance.tracks(&process::cgroup(pid)?) {
-                    return Err(store::invalid());
-                }
-                crate::protocol::validate_url(&url).map_err(|_| store::invalid())?;
-                if !url.bytes().all(|byte| matches!(byte, b'!'..=b'~')) {
-                    return Err(store::invalid());
-                }
-                open_via_singleton(&self.user, &url).map_err(|_| store::invalid())?;
+                self.refresh_mime_cache_if_needed();
+                let (id, generation) = {
+                    let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                    self.refresh(&mut inner);
+                    self.check_launch(&inner, inner.policy.generation)
+                        .map_err(|_| store::invalid())?;
+                    let id = {
+                        let instance = inner.instance.as_ref().ok_or_else(store::invalid)?;
+                        let group = self.pid_cgroup(pid)?;
+                        if !self.instance_tracks(instance, &group) {
+                            return Err(store::invalid());
+                        }
+                        instance.id.clone()
+                    };
+                    crate::protocol::validate_url(&url).map_err(|_| store::invalid())?;
+                    if !url.bytes().all(|byte| matches!(byte, b'!'..=b'~')) {
+                        return Err(store::invalid());
+                    }
+                    // I-13: Local::Browser immediately cancels any pending focus recovery intent.
+                    inner.focus_intent = None;
+                    (id, inner.generation)
+                };
+                self.open_browser(&url).map_err(|_| store::invalid())?;
                 // Best-effort raise/focus Chromium so Openbox focus does not stay stuck on the
                 // desktop app if the browser window is already mapped.
-                let activation = window::activate(&self.user, &BTreeSet::new(), false);
-                self.apply_browser_activation(&mut inner, &id, activation);
-                if let Some(key) = oauth_state(&url, true) {
-                    inner.oauth = Some(OAuth {
-                        key,
-                        until: Instant::now() + Duration::from_secs(180),
-                        callback: None,
-                    });
-                    self.emit(
-                        &inner,
-                        Event::Oauth,
-                        json!({"app_id":APP, "instance_id":id, "stage":"browser_opened"}),
-                    );
+                let activation = self.activate_window(&BTreeSet::new(), false);
+                if let Ok(mut inner) = self.inner.lock()
+                    && inner.instance.as_ref().is_some_and(|inst| inst.id == id)
+                    && inner.generation == generation
+                {
+                    self.apply_browser_activation(&mut inner, &id, activation);
                 }
+                Ok(None)
             }
-            Local::Callback { url } => {
-                if !browser_ancestor(pid, self.user.uid()) {
+            Local::Managed => {
+                self.refresh_mime_cache_if_needed();
+                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                self.refresh(&mut inner);
+                self.check_launch(&inner, inner.policy.generation)
+                    .map_err(|_| store::invalid())?;
+                let group = self.pid_cgroup(pid)?;
+                let generation = inner.generation;
+                // I-4: exact cgroup match in launches with Managed kind (not interchangeable with Deliver).
+                let admitted = inner.launches.get(&group).is_some_and(|launch| {
+                    launch.session_generation == generation
+                        && matches!(launch.kind, LaunchKind::Managed)
+                });
+                if !admitted {
                     return Err(store::invalid());
                 }
-                let key = oauth_state(&url, false).ok_or_else(store::invalid)?;
-                let oauth = inner
-                    .oauth
-                    .as_mut()
-                    .filter(|oauth| {
-                        oauth.key == key && oauth.until > Instant::now() && oauth.callback.is_none()
-                    })
-                    .ok_or_else(store::invalid)?;
-                oauth.callback = Some(url);
+                let expected_main = {
+                    let instance = inner.instance.as_ref().ok_or_else(store::invalid)?;
+                    process::slice(self.user.uid()).join(instance.unit())
+                };
                 let instance = inner.instance.as_mut().ok_or_else(store::invalid)?;
-                let unit = format!("cch-desktop-{}-oauth.service", instance.id);
-                let group = process::slice(self.user.uid()).join(&unit);
-                if process::populated(&group)? {
-                    return Err(store::invalid());
+                if group == expected_main && instance.main.is_none() {
+                    instance.main = Some((pid, self.pid_start_time(pid)?));
                 }
-                instance.groups.insert(group, None);
-                instance.persist()?;
-                if let Err(error) = session::start(
-                    &self.user,
-                    &unit,
-                    &["/usr/local/bin/cch-desktop-client", "receive"],
-                ) {
-                    inner.oauth = None;
-                    return Err(error);
-                }
+                self.register_process(instance, group, pid)?;
+                Ok(None)
             }
             Local::Receive => {
-                let expected =
-                    process::slice(self.user.uid()).join(format!("cch-desktop-{id}-oauth.service"));
-                if process::cgroup(pid)? != expected {
+                self.refresh_mime_cache_if_needed();
+                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                self.refresh(&mut inner);
+                self.check_launch(&inner, inner.policy.generation)
+                    .map_err(|_| store::invalid())?;
+                let now = Instant::now();
+                let group = self.pid_cgroup(pid)?;
+                let generation = inner.generation;
+                // I-3 & I-4: exact cgroup match in launches, Deliver kind, unconsumed URL, within 60s TTL.
+                let admitted = inner.launches.get(&group).is_some_and(|launch| {
+                    launch.session_generation == generation
+                        && now.saturating_duration_since(launch.reserved_at) < DEEPLINK_TTL
+                        && matches!(launch.kind, LaunchKind::Deliver(Some(_)))
+                });
+                if !admitted {
                     return Err(store::invalid());
                 }
-                register(
-                    inner.instance.as_mut().ok_or_else(store::invalid)?,
-                    expected,
-                    pid,
-                )?;
-                let oauth = inner
-                    .oauth
-                    .take()
-                    .filter(|oauth| oauth.until > Instant::now())
-                    .ok_or_else(store::invalid)?;
-                let url = oauth.callback.ok_or_else(store::invalid)?;
-                inner.callback_pending = Some(Instant::now() + Duration::from_secs(4));
-                return Ok(Some(url));
+                let (instance_id, expected_main) = {
+                    let instance = inner.instance.as_ref().ok_or_else(store::invalid)?;
+                    (
+                        instance.id.clone(),
+                        process::slice(self.user.uid()).join(instance.unit()),
+                    )
+                };
+                {
+                    let instance = inner.instance.as_mut().ok_or_else(store::invalid)?;
+                    if group == expected_main && instance.main.is_none() {
+                        instance.main = Some((pid, self.pid_start_time(pid)?));
+                    }
+                    self.register_process(instance, group.clone(), pid)?;
+                }
+                let url = match inner.launches.get_mut(&group) {
+                    Some(Launch {
+                        kind: LaunchKind::Deliver(slot),
+                        ..
+                    }) => slot.take().ok_or_else(store::invalid)?,
+                    _ => return Err(store::invalid()),
+                };
+                // I-13: record focus recovery intent; evaluated on tick without blocking activation.sock.
+                inner.focus_intent = Some(FocusIntent {
+                    instance_id,
+                    session_generation: generation,
+                    served_at: now,
+                    active_at_serve: inner.last_focus.clone(),
+                    nudged: false,
+                });
+                Ok(Some(url))
             }
         }
+    }
+
+    fn deliver_deeplink(&self, url: String) -> io::Result<Option<String>> {
+        if let Err(reason) = validate_deeplink(&url) {
+            log_deeplink_reject(reason);
+            return Err(store::invalid());
+        }
+        self.refresh_mime_cache_if_needed();
+        let reservation = {
+            let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+            self.refresh(&mut inner);
+            let installed = match self.check_launch(&inner, inner.policy.generation) {
+                Ok(record) => record,
+                Err(_) => {
+                    log_deeplink_reject(DeeplinkReject::NotAllowed);
+                    return Err(store::invalid());
+                }
+            };
+            let now = Instant::now();
+            inner.expire_deeplinks(now);
+
+            // I-11: fold exact duplicate URLs already in-flight or queued within 1s.
+            let duplicate = inner.launches.values().any(|launch| {
+                now.saturating_duration_since(launch.reserved_at) < DEEPLINK_DEDUP_WINDOW
+                    && matches!(&launch.kind, LaunchKind::Deliver(Some(existing)) if existing == &url)
+            }) || inner.pending_deeplinks.iter().any(|item| {
+                now.saturating_duration_since(item.queued_at) < DEEPLINK_DEDUP_WINDOW
+                    && item.url == url
+            });
+            if duplicate {
+                return Ok(None);
+            }
+
+            // I-11: sliding 10s window rate limit (max 8 deliveries).
+            if inner.deeplink_history.len() >= DEEPLINK_RATE_LIMIT {
+                log_deeplink_reject(DeeplinkReject::RateLimited);
+                return Err(store::invalid());
+            }
+
+            // I-11: bounded in-flight + queued Deliver total (max 4).
+            if inner.active_deliver_count(now) >= DEEPLINK_MAX_INFLIGHT {
+                log_deeplink_reject(DeeplinkReject::QueueFull);
+                return Err(store::invalid());
+            }
+
+            let cold_starting = inner.instance.as_ref().is_some_and(|instance| {
+                let main_group = process::slice(self.user.uid()).join(instance.unit());
+                inner.cold_starting(now, &main_group)
+            });
+            if inner.instance.is_none() {
+                // I-8: cold start directly with URL on the main unit cch-desktop-<id>.service.
+                if self.proof(&inner, None) != super::Proof::Clear {
+                    log_deeplink_reject(DeeplinkReject::Busy);
+                    return Err(store::invalid());
+                }
+                let unit = self
+                    .create_cold_instance(&mut inner, installed.version)
+                    .map_err(|_| store::invalid())?;
+                inner.deeplink_history.push_back(now);
+                self.reserve_launch(&mut inner, unit, LaunchKind::Deliver(Some(url)), true, now)
+                    .map_err(|_| store::invalid())?
+            } else if cold_starting {
+                // I-8: cold start still in progress -> enqueue without starting a new unit.
+                inner.deeplink_history.push_back(now);
+                inner
+                    .pending_deeplinks
+                    .push_back(PendingDeeplink { url, queued_at: now });
+                return Ok(None);
+            } else {
+                // I-8: instance has seen a window -> start a unique -link-<seq> unit.
+                let instance_id = inner
+                    .instance
+                    .as_ref()
+                    .ok_or_else(store::invalid)?
+                    .id
+                    .clone();
+                inner.unit_seq = inner.unit_seq.saturating_add(1);
+                let unit = format!("cch-desktop-{instance_id}-link-{}.service", inner.unit_seq);
+                inner.deeplink_history.push_back(now);
+                self.reserve_launch(&mut inner, unit, LaunchKind::Deliver(Some(url)), false, now)
+                    .map_err(|_| store::invalid())?
+            }
+        };
+        // I-5: execute systemd-run strictly outside inner lock.
+        self.execute_reservation(reservation)
+            .map_err(|_| store::invalid())?;
         Ok(None)
     }
+
     fn apply_browser_activation(
         &self,
         inner: &mut super::Inner,
@@ -318,7 +506,7 @@ impl Runtime {
     }
 }
 
-fn register(instance: &mut super::Instance, group: PathBuf, pid: i32) -> io::Result<()> {
+pub(super) fn register(instance: &mut super::Instance, group: PathBuf, pid: i32) -> io::Result<()> {
     let stamp = instance.groups.get_mut(&group).ok_or_else(store::invalid)?;
     let identity = process::group_identity(&group)?;
     if stamp.is_some_and(|stamp| stamp != identity) {
@@ -327,68 +515,6 @@ fn register(instance: &mut super::Instance, group: PathBuf, pid: i32) -> io::Res
     *stamp = Some(identity);
     instance.spawned.insert(pid, process::start_time(pid)?);
     instance.persist()
-}
-
-fn oauth_state(raw: &str, outbound: bool) -> Option<String> {
-    if raw.len() > 8192 || !raw.bytes().all(|byte| matches!(byte, b'!'..=b'~')) {
-        return None;
-    }
-    let url = Url::parse(raw).ok()?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.fragment().is_some()
-        || (outbound
-            && (url.scheme() != "https"
-                || !matches!(url.host_str(), Some("claude.ai" | "console.anthropic.com"))
-                || !url.path().starts_with("/oauth/")))
-        || (!outbound && (url.scheme() != "claude" || !raw.starts_with("claude://")))
-    {
-        return None;
-    }
-    if !outbound {
-        let mut codes = url
-            .query_pairs()
-            .filter_map(|(name, value)| (name == "code").then_some(value));
-        if codes.next().is_none_or(|value| value.is_empty()) || codes.next().is_some() {
-            return None;
-        }
-    }
-    let mut values = url
-        .query_pairs()
-        .filter_map(|(name, value)| (name == "state").then_some(value));
-    let state = values.next()?;
-    if state.is_empty() || state.len() > 1024 || values.next().is_some() {
-        return None;
-    }
-    Some(state.into_owned())
-}
-
-fn browser_ancestor(mut pid: i32, uid: u32) -> bool {
-    for _ in 0..12 {
-        let path = PathBuf::from(format!("/proc/{pid}"));
-        if !fs::metadata(&path).is_ok_and(|meta| meta.uid() == uid) {
-            return false;
-        }
-        if fs::read_link(path.join("exe")).is_ok_and(|path| path.starts_with("/usr/lib/chromium")) {
-            return true;
-        }
-        let Ok(status) = fs::read_to_string(path.join("status")) else {
-            return false;
-        };
-        let Some(parent) = status
-            .lines()
-            .find_map(|line| line.strip_prefix("PPid:"))
-            .and_then(|value| value.trim().parse::<i32>().ok())
-        else {
-            return false;
-        };
-        if parent <= 1 {
-            return false;
-        }
-        pid = parent;
-    }
-    false
 }
 
 async fn run_parallel_shutdown<D, C, E1, E2>(desktop: D, chromium: C) -> bool
@@ -409,24 +535,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oauth_state_requires_a_single_value_and_no_input_controls() {
-        assert_eq!(
-            oauth_state("https://claude.ai/oauth/authorize?state=fixture", true),
-            Some("fixture".into())
-        );
-        assert_eq!(
-            oauth_state("claude://callback?state=fixture&code=sample", false),
-            Some("fixture".into())
-        );
-        assert!(oauth_state("claude://callback?state=one&state=two", false).is_none());
-        assert!(
-            oauth_state(
-                "https://claude.ai.example/oauth/authorize?state=fixture",
-                true
-            )
-            .is_none()
-        );
-        assert!(oauth_state("claude://callback?state=fixture\n", false).is_none());
+    fn validate_deeplink_accepts_golden_corpus_and_rejects_malformed_inputs() {
+        let accepted = [
+            "claude://login/google-auth?code=abc&hop_nonce=xyz",
+            "claude://claude.ai/magic-link#part1:part2",
+            "claude://claude.ai/sso-callback?code=c&state=s",
+            "claude://claude.ai/mcp-auth-callback/sdk?state=s&code=c",
+            "claude://claude.ai/new?q=hello&surface=chat",
+            "claude://code/new?source=desktop_action",
+        ];
+        for raw in accepted {
+            assert_eq!(validate_deeplink(raw), Ok(()), "must accept {raw}");
+        }
+        let overlong = format!("claude://claude.ai/{}", "a".repeat(8192));
+        let rejected = [
+            "",
+            "claude://claude.ai/new?q=hello world",
+            "claude://claude.ai/new\n",
+            "claude://claude.ai/new\r",
+            "claude://claude.ai/new\0",
+            "claude://claude.ai/new\x1b",
+            overlong.as_str(),
+            "claude:foo",
+            "claude:///path",
+            "claude://user@host/p",
+            "claude://user:pass@host/p",
+            "claude://@host/p",
+            "claude://host:8080/p",
+            "claude://host:/p",
+            "https://claude.ai/oauth/authorize?state=x",
+            "-claude://claude.ai/new",
+        ];
+        for raw in rejected {
+            assert!(validate_deeplink(raw).is_err(), "must reject {raw:?}");
+        }
     }
 
     #[tokio::test]
@@ -536,5 +678,28 @@ mod tests {
         // Duplicate activation does not re-emit focus.
         runtime.apply_browser_activation(&mut inner, "inst", Ok(Some(window::Snapshot::test_browser())));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_non_guest_uid_peer_connection() {
+        use super::super::{ChromiumPauseController, GuestUser, Supervisor};
+
+        let boot = "1".repeat(32);
+        let user = Arc::new(GuestUser::current(PathBuf::from("/nonexistent")));
+        let chromium = ChromiumPauseController::new(Arc::clone(&user));
+        let runtime = Runtime::new(
+            user,
+            boot.clone(),
+            true,
+            Arc::new(Supervisor::new(boot, None)),
+            chromium,
+        );
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let _ = client
+            .write_all(b"{\"op\":\"callback\",\"url\":\"claude://claude.ai/new\"}\n")
+            .await;
+        // Pass an expected UID distinct from the current peer's SO_PEERCRED UID.
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        assert!(serve_for_uid(runtime, server, wrong_uid).await.is_err());
     }
 }

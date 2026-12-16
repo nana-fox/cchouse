@@ -42,7 +42,18 @@ python="$(command -v python3)"
 printf '#!/bin/bash\nexec %q -B "$@"\n' "$python" >"$test_work/python3"
 chmod 700 "$test_work/python3"
 # The disk soak boots real VMs and is run separately from the hermetic tests.
-for test in guest-image/tests/test-*.sh scripts/tests/test-*.sh; do
-  PATH="$test_work:$PATH" CCH_HOSTILE=1 bash "$test"
+for test_dir in guest-image/tests scripts/tests; do
+  found=0
+  for test in "$test_dir"/test-*.sh; do
+    if [ -f "$test" ]; then
+      found=1
+      break
+    fi
+  done
+  if [ "$found" -eq 0 ]; then
+    echo "release tests: no shell tests found in $test_dir" >&2
+    exit 1
+  fi
 done
+PATH="$test_work:$PATH" CCH_HOSTILE=1 python3 -I scripts/run-shell-tests.py --lane all
 bash scripts/privacy-audit.sh

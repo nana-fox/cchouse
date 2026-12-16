@@ -107,6 +107,23 @@ final class GatewayArmingTests: XCTestCase {
         let runtime = AccountRuntime(config: config, store: store, netGate: gate)
         defer { runtime.teardown(error: nil) }
         let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        runtime.initialConnectAttempt = .init(
+            vmID: instance,
+            requestToken: UUID(),
+            generation: gate.current,
+            deadline: .now + .seconds(60)
+        )
+        runtime.pendingConnectProbe = .init(
+            generation: gate.current,
+            result: ProxyProbe.Result(ip: "1.1.1.1", location: "US", isp: "Test", latencyMs: 10, timezone: nil),
+            sampledAt: Date()
+        )
+        runtime.pendingAcceptedIP = .init(
+            vmID: instance,
+            nodeBindingGeneration: runtime.nodeReplacementGeneration,
+            hostPathEpoch: 0,
+            exactIP: "1.1.1.1"
+        )
 
         runtime.gatewayDidArm(6, generation: gate.current)
         runtime.gatewayStateChanged(.pausedDisconnected, epoch: 6, pauseReason: .proxyAuth, instance: instance)
@@ -114,6 +131,9 @@ final class GatewayArmingTests: XCTestCase {
         XCTAssertTrue(runtime.holdForUser, "gateway proxy auth rejection must hold for user instead of retrying")
         XCTAssertFalse(runtime.reconnecting)
         XCTAssertFalse(runtime.netConnected)
+        XCTAssertFalse(runtime.isInitialConnectActive, "proxy auth rejection must clear initial-connect state")
+        XCTAssertNil(runtime.pendingConnectProbe)
+        XCTAssertNil(runtime.pendingAcceptedIP)
         XCTAssertEqual(runtime.retryCount, 0)
         XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayProxyAuthFailure)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
@@ -136,6 +156,23 @@ final class GatewayArmingTests: XCTestCase {
         let runtime = AccountRuntime(config: config, store: store, netGate: gate)
         defer { runtime.teardown(error: nil) }
         let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        runtime.initialConnectAttempt = .init(
+            vmID: instance,
+            requestToken: UUID(),
+            generation: gate.current,
+            deadline: .now + .seconds(60)
+        )
+        runtime.pendingConnectProbe = .init(
+            generation: gate.current,
+            result: ProxyProbe.Result(ip: "1.1.1.1", location: "US", isp: "Test", latencyMs: 10, timezone: nil),
+            sampledAt: Date()
+        )
+        runtime.pendingAcceptedIP = .init(
+            vmID: instance,
+            nodeBindingGeneration: runtime.nodeReplacementGeneration,
+            hostPathEpoch: 0,
+            exactIP: "1.1.1.1"
+        )
 
         runtime.gatewayDidArm(4, generation: gate.current)
         runtime.gatewayStateChanged(.pausedDisconnected, epoch: 4, pauseReason: .dnsHijack, instance: instance)
@@ -143,6 +180,9 @@ final class GatewayArmingTests: XCTestCase {
         XCTAssertTrue(runtime.holdForUser, "gateway DNS hijack must hold for user instead of retrying")
         XCTAssertFalse(runtime.reconnecting, "gateway DNS hijack must not schedule auto-reconnect")
         XCTAssertFalse(runtime.netConnected)
+        XCTAssertFalse(runtime.isInitialConnectActive, "gateway DNS hijack must clear initial-connect state")
+        XCTAssertNil(runtime.pendingConnectProbe)
+        XCTAssertNil(runtime.pendingAcceptedIP)
         XCTAssertEqual(runtime.retryCount, 0, "gateway DNS hijack must not increment backoff retry count")
         XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayDnsHijackFailure)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false), "auto-retry must stay blocked while held")
@@ -343,14 +383,31 @@ final class GatewayEpochFFITests: XCTestCase {
     }
 }
 
-/// UX-1: the 剪贴板同步 / 中文输入 pill must not float (clickable) over the 已暂停联网 scrim.
+/// UX-1: the 剪贴板同步 / 中文输入 pill must not float (clickable) over the guest network scrim
+/// across wake verification, initial connect, and real disconnect.
 final class BrowserChromeTests: XCTestCase {
-    func testPillHiddenUnderDisconnectScrim() throws {
+    func testPillHiddenUnderGuestNetworkScrimAcrossAllBlockedStates() throws {
         XCTAssertTrue(BrowserChrome.showsControls(vmRunning: true, disconnected: false))
         XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: true))
         XCTAssertFalse(BrowserChrome.showsControls(vmRunning: false, disconnected: false))
+
+        XCTAssertNil(BrowserChrome.networkScrimTitle(for: .none))
+        XCTAssertFalse(AccountRuntime.FixedNetworkDisplayState.none.blocksGuestSurface)
+
+        XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .wakeVerifying), WakeVerifyingBanner.message)
+        XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.wakeVerifying.blocksGuestSurface)
+        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: AccountRuntime.FixedNetworkDisplayState.wakeVerifying.blocksGuestSurface))
+
+        XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .connecting), ConnectingBanner.message)
+        XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.connecting.blocksGuestSurface)
+        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: AccountRuntime.FixedNetworkDisplayState.connecting.blocksGuestSurface))
+
+        XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .disconnected), AccountPhase.pausedDisconnected.label)
+        XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.disconnected.blocksGuestSurface)
+        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: AccountRuntime.FixedNetworkDisplayState.disconnected.blocksGuestSurface))
+
         let src = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/CCHouseKit/UI/Tabs.swift").standardizedFileURL, encoding: .utf8)
-        XCTAssertTrue(src.contains("BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsDisconnect)"))
+        XCTAssertTrue(src.contains("BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsGuestNetworkScrim)"))
     }
 }
