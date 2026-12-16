@@ -12,8 +12,8 @@ public enum XrayDiagnostics {
     static let causes: [(needles: [String], label: String)] = [
         (["failed to parse", "failed to load config", "invalid config", "unknown field", "failed to build"], "配置被拒绝"),
         (["received real certificate", "processed invalid connection"], "REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）"),
-        (["reality", "tls", "handshake", "certificate", "x509"], "TLS/REALITY 握手失败"),
         (["authenticat", "invalid user", "unauthorized", "bad password", "auth failed"], "上游认证失败"),
+        (["reality", "tls", "handshake", "certificate", "x509"], "TLS/REALITY 握手失败"),
         (["connection refused", "i/o timeout", "timed out", "timeout", "no route", "network is unreachable",
           "failed to dial", "failed to open connection", "connection reset", "eof"], "连接上游失败"),
         (["dns", "lookup"], "域名解析失败"),
@@ -26,14 +26,15 @@ public enum XrayDiagnostics {
     public static var failureLabels: Set<String> { Set(causes.map(\.label)).union(["其他错误"]) }
 
     /// Failure categories representing upstream connection / DNS errors in the in-memory sliding window.
+    /// Kept for categorized diagnostics export (`byCategory` / `upstreamConnectCount`); does not trigger degraded alerts.
     public static let upstreamConnectFailureLabels: Set<String> = [
         "连接上游失败",
         "域名解析失败",
     ]
 
-    /// Failure categories representing TLS/REALITY handshake, auth, or config errors in the in-memory sliding window.
+    /// Failure categories representing confirmed node config, REALITY validation, or auth errors
+    /// that can arm the degraded latch window. Broad `TLS/REALITY 握手失败` is intentionally excluded.
     public static let tlsOrAuthFailureLabels: Set<String> = [
-        "TLS/REALITY 握手失败",
         "REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）",
         "上游认证失败",
         "配置被拒绝",
@@ -42,34 +43,33 @@ public enum XrayDiagnostics {
     /// In-memory sliding-window snapshot of recent categorized Xray failures (labels + counts only).
     public struct RecentFailureSummary: Equatable, Sendable {
         public static let defaultWindowSeconds = 60
-        public static let upstreamConnectThreshold = 5
+        public static let defaultLatchSeconds = 180
         public static let tlsOrAuthThreshold = 2
 
         public let windowSeconds: Int
         public let upstreamConnectCount: Int
         public let tlsOrAuthCount: Int
         public let byCategory: [String: Int]
+        public let isHighFrequencyDegraded: Bool
 
         public static let empty = RecentFailureSummary(
             windowSeconds: defaultWindowSeconds,
             upstreamConnectCount: 0,
             tlsOrAuthCount: 0,
-            byCategory: [:]
+            byCategory: [:],
+            isHighFrequencyDegraded: false
         )
 
         public init(windowSeconds: Int = defaultWindowSeconds,
                     upstreamConnectCount: Int,
                     tlsOrAuthCount: Int,
-                    byCategory: [String: Int]) {
+                    byCategory: [String: Int],
+                    isHighFrequencyDegraded: Bool? = nil) {
             self.windowSeconds = windowSeconds
             self.upstreamConnectCount = upstreamConnectCount
             self.tlsOrAuthCount = tlsOrAuthCount
             self.byCategory = byCategory
-        }
-
-        public var isHighFrequencyDegraded: Bool {
-            upstreamConnectCount >= Self.upstreamConnectThreshold
-                || tlsOrAuthCount >= Self.tlsOrAuthThreshold
+            self.isHighFrequencyDegraded = isHighFrequencyDegraded ?? (tlsOrAuthCount >= Self.tlsOrAuthThreshold)
         }
     }
 
@@ -136,6 +136,12 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
         }
     }
 
+    private struct FailureEvent {
+        let seq: UInt64
+        let timestamp: Date
+        let label: String
+    }
+
     private static let maxRecentFailureEvents = 4096
 
     private let lock = NSLock()
@@ -143,42 +149,62 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
     private var pending = Data()
     private var last: String?
     private var seenFailures: [String] = []
-    private var recentFailureEvents: [(timestamp: Date, label: String)] = []
+    private var recentFailureEvents: [FailureEvent] = []
+    private var nextEventSeq: UInt64 = 0
+    private var alarmMinSeq: UInt64 = 0
+    private var degradedLatchExpiresAt: Date?
     private let windowSeconds: Int
+    private let latchSeconds: Int
     private let clock: () -> Date
     private let onFailureRecorded: (@Sendable () -> Void)?
 
     /// Creates/truncates `url` as 0600.
     public convenience init(url: URL, limit: Int = 64 * 1024,
                             windowSeconds: Int = XrayDiagnostics.RecentFailureSummary.defaultWindowSeconds,
+                            latchSeconds: Int = XrayDiagnostics.RecentFailureSummary.defaultLatchSeconds,
                             clock: @escaping () -> Date = Date.init,
                             onFailureRecorded: (@Sendable () -> Void)? = nil) throws {
-        self.init(sink: try Sink(url: url, limit: limit), windowSeconds: max(1, windowSeconds),
-                  clock: clock, onFailureRecorded: onFailureRecorded)
+        self.init(sink: try Sink(url: url, limit: limit),
+                  windowSeconds: max(1, windowSeconds),
+                  latchSeconds: max(1, latchSeconds),
+                  clock: clock,
+                  onFailureRecorded: onFailureRecorded)
     }
 
-    private init(sink: Sink, windowSeconds: Int, clock: @escaping () -> Date,
+    private init(sink: Sink, windowSeconds: Int, latchSeconds: Int, clock: @escaping () -> Date,
                  onFailureRecorded: (@Sendable () -> Void)?) {
         self.sink = sink
         self.windowSeconds = windowSeconds
+        self.latchSeconds = latchSeconds
         self.clock = clock
         self.onFailureRecorded = onFailureRecorded
     }
 
     /// A log for the next child that appends to this one's file under the same byte budget, with its
-    /// own line buffer, failure labels, and fresh sliding window (nothing carries over across children).
+    /// own line buffer, failure labels, and fresh sliding/latch window (nothing carries over across children).
     public func forkAppending() -> XrayDiagnosticLog {
-        XrayDiagnosticLog(sink: sink, windowSeconds: windowSeconds, clock: clock, onFailureRecorded: onFailureRecorded)
+        XrayDiagnosticLog(sink: sink, windowSeconds: windowSeconds, latchSeconds: latchSeconds,
+                          clock: clock, onFailureRecorded: onFailureRecorded)
     }
 
     /// Distinct failure categories seen so far, in order (memory only; labels from `XrayDiagnostics`).
     public var failures: [String] { lock.withLock { seenFailures } }
+
+    /// Clears any active degraded latch and advances the alert baseline so earlier failures cannot
+    /// arm the degraded state later. In-window categorized counts stay intact for diagnostics export.
+    public func resetDegradedWindow() {
+        lock.withLock {
+            degradedLatchExpiresAt = nil
+            alarmMinSeq = nextEventSeq
+        }
+    }
 
     /// Categorized failure counts within the in-memory sliding window (labels + counts only).
     public func recentFailures() -> XrayDiagnostics.RecentFailureSummary {
         lock.withLock {
             let now = clock()
             pruneRecentFailuresLocked(now: now)
+            expireLatchIfNeededLocked(now: now)
             var upstreamConnect = 0
             var tlsOrAuth = 0
             var byCategory: [String: Int] = [:]
@@ -194,36 +220,20 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
                 windowSeconds: windowSeconds,
                 upstreamConnectCount: upstreamConnect,
                 tlsOrAuthCount: tlsOrAuth,
-                byCategory: byCategory
+                byCategory: byCategory,
+                isHighFrequencyDegraded: degradedLatchExpiresAt != nil
             )
         }
     }
 
-    /// Seconds remaining until `recentFailures().isHighFrequencyDegraded` expires (nil when not degraded).
+    /// Seconds remaining until the fixed degraded latch expires (nil when not degraded).
     public func degradedTimeRemaining() -> TimeInterval? {
         lock.withLock {
             let now = clock()
             pruneRecentFailuresLocked(now: now)
-            let window = TimeInterval(windowSeconds)
-            let upstream = recentFailureEvents
-                .filter { XrayDiagnostics.upstreamConnectFailureLabels.contains($0.label) }
-                .map(\.timestamp)
-            let tlsOrAuth = recentFailureEvents
-                .filter { XrayDiagnostics.tlsOrAuthFailureLabels.contains($0.label) }
-                .map(\.timestamp)
-
-            var expiresAt: Date?
-            let upstreamThreshold = XrayDiagnostics.RecentFailureSummary.upstreamConnectThreshold
-            if upstream.count >= upstreamThreshold {
-                let candidate = upstream[upstream.count - upstreamThreshold].addingTimeInterval(window)
-                expiresAt = expiresAt.map { max($0, candidate) } ?? candidate
-            }
-            let tlsThreshold = XrayDiagnostics.RecentFailureSummary.tlsOrAuthThreshold
-            if tlsOrAuth.count >= tlsThreshold {
-                let candidate = tlsOrAuth[tlsOrAuth.count - tlsThreshold].addingTimeInterval(window)
-                expiresAt = expiresAt.map { max($0, candidate) } ?? candidate
-            }
-            return expiresAt.map { max(0, $0.timeIntervalSince(now)) }
+            expireLatchIfNeededLocked(now: now)
+            guard let expiresAt = degradedLatchExpiresAt else { return nil }
+            return min(TimeInterval(latchSeconds), max(0, expiresAt.timeIntervalSince(now)))
         }
     }
 
@@ -268,15 +278,38 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
         }
     }
 
+    private func expireLatchIfNeededLocked(now: Date) {
+        guard let expiresAt = degradedLatchExpiresAt, now >= expiresAt else { return }
+        degradedLatchExpiresAt = nil
+        // Require fresh threshold-crossing events after latch expiry so in-latch failures cannot
+        // immediately re-arm the alert the instant it expires.
+        alarmMinSeq = nextEventSeq
+    }
+
     private func classify(_ line: Data) -> Bool {
         guard let label = XrayDiagnostics.category(of: String(decoding: line, as: UTF8.self)) else { return false }
         let now = clock()
         var recordedFailure = false
         if XrayDiagnostics.failureLabels.contains(label) {
             pruneRecentFailuresLocked(now: now)
-            recentFailureEvents.append((timestamp: now, label: label))
+            expireLatchIfNeededLocked(now: now)
+            let seq = nextEventSeq
+            nextEventSeq &+= 1
+            recentFailureEvents.append(FailureEvent(seq: seq, timestamp: now, label: label))
             if recentFailureEvents.count > Self.maxRecentFailureEvents {
                 recentFailureEvents.removeFirst(recentFailureEvents.count - Self.maxRecentFailureEvents)
+            }
+            if degradedLatchExpiresAt == nil,
+               XrayDiagnostics.tlsOrAuthFailureLabels.contains(label) {
+                let alertCount = recentFailureEvents.reduce(into: 0) { count, event in
+                    if event.seq >= alarmMinSeq,
+                       XrayDiagnostics.tlsOrAuthFailureLabels.contains(event.label) {
+                        count += 1
+                    }
+                }
+                if alertCount >= XrayDiagnostics.RecentFailureSummary.tlsOrAuthThreshold {
+                    degradedLatchExpiresAt = now.addingTimeInterval(TimeInterval(latchSeconds))
+                }
             }
             recordedFailure = true
         }
