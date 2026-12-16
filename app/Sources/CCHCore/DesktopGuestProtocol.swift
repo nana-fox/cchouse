@@ -11,7 +11,11 @@ public enum DesktopGuest {
 
     public enum EventName: String, CaseIterable, Sendable {
         case state = "desktop_state", focus = "desktop_focus", job = "desktop_job"
-        case quiesced = "desktop_quiesced", oauth = "desktop_oauth"
+        case quiesced = "desktop_quiesced"
+        /// Deprecated: retained only for decoding events from un-restarted older `cch-guestd`
+        /// instances. Newer `cch-guestd` releases no longer emit `desktop_oauth` and drive
+        /// workspace switches solely via `desktop_focus`.
+        case oauth = "desktop_oauth"
     }
 
     public enum Code: String, Error, Sendable {
@@ -34,6 +38,8 @@ public enum DesktopGuest {
     public enum Run: String, Sendable { case stopped, starting, running, stopping, failed, unknown }
     public enum JobState: String, Sendable { case accepted, running, succeeded, failed, unknown }
     public enum Clearance: String, Sendable { case clear, busy, unknown }
+    /// Deprecated: retained only for decoding `desktop_oauth` payloads from un-restarted older
+    /// `cch-guestd` instances; newer `cch-guestd` releases no longer emit this event.
     public enum OAuthStage: String, Sendable { case browserOpened = "browser_opened", appActivated = "app_activated" }
 
     public static func newID() -> String {
@@ -464,7 +470,10 @@ public enum DesktopGuest {
     public struct Event: Equatable, Sendable {
         public enum Payload: Equatable, Sendable {
             case state(State), focus(Focus, id: String?), job(Job)
-            case quiesced(Quiescence), oauth(instance: String, OAuthStage)
+            case quiesced(Quiescence)
+            /// Deprecated: retained only for decoding `desktop_oauth` events from un-restarted
+            /// older `cch-guestd` instances; newer `cch-guestd` releases no longer emit this event.
+            case oauth(instance: String, OAuthStage)
         }
 
         public let context: Context

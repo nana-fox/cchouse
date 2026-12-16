@@ -57,6 +57,8 @@ final class DesktopAppCoordinator {
 
     // MARK: guest focus & launch navigation
 
+    var hasActiveFocusRequest: Bool { desktopFocusRequest != nil }
+
     func cancelFocusRequest() {
         desktopFocusRequest?.cancel()
         desktopFocusRequest = nil
@@ -85,16 +87,18 @@ final class DesktopAppCoordinator {
         desktopLaunchNavigation = nil
     }
 
-    /// The desktop app's own callbacks for `rt`: the OAuth tab hand-off, exit invalidation and guest focus.
+    /// The desktop app's own callbacks for `rt`: the legacy OAuth fallback, exit invalidation and guest focus.
     func wire(_ rt: AccountRuntime) {
+        // Legacy fallback for un-restarted older `cch-guestd` instances that still emit `desktop_oauth`.
+        // Newer guestd releases drive workspace switches solely through `desktop_focus`.
         rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
             guard let self, let rt else { return }
             let model = self.model
-            guard model.selected === rt, model.visibleTabs.contains(.application),
+            guard self.desktopFocusRequest == nil,
+                  model.selected === rt, model.visibleTabs.contains(.application),
                   model.sheet == nil, model.dialog == nil, model.oauthPending != rt.id,
                   rt.lifecycleRefusal == nil, rt.vmState != .stopping,
                   model.tab == .browser || model.tab == .application else { return }
-            self.cancelFocusRequest()
             if stage == .browserOpened { self.desktopLaunchNavigation = nil }
             model.clipboardOAuthCoordinator.programmaticFocus(rt)
             model.setTab(stage == .browserOpened ? .browser : .application, byUser: false, focusGuest: false)

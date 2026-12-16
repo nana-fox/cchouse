@@ -417,10 +417,14 @@ final class AccountDesktopApps {
     private var canUseNetwork: Bool { runtime?.desktopNetworkReady == true }
 
     private var deviceAdmission: DesktopAppProjection.Admission {
+        deviceAdmission(requireNetwork: true)
+    }
+
+    private func deviceAdmission(requireNetwork: Bool) -> DesktopAppProjection.Admission {
         guard let runtime, let binding, binding.vm == runtime.readyVM else { return .unavailable }
         guard binding.memoryMiB >= UInt64(VMResourcePlan.desktopMemoryMiB),
               binding.cpus >= VMResourcePlan.desktopCPUs else { return .memoryRequired }
-        guard canUseNetwork else { return .offline }
+        guard !requireNetwork || canUseNetwork else { return .offline }
         guard let share = binding.share, share.isStillInPlace(in: runtime.paths),
               binding.metadata?.isStillInPlace() == true else { return .restartRequired }
         guard let context, context.generation > 0, peer?.capabilities.contains(DesktopGuest.appsCapability) == true,
@@ -430,7 +434,11 @@ final class AccountDesktopApps {
     }
 
     private var admission: DesktopAppProjection.Admission {
-        let hardware = deviceAdmission
+        admission(requireNetwork: true)
+    }
+
+    private func admission(requireNetwork: Bool) -> DesktopAppProjection.Admission {
+        let hardware = deviceAdmission(requireNetwork: requireNetwork)
         guard hardware == .available else { return hardware }
         guard let runtime, let revocations = catalog?.revocations, catalog?.library != nil else { return .unavailable }
         if catalog?.library?.entries.first?.state == .removing || backupLeaseID != nil ||
@@ -704,7 +712,7 @@ final class AccountDesktopApps {
         await catalog.refreshBeforeOpen(forDiskID: runtime?.config.desktopDiskID)
         guard binding?.vm == vm else { throw DesktopGuest.Code.staleGeneration }
         _ = try await status(nil)
-        try await focusApp()
+        try await focusApp(requireNetworkTicket: true)
     }
 
     /// The latest guest-confirmed focus target (`applyFocus` and `receive(.focus)`).
@@ -721,15 +729,21 @@ final class AccountDesktopApps {
 
     func focusApp(timeout: TimeInterval = 10,
                   while current: @escaping @Sendable () -> Bool = { true }) async throws {
+        try await focusApp(timeout: timeout, requireNetworkTicket: false, while: current)
+    }
+
+    private func focusApp(timeout: TimeInterval = 10,
+                          requireNetworkTicket: Bool,
+                          while current: @escaping @Sendable () -> Bool = { true }) async throws {
         await updateTask?.value
         guard current(), let entry = state?.entry, entry.hasWindow else { throw DesktopGuest.Code.noWindow }
-        guard let instance = entry.instance, admission == .available,
+        guard let instance = entry.instance, admission(requireNetwork: requireNetworkTicket) == .available,
               let acknowledgedPolicy, acknowledgedPolicy == policy else { throw DesktopGuest.Code.notAllowed }
         let record = try registration()
         guard record.pending == nil, !record.neverAdmitted, let installed = record.apps.first,
               installed.version == entry.version, installed.digest == entry.manifest
         else { throw DesktopAppError.corruptState }
-        let ticket = launchTicket()
+        let ticket = requireNetworkTicket ? launchTicket() : gate.ticket()
         try await applyFocus(.app(instance: instance, policy: acknowledgedPolicy),
                              timeout: timeout, while: { current() && ticket() })
     }
