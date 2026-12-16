@@ -27,6 +27,8 @@ private struct NodeRow: Encodable {
     let duplicateIP: Bool
     let latencyMs: Int?
     let exitRiskCase: String?
+    let replacePath: NodeReplacePath?
+    let exitIPVerificationCase: String?
     let spec: NodeSheetSpec
 }
 
@@ -45,10 +47,15 @@ private enum UXMatrix {
     }
 
     static var node: [NodeRow] {
-        let flows: [(String, NodeWizard.Flavor, NetworkMode)] = [
-            ("new", .new, .fixedNode), ("new", .new, .hostDirect), ("new", .new, .offline),
-            ("replace", .replace, .fixedNode), ("upgrade", .upgrade, .hostDirect),
-            ("configure", .configure, .offline), ("pending-fixed-node", .configure, .fixedNode),
+        let flows: [(String, NodeWizard.Flavor, NetworkMode, NodeReplacePath)] = [
+            ("new", .new, .fixedNode, .replaceExit),
+            ("new", .new, .hostDirect, .replaceExit),
+            ("new", .new, .offline, .replaceExit),
+            ("replace", .replace, .fixedNode, .replaceExit),
+            ("replace-swap-relay", .replace, .fixedNode, .swapRelay),
+            ("upgrade", .upgrade, .hostDirect, .replaceExit),
+            ("configure", .configure, .offline, .replaceExit),
+            ("pending-fixed-node", .configure, .fixedNode, .replaceExit),
         ]
         let entry: [(String, NodeWizard.Phase)] = [("edit", .edit)]
         let check: [(String, NodeWizard.Phase)] = [
@@ -57,15 +64,18 @@ private enum UXMatrix {
         let create: [(String, NodeWizard.Phase)] = [
             ("building", .building(0.5, "正在创建")), ("ready", .ready(AccountID("example")!)),
         ]
-        return flows.flatMap { name, flavor, mode in
+        return flows.flatMap { name, flavor, mode, replacePath in
             let wizardMode = flavor == .new ? mode : .fixedNode
             let checksNode = flavor != .new || mode == .fixedNode
+            let isSwapRelay = flavor == .replace && replacePath == .swapRelay
             let phases = entry + (checksNode ? check : [("failed", .failed("创建失败"))]) + (flavor == .new ? create : [])
             return phases.flatMap { phaseName, phase in
                 let restartStates = flavor == .upgrade && phase == .passed ? [false, true] : [false]
                 // Keep (hasExitText: false, duplicateIP: false) first so preview matching hits the empty-input state.
                 let combos: [(hasExitText: Bool, duplicateIP: Bool)]
-                if checksNode && phase == .edit {
+                if isSwapRelay {
+                    combos = [(false, false)]
+                } else if checksNode && phase == .edit {
                     combos = [(false, false), (true, false), (true, true)]
                 } else if checksNode && phase == .passed {
                     combos = [(false, false), (false, true)]
@@ -83,23 +93,36 @@ private enum UXMatrix {
                 )
                 return restartStates.flatMap { willRestart in
                     combos.flatMap { hasExitText, duplicateIP in
-                        let samples: [(latencyMs: Int?, riskCase: String?, risks: [ExitRiskAdvisory])] =
-                            flavor == .new && phase == .passed && !duplicateIP
-                            ? [
-                                (2499, nil, []),
-                                (2500, nil, []),
-                                (nil, "datacenter-isp", datacenterOnly),
-                                (nil, "flagged-and-region", flaggedAndRegion),
-                              ]
-                            : [(nil, nil, [])]
-                        return samples.map { latencyMs, riskCase, risks in
+                        let samples: [(latencyMs: Int?, riskCase: String?, risks: [ExitRiskAdvisory], verificationCase: String?, prevIP: String?, probedIP: String?)]
+                        if flavor == .new && phase == .passed && !duplicateIP {
+                            samples = [
+                                (2499, nil, [], nil, nil, nil),
+                                (2500, nil, [], nil, nil, nil),
+                                (nil, "datacenter-isp", datacenterOnly, nil, nil, nil),
+                                (nil, "flagged-and-region", flaggedAndRegion, nil, nil, nil),
+                            ]
+                        } else if isSwapRelay && phase == .passed {
+                            samples = [
+                                (nil, nil, [], "unchanged", "203.0.113.42", "203.0.113.42"),
+                                (nil, nil, [], "drifted", "203.0.113.42", "198.51.100.250"),
+                            ]
+                        } else {
+                            samples = [(nil, nil, [], nil, nil, nil)]
+                        }
+                        return samples.map { latencyMs, riskCase, risks, verificationCase, prevIP, probedIP in
                             NodeRow(flavor: name, netMode: wizardMode, accountMode: flavor == .new ? nil : mode,
                                     phase: phaseName, willRestart: willRestart, hasExitText: hasExitText,
                                     duplicateIP: duplicateIP, latencyMs: latencyMs, exitRiskCase: riskCase,
+                                    replacePath: flavor == .replace ? replacePath : nil,
+                                    exitIPVerificationCase: verificationCase,
                                     spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase,
                                                         willRestart: willRestart, duplicateName: duplicateIP ? "已有环境" : nil,
                                                         hasExitText: hasExitText, latencyMs: latencyMs,
-                                                        exitRisks: risks)))
+                                                        exitRisks: risks,
+                                                        replacePath: replacePath,
+                                                        canSwapRelay: flavor == .replace,
+                                                        previousExitIP: prevIP,
+                                                        probedExitIP: probedIP)))
                         }
                     }
                 }
@@ -154,8 +177,8 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
-        | 用途 | 向导网络模式 | 已有环境网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 出口风险提示 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 用途 | 向导网络模式 | 已有环境网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 出口风险提示 | 出口 IP 核对 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
@@ -164,8 +187,9 @@ final class UXMatrixTests: XCTestCase {
                                     row.phase, bit(row.willRestart), bit(row.hasExitText)]
             let latency = row.latencyMs.map { String($0) } ?? "—"
             let exitRisks = spec.exitRisks?.map(\.message).joined(separator: "；") ?? "—"
+            let exitVerification = spec.exitIPVerification?.message ?? "—"
             let labels: [String] = [spec.title, bit(spec.showModePicker), spec.modeDescription ?? "—",
-                                    spec.warning ?? "—", spec.duplicateNote ?? "—", latency, spec.latencyNote ?? "—", exitRisks]
+                                    spec.warning ?? "—", spec.duplicateNote ?? "—", latency, spec.latencyNote ?? "—", exitRisks, exitVerification]
             let actions: [String] = [spec.getNodeLinkTitle ?? "—", spec.checkTitle ?? "—",
                                      spec.applyTitle ?? "—", spec.secondaryTitle ?? "—",
                                      spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
@@ -1782,8 +1806,8 @@ final class UXInvariantTests: XCTestCase {
     }
 
     func testNodeSheetCopyAcrossMatrix() throws {
-        let titles = ["new": "新建环境", "replace": "更换网络", "upgrade": "绑定独立网络",
-                      "configure": "绑定独立网络", "pending-fixed-node": "绑定独立网络"]
+        let titles = ["new": "新建环境", "replace": "更换网络", "replace-swap-relay": "更换网络",
+                      "upgrade": "绑定独立网络", "configure": "绑定独立网络", "pending-fixed-node": "绑定独立网络"]
         let lockWarning = "以后仅经此网络上网，无法改回本机网络。"
         let configureWarning = "以后仅经此网络上网，无法改回离线或本机网络。"
         let warnings = ["replace": "切换地区后，可能需要重新验证登录", "upgrade": lockWarning,
@@ -1795,9 +1819,17 @@ final class UXInvariantTests: XCTestCase {
             let bindsExisting = ["upgrade", "configure", "pending-fixed-node"].contains(row.flavor)
             let warns = (row.phase == "edit" && row.flavor == "replace") || (row.phase == "passed" && bindsExisting)
             XCTAssertEqual(spec.warning, warns ? warnings[row.flavor] : nil, id)
-            let apply = ["new": "创建", "replace": "更换", "configure": "绑定", "pending-fixed-node": "绑定",
+            let apply = ["new": "创建", "replace": "更换", "replace-swap-relay": "更换",
+                         "configure": "绑定", "pending-fixed-node": "绑定",
                          "upgrade": row.willRestart ? "重启并绑定" : "绑定"]
             XCTAssertEqual(spec.applyTitle, row.phase == "passed" ? apply[row.flavor] : nil, id)
+            if row.exitIPVerificationCase == "unchanged" {
+                XCTAssertEqual(spec.exitIPVerification?.tone, .unchanged, id)
+            } else if row.exitIPVerificationCase == "drifted" {
+                XCTAssertEqual(spec.exitIPVerification?.tone, .drifted, id)
+            } else {
+                XCTAssertNil(spec.exitIPVerification, id)
+            }
             XCTAssertEqual(spec.showModePicker, row.flavor == "new" && row.phase == "edit", id)
             XCTAssertEqual(spec.modeDescription,
                            spec.showModePicker ? NodeSheetSpec.modeDescription(for: row.netMode) : nil, id)

@@ -217,7 +217,7 @@
       "netMode" : "host_direct",
       "phase" : "edit",
       "spec" : {
-        "modeDescription" : "直接通过这台 Mac 上网，共用出口 IP。",
+        "modeDescription" : "仅隔离文件与环境，无断网保护，直接共用 Mac 出口 IP。",
         "showModePicker" : true,
         "title" : "新建环境"
       },
@@ -319,10 +319,12 @@
       "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "edit",
+      "replacePath" : "replace_exit",
       "spec" : {
         "checkTitle" : "检测",
         "getNodeLinkTitle" : "了解独立网络",
         "showModePicker" : false,
+        "showReplacePathPicker" : true,
         "title" : "更换网络",
         "warning" : "切换地区后，可能需要重新验证登录"
       },
@@ -335,9 +337,11 @@
       "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
+      "replacePath" : "replace_exit",
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
+        "showReplacePathPicker" : true,
         "title" : "更换网络",
         "warning" : "切换地区后，可能需要重新验证登录"
       },
@@ -350,10 +354,12 @@
       "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
+      "replacePath" : "replace_exit",
       "spec" : {
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有环境」IP 相同",
         "showModePicker" : false,
+        "showReplacePathPicker" : true,
         "title" : "更换网络",
         "warning" : "切换地区后，可能需要重新验证登录"
       },
@@ -366,6 +372,7 @@
       "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "checking",
+      "replacePath" : "replace_exit",
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
@@ -380,6 +387,7 @@
       "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "failed",
+      "replacePath" : "replace_exit",
       "spec" : {
         "showModePicker" : false,
         "title" : "更换网络"
@@ -393,6 +401,7 @@
       "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
+      "replacePath" : "replace_exit",
       "spec" : {
         "applyTitle" : "更换",
         "secondaryTitle" : "返回",
@@ -408,9 +417,97 @@
       "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
+      "replacePath" : "replace_exit",
       "spec" : {
         "applyTitle" : "更换",
         "duplicateNote" : "与「已有环境」IP 相同",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "更换网络"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "replace-swap-relay",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "replacePath" : "swap_relay",
+      "spec" : {
+        "checkTitle" : "检测",
+        "showModePicker" : false,
+        "showReplacePathPicker" : true,
+        "title" : "更换网络"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "replace-swap-relay",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "checking",
+      "replacePath" : "swap_relay",
+      "spec" : {
+        "secondaryTitle" : "取消",
+        "showModePicker" : false,
+        "title" : "更换网络"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "replace-swap-relay",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "failed",
+      "replacePath" : "swap_relay",
+      "spec" : {
+        "showModePicker" : false,
+        "title" : "更换网络"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "exitIPVerificationCase" : "unchanged",
+      "flavor" : "replace-swap-relay",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "replacePath" : "swap_relay",
+      "spec" : {
+        "applyTitle" : "更换",
+        "exitIPVerification" : {
+          "message" : "出口 IP 未变化（203.0.113.42），切换中转不会改变出口地区。",
+          "tone" : "unchanged"
+        },
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "更换网络"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "exitIPVerificationCase" : "drifted",
+      "flavor" : "replace-swap-relay",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "replacePath" : "swap_relay",
+      "spec" : {
+        "applyTitle" : "更换",
+        "exitIPVerification" : {
+          "message" : "注意：新链路探测到的出口 IP（198.51.100.250）与原出口（203.0.113.42）不一致，可能触发风控或重新验证。",
+          "tone" : "drifted"
+        },
         "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "更换网络"

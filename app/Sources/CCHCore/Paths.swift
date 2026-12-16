@@ -75,6 +75,8 @@ public struct CCHPaths: Sendable, Equatable {
     public var pluginHostActivationDir: URL { secretsDir.appendingPathComponent("host-activation", isDirectory: true) }
     public var pluginHostActivationFile: URL { pluginHostActivationDir.appendingPathComponent("state.json") }
     public var backupLinkSecretsDir: URL { secretsDir.appendingPathComponent("backup-links", isDirectory: true) }
+    public var relayPresetsDir: URL { secretsDir.appendingPathComponent("relay-presets", isDirectory: true) }
+    public var relayPresetsFile: URL { relayPresetsDir.appendingPathComponent("presets.json") }
 
     public func backupLinkSecret(_ account: AccountID) -> URL {
         backupLinkSecretsDir.appendingPathComponent("\(account.rawValue).json")

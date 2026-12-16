@@ -1,11 +1,12 @@
 import AppKit
 import CCHCore
 import Combine
+import CryptoKit
 import SwiftUI
 
-/// New account / node flow (the 新建账号 wizard).
-/// - 新建: 先用本机网络（create → boot → ready）or 绑定固定节点（edit → dial_ip → 3-step check → create）.
-/// - Existing account: 更换 (fixed_node), 配置 (offline → hot), 升级 (host_direct → restart + lock).
+/// New environment / node flow (the 新建环境 wizard).
+/// - 新建: 先用本机网络（create → boot → ready）or 绑定独立网络（edit → dial_ip → 3-step check → create）.
+/// - Existing environment: 更换 (fixed_node: replace exit OR swap front relay only), 配置 (offline → hot), 升级 (host_direct → restart + lock).
 @MainActor
 final class NodeWizard: ObservableObject {
     enum Kind { case new, replace(AccountRuntime) }
@@ -52,14 +53,68 @@ final class NodeWizard: ObservableObject {
 
     let kind: Kind
     let flavor: Flavor
+    /// True when replacing an already-bound `fixed_node` environment whose SecretStore has a readable exit URI.
+    let canSwapRelayOnly: Bool
+    /// True when the existing bound secret already had a front relay hop configured.
+    let hadExistingFront: Bool
     unowned let model: AppModel
     @Published var name: String
     @Published var exit: String
     @Published var relayExpanded = false
+    @Published var replacePath: NodeReplacePath = .replaceExit {
+        didSet {
+            if replacePath == .swapRelay, !canSwapRelayOnly {
+                replacePath = .replaceExit
+                return
+            }
+            if replacePath != oldValue {
+                clearFrontRelay = false
+                pendingSwapResolvedExitDialIP = nil
+                swapCheckedExitDigest = nil
+                if replacePath == .swapRelay {
+                    relayExpanded = true
+                }
+                refreshDial()
+            }
+        }
+    }
+    @Published var clearFrontRelay = false {
+        didSet {
+            if clearFrontRelay {
+                if !front.isEmpty { front = "" }
+                selectedRelayPresetID = nil
+                selectedPresetURI = nil
+                saveRelayAsPreset = false
+                newRelayPresetName = ""
+                refreshDial()
+            }
+        }
+    }
+    @Published var selectedRelayPresetID: UUID? = nil
+    @Published var saveRelayAsPreset = false {
+        didSet {
+            if !saveRelayAsPreset {
+                newRelayPresetName = ""
+            }
+        }
+    }
+    @Published var newRelayPresetName = ""
     @Published var front = "" {
         didSet {
-            if !front.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !relayExpanded {
-                relayExpanded = true
+            let trimmed = front.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if !relayExpanded { relayExpanded = true }
+                if clearFrontRelay { clearFrontRelay = false }
+            }
+            if let presetURI = selectedPresetURI,
+               trimmed != presetURI.trimmingCharacters(in: .whitespacesAndNewlines) {
+                selectedRelayPresetID = nil
+                selectedPresetURI = nil
+            }
+            if trimmed.isEmpty {
+                selectedRelayPresetID = nil
+                selectedPresetURI = nil
+                saveRelayAsPreset = false
             }
         }
     }
@@ -70,6 +125,11 @@ final class NodeWizard: ObservableObject {
     @Published private(set) var dial: Dial = .notNeeded
     @Published private(set) var buildingName: String?
     private var result: ProxyProbe.Result?
+    private var selectedPresetURI: String?
+    /// SHA-256 digest of the existing exit URI verified during `.swapRelay` check (never holds plaintext URI).
+    private var swapCheckedExitDigest: String?
+    /// Resolved `dial_ip` when clearing front relay on an unpinned-domain preserved exit.
+    private var pendingSwapResolvedExitDialIP: String?
     private var bag: Set<AnyCancellable> = []
     private var resolveGen = 0
     private var checkTask: Task<Void, Never>?
@@ -78,14 +138,32 @@ final class NodeWizard: ObservableObject {
     var resolveDialIP: @Sendable (String) throws -> DialIP.Resolved = { host in
         try DialIP.resolve(host: host, helper: Helpers.nethelper)
     }
+    /// Injectable probe runner for tests; production runs `NodeProbeRunner`.
+    var runProbe: @Sendable (ProxySecret, URL, @escaping @MainActor (NodeCheckStep, NodeCheckState) -> Void) async throws -> ProxyProbe.Result = { secret, runDir, onStep in
+        try await NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir, onStep: onStep)
+    }
 
     init(model: AppModel, kind: Kind, prefill: String?, result: ProxyProbe.Result? = nil) {
         self.model = model
         self.kind = kind
         self.result = result
+        let resolvedFlavor: Flavor
         switch kind {
-        case .new: flavor = .new
-        case .replace(let rt): flavor = Self.flavor(for: rt.mode, needsBinding: Self.needsBinding(rt))
+        case .new: resolvedFlavor = .new
+        case .replace(let rt): resolvedFlavor = Self.flavor(for: rt.mode, needsBinding: Self.needsBinding(rt))
+        }
+        self.flavor = resolvedFlavor
+        if case .replace(let rt) = kind, resolvedFlavor == .replace,
+           let existing = try? model.store.secrets.load(rt.config.id),
+           case .success = NodeURI.parseStored(existing.exit) {
+            self.canSwapRelayOnly = true
+            self.hadExistingFront = existing.isTwoHop
+        } else if case .replace(let rt) = kind, resolvedFlavor == .replace {
+            self.canSwapRelayOnly = false
+            self.hadExistingFront = rt.config.proxy?.mode == "two_hop"
+        } else {
+            self.canSwapRelayOnly = false
+            self.hadExistingFront = false
         }
         self.exit = prefill ?? ""
         self.name = ""
@@ -95,6 +173,16 @@ final class NodeWizard: ObservableObject {
         }
         model.$flaggedExitRecords.dropFirst()
             .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        model.$relayPresetSummaries.dropFirst()
+            .sink { [weak self] summaries in
+                guard let self else { return }
+                if let id = self.selectedRelayPresetID, !summaries.contains(where: { $0.id == id }) {
+                    self.selectedRelayPresetID = nil
+                    self.selectedPresetURI = nil
+                }
+                self.objectWillChange.send()
+            }
+            .store(in: &bag)
         if prefill != nil { netMode = .fixedNode }
         Publishers.CombineLatest($exit, $front)
             .debounce(for: .milliseconds(450), scheduler: DispatchQueue.main)
@@ -116,7 +204,33 @@ final class NodeWizard: ObservableObject {
     }
 
     var isReplace: Bool { if case .replace = kind { return true }; return false }
+    var isSwapRelayOnly: Bool { flavor == .replace && canSwapRelayOnly && replacePath == .swapRelay }
     private var targetName: String { if case .replace(let rt) = kind { return rt.config.displayName }; return "" }
+
+    /// Previous exit IP of the environment being replaced (for swap-relay drift verification).
+    var previousExitIP: String? {
+        guard case .replace(let rt) = kind else { return nil }
+        let raw = (rt.displayedProbe?.ip ?? rt.config.lastProbe?.ip)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// Non-secret summary card label for the preserved exit in `.swapRelay` mode.
+    var preservedExitSummary: String {
+        guard case .replace(let rt) = kind else { return "" }
+        if let probe = rt.displayedProbe {
+            let loc = probe.location.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !loc.isEmpty {
+                return "当前出口：\(probe.ip) · \(loc)（保持不变）"
+            }
+            return "当前出口：\(probe.ip)（保持不变）"
+        }
+        if let label = rt.config.proxy?.endpointLabel, !label.isEmpty {
+            return "当前出口：\(label)（保持不变）"
+        }
+        return "当前出口（保持不变）"
+    }
+
     /// Title, warning and ready-page buttons: the same derivation docs/ux/matrix/node-sheet.* is generated from.
     var canApplyNodeBinding: Bool {
         guard case .replace(let rt) = kind else { return true }
@@ -134,10 +248,20 @@ final class NodeWizard: ObservableObject {
     }
 
     var spec: NodeSheetSpec {
-        NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase,
-                                               willRestart: willRestart, duplicateName: duplicateOf?.config.displayName,
-                                               hasExitText: !trimmedExit.isEmpty, latencyMs: result?.latencyMs,
-                                               exitRisks: exitRisks))
+        NodeSheetSpec.derive(NodeSheetSnapshot(
+            flavor: flavor,
+            netMode: netMode,
+            phase: phase,
+            willRestart: willRestart,
+            duplicateName: duplicateOf?.config.displayName,
+            hasExitText: !trimmedExit.isEmpty,
+            latencyMs: result?.latencyMs,
+            exitRisks: exitRisks,
+            replacePath: replacePath,
+            canSwapRelay: canSwapRelayOnly,
+            previousExitIP: previousExitIP,
+            probedExitIP: result?.ip
+        ))
     }
     var title: String { spec.title }
 
@@ -151,7 +275,7 @@ final class NodeWizard: ObservableObject {
     /// 新建 with 本机网络: no node at all.
     var createsWithoutNode: Bool { flavor == .new && netMode != .fixedNode }
 
-    /// What the account is called in the app: the name as typed (any language), or 「账号 N」.
+    /// What the account is called in the app: the name as typed (any language), or 「环境 N」.
     var displayName: String { Self.displayName(typed: name, existing: model.runtimes.map(\.config.displayName)) }
 
     /// The account's ID (directory name, `cch <id>`), derived from the display name — never typed.
@@ -181,21 +305,47 @@ final class NodeWizard: ObservableObject {
         return Self.nameError(typed: name, existing: model.runtimes.map(\.config.displayName))
     }
 
+    var relayPresetNameError: String? {
+        guard saveRelayAsPreset, usesRelay, selectedRelayPresetID == nil, !clearFrontRelay else { return nil }
+        let trimmed = newRelayPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > RelayPresetStore.maxNameLength {
+            return "预设名称最多 \(RelayPresetStore.maxNameLength) 个字"
+        }
+        return nil
+    }
+
+    var suggestedRelayPresetName: String {
+        if case .valid(let spec) = frontClassification {
+            return RelayPresetStore.suggestedName(
+                for: spec,
+                existingNames: model.relayPresetSummaries.map(\.name)
+            )
+        }
+        return "常用中转"
+    }
+
     var usesRelay: Bool { !trimmedFront.isEmpty }
     var exitClassification: NodeInput.Classification { NodeInput.classify(exit) }
     var frontClassification: NodeInput.Classification { NodeInput.classify(front) }
 
     var frontNeedsAttention: Bool {
-        guard usesRelay else { return false }
+        guard usesRelay, !clearFrontRelay else { return false }
         if frontClassification.blockingMessage != nil { return true }
         if case .failed(let host, _) = dial, host == firstHopDomain { return true }
         return false
     }
 
-    var isRelayVisible: Bool { relayExpanded || frontNeedsAttention }
+    var isRelayVisible: Bool { isSwapRelayOnly || relayExpanded || frontNeedsAttention }
 
     var validationError: String? {
         if let e = nameError { return e }
+        if let e = relayPresetNameError { return e }
+        if isSwapRelayOnly {
+            if clearFrontRelay { return nil }
+            if let e = frontClassification.blockingMessage { return "中转网络：\(e)" }
+            if case .failed(let host, _) = dial, host == firstHopDomain { return "找不到服务器 \(host)" }
+            return nil
+        }
         if let e = exitClassification.blockingMessage { return e }
         if usesRelay, let e = frontClassification.blockingMessage { return "中转网络：\(e)" }
         if case .failed(let host, _) = dial, host == firstHopDomain { return "找不到服务器 \(host)" }
@@ -204,18 +354,28 @@ final class NodeWizard: ObservableObject {
 
     /// The check may only run once a domain first hop has its `dial_ip`.
     var dialReady: Bool {
-        dial.isReady(for: firstHop)
+        if isSwapRelayOnly && clearFrontRelay { return true }
+        return dial.isReady(for: firstHop)
     }
 
     /// Whether the user can start checking immediately from the edit form (unresolved domains are
     /// resolved inline during Step 1 instead of silently disabling the 检测 button).
     var canRunCheck: Bool {
-        phase == .edit && validationError == nil && firstHop != nil && (isReplace || model.canCreateAccount)
+        guard phase == .edit, validationError == nil else { return false }
+        if isSwapRelayOnly {
+            return clearFrontRelay ? hadExistingFront : firstHop != nil
+        }
+        return firstHop != nil && (isReplace || model.canCreateAccount)
     }
 
-    /// Another account already exits via this IP (literal host now, probed IP after checking).
+    /// Another environment already exits via this IP (literal host now, probed IP after checking).
     var duplicateOf: AccountRuntime? {
-        let ip = result?.ip ?? (try? NodeURI.parse(exit).get())?.ipv4Host
+        let ip: String?
+        if isSwapRelayOnly {
+            ip = result?.ip
+        } else {
+            ip = result?.ip ?? (try? NodeURI.parse(exit).get())?.ipv4Host
+        }
         guard let ip else { return nil }
         let me: AccountID? = { if case .replace(let rt) = kind { return rt.id }; return nil }()
         return AccountBackupCoordinator.duplicateExitIP(ip, in: model.runtimes, excluding: me)
@@ -224,7 +384,33 @@ final class NodeWizard: ObservableObject {
     private var trimmedExit: String { exit.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedFront: String { front.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// The secret as it will be stored: the first hop carries the resolved `dial_ip`.
+    /// Selects a saved relay preset and populates the front relay URI without exposing secrets in labels.
+    func selectRelayPreset(_ id: UUID?) {
+        guard let id else {
+            selectedRelayPresetID = nil
+            selectedPresetURI = nil
+            return
+        }
+        do {
+            guard let uri = try model.relayPresetURI(for: id) else {
+                selectedRelayPresetID = nil
+                selectedPresetURI = nil
+                return
+            }
+            clearFrontRelay = false
+            selectedRelayPresetID = id
+            selectedPresetURI = uri
+            saveRelayAsPreset = false
+            newRelayPresetName = ""
+            front = uri
+            relayExpanded = true
+        } catch {
+            selectedRelayPresetID = nil
+            selectedPresetURI = nil
+        }
+    }
+
+    /// The secret as it will be stored in non-swapRelay mode: the first hop carries the resolved `dial_ip`.
     var secret: ProxySecret {
         var exitLink = trimmedExit
         var frontLink: String? = usesRelay ? trimmedFront : nil
@@ -235,6 +421,11 @@ final class NodeWizard: ObservableObject {
     }
 
     private var firstHop: NodeSpec? {
+        if isSwapRelayOnly {
+            guard !clearFrontRelay else { return nil }
+            if case .valid(let spec) = NodeInput.classify(trimmedFront) { return spec }
+            return nil
+        }
         let raw = usesRelay ? trimmedFront : trimmedExit
         if case .valid(let spec) = NodeInput.classify(raw) { return spec }
         return nil
@@ -272,13 +463,44 @@ final class NodeWizard: ObservableObject {
 
     func runCheck() {
         guard canRunCheck else { return }
-        let unresolvedHost: String? = if let host = firstHopDomain, !dialReady { host } else { nil }
+        let swapMode = isSwapRelayOnly
+        let clearingFront = swapMode && clearFrontRelay
+        let preservedExistingExit: String?
+        let preservedExitSpec: NodeSpec?
+        if swapMode {
+            guard case .replace(let rt) = kind,
+                  let existing = try? model.store.secrets.load(rt.config.id),
+                  case .success(let parsedExit) = NodeURI.parseStored(existing.exit) else {
+                steps = NodeCheckReport.states([.waiting, .waiting, .waiting], failedAt: .connectivity, label: "原出口配置不可读")
+                phase = .failed("无法读取当前出口配置，请改用「更换出口网络」。")
+                return
+            }
+            preservedExistingExit = existing.exit
+            preservedExitSpec = parsedExit
+            swapCheckedExitDigest = Self.sha256Hex(existing.exit)
+            pendingSwapResolvedExitDialIP = nil
+        } else {
+            preservedExistingExit = nil
+            preservedExitSpec = nil
+            swapCheckedExitDigest = nil
+            pendingSwapResolvedExitDialIP = nil
+        }
+
+        let unresolvedHost: String?
+        if clearingFront {
+            unresolvedHost = preservedExitSpec.flatMap(Dial.unpinnedDomain)
+        } else if let host = firstHopDomain, !dialReady {
+            unresolvedHost = host
+        } else {
+            unresolvedHost = nil
+        }
         if unresolvedHost != nil { resolveGen += 1 }
         phase = .checking
         steps = [.running, .waiting, .waiting]
         result = nil
         let runDir = model.store.paths.runDir
         let resolver = resolveDialIP
+        let probeExecutor = runProbe
         checkGeneration += 1
         let generation = checkGeneration
         checkTask = Task(priority: .userInitiated) { [weak self] in
@@ -291,20 +513,38 @@ final class NodeWizard: ObservableObject {
                 guard self.checkGeneration == generation, !Task.isCancelled else { return }
                 switch resolved {
                 case .success(let v):
-                    self.dial = .resolved(host: host, ip: v.ip, source: v.source)
+                    if clearingFront {
+                        self.pendingSwapResolvedExitDialIP = v.ip
+                    } else {
+                        self.dial = .resolved(host: host, ip: v.ip, source: v.source)
+                    }
                 case .failure(let error):
-                    self.dial = .failed(host: host, message: "\(error)")
+                    if !clearingFront {
+                        self.dial = .failed(host: host, message: "\(error)")
+                    }
                     self.steps = NodeCheckReport.states(self.steps, failedAt: .connectivity, label: "找不到服务器")
                     self.phase = .failed("找不到服务器 \(host)")
                     return
                 }
             }
-            let secret = self.secret
+            let secret: ProxySecret
+            if swapMode, let existingExit = preservedExistingExit {
+                if clearingFront {
+                    let finalExit = self.pendingSwapResolvedExitDialIP.map { NodeURI.withDialIP(existingExit, ip: $0) } ?? existingExit
+                    secret = ProxySecret(exit: finalExit, front: nil)
+                } else {
+                    let frontLink = self.dial.resolvedIP(for: self.firstHopDomain)
+                        .map { NodeURI.withDialIP(self.trimmedFront, ip: $0) } ?? self.trimmedFront
+                    secret = ProxySecret(exit: existingExit, front: frontLink)
+                }
+            } else {
+                secret = self.secret
+            }
             do {
-                let result = try await NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir, onStep: { [weak self] step, state in
+                let result = try await probeExecutor(secret, runDir) { [weak self] step, state in
                     guard let self, self.checkGeneration == generation else { return }
                     self.steps[step.rawValue] = state
-                })
+                }
                 guard self.checkGeneration == generation else { return }
                 self.result = result
                 self.phase = .passed
@@ -327,6 +567,8 @@ final class NodeWizard: ObservableObject {
     func returnToEdit() {
         cancelCheck()
         result = nil
+        swapCheckedExitDigest = nil
+        pendingSwapResolvedExitDialIP = nil
         phase = .edit
         refreshDial()
     }
@@ -339,6 +581,10 @@ final class NodeWizard: ObservableObject {
 
     func apply() {
         guard phase == .passed, dialReady, canApplyNodeBinding else { return }
+        if isSwapRelayOnly {
+            applySwapRelayOnly()
+            return
+        }
         let secret = self.secret
         guard let node = try? NodeURI.parse(secret.exit).get() else { return }
         switch kind {
@@ -349,6 +595,7 @@ final class NodeWizard: ObservableObject {
                 try rt.applyNewNode(secret: secret, node: node, probe: result) { [weak model] r in
                     Self.reportNodeRestart(r, replacing: replacing, model: model)
                 }
+                persistRelayPresetIfRequested()
                 model.sheet = nil
                 // A restart reports its outcome after the binding and guest startup settle.
                 if !restarts { model.showToast(replacing ? "已更换网络" : "已绑定网络") }
@@ -365,6 +612,69 @@ final class NodeWizard: ObservableObject {
         }
     }
 
+    private func applySwapRelayOnly() {
+        guard case .replace(let rt) = kind else { return }
+        let existingSecret: ProxySecret
+        do {
+            guard let loaded = try model.store.secrets.load(rt.config.id) else {
+                phase = .failed("保存失败：无法读取当前出口配置，请改用「更换出口网络」。")
+                return
+            }
+            existingSecret = loaded
+        } catch {
+            phase = .failed("保存失败：\(AccountErrorPresentation.message(error))")
+            return
+        }
+        if let expectedDigest = swapCheckedExitDigest, Self.sha256Hex(existingSecret.exit) != expectedDigest {
+            phase = .failed("原出口配置已变更，请重新检测后再保存。")
+            return
+        }
+        let finalSecret: ProxySecret
+        if clearFrontRelay {
+            let finalExit = pendingSwapResolvedExitDialIP
+                .map { NodeURI.withDialIP(existingSecret.exit, ip: $0) } ?? existingSecret.exit
+            finalSecret = ProxySecret(exit: finalExit, front: nil)
+        } else {
+            guard usesRelay else { return }
+            let finalFront = dial.resolvedIP(for: firstHopDomain)
+                .map { NodeURI.withDialIP(trimmedFront, ip: $0) } ?? trimmedFront
+            finalSecret = ProxySecret(exit: existingSecret.exit, front: finalFront)
+        }
+        guard let exitNode = try? NodeURI.parseStored(finalSecret.exit).get() else {
+            phase = .failed("保存失败：原出口配置格式无效，请改用「更换出口网络」。")
+            return
+        }
+        let restarts = rt.willRestartWhenApplyingNode
+        let cleared = clearFrontRelay
+        do {
+            try rt.applyNewNode(secret: finalSecret, node: exitNode, probe: result) { [weak model] r in
+                Self.reportNodeRestart(r, replacing: true, model: model)
+            }
+            persistRelayPresetIfRequested()
+            model.sheet = nil
+            if !restarts {
+                model.showToast(cleared ? "已移除前置中转" : "已更换前置中转")
+            }
+        } catch {
+            phase = .failed("保存失败：\(AccountErrorPresentation.message(error))")
+        }
+    }
+
+    private func persistRelayPresetIfRequested() {
+        guard saveRelayAsPreset, usesRelay, selectedRelayPresetID == nil, !clearFrontRelay else { return }
+        let typed = newRelayPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presetName = typed.isEmpty ? suggestedRelayPresetName : typed
+        do {
+            _ = try model.saveRelayPreset(name: presetName, uri: trimmedFront)
+        } catch {
+            NSLog("cchouse: failed to save relay preset after node apply")
+        }
+    }
+
+    private static func sha256Hex(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     static let buildingCreateStage = "正在创建环境…"
     static let buildingStartStage = "正在启动环境…"
 
@@ -373,7 +683,12 @@ final class NodeWizard: ObservableObject {
         if createsWithoutNode {
             return nameError == nil && accountID != nil && model.canCreateAccount
         }
-        return nameError == nil && exitClassification.blockingMessage == nil
+        if isSwapRelayOnly {
+            return relayPresetNameError == nil
+                && (clearFrontRelay ? hadExistingFront : (frontClassification.blockingMessage == nil && firstHop != nil))
+        }
+        return nameError == nil && relayPresetNameError == nil
+            && exitClassification.blockingMessage == nil
             && (!usesRelay || frontClassification.blockingMessage == nil)
             && firstHop != nil && (isReplace || model.canCreateAccount)
     }
@@ -409,6 +724,9 @@ final class NodeWizard: ObservableObject {
             switch result {
             case .failure(let error): phase = .failed(AccountErrorPresentation.message(error))
             case .success(let config):
+                if network == .fixedNode {
+                    self.persistRelayPresetIfRequested()
+                }
                 let rt = model.added(config)
                 model.tab = .overview
                 phase = .building(0.72, Self.buildingStartStage)
@@ -510,38 +828,79 @@ struct NodeSheetPage {
     }
 
     @ViewBuilder private var nodeFields: some View {
-            // The only two warnings the form keeps: binding locks the account to the proxy (and restarts it),
-            // and a different region can trip risk control on a logged-in account.
-            if let warning = wizard.spec.warning {
-                NoteBox(tone: .amber, text: warning)
-            }
-            CCFormField("网络地址") {
-                CCTextField(text: $wizard.exit, placeholder: "粘贴网络链接，或 IP:端口:用户名:密码", style: .mono,
-                            dot: dotColor(for: wizard.exitClassification))
-            } trailing: {
-                if let title = wizard.spec.getNodeLinkTitle {
-                    Button {
-                        NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(title)
-                            Image(systemName: "arrow.up.right")
-                                .font(.cc(.inline, weight: .semibold))
-                        }
-                    }
-                    .buttonStyle(.ccLink)
-                    .help("在浏览器中打开 cchouse.app/cloud")
-                    .accessibilityLabel(title)
-                } else {
-                    // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.
-                    Color.clear.frame(width: 0, height: 22)
-                }
-            }
-            if case .convert(let conversion) = wizard.exitClassification {
-                ProxyConversionBox(conversion: conversion) { wizard.exit = $0 }
-            }
+        if wizard.spec.showReplacePathPicker == true {
+            ReplacePathTabs(selection: $wizard.replacePath)
+        }
+        if wizard.isSwapRelayOnly {
+            swapRelayFields
+        } else {
+            fullNodeFields
+        }
+        if let inline = inlineValidationNotice {
+            Text(inline.text)
+                .font(.cc(.footnote))
+                .foregroundStyle(inline.tone == .warning ? Palette.amber : Palette.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private var swapRelayFields: some View {
+        PreservedExitCard(summary: wizard.preservedExitSummary, hadExistingFront: wizard.hadExistingFront)
+        if !wizard.clearFrontRelay {
+            relayInputControls(fieldLabel: "中转网络", collapseOnClear: false)
             DialIPBox(dial: wizard.dial, retry: { wizard.retryDial() })
-            HStack {
+        } else {
+            Text("将移除当前前置中转，直接连接原出口（出口 IP 保持不变）。")
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if wizard.hadExistingFront {
+            Toggle("移除前置中转，改为直连出口", isOn: $wizard.clearFrontRelay)
+                .toggleStyle(.checkbox)
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.ink2)
+        }
+        Text(wizard.clearFrontRelay ? "本机 → 出口（直连）" : "本机 → 中转 → 出口（最终 IP）")
+            .font(.cc(.footnote))
+            .foregroundStyle(Palette.ink2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var fullNodeFields: some View {
+        // The only two warnings the form keeps: binding locks the environment to the network (and restarts it),
+        // and a different region can trip risk control on a logged-in Claude account.
+        if let warning = wizard.spec.warning {
+            NoteBox(tone: .amber, text: warning)
+        }
+        CCFormField("网络地址") {
+            CCTextField(text: $wizard.exit, placeholder: "粘贴网络链接，或 IP:端口:用户名:密码", style: .mono,
+                        dot: dotColor(for: wizard.exitClassification))
+        } trailing: {
+            if let title = wizard.spec.getNodeLinkTitle {
+                Button {
+                    NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(title)
+                        Image(systemName: "arrow.up.right")
+                            .font(.cc(.inline, weight: .semibold))
+                    }
+                }
+                .buttonStyle(.ccLink)
+                .help("在浏览器中打开 cchouse.app/cloud")
+                .accessibilityLabel(title)
+            } else {
+                // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.
+                Color.clear.frame(width: 0, height: 22)
+            }
+        }
+        if case .convert(let conversion) = wizard.exitClassification {
+            ProxyConversionBox(conversion: conversion) { wizard.exit = $0 }
+        }
+        DialIPBox(dial: wizard.dial, retry: { wizard.retryDial() })
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) {
                         wizard.relayExpanded.toggle()
@@ -551,55 +910,110 @@ struct NodeSheetPage {
                         Image(systemName: wizard.isRelayVisible ? "chevron.down" : "chevron.right")
                             .font(.cc(.inline, weight: .semibold))
                         Text(wizard.frontNeedsAttention
-                             ? "高级：通过中转连接（需修正）"
-                             : (wizard.usesRelay && !wizard.isRelayVisible ? "高级：通过中转连接（已启用）" : "高级：通过中转连接"))
+                             ? "通过前置中转连接（需修正）"
+                             : (wizard.usesRelay && !wizard.isRelayVisible ? "通过前置中转连接（已启用）" : "通过前置中转连接（可选）"))
                     }
                 }
                 .buttonStyle(.ccLink)
                 .padding(.leading, -5)
                 .disabled(wizard.frontNeedsAttention)
                 .help(wizard.frontNeedsAttention ? "请先修正或清空中转网络" : "")
-                Spacer()
-            }
-            if wizard.isRelayVisible {
-                CCFormField("中转网络") {
-                    CCTextField(text: $wizard.front,
-                                placeholder: "粘贴中转链接（如 vless://、trojan://）",
-                                style: .mono,
-                                dot: wizard.usesRelay ? dotColor(for: wizard.frontClassification) : nil)
-                } trailing: {
-                    if !wizard.front.isEmpty {
-                        Button("清空") {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                wizard.front = ""
-                                wizard.relayExpanded = false
+                Spacer(minLength: 4)
+                if !wizard.isRelayVisible, !model.relayPresetSummaries.isEmpty {
+                    CCActionMenu("选用预设", accessibilityLabel: "选用常用前置中转预设") {
+                        ForEach(model.relayPresetSummaries) { preset in
+                            Button(preset.pickerLabel) {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    wizard.selectRelayPreset(preset.id)
+                                }
                             }
                         }
-                        .buttonStyle(.ccLink)
-                    } else {
-                        Color.clear.frame(width: 0, height: 22)
                     }
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
-                if case .convert(let conversion) = wizard.frontClassification {
-                    ProxyConversionBox(conversion: conversion) { wizard.front = $0 }
-                }
+            }
+            if wizard.isRelayVisible {
+                relayInputControls(fieldLabel: "中转网络", collapseOnClear: true)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 Text("本机 → 中转 → 出口（最终 IP）")
                     .font(.cc(.footnote))
                     .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let note = wizard.spec.duplicateNote { NoteBox(tone: .amber, text: note) }
-            if let inline = inlineValidationNotice {
-                Text(inline.text)
-                    .font(.cc(.footnote))
-                    .foregroundStyle(inline.tone == .warning ? Palette.amber : Palette.red)
-                    .fixedSize(horizontal: false, vertical: true)
+        }
+        if let note = wizard.spec.duplicateNote { NoteBox(tone: .amber, text: note) }
+    }
+
+    @ViewBuilder
+    private func relayInputControls(fieldLabel: String, collapseOnClear: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !model.relayPresetSummaries.isEmpty {
+                HStack(spacing: 8) {
+                    Text("常用前置中转")
+                        .font(.cc(.footnote, weight: .medium))
+                        .foregroundStyle(Palette.ink2)
+                    Spacer(minLength: 4)
+                    Picker("常用前置中转", selection: Binding(
+                        get: { wizard.selectedRelayPresetID },
+                        set: { wizard.selectRelayPreset($0) }
+                    )) {
+                        Text("自定义输入").tag(UUID?.none)
+                        ForEach(model.relayPresetSummaries) { preset in
+                            Text(preset.pickerLabel).tag(UUID?.some(preset.id))
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
             }
+            CCFormField(fieldLabel) {
+                CCTextField(text: $wizard.front,
+                            placeholder: "粘贴中转链接（如 vless://、trojan://）",
+                            style: .mono,
+                            dot: wizard.usesRelay ? dotColor(for: wizard.frontClassification) : nil)
+            } trailing: {
+                if !wizard.front.isEmpty {
+                    Button("清空") {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            wizard.front = ""
+                            if collapseOnClear {
+                                wizard.relayExpanded = false
+                            }
+                        }
+                    }
+                    .buttonStyle(.ccLink)
+                } else {
+                    Color.clear.frame(width: 0, height: 22)
+                }
+            }
+            if case .convert(let conversion) = wizard.frontClassification {
+                ProxyConversionBox(conversion: conversion) { wizard.front = $0 }
+            }
+            if wizard.usesRelay, wizard.selectedRelayPresetID == nil {
+                Toggle("保存为常用前置中转", isOn: $wizard.saveRelayAsPreset)
+                    .toggleStyle(.checkbox)
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.ink2)
+                if wizard.saveRelayAsPreset {
+                    CCTextField(text: $wizard.newRelayPresetName,
+                                placeholder: "预设名称（选填，默认：\(wizard.suggestedRelayPresetName)）",
+                                error: wizard.relayPresetNameError,
+                                accessibilityLabel: "前置中转预设名称")
+                }
+            }
+        }
     }
 
     private var inlineValidationNotice: (text: String, tone: NodeInput.Tone)? {
-        guard !isDialFailure, wizard.nameError == nil else { return nil }
+        guard !isDialFailure, wizard.nameError == nil, wizard.relayPresetNameError == nil else { return nil }
+        if wizard.isSwapRelayOnly {
+            guard !wizard.clearFrontRelay else { return nil }
+            switch wizard.frontClassification {
+            case .empty, .valid, .convert: return nil
+            case .unsupported(let msg): return ("中转网络：\(msg)", .warning)
+            case .invalid(let msg): return ("中转网络：\(msg)", .error)
+            }
+        }
         switch wizard.exitClassification {
         case .empty:
             guard wizard.usesRelay else { return nil }
@@ -636,6 +1050,9 @@ struct NodeSheetPage {
                 StepRow(title: row.step.title, state: row.state)
             }
             if case .failed(let msg) = wizard.phase { ErrorNote(text: msg) }
+            if case .passed = wizard.phase, let verification = wizard.spec.exitIPVerification {
+                ExitIPVerificationBox(verification: verification)
+            }
             if case .passed = wizard.phase, let exitRisks = wizard.spec.exitRisks {
                 ForEach(exitRisks) { advisory in
                     ExitRiskAdvisoryBox(advisory: advisory)
@@ -717,6 +1134,87 @@ struct NodeSheetPage {
     }
 }
 
+private struct ReplacePathTabs: View {
+    @Binding var selection: NodeReplacePath
+
+    var body: some View {
+        CCSegmented(selection: $selection,
+                    options: NodeReplacePath.allCases.map { .init(value: $0, title: $0.title) },
+                    size: .regular30)
+            .accessibilityLabel("更换方式")
+    }
+}
+
+private struct PreservedExitCard: View {
+    let summary: String
+    let hadExistingFront: Bool
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "lock.fill")
+                .font(.cc(.control, weight: .medium))
+                .foregroundStyle(Palette.ink2)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(summary)
+                    .font(.cc(.footnote, weight: .medium))
+                    .foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(hadExistingFront ? "当前已启用前置中转，更换后继续经原出口访问。" : "当前为直连出口，添加前置中转不改变原出口地址。")
+                    .font(.cc(.caption))
+                    .foregroundStyle(Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.controlSurface))
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+    }
+}
+
+private struct ExitIPVerificationBox: View {
+    let verification: NodeSheetSpec.ExitIPVerification
+
+    var body: some View {
+        switch verification.tone {
+        case .unchanged:
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.cc(.control, weight: .semibold))
+                    .foregroundStyle(Palette.green)
+                    .padding(.top, 2)
+                Text(verification.message)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.cc(.footnote))
+            .lineSpacing(2)
+            .foregroundStyle(Palette.greenText)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.green.opacity(0.10)))
+            .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous), Palette.green.opacity(0.28))
+        case .drifted:
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.cc(.control, weight: .semibold))
+                    .padding(.top, 2)
+                Text(verification.message)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.cc(.footnote))
+            .lineSpacing(2)
+            .foregroundStyle(Palette.dangerText)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.dangerBg))
+            .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous), Palette.dangerBorder)
+        }
+    }
+}
+
 private struct ExitRiskAdvisoryBox: View {
     let advisory: ExitRiskAdvisory
 
@@ -769,7 +1267,7 @@ private struct ProxyConversionBox: View {
     }
 }
 
-/// `.mode-tabs`: 固定节点 / 本机网络 / 离线 (order and titles from NodeSheetSpec).
+/// `.mode-tabs`: 独立网络 / 本机网络 / 离线 (order and titles from NodeSheetSpec).
 private struct ModeTabs: View {
     @Binding var selection: NetworkMode
 

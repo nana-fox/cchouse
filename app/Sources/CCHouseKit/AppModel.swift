@@ -219,6 +219,8 @@ final class AppModel: ObservableObject {
     let store: AccountStore
     let flaggedExits: FlaggedExitStore
     @Published private(set) var flaggedExitRecords: [String: FlaggedExitRecord] = [:]
+    let relayPresets: RelayPresetStore
+    @Published private(set) var relayPresetSummaries: [RelayPresetSummary] = []
     lazy var plugins = PluginManager(model: self)
     /// The 扩展 sheet's index, installs and removals; outlives the sheet so work continues in the background.
     lazy var extensionsCatalog = ExtensionsCatalog(model: self)
@@ -278,6 +280,8 @@ final class AppModel: ObservableObject {
         global = store.loadState()
         flaggedExits = FlaggedExitStore(paths: paths)
         flaggedExitRecords = Dictionary(uniqueKeysWithValues: flaggedExits.allRecords().map { ($0.ip, $0) })
+        relayPresets = RelayPresetStore(paths: paths, kind: store.secrets.kind)
+        relayPresetSummaries = relayPresets.listSummaries()
         maintenance = MaintenanceCenter(paths: paths)
         self.updater = updater ?? DisabledAppUpdater()
         claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
@@ -828,6 +832,40 @@ final class AppModel: ObservableObject {
         } catch {
             dialog = .error("清除出口风险标记失败：\(AccountErrorPresentation.message(error))")
         }
+    }
+
+    @discardableResult
+    func saveRelayPreset(name: String, uri: String, at date: Date = Date()) throws -> RelayPresetSummary {
+        if relayPresets.kind == .file {
+            try store.ensureLayout()
+        }
+        let summary = try relayPresets.save(name: name, uri: uri, at: date)
+        relayPresetSummaries = relayPresets.listSummaries()
+        return summary
+    }
+
+    @discardableResult
+    func renameRelayPreset(_ id: UUID, to name: String) throws -> RelayPresetSummary {
+        if relayPresets.kind == .file {
+            try store.ensureLayout()
+        }
+        let summary = try relayPresets.rename(id: id, to: name)
+        relayPresetSummaries = relayPresets.listSummaries()
+        return summary
+    }
+
+    @discardableResult
+    func deleteRelayPreset(_ id: UUID) throws -> Bool {
+        if relayPresets.kind == .file {
+            try store.ensureLayout()
+        }
+        let removed = try relayPresets.delete(id: id)
+        relayPresetSummaries = relayPresets.listSummaries()
+        return removed
+    }
+
+    func relayPresetURI(for id: UUID) throws -> String? {
+        try relayPresets.uri(for: id)
     }
 
     private func wire(_ rt: AccountRuntime) {
