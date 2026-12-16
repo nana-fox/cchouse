@@ -9,4 +9,4 @@
 
 沿用工作区 Toast。终端登录指引条仍按 [冻结默认项](../README.md#4-冻结默认项)处理。
 
-离屏快照由 `TerminalSessionTests` 调用登录与取消入口后生成。[已有前台任务](../shots/terminal-login-active.png) · [取消授权](../shots/terminal-login-cancelled.png)
+`TerminalSessionTests` 调用登录与取消入口后，在临时目录离屏渲染「已有前台任务」与「取消授权」两屏，校验渲染成功且非空白。

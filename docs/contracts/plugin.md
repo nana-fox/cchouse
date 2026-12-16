@@ -928,7 +928,7 @@ cch plugin rm <扩展>                              全局卸载
 | INV-LIFECYCLE | 删号提交前后崩溃回放、`plugin_instance` 缺失与旧版日志兼容、实例 UUID 不匹配不删、同名重建；`plugins.json` 损坏时保留原件与令牌；卸载冻结、晚到启用被拒、中断续做；卸载遇无法读取的设置进入 `pending_accounts`、修复后续做；运行中账号从未启用过目标扩展时经 `stop_ids` 得到 `absent` 完成卸载，不卡在 `removing`；对账快照读取后卸载标记生效则不再下发该项；`on`/`off` 在 `.starting`/`.stopping`/`.stopped`/`.running` 各自的返回与超时；加锁顺序无死锁；孤儿清扫各分支 | `AccountCrashTests` 扩展 `SIGKILL` 断点 | 停机/重启保留端口与令牌；重置后重新对账 | 卸载与删号端到端 | PR-3 |
 | INV-OSS | — | `scripts/privacy-audit.sh` 零发现 | — | — | 每个 PR |
 
-CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch p -- …` 回退）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵与 L3 快照，矩阵须覆盖 §8.3 全部 20 行与「扩展库无法读取」概览级投影。
+CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch p -- …` 回退）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵并补齐离屏渲染校验，不提交渲染 PNG。§8.3 全部 20 行与「扩展库无法读取」概览级投影由 L2 文本矩阵（`UXMatrixTests`）逐行覆盖；离屏渲染（`UXSnapshotTests`）覆盖其中的代表性状态与失败态，清单见 [UX 规格 §11.4](../ux/README.md#114-l2--l3-覆盖)。
 
 ## 11. PR 拆分与交接
 
@@ -941,7 +941,7 @@ CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch 
 | PR-2 | `feat/plugin-artifact-store` | T3 | 宿主制品库、验签、解包、树摘要、`VMFactory` `cchplugins` |
 | PR-3 | `feat/plugin-loopback-proxy` | T3 | `CCHCore` 协议、`GuestProtocol`、`AccountRuntime`、`NetGate`、代理、`secrets/plugins/`、事务、`ControlServer` |
 | PR-4 | `feat/cli-plugin-commands` | T2 | `cli/` |
-| PR-5 | `feat/ui-plugins` | T2 | UI、UX 矩阵与快照 |
+| PR-5 | `feat/ui-plugins` | T2 | UI、UX 矩阵与离屏渲染校验 |
 | PR-6 | `docs/plugins-guides` | T1 | 用户与开发者指南（仅 `hello-http`）、中英文 README |
 
 **PR-1 与 PR-2 的交接格式**：二者以本文 §4.4 的树摘要算法、§4.5 的共享根布局（`plugins/sha256/<sha256>/`）、§4.6 的挂载选项与本地存储规则、§5.1 的 `plugin_sync` 字段与停止账本为唯一接口。§4.4 的共同测试向量（期望 `tree_sha256 = b7001510…c3fd3b`）须同时出现在 PR-1 的 Rust 测试与 PR-2 的 Swift 测试中，先合入者以夹具文件提交，后合入者引用同一份。

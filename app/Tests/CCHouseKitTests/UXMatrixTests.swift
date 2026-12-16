@@ -391,7 +391,7 @@ final class UXMatrixTests: XCTestCase {
         let header = """
             # 环境启动状态
 
-            由 UXMatrixTests 生成。示例为离线环境，固定节点断开时横幅为「\(DisconnectBanner.title)」。横幅优先级由 UXSnapshotTests 校验。
+            由 UXMatrixTests 生成。示例为离线环境，固定节点断开时横幅为「\(DisconnectBanner.title)」。横幅优先级与离屏渲染由 UXSnapshotTests 校验。
 
             | 启动状态 | 侧栏 | 工具栏 | 状态点 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
             | --- | --- | --- | --- | --- | --- | --- |

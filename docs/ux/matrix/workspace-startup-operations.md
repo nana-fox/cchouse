@@ -1,6 +1,6 @@
 # 重启与重置的启动未确认
 
-本页和两张快照由真机探针手工记录，实测代码提交为 `75c5327`。
+本页由真机探针手工记录，实测代码提交为 `75c5327`。
 
 两条场景都经过实际 AppModel 入口和离线 VZ。探针在截止前暂存真实 guestd 应答，30 秒截止后采集现有工作区和通知的绑定状态。
 
@@ -11,4 +11,4 @@
 
 两条路径的 `cch start` 超时均以 `start_failed` 退出 1。迟到应答后发起的新请求退出 0。重置持许可期间的 CLI 仍由原有忙碌状态拒绝。
 
-离屏快照使用实际工作区视图，由上述两条入口达到截止后采集。两张图保留 `75c5327` 时的界面作为行为证据：横幅当时还没有「关机」按钮，网络卡片按钮仍为「配置」，离线 Claude 卡片仍写「未联网」。现行界面以[启动未确认快照](../shots/workspace-startup-unconfirmed.png)为准。[重启快照](../shots/startup-operations/restart-timeout.png) · [重置快照](../shots/startup-operations/reset-timeout.png)
+现行界面的启动未确认状态由 [启动状态矩阵](workspace-startup.md) 记录，并由 `UXSnapshotTests.testRenderWorkspaceStartupUnconfirmed` 离屏渲染校验。

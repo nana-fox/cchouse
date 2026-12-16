@@ -353,7 +353,7 @@ Dir.mktmpdir do |repo|
       {
         "docs/中文\n名称.md" => 'docs', 'docs/screenshots/product.png' => 'docs',
         'docs/releases/README.md' => 'scripts', 'README.en.md' => 'scripts',
-        'docs/ux/README.md' => 'full', 'docs/ux/matrix.md' => 'full', 'docs/ux/shots/overview.png' => 'full',
+        'docs/ux/README.md' => 'full', 'docs/ux/matrix.md' => 'full', 'docs/ux/matrix/overview.png' => 'full',
         'docs/contracts/desktop-app.md' => 'full', 'docs/contracts/desktop-wire.tsv' => 'full',
         'docs/contracts/README.md' => 'full', 'docs/contracts/nested/spec.md' => 'full',
         'guest-image/README.md' => 'full', 'guest-image/build.sh' => 'full',

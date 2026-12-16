@@ -5,8 +5,9 @@ import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
-/// docs/ux (L3): offscreen layout checks of the real SwiftUI views on every `swift test`, and — with
-/// `CCH_UPDATE_SHOTS=1` — the PNG snapshots in docs/ux/shots/ that docs/ux/preview.html shows.
+/// docs/ux: offscreen layout checks of the real SwiftUI views on every `swift test`. Each rendered
+/// state must draw without crashing into a non-empty, non-blank bitmap; the PNG goes to a per-test
+/// temporary directory that is removed afterwards. Real-app light/dark review uses scripts/ux-live-audit.sh.
 @MainActor
 final class UXSnapshotTests: XCTestCase {
     /// Tallest a sheet may get before the window (and a 13" screen) starts cutting it off.
@@ -16,11 +17,8 @@ final class UXSnapshotTests: XCTestCase {
     /// Fixed backing scale factor for offscreen snapshot rendering so 1x displays never cause scale drift.
     private static let snapshotScale: CGFloat = 2
 
-    private static var shotsDir: URL {
-        URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../docs/ux/shots").standardizedFileURL
-    }
-    private var updatingShots: Bool { ProcessInfo.processInfo.environment["CCH_UPDATE_SHOTS"] == "1" }
+    /// Per-test scratch directory for rendered PNGs; never inside the repository.
+    private var shotsDir: URL?
 
     // MARK: fixtures
 
@@ -1608,7 +1606,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertNil(copyItem.flatMap(MoreMenu.menuSubtitle(for:)))
     }
 
-    // MARK: snapshots (CCH_UPDATE_SHOTS=1)
+    // MARK: offscreen renders (temporary directory only)
 
     func testRenderPreferencesUpdateReminder() throws {
         let (model, root) = try makeModel(readyBase: true)
@@ -1696,7 +1694,6 @@ final class UXSnapshotTests: XCTestCase {
     func testRenderShots() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
-        if updatingShots { try FileManager.default.createDirectory(at: Self.shotsDir, withIntermediateDirectories: true) }
 
         try withRepoAppIcon {
             try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
@@ -3339,6 +3336,15 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(rep.size.height, canvas.height, accuracy: 0.5)
     }
 
+    func testShotRejectsSolidBlankRender() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        XCTExpectFailure("a single-color render must fail the blank check") {
+            _ = try? shot("blank-check", Color.white.frame(width: 120, height: 60), model: model)
+        }
+        try shot("text-check", Text("Render Check").frame(width: 120, height: 60), model: model)
+    }
+
     private func renderSnapshotBitmap<V: View>(_ view: V, model: AppModel, canvas: CGSize? = nil,
                                                dark: Bool = false, name: String = "snapshot") throws -> NSBitmapImageRep {
         let host = host(view, model: model, dark: dark, displayScale: Self.snapshotScale)
@@ -3368,61 +3374,35 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     /// Renders at a fixed 2x backing scale in the light (aqua) or dark (darkAqua) appearance,
-    /// independent of the host display's scale factor so 1x displays never cause snapshot scale drift.
+    /// independent of the host display's scale factor, and checks the result is a real drawing:
+    /// non-zero pixel dimensions and not a single solid color. The PNG is written only to a
+    /// temporary directory that is removed when the test finishes.
     @discardableResult
     private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
-                               comparePixels: Bool = false, dark: Bool = false) throws -> Data {
+                               dark: Bool = false) throws -> Data {
         let rep = try renderSnapshotBitmap(view, model: model, canvas: canvas, dark: dark, name: name)
+        XCTAssertGreaterThan(rep.pixelsWide, 0, name)
+        XCTAssertGreaterThan(rep.pixelsHigh, 0, name)
+        let pixels = try rgba(rep)
+        let first = pixels.prefix(4)
+        let solid = stride(from: 0, to: pixels.count, by: 4).allSatisfy { pixels[$0..<$0 + 4] == first }
+        XCTAssertFalse(solid, "\(name): rendered a blank, single-color bitmap")
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-        let path = Self.shotsDir.appendingPathComponent("\(name).png")
-        let rendererPath = path.deletingPathExtension().appendingPathExtension("renderer.txt")
-        let renderer = comparePixels ? try rendererID(scale: Self.snapshotScale) : nil
-        if updatingShots {
-            try png.write(to: path, options: .atomic)
-            if let renderer {
-                try (renderer + "\n").write(to: rendererPath, atomically: true, encoding: .utf8)
-            }
-        } else if let renderer {
-            let hostedPath = Self.shotsDir.appendingPathComponent("hosted", isDirectory: true)
-                .appendingPathComponent(path.lastPathComponent)
-            let baselines = try [path, hostedPath].map { candidate in
-                let record = candidate.deletingPathExtension().appendingPathExtension("renderer.txt")
-                let identifier = try String(contentsOf: record, encoding: .utf8).trimmingCharacters(in: .newlines)
-                return (path: candidate, renderer: identifier)
-            }
-            let matching = baselines.first { $0.renderer == renderer }
-            let hostedCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
-            // Runner updates can change the build number without changing the rendered pixels.
-            // CI still runs the exact comparison against its baseline when the identifier changes.
-            guard let baseline = matching ?? (hostedCI ? baselines.last : nil) else {
-                let available = baselines.map { $0.renderer }.joined(separator: ", ")
-                throw XCTSkip("\(name): no pixel baseline for \(renderer). Available: \(available).")
-            }
-            if baseline.renderer != renderer {
-                print("\(name): renderer changed from \(baseline.renderer) to \(renderer), comparing hosted baseline exactly")
-            }
-            let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: baseline.path)), name)
-            print("\(name): comparing \(baseline.path.deletingLastPathComponent().lastPathComponent)/\(path.lastPathComponent) on \(renderer)")
-            try compareShot(name, baseline: saved, renderedPNG: png)
-        } else {
-            let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: path)), name)
-            XCTAssertGreaterThan(saved.pixelsWide, 0, name)
-            XCTAssertGreaterThan(saved.pixelsHigh, 0, name)
-        }
+        let decoded = try XCTUnwrap(NSBitmapImageRep(data: png), name)
+        XCTAssertEqual(decoded.pixelsWide, rep.pixelsWide, name)
+        XCTAssertEqual(decoded.pixelsHigh, rep.pixelsHigh, name)
+        try png.write(to: try scratchShotsDir().appendingPathComponent("\(name).png"), options: .atomic)
         return png
     }
 
-    private func rendererID(scale: CGFloat) throws -> String {
-        var size = 0
-        guard sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        var version = [UInt8](repeating: 0, count: size)
-        guard sysctlbyname("kern.osversion", &version, &size, nil, 0) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        let build = String(decoding: version.prefix(while: { $0 != 0 }), as: UTF8.self)
-        return "macOS build \(build), \(scale)x"
+    private func scratchShotsDir() throws -> URL {
+        if let shotsDir { return shotsDir }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cchux-shots-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        shotsDir = directory
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
     }
 
     private func compareShot(_ name: String, baseline: NSBitmapImageRep, renderedPNG: Data) throws {

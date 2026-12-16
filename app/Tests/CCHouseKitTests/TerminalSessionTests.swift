@@ -510,7 +510,7 @@ final class TerminalSessionTests: XCTestCase {
         try verifyLoginShot(name, host: host, terminal: runtime.terminal)
     }
 
-    /// Writes (CCH_UPDATE_SHOTS=1) or checks the L3 shot of a host already on screen.
+    /// Renders a host already on screen offscreen and checks it draws a real, non-blank frame.
     private func verifyLoginShot(_ name: String, host: NSView, terminal: TerminalSession) throws {
         let bounds = host.bounds
         host.layoutSubtreeIfNeeded()
@@ -532,14 +532,24 @@ final class TerminalSessionTests: XCTestCase {
         captured.draw(in: NSRect(origin: .zero, size: canvas.size), from: .zero, operation: .sourceOver,
                       fraction: 1, respectFlipped: false, hints: nil)
         NSGraphicsContext.restoreGraphicsState()
-        let path = Self.uxDir.appendingPathComponent("shots/\(name).png")
-        if ProcessInfo.processInfo.environment["CCH_UPDATE_SHOTS"] == "1" {
-            let png = try XCTUnwrap(canvas.representation(using: .png, properties: [:]))
-            try png.write(to: path, options: .atomic)
-        } else {
-            let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: path)))
-            XCTAssertGreaterThanOrEqual(saved.pixelsWide, Int(bounds.width))
+        XCTAssertGreaterThanOrEqual(canvas.pixelsWide, Int(bounds.width), name)
+        XCTAssertGreaterThanOrEqual(canvas.pixelsHigh, Int(bounds.height), name)
+        let bytes = try XCTUnwrap(canvas.bitmapData)
+        let pixels = UnsafeBufferPointer(start: bytes, count: canvas.bytesPerRow * canvas.pixelsHigh)
+        let first = Array(pixels.prefix(4))
+        let solid = (0..<canvas.pixelsHigh).allSatisfy { y in
+            stride(from: y * canvas.bytesPerRow, to: y * canvas.bytesPerRow + canvas.pixelsWide * 4, by: 4)
+                .allSatisfy { pixels[$0..<$0 + 4].elementsEqual(first) }
         }
+        XCTAssertFalse(solid, "\(name): rendered a blank, single-color bitmap")
+        // The PNG only proves encoding; it lives in a temporary directory removed after the test.
+        let png = try XCTUnwrap(canvas.representation(using: .png, properties: [:]))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cchux-login-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try png.write(to: directory.appendingPathComponent("\(name).png"), options: .atomic)
+        XCTAssertEqual(try XCTUnwrap(NSBitmapImageRep(data: png)).pixelsWide, canvas.pixelsWide, name)
     }
 
     /// #233: a running account whose first login fell back to an idle shell. 概览「登录」 must not type

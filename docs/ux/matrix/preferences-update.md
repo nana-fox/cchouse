@@ -11,4 +11,4 @@
 | 开发版 | 当前版本 0.1.30-dev · 开发版不检查更新 | 检查更新（禁用） | 均禁用 |
 | 只读卷 / App Translocation | 当前版本 0.1.30 · 请将 cchouse 移到「应用程序」后再更新 | 检查更新（禁用） | 均禁用 |
 
-`AppUpdateTests` 与 `V014MaintenanceTests` 验证 5 重禁启门禁、三态重启门禁、温和提醒策略、Sheet 收起与 `Info.plist` 断言，`V014UITests` 验证副标题和按钮/开关接线，`UXSnapshotTests.testRenderPreferencesUpdateReminder` 生成温和提醒快照（[浅色](../shots/preferences-update-reminder.png)、[深色](../shots/preferences-update-reminder-dark.png)）。
+`AppUpdateTests` 与 `V014MaintenanceTests` 验证 5 重禁启门禁、三态重启门禁、温和提醒策略、Sheet 收起与 `Info.plist` 断言，`V014UITests` 验证副标题和按钮/开关接线，`UXSnapshotTests.testRenderPreferencesUpdateReminder` 离屏渲染浅色与深色温和提醒，校验渲染成功且非空白。

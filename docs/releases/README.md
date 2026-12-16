@@ -4,7 +4,7 @@
 
 日常本机自测跑 `scripts/dev-run.sh`。它把 debug 增量编译成 `app/build/cchouse-dev.app`，bundle id 为 `com.cchouse.app.dev`，Dock 和菜单栏标 `DEV`，然后直接拉起。只改 Swift 时增量编译加拉起约 10 秒。Rust 产物放在独立的 `rust/target/dev`。数据目录默认 `~/Library/Application Support/cchouse-dev`，脚本拒绝指向正式目录。首次运行时，若正式目录的 `base/` 与内置 `disk_id` 一致，就用 APFS 克隆它和 `claude-bin/`，不读账号、密钥和 `state.json`。签名优先用 `CCH_DEV_CODESIGN_IDENTITY`，其次钥匙串中的 `cchouse Local Dev` 或 Apple Development 证书，以免每次重建都重新触发隐私授权。都没有时回退 ad hoc 并给出提示。网络或性能改动可加 `--release`，即 Swift release 增量编译。`--no-launch` 只编译不拉起。Dev 包只留在本机，不打 DMG，不公证，也不上传 GitHub。
 
-日常改动按风险分级合入 `main`：T1 轻量（纯文档/文案、CI 或测试脚本微调）自查且 CI 绿即可合并关单；T2 常规（普通 UI 交互/弹窗、一般功能与 Bug、普通 CLI）需 Issue、先红后绿测试、一次独立审查与 CI 绿（改界面布局按 `docs/ux/README.md` 更新快照），合并即关单，不再强制第二人合并后验收；T3 核心底线（网络隔离 `rust/`、凭据存储、数据布局守卫、VM 状态机、签名/公证/核心发布门禁脚本）须完整测试、跨模型合前复审、CI 绿，并在合并后由另一位独立验收（注明真机/真组件/替身证据）。
+日常改动按风险分级合入 `main`：T1 轻量（纯文档/文案、CI 或测试脚本微调）自查且 CI 绿即可合并关单；T2 常规（普通 UI 交互/弹窗、一般功能与 Bug、普通 CLI）需 Issue、先红后绿测试、一次独立审查与 CI 绿（改界面布局或交互按 `docs/ux/README.md` 更新 L2 文本矩阵、通过离屏渲染校验，并在 PR 附 `scripts/ux-live-audit.sh` 浅色与深色截图），合并即关单，不再强制第二人合并后验收；T3 核心底线（网络隔离 `rust/`、凭据存储、数据布局守卫、VM 状态机、签名/公证/核心发布门禁脚本）须完整测试、跨模型合前复审、CI 绿，并在合并后由另一位独立验收（注明真机/真组件/替身证据）。
 
 正式发版由总控按 GitHub Milestone 攒批统一收口：允许在合入前由总控统一提一个薄封板 PR（仅改 `app/Resources/Info.plist` 版本号，配合 CI `version-bump` 快速通道），待 `main` 的 `push` CI 全绿后，在独立的 `release/vX.Y.Z` worktree 里后台跑下文的 `scripts/release.sh`，不占用日常开发的工作区。门禁与验收一项不减。
 
