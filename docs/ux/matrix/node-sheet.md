@@ -36,6 +36,7 @@
 | replace-swap-relay | fixed_node | fixed_node | failed | 0 | 0 | 更换网络 | 0 | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | replace-swap-relay | fixed_node | fixed_node | passed | 0 | 0 | 更换网络 | 0 | — | — | — | — | — | — | 出口 IP 未变化（203.0.113.42），切换中转不会改变出口地区。 | — | — | 更换 | 返回 | — | — |
 | replace-swap-relay | fixed_node | fixed_node | passed | 0 | 0 | 更换网络 | 0 | — | — | — | — | — | — | 注意：新链路探测到的出口 IP（198.51.100.250）与原出口（203.0.113.42）不一致，可能触发风控或重新验证。 | — | — | 更换 | 返回 | — | — |
+| replace-swap-relay | fixed_node | fixed_node | passed | 0 | 0 | 更换网络 | 0 | — | — | — | — | — | — | 未记录原出口 IP，本次探测出口为 203.0.113.42，无法比对是否变化。 | — | — | 更换 | 返回 | — | — |
 | upgrade | fixed_node | host_direct | edit | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | 了解独立网络 | 检测 | — | — | — | — |
 | upgrade | fixed_node | host_direct | edit | 0 | 1 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | — | 检测 | — | — | — | — |
 | upgrade | fixed_node | host_direct | edit | 0 | 1 | 绑定独立网络 | 0 | — | — | 与「已有环境」IP 相同 | — | — | — | — | — | 仍然检测 | — | — | — | — |

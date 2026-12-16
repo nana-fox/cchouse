@@ -92,6 +92,8 @@ public enum RelayPresetStoreError: Error, Equatable, CustomStringConvertible {
     case nameTooLong(Int)
     case invalidURI(String)
     case presetNotFound(UUID)
+    case capacityExceeded
+    case corruptArchiveFailed
     case insecureStorage
     case ioFailure(String)
 
@@ -105,6 +107,10 @@ public enum RelayPresetStoreError: Error, Equatable, CustomStringConvertible {
             return "中转链接无效：\(reason)"
         case .presetNotFound:
             return "未找到该前置中转预设"
+        case .capacityExceeded:
+            return "常用前置中转数量或内容超出上限，请删除不再使用的预设后重试"
+        case .corruptArchiveFailed:
+            return "无法归档损坏的前置中转预设文件，已保留原件并中止写入"
         case .insecureStorage:
             return "前置中转存储目录或文件权限异常（需为本人所有、非符号链接且目录 0700 / 文件 0600）"
         case .ioFailure(let reason):
@@ -120,8 +126,8 @@ public enum RelayPresetStoreError: Error, Equatable, CustomStringConvertible {
 public final class RelayPresetStore: @unchecked Sendable {
     public static let maxNameLength = 40
     public static let currentVersion = 1
+    public static let maxFileBytes = 256 * 1024
     private static let fileName = "presets.json"
-    private static let maxFileBytes = 256 * 1024
 
     private struct FileEnvelope: Codable {
         var version: Int = currentVersion
@@ -222,13 +228,14 @@ public final class RelayPresetStore: @unchecked Sendable {
 
     /// Reloads presets from disk (in `.file` mode) and returns full presets.
     /// Throws `.insecureStorage` on symlink, hardlink, wrong owner, loose mode, or oversized file.
-    /// Corrupt JSON is archived as `presets.json.corrupt` (mode `0600`) and falls back to `[]`.
+    /// Corrupt JSON is archived as `presets.json.corrupt` (mode `0600`) and falls back to `[]`;
+    /// if archiving fails, throws `.corruptArchiveFailed` while keeping the original file and cache intact.
     public func loadPresets() throws -> [RelayPreset] {
         try lock.withLock {
             if kind == .memory {
                 return Self.sorted(presets)
             }
-            let loaded = try readFromDiskLocked()
+            let loaded = try readFromDiskLocked(failOnArchiveError: true)
             presets = loaded
             return Self.sorted(loaded)
         }
@@ -239,13 +246,13 @@ public final class RelayPresetStore: @unchecked Sendable {
     public func uri(for id: UUID) throws -> String? {
         try lock.withLock {
             if kind == .file {
-                presets = try readFromDiskLocked()
+                presets = try readFromDiskLocked(failOnArchiveError: true)
             }
             return presets.first(where: { $0.id == id })?.uri
         }
     }
 
-    /// Validates `name` and `uri` via `NodeURI.parse`, then saves a new preset.
+    /// Validates `name` and `uri` via `NodeURI.parse`, enforces `maxFileBytes`, then saves a new preset.
     @discardableResult
     public func save(name: String, uri: String, at date: Date = Date()) throws -> RelayPresetSummary {
         let validName = try Self.validateName(name)
@@ -272,11 +279,14 @@ public final class RelayPresetStore: @unchecked Sendable {
 
         return try lock.withLock {
             if kind == .memory {
-                presets.append(preset)
+                var candidate = presets
+                candidate.append(preset)
+                _ = try Self.encodeBounded(candidate)
+                presets = candidate
                 return preset.summary
             }
             let dir = try ensurePresetsDirectoryLocked()
-            var current = try readPresets(in: dir)
+            var current = try readPresets(in: dir, failOnArchiveError: true)
             current.append(preset)
             try writePresets(current, in: dir)
             presets = current
@@ -289,14 +299,17 @@ public final class RelayPresetStore: @unchecked Sendable {
         let validName = try Self.validateName(newName)
         return try lock.withLock {
             if kind == .memory {
-                guard let idx = presets.firstIndex(where: { $0.id == id }) else {
+                var candidate = presets
+                guard let idx = candidate.firstIndex(where: { $0.id == id }) else {
                     throw RelayPresetStoreError.presetNotFound(id)
                 }
-                presets[idx].name = validName
-                return presets[idx].summary
+                candidate[idx].name = validName
+                _ = try Self.encodeBounded(candidate)
+                presets = candidate
+                return candidate[idx].summary
             }
             let dir = try ensurePresetsDirectoryLocked()
-            var current = try readPresets(in: dir)
+            var current = try readPresets(in: dir, failOnArchiveError: true)
             guard let idx = current.firstIndex(where: { $0.id == id }) else {
                 throw RelayPresetStoreError.presetNotFound(id)
             }
@@ -319,7 +332,7 @@ public final class RelayPresetStore: @unchecked Sendable {
                 presets = []
                 return false
             }
-            var current = try readPresets(in: dir)
+            var current = try readPresets(in: dir, failOnArchiveError: true)
             guard let idx = current.firstIndex(where: { $0.id == id }) else {
                 presets = current
                 return false
@@ -355,10 +368,23 @@ public final class RelayPresetStore: @unchecked Sendable {
         return decoder
     }
 
+    private static func encodeBounded(_ items: [RelayPreset]) throws -> Data {
+        let data: Data
+        do {
+            data = try makeEncoder().encode(FileEnvelope(version: currentVersion, presets: items))
+        } catch {
+            throw RelayPresetStoreError.ioFailure(error.localizedDescription)
+        }
+        guard data.count <= maxFileBytes else {
+            throw RelayPresetStoreError.capacityExceeded
+        }
+        return data
+    }
+
     private func loadInitialState() {
         lock.withLock {
             do {
-                presets = try readFromDiskLocked()
+                presets = try readFromDiskLocked(failOnArchiveError: false)
             } catch {
                 // Never log raw error contents that could carry unexpected path/file text.
                 NSLog("cchouse: relay preset store could not be loaded; starting with empty list")
@@ -367,11 +393,11 @@ public final class RelayPresetStore: @unchecked Sendable {
         }
     }
 
-    private func readFromDiskLocked() throws -> [RelayPreset] {
+    private func readFromDiskLocked(failOnArchiveError: Bool) throws -> [RelayPreset] {
         guard let dir = try openPresetsDirectoryLocked(create: false) else {
             return []
         }
-        return try readPresets(in: dir)
+        return try readPresets(in: dir, failOnArchiveError: failOnArchiveError)
     }
 
     private func ensurePresetsDirectoryLocked() throws -> FileOps.PrivateDirectory {
@@ -403,7 +429,7 @@ public final class RelayPresetStore: @unchecked Sendable {
         }
     }
 
-    private func readPresets(in dir: FileOps.PrivateDirectory) throws -> [RelayPreset] {
+    private func readPresets(in dir: FileOps.PrivateDirectory, failOnArchiveError: Bool) throws -> [RelayPreset] {
         let data: Data?
         do {
             data = try dir.readPrivate(Self.fileName, limit: Self.maxFileBytes, mode: 0o600)
@@ -417,7 +443,7 @@ public final class RelayPresetStore: @unchecked Sendable {
         do {
             let envelope = try Self.makeDecoder().decode(FileEnvelope.self, from: data)
             guard envelope.version == Self.currentVersion else {
-                preserveCorruptFileLocked(in: dir)
+                try handleCorruptFileLocked(in: dir, failOnArchiveError: failOnArchiveError)
                 return []
             }
             var sanitized: [RelayPreset] = []
@@ -427,7 +453,7 @@ public final class RelayPresetStore: @unchecked Sendable {
                 guard let name = try? Self.validateName(item.name),
                       case .success(let spec) = NodeURI.parse(normalizedURI),
                       spec.unsupportedReason == nil else {
-                    preserveCorruptFileLocked(in: dir)
+                    try handleCorruptFileLocked(in: dir, failOnArchiveError: failOnArchiveError)
                     return []
                 }
                 sanitized.append(RelayPreset(
@@ -440,15 +466,28 @@ public final class RelayPresetStore: @unchecked Sendable {
                 ))
             }
             return sanitized
+        } catch let error as RelayPresetStoreError {
+            throw error
         } catch {
-            preserveCorruptFileLocked(in: dir)
+            try handleCorruptFileLocked(in: dir, failOnArchiveError: failOnArchiveError)
             return []
         }
     }
 
-    private func writePresets(_ items: [RelayPreset], in dir: FileOps.PrivateDirectory) throws {
+    private func handleCorruptFileLocked(in dir: FileOps.PrivateDirectory, failOnArchiveError: Bool) throws {
         do {
-            let data = try Self.makeEncoder().encode(FileEnvelope(version: Self.currentVersion, presets: items))
+            try preserveCorruptFileLocked(in: dir)
+        } catch {
+            NSLog("cchouse: corrupt presets.json could not be archived; preserving original file")
+            if failOnArchiveError {
+                throw RelayPresetStoreError.corruptArchiveFailed
+            }
+        }
+    }
+
+    private func writePresets(_ items: [RelayPreset], in dir: FileOps.PrivateDirectory) throws {
+        let data = try Self.encodeBounded(items)
+        do {
             try dir.writePrivate(data, to: Self.fileName, mode: 0o600)
         } catch is FileOps.PrivateDirectoryError {
             throw RelayPresetStoreError.insecureStorage
@@ -457,24 +496,31 @@ public final class RelayPresetStore: @unchecked Sendable {
         }
     }
 
-    /// Renames a verified-private `0600` corrupt `presets.json` via the pinned directory descriptor
-    /// so symlinks are never followed and `0600` permissions stay intact.
-    private func preserveCorruptFileLocked(in dir: FileOps.PrivateDirectory) {
-        let existing = (try? dir.entries()) ?? []
+    /// Atomically renames a verified-private `0600` corrupt `presets.json` via the pinned directory
+    /// descriptor without overwriting any existing backup (case-insensitive safe on APFS).
+    private func preserveCorruptFileLocked(in dir: FileOps.PrivateDirectory) throws {
+        let existing = try dir.entries()
         let baseBackup = "\(Self.fileName).corrupt"
-        let backupName: String
-        if !existing.contains(baseBackup) {
-            backupName = baseBackup
-        } else {
-            let stamp = Int(Date().timeIntervalSince1970)
-            backupName = "\(Self.fileName).corrupt-\(stamp)-\(UUID().uuidString.prefix(6))"
+        let stamp = Int(Date().timeIntervalSince1970)
+
+        func collides(_ candidate: String) -> Bool {
+            existing.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
         }
-        do {
-            try dir.renameEntry(from: Self.fileName, to: backupName)
-            corruptionBackup = directory.appendingPathComponent(backupName)
-            NSLog("cchouse: corrupt presets.json preserved as \(backupName); falling back to empty presets")
-        } catch {
-            NSLog("cchouse: corrupt presets.json could not be archived; falling back to empty presets")
+
+        for attempt in 0..<64 {
+            let candidate = attempt == 0
+                ? baseBackup
+                : "\(baseBackup)-\(stamp)-\(UUID().uuidString.prefix(6))"
+            if collides(candidate) { continue }
+            do {
+                try dir.renameEntryExclusive(from: Self.fileName, to: candidate)
+                corruptionBackup = directory.appendingPathComponent(candidate)
+                NSLog("cchouse: corrupt presets.json preserved as \(candidate); falling back to empty presets")
+                return
+            } catch let error as FileOps.POSIXError where error.code == EEXIST {
+                continue
+            }
         }
+        throw RelayPresetStoreError.corruptArchiveFailed
     }
 }

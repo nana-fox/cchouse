@@ -219,4 +219,106 @@ final class RelayPresetStoreTests: XCTestCase {
         try secretStore.clearAbandonedWrites(keepReplacement: { _ in false })
         XCTAssertEqual(try presetStore.loadPresets().count, 1)
     }
+
+    func testCorruptArchiveAvoidsCaseInsensitiveCollisionOnAPFS() throws {
+        try FileManager.default.createDirectory(at: paths.secretsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        chmod(paths.secretsDir.path, 0o700)
+        try FileManager.default.createDirectory(at: paths.relayPresetsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        chmod(paths.relayPresetsDir.path, 0o700)
+
+        let upperArchive = paths.relayPresetsDir.appendingPathComponent("presets.json.CORRUPT")
+        let sentinelBytes = Data("existing-uppercase-archive-must-survive".utf8)
+        try FileOps.writeAtomically(sentinelBytes, to: upperArchive, mode: 0o600)
+
+        let corruptBytes = Data("{broken-json-payload-second".utf8)
+        try FileOps.writeAtomically(corruptBytes, to: paths.relayPresetsFile, mode: 0o600)
+
+        let store = RelayPresetStore(paths: paths, kind: .file)
+        let backup = try XCTUnwrap(store.lastCorruptionBackup)
+        XCTAssertNotEqual(backup.lastPathComponent.lowercased(), "presets.json.corrupt")
+        XCTAssertTrue(backup.lastPathComponent.hasPrefix("presets.json.corrupt-"))
+        XCTAssertEqual(fileMode(backup), 0o600)
+        XCTAssertEqual(try Data(contentsOf: backup), corruptBytes)
+        XCTAssertEqual(try Data(contentsOf: upperArchive), sentinelBytes)
+
+        let saved = try store.save(name: "新预设", uri: "socks5://198.51.100.15:1080")
+        XCTAssertEqual(store.listSummaries().map(\.id), [saved.id])
+        XCTAssertEqual(try Data(contentsOf: upperArchive), sentinelBytes)
+    }
+
+    func testCorruptArchiveFailureAbortsWriteAndPreservesOriginalFileAndCache() throws {
+        let store = RelayPresetStore(paths: paths, kind: .file)
+        let original = try store.save(name: "已有预设", uri: "socks5://198.51.100.10:1080")
+        XCTAssertEqual(store.listSummaries().map(\.id), [original.id])
+
+        // Replace presets.json with corrupt content and make it immutable so rename fails with EPERM.
+        let corruptBytes = Data("{corrupt-immutable-original".utf8)
+        try FileOps.writeAtomically(corruptBytes, to: paths.relayPresetsFile, mode: 0o600)
+        XCTAssertEqual(chflags(paths.relayPresetsFile.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(paths.relayPresetsFile.path, 0) }
+
+        XCTAssertThrowsError(try store.save(name: "试图覆盖", uri: "socks5://198.51.100.11:1080")) { err in
+            XCTAssertEqual(err as? RelayPresetStoreError, .corruptArchiveFailed)
+        }
+        XCTAssertThrowsError(try store.rename(id: original.id, to: "改名")) { err in
+            XCTAssertEqual(err as? RelayPresetStoreError, .corruptArchiveFailed)
+        }
+        XCTAssertThrowsError(try store.delete(id: original.id)) { err in
+            XCTAssertEqual(err as? RelayPresetStoreError, .corruptArchiveFailed)
+        }
+
+        // Corrupt original bytes on disk and in-memory cache both stay intact.
+        XCTAssertEqual(try Data(contentsOf: paths.relayPresetsFile), corruptBytes)
+        XCTAssertEqual(store.listSummaries().map(\.id), [original.id])
+    }
+
+    func testWriteEnforcesMaxFileBytesLimitOnSaveAndRename() throws {
+        let store = RelayPresetStore(paths: paths, kind: .file)
+        let padChunk = String(repeating: "a", count: 4000)
+        var savedIDs: [UUID] = []
+        var idx = 0
+
+        // Fill close to 256 KiB until adding another 4 KiB preset would exceed the cap.
+        while true {
+            let uri = "vless://9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d@198.51.100.10:443?sni=example.com&pad=\(idx)_\(padChunk)"
+            do {
+                let s = try store.save(name: "P\(idx)", uri: uri)
+                savedIDs.append(s.id)
+                idx += 1
+            } catch RelayPresetStoreError.capacityExceeded {
+                break
+            }
+            XCTAssertLessThan(idx, 100, "should hit 256 KiB cap within 100 entries")
+        }
+
+        XCTAssertFalse(savedIDs.isEmpty)
+        let sizeBefore = try Data(contentsOf: paths.relayPresetsFile).count
+        XCTAssertLessThanOrEqual(sizeBefore, RelayPresetStore.maxFileBytes)
+        XCTAssertEqual(store.listSummaries().count, savedIDs.count)
+
+        // Pad remaining bytes with a small entry so rename expansion crosses 256 KiB.
+        let remaining = RelayPresetStore.maxFileBytes - sizeBefore
+        if remaining > 400 {
+            let fillerPad = String(repeating: "b", count: remaining - 330)
+            let fillerURI = "vless://9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d@198.51.100.10:443?p=\(fillerPad)"
+            let last = try store.save(name: "a", uri: fillerURI)
+            savedIDs.append(last.id)
+        }
+
+        let targetID = try XCTUnwrap(savedIDs.last)
+        let beforeRenameBytes = try Data(contentsOf: paths.relayPresetsFile)
+        XCTAssertLessThanOrEqual(beforeRenameBytes.count, RelayPresetStore.maxFileBytes)
+
+        // Expanding a 1-byte name to a 40-char CJK name (120 UTF-8 bytes) exceeds 256 KiB and must fail safely.
+        let longCJKName = String(repeating: "中", count: 40)
+        XCTAssertThrowsError(try store.rename(id: targetID, to: longCJKName)) { err in
+            XCTAssertEqual(err as? RelayPresetStoreError, .capacityExceeded)
+        }
+
+        // Disk file and memory cache remain intact and reloadable.
+        XCTAssertEqual(try Data(contentsOf: paths.relayPresetsFile), beforeRenameBytes)
+        let reloaded = RelayPresetStore(paths: paths, kind: .file)
+        XCTAssertEqual(try reloaded.loadPresets().count, savedIDs.count)
+        XCTAssertNil(reloaded.lastCorruptionBackup)
+    }
 }

@@ -38,6 +38,7 @@ struct NodeSheetSpec: Equatable, Encodable {
         enum Tone: String, Equatable, Encodable {
             case unchanged
             case drifted
+            case unverified
         }
 
         let tone: Tone
@@ -136,17 +137,23 @@ struct NodeSheetSpec: Equatable, Encodable {
             }
             let verification: ExitIPVerification?
             if isSwapRelay,
-               let prev = snapshot.previousExitIP?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty,
                let probed = snapshot.probedExitIP?.trimmingCharacters(in: .whitespacesAndNewlines), !probed.isEmpty {
-                if probed == prev {
-                    verification = .init(
-                        tone: .unchanged,
-                        message: "出口 IP 未变化（\(probed)），切换中转不会改变出口地区。"
-                    )
+                if let prev = snapshot.previousExitIP?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty {
+                    if probed == prev {
+                        verification = .init(
+                            tone: .unchanged,
+                            message: "出口 IP 未变化（\(probed)），切换中转不会改变出口地区。"
+                        )
+                    } else {
+                        verification = .init(
+                            tone: .drifted,
+                            message: "注意：新链路探测到的出口 IP（\(probed)）与原出口（\(prev)）不一致，可能触发风控或重新验证。"
+                        )
+                    }
                 } else {
                     verification = .init(
-                        tone: .drifted,
-                        message: "注意：新链路探测到的出口 IP（\(probed)）与原出口（\(prev)）不一致，可能触发风控或重新验证。"
+                        tone: .unverified,
+                        message: "未记录原出口 IP，本次探测出口为 \(probed)，无法比对是否变化。"
                     )
                 }
             } else {

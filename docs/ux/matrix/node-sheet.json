@@ -515,6 +515,27 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "exitIPVerificationCase" : "unverified",
+      "flavor" : "replace-swap-relay",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "replacePath" : "swap_relay",
+      "spec" : {
+        "applyTitle" : "更换",
+        "exitIPVerification" : {
+          "message" : "未记录原出口 IP，本次探测出口为 203.0.113.42，无法比对是否变化。",
+          "tone" : "unverified"
+        },
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "更换网络"
+      },
+      "willRestart" : false
+    },
+    {
       "accountMode" : "host_direct",
       "duplicateIP" : false,
       "flavor" : "upgrade",

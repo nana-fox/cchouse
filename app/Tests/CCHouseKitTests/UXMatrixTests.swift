@@ -105,6 +105,7 @@ private enum UXMatrix {
                             samples = [
                                 (nil, nil, [], "unchanged", "203.0.113.42", "203.0.113.42"),
                                 (nil, nil, [], "drifted", "203.0.113.42", "198.51.100.250"),
+                                (nil, nil, [], "unverified", nil, "203.0.113.42"),
                             ]
                         } else {
                             samples = [(nil, nil, [], nil, nil, nil)]
@@ -1827,6 +1828,8 @@ final class UXInvariantTests: XCTestCase {
                 XCTAssertEqual(spec.exitIPVerification?.tone, .unchanged, id)
             } else if row.exitIPVerificationCase == "drifted" {
                 XCTAssertEqual(spec.exitIPVerification?.tone, .drifted, id)
+            } else if row.exitIPVerificationCase == "unverified" {
+                XCTAssertEqual(spec.exitIPVerification?.tone, .unverified, id)
             } else {
                 XCTAssertNil(spec.exitIPVerification, id)
             }
