@@ -707,15 +707,20 @@ final class AccountDesktopApps {
         try await focusApp()
     }
 
+    /// The latest guest-confirmed focus target (`applyFocus` and `receive(.focus)`).
+    var confirmedFocus: DesktopGuest.Focus { focus }
+
     /// A workspace switch focuses an existing window using the current policy.
     /// Only an explicit Open should check the signed index over the network.
-    func activateBrowser(while current: @escaping @Sendable () -> Bool = { true }) async throws {
+    func activateBrowser(timeout: TimeInterval = 10,
+                         while current: @escaping @Sendable () -> Bool = { true }) async throws {
         let ticket = gate.ticket()
         guard current(), backupLeaseID == nil else { throw DesktopAppError.busy }
-        try await applyFocus(.browser, while: { current() && ticket() })
+        try await applyFocus(.browser, timeout: timeout, while: { current() && ticket() })
     }
 
-    func focusApp(while current: @escaping @Sendable () -> Bool = { true }) async throws {
+    func focusApp(timeout: TimeInterval = 10,
+                  while current: @escaping @Sendable () -> Bool = { true }) async throws {
         await updateTask?.value
         guard current(), let entry = state?.entry, entry.hasWindow else { throw DesktopGuest.Code.noWindow }
         guard let instance = entry.instance, admission == .available,
@@ -725,14 +730,16 @@ final class AccountDesktopApps {
               installed.version == entry.version, installed.digest == entry.manifest
         else { throw DesktopAppError.corruptState }
         let ticket = launchTicket()
-        try await applyFocus(.app(instance: instance, policy: acknowledgedPolicy), while: { current() && ticket() })
+        try await applyFocus(.app(instance: instance, policy: acknowledgedPolicy),
+                             timeout: timeout, while: { current() && ticket() })
     }
 
-    private func applyFocus(_ target: DesktopGuest.Activation, while current: @escaping @Sendable () -> Bool) async throws {
+    private func applyFocus(_ target: DesktopGuest.Activation, timeout: TimeInterval,
+                            while current: @escaping @Sendable () -> Bool) async throws {
         let id = DesktopGuest.newID()
         focusRequest = (id, current)
         defer { if focusRequest?.id == id { focusRequest = nil } }
-        let reply = try await send(.activate(focus: id, target), admit: current)
+        let reply = try await send(.activate(focus: id, target), timeout: timeout, admit: current)
         guard focusRequest?.id == id, current(), case .focus(let echoedID, let confirmed) = reply.payload,
               echoedID == id else { throw DesktopGuest.Code.staleGeneration }
         if case .app(let instance) = confirmed, instance != state?.entry?.instance {

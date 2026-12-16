@@ -7,11 +7,39 @@ import Foundation
 /// AccountDesktopApps keeps its lease and admission checks.
 @MainActor
 final class DesktopAppCoordinator {
+    enum FocusSwitchError: Error {
+        case timedOut
+    }
+
     private unowned let model: AppModel
     private var desktopFocusRequest: DesktopFocusRequest?
+    private var desktopFocusTask: Task<Void, Never>?
+    private weak var desktopFocusRuntime: AccountRuntime?
     private var desktopLaunchNavigation: UUID?
+    private var unsolicitedFocusGenerations: [ObjectIdentifier: UInt64] = [:]
+    private var userGestureGeneration: UInt64 = 0
+    private(set) var browserFocusSwitchFailures: Set<AccountID> = [] {
+        didSet {
+            if oldValue != browserFocusSwitchFailures {
+                model.objectWillChange.send()
+            }
+        }
+    }
+
+    /// Total time budget for a single workspace focus switch interaction (attempt 1 + optional backoff + attempt 2).
+    /// Strictly bounded so two 10s RPCs can never stack serially.
+    var focusSwitchTimeout: Duration = .seconds(10)
+    /// Short backoff before the single transient retry when the target window is not yet mapped/focused.
+    var focusSwitchRetryDelay: Duration = .milliseconds(500)
+    /// Injectable sleep for deterministic tests.
+    var focusSwitchSleep: (@MainActor (Duration) async throws -> Void)?
 
     init(model: AppModel) { self.model = model }
+
+    deinit {
+        desktopFocusRequest?.cancel()
+        desktopFocusTask?.cancel()
+    }
 
     /// What an app update relaunch would interrupt on the desktop app side, if anything.
     var activityDescription: String? {
@@ -31,6 +59,25 @@ final class DesktopAppCoordinator {
 
     func cancelFocusRequest() {
         desktopFocusRequest?.cancel()
+        desktopFocusRequest = nil
+        desktopFocusTask?.cancel()
+        desktopFocusTask = nil
+        desktopFocusRuntime = nil
+        if model.visibleTab != .browser, let selected = model.selected {
+            browserFocusSwitchFailures.remove(selected.id)
+        }
+    }
+
+    func noteUserGesture(for rt: AccountRuntime) {
+        userGestureGeneration &+= 1
+        if desktopFocusRuntime === rt {
+            cancelFocusRequest()
+        }
+    }
+
+    func hasBrowserFocusSwitchFailure(for rt: AccountRuntime) -> Bool {
+        guard case .app = rt.desktopAppProjection.focus, rt.vmState != .stopped else { return false }
+        return browserFocusSwitchFailures.contains(rt.id)
     }
 
     /// A user choice (tab, account) supersedes the tab switch a pending launch would make.
@@ -47,6 +94,7 @@ final class DesktopAppCoordinator {
                   model.sheet == nil, model.dialog == nil, model.oauthPending != rt.id,
                   rt.lifecycleRefusal == nil, rt.vmState != .stopping,
                   model.tab == .browser || model.tab == .application else { return }
+            self.cancelFocusRequest()
             if stage == .browserOpened { self.desktopLaunchNavigation = nil }
             model.clipboardOAuthCoordinator.programmaticFocus(rt)
             model.setTab(stage == .browserOpened ? .browser : .application, byUser: false, focusGuest: false)
@@ -59,31 +107,316 @@ final class DesktopAppCoordinator {
             model.desktopActions[key] = stillUnverified ? .init(failure: .stopUnverified) : nil
         }
         rt.desktopApps.onFocus = { [weak self, weak rt] focus in
-            guard let self, let rt, self.model.selected === rt else { return }
-            self.followDesktopFocus(focus, in: rt)
+            guard let self, let rt else { return }
+            self.handleUnsolicitedFocus(focus, in: rt)
+        }
+    }
+
+    private func handleUnsolicitedFocus(_ focus: DesktopGuest.Focus, in rt: AccountRuntime) {
+        unsolicitedFocusGenerations[ObjectIdentifier(rt), default: 0] &+= 1
+        if case .app = focus {
+            // Preserved below if an in-flight browser switch was superseded while app stays focused.
+        } else {
+            browserFocusSwitchFailures.remove(rt.id)
+        }
+        guard model.selected === rt else { return }
+        if desktopFocusRequest != nil, desktopFocusRuntime === rt {
+            // Unsolicited focus event arrived while our switch/retry is in flight:
+            // suppress followDesktopFocus so the tab does not unexpectedly yank away,
+            // cancel the superseded retry, and expose fallback if browser stays blocked by .app.
+            cancelFocusRequest()
+            if model.visibleTab == .browser, case .app = focus, rt.vmState != .stopped {
+                browserFocusSwitchFailures.insert(rt.id)
+            }
+            return
+        }
+        followDesktopFocus(focus, in: rt)
+    }
+
+    private static func focusMatchesTarget(_ focus: DesktopGuest.Focus, target: AppModel.Tab,
+                                           in rt: AccountRuntime) -> Bool {
+        switch target {
+        case .browser:
+            return focus == .browser
+        case .application:
+            guard case .app(let instance) = focus else { return false }
+            if let expected = rt.desktopAppProjection.installed?.instance {
+                return instance == expected
+            }
+            return true
+        case .overview, .terminal:
+            return true
+        }
+    }
+
+    private static func isTransientFocusError(_ error: Error, target: AppModel.Tab,
+                                              in rt: AccountRuntime) -> Bool {
+        guard let code = error as? DesktopGuest.Code else { return false }
+        switch code {
+        case .noWindow:
+            if target == .browser { return true }
+            return target == .application && rt.desktopAppProjection.installed?.hasWindow == true
+        default:
+            return false
+        }
+    }
+
+    private static func seconds(from duration: Duration) -> TimeInterval {
+        let components = duration.components
+        return Double(components.seconds) + Double(components.attoseconds) / 1e18
+    }
+
+    private func canContinueFocusSwitch(request: DesktopFocusRequest, rt: AccountRuntime, target: AppModel.Tab,
+                                        expectedVM: UUID?, expectedFocusGen: UInt64,
+                                        expectedUserGestureGen: UInt64,
+                                        expectedOAuthPending: AccountID?) -> Bool {
+        guard request.isCurrent, desktopFocusRequest === request, desktopFocusRuntime === rt else { return false }
+        guard model.selected === rt,
+              rt.vmState == .running,
+              rt.readyVM == expectedVM,
+              rt.guest.isConnected,
+              rt.lifecycleRefusal == nil,
+              rt.desktopAppProjection.guest != nil,
+              model.visibleTab == target,
+              model.sheet == nil,
+              model.dialog == nil,
+              model.oauthPending == expectedOAuthPending,
+              (target != .application || model.oauthPending != rt.id),
+              unsolicitedFocusGenerations[ObjectIdentifier(rt), default: 0] == expectedFocusGen,
+              userGestureGeneration == expectedUserGestureGen else {
+            return false
+        }
+        return true
+    }
+
+    @MainActor
+    private final class WeakBox<T: AnyObject> {
+        weak var value: T?
+        init(_ value: T) { self.value = value }
+    }
+
+    private static func runFocusAttempt(until deadline: ContinuousClock.Instant,
+                                        attemptRequest: DesktopFocusRequest,
+                                        sleep: @escaping @MainActor (Duration) async throws -> Void,
+                                        operation: @escaping @MainActor (TimeInterval) async throws -> Void) async throws {
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        guard remaining > .zero else {
+            attemptRequest.cancel()
+            throw FocusSwitchError.timedOut
+        }
+        let rpcTimeout = max(0.05, seconds(from: remaining))
+        let work = Task { @MainActor in
+            try await operation(rpcTimeout)
+        }
+        let timedOut = DesktopFocusRequest()
+        let watchdog = Task { @MainActor in
+            do {
+                try await sleep(remaining)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            timedOut.cancel()
+            attemptRequest.cancel()
+            work.cancel()
+        }
+        defer {
+            watchdog.cancel()
+            attemptRequest.cancel()
+            work.cancel()
+        }
+        try await withTaskCancellationHandler {
+            do {
+                try await work.value
+            } catch is CancellationError {
+                if !timedOut.isCurrent || ContinuousClock.now >= deadline {
+                    throw FocusSwitchError.timedOut
+                }
+                throw CancellationError()
+            }
+        } onCancel: {
+            watchdog.cancel()
+            attemptRequest.cancel()
+            work.cancel()
         }
     }
 
     func focusDesktopWorkspace(_ target: AppModel.Tab, in rt: AccountRuntime) {
-        desktopFocusRequest?.cancel()
-        guard (target == .browser || target == .application), rt.vmState == .running,
-              rt.desktopAppProjection.guest != nil else { return }
+        cancelFocusRequest()
+        browserFocusSwitchFailures.remove(rt.id)
+        guard target == .browser || target == .application else { return }
+
+        // Cover early-exit branches (guest == nil, VM not running, or control channel disconnected):
+        // if BrowserView is blocked behind focus == .app, stop spinning and surface the actionable fallback.
+        let canIssueRPC = rt.vmState == .running
+            && rt.desktopAppProjection.guest != nil
+            && rt.guest.isConnected
+            && model.selected === rt
+            && model.visibleTab == target
+            && model.sheet == nil
+            && model.dialog == nil
+            && (target != .application || model.oauthPending != rt.id)
+            && rt.lifecycleRefusal == nil
+
+        guard canIssueRPC else {
+            if target == .browser,
+               case .app = rt.desktopAppProjection.focus,
+               rt.vmState != .stopped,
+               model.selected === rt,
+               model.visibleTab == .browser,
+               rt.lifecycleRefusal == nil,
+               model.sheet == nil,
+               model.dialog == nil {
+                browserFocusSwitchFailures.insert(rt.id)
+            }
+            return
+        }
+
         let request = DesktopFocusRequest()
+        let expectedVM = rt.readyVM
+        let expectedFocusGen = unsolicitedFocusGenerations[ObjectIdentifier(rt), default: 0]
+        let expectedUserGestureGen = userGestureGeneration
+        let expectedOAuthPending = model.oauthPending
+        let retryDelay = focusSwitchRetryDelay
+        let deadline = ContinuousClock.now.advanced(by: focusSwitchTimeout)
+        let sleep: @MainActor (Duration) async throws -> Void = focusSwitchSleep ?? { duration in
+            try await Task.sleep(for: duration, clock: .continuous)
+        }
+        let modelBox = WeakBox(model)
+        let rtBox = WeakBox(rt)
+
         desktopFocusRequest = request
-        Task { [weak self, weak rt] in
+        desktopFocusRuntime = rt
+
+        let task = Task { @MainActor in
             defer {
                 request.cancel()
-                if self?.desktopFocusRequest === request { self?.desktopFocusRequest = nil }
+                if let coordinator = modelBox.value?.desktopCoordinator,
+                   coordinator.desktopFocusRequest === request {
+                    coordinator.desktopFocusRequest = nil
+                    coordinator.desktopFocusTask = nil
+                    coordinator.desktopFocusRuntime = nil
+                }
             }
-            guard let self, let rt, request.isCurrent, model.selected === rt, model.visibleTab == target else { return }
-            let current: @Sendable () -> Bool = { request.isCurrent }
-            if target == .browser { try? await rt.desktopApps.activateBrowser(while: current) }
-            else { try? await rt.desktopApps.focusApp(while: current) }
+
+            @MainActor func stillValid() -> Bool {
+                guard let model = modelBox.value, let rt = rtBox.value else { return false }
+                return model.desktopCoordinator.canContinueFocusSwitch(
+                    request: request, rt: rt, target: target,
+                    expectedVM: expectedVM, expectedFocusGen: expectedFocusGen,
+                    expectedUserGestureGen: expectedUserGestureGen,
+                    expectedOAuthPending: expectedOAuthPending
+                )
+            }
+
+            @MainActor func recordBrowserFallbackIfNeeded() {
+                guard target == .browser,
+                      let model = modelBox.value, let rt = rtBox.value,
+                      request.isCurrent, model.desktopCoordinator.desktopFocusRequest === request,
+                      model.selected === rt,
+                      model.visibleTab == .browser,
+                      rt.vmState != .stopped,
+                      rt.readyVM == expectedVM,
+                      rt.lifecycleRefusal == nil,
+                      case .app = rt.desktopAppProjection.focus else { return }
+                model.desktopCoordinator.browserFocusSwitchFailures.insert(rt.id)
+            }
+
+            enum AttemptOutcome {
+                case done
+                case retryAfterBackoff
+            }
+
+            for attempt in 0..<2 {
+                guard stillValid() else { return }
+                let attemptRequest = DesktopFocusRequest()
+                let current: @Sendable () -> Bool = { request.isCurrent && attemptRequest.isCurrent }
+
+                var attemptError: Error?
+                do {
+                    try await Self.runFocusAttempt(until: deadline, attemptRequest: attemptRequest, sleep: sleep) { timeout in
+                        guard let rt = rtBox.value else { throw CancellationError() }
+                        if target == .browser {
+                            try await rt.desktopApps.activateBrowser(timeout: timeout, while: current)
+                        } else {
+                            try await rt.desktopApps.focusApp(timeout: timeout, while: current)
+                        }
+                    }
+                } catch {
+                    attemptError = error
+                }
+
+                let outcome: AttemptOutcome = {
+                    guard let model = modelBox.value, let rt = rtBox.value else { return .done }
+                    if !rt.guest.isConnected || rt.vmState != .running {
+                        recordBrowserFallbackIfNeeded()
+                        return .done
+                    }
+                    guard stillValid() else { return .done }
+
+                    let confirmedFocus = rt.desktopApps.confirmedFocus
+                    let projectedFocus = rt.desktopAppProjection.focus
+                    if Self.focusMatchesTarget(confirmedFocus, target: target, in: rt)
+                        && Self.focusMatchesTarget(projectedFocus, target: target, in: rt) {
+                        model.desktopCoordinator.browserFocusSwitchFailures.remove(rt.id)
+                        return .done
+                    }
+
+                    let canRetry: Bool
+                    if attempt == 0 {
+                        if let attemptError {
+                            canRetry = Self.isTransientFocusError(attemptError, target: target, in: rt)
+                        } else {
+                            canRetry = target == .browser || rt.desktopAppProjection.installed?.hasWindow == true
+                        }
+                    } else {
+                        canRetry = false
+                    }
+
+                    guard canRetry else {
+                        recordBrowserFallbackIfNeeded()
+                        return .done
+                    }
+
+                    let remainingBeforeSleep = ContinuousClock.now.duration(to: deadline)
+                    guard remainingBeforeSleep > retryDelay else {
+                        recordBrowserFallbackIfNeeded()
+                        return .done
+                    }
+                    return .retryAfterBackoff
+                }()
+
+                guard outcome == .retryAfterBackoff else { return }
+
+                do {
+                    try await sleep(retryDelay)
+                } catch {
+                    return
+                }
+
+                let shouldContinue: Bool = {
+                    guard stillValid(), let model = modelBox.value, let rt = rtBox.value else { return false }
+                    if Self.focusMatchesTarget(rt.desktopAppProjection.focus, target: target, in: rt) {
+                        model.desktopCoordinator.browserFocusSwitchFailures.remove(rt.id)
+                        return false
+                    }
+                    if ContinuousClock.now >= deadline {
+                        recordBrowserFallbackIfNeeded()
+                        return false
+                    }
+                    return true
+                }()
+                guard shouldContinue else { return }
+            }
+
+            recordBrowserFallbackIfNeeded()
         }
+        desktopFocusTask = task
     }
 
     private func followDesktopFocus(_ focus: DesktopGuest.Focus, in rt: AccountRuntime) {
-        guard desktopFocusRequest == nil, model.visibleTabs.contains(.application), model.sheet == nil, model.oauthPending != rt.id,
+        guard desktopFocusRequest == nil, model.visibleTabs.contains(.application), model.sheet == nil,
+              model.dialog == nil, model.oauthPending != rt.id,
               rt.lifecycleRefusal == nil, model.tab == .application || model.tab == .browser else { return }
         let target: AppModel.Tab
         switch focus {

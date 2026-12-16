@@ -263,6 +263,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Guest IBus bridge state (`ping.ime_bridge` + `ime_state` events); `.inactive` until this guestd says otherwise.
     var imeState: GuestIMEState = .inactive
     var vmView: GuestDisplayView?
+    let displayHostCoordinator = GuestDisplayHostCoordinator()
 
     // MARK: share engine state
 

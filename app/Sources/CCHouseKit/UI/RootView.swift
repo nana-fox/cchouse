@@ -335,7 +335,7 @@ struct WorkspaceView: View {
             WorkspaceTabPicker(tabs: model.visibleTabs, selection: Binding(
                 get: { model.visibleTab },
                 set: { tab in
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
+                    model.setTab(tab)
                 }
             ))
             .disabled(rt.lifecycleRefusal != nil)

@@ -1192,13 +1192,14 @@ final class AppModel: ObservableObject {
             }
         }
         if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
-        if t == .browser, let v = rt.vmView {
-            DispatchQueue.main.async { [weak self] in
-                guard self?.selected === rt, self?.visibleTab == .browser else { return }
-                v.window?.makeFirstResponder(v)
+        if (t == .browser || t == .application), let v = rt.vmView {
+            DispatchQueue.main.async { [weak self, weak rt, weak v] in
+                guard let self, let rt, let v else { return }
+                _ = self.focusWorkspaceViewIfAllowed(v, for: rt, targetTab: t)
             }
         }
         if focusGuest { desktopCoordinator.focusDesktopWorkspace(t, in: rt) }
+        else { desktopCoordinator.cancelFocusRequest() }
     }
 
     /// 视图 ⌘1–⌘3: needs a selected account and no open sheet; 浏览器 / 终端 also need an account that admits work.
@@ -1785,7 +1786,10 @@ final class AppModel: ObservableObject {
     }
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
-    func noteUserGesture(_ rt: AccountRuntime) { clipboardOAuthCoordinator.noteUserGesture(rt) }
+    func noteUserGesture(_ rt: AccountRuntime) {
+        desktopCoordinator.noteUserGesture(for: rt)
+        clipboardOAuthCoordinator.noteUserGesture(rt)
+    }
 
     func recordTerminalClipboardCopy(for rt: AccountRuntime, changeCount: Int) {
         clipboardOAuthCoordinator.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
@@ -1806,30 +1810,80 @@ final class AppModel: ObservableObject {
     // MARK: IME bar (⌘⇧I)
 
     func toggleIME() {
-        guard visibleTab == .browser || visibleTab == .application, selected?.vmState == .running else { return }
         if imeVisible {
             closeIME()
-        } else {
-            imeVisible = true
+            return
         }
+        guard let rt = selected, rt.vmState == .running,
+              visibleTab == .browser || visibleTab == .application,
+              GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: visibleTab) else { return }
+        imeVisible = true
     }
 
     func closeIME() {
         imeVisible = false
-        if (visibleTab == .browser || visibleTab == .application), let v = selected?.vmView {
-            v.window?.makeFirstResponder(v)
+        if let rt = selected, let v = rt.vmView,
+           visibleTab == .browser || visibleTab == .application {
+            _ = focusWorkspaceViewIfAllowed(v, for: rt, targetTab: visibleTab)
         }
     }
 
     func sendIME(_ text: String) {
         guard let rt = selected, rt.lifecycleRefusal == nil, !text.isEmpty else { return }
         imeVisible = false
-        rt.guest.send(.pasteText(text)) { [weak self] r in
-            guard let self, self.selected === rt, self.visibleTab == .browser || self.visibleTab == .application,
+        rt.guest.send(.pasteText(text)) { [weak self, weak rt] r in
+            guard let self, let rt, self.selected === rt,
+                  self.visibleTab == .browser || self.visibleTab == .application,
                   rt.lifecycleRefusal == nil else { return }
             if case .failure(let e) = r { self.dialog = .error("输入失败：\(e)") }
-            if let v = rt.vmView { v.window?.makeFirstResponder(v) }
+            if let v = rt.vmView {
+                _ = self.focusWorkspaceViewIfAllowed(v, for: rt, targetTab: self.visibleTab)
+            }
         }
+    }
+
+    // MARK: unified workspace focus guard
+
+    private static func isResponder(_ responder: NSResponder?, inSubtreeOf view: NSView) -> Bool {
+        guard let responderView = responder as? NSView else { return false }
+        return responderView === view || responderView.isDescendant(of: view)
+    }
+
+    @discardableResult
+    private func focusViewIfAllowed(_ view: NSView) -> Bool {
+        guard !imeVisible, sheet == nil, dialog == nil,
+              view.superview != nil,
+              let window = view.window,
+              window.attachedSheet == nil else {
+            return false
+        }
+        if Self.isResponder(window.firstResponder, inSubtreeOf: view) {
+            return true
+        }
+        guard window.makeFirstResponder(view) else { return false }
+        return Self.isResponder(window.firstResponder, inSubtreeOf: view)
+    }
+
+    @discardableResult
+    func focusWorkspaceViewIfAllowed(_ view: NSView, for rt: AccountRuntime, targetTab: Tab) -> Bool {
+        guard selected === rt, rt.lifecycleRefusal == nil, visibleTab == targetTab else { return false }
+        switch targetTab {
+        case .browser, .application:
+            guard GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: targetTab) else {
+                return false
+            }
+        case .terminal:
+            guard rt.vmState != .stopped else { return false }
+        case .overview:
+            return false
+        }
+        return focusViewIfAllowed(view)
+    }
+
+    @discardableResult
+    func focusTerminalIfAllowed(_ view: NSView, for session: TerminalSession) -> Bool {
+        guard let rt = selected, rt.terminal === session else { return false }
+        return focusWorkspaceViewIfAllowed(view, for: rt, targetTab: .terminal)
     }
 
     // MARK: prefs & quit
