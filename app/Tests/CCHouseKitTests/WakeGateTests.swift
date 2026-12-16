@@ -894,7 +894,12 @@ final class WakeGateTests: XCTestCase {
     func testLegacyDelayedWakeRecheckTaskIsRemoved() async throws {
         let base = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
-        let runtimeSrc = try String(contentsOf: base.appendingPathComponent("AccountRuntime.swift"), encoding: .utf8)
+        let runtimeFiles = try FileManager.default.contentsOfDirectory(atPath: base.path)
+            .filter { $0 == "AccountRuntime.swift" || ($0.hasPrefix("AccountRuntime+") && $0.hasSuffix(".swift")) }
+        XCTAssertTrue(runtimeFiles.contains("AccountRuntime+Guest.swift"))
+        let runtimeSrc = try runtimeFiles.map {
+            try String(contentsOf: base.appendingPathComponent($0), encoding: .utf8)
+        }.joined(separator: "\n")
         let policySrc = try String(contentsOf: base.appendingPathComponent("RecheckPolicy.swift"), encoding: .utf8)
 
         XCTAssertFalse(runtimeSrc.contains("wakeRecheckTask"))

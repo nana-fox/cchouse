@@ -973,11 +973,10 @@ final class AppModel: ObservableObject {
                 self.baseSetup?.notifyResourceAvailabilityChanged()
             }
         }
-        // The runtime reports this terminal gateway error once. A later folder or clipboard
+        // The runtime reports this terminal gateway failure once per VM. A later folder or clipboard
         // error can replace lastError, but only ending the VM clears its gateway failure.
-        let gateway = rt.$lastError.dropFirst().sink { [weak self, weak rt] error in
-            guard error == AccountRuntime.gatewayFlushFailure, let rt,
-                  rt.vmState == .starting || rt.vmState == .running else { return }
+        let gateway = rt.$gatewayFlushFailed.dropFirst().sink { [weak self, weak rt] failed in
+            guard failed, let rt, rt.vmState == .starting || rt.vmState == .running else { return }
             self?.gatewayRestartRequired.insert(rt.id)
         }
         let power = rt.$vmState.removeDuplicates().sink { [weak self, weak rt] state in

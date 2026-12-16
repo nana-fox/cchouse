@@ -1,0 +1,393 @@
+import AppKit
+import CCHCore
+import Foundation
+
+// Guest session engine: guestd connection wiring, ping and startup confirmation, clock, timezone,
+// display and appearance sync, Claude login status, clipboard waiters and the display view. Replies
+// are applied only while the VM that sent the request is still the live one.
+
+extension AccountRuntime {
+    func applyIMEState(_ state: GuestIMEState) {
+        imeState = state
+        vmView?.updateGuestIMEState(state)
+    }
+
+    func wireGuestReady(for readyVM: UUID) {
+        guest.onEvent = { [weak self] e in
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            if case .guiReady = e {
+                self.confirmGuestStartup(for: readyVM, desktopReady: true)
+            }
+            if case .clipboardChanged(let t) = e { self.flushClipboardWaiters(t) }
+            if case .imeState(let state) = e { self.applyIMEState(state) }
+            self.plugins.receive(e)
+            self.onGuestEvent?(self, e)
+        }
+        guest.onDesktopEvent = { [weak self] event in
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            self.desktopApps.receive(event)
+        }
+        guest.onDisconnected = { [weak self] in
+            // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            self.pingEpoch = UUID()
+            self.lastSyncedGuestTimeZone = nil
+            self.geoSyncGeneration &+= 1
+            self.plugins.disconnected()
+            self.desktopApps.disconnected()
+            if self.operation?.kind == .exportBackup, self.activeBootNetworkOverride == nil {
+                self.cancelActiveOperation()
+            }
+            self.shareFence.disconnected()
+            self.applyIMEState(.inactive)
+        }
+        guest.onConnected = { [weak self] in
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            self.guestScroll = .unknown
+            // A reconnected guestd may be another build: wait for its own ping/ime_state.
+            self.applyIMEState(.inactive)
+            self.claudeRetry = 0
+            self.shareFence.awaitingPing()
+            self.syncGuestClock()
+            self.syncGuestGeo(force: true)
+            self.sendDisplayScale()
+            self.sendColorScheme()
+            self.refreshClaudeStatus()
+            self.pingGuest(for: readyVM, epoch: self.pingEpoch)
+        }
+    }
+
+    private func pingGuest(for instance: UUID, epoch: UUID) {
+        guard acceptsReadyVM(instance), pingEpoch == epoch, guest.isConnected else { return }
+        guest.send(.ping, timeout: 3) { [weak self] result in
+            guard let self, self.pingEpoch == epoch, self.guest.isConnected else { return }
+            if case .success(let body) = result {
+                self.confirmGuestPing(for: instance, body: body)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.pingGuest(for: instance, epoch: epoch)
+                }
+            }
+        }
+    }
+
+    func confirmGuestPing(for instance: UUID, body: GuestChannel.Body) {
+        guard acceptsReadyVM(instance) else { return }
+        guestBuild = body["build"]?.string
+        plugins.receivePing(body)
+        desktopApps.receivePing(body, vm: instance)
+        let peer = ShareFenceCoordinator.Peer(body)
+        if let prior = lastGuestdBootID, peer.bootID != prior {
+            onExternalSessionsRevoked?()
+        }
+        lastGuestdBootID = peer.bootID
+        shareFence.connected(peer)
+        confirmGuestStartup(for: instance, desktopReady: body["gui_ready"]?.bool == true)
+        if body["ime_bridge"]?.bool == true, !imeState.available {
+            var state = imeState
+            state.available = true
+            applyIMEState(state)
+        }
+    }
+
+    func ensureGuestBuild() async throws -> String? {
+        if let guestBuild { return guestBuild }
+        guard guest.isConnected else { return nil }
+        let epoch = pingEpoch
+        let body = try await guest.sendAsync(.ping, timeout: 8)
+        guard guest.isConnected, epoch == pingEpoch else { return nil }
+        if let readyVM {
+            confirmGuestPing(for: readyVM, body: body)
+        } else {
+            guestBuild = body["build"]?.string
+        }
+        return guestBuild
+    }
+
+    /// A guestd reply confirms startup even while the desktop is still loading.
+    func confirmGuestStartup(for instance: UUID, desktopReady: Bool) {
+        guard acceptsReadyVM(instance) else { return }
+        if desktopReady {
+            guiReady = true
+            bootText = nil
+        }
+        guard guestStartup != .ready else { return }
+        guestStartup = .ready
+        flushStartWaiters(for: instance, .success(()))
+    }
+
+    static func acceptsReadyVM(_ readyVM: UUID, current: UUID?, state: VMState) -> Bool {
+        current == readyVM && state == .running
+    }
+
+    func acceptsReadyVM(_ readyVM: UUID) -> Bool {
+        Self.acceptsReadyVM(readyVM, current: self.readyVM, state: vmState)
+    }
+
+    /// Sets the guest clock to the host's (after guestd connects and after the Mac wakes: a VM that
+    /// slept with it keeps the old time, breaking TLS / OAuth). Older guestd ignores the op.
+    func syncGuestClock() {
+        guard vmState == .running || vmState == .starting else { return }
+        guest.send(.syncTime(unixSecs: Int(Date().timeIntervalSince1970)))
+    }
+
+    func cancelWakeClockSync() {
+        wakeClockSyncID = nil
+        wakeClockSyncTask?.cancel()
+        wakeClockSyncTask = nil
+    }
+
+    private var resolvedWakeClockSyncDelays: [Duration] {
+        #if DEBUG
+        if let override = wakeClockSyncDelaysForTesting { return override }
+        #endif
+        return Self.defaultWakeClockSyncDelays
+    }
+
+    private func performGuestClockSyncAttempt() async -> Bool {
+        #if DEBUG
+        if let override = guestClockSyncAttemptForTesting {
+            return await override()
+        }
+        #endif
+        do {
+            _ = try await guest.sendAsync(.syncTime(unixSecs: Int(Date().timeIntervalSince1970)), timeout: 3)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Retries `sync_time` on a short bounded schedule (0 s / 1 s / 3 s) after Mac sleep/wake until
+    /// guestd confirms or the VM stops/restarts, avoiding stale guest clocks breaking TLS / OAuth.
+    func syncGuestClockWithRetry() {
+        cancelWakeClockSync()
+        guard vmState == .running || vmState == .starting else { return }
+        let targetVM = readyVM
+        let delays = resolvedWakeClockSyncDelays
+        let wakeID = UUID()
+        wakeClockSyncID = wakeID
+        wakeClockSyncTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.wakeClockSyncID == wakeID {
+                    self.wakeClockSyncID = nil
+                    self.wakeClockSyncTask = nil
+                }
+            }
+            for delay in delays {
+                if delay > .zero {
+                    do { try await ContinuousClock().sleep(for: delay) } catch { return }
+                }
+                guard !Task.isCancelled,
+                      self.wakeClockSyncID == wakeID,
+                      self.vmState == .running || self.vmState == .starting,
+                      self.readyVM == targetVM else { return }
+                if await self.performGuestClockSyncAttempt() { return }
+            }
+        }
+    }
+
+    /// Mac sleep/wake recovery: retries guest clock sync until confirmed (fixed-node network
+    /// gating and exit-IP verification are handled by `HostNetworkWatcher.hostWillSleep`/`hostDidWake`).
+    func handleHostWake() {
+        guard vmState == .running || vmState == .starting else { return }
+        syncGuestClockWithRetry()
+    }
+
+    // MARK: display scale (1x / 2x)
+
+    /// Window moved to another screen / the screen's scale changed (GuestDisplayView).
+    func screenChanged(_ screen: NSScreen?) {
+        let s = DisplayMetrics.scale(of: screen)
+        guard s != displayScale else { return }
+        displayScale = s
+        sendDisplayScale()
+    }
+
+    private func sendDisplayScale() {
+        guard guest.isConnected else { return }
+        guest.send(.displayScale(displayScale))
+    }
+
+    // MARK: color scheme (#288)
+
+    /// AppModel forwards every change of `NSApp.effectiveAppearance` (system switch or 偏好设置「外观」).
+    func setColorScheme(_ scheme: GuestColorScheme) {
+        guard scheme != colorScheme else { return }
+        colorScheme = scheme
+        sendColorScheme()
+    }
+
+    /// Best effort: an older guestd answers `ok: false` for the unknown op, which changes nothing here.
+    private func sendColorScheme() {
+        guard guest.isConnected else { return }
+        guest.send(.colorScheme(colorScheme))
+    }
+
+    // MARK: timezone sync (#453)
+
+    /// Effective network mode for timezone policy: any fixed-node account (configured or booted)
+    /// must never fall back to or observe the macOS host timezone.
+    private var geoTimeZoneMode: NetworkMode {
+        (config.network == .fixedNode || bootedMode == .fixedNode) ? .fixedNode : (bootedMode ?? config.network)
+    }
+
+    /// Resolves the IANA timezone for this guest while enforcing the anti-host-leak invariant.
+    func resolvedGuestTimeZone() -> String {
+        GeoTimeZone.resolve(
+            mode: geoTimeZoneMode,
+            liveProbeTimezone: liveProbe?.timezone,
+            persistedProbeTimezone: config.lastProbe?.timezone,
+            hostTimezone: self.hostTimeZoneIdentifier()
+        )
+    }
+
+    /// Best effort: an older guestd answers `ok: false` for the unknown op, which changes nothing here.
+    /// `lastSyncedGuestTimeZone` is recorded only after guestd confirms `ok: true` for the current
+    /// request generation. In `fixed_node` mode, a guest rejection of a non-`Etc/UTC` timezone
+    /// immediately falls back to `Etc/UTC` so a prior host timezone can never linger on the guest.
+    func syncGuestGeo(force: Bool = false) {
+        guard vmState == .running || vmState == .starting, guest.isConnected else { return }
+        let timezone = resolvedGuestTimeZone()
+        if !force, lastSyncedGuestTimeZone == timezone { return }
+        if force { lastSyncedGuestTimeZone = nil }
+        geoSyncGeneration &+= 1
+        let generation = geoSyncGeneration
+        sendGuestGeo(timezone,
+                     generation: generation,
+                     allowFallback: geoTimeZoneMode == .fixedNode && timezone != GeoTimeZone.fallback)
+    }
+
+    private func sendGuestGeo(_ timezone: String, generation: UInt64, allowFallback: Bool) {
+        guest.send(.syncGeo(timezone: timezone)) { [weak self] result in
+            guard let self, self.geoSyncGeneration == generation,
+                  self.vmState == .running || self.vmState == .starting,
+                  self.guest.isConnected else { return }
+            switch result {
+            case .success:
+                self.lastSyncedGuestTimeZone = timezone
+            case .failure(let error):
+                if allowFallback,
+                   self.geoTimeZoneMode == .fixedNode,
+                   timezone != GeoTimeZone.fallback,
+                   !(error is CancellationError) {
+                    self.sendGuestGeo(GeoTimeZone.fallback, generation: generation, allowFallback: false)
+                }
+            }
+        }
+    }
+
+    /// Forwarded by AppModel on `NSSystemTimeZoneDidChange`.
+    /// Only `host_direct` and `offline` VMs follow the host timezone; `fixed_node` is strictly ignored.
+    func handleHostTimeZoneChanged() {
+        guard geoTimeZoneMode != .fixedNode else { return }
+        syncGuestGeo()
+    }
+
+    func nextGuestClipboard(timeout: TimeInterval, completion: @escaping (String?) -> Void) {
+        let key = UUID()
+        clipboardWaiters[key] = completion
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.clipboardWaiters.removeValue(forKey: key)?(nil)
+        }
+    }
+
+    private func flushClipboardWaiters(_ text: String) {
+        let waiters = clipboardWaiters.values
+        clipboardWaiters.removeAll()
+        waiters.forEach { $0(text) }
+    }
+
+    static func claudeStatusErrorMessage(attempt: Int, error: Error) -> String? {
+        if attempt >= 8 {
+            return "暂时无法读取登录状态，请切换页面重试或重启环境"
+        }
+        if attempt >= 4 {
+            let reason = UserErrorFormatter.summary(error)
+            return "暂时无法读取登录状态（\(reason)），稍后自动重试"
+        }
+        return nil
+    }
+
+    /// Manually resets retry exhaustion and re-probes Claude login status.
+    func retryClaudeStatus() {
+        claudeRetry = 0
+        claudeStatusError = nil
+        refreshClaudeStatus()
+    }
+
+    /// Reads login + quota; retries quickly while booting so the overview never sits on
+    /// 「正在读取登录状态…」 for minutes, and surfaces a clear message if guestd can't answer.
+    /// The reply and its retries belong to the VM that sent the request: once that VM is replaced
+    /// they neither publish its status nor count against the new VM's retries.
+    func refreshClaudeStatus() {
+        #if DEBUG
+        if isUIPreviewAccount, claude != nil { return }
+        #endif
+        guard guest.isConnected else { return }
+        let instance = readyVM
+        guest.send(.claudeStatus, timeout: 8) { [weak self] r in
+            guard let self, self.readyVM == instance else { return }
+            switch r {
+            case .success(let body):
+                self.claude = ClaudeStatus(body: body)
+                self.claudeStatusError = nil
+                self.claudeRetry = 0
+            case .failure(let e):
+                self.claudeRetry += 1
+                if let msg = Self.claudeStatusErrorMessage(attempt: self.claudeRetry, error: e) {
+                    self.claudeStatusError = msg
+                }
+                if self.claudeRetry < 8 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        guard let self, self.readyVM == instance, self.vmState == .running,
+                              self.claude == nil else { return }
+                        self.refreshClaudeStatus()
+                    }
+                }
+            }
+        }
+    }
+
+    var hasActiveTerminalSessions: Bool {
+        vmState == .running && (terminal.isLive || externalSessions > 0)
+    }
+
+    // MARK: browser view
+
+    func displayView() -> GuestDisplayView {
+        let visibleVM = lifecycleRefusal == nil ? vm : nil
+        if let v = vmView { v.setGuestMachine(visibleVM); return v }
+        let v = GuestDisplayView(runtime: self)
+        v.setGuestMachine(visibleVM)
+        vmView = v
+        return v
+    }
+
+    // MARK: control-socket sessions
+
+    func externalSessionOpened() { externalSessions += 1 }
+    func externalSessionClosed() { externalSessions = max(0, externalSessions - 1) }
+
+    /// Active terminal work that a shutdown would kill (design: confirm before 关机).
+    var hasActiveTerminal: Bool { terminal.isLive || terminal.connecting || externalSessions > 0 }
+}
+
+/// Real pixels for the VZ scanout and the 1x / 2x scale handed to the guest.
+enum DisplayMetrics {
+    static func scale(of screen: NSScreen?) -> Int {
+        ((screen ?? NSScreen.main)?.backingScaleFactor ?? 2) >= 1.5 ? 2 : 1
+    }
+
+    /// The screen's size in physical pixels (VZ then follows the window via automaticallyReconfiguresDisplay).
+    static func initialPixels(screen: NSScreen?) -> CGSize {
+        guard let s = screen ?? NSScreen.main else { return CGSize(width: 2560, height: 1600) }
+        return pixels(points: s.frame.size, scale: s.backingScaleFactor)
+    }
+
+    static func pixels(points: CGSize, scale: CGFloat) -> CGSize {
+        let k = max(1, scale)
+        return CGSize(width: max(1024, (points.width * k).rounded()), height: max(640, (points.height * k).rounded()))
+    }
+}
