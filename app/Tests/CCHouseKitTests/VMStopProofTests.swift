@@ -317,6 +317,96 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertNil(rt.lifecycleRefusal)
     }
 
+    /// A desktop-app revocation failure force-stops the VM while a plugin edit awaits its proof: the
+    /// edit ends logically, but its store reservation blocks re-entry until VZ confirms the stop.
+    func testForcedStopDuringPluginEditKeepsReservationUntilConfirmedStop() async throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        wedgeTarget(rt, machine)
+        let permit = try XCTUnwrap(rt.beginPluginEdit("demo"))
+        XCTAssertTrue(rt.ownsPluginStopPermit(permit))
+
+        XCTAssertTrue(rt.stop(force: true))
+        XCTAssertEqual(rt.vmState, .stopping)
+        XCTAssertNil(rt.pluginBeingEdited, "the edit is cancelled at once")
+        XCTAssertFalse(rt.ownsPluginStopPermit(permit), "a pending proof can no longer succeed")
+        rt.finishPluginEdit(permit)
+        XCTAssertNil(rt.beginPluginEdit("demo"), "no re-entry while stopping, before any wedge claim")
+        XCTAssertNil(store.reserve(.configurePlugin, for: id))
+        XCTAssertNil(rt.beginOperation(.reset))
+
+        let wedged = await waitUntil { rt.stopWedged }
+        XCTAssertTrue(wedged)
+        XCTAssertEqual(MediaOccupancy.shared.owners(of: store.paths.accountDir(id)), [permit])
+        XCTAssertNil(rt.beginPluginEdit("demo"), "no re-entry while wedged")
+        XCTAssertNil(store.reserve(.configurePlugin, for: id))
+
+        settle(machine)
+        XCTAssertEqual(rt.vmState, .stopped)
+        let next = try XCTUnwrap(rt.beginPluginEdit("demo"), "a confirmed stop hands the reservation back")
+        rt.finishPluginEdit(next)
+        XCTAssertEqual(store.state(of: id), .idle)
+    }
+
+    func testPluginEditRefusedWhileOrdinaryStopIsPending() throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        wedgeTarget(rt, machine)
+        rt.stopGraceForTesting = 60
+        XCTAssertTrue(rt.stop())
+        XCTAssertEqual(rt.vmState, .stopping)
+        XCTAssertNil(rt.beginPluginEdit("demo"))
+        XCTAssertEqual(store.state(of: id), .idle)
+    }
+
+    /// A start awaiting guestd fails once when a concurrent stop wedges; the late stop adds nothing.
+    func testWedgeFailsPendingStartOnceAndLateStopDoesNotCallAgain() async throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        var results: [String] = []
+        _ = rt.beginStartAttempt(mode: .offline, bootLabel: nil) { result in
+            switch result {
+            case .success: results.append("ok")
+            case .failure(let error): results.append(String(describing: error))
+            }
+        }
+        wedgeTarget(rt, machine)
+        XCTAssertEqual(rt.pendingStartCount, 1)
+
+        XCTAssertTrue(rt.stop(immediate: true))
+        let wedged = await waitUntil { rt.stopWedged }
+        XCTAssertTrue(wedged)
+        XCTAssertEqual(results, ["环境未能停止，请重启 cchouse"])
+        XCTAssertEqual(rt.pendingStartCount, 0)
+
+        settle(machine)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertEqual(results.count, 1, "the late terminal state does not call the start back again")
+    }
+
+    /// Quit arrives while an owned stop is pending: permits are revoked at once, yet the claim made at
+    /// the later timeout still names the original owner.
+    func testQuitBeforeStopTimeoutKeepsOwnerIdentityOnClaim() async throws {
+        let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()
+        defer { settle(machine) }
+        wedgeTarget(rt, machine)
+        rt.stopGraceForTesting = 0.2
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
+        XCTAssertTrue(rt.stop(owner: permit))
+        XCTAssertEqual(rt.vmState, .stopping)
+
+        store.closeAccountWrites()
+        rt.closeAdmission()
+        XCTAssertNil(rt.operation, "quit closes writes immediately")
+        XCTAssertFalse(store.accountWritesOpen)
+
+        let claimed = await waitUntil { MediaOccupancy.shared.occupies(store.paths.accountDir(id)) }
+        XCTAssertTrue(claimed)
+        XCTAssertEqual(MediaOccupancy.shared.owners(of: store.paths.accountDir(id)), [permit])
+        XCTAssertNil(rt.operation)
+        XCTAssertEqual(rt.vmState, .stopped, "quit tears down without waiting for VZ")
+    }
+
     /// Between `ProvisioningVM` claiming the maintenance VM and `runOffline` throwing, nothing joins.
     func testSecondStartCannotJoinUpgradeOnceItsVMIsClaimed() async throws {
         let store = try fixture(), rt = try runtime(store), machine = UnstoppedMachine()

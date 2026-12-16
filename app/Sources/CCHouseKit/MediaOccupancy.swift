@@ -72,6 +72,14 @@ final class MediaOccupancy: @unchecked Sendable {
         return lock.withLock { claims.values.contains { $0.media.contains { Self.overlaps($0, path) } } }
     }
 
+    /// Owner identities recorded by the claims overlapping `url`.
+    func owners(of url: URL) -> [AccountTxn.Permit] {
+        let path = Self.key(url)
+        return lock.withLock {
+            claims.values.filter { $0.media.contains { Self.overlaps($0, path) } }.compactMap(\.permit)
+        }
+    }
+
     var isEmpty: Bool { lock.withLock { claims.isEmpty } }
 
     /// Runs `body` once, on main, when no claim overlaps `url` any longer (immediately if none does).
