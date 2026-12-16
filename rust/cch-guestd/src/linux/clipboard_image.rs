@@ -1,18 +1,20 @@
-use std::{io, process::Stdio, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     sync::Mutex,
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout_at},
+    time::{Instant, sleep_until},
 };
 
-use super::user::{GuestUser, Spawn};
+use super::digest::sha256_hex;
 use crate::protocol::{
     ClipboardImageBegin, ClipboardImageChunk, MAX_CLIPBOARD_IMAGE_CHUNK, invalid,
 };
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// Upper bound on verifying one committed image, in addition to its upload TTL.
+const VERIFY_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Images {
@@ -82,10 +84,14 @@ impl Images {
         result
     }
 
-    pub(super) async fn commit(
+    pub(super) fn commit(&mut self, id: &str) -> io::Result<(Vec<u8>, Duration)> {
+        self.commit_with(id, sha256_hex)
+    }
+
+    fn commit_with(
         &mut self,
         id: &str,
-        user: &GuestUser,
+        digest: impl FnOnce(&[u8]) -> String,
     ) -> io::Result<(Vec<u8>, Duration)> {
         if let Err(error) = self.pending(id) {
             self.clear();
@@ -96,12 +102,16 @@ impl Images {
         if pending.bytes.len() != pending.total {
             return Err(invalid("clipboard image length does not match"));
         }
-        let deadline = pending
-            .deadline
-            .min(Instant::now() + Duration::from_secs(2));
-        timeout_at(deadline, verify_hash(user, &pending.bytes, &pending.sha256))
-            .await
-            .map_err(|_| invalid("clipboard image verification timed out"))??;
+        // At most MAX_CLIPBOARD_IMAGE bytes are hashed in process; no helper sees the image.
+        // Verification must finish before the upload expires and within its own budget.
+        let deadline = pending.deadline.min(Instant::now() + VERIFY_BUDGET);
+        let matches = digest(&pending.bytes) == pending.sha256;
+        if Instant::now() >= deadline {
+            return Err(invalid("clipboard image verification timed out"));
+        }
+        if !matches {
+            return Err(invalid("clipboard image SHA-256 does not match"));
+        }
         Ok((pending.bytes, pending.ttl))
     }
 
@@ -135,73 +145,24 @@ fn decode(encoded: &str, pending: &mut Pending) -> io::Result<()> {
     if count > MAX_CLIPBOARD_IMAGE_CHUNK || count > pending.total - pending.bytes.len() {
         return Err(invalid("clipboard image chunk exceeds its byte budget"));
     }
-    let value = |byte| match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(bad()),
-    };
-    let mut groups = encoded.as_bytes().chunks_exact(4);
-    let last = groups.next_back().expect("at least one full group");
-    for group in groups {
-        let (a, b, c, d) = (
-            value(group[0])?,
-            value(group[1])?,
-            value(group[2])?,
-            value(group[3])?,
-        );
-        pending
-            .bytes
-            .extend([a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]);
-    }
-    let (a, b) = (value(last[0])?, value(last[1])?);
-    pending.bytes.push(a << 2 | b >> 4);
-    if padding < 2 {
-        let c = value(last[2])?;
-        pending.bytes.push(b << 4 | c >> 2);
-        if padding == 0 {
-            pending.bytes.push(c << 6 | value(last[3])?);
-        } else if c & 3 != 0 {
-            return Err(bad());
+    // The standard engine rejects non-canonical padding and non-zero trailing bits, and
+    // decode_slice never writes past the exact decoded length, so the buffer never regrows.
+    let start = pending.bytes.len();
+    pending.bytes.resize(start + count, 0);
+    match STANDARD.decode_slice(encoded, &mut pending.bytes[start..]) {
+        Ok(written) if written == count => Ok(()),
+        _ => {
+            pending.bytes.truncate(start);
+            Err(bad())
         }
-    } else if b & 15 != 0 {
-        return Err(bad());
     }
-    Ok(())
-}
-
-/// Coreutils is part of the Debian guest image. The fixed helper receives bytes
-/// through stdin, runs as the guest user and has no access to the control channel.
-async fn verify_hash(user: &GuestUser, bytes: &[u8], expected: &str) -> io::Result<()> {
-    let mut child = user
-        .command("/usr/bin/sha256sum", Spawn::default())?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = child.stdin.take().expect("piped stdin");
-    let mut output = child.stdout.take().expect("piped stdout").take(69);
-    let mut digest = Vec::with_capacity(69);
-    tokio::try_join!(
-        async {
-            input.write_all(bytes).await?;
-            drop(input);
-            Ok(())
-        },
-        output.read_to_end(&mut digest),
-    )?;
-    if !child.wait().await?.success() || digest.strip_suffix(b"  -\n") != Some(expected.as_bytes())
-    {
-        return Err(invalid("clipboard image SHA-256 does not match"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{linux::state::tests::Scratch, protocol::MAX_CLIPBOARD_IMAGE};
+    use crate::protocol::MAX_CLIPBOARD_IMAGE;
+    use tokio::time::timeout_at;
 
     const HASH: &str = "4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6";
     const ENCODED_PNG_MAGIC: &str = "iVBORw0KGgo=";
@@ -246,26 +207,55 @@ mod tests {
 
     #[tokio::test]
     async fn commit_checks_order_length_digest_and_replacement() {
-        let scratch = Scratch::new("image-hash");
-        let user = GuestUser::current(scratch.0.clone());
         let pending = Arc::new(Mutex::new(Images::default()));
         let mut receiver = pending.lock().await;
-        assert!(receiver.commit("png", &user).await.is_err());
+        assert!(receiver.commit("png").is_err());
         receiver.begin(begin("old", 8, HASH), &pending);
         receiver.begin(begin("new", 8, HASH), &pending);
-        assert!(receiver.commit("old", &user).await.is_err());
+        assert!(receiver.commit("old").is_err());
         for (total, hash) in [(9, HASH), (8, &"0".repeat(64))] {
             receiver.begin(begin("png", total, hash), &pending);
             receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
-            assert!(receiver.commit("png", &user).await.is_err());
+            assert!(receiver.commit("png").is_err());
             assert!(receiver.pending.is_none());
         }
         receiver.begin(begin("png", 8, HASH), &pending);
         receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
-        let (bytes, ttl) = receiver.commit("png", &user).await.unwrap();
+        let (bytes, ttl) = receiver.commit("png").unwrap();
         assert_eq!(bytes, PNG_MAGIC);
         assert_eq!(ttl, Duration::from_secs(30));
-        assert!(receiver.commit("png", &user).await.is_err());
+        assert!(receiver.commit("png").is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_fails_when_the_deadline_passes_during_hashing() {
+        let pending = Arc::new(Mutex::new(Images::default()));
+        let mut receiver = pending.lock().await;
+        // The upload TTL expires while the digest is computed.
+        let mut request = begin("png", 8, HASH);
+        request.ttl_ms = Some(1_000);
+        receiver.begin(request, &pending);
+        receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
+        let slow = |bytes: &[u8]| {
+            std::thread::sleep(Duration::from_millis(1_100));
+            sha256_hex(bytes)
+        };
+        assert!(receiver.commit_with("png", slow).is_err());
+        assert!(receiver.pending.is_none());
+
+        // The verify budget is exhausted although the upload TTL is still open.
+        receiver.begin(begin("png", 8, HASH), &pending);
+        receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
+        let slower = |bytes: &[u8]| {
+            std::thread::sleep(VERIFY_BUDGET + Duration::from_millis(100));
+            sha256_hex(bytes)
+        };
+        assert!(receiver.commit_with("png", slower).is_err());
+        assert!(receiver.pending.is_none());
+
+        receiver.begin(begin("png", 8, HASH), &pending);
+        receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
+        assert!(receiver.commit_with("png", sha256_hex).is_ok());
     }
 
     #[tokio::test]

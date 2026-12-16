@@ -14,37 +14,35 @@
 
 use std::{
     ffi::{CStr, CString},
-    fs::{self, File, Permissions},
-    io::{self, Read, Write},
+    fs::{self, File},
+    io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt},
         },
     },
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[cfg(target_os = "linux")]
 use std::{sync::Arc, time::Duration};
 
+use super::{
+    digest::sha256_hex,
+    fs_safe::{self, DirSync, Replace, TempName, open_dir},
+};
 use crate::chromium_meta::parse_status_real_uid;
 #[cfg(target_os = "linux")]
 use super::user::{GuestUser, Spawn, bounded_output};
 
 /// Maximum size of any managed stock file read during boot refresh.
 const MAX_MANAGED_FILE_BYTES: u64 = 1024 * 1024;
-const TEMP_ATTEMPTS: usize = 8;
-const DIR_OPEN_FLAGS: libc::c_int =
-    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 #[cfg(target_os = "linux")]
 const OPENBOX_RECONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const SYSTEMD_USER_RELOAD_TIMEOUT: Duration = Duration::from_secs(2);
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ownership {
@@ -347,23 +345,13 @@ pub(crate) fn refresh_entry_in_root(
     };
 
     // Open target file without following symlinks and without blocking on FIFOs.
-    // SAFETY: parent is an open directory fd and leaf is a single NUL-terminated component.
-    let existing_fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if existing_fd < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::NotFound {
+    let existing_file = match fs_safe::open_leaf(&parent, &leaf) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(RefreshOutcome::Missing);
         }
-        return Err(error);
-    }
-
-    let existing_file = File::from(owned(existing_fd)?);
+        Err(error) => return Err(error),
+    };
     let meta = existing_file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(io::Error::new(
@@ -426,7 +414,21 @@ pub(crate) fn refresh_entry_in_root(
         Ownership::Root if unsafe { libc::geteuid() } == 0 => Some((ids.root_uid, ids.root_gid)),
         _ => None,
     };
-    atomic_replace_in_dir(&parent, &leaf, entry.target_bytes, entry.mode, chown_to)?;
+    fs_safe::replace_file(
+        &parent,
+        &leaf,
+        entry.target_bytes,
+        &Replace {
+            temp: TempName {
+                prefix: ".cch-refresh.",
+                suffix: ".tmp",
+            },
+            mode: entry.mode,
+            chown_to,
+            // The refreshed file is already published; boot must not fail on the directory fsync.
+            dir_sync: DirSync::BestEffort,
+        },
+    )?;
     Ok(RefreshOutcome::Refreshed)
 }
 
@@ -542,100 +544,6 @@ fn verify_user_dir(dir: &File, ids: OwnerIds) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn atomic_replace_in_dir(
-    parent: &File,
-    leaf: &CStr,
-    content: &[u8],
-    mode: u32,
-    chown_to: Option<(u32, u32)>,
-) -> io::Result<()> {
-    let mut created = None;
-    for _ in 0..TEMP_ATTEMPTS {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_name = CString::new(format!(".cch-refresh.{}.{seq}.tmp", std::process::id()))
-            .map_err(io::Error::other)?;
-        // SAFETY: parent is an open directory fd, temp_name is NUL-terminated, and mode is
-        // passed for O_CREAT.
-        let fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                temp_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if fd >= 0 {
-            created = Some((temp_name, owned(fd)?));
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
-    let (temp_name, tmp_fd) = created.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate unique refresh temp file",
-        )
-    })?;
-
-    let result = (|| -> io::Result<()> {
-        let mut file = File::from(tmp_fd);
-        file.write_all(content)?;
-        if let Some((uid, gid)) = chown_to {
-            // SAFETY: file is an open descriptor owned by this function.
-            checked(unsafe { libc::fchown(file.as_raw_fd(), uid, gid) })?;
-        }
-        // Apply exact mode via fchmod so process umask cannot alter permissions.
-        file.set_permissions(Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        drop(file);
-        // SAFETY: parent is an open directory fd and both names are single NUL-terminated
-        // components. renameat replaces the directory entry atomically without following symlinks.
-        checked(unsafe {
-            libc::renameat(
-                parent.as_raw_fd(),
-                temp_name.as_ptr(),
-                parent.as_raw_fd(),
-                leaf.as_ptr(),
-            )
-        })
-    })();
-
-    if result.is_err() {
-        // SAFETY: clean up the temp file created in parent.
-        unsafe {
-            libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0);
-        }
-        return result;
-    }
-
-    if let Err(error) = parent.sync_all() {
-        eprintln!("cch-guestd: warning: could not fsync parent dir after refresh: {error}");
-    }
-    Ok(())
-}
-
-fn checked(value: libc::c_int) -> io::Result<()> {
-    if value < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn owned(fd: RawFd) -> io::Result<OwnedFd> {
-    checked(fd)?;
-    // SAFETY: caller passes a newly created file descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn open_dir(at: libc::c_int, path: &CStr) -> io::Result<OwnedFd> {
-    // SAFETY: path is NUL-terminated and flags do not include O_CREAT.
-    owned(unsafe { libc::openat(at, path.as_ptr(), DIR_OPEN_FLAGS) })
 }
 
 /// Runs `work` inside a dedicated single-use OS thread whose credentials are permanently dropped
@@ -835,125 +743,22 @@ async fn reload_systemd_user(user: Arc<GuestUser>) {
     }
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 returning a lowercase 64-character hex digest.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    const INIT: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    let mut state = INIT;
-    let mut chunks = data.chunks_exact(64);
-    for chunk in chunks.by_ref() {
-        let block: &[u8; 64] = chunk.try_into().expect("64-byte SHA-256 block");
-        compress(&mut state, block);
-    }
-
-    let rem = chunks.remainder();
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let padded_len = if rem.len() < 56 { 64 } else { 128 };
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    pad[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
-
-    let first: &[u8; 64] = pad[..64].try_into().expect("first padded block");
-    compress(&mut state, first);
-    if padded_len == 128 {
-        let second: &[u8; 64] = pad[64..128].try_into().expect("second padded block");
-        compress(&mut state, second);
-    }
-
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in state {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         collections::BTreeSet,
-        fs,
+        fs::{self, Permissions},
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         path::{Path, PathBuf},
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
     };
 
     use super::*;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempRoot(PathBuf);
 

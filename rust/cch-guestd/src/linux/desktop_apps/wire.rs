@@ -125,10 +125,7 @@ mod tests {
 
     #[test]
     fn full_revocation_frame_matches_the_frozen_contract() {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
+        use crate::linux::digest::sha256_hex;
 
         let frame = payload("policy_full");
         assert_eq!(MAX_POLICY, 44_685);
@@ -143,20 +140,9 @@ mod tests {
         );
         assert!(parse(extra.as_bytes()).is_err());
 
-        let mut sha = Command::new("/usr/bin/sha256sum")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        sha.stdin
-            .take()
-            .unwrap()
-            .write_all(vector("policy_full").as_bytes())
-            .unwrap();
-        assert!(
-            String::from_utf8(sha.wait_with_output().unwrap().stdout)
-                .unwrap()
-                .starts_with("20e1c498e3fb836c30b8ee2c2a9b91ac0ce6cc7a10baef8fd67f788e19895629 ")
+        assert_eq!(
+            sha256_hex(vector("policy_full").as_bytes()),
+            "20e1c498e3fb836c30b8ee2c2a9b91ac0ce6cc7a10baef8fd67f788e19895629"
         );
     }
 }

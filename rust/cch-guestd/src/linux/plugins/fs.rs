@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, PermissionsExt},
@@ -13,25 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in crate::linux) use super::super::fs_safe::{checked, owned};
 use super::super::share::mount_id;
 use super::super::share::open_dir;
 
 pub(in crate::linux) fn invalid() -> io::Error {
     io::Error::other("unverified plugin filesystem")
-}
-
-pub(in crate::linux) fn checked(value: libc::c_int) -> io::Result<()> {
-    if value < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-pub(in crate::linux) fn owned(fd: RawFd) -> io::Result<OwnedFd> {
-    checked(fd)?;
-    // SAFETY: the caller passes the return value of an fd-creating syscall.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 pub(in crate::linux) fn path(dir: &impl AsRawFd) -> PathBuf {

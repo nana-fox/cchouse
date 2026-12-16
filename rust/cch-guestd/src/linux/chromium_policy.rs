@@ -1,22 +1,17 @@
 use std::{
-    ffi::CString,
-    fs::{File, Permissions},
-    io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
-    },
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::plugins::fs::{checked, ensure_dir, open_absolute, owned};
+use super::{
+    fs_safe::{self, DirSync, Replace, TempName},
+    plugins::fs::{ensure_dir, open_absolute},
+};
 use crate::chromium_meta::MANAGED_POLICY_CONTENT;
 
 const POLICY_DIR: &str = "/etc/chromium";
 const POLICY_FILE: &std::ffi::CStr = c"cchouse.json";
-const TEMP_ATTEMPTS: usize = 8;
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Idempotently ensures `/etc/chromium/policies/managed/cchouse.json` matches the curated managed
 /// policy on normal boot, atomically replacing the file whenever its content or mode differs.
@@ -50,112 +45,62 @@ fn ensure_managed_policy_at(etc_chromium: &Path, owner_uid: u32, owner_gid: u32)
     let managed = ensure_dir(&policies, c"managed", owner_uid, owner_gid, 0o755, false)?;
 
     // Check existing policy file without following symlinks.
-    // SAFETY: managed is an open directory fd and POLICY_FILE is NUL-terminated.
-    let existing = unsafe {
-        libc::openat(
-            managed.as_raw_fd(),
-            POLICY_FILE.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if existing >= 0 {
-        let file = File::from(owned(existing)?);
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.uid() != owner_uid
-            || meta.gid() != owner_gid
-            || meta.nlink() != 1
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "unsafe Chromium managed policy file",
-            ));
-        }
-        if meta.mode() & 0o7777 == 0o644 && meta.len() == MANAGED_POLICY_CONTENT.len() as u64 {
-            let mut bytes = Vec::with_capacity(MANAGED_POLICY_CONTENT.len() + 1);
-            file.take(MANAGED_POLICY_CONTENT.len() as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes == MANAGED_POLICY_CONTENT {
-                return Ok(());
+    match fs_safe::open_leaf(&managed, POLICY_FILE) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file()
+                || meta.uid() != owner_uid
+                || meta.gid() != owner_gid
+                || meta.nlink() != 1
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe Chromium managed policy file",
+                ));
+            }
+            if meta.mode() & 0o7777 == 0o644 && meta.len() == MANAGED_POLICY_CONTENT.len() as u64 {
+                let mut bytes = Vec::with_capacity(MANAGED_POLICY_CONTENT.len() + 1);
+                file.take(MANAGED_POLICY_CONTENT.len() as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes == MANAGED_POLICY_CONTENT {
+                    return Ok(());
+                }
             }
         }
-    } else {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(error);
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
 
-    let mut created = None;
-    for _ in 0..TEMP_ATTEMPTS {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_name = CString::new(format!(".cchouse.json.tmp.{}.{seq}", std::process::id()))
-            .map_err(io::Error::other)?;
-        // SAFETY: managed is an open directory fd, temp_name is NUL-terminated, and mode is provided
-        // for O_CREAT.
-        let fd = unsafe {
-            libc::openat(
-                managed.as_raw_fd(),
-                temp_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o644,
-            )
-        };
-        if fd >= 0 {
-            created = Some((temp_name, owned(fd)?));
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
-    let (temp_name, tmp_fd) = created.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate unique Chromium policy temp file",
-        )
-    })?;
-
-    let result = (|| -> io::Result<()> {
-        let mut file = File::from(tmp_fd);
-        // SAFETY: file is an open descriptor owned by this function.
-        checked(unsafe { libc::fchown(file.as_raw_fd(), owner_uid, owner_gid) })?;
-        // Apply 0644 explicitly via fchmod so process umask cannot hide the policy from the guest user.
-        file.set_permissions(Permissions::from_mode(0o644))?;
-        file.write_all(MANAGED_POLICY_CONTENT)?;
-        file.sync_all()?;
-        drop(file);
-        // SAFETY: managed is an open directory fd and both names are single NUL-terminated components.
-        checked(unsafe {
-            libc::renameat(
-                managed.as_raw_fd(),
-                temp_name.as_ptr(),
-                managed.as_raw_fd(),
-                POLICY_FILE.as_ptr(),
-            )
-        })?;
-        managed.sync_all()
-    })();
-
-    if result.is_err() {
-        // SAFETY: clean up the temp file we just created in managed.
-        unsafe {
-            libc::unlinkat(managed.as_raw_fd(), temp_name.as_ptr(), 0);
-        }
-    }
-    result
+    // The owner is set explicitly and 0644 applied via fchmod so process umask cannot hide the
+    // policy from the guest user.
+    fs_safe::replace_file(
+        &managed,
+        POLICY_FILE,
+        MANAGED_POLICY_CONTENT,
+        &Replace {
+            temp: TempName {
+                prefix: ".cchouse.json.tmp.",
+                suffix: "",
+            },
+            mode: 0o644,
+            chown_to: Some((owner_uid, owner_gid)),
+            dir_sync: DirSync::Required,
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs::{self, Permissions},
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
     };
 
     use super::*;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir(PathBuf);
 

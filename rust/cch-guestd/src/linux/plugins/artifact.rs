@@ -17,6 +17,8 @@ use std::{
 
 use super::{
     super::{
+        digest,
+        fs_safe::rename_noreplace,
         share::{mount_id, open_dir},
         state::boot_id,
     },
@@ -228,17 +230,7 @@ fn copy_verified(
         check_tree(&staging, local_mount, spec)?;
         staging.sync_all()?;
         // The parent and destination are both root-owned. Do not overwrite another tree.
-        safe::checked(unsafe {
-            // The static musl guest build does not export a renameat2 wrapper.
-            libc::syscall(
-                libc::SYS_renameat2,
-                parent.as_raw_fd(),
-                temporary.as_ptr(),
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            ) as libc::c_int
-        })?;
+        rename_noreplace(parent, &temporary, name)?;
         parent.sync_all()
     })();
     if result.is_err() {
@@ -410,23 +402,9 @@ pub(in crate::linux) fn memory_file() -> io::Result<File> {
     Ok(safe::owned(fd)?.into())
 }
 
-// Use the base image's coreutils implementation, as the clipboard path does. No
-// filenames or manifest values are passed as arguments to the digest helper.
+/// Streams the open file through SHA-256 in process; its bytes are never reopened by path.
 pub(in crate::linux) fn sha256(file: File) -> io::Result<String> {
-    let output = Command::new("/usr/bin/sha256sum")
-        .env_clear()
-        .stdin(Stdio::from(file))
-        .stderr(Stdio::null())
-        .output()?;
-    let digest = std::str::from_utf8(&output.stdout)
-        .ok()
-        .and_then(|output| output.strip_suffix("  -\n"))
-        .filter(|value| wire::hex(value, 64))
-        .ok_or_else(safe::invalid)?;
-    if !output.status.success() {
-        return Err(safe::invalid());
-    }
-    Ok(digest.to_owned())
+    digest::sha256_reader(file)
 }
 
 fn verify_nfc<'a>(mut names: impl Iterator<Item = &'a str>) -> io::Result<()> {
