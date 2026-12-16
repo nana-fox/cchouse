@@ -928,7 +928,7 @@ cch plugin rm <扩展>                              全局卸载
 | INV-LIFECYCLE | 删号提交前后崩溃回放、`plugin_instance` 缺失与旧版日志兼容、实例 UUID 不匹配不删、同名重建；`plugins.json` 损坏时保留原件与令牌；卸载冻结、晚到启用被拒、中断续做；卸载遇无法读取的设置进入 `pending_accounts`、修复后续做；运行中账号从未启用过目标扩展时经 `stop_ids` 得到 `absent` 完成卸载，不卡在 `removing`；对账快照读取后卸载标记生效则不再下发该项；`on`/`off` 在 `.starting`/`.stopping`/`.stopped`/`.running` 各自的返回与超时；加锁顺序无死锁；孤儿清扫各分支 | `AccountCrashTests` 扩展 `SIGKILL` 断点 | 停机/重启保留端口与令牌；重置后重新对账 | 卸载与删号端到端 | PR-3 |
 | INV-OSS | — | `scripts/privacy-audit.sh` 零发现 | — | — | 每个 PR |
 
-CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch p -- …` 回退）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵并补齐离屏渲染校验，矩阵与离屏渲染须覆盖 §8.3 全部 20 行与「扩展库无法读取」等失败态的概览级投影，不提交渲染 PNG。
+CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch p -- …` 回退）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵并补齐离屏渲染校验，不提交渲染 PNG。§8.3 全部 20 行与「扩展库无法读取」概览级投影由 L2 文本矩阵（`UXMatrixTests`）逐行覆盖；离屏渲染（`UXSnapshotTests`）覆盖其中的代表性状态与失败态，清单见 [UX 规格 §11.4](../ux/README.md#114-l2--l3-覆盖)。
 
 ## 11. PR 拆分与交接
 
