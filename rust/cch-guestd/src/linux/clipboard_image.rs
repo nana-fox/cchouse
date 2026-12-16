@@ -13,6 +13,8 @@ use crate::protocol::{
 };
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// Upper bound on verifying one committed image, in addition to its upload TTL.
+const VERIFY_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Images {
@@ -83,6 +85,14 @@ impl Images {
     }
 
     pub(super) fn commit(&mut self, id: &str) -> io::Result<(Vec<u8>, Duration)> {
+        self.commit_with(id, sha256_hex)
+    }
+
+    fn commit_with(
+        &mut self,
+        id: &str,
+        digest: impl FnOnce(&[u8]) -> String,
+    ) -> io::Result<(Vec<u8>, Duration)> {
         if let Err(error) = self.pending(id) {
             self.clear();
             return Err(error);
@@ -93,7 +103,13 @@ impl Images {
             return Err(invalid("clipboard image length does not match"));
         }
         // At most MAX_CLIPBOARD_IMAGE bytes are hashed in process; no helper sees the image.
-        if sha256_hex(&pending.bytes) != pending.sha256 {
+        // Verification must finish before the upload expires and within its own budget.
+        let deadline = pending.deadline.min(Instant::now() + VERIFY_BUDGET);
+        let matches = digest(&pending.bytes) == pending.sha256;
+        if Instant::now() >= deadline {
+            return Err(invalid("clipboard image verification timed out"));
+        }
+        if !matches {
             return Err(invalid("clipboard image SHA-256 does not match"));
         }
         Ok((pending.bytes, pending.ttl))
@@ -209,6 +225,37 @@ mod tests {
         assert_eq!(bytes, PNG_MAGIC);
         assert_eq!(ttl, Duration::from_secs(30));
         assert!(receiver.commit("png").is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_fails_when_the_deadline_passes_during_hashing() {
+        let pending = Arc::new(Mutex::new(Images::default()));
+        let mut receiver = pending.lock().await;
+        // The upload TTL expires while the digest is computed.
+        let mut request = begin("png", 8, HASH);
+        request.ttl_ms = Some(1_000);
+        receiver.begin(request, &pending);
+        receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
+        let slow = |bytes: &[u8]| {
+            std::thread::sleep(Duration::from_millis(1_100));
+            sha256_hex(bytes)
+        };
+        assert!(receiver.commit_with("png", slow).is_err());
+        assert!(receiver.pending.is_none());
+
+        // The verify budget is exhausted although the upload TTL is still open.
+        receiver.begin(begin("png", 8, HASH), &pending);
+        receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
+        let slower = |bytes: &[u8]| {
+            std::thread::sleep(VERIFY_BUDGET + Duration::from_millis(100));
+            sha256_hex(bytes)
+        };
+        assert!(receiver.commit_with("png", slower).is_err());
+        assert!(receiver.pending.is_none());
+
+        receiver.begin(begin("png", 8, HASH), &pending);
+        receiver.chunk(chunk("png", ENCODED_PNG_MAGIC)).unwrap();
+        assert!(receiver.commit_with("png", sha256_hex).is_ok());
     }
 
     #[tokio::test]
