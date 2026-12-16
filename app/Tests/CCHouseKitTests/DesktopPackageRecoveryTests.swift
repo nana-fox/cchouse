@@ -598,6 +598,89 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertFalse(extra.contains("desktop_activate"), "activateApp must not transmit desktop_activate when network ticket is revoked: \(extra)")
     }
 
+    func testFocusAppSucceedsWhileNetworkDisconnectedAndActivateAppRejects() async throws {
+        let fixture = try Fixture(installed: true, share: true, fixed: true)
+        defer { fixture.close() }
+        let runtime = fixture.runtime
+        let vm = try XCTUnwrap(runtime.readyVM)
+        let gate = runtime.hostRevocation.netGate
+        let generation = gate.current
+        runtime.gatewayDidArm(4, generation: generation)
+        runtime.gatewayStateChanged(.connected, epoch: 4, instance: vm)
+        XCTAssertTrue(runtime.desktopNetworkReady)
+
+        let catalog = runtime.store.desktopCatalog
+        catalog.artifacts = DesktopArtifactStore(
+            paths: runtime.paths,
+            https: PluginHTTPS(testProtocol: OfflineURLProtocol.self)
+        )
+        catalog.reload()
+
+        fixture.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+        let instance = DesktopGuest.newID()
+        try await fixture.guest.handshake(installed: true, window: instance)
+        let initialPolicy = try await fixture.guest.request("desktop_policy")
+        XCTAssertEqual(initialPolicy["allow_launch"]?.bool, true)
+        try await eventually { runtime.desktopAppProjection.admission == .available }
+
+        // Real network disconnect/pause drives desktopNetworkReady to false and projection admission to .offline.
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 4, instance: vm)
+        XCTAssertFalse(runtime.desktopNetworkReady)
+        XCTAssertEqual(runtime.desktopAppProjection.admission, .offline)
+        let offlinePolicy = try await fixture.guest.request("desktop_policy")
+        XCTAssertEqual(offlinePolicy["allow_launch"]?.bool, false)
+
+        // Existing window focus via focusApp() must still succeed while offline.
+        let focus = Task { try await runtime.desktopApps.focusApp() }
+        let activation = try await fixture.guest.request("desktop_activate")
+        XCTAssertEqual(activation["target"]?.string, "app")
+        XCTAssertEqual(activation["instance_id"]?.string, instance)
+        XCTAssertEqual(activation["policy_generation"], offlinePolicy["policy_generation"])
+        try await fixture.guest.reply(activation, [
+            "focus_id": try XCTUnwrap(activation["focus_id"]?.string),
+            "focus": ["target": "app", "app_id": DesktopGuest.appID, "instance_id": instance],
+        ])
+        try await focus.value
+        XCTAssertEqual(runtime.desktopAppProjection.focus, .app(instance: instance))
+
+        // Explicit overview open via activateApp() must still reject while offline.
+        let activateTask = Task { try await runtime.desktopApps.activateApp() }
+        let statusReq = try await fixture.guest.request("desktop_status")
+        _ = try await fixture.guest.drain()
+        try await fixture.guest.reply(statusReq, fixture.guest.snapshot(installed: true, window: instance))
+        do {
+            try await activateTask.value
+            XCTFail("activateApp must reject while desktopNetworkReady is false")
+        } catch {
+            XCTAssertEqual(error as? DesktopGuest.Code, .notAllowed)
+        }
+        let extra = try await fixture.guest.drain()
+        XCTAssertFalse(extra.contains("desktop_activate"), "activateApp must not transmit desktop_activate while offline: \(extra)")
+
+        // Even while offline, revocation must still be enforced by focusApp().
+        let revokedLedger: [String: Any] = [
+            "version": 1,
+            "serial": 2,
+            "payload_sha256": String(repeating: "a", count: 64),
+            "issued_at": "2026-01-01T00:00:00Z",
+            "revoked": [["id": DesktopGuest.appID, "version": "1.0"]],
+        ]
+        try FileOps.writeAtomically(
+            JSONSerialization.data(withJSONObject: revokedLedger),
+            to: runtime.paths.appIndexStateFile,
+            mode: 0o600
+        )
+        catalog.reload()
+        runtime.desktopApps.catalogChanged()
+        _ = try await fixture.guest.request("desktop_policy")
+        do {
+            try await runtime.desktopApps.focusApp()
+            XCTFail("focusApp must still reject a revoked version even while offline")
+        } catch {
+            XCTAssertEqual(error as? DesktopGuest.Code, .notAllowed)
+        }
+    }
+
     func testGlobalRemovalResumesOnlyBusyAccountAfterRestart() async throws {
         _ = NSApplication.shared
         let a = try Fixture(installed: true)

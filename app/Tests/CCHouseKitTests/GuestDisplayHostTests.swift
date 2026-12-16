@@ -808,8 +808,7 @@ final class GuestDisplayHostTests: XCTestCase {
         XCTAssertEqual(model.tab, .application)
 
         // Part C: once idle (no focus request in flight), legacy onOAuth fallback still switches tabs.
-        // Wait for the completed focusDesktopWorkspace task's defer block to clear desktopFocusRequest.
-        try await Task.sleep(for: .milliseconds(30))
+        try await eventually { !model.desktopCoordinator.hasActiveFocusRequest }
         rt.desktopApps.onOAuth?(.browserOpened)
         XCTAssertEqual(model.tab, .browser)
         XCTAssertTrue(model.clipboardPaused.contains(rt.id))

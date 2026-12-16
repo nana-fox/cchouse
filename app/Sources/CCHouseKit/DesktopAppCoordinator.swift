@@ -57,6 +57,8 @@ final class DesktopAppCoordinator {
 
     // MARK: guest focus & launch navigation
 
+    var hasActiveFocusRequest: Bool { desktopFocusRequest != nil }
+
     func cancelFocusRequest() {
         desktopFocusRequest?.cancel()
         desktopFocusRequest = nil
