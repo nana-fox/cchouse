@@ -59,35 +59,6 @@ final class PeriodicRecheckTests: XCTestCase {
         XCTAssertEqual(decision, .reconnect(reason: "\(ProxyProbe.ProbeError.timeout)"))
     }
 
-    func testWakeFailureTriggersReconnectAndDriftRequiresConfirmation() {
-        let timeoutDecision = RecheckPolicy.decide(
-            trigger: .wake,
-            expectedIP: "203.0.113.10",
-            outcome: .failure(ProxyProbe.ProbeError.timeout)
-        )
-        XCTAssertEqual(timeoutDecision, .reconnect(reason: "\(ProxyProbe.ProbeError.timeout)"))
-
-        let deadProxy = ProxyProbe.ProbeError.nethelper(
-            NetHelperFailure(code: "upstream_connect_failed", message: "上游断开", kind: .upstreamConnect)
-        )
-        XCTAssertEqual(
-            RecheckPolicy.decide(trigger: .wake, expectedIP: "203.0.113.10", outcome: .failure(deadProxy)),
-            .reconnect(reason: "\(deadProxy)")
-        )
-
-        let drifted = ProxyProbe.Result(ip: "198.51.100.77", location: "Osaka, JP", isp: "ExampleISP", latencyMs: 90)
-        XCTAssertEqual(
-            RecheckPolicy.decide(trigger: .wake, expectedIP: "203.0.113.10", outcome: .success(drifted)),
-            .confirmExitChange(expected: "203.0.113.10", observed: "198.51.100.77")
-        )
-
-        let same = ProxyProbe.Result(ip: "203.0.113.10", location: "Tokyo, JP", isp: "ExampleISP", latencyMs: 45)
-        XCTAssertEqual(
-            RecheckPolicy.decide(trigger: .wake, expectedIP: "203.0.113.10", outcome: .success(same)),
-            .record(same)
-        )
-    }
-
     func testNeedsUserActionAlwaysHoldsAndPauses() {
         for trigger in [RecheckTrigger.periodic, .manual] {
             let err = ProxyProbe.ProbeError.notIPv4

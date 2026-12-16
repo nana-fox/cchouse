@@ -973,7 +973,8 @@ struct GuestSurfaceOverlay<Content: View>: View {
                 IMEBar().padding(.bottom, 70)
             }
             if rt.showsDisconnect {
-                Text(AccountPhase.pausedDisconnected.label).font(.cc(.title, weight: .semibold))
+                Text(rt.showsWakeVerification ? WakeVerifyingBanner.message : AccountPhase.pausedDisconnected.label)
+                    .font(.cc(.title, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(.ultraThinMaterial.opacity(0.6))
@@ -1030,6 +1031,7 @@ struct BrowserView: View {
         let workspaceBannerActive =
             (model.gatewayRestartRequired.contains(rt.id) && rt.vmState == .running)
             || WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
+                                    wakeVerifying: rt.showsWakeVerification,
                                     error: rt.lastError,
                                     oauthPending: model.oauthPending == rt.id,
                                     startupError: rt.guestStartupError,

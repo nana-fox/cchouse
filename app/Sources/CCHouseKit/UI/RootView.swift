@@ -235,14 +235,16 @@ extension AccountRuntime {
 /// The one banner a workspace shows, most urgent first.
 enum WorkspaceBanner: Equatable {
     case disconnect
+    case wakeVerifying
     case startupError(String)
     case error(String)
     case oauth
     case baseSetup
 
-    static func pick(disconnected: Bool, error: String?, oauthPending: Bool,
+    static func pick(disconnected: Bool, wakeVerifying: Bool = false, error: String?, oauthPending: Bool,
                      startupError: String? = nil, baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
         if let startupError { return .startupError(startupError) }
+        if wakeVerifying { return .wakeVerifying }
         if disconnected { return .disconnect }
         if let error { return .error(error) }
         if oauthPending { return .oauth }
@@ -262,10 +264,13 @@ struct WorkspaceView: View {
                 DisconnectBanner(rt: rt, restartRequired: true)
             } else {
                 switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
+                                            wakeVerifying: rt.showsWakeVerification,
                                             error: rt.lastError,
                                             oauthPending: model.oauthPending == rt.id,
                                             startupError: rt.guestStartupError,
                                             baseNeedsSetup: model.baseNeedsSetup) {
+                case .wakeVerifying?:
+                    WakeVerifyingBanner()
                 case .disconnect?:
                     DisconnectBanner(rt: rt)
                 case .startupError(let err)?:
@@ -638,6 +643,24 @@ struct DisconnectBanner: View {
     /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
     static let restartMessage = "网络异常，" + AccountPhase.pausedDisconnected.label + "，请先保存工作。"
     static let title = "网络已断开，" + AccountPhase.pausedDisconnected.label
+}
+
+/// Neutral workspace banner shown while verifying the exit IP across Mac sleep/wake.
+struct WakeVerifyingBanner: View {
+    static let message = "正在核对出口…"
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.mini)
+            Text(Self.message)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .font(.cc(.footnote))
+        .foregroundStyle(Palette.infoText)
+        .workspaceBanner(background: Palette.infoBg, divider: Palette.infoBorder)
+    }
 }
 
 struct OAuthBanner: View {
