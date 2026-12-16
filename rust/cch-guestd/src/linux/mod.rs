@@ -8,6 +8,8 @@ mod clipboard_image;
 mod control;
 mod desktop;
 mod desktop_apps;
+mod digest;
+mod fs_safe;
 mod geo;
 mod gitconfig;
 mod ime;

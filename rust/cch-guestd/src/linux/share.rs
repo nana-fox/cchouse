@@ -1,15 +1,6 @@
-use std::{
-    ffi::{CStr, CString},
-    fs, io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    os::unix::ffi::OsStrExt,
-    time::Duration,
-};
+use std::{ffi::CString, fs, io, os::fd::AsRawFd, os::unix::ffi::OsStrExt, time::Duration};
 
 use super::user::GuestUser;
-
-const DIR_FLAGS: libc::c_int =
-    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 pub(super) async fn mount_on_start(user: &GuestUser) {
     // Older images use nofail for /mnt/share, so systemd may mount it just
@@ -26,15 +17,7 @@ pub(super) async fn mount_on_start(user: &GuestUser) {
     }
 }
 
-pub(super) fn open_dir(at: libc::c_int, path: &CStr) -> io::Result<OwnedFd> {
-    // SAFETY: path is a NUL-terminated string; flags do not require a mode argument.
-    let fd = unsafe { libc::openat(at, path.as_ptr(), DIR_FLAGS) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
+pub(super) use super::fs_safe::open_dir;
 
 pub(super) fn mount_id(fd: &impl AsRawFd) -> io::Result<u64> {
     // SAFETY: zero is a valid initial value for this kernel output struct.

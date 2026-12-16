@@ -379,9 +379,7 @@ impl Control {
             Operation::ClipboardImageChunk(request) => self.images.lock().await.chunk(request)?,
             Operation::ClipboardImageCommit(request) => {
                 let mut images = self.images.lock().await;
-                let (bytes, ttl) = images
-                    .commit(&request.transfer_id, &self.desktop.user)
-                    .await?;
+                let (bytes, ttl) = images.commit(&request.transfer_id)?;
                 self.desktop.set_image_png(bytes, ttl).await?;
             }
             Operation::ClipboardImageClear(_) => {

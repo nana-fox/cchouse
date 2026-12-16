@@ -19,33 +19,25 @@
 
 use std::{
     ffi::{CStr, CString},
-    fs::{File, Permissions},
-    io::{self, Read, Write},
+    fs::File,
+    io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt},
-        },
+        fd::{AsRawFd, RawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
 
+use super::fs_safe::{self, DirSync, Replace, TempName, checked, open_dir};
 use crate::protocol::{invalid, is_valid_iana_timezone};
 
 const MAX_TZIF_BYTES: u64 = 64 * 1024;
 const TZIF_MAGIC: &[u8; 4] = b"TZif";
 const MAX_SYMLINK_HOPS: usize = 4;
 const MAX_SYMLINK_TARGET_BYTES: usize = 256;
-const TEMP_ATTEMPTS: usize = 8;
-const DIR_OPEN_FLAGS: libc::c_int =
-    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GeoSyncResult {
@@ -142,19 +134,11 @@ fn verify_zoneinfo_tzif(
         } else {
             Some(open_dir_chain(zoneinfo, parents, owner_uid, owner_gid)?)
         };
-        let parent_fd = parent_dir.as_ref().unwrap_or(zoneinfo).as_raw_fd();
+        let parent = parent_dir.as_ref().unwrap_or(zoneinfo);
         let leaf_c = CString::new(*leaf).map_err(|_| invalid("invalid timezone component"))?;
 
-        // SAFETY: parent_fd is an open directory descriptor and leaf_c is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                parent_fd,
-                leaf_c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd >= 0 {
-            let file = File::from(owned(fd)?);
+        let opened = fs_safe::open_leaf(parent, &leaf_c);
+        if let Ok(file) = opened {
             let meta = file.metadata()?;
             if !meta.is_file()
                 || meta.uid() != owner_uid
@@ -180,7 +164,7 @@ fn verify_zoneinfo_tzif(
             return Ok(());
         }
 
-        let error = io::Error::last_os_error();
+        let error = opened.expect_err("an opened leaf returned above");
         if error.raw_os_error() == Some(libc::ELOOP) {
             if hop >= MAX_SYMLINK_HOPS {
                 return Err(io::Error::new(
@@ -189,7 +173,7 @@ fn verify_zoneinfo_tzif(
                 ));
             }
             current_rel = resolve_relative_zoneinfo_symlink(
-                parent_fd,
+                parent.as_raw_fd(),
                 &leaf_c,
                 parents,
                 owner_uid,
@@ -345,82 +329,20 @@ fn ensure_etc_localtime_symlink(
         }
     }
 
-    atomic_replace_symlink_in_dir(etc, c"localtime", expected_target, chown_to)?;
+    let link_target =
+        CString::new(expected_target).map_err(|_| invalid("invalid symlink target"))?;
+    let prefix = temp_prefix(c"localtime");
+    fs_safe::replace_symlink(
+        etc,
+        c"localtime",
+        &link_target,
+        TempName {
+            prefix: &prefix,
+            suffix: "",
+        },
+        chown_to,
+    )?;
     Ok(true)
-}
-
-fn atomic_replace_symlink_in_dir(
-    dir: &File,
-    target_name: &CStr,
-    link_target: &str,
-    chown_to: Option<(u32, u32)>,
-) -> io::Result<()> {
-    let target_str = target_name.to_string_lossy();
-    let link_target_c = CString::new(link_target).map_err(|_| invalid("invalid symlink target"))?;
-    let mut created: Option<CString> = None;
-    for _ in 0..TEMP_ATTEMPTS {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = CString::new(format!(
-            ".{target_str}.cch-geo.tmp.{}.{seq}",
-            std::process::id()
-        ))
-        .map_err(io::Error::other)?;
-        // SAFETY: dir is an open directory fd and both strings are NUL-terminated.
-        let rc = unsafe {
-            libc::symlinkat(
-                link_target_c.as_ptr(),
-                dir.as_raw_fd(),
-                candidate.as_ptr(),
-            )
-        };
-        if rc == 0 {
-            created = Some(candidate);
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
-    let temp_name = created.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not create unique temp symlink",
-        )
-    })?;
-
-    let result = (|| -> io::Result<()> {
-        if let Some((uid, gid)) = chown_to {
-            // SAFETY: dir is an open directory fd and temp_name is NUL-terminated.
-            checked(unsafe {
-                libc::fchownat(
-                    dir.as_raw_fd(),
-                    temp_name.as_ptr(),
-                    uid,
-                    gid,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            })?;
-        }
-        // SAFETY: dir is an open directory fd and both names are single NUL-terminated components.
-        checked(unsafe {
-            libc::renameat(
-                dir.as_raw_fd(),
-                temp_name.as_ptr(),
-                dir.as_raw_fd(),
-                target_name.as_ptr(),
-            )
-        })?;
-        dir.sync_all()
-    })();
-
-    if result.is_err() {
-        // SAFETY: unlink the temp symlink we created inside dir.
-        unsafe {
-            libc::unlinkat(dir.as_raw_fd(), temp_name.as_ptr(), 0);
-        }
-    }
-    result
 }
 
 /// Ensures `<etc>/<name>` is a root-owned `0644` regular file containing `expected_bytes`.
@@ -434,122 +356,58 @@ fn ensure_etc_file(
     owner_gid: u32,
     chown_to: Option<(u32, u32)>,
 ) -> io::Result<bool> {
-    // SAFETY: etc is an open directory fd and name is NUL-terminated.
-    let existing_fd = unsafe {
-        libc::openat(
-            etc.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if existing_fd >= 0 {
-        let file = File::from(owned(existing_fd)?);
-        let meta = file.metadata()?;
-        if meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "target timezone path is a directory",
-            ));
-        }
-        if meta.is_file()
-            && meta.uid() == owner_uid
-            && meta.gid() == owner_gid
-            && meta.nlink() == 1
-            && (meta.mode() & 0o7777) == 0o644
-            && meta.len() == expected_bytes.len() as u64
-        {
-            let mut current = Vec::with_capacity(expected_bytes.len() + 1);
-            file.take(expected_bytes.len() as u64 + 1)
-                .read_to_end(&mut current)?;
-            if current == expected_bytes {
-                return Ok(false);
+    match fs_safe::open_leaf(etc, name) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "target timezone path is a directory",
+                ));
+            }
+            if meta.is_file()
+                && meta.uid() == owner_uid
+                && meta.gid() == owner_gid
+                && meta.nlink() == 1
+                && (meta.mode() & 0o7777) == 0o644
+                && meta.len() == expected_bytes.len() as u64
+            {
+                let mut current = Vec::with_capacity(expected_bytes.len() + 1);
+                file.take(expected_bytes.len() as u64 + 1)
+                    .read_to_end(&mut current)?;
+                if current == expected_bytes {
+                    return Ok(false);
+                }
             }
         }
-    } else {
-        let error = io::Error::last_os_error();
-        let raw = error.raw_os_error();
         // ENOENT (absent) and ELOOP (existing symlink, e.g. Debian stock /etc/localtime)
         // are safely replaced atomically by renameat without following the target.
-        if error.kind() != io::ErrorKind::NotFound && raw != Some(libc::ELOOP) {
-            return Err(error);
-        }
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ELOOP) => {}
+        Err(error) => return Err(error),
     }
 
-    atomic_replace_in_dir(etc, name, expected_bytes, 0o644, chown_to)?;
+    let prefix = temp_prefix(name);
+    fs_safe::replace_file(
+        etc,
+        name,
+        expected_bytes,
+        &Replace {
+            temp: TempName {
+                prefix: &prefix,
+                suffix: "",
+            },
+            mode: 0o644,
+            chown_to,
+            dir_sync: DirSync::Required,
+        },
+    )?;
     Ok(true)
 }
 
-fn atomic_replace_in_dir(
-    dir: &File,
-    target_name: &CStr,
-    bytes: &[u8],
-    mode: u32,
-    chown_to: Option<(u32, u32)>,
-) -> io::Result<()> {
-    let target_str = target_name.to_string_lossy();
-    let mut created: Option<(CString, OwnedFd)> = None;
-    for _ in 0..TEMP_ATTEMPTS {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = CString::new(format!(
-            ".{target_str}.cch-geo.tmp.{}.{seq}",
-            std::process::id()
-        ))
-        .map_err(io::Error::other)?;
-        // SAFETY: dir is an open directory fd, candidate is NUL-terminated, mode passed for O_CREAT.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                candidate.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode as libc::c_uint,
-            )
-        };
-        if fd >= 0 {
-            created = Some((candidate, owned(fd)?));
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
-    let (temp_name, tmp_fd) = created.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not create unique temp file",
-        )
-    })?;
-
-    let result = (|| -> io::Result<()> {
-        let mut file = File::from(tmp_fd);
-        if let Some((uid, gid)) = chown_to {
-            // SAFETY: file is an open descriptor owned by this function.
-            checked(unsafe { libc::fchown(file.as_raw_fd(), uid, gid) })?;
-        }
-        // Apply mode explicitly via fchmod so process umask cannot alter permissions.
-        file.set_permissions(Permissions::from_mode(mode))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        // SAFETY: dir is an open directory fd and both names are single NUL-terminated components.
-        checked(unsafe {
-            libc::renameat(
-                dir.as_raw_fd(),
-                temp_name.as_ptr(),
-                dir.as_raw_fd(),
-                target_name.as_ptr(),
-            )
-        })?;
-        dir.sync_all()
-    })();
-
-    if result.is_err() {
-        // SAFETY: unlink the temp file we created inside dir.
-        unsafe {
-            libc::unlinkat(dir.as_raw_fd(), temp_name.as_ptr(), 0);
-        }
-    }
-    result
+fn temp_prefix(name: &CStr) -> String {
+    format!(".{}.cch-geo.tmp.", name.to_string_lossy())
 }
 
 fn open_dir_chain(
@@ -574,12 +432,6 @@ fn open_dir_chain(
     Ok(current)
 }
 
-fn open_dir(parent_fd: RawFd, name: &CStr) -> io::Result<OwnedFd> {
-    // SAFETY: parent_fd is AT_FDCWD or an open directory fd, name is NUL-terminated.
-    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), DIR_OPEN_FLAGS) };
-    owned(fd)
-}
-
 fn verify_owned_dir(dir: &File, owner_uid: u32, owner_gid: u32) -> io::Result<()> {
     let meta = dir.metadata()?;
     if !meta.is_dir()
@@ -595,29 +447,18 @@ fn verify_owned_dir(dir: &File, owner_uid: u32, owner_gid: u32) -> io::Result<()
     Ok(())
 }
 
-fn checked(value: libc::c_int) -> io::Result<()> {
-    if value < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn owned(fd: RawFd) -> io::Result<OwnedFd> {
-    checked(fd)?;
-    // SAFETY: caller passes a newly created valid fd.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs::{self, Permissions},
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
     };
 
     use super::*;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempRoot(PathBuf);
 
