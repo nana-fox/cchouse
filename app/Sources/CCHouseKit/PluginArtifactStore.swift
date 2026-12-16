@@ -369,7 +369,7 @@ struct PluginArtifactStore: Sendable {
     }
 
     private func download(_ entry: PluginIndex.Entry, directory: PluginDirectory, name: String) async throws {
-        let file = try directory.openRegular(name, flags: O_RDWR, mode: 0o600) ?? directory.createFile(name)
+        let file = try VerifiedDownload.openPartial(name, in: directory)
         var replacedByFallback = false
         let dirFD = directory.fd
         try await TransientNetworkRetry.run(delays: downloadRetryDelays) {
@@ -377,8 +377,8 @@ struct PluginArtifactStore: Sendable {
             if info.st_size > entry.size {
                 try file.truncate(atOffset: 0)
             }
-            let offset = info.st_size > entry.size ? 0 : Int(info.st_size)
-            guard offset < entry.size else { return }
+            guard info.st_size != entry.size else { return }
+            let offset = VerifiedDownload.resumeOffset(staged: info.st_size, size: UInt64(entry.size))
             if offset == 0 {
                 try await https.archive(entry, file: file, offset: 0)
                 return
@@ -440,8 +440,10 @@ struct PluginArtifactStore: Sendable {
         let info = try PluginFiles.verifyRegular(archive, mode: 0o600)
         guard (1...Int64(PluginIndex.maxArchiveBytes)).contains(info.st_size),
               expected.map({ $0.size == info.st_size }) ?? true else { throw PluginStoreError.pluginInvalid }
-        let sha256 = try PluginArtifactTree.hashFile(archive, bytes: Int(info.st_size))
-        guard expected.map({ $0.sha256 == sha256 }) ?? true else { throw PluginStoreError.pluginInvalid }
+        let size = UInt64(info.st_size)
+        guard let hash = try VerifiedDownload.hash(archive, limit: size), hash.bytes == size,
+              expected.map({ $0.sha256 == hash.sha256 }) ?? true else { throw PluginStoreError.pluginInvalid }
+        let sha256 = hash.sha256
         try archive.seek(toOffset: 0)
 
         let temp = ".\(UUID().uuidString).tar"

@@ -756,22 +756,11 @@ struct DesktopArtifactStore: Sendable {
 
         let output = try staging.createFile(tempName)
         do {
-            try source.seek(toOffset: 0)
-            var hash = SHA256()
-            var copied: UInt64 = 0
-            while let chunk = try autoreleasepool(invoking: { try source.read(upToCount: 1024 * 1024) }), !chunk.isEmpty {
+            let hash = try VerifiedDownload.hash(source, limit: artifact.size, copyingTo: output) {
                 try Task.checkCancellation()
                 guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
-                copied += UInt64(chunk.count)
-                guard copied <= artifact.size else {
-                    try? output.close()
-                    return false
-                }
-                hash.update(data: chunk)
-                try output.write(contentsOf: chunk)
             }
-            guard copied == artifact.size,
-                  PluginTreeDigest.hex(hash.finalize()) == artifact.sha256 else {
+            guard hash?.bytes == artifact.size, hash?.sha256 == artifact.sha256 else {
                 try? output.close()
                 return false
             }
@@ -797,7 +786,7 @@ struct DesktopArtifactStore: Sendable {
     private func download(_ artifact: DesktopAppIndex.Artifact, in staging: PluginDirectory,
                           deadline: ContinuousClock.Instant, progress: (@Sendable (UInt64) -> Void)?) async throws {
         let name = artifact.sha256 + ".deb"
-        let file = try staging.openRegular(name, flags: O_RDWR, mode: 0o600) ?? staging.createFile(name)
+        let file = try VerifiedDownload.openPartial(name, in: staging)
         let size = try PluginFiles.stat(file.fileDescriptor).st_size
         if size == artifact.size,
            try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline) { return }
@@ -820,7 +809,7 @@ struct DesktopArtifactStore: Sendable {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
             let staged = try file.map { try PluginFiles.stat($0.fileDescriptor).st_size } ?? 0
-            let offset = staged > 0 && staged < size ? Int(staged) : 0
+            let offset = VerifiedDownload.resumeOffset(staged: staged, size: size)
             var info = PluginHTTPS.Diagnostics()
             var actualDigest: String?
             do {
@@ -885,22 +874,16 @@ struct DesktopArtifactStore: Sendable {
                        reportDigest: (String) -> Void = { _ in }) throws -> Bool {
         let before = try PluginFiles.verifyRegular(file)
         guard before.st_size == size else { return false }
-        try file.seek(toOffset: 0)
-        var hash = SHA256()
-        var bytes: UInt64 = 0
-        while let piece = try file.read(upToCount: 1024 * 1024), !piece.isEmpty {
+        let hash = try VerifiedDownload.hash(file, limit: size) {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
-            bytes += UInt64(piece.count)
-            guard bytes <= size else { return false }
-            hash.update(data: piece)
         }
+        guard let hash else { return false }
         let after = try PluginFiles.verifyRegular(file)
-        let actual = PluginTreeDigest.hex(hash.finalize())
-        reportDigest(actual)
-        return bytes == size && before.st_size == after.st_size &&
+        reportDigest(hash.sha256)
+        return hash.bytes == size && before.st_size == after.st_size &&
             before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
-            actual == digest
+            hash.sha256 == digest
     }
 
     /// Called on main, with the reservation closure doing no asynchronous work and acquiring
