@@ -53,6 +53,15 @@ CCH_GATE_DMG="$DMG" CCH_GATE_NODES="$NODES" \
   CCH_GATE_REPORT_DIR="$ROUND" scripts/m1-gate.sh L2
 ```
 
+也可在同机 heavy 发布或续发时加上 `--auto-l2`（需提前设置权限为 `0600` 的私有普通文件 `CCH_GATE_NODES`，非符号链接且属主为当前用户；`light`、`--dry-run` 与 `--abort` 拒绝 `--auto-l2`）：
+
+```bash
+CCH_GATE_NODES="$NODES" scripts/release.sh "$VERSION" --publish --wait-for-m1 \
+  --m1-evidence "$evidence" --notes-file "$NOTES" --out "$OUT" --auto-l2
+```
+
+启用 `--auto-l2` 后，脚本在 preflight 阶段校验 `CCH_GATE_NODES`，公证完成并打印 `Evidence dir` 后立即在私有工作目录克隆一份候选 DMG（优先 APFS `cp -c`，非 APFS 回退 `cp -p`），以独立进程组与 `env -i` 最小环境变量白名单（仅透传 `PATH HOME TMPDIR USER LOGNAME LANG` 及显式 `CCH_BACKGROUND=1`、`CCH_GATE_DMG`、`CCH_GATE_NODES`、`CCH_GATE_REPORT_DIR`，不泄漏构建、签名、公证或 Sparkle 密钥变量）并行拉起 `scripts/m1-gate.sh L2`。L2 日志以 `0600` 写入私有目录 `$ROUND/m1-gate-l2.log`（绝不进入候选发布目录）。若 L2 非 0 退出，脚本立即打印日志末尾并快速失败，不再空等 `--evidence-timeout`；退出码为 0 后仍交由 `release-acceptance.py` 完整核验 JSON 与 Markdown 报告摘要。`scripts/m1-gate.sh` 默认在未显式设置时以 `CCH_BACKGROUND=1` 无感后台启动测试 App（可显式设 `CCH_BACKGROUND=0` 覆盖）。不传 `--auto-l2` 时仍保留原手动 L2 流程。
+
 `NODES` 是私有节点文件。L2 从隔离数据目录验证固定节点、离线、本机网络的出口和隔离。默认复用 `~/Library/Caches/cchouse-gate/base/<disk_id>/` 下的公共盘。缓存缺失或校验失败时重新执行宿主首启准备，通过清单与 raw、EFI SHA-256 校验后才写入缓存。也可用 `CCH_GATE_BASE` 显式指定已匹配清单的公共盘目录，或用 `CCH_GATE_DL_CACHE` 提供已下载的 `downloads/` 目录。L2 拒绝使用 cchouse 用户数据目录。跨机器时只把 `m1-result.json` 与 `m1-result.md` 传回发布机的 `ROUND`，两份文件权限均为 0600。raw 与 EFI 的实盘哈希由验收机核验。
 
 发布机仅在 heavy 正式发布时等待 L2 回执。发布机重算 Markdown 报告的 SHA-256，与 JSON 的 `report_sha256` 比对，并核对 `base_disk_sha256` 与报告中唯一的「公共盘 SHA-256」记录。两项摘要均须为 64 位十六进制。JSON 中的 DMG 摘要、App 提交、运行环境须与候选一致，且 `verdict` 为 `PASS`、失败与阻塞均为 0。默认等待 3600 秒，可用 `--evidence-timeout` 调整。
@@ -62,6 +71,6 @@ CCH_GATE_DMG="$DMG" CCH_GATE_NODES="$NODES" \
 ## 中断恢复
 
 - 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要，文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
-- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
+- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪；若续发时传入 `--auto-l2` 且原私有证据目录中尚无通过校验的 L2 回执，脚本会用已验证摘要的原候选 DMG 克隆副本自动重新拉起 L2，已有合格回执则不重复启动。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
 - 如果公证提交结果不明，按日志中的上传文件名和候选 SHA-256 查 `notarytool history`，拿到 ID 后用 `notarytool info` 对账。此时尚未生成可续跑的已验证候选，重传由操作者决定。
 - 清理演练目录和挂载。各轮的阶段耗时写入私有输出目录的 `release.log`。

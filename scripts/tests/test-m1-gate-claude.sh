@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
-for function_name in prepare_host_claude run_l2_claude; do
+for function_name in prepare_host_claude run_l2_claude run_l2_vm; do
   awk -v name="$function_name" '$0 ~ "^" name "\\(\\) \\{" {copy=1} copy {print} copy && /^\}$/ {exit}' \
     "$ROOT/scripts/m1-gate.sh"
 done > "$work/gate-functions"
@@ -51,6 +51,7 @@ set -euo pipefail
 [ "$CCHOUSE_HOME" = "$WORK/cache-prep-home" ]
 [ -z "${CCH_LAUNCHED_BY_CLI+x}" ]
 [ -s "$CCHOUSE_HOME/base/manifest.json" ]
+printf '%s\n' "${CCH_BACKGROUND-unset}" > "$WORK/prep-bg.txt"
 prepared="$CCHOUSE_HOME/claude-bin"
 version=2.3.4
 mkdir -p "$prepared/versions/$version"
@@ -62,7 +63,11 @@ STUB
 chmod +x "$APP/Contents/MacOS/cchouse"
 seed_base() { mkdir -p "$2/base" && cp "$1" "$2/base/manifest.json"; }
 stop_gate_app() { wait "$APP_PID" 2>/dev/null || true; APP_PID=""; }
-[ "$(CCH_LAUNCHED_BY_CLI=1 prepare_host_claude "$work/official.json")" = "$version" ]
+[ "$(unset CCH_BACKGROUND; CCH_LAUNCHED_BY_CLI=1 prepare_host_claude "$work/official.json")" = "$version" ]
+[ "$(cat "$WORK/prep-bg.txt")" = 1 ] || { echo "RED: prepare_host_claude expected default CCH_BACKGROUND=1, got $(cat "$WORK/prep-bg.txt")" >&2; exit 1; }
+rm -rf "$WORK/cache-prep-home" "$WORK/prep-bg.txt"
+[ "$(CCH_BACKGROUND=0 CCH_LAUNCHED_BY_CLI=1 prepare_host_claude "$work/official.json")" = "$version" ]
+[ "$(cat "$WORK/prep-bg.txt")" = 0 ] || { echo "RED: prepare_host_claude expected override CCH_BACKGROUND=0, got $(cat "$WORK/prep-bg.txt")" >&2; exit 1; }
 
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; }
@@ -138,4 +143,31 @@ fi
 (( SECONDS - started < 30 )) || { echo 'RED: gate did not fail fast on runtime preparation failure' >&2; exit 1; }
 grep -qx 'm1-gate: runtime preparation failed: 运行环境暂存目录无效' "$work/prep.err" ||
   { echo 'RED: gate did not report the preparation failure' >&2; exit 1; }
-printf 'PASS M1 L2 parser, localized output, missing-cache exit, exact version, stubbed cwd probe, read-only mount and preparation fast-fail\n'
+
+# run_l2_vm must also default CCH_BACKGROUND=1 while allowing explicit caller override.
+VM_WORK="$work/vm-bg"
+APP="$work/vm-bg-app"
+mkdir -p "$VM_WORK" "$APP/Contents/MacOS"
+cat > "$APP/Contents/MacOS/cchouse" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "${CCH_BACKGROUND-unset}" > "$WORK/vm-bg.txt"
+exit 0
+STUB
+chmod +x "$APP/Contents/MacOS/cchouse"
+seed_account() { mkdir -p "$CCHOUSE_HOME/accounts/$1"; printf '{}\n' > "$CCHOUSE_HOME/accounts/$1/config.json"; }
+jget() { printf '\n'; }
+ACCT="gate01" ACCT_OFF="gate02" ACCT_NAT="gate03" DMG_SHA=""
+for bg_case in default override; do
+  WORK="$VM_WORK/$bg_case"
+  CCHOUSE_HOME="$WORK/home"
+  mkdir -p "$WORK"
+  if [ "$bg_case" = default ]; then
+    (unset CCH_BACKGROUND; run_l2_vm "$work/official.json" "$version" >/dev/null 2>&1 || true)
+    [ "$(cat "$WORK/vm-bg.txt")" = 1 ] || { echo "RED: run_l2_vm expected default CCH_BACKGROUND=1, got $(cat "$WORK/vm-bg.txt" 2>/dev/null)" >&2; exit 1; }
+  else
+    (CCH_BACKGROUND=0 run_l2_vm "$work/official.json" "$version" >/dev/null 2>&1 || true)
+    [ "$(cat "$WORK/vm-bg.txt")" = 0 ] || { echo "RED: run_l2_vm expected override CCH_BACKGROUND=0, got $(cat "$WORK/vm-bg.txt" 2>/dev/null)" >&2; exit 1; }
+  fi
+done
+printf 'PASS M1 L2 parser, localized output, missing-cache exit, exact version, stubbed cwd probe, read-only mount, background default/override and preparation fast-fail\n'
