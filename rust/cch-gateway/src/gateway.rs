@@ -448,6 +448,10 @@ impl Gateway {
                                 started_cold,
                             } => {
                                 if let Some(at) = upstream.activity.last_received_since(began) {
+                                    let first_at = upstream
+                                        .activity
+                                        .first_received_since(began)
+                                        .unwrap_or(at);
                                     merge_stashed(&mut health, stashed);
                                     if let Some(index) = health.primary_resolver_index() {
                                         upstream.dns.set_preferred(index);
@@ -467,7 +471,7 @@ impl Gateway {
                                             winner: ConfirmWinner::Business,
                                             queue_wait_ms: 0,
                                             first_proof_ms: health::duration_to_u32_ms(
-                                                at.saturating_duration_since(began),
+                                                first_at.saturating_duration_since(began),
                                             ),
                                         },
                                     );
@@ -503,6 +507,7 @@ impl Gateway {
                         if let Some(check) = health.due(&upstream.activity)
                             && check.due <= began
                         {
+                            upstream.activity.begin_confirmation(began);
                             let limiter = self.limiter;
                             let backfill_rx = if self.backfill_active {
                                 let (tx, rx) = oneshot::channel();

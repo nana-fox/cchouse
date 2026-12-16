@@ -4,7 +4,10 @@ use std::{
     io::ErrorKind,
     net::SocketAddrV4,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
     time::Duration,
 };
@@ -750,12 +753,13 @@ impl Health {
         } else {
             ConfirmTrigger::Stall
         };
+        activity.begin_confirmation(began);
         let had_warm = self
             .paths
             .iter()
             .flatten()
             .any(|path| path.connection.is_some());
-        let mut started_cold = false;
+        let started_cold = Arc::new(AtomicBool::new(false));
         let mut targets = [
             self.paths[0].as_ref().map(|path| path.target),
             self.paths[1].as_ref().map(|path| path.target),
@@ -901,15 +905,28 @@ impl Health {
         if enter_phase2 && fatal_reason.is_none() {
             let mut cold_attempts: [Option<TrackedAttempt<'_>>; 2] = [
                 targets[0].map(|target| {
-                    make_cold_attempt(target, true, proxy, limiter, self.timing, cold_deadline)
+                    make_cold_attempt(
+                        target,
+                        true,
+                        proxy,
+                        limiter,
+                        self.timing,
+                        cold_deadline,
+                        Arc::clone(&started_cold),
+                    )
                 }),
                 targets[1].map(|target| {
-                    make_cold_attempt(target, false, proxy, limiter, self.timing, cold_deadline)
+                    make_cold_attempt(
+                        target,
+                        false,
+                        proxy,
+                        limiter,
+                        self.timing,
+                        cold_deadline,
+                        Arc::clone(&started_cold),
+                    )
                 }),
             ];
-            if cold_attempts.iter().any(Option::is_some) {
-                started_cold = true;
-            }
             let mut backfill_cold_hedge: Option<Pin<Box<Sleep>>> = None;
             let business = activity.wait_received_since(began);
             let deadline_sleep = sleep_until(cold_deadline);
@@ -934,7 +951,6 @@ impl Health {
                                 // backfill connection untouched and launch a fresh cold dial
                                 // for the newly admitted target within the same cold_deadline.
                                 backfill_parked = Some(conn);
-                                started_cold = true;
                                 cold_attempts[1] = Some(make_cold_attempt(
                                     target,
                                     false,
@@ -942,6 +958,7 @@ impl Health {
                                     limiter,
                                     self.timing,
                                     cold_deadline,
+                                    Arc::clone(&started_cold),
                                 ));
                             } else {
                                 let warm_deadline =
@@ -985,7 +1002,6 @@ impl Health {
                                     && cold_attempts[1].is_none()
                                     && let Some(target) = targets[1]
                                 {
-                                    started_cold = true;
                                     cold_attempts[1] = Some(make_cold_attempt(
                                         target,
                                         false,
@@ -993,6 +1009,7 @@ impl Health {
                                         limiter,
                                         self.timing,
                                         cold_deadline,
+                                        Arc::clone(&started_cold),
                                     ));
                                 }
                             }
@@ -1014,7 +1031,6 @@ impl Health {
                     if cold_attempts[1].is_none()
                         && let Some(target) = targets[1]
                     {
-                        started_cold = true;
                         cold_attempts[1] = Some(make_cold_attempt(
                             target,
                             false,
@@ -1022,6 +1038,7 @@ impl Health {
                             limiter,
                             self.timing,
                             cold_deadline,
+                            Arc::clone(&started_cold),
                         ));
                     }
                 }
@@ -1161,7 +1178,7 @@ impl Health {
             }
             return ConfirmOutcome::Failed {
                 had_warm,
-                started_cold,
+                started_cold: started_cold.load(Ordering::Acquire),
             };
         }
 
@@ -1229,8 +1246,9 @@ impl Health {
                 let latest = warm_ok.into_iter().flatten().max().unwrap_or(first_at);
                 (latest, ConfirmWinner::Warm, first_at, Duration::ZERO)
             } else {
-                let at = business_ok.expect("has_winner checked above");
-                (at, ConfirmWinner::Business, at, Duration::ZERO)
+                let latest = business_ok.expect("has_winner checked above");
+                let first_at = activity.first_received_since(began).unwrap_or(latest);
+                (latest, ConfirmWinner::Business, first_at, Duration::ZERO)
             };
 
         ConfirmOutcome::Verified {
@@ -1238,7 +1256,7 @@ impl Health {
             telemetry: ConfirmTelemetry {
                 trigger,
                 had_warm,
-                started_cold,
+                started_cold: started_cold.load(Ordering::Acquire),
                 winner,
                 queue_wait_ms: duration_to_u32_ms(queue_wait),
                 first_proof_ms: duration_to_u32_ms(first_proof_at.saturating_duration_since(began)),
@@ -1340,6 +1358,7 @@ fn make_cold_attempt<'a>(
     limiter: &'a DialLimiter,
     timing: Timing,
     deadline: Instant,
+    started_cold: Arc<AtomicBool>,
 ) -> TrackedAttempt<'a> {
     let slot = StreamSlot::default();
     let dial_slot = slot.clone();
@@ -1349,6 +1368,10 @@ fn make_cold_attempt<'a>(
             let Ok(queue_wait) = timeout_at(deadline, limiter.acquire(primary)).await else {
                 return AttemptOutcome::Transient;
             };
+            if Instant::now() >= deadline {
+                return AttemptOutcome::Transient;
+            }
+            started_cold.store(true, Ordering::Release);
             match steady_cold_query(proxy, target, timing, deadline, dial_slot).await {
                 AttemptOutcome::Ok(conn, _) => AttemptOutcome::Ok(conn, queue_wait),
                 other => other,
@@ -2546,5 +2569,211 @@ mod tests {
         );
 
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn business_winner_first_proof_ms_uses_earliest_receive_not_latest() {
+        use std::net::Ipv4Addr;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // Warm socket that stalls past warm_head_start (320ms) without replying.
+        let warm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (warm_client, warm_accept) = tokio::join!(
+            TcpStream::connect(warm_listener.local_addr().unwrap()),
+            warm_listener.accept()
+        );
+        let (mut warm_server, _) = warm_accept.unwrap();
+        let warm_hold = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = warm_server.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let timing = Timing {
+            connect: Duration::from_secs(2),
+            cold_query: Duration::from_secs(2),
+            cold_limit: Duration::from_secs(4),
+            stall: Duration::from_millis(50),
+            warm_head_start: Duration::from_millis(320),
+            warm_query: Duration::from_secs(1),
+            recheck: Duration::from_millis(100),
+        };
+        let began = Instant::now();
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: Some(Connection {
+                        stream: warm_client.unwrap(),
+                        next_id: 1,
+                    }),
+                }),
+                None,
+            ],
+            next_round: began,
+            last_verified: began,
+            timing,
+        };
+        let limiter = DialLimiter::new(Duration::from_millis(1));
+        let activity = Arc::new(Activity::new(Arc::new(Notify::new()), timing.stall));
+        activity.begin_confirmation(began);
+
+        // Deliver two valid business receives during Phase 1: t1 ≈ 40ms, t2 ≈ 240ms.
+        let act = Arc::clone(&activity);
+        let business_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let mut tr1 = act.track();
+            tr1.received();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut tr2 = act.track();
+            tr2.received();
+        });
+
+        let check = Check {
+            due: began,
+            fast_fail: false,
+            warm: Some(WarmCheck {
+                hedge: began + timing.warm_head_start,
+                deadline: began + timing.warm_query,
+            }),
+            cold_deadline: began + timing.cold_limit,
+        };
+        let proxy = ProxyConfig {
+            endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1),
+            auth: None,
+        };
+
+        let outcome = health
+            .confirm(&proxy, &limiter, &activity, check, began, None)
+            .await;
+        let _ = business_task.await;
+        warm_hold.abort();
+        let _ = warm_hold.await;
+
+        let ConfirmOutcome::Verified {
+            verified_at,
+            telemetry,
+        } = outcome
+        else {
+            panic!("expected business-verified outcome, got {outcome:?}");
+        };
+        assert_eq!(telemetry.winner, ConfirmWinner::Business);
+        assert!(telemetry.had_warm);
+        assert!(!telemetry.started_cold);
+        assert_eq!(telemetry.queue_wait_ms, 0);
+        // `verified_at` still tracks the latest receive (~240ms), while `first_proof_ms`
+        // tracks the earliest receive (~40ms) rather than ~240ms.
+        let latest_ms = verified_at.saturating_duration_since(began).as_millis();
+        assert!(
+            latest_ms >= 200,
+            "expected latest business timestamp >= 200ms, got {latest_ms}ms"
+        );
+        assert!(
+            telemetry.first_proof_ms >= 25 && telemetry.first_proof_ms < 160,
+            "first_proof_ms ({}) must reflect earliest business packet (~40ms), not latest ({latest_ms}ms)",
+            telemetry.first_proof_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_win_while_cold_attempt_is_still_queued_in_limiter_keeps_started_cold_false() {
+        use hickory_proto::{
+            op::Message,
+            rr::{RData, Record, rdata::A},
+        };
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let warm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (warm_client, warm_accept) = tokio::join!(
+            TcpStream::connect(warm_listener.local_addr().unwrap()),
+            warm_listener.accept()
+        );
+        let (mut warm_server, _) = warm_accept.unwrap();
+
+        // Warm probe replies at 160ms (> warm_head_start 60ms so Phase 2 is entered,
+        // but < limiter spacing 500ms so the queued cold attempt has NOT passed the limiter).
+        let warm_task = tokio::spawn(async move {
+            let len = warm_server.read_u16().await.unwrap();
+            let mut q = vec![0u8; usize::from(len)];
+            warm_server.read_exact(&mut q).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let parsed = Message::from_vec(&q).unwrap();
+            let mut answer = parsed.into_response();
+            let name = answer.queries[0].name().clone();
+            answer.add_answer(Record::from_rdata(
+                name,
+                60,
+                RData::A(A(Ipv4Addr::new(8, 8, 4, 4))),
+            ));
+            let body = answer.to_vec().unwrap();
+            warm_server.write_u16(body.len() as u16).await.unwrap();
+            warm_server.write_all(&body).await.unwrap();
+        });
+
+        // Pre-occupy the limiter with 500ms spacing so Phase 2 cold dial stays queued past 160ms.
+        let limiter = DialLimiter::new(Duration::from_millis(500));
+        limiter.acquire(true).await;
+
+        let timing = Timing {
+            connect: Duration::from_secs(2),
+            cold_query: Duration::from_secs(2),
+            cold_limit: Duration::from_secs(4),
+            stall: Duration::from_millis(50),
+            warm_head_start: Duration::from_millis(60),
+            warm_query: Duration::from_secs(1),
+            recheck: Duration::from_millis(100),
+        };
+        let began = Instant::now();
+        let mut health = Health {
+            paths: [
+                Some(Path {
+                    target: TCP_DNS_RESOLVERS[0],
+                    connection: Some(Connection {
+                        stream: warm_client.unwrap(),
+                        next_id: 1,
+                    }),
+                }),
+                None,
+            ],
+            next_round: began,
+            last_verified: began,
+            timing,
+        };
+        let activity = Activity::new(Arc::new(Notify::new()), timing.stall);
+        let check = Check {
+            due: began,
+            fast_fail: false,
+            warm: Some(WarmCheck {
+                hedge: began + timing.warm_head_start,
+                deadline: began + timing.warm_query,
+            }),
+            cold_deadline: began + timing.cold_limit,
+        };
+        // Unreachable proxy port: if cold had actually dialed, it would have connected/failed,
+        // but it stays parked in DialLimiter until warm wins at 160ms.
+        let proxy = ProxyConfig {
+            endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1),
+            auth: None,
+        };
+
+        let outcome = health
+            .confirm(&proxy, &limiter, &activity, check, began, None)
+            .await;
+        let _ = warm_task.await;
+
+        let ConfirmOutcome::Verified { telemetry, .. } = outcome else {
+            panic!("expected warm-verified outcome, got {outcome:?}");
+        };
+        assert_eq!(telemetry.winner, ConfirmWinner::Warm);
+        assert!(telemetry.had_warm);
+        assert!(
+            !telemetry.started_cold,
+            "cold attempt still queued in DialLimiter when warm won must keep started_cold == false"
+        );
+        assert_eq!(telemetry.queue_wait_ms, 0);
+        assert!(telemetry.first_proof_ms >= 120 && telemetry.first_proof_ms < 400);
     }
 }

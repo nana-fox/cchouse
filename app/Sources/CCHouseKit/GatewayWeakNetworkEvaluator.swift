@@ -162,14 +162,19 @@ struct GatewayWeakNetworkEvaluator {
             return Evaluation(state: state, activeSlowColdCount: slowCount, nextWindowExpiryMs: nil)
         }
 
-        let healthyAfterLastSlow = activeSamples.reduce(into: 0) { count, sample in
-            if sample.seq > lastSlowSeq,
-               isHealthyRecoverySample(sample, lastAdmitMs: stats.lastAdmitMs, thresholds: thresholds) {
-                count += 1
+        // Require strictly consecutive healthy recovery proofs after `lastSlowSeq`:
+        // any intervening non-healthy sample (e.g. `.business`, warm-after-cold-hedge, or slow warm)
+        // resets the consecutive counter to 0.
+        var consecutiveHealthy = 0
+        for sample in activeSamples where sample.seq > lastSlowSeq {
+            if isHealthyRecoverySample(sample, lastAdmitMs: stats.lastAdmitMs, thresholds: thresholds) {
+                consecutiveHealthy += 1
+            } else {
+                consecutiveHealthy = 0
             }
         }
 
-        if healthyAfterLastSlow >= thresholds.recoveryHealthyCount {
+        if consecutiveHealthy >= thresholds.recoveryHealthyCount {
             let latestSeq = max(stats.samples.last?.seq ?? 0, stats.totalRounds)
             state.isDegraded = false
             state.recoveredAfterSeq = max(state.recoveredAfterSeq, latestSeq)

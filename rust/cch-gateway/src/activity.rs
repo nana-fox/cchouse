@@ -34,6 +34,8 @@ struct Progress {
     next_id: u64,
     waiting: BTreeMap<u64, Instant>,
     incoming: Option<Instant>,
+    confirm_began: Option<Instant>,
+    first_incoming_since_confirm: Option<Instant>,
     fast_fail_count: u32,
     fast_fail_first: Option<Instant>,
     fast_fail_last: Option<Instant>,
@@ -120,12 +122,23 @@ impl Activity {
         }
     }
 
+    pub(crate) fn begin_confirmation(&self, began: Instant) {
+        let mut progress = self.progress.lock();
+        if progress.confirm_began == Some(began) {
+            return;
+        }
+        progress.confirm_began = Some(began);
+        progress.first_incoming_since_confirm = progress.incoming.filter(|&at| at >= began);
+    }
+
     pub(crate) fn on_confirmation_succeeded(&self, was_fast_fail: bool, began: Instant) {
         self.on_confirmation_succeeded_at(was_fast_fail, began, Instant::now());
     }
 
     fn on_confirmation_succeeded_at(&self, was_fast_fail: bool, began: Instant, now: Instant) {
         let mut progress = self.progress.lock();
+        progress.confirm_began = None;
+        progress.first_incoming_since_confirm = None;
         progress.fast_fail_count = 0;
         progress.fast_fail_first = None;
         progress.fast_fail_last = None;
@@ -165,6 +178,20 @@ impl Activity {
         self.progress.lock().incoming.filter(|&at| at >= start)
     }
 
+    /// Returns the *earliest* valid business receive timestamp recorded at or after `start`
+    /// for the active confirmation round (rather than the latest), so `winner == Business`
+    /// reports accurate `first_proof_ms`.
+    pub(crate) fn first_received_since(&self, start: Instant) -> Option<Instant> {
+        let progress = self.progress.lock();
+        if progress.confirm_began == Some(start) {
+            progress
+                .first_incoming_since_confirm
+                .or_else(|| progress.incoming.filter(|&at| at >= start))
+        } else {
+            progress.incoming.filter(|&at| at >= start)
+        }
+    }
+
     pub(crate) async fn wait_received_since(&self, start: Instant) -> Instant {
         let mut rx = self.incoming_tx.subscribe();
         let guard = rx
@@ -197,6 +224,11 @@ impl Tracked<'_> {
         let now = Instant::now();
         let mut progress = self.activity.progress.lock();
         progress.incoming = Some(now);
+        if progress.confirm_began.is_some_and(|began| now >= began)
+            && progress.first_incoming_since_confirm.is_none()
+        {
+            progress.first_incoming_since_confirm = Some(now);
+        }
         // Only a flow/query opened at or after the start of the fast-fail streak
         // (or when no streak is active) proves new connections are working again.
         // Pre-breakage sockets receiving keepalives must not mask 100% new-flow failure.

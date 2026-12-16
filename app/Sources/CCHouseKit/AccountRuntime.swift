@@ -291,6 +291,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var xrayNetworkDegraded = false
     var gatewayNetworkDegraded = false
     var gatewayWeakNetworkState: GatewayWeakNetworkEvaluator.State?
+    /// Locks onto the first non-zero Rust gateway generation observed for the active online session.
+    var observedGatewayStatsGeneration: UInt64?
     var degradedExpiryWorkItem: DispatchWorkItem?
     var gatewayHealthPollTimer: Timer?
     var gatewayHealthPollInFlight: GatewayHealthPollToken?

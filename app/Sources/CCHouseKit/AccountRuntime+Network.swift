@@ -87,6 +87,7 @@ extension AccountRuntime {
         gatewayHealthPollTimer = nil
         gatewayHealthPollInFlight = nil
         gatewayWeakNetworkState = nil
+        observedGatewayStatsGeneration = nil
         if gatewayNetworkDegraded {
             gatewayNetworkDegraded = false
             refreshNetworkDegraded()
@@ -153,8 +154,12 @@ extension AccountRuntime {
         }
 
         guard case .success(let stats) = result else { return }
-        if let existing = gatewayWeakNetworkState, stats.generation < existing.generation {
-            return
+        if let expectedGen = observedGatewayStatsGeneration {
+            // Lock this active online session to its first observed non-zero Rust generation:
+            // discard any backwards or jumped cross-generation snapshot without mutating state.
+            guard stats.generation == expectedGen else { return }
+        } else if stats.generation != 0 {
+            observedGatewayStatsGeneration = stats.generation
         }
 
         let evaluation = GatewayWeakNetworkEvaluator.evaluate(
@@ -195,6 +200,7 @@ extension AccountRuntime {
         gatewayHealthPollTimer = nil
         gatewayHealthPollInFlight = nil
         gatewayWeakNetworkState = nil
+        observedGatewayStatsGeneration = nil
         xrayNetworkDegraded = false
         gatewayNetworkDegraded = false
         if networkDegraded { networkDegraded = false }
@@ -389,6 +395,7 @@ extension AccountRuntime {
             if !netConnected {
                 xray.resetDegradedWindow()
                 gatewayWeakNetworkState = nil
+                observedGatewayStatsGeneration = nil
                 gatewayNetworkDegraded = false
                 netConnected = true
                 networkLog.record(.connected)

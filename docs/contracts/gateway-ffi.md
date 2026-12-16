@@ -127,7 +127,7 @@ int cch_gateway_stop(CchGateway *gateway);
 ### 2.1 健康统计快照字段语义（`cch_gateway_health_stats`）
 - **零策略耦合**：Rust 侧仅记录原始测量事实，不包含任何「慢/弱网/降级」阈值或布尔判定，不增加空闲心跳，也不新增 `CchGatewayStateCallback` 状态值。
 - **`struct_size` 容量输入**：位于结构体首字节。调用前调用方必须写入 `sizeof(CchGatewayHealthStats)`；若小于实际大小，Rust 立即返回 `CCH_GATEWAY_INVALID` 且绝不向 `out` 写入任何字节。成功时所有 `_reserved` / `_reserved0` 及未使用的 `samples[sample_count..128]` 槽位均显式清零。
-- **`generation` 与撤销清零**：对应 Rust 网关内部代次。每次实际 `revoke`（含 `pause`、`set_proxy`、`stop`、链路失败、DNS 劫持、代理认证拒绝）都会递增 `generation` 并立即清零 `last_admit_ms`、`total_rounds` 与环形缓冲。
+- **`generation` 与撤销清零**：对应 Rust 网关内部代次。每次实际 `revoke`（含 `pause`、`set_proxy`、`stop`、链路失败、DNS 劫持、代理认证拒绝）都会递增 `generation` 并立即清零 `last_admit_ms`、`total_rounds` 与环形缓冲。注：一旦进入 `CCH_GATEWAY_FLUSH_FAILED` 终态，本代统计已在进入终态当次 `revoke` 中清零，后续再次 `revoke` 会直接提前返回而不再递增 `generation`（此时宿主侧已因 `flushFailed` 停止轮询直至环境重启）。
 - **`now_monotonic_ms` 与 `monotonic_ms`**：共享同一网关单调时钟起点（毫秒），保证 `now_monotonic_ms >= samples[i].monotonic_ms`，作为宿主侧滑窗与恢复截止点的统一时间基准。
 - **`last_admit_ms`**：仅在首路（或同 poll 批次）入场通过等价校验进入 `CONNECTED` 时记录首路耗时基线；同代后台补路完成绝不改写 `last_admit_ms`。
 - **环形缓冲与 `total_rounds` / `seq`**：每代每轮确认在 `gateway.rs` 最终接纳结果时写入 1 条记录，容量固定为 128；满环后覆盖最旧记录，`samples[0..sample_count)` 按时间从旧到新排列，`seq` 在本代内从 `1` 开始单调递增，`total_rounds` 为本代累计提交轮次（可用于宿主侧识别环形覆盖）。
@@ -136,7 +136,7 @@ int cch_gateway_stop(CchGateway *gateway);
   - `first_proof_ms`：从本轮确认开始（`began`）到首个有效证明的耗时：
     - `winner == WARM (0)`：首个暖探针成功时刻减去 `began`，**严格不含**兄弟暖探针宽限等待；
     - `winner == COLD (1)`：胜出冷拨成功时刻减去 `began`（含排队耗时 `queue_wait_ms` 及可能经历的暖探针先发窗口，宿主侧判定时先扣除 `queue_wait_ms`）；
-    - `winner == BUSINESS (2)`：业务流量收包进展时刻减去 `began`（既用于确认循环内业务进展胜出，也用于 `gateway.rs` 在确认返回失败后凭业务进展补判成功的情形，**不含**补判时的额外等待延迟；该值表示业务活性而非网关探针耗时，宿主侧纯函数必须显式区分 `winner == BUSINESS`）。
+    - `winner == BUSINESS (2)`：本轮确认开始后**首次**合法业务收包进展时刻减去 `began`（既用于确认循环内业务进展胜出，也用于 `gateway.rs` 在确认返回失败后凭业务进展补判成功的情形，**不含**后续收包或补判时的额外等待延迟；该值表示业务活性而非网关探针耗时，宿主侧纯函数必须显式区分 `winner == BUSINESS`）。
 - **线程与重入约束**：`cch_gateway_health_stats` 必须与 `cch_gateway_stop` / `cch_gateway_pause` / `cch_gateway_set_proxy` 在同一串行队列调用，严禁在 `CchGatewayStateCallback` 回调内重入调用。
 
 ### 扩展：Xray 配置生成与出口探测（可选同库或独立 CLI `cch-nethelper`）

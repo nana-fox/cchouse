@@ -668,6 +668,66 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         XCTAssertEqual(evalNextGen.state.generation, 2)
         XCTAssertFalse(evalNextGen.state.isDegraded)
         XCTAssertEqual(evalNextGen.state.recoveredAfterSeq, 0)
+
+        // P1-1: Intervening non-healthy recovery proofs (`.business`, warm-after-cold-hedge, or slow warm)
+        // must reset the consecutive healthy counter to 0; only 2 strictly consecutive healthy proofs clear amber.
+        let interruptedByBusiness = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 52_000,
+            lastAdmitMs: 910,
+            totalRounds: 6,
+            samples: degraded300.samples + [
+                sample(seq: 4, ms: 36_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 300),
+                sample(seq: 5, ms: 42_000, hadWarm: true, startedCold: false, winner: .business, firstProofMs: 120),
+                sample(seq: 6, ms: 48_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 310),
+            ]
+        )
+        let evalInterruptedBiz = GatewayWeakNetworkEvaluator.evaluate(stats: interruptedByBusiness, previous: eval5a.state)
+        XCTAssertTrue(evalInterruptedBiz.state.isDegraded, "healthy -> business -> healthy must NOT clear degraded")
+        XCTAssertEqual(evalInterruptedBiz.state.recoveredAfterSeq, 0)
+
+        let interruptedByHedgedWarm = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 64_000,
+            lastAdmitMs: 910,
+            totalRounds: 8,
+            samples: interruptedByBusiness.samples + [
+                sample(seq: 7, ms: 54_000, hadWarm: true, startedCold: true, winner: .warm, firstProofMs: 3_100),
+                sample(seq: 8, ms: 60_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 295),
+            ]
+        )
+        let evalInterruptedHedge = GatewayWeakNetworkEvaluator.evaluate(stats: interruptedByHedgedWarm, previous: evalInterruptedBiz.state)
+        XCTAssertTrue(evalInterruptedHedge.state.isDegraded, "healthy -> hedged warm -> healthy must NOT clear degraded")
+        XCTAssertEqual(evalInterruptedHedge.state.recoveredAfterSeq, 0)
+
+        let interruptedBySlowWarm = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 76_000,
+            lastAdmitMs: 910,
+            totalRounds: 10,
+            samples: interruptedByHedgedWarm.samples + [
+                sample(seq: 9, ms: 66_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 2_800),
+                sample(seq: 10, ms: 72_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 290),
+            ]
+        )
+        let evalInterruptedSlowWarm = GatewayWeakNetworkEvaluator.evaluate(stats: interruptedBySlowWarm, previous: evalInterruptedHedge.state)
+        XCTAssertTrue(evalInterruptedSlowWarm.state.isDegraded, "healthy -> slow warm (>2500ms) -> healthy must NOT clear degraded")
+        XCTAssertEqual(evalInterruptedSlowWarm.state.recoveredAfterSeq, 0)
+
+        // Adding a second consecutive healthy proof (seq 10 + seq 11) now clears degraded and advances cutoff.
+        let consecutiveTwoHealthy = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 80_000,
+            lastAdmitMs: 910,
+            totalRounds: 11,
+            samples: interruptedBySlowWarm.samples + [
+                sample(seq: 11, ms: 78_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 280),
+            ]
+        )
+        let evalConsecutiveRecovered = GatewayWeakNetworkEvaluator.evaluate(stats: consecutiveTwoHealthy, previous: evalInterruptedSlowWarm.state)
+        XCTAssertFalse(evalConsecutiveRecovered.state.isDegraded, "2 consecutive healthy proofs must clear degraded")
+        XCTAssertEqual(evalConsecutiveRecovered.state.recoveredAfterSeq, 11)
+        XCTAssertEqual(evalConsecutiveRecovered.state.recoveredAtMonotonicMs, 80_000)
     }
 
     @MainActor
@@ -858,12 +918,54 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         rt.pollGatewayHealthStatsOnce()
         XCTAssertEqual(completions.count, 2)
 
-        // Now deliver healthy Session 2 snapshot -> clears Poll #2's in-flight token cleanly.
+        // Now deliver healthy Session 2 snapshot -> clears Poll #2's in-flight token cleanly and locks generation = 2.
         let freshHealthy = Gateway.HealthStats(generation: 2, nowMonotonicMs: 50_000, lastAdmitMs: 900, totalRounds: 0, samples: [])
         activeCompletion(.success(freshHealthy))
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertNil(rt.gatewayHealthPollInFlight)
         XCTAssertFalse(rt.networkDegraded)
+        XCTAssertEqual(rt.observedGatewayStatsGeneration, 2)
+        let lockedState = rt.gatewayWeakNetworkState
+
+        // P2-1: Within the same active online session (locked to generation 2), both backwards (gen 1)
+        // AND forward-jumped (gen 3) snapshots with valid poll tokens must be rejected without mutating state.
+        rt.pollGatewayHealthStatsOnce()
+        XCTAssertEqual(completions.count, 3)
+        let backwardsYellow = Gateway.HealthStats(
+            generation: 1,
+            nowMonotonicMs: 55_000,
+            lastAdmitMs: 900,
+            totalRounds: 3,
+            samples: [
+                sample(seq: 1, ms: 10_000, firstProofMs: 6_000),
+                sample(seq: 2, ms: 20_000, firstProofMs: 6_000),
+                sample(seq: 3, ms: 30_000, firstProofMs: 6_000),
+            ]
+        )
+        completions[2](.success(backwardsYellow))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(rt.networkDegraded, "backwards generation snapshot must be discarded")
+        XCTAssertEqual(rt.gatewayWeakNetworkState, lockedState)
+        XCTAssertEqual(rt.observedGatewayStatsGeneration, 2)
+
+        rt.pollGatewayHealthStatsOnce()
+        XCTAssertEqual(completions.count, 4)
+        let jumpedYellow = Gateway.HealthStats(
+            generation: 3,
+            nowMonotonicMs: 60_000,
+            lastAdmitMs: 900,
+            totalRounds: 3,
+            samples: [
+                sample(seq: 1, ms: 10_000, firstProofMs: 6_000),
+                sample(seq: 2, ms: 20_000, firstProofMs: 6_000),
+                sample(seq: 3, ms: 30_000, firstProofMs: 6_000),
+            ]
+        )
+        completions[3](.success(jumpedYellow))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(rt.networkDegraded, "jumped cross-generation snapshot must be discarded without updating state")
+        XCTAssertEqual(rt.gatewayWeakNetworkState, lockedState)
+        XCTAssertEqual(rt.observedGatewayStatsGeneration, 2)
     }
 
     @MainActor
