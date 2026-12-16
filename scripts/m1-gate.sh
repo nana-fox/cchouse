@@ -32,6 +32,7 @@
 #                   Writes m1-result.md and a 0600 m1-result.json in a private report directory.
 #   CCH_GATE_LABEL  free text put in the report (e.g. "clash-tun-on").
 #   CCH_GATE_REPORT_DIR  default ${TMPDIR:-/tmp}/cch-gate-reports.
+#   CCH_BACKGROUND  defaults to 1 (background headless App launch without stealing focus); set 0 to override.
 #
 # Credentials: this shell never holds a node link. scripts/m1-gate-kit.py reads $CCH_GATE_NODES itself
 # and hands links to nethelper / xray over stdin only (`xray run -c stdin:`); Xray's raw output stays in
@@ -77,6 +78,7 @@ safe_rm_work() { # deletes WORK only if it still is exactly our temp dir
 
 CALLER_TMP="${TMPDIR:-/tmp}"
 REPORT_DIR="${CCH_GATE_REPORT_DIR:-$CALLER_TMP/cch-gate-reports}"
+CCH_BACKGROUND="${CCH_BACKGROUND:-1}"
 caller_home="${CCHOUSE_HOME:-}"
 CCHOUSE_HOME="$WORK/home"   # exported only inside L2 (unit tests resolve the default root themselves)
 ACCT="gate01"        # fixed_node
@@ -524,7 +526,7 @@ prepare_host_claude() {
       cp -c "$file" "$prep_home/downloads/sha256/" || return 1
     done
   fi
-  env -u CCH_LAUNCHED_BY_CLI CCHOUSE_HOME="$prep_home" \
+  env -u CCH_LAUNCHED_BY_CLI CCHOUSE_HOME="$prep_home" CCH_BACKGROUND="${CCH_BACKGROUND:-1}" \
     python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/claude-prep.out" 2>&1 &
   APP_PID=$!
@@ -710,7 +712,8 @@ run_l2_vm() {
     pass "App 通过宿主首启流程准备 Claude Code"
   fi
 
-  python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
+  CCH_BACKGROUND="${CCH_BACKGROUND:-1}" \
+    python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
   APP_PID=$!
   if [ -n "$DMG_SHA" ]; then export CCH_EXPECT_APP_PID="$APP_PID"; fi

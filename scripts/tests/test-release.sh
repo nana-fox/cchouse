@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -532,9 +534,119 @@ else
 fi
 echo "PASS packaged runtime smoke"
 ''')
+    l2_stub_cfg = root / "scripts/m1-gate-stub-config.json"
+    script("scripts/m1-gate.sh", r'''
+exec python3 -I - "$(cd "$(dirname "$0")" && pwd)/m1-gate-stub-config.json" "$@" <<'STUB_PY'
+import hashlib, json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+cfg = json.loads(Path(sys.argv[1]).read_text())
+args = sys.argv[2:]
+dmg_path = os.environ.get("CCH_GATE_DMG", "")
+dmg_sha = hashlib.sha256(Path(dmg_path).read_bytes()).hexdigest() if dmg_path and Path(dmg_path).is_file() else ""
+trace = {
+    "argv": args,
+    "env": dict(os.environ),
+    "dmg_path": dmg_path,
+    "dmg_sha256": dmg_sha,
+    "pid": os.getpid(),
+    "pgid": os.getpgrp(),
+}
+if cfg.get("trace"):
+    trace_path = Path(cfg["trace"])
+    existing = json.loads(trace_path.read_text()) if trace_path.exists() else []
+    existing.append(trace)
+    trace_path.write_text(json.dumps(existing))
+
+mode = cfg["mode"]
+if mode == "fail":
+    print("stub-l2: running checks")
+    print("stub-l2: diagnostic failure tail", file=sys.stderr)
+    sys.exit(int(cfg.get("exit_code", 3)))
+elif mode == "hang":
+    print("stub-l2: hanging intentionally", flush=True)
+    child = subprocess.Popen(["sleep", "60"])
+    Path(cfg["pids"]).write_text(f"{os.getpid()}\n{child.pid}\n")
+    Path(cfg["ready"]).write_text("ready\n")
+    child.wait()
+    sys.exit(0)
+elif mode == "hang_trap":
+    marker = Path(cfg["marker"])
+    marker.write_text("active\n")
+    detached = subprocess.Popen(
+        ["python3", "-I", "-c", "import os, time; os.setpgid(0, 0); time.sleep(60)"],
+    )
+    pg_deadline = time.monotonic() + 5.0
+    while time.monotonic() < pg_deadline:
+        try:
+            if os.getpgid(detached.pid) == detached.pid:
+                break
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    assert os.getpgid(detached.pid) == detached.pid
+
+    def handle_term(_signum, _frame):
+        time.sleep(float(cfg.get("grace_sleep", 12)))
+        try:
+            os.killpg(detached.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            detached.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(detached.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            detached.wait()
+        marker.unlink(missing_ok=True)
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, handle_term)
+    Path(cfg["pids"]).write_text(f"{os.getpid()}\n{detached.pid}\n")
+    Path(cfg["ready"]).write_text("ready\n")
+    while True:
+        time.sleep(0.2)
+elif mode == "pass":
+    print("stub-l2: running checks")
+    report_dir = Path(os.environ["CCH_GATE_REPORT_DIR"])
+    disk_sha = cfg["disk_sha"]
+    report = (
+        f"# M1 gate report stub\n- levels: L2\n- 候选 App 提交：{cfg['commit']}\n"
+        f"- 公共盘 SHA-256：{disk_sha}\n- 结果：**PASS**\n"
+    )
+    report_path = report_dir / "m1-result.md"
+    report_path.write_text(report)
+    report_path.chmod(0o600)
+    data = {
+        "dmg_sha256": dmg_sha,
+        "app_commit": cfg["commit"],
+        "levels": "L2",
+        "verdict": "PASS",
+        "passes": 31,
+        "fails": 0,
+        "blocked": 0,
+        "report_sha256": hashlib.sha256(report.encode()).hexdigest(),
+        "disk_id": cfg["disk_id"],
+        "guestd_commit": cfg["commit"],
+        "base_version": cfg["base_version"],
+        "base_disk_sha256": disk_sha,
+    }
+    tmp_path = report_dir / "result.tmp"
+    tmp_path.write_text(json.dumps(data))
+    tmp_path.chmod(0o600)
+    tmp_path.rename(report_dir / "m1-result.json")
+    print("m1-gate: PASS")
+    sys.exit(0)
+else:
+    sys.exit(99)
+STUB_PY
+''')
 
     def run(case, publish=False, evidence=True, m1_evidence=None, wait_for_m1=None, version_tag=tag,
-            recovery_mode=None, extra_flags=(), receipt_mode=None, **overrides):
+            recovery_mode=None, extra_flags=(), receipt_mode=None, auto_writer=True,
+            evidence_timeout=None, recovery_flags=(), **overrides):
         light = case.startswith("light-")
         # Light publication needs no M1 options; heavy publication passes both by default.
         m1_evidence = (not light) if m1_evidence is None else m1_evidence
@@ -636,7 +748,8 @@ echo "PASS packaged runtime smoke"
             flags += ["--notes-file", notes]
         command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags, *extra_flags]
         if publish and wait_for_m1:
-            command += ["--wait-for-m1", "--evidence-timeout", "8" if case == "late-evidence" else "1"]
+            timeout_arg = evidence_timeout if evidence_timeout is not None else ("8" if case == "late-evidence" else "1")
+            command += ["--wait-for-m1", "--evidence-timeout", str(timeout_arg)]
         stop = threading.Event()
 
         def write_evidence():
@@ -663,7 +776,7 @@ echo "PASS packaged runtime smoke"
             temporary.rename(round_dir / "m1-result.json")
 
         writer = None
-        if publish and report is not None:
+        if publish and report is not None and auto_writer:
             writer = threading.Thread(target=write_evidence, daemon=True)
             writer.start()
         result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env,
@@ -710,7 +823,7 @@ echo "PASS packaged runtime smoke"
                 assert before["draft"] and before["local"] and before["remote"], before
             state.write_text(json.dumps(dict(before, resume=True)))
             result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, recovery_mode, "--out", output,
-                                     "--run-tests", "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env,
+                                     "--run-tests", "--evidence-timeout", "5", *recovery_flags], stdin=subprocess.DEVNULL, env=env,
                                     text=True, capture_output=True, timeout=30)
             if case == "resume-evidence":
                 stop.set()
@@ -1113,6 +1226,389 @@ echo "PASS packaged runtime smoke"
     assert not any(state[k] for k in ("local", "remote", "draft", "public")) and (output / "release-aborted").exists()
     print("PASS interrupted uploads and timed-out evidence reconcile or resume without rebuilding")
     print("PASS annotated tag, CI provenance, private receipts, and stable/prerelease promotion")
+
+    # --auto-l2 offline stub tests (6 groups).
+    gate_nodes = root / "gate-nodes.conf"
+    gate_nodes.write_text("exit=socks5://fixture_user:fixture_pass@192.0.2.55:1080\n")
+    gate_nodes.chmod(0o600)
+    gate_nodes_wide = root / "gate-nodes-wide.conf"
+    gate_nodes_wide.write_text("exit=socks5://fixture_user:fixture_pass@192.0.2.55:1080\n")
+    gate_nodes_wide.chmod(0o644)
+    gate_nodes_sym = root / "gate-nodes-sym.conf"
+    gate_nodes_sym.symlink_to(gate_nodes)
+    gate_nodes_empty = root / "gate-nodes-empty.conf"
+    gate_nodes_empty.write_text("")
+    gate_nodes_empty.chmod(0o600)
+
+    def set_l2_stub(mode, trace=None, **extra):
+        cfg = {
+            "mode": mode,
+            "trace": str(trace) if trace else None,
+            "commit": commit,
+            "disk_id": runtime["disk_id"],
+            "base_version": runtime["manifest_version"],
+            "disk_sha": "e" * 64,
+            **extra,
+        }
+        l2_stub_cfg.write_text(json.dumps(cfg))
+
+    # 1. Success path: stub writes 0600 m1-result.json + m1-result.md; strict env -i whitelist,
+    #    cloned DMG digest match, and log isolation under $evidence (never $artifacts).
+    l2_trace = root / "auto-l2-success-trace.json"
+    set_l2_stub("pass", trace=l2_trace)
+    l2_ok, l2_out, l2_events, l2_state = run(
+        "auto-l2-success",
+        publish=True,
+        extra_flags=("--auto-l2",),
+        auto_writer=False,
+        CCH_GATE_NODES=str(gate_nodes),
+        CCHOUSE_HOME=str(root / "leaked-home"),
+        CCH_GATEWAY_LIB_DIR=str(root / "leaked-gw"),
+        CCH_NETHELPER=str(root / "leaked-nethelper"),
+    )
+    assert l2_ok.returncode == 0 and l2_state["public"], (l2_ok, l2_state)
+    traces = json.loads(l2_trace.read_text())
+    assert len(traces) == 1, traces
+    t = traces[0]
+    assert t["argv"] == ["L2"], t
+    assert t["env"].get("CCH_BACKGROUND") == "1", t["env"]
+    assert t["env"].get("CCH_GATE_NODES") == str(gate_nodes), t["env"]
+    for forbidden in ("SPARKLE_ED_KEY_FILE", "CCHOUSE_HOME", "CCH_GATEWAY_LIB_DIR",
+                      "CCH_NETHELPER", "CCH_GUESTD_DIR", "CCH_RELEASE_BUILD_MARKER",
+                      "CODESIGN_IDENTITY", "NOTARY_PROFILE", "CCH_SPARKLE_ARCHIVE",
+                      "CASE", "STATE", "EVENTS"):
+        assert forbidden not in t["env"], (forbidden, t["env"])
+    assert t["dmg_sha256"] == digest, t
+    assert Path(t["dmg_path"]) != (l2_out / name), t["dmg_path"]
+    round_dir = Path(t["env"]["CCH_GATE_REPORT_DIR"])
+    assert round_dir.parent == (root / "auto-l2-success/evidence"), round_dir
+    l2_log_file = round_dir / "m1-gate-l2.log"
+    assert l2_log_file.is_file() and stat.S_IMODE(l2_log_file.stat().st_mode) == 0o600
+    assert "stub-l2: running checks" in l2_log_file.read_text()
+    assert not (l2_out / "m1-gate-l2.log").exists()
+    l2_release_log = (l2_out / "release.log").read_text()
+    assert "START l2" in l2_release_log and "END l2 rc=0" in l2_release_log, l2_release_log
+    assert l2_release_log.index("START l2") < l2_release_log.index("START runtime-smoke")
+    assert l2_release_log.index("END l2 rc=0") < l2_release_log.index("START acceptance")
+    l2_rec = json.loads((l2_out / "release-acceptance.json").read_text())
+    assert l2_rec["m1_gate"]["verdict"] == "PASS" and l2_rec["real_mac"]["m1_l2"] == "pass"
+    print("PASS --auto-l2 success path, env whitelist, cloned DMG digest, and log isolation")
+
+    # 2. Fast-fail path: stub exits 3 -> fails promptly without waiting for --evidence-timeout,
+    #    prints log path & tail, does not tag or create draft.
+    l2_fail_trace = root / "auto-l2-fail-trace.json"
+    set_l2_stub("fail", trace=l2_fail_trace, exit_code=3)
+    t_ff = time.monotonic()
+    l2_ff, l2_ff_out, l2_ff_events, l2_ff_state = run(
+        "auto-l2-fast-fail",
+        publish=True,
+        extra_flags=("--auto-l2",),
+        auto_writer=False,
+        evidence_timeout=60,
+        CCH_GATE_NODES=str(gate_nodes),
+    )
+    ff_elapsed = time.monotonic() - t_ff
+    assert l2_ff.returncode != 0 and ff_elapsed < 15.0, (l2_ff, ff_elapsed)
+    assert "m1-gate-l2.log" in l2_ff.stderr and "stub-l2: diagnostic failure tail" in l2_ff.stderr, l2_ff.stderr
+    assert not git_mutations(l2_ff_events) and not any(l2_ff_state[k] for k in ("local", "remote", "draft", "public")), (l2_ff_events, l2_ff_state)
+    assert "START l2" in (l2_ff_out / "release.log").read_text()
+    assert "END l2 rc=3" in (l2_ff_out / "release.log").read_text()
+    assert (l2_ff_out / "release-state").is_file()
+    shutil.copytree(root / "staged.app", root / "staged.app.l2saved", symlinks=True)
+    print("PASS --auto-l2 fast-fail exits immediately on non-zero L2 without tagging")
+
+    # 3. SIGINT cleanup path: stub installs a TERM trap that sleeps 12s (> old 10s stop_jobs cap),
+    #    reaps a detached-pgroup child (os.setpgid(0, 0)), removes its marker, and exits cleanly.
+    sig_area = root / "auto-l2-sigint"
+    sig_area.mkdir()
+    sig_out = sig_area / "output"
+    sig_proof = sig_area / "evidence"
+    sig_proof.mkdir(mode=0o700)
+    sig_notes = sig_area / "notes.md"
+    sig_notes.write_text("## Release fixture\n\n- Tested candidate\n")
+    sig_state = sig_area / "state.json"
+    sig_state.write_text(json.dumps(dict(local=False, remote=False, draft=False, public=False)))
+    sig_events = sig_area / "events.jsonl"
+    sig_events.touch()
+    sig_pids = sig_area / "l2.pids"
+    sig_ready = sig_area / "l2.ready"
+    sig_marker = sig_area / "l2.marker"
+    set_l2_stub("hang_trap", pids=str(sig_pids), ready=str(sig_ready), marker=str(sig_marker), grace_sleep=12)
+    shutil.rmtree(root / "app/build", ignore_errors=True)
+    shutil.rmtree(root / "staged.app", ignore_errors=True)
+    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, SUPublicEDKey=ed_pub_b64)))
+    sig_smoke = json.dumps(dict(
+        dmg_sha256=digest, app_commit=commit,
+        runtime=dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit),
+        kind="packaged-runtime-smoke", mode="full",
+        scenarios=dict(layout_2_refusal="pass", fresh_install="pass"),
+    ))
+    sig_env = dict(
+        os.environ,
+        PATH=f"{root}/tools:{os.environ['PATH']}",
+        CASE="auto-l2-sigint",
+        FINAL_OUT=str(sig_out),
+        CODESIGN_IDENTITY="Developer ID Application: Fixture",
+        NOTARY_PROFILE="fixture-notary",
+        SPARKLE_ED_KEY_FILE=str(ed_key),
+        CCH_SPARKLE_ARCHIVE=str(sparkle_archive),
+        CCH_GATE_NODES=str(gate_nodes),
+        STATE=str(sig_state),
+        EVENTS=str(sig_events),
+        TEST_TAG=tag,
+        TEST_PUBLISH="1",
+        TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
+        MOCK_SMOKE_RECEIPT=sig_smoke,
+        EXPECTED_SMOKE_MODE="full",
+        EXPECTED_GUEST_BUILD=commit,
+    )
+    sig_env.pop("CCH_ALLOW_ADHOC", None)
+    sig_proc = subprocess.Popen(
+        ["bash", root / "scripts/release.sh", tag, "--publish", "--wait-for-m1",
+         "--m1-evidence", sig_proof, "--notes-file", sig_notes, "--out", sig_out, "--auto-l2"],
+        stdin=subprocess.DEVNULL, env=sig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    sig_deadline = time.monotonic() + 15.0
+    while time.monotonic() < sig_deadline and not sig_ready.exists():
+        if sig_proc.poll() is not None:
+            out_s, err_s = sig_proc.communicate()
+            raise AssertionError(f"release.sh exited before L2 started: rc={sig_proc.returncode}\n{out_s}\n{err_s}")
+        time.sleep(0.05)
+    assert sig_ready.exists() and sig_marker.exists(), "L2 stub did not reach ready state"
+    l2_pids_list = [int(line) for line in sig_pids.read_text().splitlines() if line.strip()]
+    assert len(l2_pids_list) == 2, l2_pids_list
+    t_sig = time.monotonic()
+    sig_proc.send_signal(signal.SIGINT)
+    sig_proc.wait(timeout=30)
+    sig_elapsed = time.monotonic() - t_sig
+    assert sig_proc.returncode != 0 and 11.0 <= sig_elapsed < 25.0, (sig_proc.returncode, sig_elapsed)
+    assert not sig_marker.exists(), "L2 TERM cleanup was killed before finishing (marker still exists)"
+    for pid in l2_pids_list:
+        for _ in range(30):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"L2 process {pid} survived SIGINT cleanup")
+    print("PASS --auto-l2 SIGINT allows >10s L2 graceful cleanup and reaps detached-pgroup children")
+
+    # 3b. Timeout path: hung L2 is stopped once --evidence-timeout elapses and logs END l2 rc=timeout.
+    to_pids = root / "auto-l2-timeout.pids"
+    to_ready = root / "auto-l2-timeout.ready"
+    set_l2_stub("hang", pids=str(to_pids), ready=str(to_ready))
+    t_to = time.monotonic()
+    to_res, to_out, to_events, to_state = run(
+        "auto-l2-timeout",
+        publish=True,
+        extra_flags=("--auto-l2",),
+        auto_writer=False,
+        evidence_timeout=3,
+        CCH_GATE_NODES=str(gate_nodes),
+    )
+    to_elapsed = time.monotonic() - t_to
+    assert to_res.returncode != 0 and "auto-l2 timed out" in to_res.stderr, (to_res, to_elapsed)
+    assert to_elapsed < 18.0, to_elapsed
+    assert "m1-gate-l2.log" in to_res.stderr and "stub-l2: hanging intentionally" in to_res.stderr, to_res.stderr
+    assert "END l2 rc=timeout" in (to_out / "release.log").read_text()
+    assert not git_mutations(to_events) and not any(to_state[k] for k in ("local", "remote", "draft", "public"))
+    assert to_pids.is_file()
+    for pid in [int(line) for line in to_pids.read_text().splitlines() if line.strip()]:
+        for _ in range(30):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"Timed-out L2 process {pid} survived stop_l2_job")
+    print("PASS --auto-l2 enforces --evidence-timeout, stops hung L2 cleanly, and logs END l2 rc=timeout")
+
+    # 4. Argument boundary checks: light tier, --dry-run, --abort, or missing --wait-for-m1/--m1-evidence.
+    for case, publish_flag, extra, msg, kw in [
+        ("light-auto-l2", True, ("--auto-l2",), "--auto-l2", {"CCH_GATE_NODES": str(gate_nodes)}),
+        ("auto-l2-light-override", True, ("--tier", "light", "--reason", "display-only change", "--auto-l2"), "--auto-l2", {"CCH_GATE_NODES": str(gate_nodes)}),
+        ("auto-l2-dry-run", False, ("--dry-run", "--auto-l2"), "--auto-l2", {"CCH_GATE_NODES": str(gate_nodes)}),
+        ("auto-l2-no-wait", True, ("--auto-l2",), "--wait-for-m1", {"wait_for_m1": False, "CCH_GATE_NODES": str(gate_nodes)}),
+        ("auto-l2-no-evidence", True, ("--auto-l2",), "private M1 evidence", {"m1_evidence": False, "CCH_GATE_NODES": str(gate_nodes)}),
+    ]:
+        res, out_d, ev, _ = run(case, publish=publish_flag, extra_flags=extra, auto_writer=False, **kw)
+        assert res.returncode != 0 and msg in res.stderr, (case, res)
+        assert not out_d.exists() and not git_mutations(ev) and "built-rust" not in res.stdout, (case, res)
+    # --abort with --auto-l2 must also be rejected.
+    abort_res = subprocess.run(
+        ["bash", root / "scripts/release.sh", tag, "--abort", "--out", l2_ff_out, "--auto-l2"],
+        stdin=subprocess.DEVNULL, env=dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}",
+                                           CASE="auto-l2-abort", STATE=str(root / "auto-l2-fast-fail/state.json"),
+                                           EVENTS=str(root / "auto-l2-fast-fail/events.jsonl"), TEST_TAG=tag,
+                                           CCH_GATE_NODES=str(gate_nodes)),
+        text=True, capture_output=True, timeout=15,
+    )
+    assert abort_res.returncode != 0 and "--auto-l2" in abort_res.stderr, abort_res
+    print("PASS --auto-l2 rejects light tier, --dry-run, --abort and missing heavy proof options")
+
+    # 5. Preflight CCH_GATE_NODES validation: missing, 0644, symlink, empty all fail before build.
+    for case, nodes_val, msg in [
+        ("auto-l2-nodes-unset", "", "CCH_GATE_NODES is required"),
+        ("auto-l2-nodes-wide", str(gate_nodes_wide), "mode 0600"),
+        ("auto-l2-nodes-sym", str(gate_nodes_sym), "regular file"),
+        ("auto-l2-nodes-empty", str(gate_nodes_empty), "must not be empty"),
+    ]:
+        res, out_d, ev, _ = run(case, publish=True, extra_flags=("--auto-l2",), auto_writer=False, CCH_GATE_NODES=nodes_val)
+        assert res.returncode != 0 and msg in res.stderr, (case, res)
+        assert not out_d.exists() and not git_mutations(ev) and "built-rust" not in res.stdout, (case, res)
+    print("PASS --auto-l2 preflight rejects missing, 0644, symlink, and empty CCH_GATE_NODES before build")
+
+    # 6. --resume --auto-l2 path: relaunches L2 when evidence is missing/stale and skips relaunch when valid.
+    # Restore staged.app (tests 4-5 fail in preflight after run() clears staged.app).
+    shutil.rmtree(root / "staged.app", ignore_errors=True)
+    shutil.copytree(root / "staged.app.l2saved", root / "staged.app", symlinks=True)
+    # 6a. Resume from the fast-failed checkpoint (m1-result.json missing) -> auto-launches L2 and publishes.
+    resume_trace = root / "auto-l2-resume-trace.json"
+    set_l2_stub("pass", trace=resume_trace)
+    l2_ff_state_path = root / "auto-l2-fast-fail/state.json"
+    l2_ff_events_path = root / "auto-l2-fast-fail/events.jsonl"
+    prior_ff_events = len(l2_ff_events_path.read_text().splitlines())
+    resume_env = dict(
+        os.environ,
+        PATH=f"{root}/tools:{os.environ['PATH']}",
+        CASE="auto-l2-resume-missing",
+        FINAL_OUT=str(l2_ff_out),
+        CODESIGN_IDENTITY="Developer ID Application: Fixture",
+        NOTARY_PROFILE="fixture-notary",
+        SPARKLE_ED_KEY_FILE=str(ed_key),
+        CCH_SPARKLE_ARCHIVE=str(sparkle_archive),
+        CCH_GATE_NODES=str(gate_nodes),
+        STATE=str(l2_ff_state_path),
+        EVENTS=str(l2_ff_events_path),
+        TEST_TAG=tag,
+        TEST_PUBLISH="1",
+        TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
+        EXPECTED_GUEST_BUILD=commit,
+    )
+    resume_env.pop("CCH_ALLOW_ADHOC", None)
+    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, SUPublicEDKey=ed_pub_b64)))
+    resume_res = subprocess.run(
+        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", l2_ff_out, "--auto-l2", "--evidence-timeout", "5"],
+        stdin=subprocess.DEVNULL, env=resume_env, text=True, capture_output=True, timeout=30,
+    )
+    assert resume_res.returncode == 0, resume_res
+    assert "reached-tests" not in resume_res.stdout and "built-rust" not in resume_res.stdout, resume_res.stdout
+    resume_ev = [json.loads(line) for line in l2_ff_events_path.read_text().splitlines()[prior_ff_events:]]
+    assert not any(e[:3] == ["xcrun", "notarytool", "submit"] for e in resume_ev), resume_ev
+    assert not any(e[:2] == ["hdiutil", "create"] for e in resume_ev), resume_ev
+    assert json.loads(l2_ff_state_path.read_text())["public"] is True
+    r_traces = json.loads(resume_trace.read_text())
+    assert len(r_traces) == 1 and r_traces[0]["dmg_sha256"] == digest and r_traces[0]["env"].get("CCH_BACKGROUND") == "1", r_traces
+    assert Path(r_traces[0]["dmg_path"]) != (l2_ff_out / name), r_traces[0]["dmg_path"]
+    assert "END l2 rc=0" in (l2_ff_out / "release.log").read_text()
+
+    # 6b. Resume when valid L2 evidence already exists -> does NOT relaunch L2.
+    skip_trace = root / "auto-l2-resume-skip-trace.json"
+    set_l2_stub("pass", trace=skip_trace)
+    upload_fail_out = root / "upload-fails/output"
+    upload_fail_state = root / "upload-fails/state.json"
+    upload_fail_events = root / "upload-fails/events.jsonl"
+    assert (upload_fail_out / "release-state").is_file()
+    skip_env = dict(
+        resume_env,
+        CASE="auto-l2-resume-skip",
+        FINAL_OUT=str(upload_fail_out),
+        STATE=str(upload_fail_state),
+        EVENTS=str(upload_fail_events),
+    )
+    skip_res = subprocess.run(
+        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", upload_fail_out, "--auto-l2", "--evidence-timeout", "5"],
+        stdin=subprocess.DEVNULL, env=skip_env, text=True, capture_output=True, timeout=30,
+    )
+    assert skip_res.returncode == 0, skip_res
+    assert json.loads(upload_fail_state.read_text())["public"] is True
+    assert not skip_trace.exists(), f"L2 should not have been relaunched when valid evidence already exists: {skip_trace.read_text()}"
+
+    # 6c. Resume when existing m1-result.json has wrong DMG digest -> relaunches L2 and succeeds.
+    stale_trace = root / "auto-l2-resume-stale-trace.json"
+    set_l2_stub("pass", trace=stale_trace)
+    stale_out = root / "promotion-fails/output"
+    stale_state = root / "promotion-fails/state.json"
+    stale_events = root / "promotion-fails/events.jsonl"
+    stale_evidence = Path((stale_out / "release-state").read_text().splitlines()[8])
+    bad_json = json.loads((stale_evidence / "m1-result.json").read_text())
+    bad_json["dmg_sha256"] = "0" * 64
+    (stale_evidence / "m1-result.json").write_text(json.dumps(bad_json))
+    (stale_evidence / "m1-result.json").chmod(0o600)
+    stale_env = dict(
+        resume_env,
+        CASE="auto-l2-resume-stale",
+        FINAL_OUT=str(stale_out),
+        STATE=str(stale_state),
+        EVENTS=str(stale_events),
+    )
+    stale_res = subprocess.run(
+        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", stale_out, "--auto-l2", "--evidence-timeout", "5"],
+        stdin=subprocess.DEVNULL, env=stale_env, text=True, capture_output=True, timeout=30,
+    )
+    assert stale_res.returncode == 0, stale_res
+    assert "existing L2 evidence rejected:" in stale_res.stderr, stale_res.stderr
+    assert json.loads(stale_state.read_text())["public"] is True
+    s_traces = json.loads(stale_trace.read_text())
+    assert len(s_traces) == 1 and s_traces[0]["dmg_sha256"] == digest, s_traces
+
+    # 6d. Resume when existing m1-result.json is corrupted non-JSON -> prints rejection reason, relaunches L2, succeeds.
+    corrupt_trace = root / "auto-l2-resume-corrupt-trace.json"
+    set_l2_stub("pass", trace=corrupt_trace)
+    corrupt_out = root / "notes-readback/output"
+    corrupt_state = root / "notes-readback/state.json"
+    corrupt_events = root / "notes-readback/events.jsonl"
+    corrupt_evidence = Path((corrupt_out / "release-state").read_text().splitlines()[8])
+    (corrupt_evidence / "m1-result.json").write_text("{corrupted non-json")
+    (corrupt_evidence / "m1-result.json").chmod(0o600)
+    corrupt_env = dict(
+        resume_env,
+        CASE="auto-l2-resume-corrupt",
+        FINAL_OUT=str(corrupt_out),
+        STATE=str(corrupt_state),
+        EVENTS=str(corrupt_events),
+    )
+    corrupt_res = subprocess.run(
+        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", corrupt_out, "--auto-l2", "--evidence-timeout", "5"],
+        stdin=subprocess.DEVNULL, env=corrupt_env, text=True, capture_output=True, timeout=30,
+    )
+    assert corrupt_res.returncode == 0, corrupt_res
+    assert "existing L2 evidence rejected:" in corrupt_res.stderr, corrupt_res.stderr
+    assert json.loads(corrupt_state.read_text())["public"] is True
+    c_traces = json.loads(corrupt_trace.read_text())
+    assert len(c_traces) == 1 and c_traces[0]["dmg_sha256"] == digest, c_traces
+
+    # 6e & 6f. Resume with 0755 or missing evidence directory -> fails closed without launching L2.
+    bad_ev_trace = root / "auto-l2-resume-badev-trace.json"
+    set_l2_stub("pass", trace=bad_ev_trace)
+    bad_ev_out = root / "tag-response-lost/output"
+    bad_ev_state = root / "tag-response-lost/state.json"
+    bad_ev_events = root / "tag-response-lost/events.jsonl"
+    bad_ev_dir = Path((bad_ev_out / "release-state").read_text().splitlines()[8])
+    bad_ev_env = dict(
+        resume_env,
+        CASE="auto-l2-resume-badev",
+        FINAL_OUT=str(bad_ev_out),
+        STATE=str(bad_ev_state),
+        EVENTS=str(bad_ev_events),
+    )
+    bad_ev_dir.chmod(0o755)
+    wide_ev_res = subprocess.run(
+        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", bad_ev_out, "--auto-l2", "--evidence-timeout", "5"],
+        stdin=subprocess.DEVNULL, env=bad_ev_env, text=True, capture_output=True, timeout=30,
+    )
+    assert wide_ev_res.returncode != 0 and "resumed --auto-l2 requires the original private M1 evidence directory" in wide_ev_res.stderr, wide_ev_res
+    assert not bad_ev_trace.exists()
+    shutil.rmtree(bad_ev_dir)
+    miss_ev_res = subprocess.run(
+        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", bad_ev_out, "--auto-l2", "--evidence-timeout", "5"],
+        stdin=subprocess.DEVNULL, env=bad_ev_env, text=True, capture_output=True, timeout=30,
+    )
+    assert miss_ev_res.returncode != 0 and "resumed --auto-l2 requires the original private M1 evidence directory" in miss_ev_res.stderr, miss_ev_res
+    assert not bad_ev_trace.exists()
+    print("PASS --auto-l2 --resume handles missing, mismatched, corrupted JSON, valid skip, and bad evidence dir")
 
     # Run the real build-app.sh preflight in a different fixture, without fetching or compiling.
     stale_app = root / "stale-app"

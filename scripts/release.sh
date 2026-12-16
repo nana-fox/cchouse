@@ -11,7 +11,9 @@ usage() {
   echo '       release.sh VERSION [--resume | --abort] --out EXISTING_DIR'
   echo '       [--tier heavy | --tier light --reason REASON] [--run-tests] [--clean] [--with-smoke]'
   echo '       [--prev-appcast FILE] [--phased-rollout SECONDS] [--evidence-timeout SECONDS (default 3600)]'
+  echo '       [--auto-l2]'
   echo '       --publish requires --notes-file FILE and SPARKLE_ED_KEY_FILE (0600); heavy also requires --wait-for-m1 --m1-evidence PRIVATE_DIR'
+  echo '       --auto-l2 requires heavy --publish/--resume and CCH_GATE_NODES (0600)'
 }
 
 [ "$#" -gt 0 ] || { usage >&2; exit 2; }
@@ -20,7 +22,7 @@ version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
 mode="" out="" evidence="" notes="" prev_appcast="" phased_rollout="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
-tier_reason="" clean=no with_smoke=no
+tier_reason="" clean=no with_smoke=no auto_l2=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
@@ -52,6 +54,7 @@ while [ "$#" -gt 0 ]; do
     --run-tests) shift ;; # Compatibility flag. Every new build runs the local tests.
     --clean) clean=yes; shift ;;
     --with-smoke) with_smoke=yes; shift ;;
+    --auto-l2) auto_l2=yes; shift ;;
     *) die "unknown option: $1" ;;
   esac
 done
@@ -67,11 +70,13 @@ case "$mode" in
   --resume|--abort) recovery=yes ;;
 esac
 sparkle_key_file="${SPARKLE_ED_KEY_FILE:-}"
+gate_nodes="${CCH_GATE_NODES:-}"
 case "$out" in ''|/*) ;; *) out="$PWD/$out" ;; esac
 case "$evidence" in ''|/*) ;; *) evidence="$PWD/$evidence" ;; esac
 case "$notes" in ''|/*) ;; *) notes="$PWD/$notes" ;; esac
 case "$prev_appcast" in ''|/*) ;; *) prev_appcast="$PWD/$prev_appcast" ;; esac
 case "$sparkle_key_file" in ''|/*) ;; *) sparkle_key_file="$PWD/$sparkle_key_file" ;; esac
+case "$gate_nodes" in ''|/*) ;; *) gate_nodes="$PWD/$gate_nodes" ;; esac
 
 cd "$ROOT"
 . "$ROOT/scripts/dmg-package.sh"
@@ -182,6 +187,9 @@ else
     sparkle_sign=yes
   fi
 fi
+if [ "$auto_l2" = yes ] && [ "$mode" != --publish ] && [ "$mode" != --resume ]; then
+  die '--auto-l2 is only supported with --publish or --resume'
+fi
 if [ -n "$prev_appcast" ] && { [ ! -f "$prev_appcast" ] || [ -L "$prev_appcast" ]; }; then
   die '--prev-appcast must be an existing regular file'
 fi
@@ -234,7 +242,7 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-checkpoint_ready=no rust_pids="" smoke_pid=""
+checkpoint_ready=no rust_pids="" smoke_pid="" l2_pid="" l2_log="" l2_started=""
 # Background jobs start under `set -m`, so each owns a process group that stop_jobs ends with its children.
 stop_jobs() {
   local p deadline=$((SECONDS + 10))
@@ -244,6 +252,19 @@ stop_jobs() {
     kill -KILL -- "-$p" 2>/dev/null || true
     wait "$p" 2>/dev/null || true
   done
+}
+# m1-gate.sh can take >22s to drain its VM/App (in a separate pgroup), detach DMG, and remove its
+# private /tmp/cch-m1-gate.* directory (with 0600 node secrets), so allow a 60s graceful shutdown window.
+stop_l2_job() {
+  local p="${1:-}" deadline
+  [ -n "$p" ] || return 0
+  deadline=$((SECONDS + 60))
+  kill -TERM -- "-$p" 2>/dev/null || true
+  while { kill -0 "$p" 2>/dev/null || kill -0 -- "-$p" 2>/dev/null; } && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.2
+  done
+  kill -KILL -- "-$p" 2>/dev/null || true
+  wait "$p" 2>/dev/null || true
 }
 release_log="" phase=preflight phase_start=$started phase_times=""
 lock_candidate() {
@@ -335,6 +356,8 @@ cleanup() {
   # shellcheck disable=SC2086
   stop_jobs $rust_pids $smoke_pid
   rust_pids="" smoke_pid=""
+  stop_l2_job "$l2_pid"
+  l2_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
     if [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ]; then
@@ -430,6 +453,95 @@ if [ "$mode" = --publish ] && [ "$tier" = heavy ]; then
   [ "$wait_for_m1" = yes ] || die 'heavy --publish requires --wait-for-m1'
   private_dir "$evidence" || die 'heavy --publish requires a private M1 evidence directory (mktemp -d)'
 fi
+check_gate_nodes() {
+  [ -n "$gate_nodes" ] || die 'CCH_GATE_NODES is required for --auto-l2'
+  [ -f "$gate_nodes" ] && [ ! -L "$gate_nodes" ] ||
+    die 'CCH_GATE_NODES must be an existing regular file'
+  [ -s "$gate_nodes" ] || die 'CCH_GATE_NODES must not be empty'
+  [ "$(stat -f '%Lp:%u' "$gate_nodes")" = "600:$(id -u)" ] ||
+    die 'CCH_GATE_NODES must have mode 0600 owned by the current user'
+}
+if [ "$auto_l2" = yes ]; then
+  [ "$tier" = heavy ] || die '--auto-l2 requires a heavy release'
+  check_gate_nodes
+  if [ "$mode" = --resume ]; then
+    private_dir "$evidence" || die 'resumed --auto-l2 requires the original private M1 evidence directory'
+  fi
+fi
+start_auto_l2() {
+  check_gate_nodes
+  private_dir "$evidence" || die 'auto-l2 requires a private 0700 M1 evidence directory'
+  local l2_dmg="$work/l2-candidate.dmg"
+  rm -f -- "$l2_dmg"
+  if ! cp -c "$dmg" "$l2_dmg" 2>/dev/null; then
+    rm -f -- "$l2_dmg"
+    cp -p "$dmg" "$l2_dmg" || die 'unable to copy candidate DMG for L2'
+  fi
+  l2_log="$evidence/m1-gate-l2.log"
+  if [ -e "$l2_log" ] || [ -L "$l2_log" ]; then
+    [ -f "$l2_log" ] && [ ! -L "$l2_log" ] || die 'L2 log path must be a regular file'
+    rm -f -- "$l2_log"
+  fi
+  local l2_env=(
+    "CCH_BACKGROUND=1"
+    "CCH_GATE_DMG=$l2_dmg"
+    "CCH_GATE_NODES=$gate_nodes"
+    "CCH_GATE_REPORT_DIR=$evidence"
+  )
+  local var
+  for var in PATH HOME TMPDIR USER LOGNAME LANG; do
+    if [ -n "${!var+x}" ]; then
+      l2_env+=("$var=${!var}")
+    fi
+  done
+  l2_started=$SECONDS
+  printf '%s START l2\n' "$(date -u +%FT%TZ)" >>"$release_log"
+  set -m
+  env -i "${l2_env[@]}" bash "$ROOT/scripts/m1-gate.sh" L2 >"$l2_log" 2>&1 &
+  l2_pid=$!
+  set +m
+}
+wait_auto_l2() {
+  [ -n "$l2_pid" ] || return 0
+  local deadline=$((l2_started + evidence_timeout)) l2_rc=0
+  while kill -0 "$l2_pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      stop_l2_job "$l2_pid"
+      l2_pid=""
+      printf '%s END l2 rc=timeout\n' "$(date -u +%FT%TZ)" >>"$release_log"
+      echo "release: auto-l2 timed out after ${evidence_timeout}s; log: $l2_log" >&2
+      if [ -s "$l2_log" ]; then
+        tail -n 20 "$l2_log" >&2
+      fi
+      die 'auto-l2 timed out'
+    fi
+    sleep 0.2
+  done
+  wait "$l2_pid" || l2_rc=$?
+  l2_pid=""
+  printf '%s END l2 rc=%s\n' "$(date -u +%FT%TZ)" "$l2_rc" >>"$release_log"
+  if [ "$l2_rc" -ne 0 ]; then
+    echo "release: auto-l2 failed (exit $l2_rc); log: $l2_log" >&2
+    if [ -s "$l2_log" ]; then
+      tail -n 20 "$l2_log" >&2
+    fi
+    die "auto-l2 failed with exit status $l2_rc"
+  fi
+}
+l2_evidence_valid() {
+  local err
+  if err="$(python3 -I "$ROOT/scripts/release-acceptance.py" \
+    --plist "$work/bundle.plist" --runtime-manifest "$work/runtime-manifest.json" \
+    --commit "$commit" --dmg "$name" --digest "$digest" \
+    --rust "$rust_version" --cargo-lock "$cargo_pin" \
+    --tier heavy --team "$release_team_id" --ci-run "$ci_run" \
+    --evidence "$evidence" --wait-timeout 0 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  err="$(printf '%s\n' "$err" | awk 'NF { last = $0 } END { print last }')"
+  printf 'release: existing L2 evidence rejected: %s\n' "${err:-unknown error}" >&2
+  return 1
+}
 tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
 if [ "$recovery" = yes ]; then
   if [ -f "$out/tag-oid" ]; then tag_oid="$(cat "$out/tag-oid")"; fi
@@ -663,6 +775,9 @@ if [ "$recovery" = no ]; then
   if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
     printf 'Evidence dir %s\n' "$evidence"
   fi
+  if [ "$auto_l2" = yes ]; then
+    start_auto_l2
+  fi
   smoke_mode=layout-only
   if [ "$tier" = heavy ] || [ "$with_smoke" = yes ]; then smoke_mode=full; fi
   begin_phase runtime-smoke
@@ -687,6 +802,21 @@ else
     grep -q '<!-- sparkle-signatures:' "$out/appcast.xml" ||
     die 'resumed candidate is missing signed appcast.xml'
   printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
+  if [ "$auto_l2" = yes ]; then
+    private_dir "$evidence" || die 'resumed --auto-l2 requires the original private M1 evidence directory'
+    if ! l2_evidence_valid; then
+      for stale in "$evidence/m1-result.json" "$evidence/m1-result.md"; do
+        if [ -e "$stale" ] || [ -L "$stale" ]; then
+          [ -f "$stale" ] && [ ! -L "$stale" ] || die "unexpected non-file in L2 evidence directory: $(basename "$stale")"
+          rm -f -- "$stale"
+        fi
+      done
+      start_auto_l2
+    fi
+  fi
+fi
+if [ "$auto_l2" = yes ]; then
+  wait_auto_l2
 fi
 acceptance=(--tier "$tier" --smoke-dir "$artifacts" --local-tests-sha256 "$tests_sha256")
 if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi
