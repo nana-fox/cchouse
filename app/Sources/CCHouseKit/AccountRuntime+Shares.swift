@@ -77,9 +77,9 @@ extension AccountRuntime {
         return folder
     }
 
-    func setFolders(_ folders: [AccountConfig.SharedFolder]) throws {
+    func setFolders(_ folders: [AccountConfig.SharedFolder], reauthorizing idToRefresh: String? = nil) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
-        let existingByID = Dictionary(config.sharedFolders.map { ($0.id, $0.shareName.lowercased()) },
+        let existingByID = Dictionary(config.sharedFolders.map { ($0.id, $0) },
                                       uniquingKeysWith: { first, _ in first })
         var seenIDs: Set<String> = []
         var seenNames: [String: Bool] = [:]
@@ -88,7 +88,7 @@ extension AccountRuntime {
                 throw RuntimeError("共享文件夹列表包含重复项")
             }
             let key = f.shareName.lowercased()
-            let isUnchangedExisting = existingByID[f.id] == key
+            let isUnchangedExisting = existingByID[f.id]?.shareName.lowercased() == key
             if let allExistingSoFar = seenNames[key] {
                 // Keep pre-existing legacy case-duplicate pairs passable so unrelated removals
                 // still succeed, while rejecting duplicates introduced by new or renamed entries.
@@ -100,13 +100,19 @@ extension AccountRuntime {
             }
         }
         if config.samePath, let issue = SamePathPolicy.validate(folders: folders) { throw issue }
-        // Save-time check for every folder this call introduces (adds and undo-restores).
-        let known = Set(config.sharedFolders.map(\.id))
-        for f in folders where !known.contains(f.id) { _ = try FolderPolicy.verify(f, dataRoot: paths.root.path) }
+        // Do not let an unrelated, unavailable share prevent removal. Explicit retries
+        // still need verification even if the original directory has come back unchanged.
+        var verified: Set<String> = []
+        for f in folders {
+            if let old = existingByID[f.id], f.id != idToRefresh, old == f,
+               old.hostPath.utf8.elementsEqual(f.hostPath.utf8) { continue }
+            _ = try FolderPolicy.verify(f, dataRoot: paths.root.path)
+            verified.insert(f.id)
+        }
         var c = config
         c.sharedFolders = folders
         config = try store.save(c)
-        folderIssues = folderIssues.filter { id, _ in folders.contains { $0.id == id } }
+        folderIssues = folderIssues.filter { id, _ in seenIDs.contains(id) && !verified.contains(id) }
         if !folders.isEmpty && !restoredFolderNames.isEmpty {
             store.clearRestoredFolderNames(id)
             restoredFolderNames = []

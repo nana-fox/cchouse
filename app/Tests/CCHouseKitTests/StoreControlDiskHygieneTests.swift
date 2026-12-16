@@ -125,6 +125,74 @@ final class StoreControlDiskHygieneTests: XCTestCase {
 
     // MARK: - M-41: setFolders duplicate id / shareName guard & removeFolder undo deleted-runtime guard
 
+    func testInlineReauthorizationRefreshesIdentityAndRequestsRemount() throws {
+        let (paths, store) = try makeStoreWithBase()
+        let cfg = try store.create(id: AccountID("recreated")!, displayName: "Recreated",
+                                   network: .offline, node: nil, secret: nil, probe: nil)
+        let rt = AccountRuntime(config: cfg, store: store)
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: base) }
+        let project = base.appendingPathComponent("project")
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        let original = FolderPolicy.makeFolder(try FolderPolicy.inspect(project.path), existing: [],
+                                               readOnly: true, alias: "custom", root: cfg.shareRoot)
+        try rt.setFolders([original])
+        try fm.moveItem(at: project, to: base.appendingPathComponent("old"))
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        rt.vmState = .running
+        defer { rt.vmState = .stopped }
+        rt.folderIssues[original.id] = "changed"
+        let revision = rt.shareFence.revision
+        let snap = try FolderPolicy.inspectInPlace(rawPath: original.hostPath)
+        let decision = FolderRow.planReauthorization(existing: original, picked: snap, in: rt.config.sharedFolders,
+                                                      shareRoot: cfg.shareRoot, samePath: false, dataRoot: paths.root.path)
+        guard case .replace(let replacement, let updated) = decision else { return XCTFail("Expected replacement") }
+        XCTAssertEqual(updated.id, original.id)
+        XCTAssertTrue(updated.readOnly)
+        XCTAssertEqual(updated.guestMount, original.guestMount)
+        XCTAssertNotEqual(updated.identity, original.identity)
+        XCTAssertEqual(updated.identity, snap.identity)
+        try rt.setFolders(replacement, reauthorizing: original.id)
+        XCTAssertEqual(try store.load(cfg.id).sharedFolders, [updated])
+        XCTAssertNil(rt.folderIssues[original.id])
+        XCTAssertEqual(rt.shareFence.revision, revision + 1)
+
+        // Retry of the very same identity must still verify at save time.
+        rt.folderIssues[updated.id] = "retry"
+        try fm.removeItem(at: project)
+        XCTAssertThrowsError(try rt.setFolders(replacement, reauthorizing: updated.id))
+        XCTAssertNotNil(rt.folderIssues[updated.id])
+        XCTAssertEqual(rt.shareFence.revision, revision + 1)
+    }
+
+    func testSetFoldersRechecksReplacementsBeforeSaving() throws {
+        let (_, store) = try makeStoreWithBase()
+        let cfg = try store.create(id: AccountID("reauth")!, displayName: "Reauth",
+                                   network: .offline, node: nil, secret: nil, probe: nil)
+        let rt = AccountRuntime(config: cfg, store: store)
+        let project = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let original = try rt.addFolder(FolderPolicy.inspect(project.path))
+        try FileManager.default.removeItem(at: project)
+        rt.folderIssues[original.id] = "missing"
+
+        // Unchanged missing entries must not block unrelated edits. Any change requires a live pin.
+        try rt.setFolders([original])
+        let edits: [(inout AccountConfig.SharedFolder) -> Void] = [
+            { $0.hostPath += "/other" }, { $0.hostDev = nil }, { $0.hostIno = nil },
+            { $0.sensitiveAck.toggle() }, { $0.readOnly.toggle() }, { $0.id += "-new" }
+        ]
+        for edit in edits {
+            var changed = original
+            edit(&changed)
+            XCTAssertThrowsError(try rt.setFolders([changed])) { XCTAssertTrue($0 is FolderCheckError) }
+        }
+        XCTAssertEqual(rt.config.sharedFolders, [original])
+        XCTAssertEqual(try store.load(cfg.id).sharedFolders, [original])
+        XCTAssertNotNil(rt.folderIssues[original.id])
+    }
+
     func testSetFoldersRejectsDuplicateIDAndShareName() throws {
         let (_, store) = try makeStoreWithBase()
         let cfg = try store.create(id: AccountID("folders-1")!, displayName: "Folders",

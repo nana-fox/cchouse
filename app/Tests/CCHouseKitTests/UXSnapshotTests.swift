@@ -2008,6 +2008,22 @@ final class UXSnapshotTests: XCTestCase {
 
     /// 概览 for a bound fixed node, its browser-only Claude session (with the account guestd read offline, #169),
     /// and one still waiting for its node (Issue #150 O1, #161).
+    func testRenderFolderReauthorization() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let project = root.appendingPathComponent("demo-projects/workspace")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let folder = FolderPolicy.makeFolder(try FolderPolicy.inspect(project.path), existing: [])
+        rt.config.sharedFolders = [folder]
+        rt.folderIssues[folder.id] = "目录已变化"
+        let card = FoldersCard(rt: rt).padding(20).frame(width: Self.pageCanvas.width).background(Palette.canvas)
+        for dark in [false, true] {
+            let name = dark ? "folder-reauth-dark" : "folder-reauth-light"
+            try shot(name, card, model: model, dark: dark)
+        }
+    }
+
     func testRenderOverviewShots() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",

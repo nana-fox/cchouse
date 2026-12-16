@@ -484,6 +484,41 @@ final class FolderTOCTOUTests: XCTestCase {
         XCTAssertEqual(try FolderPolicy.inspect(link).realPath, proj)
     }
 
+    func testInPlaceInspectionRefusesLinksBeforeResolution() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: home + "/.ssh", withIntermediateDirectories: false)
+        try fm.removeItem(atPath: proj)
+        XCTAssertThrowsError(try FolderPolicy.inspectInPlace(rawPath: proj)) {
+            XCTAssertEqual($0 as? FolderCheckError, .missing(self.proj))
+        }
+        for target in [base.appendingPathComponent("other").path, home + "/.ssh", home + "/absent"] {
+            try fm.createSymbolicLink(atPath: proj, withDestinationPath: target)
+            // Even the dangling link must be rejected as a link, not a missing target.
+            XCTAssertThrowsError(try FolderPolicy.inspectInPlace(rawPath: proj)) {
+                XCTAssertEqual($0 as? FolderCheckError, .changed(self.proj))
+            }
+            try fm.removeItem(atPath: proj)
+        }
+        try fm.createDirectory(atPath: proj, withIntermediateDirectories: false)
+        try fm.moveItem(atPath: home, toPath: home + "-moved")
+        try fm.createSymbolicLink(atPath: home, withDestinationPath: home + "-moved")
+        XCTAssertThrowsError(try FolderPolicy.inspectInPlace(rawPath: proj)) {
+            XCTAssertEqual($0 as? FolderCheckError, .changed(self.proj))
+        }
+    }
+
+    func testInPlaceInspectionRequiresExactStoredBytes() throws {
+        XCTAssertEqual(try FolderPolicy.inspectInPlace(rawPath: proj), try FolderPolicy.inspect(proj))
+        XCTAssertThrowsError(try FolderPolicy.inspectInPlace(rawPath: home + "/PROJ"))
+        let accented = home + "/caf\u{e9}"
+        try FileManager.default.createDirectory(atPath: accented, withIntermediateDirectories: false)
+        let stored = try FolderPolicy.inspect(accented).realPath
+        let alternate = [accented, home + "/cafe\u{301}"].first { !$0.utf8.elementsEqual(stored.utf8) }
+        let spelling = try XCTUnwrap(alternate)
+        XCTAssertEqual(stored, spelling)
+        XCTAssertThrowsError(try FolderPolicy.inspectInPlace(rawPath: spelling))
+    }
+
     func testRevalidateRejectsSwapBeforeConfirm() throws {
         let shown = try FolderPolicy.inspect(proj)
         XCTAssertEqual(try FolderPolicy.revalidate(shown, home: home), shown)
