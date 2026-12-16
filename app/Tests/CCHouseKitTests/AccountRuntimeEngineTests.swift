@@ -146,15 +146,19 @@ final class AccountRuntimeEngineTests: XCTestCase {
 
         // The same words without a failed reset flush do not ask for a restart.
         rt.lastError = AccountRuntime.gatewayFlushFailure
+        XCTAssertFalse(rt.gatewayFlushFailed)
         XCTAssertFalse(model.gatewayRestartRequired.contains(rt.id))
 
         rt.recordGatewayFlushFailure(for: attempt)
+        XCTAssertTrue(rt.gatewayFlushFailed)
+        XCTAssertEqual(rt.lastError, AccountRuntime.gatewayFlushFailure)
         XCTAssertTrue(model.gatewayRestartRequired.contains(rt.id))
 
         // A later, unrelated error does not clear it; only the end of that VM does.
         rt.lastError = "无法保存剪贴板设置"
         XCTAssertTrue(model.gatewayRestartRequired.contains(rt.id))
         rt.teardown(error: nil)
+        XCTAssertFalse(rt.gatewayFlushFailed)
         XCTAssertFalse(model.gatewayRestartRequired.contains(rt.id))
     }
 }

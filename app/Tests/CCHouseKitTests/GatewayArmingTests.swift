@@ -54,7 +54,7 @@ final class GatewayArmingTests: XCTestCase {
     /// The runtime routes gateway callbacks only through GatewayArming (no `!reconnecting` guard).
     func testRuntimeNoLongerGatesOnReconnecting() throws {
         let src = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/CCHouseKit/AccountRuntime.swift").standardizedFileURL, encoding: .utf8)
+            .appendingPathComponent("../../Sources/CCHouseKit/AccountRuntime+Network.swift").standardizedFileURL, encoding: .utf8)
         XCTAssertFalse(src.contains("!reconnecting"))
         XCTAssertTrue(src.contains("arming.callback(state, epoch: epoch)"))
         XCTAssertTrue(src.contains("self.arming.armed(epoch)"))

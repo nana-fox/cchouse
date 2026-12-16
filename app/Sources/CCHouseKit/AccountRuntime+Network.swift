@@ -1,0 +1,702 @@
+import CCHCore
+import CCHGateway
+import Foundation
+
+// Network isolation and revocation engine: host path outages, gateway arming and callbacks, Xray
+// connect and reconnect, exit-IP rechecks and the degraded-network banner.
+//
+// Revocation stays synchronous: `NetGate` and `HostRevocationHandle` are called directly on the main
+// actor or on `gatewayQueue`, never through an asynchronous event stream.
+
+extension AccountRuntime {
+    final class DiagnosticsRefreshCoalescer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var scheduled = false
+
+        func schedule(onMain body: @escaping @MainActor () -> Void) {
+            let shouldDispatch = lock.withLock { () -> Bool in
+                guard !scheduled else { return false }
+                scheduled = true
+                return true
+            }
+            guard shouldDispatch else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.lock.withLock { self?.scheduled = false }
+                body()
+            }
+        }
+    }
+
+    var recentXrayFailures: XrayDiagnostics.RecentFailureSummary { xray.recentFailures }
+    var isDegradedNetworkBannerDismissed: Bool { dismissedDegradedBannerGeneration == nodeReplacementGeneration }
+
+    func dismissDegradedNetworkBanner() {
+        dismissedDegradedBannerGeneration = nodeReplacementGeneration
+    }
+
+    func refreshNetworkDegraded() {
+        degradedExpiryWorkItem?.cancel()
+        degradedExpiryWorkItem = nil
+        guard phase == .online, mode == .fixedNode, !NodeWizard.needsBinding(self) else {
+            if networkDegraded { networkDegraded = false }
+            return
+        }
+        let degraded = xray.recentFailures.isHighFrequencyDegraded
+        if networkDegraded != degraded { networkDegraded = degraded }
+        if degraded, let remaining = xray.degradedTimeRemaining {
+            let item = DispatchWorkItem { [weak self] in
+                self?.refreshNetworkDegraded()
+            }
+            degradedExpiryWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining + 0.05, execute: item)
+        }
+    }
+
+    func clearNetworkDegraded() {
+        degradedExpiryWorkItem?.cancel()
+        degradedExpiryWorkItem = nil
+        if networkDegraded { networkDegraded = false }
+    }
+
+    func markNodeReplaced() {
+        nodeReplacementGeneration &+= 1
+        dismissedDegradedBannerGeneration = nil
+        clearNetworkDegraded()
+    }
+    /// Thread-safe registry of active `ProxyProbe` cancellation handles for this account.
+    final class ActiveProbeTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [UUID: ProxyProbe.Cancellation] = [:]
+
+        func register(_ token: ProxyProbe.Cancellation) -> UUID {
+            let id = UUID()
+            lock.withLock { entries[id] = token }
+            return id
+        }
+
+        func unregister(_ id: UUID) {
+            _ = lock.withLock { entries.removeValue(forKey: id) }
+        }
+
+        func cancel(_ id: UUID) {
+            let token = lock.withLock { entries.removeValue(forKey: id) }
+            token?.cancel()
+        }
+
+        func cancelAll() {
+            let tokens = lock.withLock { () -> [ProxyProbe.Cancellation] in
+                let all = Array(entries.values)
+                entries.removeAll()
+                return all
+            }
+            for token in tokens { token.cancel() }
+        }
+    }
+
+    // MARK: host network changes
+
+    var hasLiveFixedNetwork: Bool {
+        (vmState == .starting || vmState == .running) && mode == .fixedNode && bootedMode == .fixedNode
+    }
+
+    #if DEBUG
+    /// Tests drive the network entries against a real gateway without booting a VM.
+    func attachGatewayForTesting(_ gateway: Gateway) { self.gateway = gateway }
+    #endif
+
+    func publishHostRevocation() {
+        hostRevocation.publish(armed: hasLiveFixedNetwork && !admissionClosed, gateway: gateway)
+    }
+
+    /// Revoke the old authorization before waiting for the gateway to discard its flows. The watcher
+    /// queue normally revoked through `hostRevocation` already; then only the account state is settled.
+    func hostNetworkInvalidated(_ signature: NetworkChangeFilter.Signature,
+                                reason: HostOutageReason = .network) {
+        guard hasLiveFixedNetwork else { return }
+        let alreadyRevoked = pendingHostPath != nil
+        pendingHostPath = signature
+        if alreadyRevoked {
+            if reason == .network, hostOutageReason != .network {
+                hostOutageReason = .network
+                networkLog.record(.hostNetworkInvalidated)
+            }
+            return
+        }
+        let revokedOffMain = hostRevocation.claimForMainActor()
+        guard revokedOffMain || netGate.acceptsTraffic else { return }
+        if !revokedOffMain { _ = netGate.advance() }
+        hostOutageReason = reason
+        if reason == .sleep && !holdForUser && !gatewayFlushFailed {
+            lastError = nil
+        }
+        networkLog.record(reason == .sleep ? .hostSleepGated : .hostNetworkInvalidated)
+        acceptIPChange = false
+        upstream = nil
+        pauseNetwork(revokeGate: false, pauseGateway: !revokedOffMain)
+        reconnecting = false
+    }
+
+    /// Manual retry can use the restored path immediately. Automatic recovery stays debounced.
+    func hostNetworkRestored(_ signature: NetworkChangeFilter.Signature) {
+        guard pendingHostPath?.satisfied == false else { return }
+        pendingHostPath = signature
+    }
+
+    /// The watcher has seen a usable path through the debounce interval. `hostEpoch` is the epoch of
+    /// that path: a switch or loss classified since makes this recovery stale, and it changes nothing.
+    func hostNetworkRecovered(hostEpoch: UInt64? = nil) {
+        guard pendingHostPath != nil, hostRevocation.endOutage(expectedHostEpoch: hostEpoch) else { return }
+        pendingHostPath = nil
+        networkLog.record(.hostNetworkRecovered)
+        guard hasLiveFixedNetwork, netGate.acceptsTraffic,
+              let secret = networkRetrySecret(userInitiated: false) else {
+            if hostOutageReason == .sleep { hostOutageReason = nil }
+            return
+        }
+        connectNetwork(secret: secret, userInitiated: false, hostEpoch: hostEpoch)
+    }
+
+    // MARK: network (zero direct)
+
+    func makeGateway(for instance: UUID) throws -> Gateway {
+        let revocation = hostRevocation
+        return try Gateway(callbackQueue: gatewayQueue, onFlushFailure: { [weak self] in
+            revocation.gatewayPaused(vm: instance)
+            revocation.markFlushFailed(vm: instance)
+            DispatchQueue.main.async { [weak self] in self?.recordGatewayFlushFailure(for: instance) }
+        }) { [weak self] state, epoch in
+            if state == .pausedDisconnected { revocation.gatewayPaused(vm: instance, epoch: epoch) }
+            DispatchQueue.main.async { [weak self] in self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
+        }
+    }
+
+    func recordGatewayFlushFailure(for instance: UUID?) {
+        // This failure belongs to the VM's sole NIC, even if its arming or host path changed.
+        guard let instance, instance == readyVM, vmState == .starting || vmState == .running,
+              !gatewayFlushFailed else { return }
+        gatewayFlushFailed = true
+        hostOutageReason = .network
+        netGate.close()
+        bindingRetry = nil
+        upstream = nil
+        pauseNetwork(pauseGateway: false)
+        reconnecting = false
+        networkLog.record(.gatewayPaused)
+        lastError = Self.gatewayFlushFailure
+    }
+
+    func gatewayStateChanged(_ state: Gateway.State, epoch: UInt64, instance: UUID) {
+        guard instance == readyVM, netGate.acceptsTraffic, pendingHostPath == nil else { return }
+        handle(arming.callback(state, epoch: epoch))
+    }
+
+    func gatewayDidArm(_ epoch: UInt64, generation: Int) {
+        guard netGeneration == generation, netGate.acceptsTraffic, pendingHostPath == nil else { return }
+        if arming.armedEpoch != epoch { cancelReconnectStability() }
+        armedGeneration = generation
+        handle(self.arming.armed(epoch))
+    }
+
+    /// Acts on what the gateway said about the *current* upstream. A failure is reported whether it is
+    /// the first probe after arming or a later loss, so the retry loop can never wait on a callback
+    /// that already came and went.
+    private func handle(_ verdict: GatewayArming.Verdict) {
+        switch verdict {
+        case .ignore: return
+        case .connected:
+            if !netConnected {
+                netConnected = true
+                networkLog.record(.connected)
+            }
+            plugins.networkChanged(generation: armedGeneration)
+            reconnecting = false
+            hostOutageReason = nil
+            lastError = nil
+            startReconnectStabilityCheck()
+        case .failed:
+            guard vmState == .running || vmState == .starting else { return }
+            if hostOutageReason == .sleep { hostOutageReason = .network }
+            networkLog.record(.gatewayPaused)
+            plugins.networkChanged(generation: nil)
+            netConnected = false
+            lastError = Self.gatewayProbeFailure
+            scheduleReconnect(reason: Self.gatewayProbeFailure)
+        }
+    }
+
+    static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
+    static let gatewayFlushFailure = "网络连接未能及时重置，已暂停联网。请关机后重新启动环境。"
+
+    private func startReconnectStabilityCheck() {
+        guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
+        let generation = netGeneration
+        let deadline = reconnectBackoff.connected(epoch: epoch, now: .now)
+        stabilityCheck = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.finishReconnectStabilityCheck(epoch: epoch, generation: generation)
+        }
+    }
+
+    func finishReconnectStabilityCheck(epoch: UInt64, generation: Int, now: ContinuousClock.Instant = .now) {
+        let wasReady = desktopNetworkReady
+        guard generation == netGeneration, arming.armedEpoch == epoch, netConnected,
+              reconnectBackoff.clearIfStable(epoch: epoch, now: now) else { return }
+        cancelReconnectStability()
+        retryCount = reconnectBackoff.attempts
+        if wasReady != desktopNetworkReady { desktopApps.permissionChanged() }
+    }
+
+    func cancelReconnectStability() {
+        stabilityCheck?.cancel()
+        stabilityCheck = nil
+        reconnectBackoff.cancelStability()
+    }
+
+    func resetReconnectBackoff() {
+        cancelReconnectStability()
+        reconnectBackoff = ReconnectBackoff()
+        retryCount = 0
+    }
+
+    func requireExitConfirmation(expected: String, observed: String) {
+        networkLog.record(.exitIPChanged)
+        hostOutageReason = nil
+        lastError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「重试」。"
+        holdForUser = true
+        pauseNetwork()
+        reconnecting = false
+    }
+
+    /// User-confirmed pause when the exit IP is flagged as risky (KYC / banned).
+    /// Immediately revokes gateway traffic and holds reconnection until the user replaces the network or explicitly retries.
+    @discardableResult
+    func pauseNetworkForFlaggedExit(ip: String, reason: FlaggedExitReason) -> Bool {
+        guard vmState == .running, mode == .fixedNode, bootedMode == .fixedNode, netConnected else {
+            return false
+        }
+        hostOutageReason = nil
+        holdForUser = true
+        lastError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
+        pauseNetwork()
+        reconnecting = false
+        return true
+    }
+
+    func cancelAllProbes() {
+        recheckProbeID = nil
+        probeTracker.cancelAll()
+    }
+
+    /// Enqueues Xray / gateway teardown barriers into a shared `DispatchGroup` during App quit.
+    /// Returns `false` synchronously when no network work was queued for this runtime.
+    @discardableResult
+    func enqueueNetworkDrainForQuit(into group: DispatchGroup) -> Bool {
+        cancelAllProbes()
+        guard hasNetworkActivity || xray.isRunning else { return false }
+        let x = xray
+        group.enter()
+        netQueue.async {
+            x.stop()
+            group.leave()
+        }
+        group.enter()
+        gatewayQueue.async {
+            group.leave()
+        }
+        return true
+    }
+
+    private var resolvedProbeHelper: URL? {
+        #if DEBUG
+        if let override = probeHelperOverrideForTesting { return override }
+        #endif
+        return Helpers.nethelper
+    }
+
+    private var resolvedProbeSigkillGrace: TimeInterval {
+        #if DEBUG
+        if let override = probeSigkillGraceForTesting { return override }
+        #endif
+        return 1.0
+    }
+
+    /// Immediately revokes all guest flows without blocking the main actor on gateway FFI.
+    /// Never routes elsewhere.
+    func pauseNetwork(revokeGate: Bool = true, pauseGateway: Bool = true) {
+        if revokeGate && netGate.acceptsTraffic { _ = netGate.advance() }
+        plugins.networkChanged(generation: nil)
+        armedGeneration = nil
+        arming.reset()
+        cancelReconnectStability()
+        netConnected = false
+        clearNetworkDegraded()
+        cancelAllProbes()
+        clearRecheck()
+        guard pauseGateway, !gatewayFlushFailed, let gateway else { return }
+        if gateway.hasFlushFailed {
+            hostRevocation.markFlushFailed(vm: readyVM)
+            recordGatewayFlushFailure(for: readyVM)
+            return
+        }
+        hasNetworkActivity = true
+        let revocation = hostRevocation
+        let vmID = readyVM
+        gatewayQueue.async { [weak self] in
+            if gateway.pause() == .flushFailed {
+                revocation.markFlushFailed(vm: vmID)
+                DispatchQueue.main.async { [weak self] in
+                    self?.recordGatewayFlushFailure(for: vmID)
+                }
+            }
+        }
+    }
+
+    /// `hostEpoch` binds the attempt to the host path it was decided on (nil: the current one).
+    func connectNetwork(secret: ProxySecret, userInitiated: Bool, hostEpoch: UInt64? = nil) {
+        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, let gw = gateway else {
+            if hostOutageReason == .sleep && pendingHostPath == nil { hostOutageReason = nil }
+            return
+        }
+        let authorization = hostRevocation.beginConnect(expectedHostEpoch: hostEpoch)
+        guard case .granted(let gen, let admittedEpoch) = authorization else {
+            if case .hostPathUnusable = authorization {
+                // E.g. a boot while the Mac is offline: the watcher's restoration and recovery resume it.
+                pendingHostPath = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
+                if hostOutageReason == .sleep { hostOutageReason = .network }
+            }
+            return
+        }
+        hasNetworkActivity = true
+        cancelAllProbes()
+        let gate = netGate
+        let revocation = hostRevocation
+        let commands = gatewayQueue
+        let probes = probeQueue
+        let tracker = probeTracker
+        let x = xray
+        let vmID = readyVM
+        let helper = resolvedProbeHelper
+        let sigkillGrace = resolvedProbeSigkillGrace
+        #if DEBUG
+        let startUpstream = startUpstreamForTesting
+        let onSetProxy = onGatewaySetProxyForTesting
+        #endif
+        reconnecting = true
+        if userInitiated { acceptIPChange = true; holdForUser = false }
+        let expectedIP = config.lastProbe?.ip
+        let onUnexpectedExit: @Sendable (Int32) -> Void = { [weak self] code in
+            guard let revoked = gate.advance(ifCurrent: gen) else { return }
+            commands.async { [weak self] in
+                do { try gate.admit(revoked) } catch { return }
+                let failure = gw.pause()
+                if failure == .flushFailed { revocation.markFlushFailed(vm: vmID) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if failure == .flushFailed {
+                        self.recordGatewayFlushFailure(for: vmID)
+                        return
+                    }
+                    guard self.netGeneration == revoked else { return }
+                    if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
+                    self.networkLog.record(.xrayExited)
+                    self.netConnected = false
+                    self.scheduleReconnect(reason: "xray 退出（\(code)）")
+                }
+            }
+        }
+        let finishConnect: @Sendable (Result<(UpstreamEndpoint, ProxyProbe.Result), Error>) -> Void = { [weak self] outcome in
+            DispatchQueue.main.async {
+                guard let self, self.netGeneration == gen else { return }
+                switch outcome {
+                case .failure(is CancellationError):
+                    return
+                case .failure(let e):
+                    if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
+                    self.networkLog.record(.connectProbeFailed)
+                    self.lastError = "\(e)"
+                    if let pe = e as? ProxyProbe.ProbeError, pe.needsUserAction {
+                        // Retrying the same node cannot fix this (e.g. fake-ip DNS); wait for the user.
+                        self.holdForUser = true
+                        self.reconnecting = false
+                        self.pauseNetwork()
+                        return
+                    }
+                    self.scheduleReconnect(reason: "\(e)")
+                case .success(let (ep, probe)):
+                    if let expectedIP, expectedIP != probe.ip, !self.acceptIPChange {
+                        self.requireExitConfirmation(expected: expectedIP, observed: probe.ip)
+                        return
+                    }
+                    self.acceptIPChange = false
+                    self.recordProbe(probe)
+                    self.upstream = ep
+                    guard self.hasLiveFixedNetwork else { self.pauseNetwork(); return }
+                    commands.async {
+                        do {
+                            // Validation is ordered with pause/stop. A command already admitted here
+                            // finishes before the corresponding pause. The gate lock never spans FFI.
+                            try revocation.admit(gen, hostEpoch: admittedEpoch)
+                            guard !gw.hasFlushFailed else { throw HostRevocationHandle.FlushFailed() }
+                            #if DEBUG
+                            onSetProxy?(ep)
+                            #endif
+                            let epoch = try gw.setProxy(ipv4: ep.ipv4, port: ep.port, user: ep.user, pass: ep.pass)
+                            if let vmID { revocation.recordGatewayArming(vm: vmID, epoch: epoch, generation: gen) }
+                            DispatchQueue.main.async {
+                                // Waits for the gateway's first probe: `.connected` clears the error, a
+                                // PAUSED for this epoch (even one that already arrived) schedules the retry.
+                                self.gatewayDidArm(epoch, generation: gen)
+                            }
+                        } catch is NetGate.Revoked, is HostRevocationHandle.HostPathSuperseded, is HostRevocationHandle.FlushFailed {
+                            // The superseding attempt or terminal flush failure owns the pause; this arm never entered setProxy.
+                            return
+                        } catch {
+                            let flushFailed = (error as? Gateway.Failure) == .flushFailed || gw.pause() == .flushFailed
+                            if flushFailed { revocation.markFlushFailed(vm: vmID) }
+                            DispatchQueue.main.async {
+                                if flushFailed {
+                                    self.recordGatewayFlushFailure(for: vmID)
+                                    return
+                                }
+                                guard self.netGeneration == gen else { return }
+                                if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
+                                self.networkLog.record(.connectSetProxyFailed)
+                                let formatted = UserErrorFormatter.message(error)
+                                self.lastError = formatted
+                                self.scheduleReconnect(reason: formatted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        netQueue.async {
+            guard gate.current == gen else { return }
+            let ep: UpstreamEndpoint
+            do {
+                #if DEBUG
+                if let startUpstream {
+                    ep = try startUpstream(secret, onUnexpectedExit)
+                } else {
+                    ep = try x.start(secret: secret, onUnexpectedExit: onUnexpectedExit)
+                }
+                #else
+                ep = try x.start(secret: secret, onUnexpectedExit: onUnexpectedExit)
+                #endif
+            } catch {
+                finishConnect(.failure(error))
+                return
+            }
+            guard gate.current == gen else {
+                if !gate.acceptsTraffic { x.stop() }
+                return
+            }
+            // Decouple blocking ProxyProbe from serial `netQueue` so retry / switch / stop never stall behind a 25 s probe.
+            let token = ProxyProbe.Cancellation(sigkillGrace: sigkillGrace)
+            let probeID = tracker.register(token)
+            guard gate.current == gen else {
+                tracker.cancel(probeID)
+                if !gate.acceptsTraffic { x.stop() }
+                return
+            }
+            probes.async {
+                defer { tracker.unregister(probeID) }
+                let outcome = Result { () throws -> (UpstreamEndpoint, ProxyProbe.Result) in
+                    // Probe the exit (HTTPS via nethelper) and the gateway's DNS path through the same
+                    // upstream before any guest traffic flows.
+                    return (ep, try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper, cancellation: token))
+                }
+                if token.isCancelled || gate.current != gen { return }
+                finishConnect(outcome)
+            }
+        }
+    }
+
+    private func scheduleReconnect(reason: String) {
+        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, !holdForUser else { return }
+        pauseNetwork()
+        guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return }
+        reconnecting = true
+        let delay = reconnectBackoff.failed()
+        retryCount = reconnectBackoff.attempts
+        let gen = netGeneration
+        let waitInterval: DispatchTimeInterval
+        #if DEBUG
+        if let override = reconnectBackoffDelayForTesting {
+            waitInterval = .milliseconds(max(1, Int(override * 1000)))
+        } else {
+            waitInterval = .seconds(Int(delay.components.seconds))
+        }
+        #else
+        waitInterval = .seconds(Int(delay.components.seconds))
+        #endif
+        DispatchQueue.main.asyncAfter(deadline: .now() + waitInterval) { [weak self] in
+            guard let self, self.netGeneration == gen, !self.netConnected else { return }
+            self.reconnectNow(userInitiated: false)
+        }
+    }
+
+    /// 重试 button / retry loop: same node, fresh Xray, fresh credentials.
+    func reconnectNow(userInitiated: Bool = true) {
+        guard hasLiveFixedNetwork else { return }
+        let hostEpoch = hostRevocation.currentHostEpoch
+        guard let secret = networkRetrySecret(userInitiated: userInitiated) else { return }
+        if userInitiated {
+            networkLog.record(.manualRetry)
+            pendingHostPath = nil
+            hostOutageReason = nil
+            hostRevocation.endOutage(expectedHostEpoch: hostEpoch)
+        }
+        pauseNetwork(revokeGate: false)
+        connectNetwork(secret: secret, userInitiated: userInitiated, hostEpoch: hostEpoch)
+    }
+
+    func networkRetrySecret(userInitiated: Bool) -> ProxySecret? {
+        guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return nil }
+        if let pendingHostPath {
+            guard userInitiated else { return nil }
+            guard pendingHostPath.satisfied else {
+                let message = "这台 Mac 尚未联网，请稍后重试。"
+                if holdForUser, let lastError {
+                    if !lastError.hasSuffix(message) { self.lastError = "\(lastError) \(message)" }
+                } else {
+                    lastError = message
+                }
+                return nil
+            }
+        }
+        guard userInitiated || !holdForUser else { return nil }
+        guard !store.bindingPending(id) else { pauseNetwork(); return nil }
+        let secret: ProxySecret
+        if netGate.acceptsTraffic {
+            guard let active = try? store.secrets.load(id) else {
+                lastError = "没有找到该环境的代理信息（\(store.secrets.kind.label)）"
+                return nil
+            }
+            secret = active
+        } else {
+            guard userInitiated, let proof = bindingRetry, proof.generation == netGeneration,
+                  Self.canResumeBindingVM(expected: proof.vm, current: readyVM, running: vmState == .running,
+                                          fixedNodeLocked: store.isFixedNodeLocked(id)),
+                  lifecycleRefusal == nil else { return nil }
+            guard config == proof.config else {
+                onBindingRetryConfigChanged?()
+                return nil
+            }
+            guard (try? store.ensureLayout()) != nil, let persisted = try? store.load(id) else { return nil }
+            guard persisted == proof.config else {
+                onBindingRetryConfigChanged?()
+                return nil
+            }
+            guard (try? store.secrets.load(id)) == proof.secret else { return nil }
+            secret = proof.secret
+            bindingRetry = nil
+            netGate.open()
+        }
+        if userInitiated {
+            _ = reconnectBackoff.failed()
+            retryCount = reconnectBackoff.attempts
+            holdForUser = false
+        }
+        return secret
+    }
+
+    /// Background exit-IP check cadence (15 min). Live loss revocation is handled on demand by
+    /// the Rust gateway, so this timer only guards against silent exit-IP drift without hammering
+    /// third-party IP lookup APIs.
+    nonisolated static let periodicRecheckInterval: TimeInterval = 900
+
+    func recordProbe(_ p: ProxyProbe.Result) {
+        guard !admissionClosed else { return }
+        let persistedForSameIP = config.lastProbe?.ip == p.ip ? config.lastProbe?.timezone : nil
+        let effectiveTimezone = GeoTimeZone.validated(p.timezone) ?? persistedForSameIP
+        let next = AccountConfig.Probe(
+            ip: p.ip,
+            location: p.location,
+            isp: p.isp,
+            latencyMs: p.latencyMs,
+            checkedAt: Date(),
+            timezone: effectiveTimezone
+        )
+        liveProbe = next
+        let metadataChanged = config.lastProbe?.ip != next.ip
+            || config.lastProbe?.location != next.location
+            || config.lastProbe?.isp != next.isp
+            || config.lastProbe?.timezone != next.timezone
+        if metadataChanged {
+            var updated = config
+            updated.lastProbe = next
+            if let saved = try? store.save(updated, owner: operation) { config = saved }
+        }
+        syncGuestGeo()
+    }
+
+    /// 检测 button and periodic exit-IP check: probe through the live upstream.
+    func recheck(trigger: RecheckTrigger = .manual, completion: ((String?) -> Void)? = nil) {
+        guard let ep = upstream, vmState == .running else { completion?("未联网"); return }
+        hasNetworkActivity = true
+        if let previous = recheckProbeID {
+            recheckProbeID = nil
+            probeTracker.cancel(previous)
+        }
+        let gen = netGeneration, expected = config.lastProbe?.ip
+        let helper = resolvedProbeHelper
+        let token = ProxyProbe.Cancellation(sigkillGrace: resolvedProbeSigkillGrace)
+        let probeID = probeTracker.register(token)
+        recheckProbeID = probeID
+        let tracker = probeTracker
+        let request = UUID()
+        recheckRequest = request
+        checking = true
+        probeQueue.async { [weak self] in
+            let r = Result { try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper, cancellation: token) }
+            // Unregister and snapshot cancellation before hopping to main so `clearRecheck()` cannot
+            // retroactively cancel our already-completed probe token and discard a valid result.
+            tracker.unregister(probeID)
+            let wasCancelled = token.isCancelled
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.recheckRequest == request else { completion?("检测已取消"); return }
+                self.recheckProbeID = nil
+                self.clearRecheck()
+                guard self.netGeneration == gen, !wasCancelled else { completion?("检测已取消"); return }
+                switch RecheckPolicy.decide(trigger: trigger, expectedIP: expected, outcome: r) {
+                case .record(let p):
+                    self.recordProbe(p)
+                    completion?(nil)
+                case .confirmExitChange(let exp, let obs):
+                    self.requireExitConfirmation(expected: exp, observed: obs)
+                    completion?(self.lastError)
+                case .holdForUser(let reason):
+                    self.networkLog.record(.recheckNeedsAction)
+                    self.lastError = "检测失败：\(reason)"
+                    self.holdForUser = true
+                    self.reconnecting = false
+                    self.pauseNetwork()
+                    completion?(self.lastError)
+                case .reconnect(let reason):
+                    switch trigger {
+                    case .manual: self.networkLog.record(.manualRecheckFailed)
+                    case .periodic: self.networkLog.record(.periodicRecheckFailed)
+                    }
+                    self.lastError = "检测失败：\(reason)"
+                    self.scheduleReconnect(reason: reason)
+                    completion?(self.lastError)
+                case .ignoreTransientFailure:
+                    self.networkLog.record(.periodicRecheckFailed)
+                    completion?(nil)
+                }
+            }
+        }
+    }
+
+    func clearRecheck() {
+        recheckRequest = nil
+        if let id = recheckProbeID {
+            recheckProbeID = nil
+            probeTracker.cancel(id)
+        }
+        if checking { checking = false }
+    }
+}
