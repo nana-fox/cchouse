@@ -39,7 +39,7 @@ use crate::{
     config::{LinkSpec, ProxyAuth, ProxyConfig},
     dns::{CHECK_NAME, DnsReply},
     gateway::{self, Change, Command, PauseReason, State},
-    health::{DialLimiter, PRODUCTION, Timing},
+    health::{DialLimiter, HealthStatsStore, PRODUCTION, Timing},
     link::{Frame, FrameLink, FrameSink, socket_pair},
     testing::*,
 };
@@ -559,6 +559,7 @@ struct Harness {
     commands: mpsc::UnboundedSender<Command>,
     states: mpsc::UnboundedReceiver<State>,
     pause_reason: Arc<AtomicI32>,
+    health_stats: Arc<HealthStatsStore>,
     task: JoinHandle<io::Result<()>>,
 }
 
@@ -617,6 +618,8 @@ impl Harness {
         let (states, state_rx) = mpsc::unbounded_channel();
         let pause_reason = Arc::new(AtomicI32::new(PauseReason::None as i32));
         let worker_pause_reason = Arc::clone(&pause_reason);
+        let health_stats = Arc::new(HealthStatsStore::new());
+        let worker_health_stats = Arc::clone(&health_stats);
         let task = tokio::spawn(async move {
             let report_state = move |state| {
                 let _ = states.send(state);
@@ -626,13 +629,21 @@ impl Harness {
                     link,
                     rx,
                     worker_pause_reason,
+                    worker_health_stats,
                     report_state,
                     timing,
                     limiter,
                 )
                 .await
             } else {
-                gateway::run(link, rx, worker_pause_reason, report_state).await
+                gateway::run(
+                    link,
+                    rx,
+                    worker_pause_reason,
+                    worker_health_stats,
+                    report_state,
+                )
+                .await
             }
         });
         let mut h = Self {
@@ -640,6 +651,7 @@ impl Harness {
             commands,
             states: state_rx,
             pause_reason,
+            health_stats,
             task,
         };
         h.state(State::PausedDisconnected).await;
@@ -4179,6 +4191,153 @@ async fn winnerless_timeout_and_fatal_warm_keep_rst_without_clearing_linger() {
     .expect("both cold dial connections closed with RST on warm FatalHijack");
     h.state(State::PausedDisconnected).await;
     assert_eq!(h.pause_reason(), PauseReason::DnsHijack);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn health_stats_records_first_admit_ignores_backfill_tracks_confirm_and_resets_on_revoke() {
+    use crate::health::{ConfirmTrigger, ConfirmWinner};
+
+    let mut proxy = Proxy::start().await;
+    // Allow DNS (fast, 40ms) and BACKUP_DNS (slow backfill, 350ms).
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
+    proxy.health.target_delay_ms[0].store(40, Ordering::SeqCst);
+    proxy.health.target_delay_ms[1].store(350, Ordering::SeqCst);
+
+    let mut timing = fixture_timing();
+    timing.stall = Duration::from_millis(80);
+    timing.warm_head_start = Duration::from_millis(80);
+    timing.warm_query = Duration::from_millis(600);
+    timing.recheck = Duration::from_millis(120);
+    timing.cold_limit = Duration::from_secs(4);
+
+    let mut h = Harness::with_timing(Some(timing)).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let snap_after_first = h.health_stats.snapshot();
+    assert_eq!(snap_after_first.generation, 1);
+    assert!(
+        snap_after_first.last_admit_ms >= 30 && snap_after_first.last_admit_ms < 260,
+        "first path admit baseline should reflect fast primary (~40ms), got {}ms",
+        snap_after_first.last_admit_ms
+    );
+    assert_eq!(snap_after_first.sample_count, 0);
+    assert_eq!(snap_after_first.total_rounds, 0);
+
+    // Wait for slow backfill (350ms) to finish and merge: last_admit_ms MUST NOT change.
+    proxy.wait_for_replies(2).await;
+    let snap_after_backfill = h.health_stats.snapshot();
+    assert_eq!(snap_after_backfill.generation, 1);
+    assert_eq!(
+        snap_after_backfill.last_admit_ms, snap_after_first.last_admit_ms,
+        "background backfill must never overwrite first-path last_admit_ms"
+    );
+
+    // Scenario A: warm hedge triggers cold dial, then warm wins (had_warm=1, started_cold=1, winner=warm).
+    let mut flow = active(&h, 43290).await;
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.target_delay_ms[0].store(160, Ordering::SeqCst);
+    proxy.health.target_delay_ms[1].store(500, Ordering::SeqCst);
+    proxy.health.handshake_delay_ms.store(400, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    timeout(Duration::from_secs(2), async {
+        while h.health_stats.snapshot().total_rounds < 1 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("warm-after-hedge confirm recorded");
+
+    let snap_a = h.health_stats.snapshot();
+    assert_eq!(snap_a.sample_count, 1);
+    let s1 = snap_a.samples[0];
+    assert_eq!(s1.seq, 1);
+    assert_eq!(s1.trigger, ConfirmTrigger::Stall as u8);
+    assert_eq!(s1.had_warm, 1);
+    assert_eq!(s1.started_cold, 1);
+    assert_eq!(s1.winner, ConfirmWinner::Warm as u8);
+    assert_eq!(s1.queue_wait_ms, 0);
+    assert!(s1.first_proof_ms >= 100 && s1.first_proof_ms < 500);
+    assert_eq!(s1._reserved, 0);
+
+    // Release business flow and clear delays, then trigger fast_fail cold confirm.
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    proxy.health.handshake_delay_ms.store(0, Ordering::SeqCst);
+    proxy.health.target_delay_ms[0].store(20, Ordering::SeqCst);
+    proxy.health.target_delay_ms[1].store(20, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    sleep(Duration::from_millis(150)).await;
+
+    // Scenario B: fast_fail triggers cold confirm (trigger=fast_fail, started_cold=1, winner=cold).
+    proxy.health.refuse_business.store(true, Ordering::SeqCst);
+    for port in 43291..43294u16 {
+        assert!(h.try_tcp(port, BUSINESS).await.is_none());
+    }
+
+    timeout(Duration::from_secs(2), async {
+        while h.health_stats.snapshot().total_rounds < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fast_fail cold confirm recorded");
+
+    let snap_b = h.health_stats.snapshot();
+    assert_eq!(snap_b.sample_count, 2);
+    let s2 = snap_b.samples[1];
+    assert_eq!(s2.seq, 2);
+    assert_eq!(s2.trigger, ConfirmTrigger::FastFail as u8);
+    assert_eq!(s2.started_cold, 1);
+    assert_eq!(s2.winner, ConfirmWinner::Cold as u8);
+    assert!(s2.monotonic_ms >= s1.monotonic_ms);
+    assert!(snap_b.now_monotonic_ms >= s2.monotonic_ms);
+
+    // Scenario C: business progress wins while warm/cold probes are slow (winner=business).
+    proxy.health.refuse_business.store(false, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.target_delay_ms[0].store(900, Ordering::SeqCst);
+    proxy.health.target_delay_ms[1].store(900, Ordering::SeqCst);
+    proxy.health.silent_connect.store(0b00011, Ordering::SeqCst);
+    sleep(Duration::from_millis(150)).await;
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|e| matches!(e, ProxyEvent::ColdDial(DNS | BACKUP_DNS, _)))
+        .await;
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+
+    timeout(Duration::from_secs(2), async {
+        while h.health_stats.snapshot().total_rounds < 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("business confirm recorded");
+
+    let snap_c = h.health_stats.snapshot();
+    assert_eq!(snap_c.sample_count, 3);
+    let s3 = snap_c.samples[2];
+    assert_eq!(s3.seq, 3);
+    assert_eq!(s3.trigger, ConfirmTrigger::Stall as u8);
+    assert_eq!(s3.winner, ConfirmWinner::Business as u8);
+    assert_eq!(s3.queue_wait_ms, 0);
+
+    // Pause (revoke) must increment generation and clear all per-generation stats.
+    h.command(Change::Pause).await;
+    h.state(State::PausedDisconnected).await;
+    let snap_paused = h.health_stats.snapshot();
+    assert_eq!(snap_paused.generation, 2);
+    assert_eq!(snap_paused.last_admit_ms, 0);
+    assert_eq!(snap_paused.sample_count, 0);
+    assert_eq!(snap_paused.total_rounds, 0);
+
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
 }

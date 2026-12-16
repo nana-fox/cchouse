@@ -21,12 +21,45 @@ enum {
     CCH_GATEWAY_PAUSE_REASON_DNS_HIJACK = 2,
     CCH_GATEWAY_PAUSE_REASON_PROXY_AUTH = 3
 };
+enum { CCH_GATEWAY_HEALTH_STATS_CAPACITY = 128 };
+enum {
+    CCH_GATEWAY_CONFIRM_TRIGGER_STALL = 0,
+    CCH_GATEWAY_CONFIRM_TRIGGER_FAST_FAIL = 1
+};
+enum {
+    CCH_GATEWAY_CONFIRM_WINNER_WARM = 0,
+    CCH_GATEWAY_CONFIRM_WINNER_COLD = 1,
+    CCH_GATEWAY_CONFIRM_WINNER_BUSINESS = 2
+};
 typedef void (*CchGatewayStateCallback)(int state, void *context);
 
 typedef struct {
     uint32_t network;
     uint8_t prefix;
 } CchReservedIpv4Range;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t monotonic_ms;
+    uint8_t trigger;
+    uint8_t had_warm;
+    uint8_t started_cold;
+    uint8_t winner;
+    uint32_t queue_wait_ms;
+    uint32_t first_proof_ms;
+    uint32_t _reserved;
+} CchGatewayConfirmSample;
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t _reserved0;
+    uint64_t generation;
+    uint64_t now_monotonic_ms;
+    uint32_t last_admit_ms;
+    uint32_t sample_count;
+    uint64_t total_rounds;
+    CchGatewayConfirmSample samples[CCH_GATEWAY_HEALTH_STATS_CAPACITY];
+} CchGatewayHealthStats;
 
 /* Immutable process-lifetime array. No gateway handle or free is needed.
  * Network is a numeric IPv4 value, e.g. 10.0.0.0 is 0x0A000000. */
@@ -62,6 +95,21 @@ int cch_gateway_pause(CchGateway *gateway);
  * explicit pause, set_proxy, or once connected. Returns CCH_GATEWAY_INVALID if
  * gateway is NULL. Follow the same serialized handle contract as other calls. */
 int cch_gateway_last_pause_reason(const CchGateway *gateway);
+
+/* Copies a read-only snapshot of raw per-generation confirmation statistics
+ * into *out (zero policy or slow-network thresholds in Rust).
+ * Callers MUST set out->struct_size = sizeof(CchGatewayHealthStats) before
+ * calling. Returns:
+ *   CCH_GATEWAY_OK (0): snapshot written; out->struct_size is set to
+ *       sizeof(CchGatewayHealthStats), samples[0..sample_count) are ordered
+ *       oldest-to-newest, and all reserved/unused fields are zeroed.
+ *   CCH_GATEWAY_INVALID (-1): gateway or out is NULL, or out->struct_size is
+ *       smaller than sizeof(CchGatewayHealthStats) (writes 0 bytes to *out).
+ *   CCH_GATEWAY_IO (-2): gateway worker has already exited / stopped.
+ * Must be called on the same serialized queue as cch_gateway_stop, pause, and
+ * set_proxy. Never call re-entrantly from CchGatewayStateCallback. */
+int32_t cch_gateway_health_stats(CchGateway *gateway,
+                                 CchGatewayHealthStats *out);
 
 /* Revokes, joins the worker, consumes the handle, even on failure. */
 int cch_gateway_stop(CchGateway *gateway);
