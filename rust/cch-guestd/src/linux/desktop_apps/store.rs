@@ -23,7 +23,9 @@ use crate::linux::state::boot_id;
 
 const LIMIT: u64 = 512 * 1024;
 const PACKAGE: &str = "/usr/local/bin/cch-desktop-package";
-const ENTRY: &str = "/usr/bin/claude-desktop";
+pub(super) const ENTRY: &str = "/usr/bin/claude-desktop";
+pub(super) const ENTRY_WRAPPER: &[u8] =
+    b"#!/bin/sh\nexec /usr/local/bin/cch-desktop-client launch \"$@\"\n";
 pub(super) const REAL_ENTRY: &str = "/usr/bin/claude-desktop.cch-real";
 
 pub(super) fn invalid() -> io::Error {
@@ -414,7 +416,7 @@ fn entry_verified() -> io::Result<bool> {
         || meta.uid() != 0
         || meta.gid() != 0
         || meta.mode() & 0o7777 != 0o755
-        || fs::read(ENTRY)? != b"#!/bin/sh\nexec /usr/local/bin/cch-desktop-client launch \"$@\"\n"
+        || fs::read(ENTRY)? != ENTRY_WRAPPER
     {
         return Ok(false);
     }
