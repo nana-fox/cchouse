@@ -144,6 +144,12 @@ final class MaintenanceCenter: ObservableObject {
     }
 }
 
+/// Why the host network path was invalidated for fixed-node accounts.
+enum HostOutageReason: Equatable, Sendable {
+    case network
+    case sleep
+}
+
 /// One classified host path event, numbered by the watcher (#135).
 struct HostPathChange: Sendable {
     /// Strictly increasing per watcher; a recovery or connection bound to an older epoch is stale.
@@ -162,7 +168,7 @@ struct HostPathChange: Sendable {
 /// posted from that queue in event order; none of them runs once `stop()` has returned.
 final class HostNetworkWatcher: @unchecked Sendable {
     struct PathActions {
-        let invalidate: @MainActor (NetworkChangeFilter.Signature) -> Void
+        let invalidate: @MainActor (NetworkChangeFilter.Signature, HostOutageReason) -> Void
         var restored: @MainActor (NetworkChangeFilter.Signature) -> Void = { _ in }
         /// Gets the host epoch the debounced path belongs to, for the runtime to bind its recovery to.
         let recover: @MainActor (NetworkChangeFilter.Signature, UInt64) -> Void
@@ -170,13 +176,21 @@ final class HostNetworkWatcher: @unchecked Sendable {
         init(invalidate: @escaping @MainActor (NetworkChangeFilter.Signature) -> Void,
              restored: @escaping @MainActor (NetworkChangeFilter.Signature) -> Void = { _ in },
              recover: @escaping @MainActor (NetworkChangeFilter.Signature) -> Void) {
-            self.init(invalidate: invalidate, restored: restored, recoverAtEpoch: { sig, _ in recover(sig) })
+            self.init(invalidateWithReason: { sig, _ in invalidate(sig) }, restored: restored,
+                      recoverAtEpoch: { sig, _ in recover(sig) })
         }
 
         init(invalidate: @escaping @MainActor (NetworkChangeFilter.Signature) -> Void,
              restored: @escaping @MainActor (NetworkChangeFilter.Signature) -> Void = { _ in },
              recoverAtEpoch: @escaping @MainActor (NetworkChangeFilter.Signature, UInt64) -> Void) {
-            self.invalidate = invalidate
+            self.init(invalidateWithReason: { sig, _ in invalidate(sig) }, restored: restored,
+                      recoverAtEpoch: recoverAtEpoch)
+        }
+
+        init(invalidateWithReason: @escaping @MainActor (NetworkChangeFilter.Signature, HostOutageReason) -> Void,
+             restored: @escaping @MainActor (NetworkChangeFilter.Signature) -> Void = { _ in },
+             recoverAtEpoch: @escaping @MainActor (NetworkChangeFilter.Signature, UInt64) -> Void) {
+            self.invalidate = invalidateWithReason
             self.restored = restored
             self.recover = recoverAtEpoch
         }
@@ -185,11 +199,13 @@ final class HostNetworkWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "cchouse.netwatch")
     private let monitor = NWPathMonitor()
     private let debounce: TimeInterval
+    private let currentPathOverride: (@Sendable () -> NetworkChangeFilter.Signature)?
     private let pathActions: PathActions
     private let pathChanged: @Sendable (HostPathChange) -> Void
     // Owned by `queue`.
     private var filter = NetworkChangeFilter()
     private var pending: DispatchWorkItem?
+    private var sleepGated = false
     // Written on `queue` (epoch) or by `stop()`, read from both sides.
     private let lock = NSLock()
     private var stopped = false
@@ -197,21 +213,33 @@ final class HostNetworkWatcher: @unchecked Sendable {
 
     /// `pathChanged` runs on the watcher queue for every switch, loss or restoration, before the
     /// main-actor path actions.
-    init(debounce: TimeInterval = 2, pathChanged: @escaping @Sendable (HostPathChange) -> Void = { _ in },
+    init(debounce: TimeInterval = 2,
+         currentPath: (@Sendable () -> NetworkChangeFilter.Signature)? = nil,
+         pathChanged: @escaping @Sendable (HostPathChange) -> Void = { _ in },
          pathActions: PathActions) {
         self.debounce = debounce
+        self.currentPathOverride = currentPath
         self.pathChanged = pathChanged
         self.pathActions = pathActions
     }
 
+    private static func signature(for path: NWPath) -> NetworkChangeFilter.Signature {
+        NetworkChangeFilter.Signature(satisfied: path.status == .satisfied,
+                                      interfaces: path.availableInterfaces.map(\.name),
+                                      gateways: path.gateways)
+    }
+
+    private func currentPathSignature() -> NetworkChangeFilter.Signature {
+        if let currentPathOverride { return currentPathOverride() }
+        return Self.signature(for: monitor.currentPath)
+    }
+
     @MainActor
     func start() {
-        guard !isStopped else { return }
+        guard !isStopped, currentPathOverride == nil else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             // Already on `queue`: classify in place so a due recovery cannot overtake this update.
-            self?.receive(NetworkChangeFilter.Signature(satisfied: path.status == .satisfied,
-                                                        interfaces: path.availableInterfaces.map(\.name),
-                                                        gateways: path.gateways))
+            self?.receive(Self.signature(for: path))
         }
         monitor.start(queue: queue)
     }
@@ -225,7 +253,52 @@ final class HostNetworkWatcher: @unchecked Sendable {
     @MainActor
     func observe(_ sig: NetworkChangeFilter.Signature) {
         guard let transition = queue.sync(execute: { classify(sig) }) else { return }
-        reconcile(transition, sig)
+        reconcile(transition, sig, reason: .network)
+    }
+
+    /// System is about to sleep: gate the host path with a synthetic `.lost` transition on `queue`
+    /// so authorization is revoked and `gateway.pause()` is queued before sleep.
+    @MainActor
+    func hostWillSleep() {
+        let offline = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
+        let transition: NetworkChangeFilter.Transition? = queue.sync {
+            guard !isStopped else { return nil }
+            sleepGated = true
+            return classify(offline, reason: .sleep, forceLost: true)
+        }
+        if let transition {
+            reconcile(transition, offline, reason: .sleep)
+        }
+    }
+
+    /// System woke from sleep: if `hostWillSleep()` was missed (e.g. forced sleep), inject a
+    /// synthetic `.lost` transition first to revoke existing flows; then clear `sleepGated` and
+    /// classify the current path so usable paths debounce and verify exit IP before re-arming.
+    @MainActor
+    func hostDidWake() {
+        let offline = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
+        let outcome: (syntheticLoss: NetworkChangeFilter.Transition?,
+                      wakeTransition: NetworkChangeFilter.Transition?,
+                      wakeSig: NetworkChangeFilter.Signature)? = queue.sync {
+            guard !isStopped else { return nil }
+            var syntheticLoss: NetworkChangeFilter.Transition?
+            if !sleepGated {
+                syntheticLoss = classify(offline, reason: .sleep, forceLost: true)
+            }
+            sleepGated = false
+            let current = currentPathSignature()
+            let wakeTransition = classify(current, reason: .sleep)
+            return (syntheticLoss, wakeTransition, current)
+        }
+        guard let outcome else { return }
+        if let loss = outcome.syntheticLoss {
+            reconcile(loss, offline, reason: .sleep)
+        }
+        if let wake = outcome.wakeTransition {
+            reconcile(wake, outcome.wakeSig, reason: .sleep)
+        } else if !outcome.wakeSig.satisfied, !isStopped {
+            pathActions.invalidate(outcome.wakeSig, .network)
+        }
     }
 
     /// After return no queued path update, posted reconciliation or pending recovery acts any more.
@@ -241,15 +314,21 @@ final class HostNetworkWatcher: @unchecked Sendable {
 
     private func receive(_ sig: NetworkChangeFilter.Signature) {
         guard let transition = classify(sig) else { return }
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.reconcile(transition, sig) } }
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.reconcile(transition, sig, reason: .network) } }
     }
 
     /// On `queue`. Nil once stopped (a path update can already be queued when the monitor is cancelled).
-    private func classify(_ sig: NetworkChangeFilter.Signature) -> NetworkChangeFilter.Transition? {
+    private func classify(_ sig: NetworkChangeFilter.Signature,
+                          reason: HostOutageReason = .network,
+                          forceLost: Bool = false) -> NetworkChangeFilter.Transition? {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !isStopped else { return nil }
-        let transition = filter.transition(to: sig)
+        // While sleep-gated, suppress monitor updates so dark wake / pre-sleep path churn cannot
+        // re-arm recovery before `hostDidWake()` re-evaluates the current path.
+        if sleepGated && reason == .network { return nil }
+        let transition = forceLost ? filter.forceLost(to: sig) : filter.transition(to: sig)
         guard transition != .unchanged else { return nil }
+        if transition == .restored { sleepGated = false }
         // Every event supersedes earlier recoveries, even when it revokes nothing new (switch → loss).
         let nextEpoch = lock.withLock { () -> UInt64 in
             self.epoch &+= 1
@@ -265,11 +344,13 @@ final class HostNetworkWatcher: @unchecked Sendable {
     }
 
     @MainActor
-    private func reconcile(_ transition: NetworkChangeFilter.Transition, _ sig: NetworkChangeFilter.Signature) {
+    private func reconcile(_ transition: NetworkChangeFilter.Transition,
+                           _ sig: NetworkChangeFilter.Signature,
+                           reason: HostOutageReason) {
         guard !isStopped else { return }
         switch transition {
         case .unchanged: break
-        case .lost, .switched: pathActions.invalidate(sig)
+        case .lost, .switched: pathActions.invalidate(sig, reason)
         case .restored: pathActions.restored(sig)
         }
     }
@@ -322,5 +403,13 @@ struct NetworkChangeFilter {
         if !sig.satisfied { return last.satisfied ? .lost : .unchanged }
         if !last.satisfied { return .restored }
         return last == sig ? .unchanged : .switched
+    }
+
+    /// Synthetic loss (e.g. system sleep): revokes even before the first path observation has
+    /// established a baseline, while remaining idempotent if the path is already unsatisfied.
+    mutating func forceLost(to sig: Signature) -> Transition {
+        let wasUnsatisfied = (last?.satisfied == false)
+        last = sig
+        return wasUnsatisfied ? .unchanged : .lost
     }
 }

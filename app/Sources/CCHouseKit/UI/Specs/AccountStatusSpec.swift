@@ -32,11 +32,13 @@ struct AccountStatusSpec: Equatable {
 
     static func derive(vmState: AccountRuntime.VMState, phase: AccountPhase, mode: NetworkMode,
                        pendingBinding: Bool = false, probe: AccountConfig.Probe? = nil, awaitingStartup: Bool = false,
-                       startupFailed: Bool = false, connecting: Bool = false, networkDegraded: Bool = false) -> Self {
+                       startupFailed: Bool = false, connecting: Bool = false, verifyingExit: Bool = false,
+                       networkDegraded: Bool = false) -> Self {
         if vmState == .starting || awaitingStartup { return neutral("正在启动…") }
         if vmState == .stopping { return neutral("正在关机…") }
         if startupFailed { return neutral("未响应") }
         if connecting { return neutral("正在连接…") }
+        if verifyingExit { return neutral("正在核对出口…") }
 
         let network = networkLabel(mode: mode, pendingBinding: pendingBinding, probe: probe)
         switch phase {
@@ -99,6 +101,7 @@ extension AccountRuntime {
                        pendingBinding: NodeWizard.needsBinding(self), probe: displayedProbe,
                        awaitingStartup: awaitingGuestStartup, startupFailed: guestStartupError != nil,
                        connecting: phase == .pausedDisconnected && !showsDisconnect,
+                       verifyingExit: showsWakeVerification,
                        networkDegraded: networkDegraded)
     }
 

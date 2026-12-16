@@ -236,7 +236,6 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
     /// stops immediately on confirmation, stops at the retry cap on repeated failures, and cancels on teardown.
     func testWakeRetriesGuestClockSyncUntilConfirmedAndCancelsOnTeardown() async throws {
         XCTAssertEqual(AccountRuntime.defaultWakeClockSyncDelays, [.zero, .seconds(1), .seconds(3)])
-        XCTAssertEqual(AccountRuntime.defaultWakeRecheckDelay, .seconds(3))
 
         let (rt, _, _, _) = try makeFixture(id: "wake-clock", network: .hostDirect)
         defer { rt.teardown(error: nil) }
@@ -286,9 +285,8 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
-    /// M-38b: Same-network Mac wake triggers path/exit-IP recheck on running fixed-node accounts after
-    /// the settle delay (catching exit-IP drift or dead proxies), cancels pending wake rechecks if host
-    /// invalidation fires during the settle window, and skips ineligible accounts.
+    /// M-38b / #484: Mac wake gates running fixed-node accounts through HostNetworkWatcher (verifying
+    /// exit IP before re-arming), respects existing user holds, and syncs guest clocks across all accounts.
     func testSameNetworkWakeTriggersFixedNodeRecheckAndRespectsGuards() async throws {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp/cch-wake-model-\(UUID().uuidString.prefix(8))")
@@ -320,20 +318,20 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         }
 
         let liveID = try addAccount("fixed-live", mode: .fixedNode)
-        let settleCancelID = try addAccount("fixed-settle-cancel", mode: .fixedNode)
-        let outageID = try addAccount("fixed-outage", mode: .fixedNode)
         let heldID = try addAccount("fixed-held", mode: .fixedNode)
         let directID = try addAccount("host-direct", mode: .hostDirect)
 
-        let model = try AppModel(paths: paths, secrets: store.secrets)
+        let wifi = NetworkChangeFilter.Signature(satisfied: true, interfaces: ["en0"])
+        let model = try AppModel(paths: paths, secrets: store.secrets,
+                                 netWatcherDebounce: 0.05,
+                                 hostCurrentPathProvider: { wifi })
         defer {
             model.runtimes.forEach { $0.teardown(error: nil) }
             model.shutdownControl()
         }
+        model.observeHostPathForTesting(wifi)
 
         let liveRT = try XCTUnwrap(model.runtime(liveID))
-        let settleCancelRT = try XCTUnwrap(model.runtime(settleCancelID))
-        let outageRT = try XCTUnwrap(model.runtime(outageID))
         let heldRT = try XCTUnwrap(model.runtime(heldID))
         let directRT = try XCTUnwrap(model.runtime(directID))
 
@@ -349,15 +347,12 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
 
         for (rt, mode) in [
             (liveRT, NetworkMode.fixedNode),
-            (settleCancelRT, .fixedNode),
-            (outageRT, .fixedNode),
             (heldRT, .fixedNode),
             (directRT, .hostDirect),
         ] {
             let instance = rt.beginStartAttempt(mode: mode, bootLabel: nil, completion: nil)
             rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
             rt.wakeClockSyncDelaysForTesting = [.zero]
-            rt.wakeRecheckDelayForTesting = rt.id == settleCancelID ? .milliseconds(300) : .milliseconds(20)
             rt.guestClockSyncAttemptForTesting = {
                 clockSyncIDs.insert(rt.id)
                 return true
@@ -366,43 +361,39 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
                 let gw = try rt.makeGateway(for: instance)
                 rt.attachGatewayForTesting(gw)
                 rt.setUpstreamForTesting(ep)
+                rt.startUpstreamForTesting = { _, _ in ep }
                 rt.probeHelperOverrideForTesting = driftHelper
                 rt.gatewayDidArm(4, generation: rt.hostRevocation.netGate.current)
                 rt.gatewayStateChanged(.connected, epoch: 4, instance: instance)
             }
         }
 
-        // Put outageRT into host outage and heldRT into user confirmation hold before wake.
-        outageRT.hostNetworkInvalidated(.init(satisfied: false, interfaces: []))
+        // Put heldRT into user confirmation hold before sleep/wake.
         heldRT.requireExitConfirmation(expected: "203.0.113.10", observed: "198.51.100.50")
         let heldOriginalError = heldRT.lastError
 
-        // Fire Mac wake handler across all accounts.
+        // Fire Mac sleep + wake handlers across all accounts.
+        model.handleSystemWillSleep()
+        XCTAssertFalse(liveRT.netConnected)
         model.handleSystemWake()
 
-        // Host network switch arrives during settleCancelRT's settle window -> cancels its wake recheck.
-        settleCancelRT.hostNetworkInvalidated(.init(satisfied: true, interfaces: ["en7"]))
-
         let settled = await waitUntil(timeout: .seconds(4)) {
-            !liveRT.netConnected && liveRT.lastError?.contains("198.51.100.99") == true && clockSyncIDs.count == 5
+            !liveRT.netConnected && liveRT.lastError?.contains("198.51.100.99") == true && clockSyncIDs.count == 3
         }
         XCTAssertTrue(settled)
-        // Wait past settleCancelRT's 300 ms window to ensure its cancelled wake recheck never fires.
-        try await Task.sleep(for: .milliseconds(350))
 
-        XCTAssertEqual(clockSyncIDs, [liveID, settleCancelID, outageID, heldID, directID],
+        XCTAssertEqual(clockSyncIDs, [liveID, heldID, directID],
                        "Every running account must receive wake guest clock sync")
-        XCTAssertFalse(liveRT.netConnected, "Same-network wake recheck must pause on exit IP drift")
+        XCTAssertFalse(liveRT.netConnected, "Same-network wake verification must pause on exit IP drift")
+        XCTAssertTrue(liveRT.holdForUser)
         XCTAssertTrue(liveRT.pluginNetworkPaused)
         XCTAssertTrue(liveRT.lastError?.contains("198.51.100.99") == true, String(describing: liveRT.lastError))
 
-        // Only liveRT should have invoked the probe helper (settleCancelRT, outageRT, heldRT, directRT skipped).
+        // Only liveRT should have invoked the probe helper (heldRT and directRT skipped).
         let invocations = (try? String(contentsOf: markerLog, encoding: .utf8))?
             .split(separator: "\n").count ?? 0
-        XCTAssertEqual(invocations, 1, "Only eligible live same-network fixed-node account should probe on wake")
+        XCTAssertEqual(invocations, 1, "Only eligible live fixed-node account should probe on wake")
         XCTAssertEqual(heldRT.lastError, heldOriginalError, "Held account must remain undisturbed")
-        XCTAssertFalse(settleCancelRT.checking)
-        XCTAssertFalse(outageRT.checking)
         XCTAssertFalse(directRT.checking)
     }
 }

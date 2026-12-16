@@ -11,6 +11,7 @@ public final class NetworkEventLog: @unchecked Sendable {
         case connected = "connected"
         case gatewayPaused = "gateway_paused"
         case hostNetworkInvalidated = "host_network_invalidated"
+        case hostSleepGated = "host_sleep_gated"
         case hostNetworkRecovered = "host_network_recovered"
         case xrayExited = "xray_exited"
         case connectProbeFailed = "connect_probe_failed"

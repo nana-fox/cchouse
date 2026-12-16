@@ -644,6 +644,8 @@ final class UXSnapshotTests: XCTestCase {
     func testOneBannerAtATime() {
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true,
                                            startupError: "未响应"), .startupError("未响应"))
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, error: nil, oauthPending: true),
+                       .wakeVerifying)
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true), .disconnect)
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", oauthPending: true), .error("x"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: true), .oauth)

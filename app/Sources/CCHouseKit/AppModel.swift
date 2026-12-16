@@ -194,19 +194,28 @@ final class AppModel: ObservableObject {
     private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
-    private lazy var netWatcher = HostNetworkWatcher(pathChanged: { [hostRevocations] change in
-        hostRevocations.hostPathChanged(change)
-    }, pathActions: .init(
-        invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
-        restored: { [weak self] path in
-            self?.runtimes.forEach { $0.hostNetworkRestored(path) }
-            self?.baseSetup?.notifyNetworkRestored()
+    private let netWatcherDebounce: TimeInterval
+    private let hostCurrentPathProvider: (@Sendable () -> NetworkChangeFilter.Signature)?
+    private lazy var netWatcher = HostNetworkWatcher(
+        debounce: netWatcherDebounce,
+        currentPath: hostCurrentPathProvider,
+        pathChanged: { [hostRevocations] change in
+            hostRevocations.hostPathChanged(change)
         },
-        recoverAtEpoch: { [weak self] _, epoch in
-            self?.runtimes.forEach { $0.hostNetworkRecovered(hostEpoch: epoch) }
-            self?.baseSetup?.notifyNetworkRestored()
-        }
-    ))
+        pathActions: .init(
+            invalidateWithReason: { [weak self] path, reason in
+                self?.runtimes.forEach { $0.hostNetworkInvalidated(path, reason: reason) }
+            },
+            restored: { [weak self] path in
+                self?.runtimes.forEach { $0.hostNetworkRestored(path) }
+                self?.baseSetup?.notifyNetworkRestored()
+            },
+            recoverAtEpoch: { [weak self] _, epoch in
+                self?.runtimes.forEach { $0.hostNetworkRecovered(hostEpoch: epoch) }
+                self?.baseSetup?.notifyNetworkRestored()
+            }
+        )
+    )
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
@@ -247,6 +256,7 @@ final class AppModel: ObservableObject {
     }
     private var clipboardSessions: [AccountID: ClipboardSession] = [:]
     private var oauthTimer: Timer?
+    private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var timeZoneObserver: NSObjectProtocol?
     /// Fires whenever any runtime changes (menu bar extra, sidebar dots).
@@ -264,7 +274,11 @@ final class AppModel: ObservableObject {
 
     init(paths: CCHPaths, secrets: SecretStore?, runtimeBundle: Bundle = .main,
          hostActivation: PluginHostActivation? = nil, makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil,
-         baseSetupInputs: BaseSetup.Inputs? = nil, updater: (any AppUpdating)? = nil) throws {
+         baseSetupInputs: BaseSetup.Inputs? = nil, updater: (any AppUpdating)? = nil,
+         netWatcherDebounce: TimeInterval = 2,
+         hostCurrentPathProvider: (@Sendable () -> NetworkChangeFilter.Signature)? = nil) throws {
+        self.netWatcherDebounce = netWatcherDebounce
+        self.hostCurrentPathProvider = hostCurrentPathProvider
         store = AccountStore(paths: paths, secrets: secrets, hostActivation: hostActivation)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
@@ -358,6 +372,9 @@ final class AppModel: ObservableObject {
         toastTimer?.invalidate()
         clipboardTimer?.invalidate()
         oauthTimer?.invalidate()
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
@@ -485,8 +502,11 @@ final class AppModel: ObservableObject {
         let server = ControlServer(path: paths.controlSocket, model: self)
         do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
         clipboardTimer = mainTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.clipboardTick() }
-        // A VM that slept with the Mac resumes with a stale clock and potentially dead/drifted proxy paths:
-        // retry guest clock sync and recheck running same-network fixed-node accounts on wake.
+        // Gate fixed-node gateways before system sleep, then verify exit IPs and sync guest clocks on wake.
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification,
+                                                                          object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleSystemWillSleep() }
+        }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                                          object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleSystemWake() }
@@ -498,7 +518,42 @@ final class AppModel: ObservableObject {
         netWatcher.start()
     }
 
+    static let sleepGatewayDrainLimit: TimeInterval = 1
+
+    #if DEBUG
+    var sleepGatewayDrainTimeoutForTesting: TimeInterval?
+    func observeHostPathForTesting(_ sig: NetworkChangeFilter.Signature) { netWatcher.observe(sig) }
+    func handleHostPathUpdateForTesting(_ sig: NetworkChangeFilter.Signature) { netWatcher.handlePathUpdate(sig) }
+    #endif
+
+    func handleSystemWillSleep() {
+        guard !isQuitting else { return }
+        netWatcher.hostWillSleep()
+        let group = DispatchGroup()
+        var needsDrain = false
+        for rt in runtimes where rt.hasLiveFixedNetwork {
+            needsDrain = true
+            group.enter()
+            rt.hostRevocation.gatewayQueue.async {
+                group.leave()
+            }
+        }
+        if needsDrain {
+            let limit: TimeInterval
+            #if DEBUG
+            limit = sleepGatewayDrainTimeoutForTesting ?? Self.sleepGatewayDrainLimit
+            #else
+            limit = Self.sleepGatewayDrainLimit
+            #endif
+            if group.wait(timeout: .now() + limit) == .timedOut {
+                NSLog("cchouse: sleep gateway pause barrier timed out after %.2fs", limit)
+            }
+        }
+    }
+
     func handleSystemWake() {
+        guard !isQuitting else { return }
+        netWatcher.hostDidWake()
         runtimes.forEach { $0.handleHostWake() }
     }
 
@@ -2803,6 +2858,18 @@ final class AppModel: ObservableObject {
         plugins.cancelRecovery()
         baseSetup.stop()
         claudeCache.cancel()
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        if let timeZoneObserver {
+            NotificationCenter.default.removeObserver(timeZoneObserver)
+            self.timeZoneObserver = nil
+        }
         netWatcher.stop()
         tab = .overview
         runtimes.forEach { $0.closeAdmission() }

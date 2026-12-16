@@ -91,5 +91,10 @@ final class DisconnectBannerTests: XCTestCase {
 
         XCTAssertEqual(longErrorHeight, baselineHeight, accuracy: 2.0,
                        "Long lastError must truncate on a single line without wrapping the banner vertically")
+
+        let wakeHost = NSHostingView(rootView: WakeVerifyingBanner().frame(width: 460))
+        wakeHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(wakeHost.fittingSize.height, 20)
+        XCTAssertLessThanOrEqual(wakeHost.fittingSize.height, baselineHeight + 4)
     }
 }

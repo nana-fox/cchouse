@@ -351,6 +351,7 @@ final class UXMatrixTests: XCTestCase {
             switch WorkspaceBanner.pick(disconnected: runtime.showsDisconnect, error: runtime.lastError,
                                         oauthPending: false, startupError: runtime.guestStartupError) {
             case .startupError(let error), .error(let error): banner = error
+            case .wakeVerifying: banner = WakeVerifyingBanner.message
             case .disconnect: banner = DisconnectBanner.title
             case .oauth: banner = "登录中"
             case .baseSetup: banner = "系统组件未就绪"
