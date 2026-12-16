@@ -2088,8 +2088,8 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(control.contains("presentImagePasteAlert"), "Remove focus-stealing Ctrl-V image paste modal")
         XCTAssertFalse(control.contains("activate(ignoringOtherApps:"), "ControlServer must never steal app focus")
 
-        let model = try source("AppModel.swift")
-        XCTAssertTrue(model.contains("ClipboardPolicy.mayExchange"), "Keep ClipboardPolicy foreground focus gate")
+        let clipboard = try source("ClipboardOAuthCoordinator.swift")
+        XCTAssertTrue(clipboard.contains("ClipboardPolicy.mayExchange"), "Keep ClipboardPolicy foreground focus gate")
     }
 
     @MainActor func testDesktopOAuthRespectsModalCLIAndAccountOperationGates() throws {

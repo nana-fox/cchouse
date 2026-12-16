@@ -130,6 +130,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             refuseDataRoot(paths, error)
             return
         }
+        model.hostHooks = .bridging(self)
         model.attachUpdater(updater)
         installTerminationSignals()
         launchUI(for: model, environment: ProcessInfo.processInfo.environment)
@@ -888,5 +889,16 @@ private struct QuitHUDView: View {
         .padding(.horizontal, 20)
         .frame(width: 300, height: 64)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.black.opacity(0.78)))
+    }
+}
+
+extension AppHostHooks {
+    /// The launched App's window and menus, held weakly so the hooks never keep the delegate alive.
+    static func bridging(_ delegate: AppDelegate) -> AppHostHooks {
+        AppHostHooks(
+            updateWorkspaceMenu: { [weak delegate] in delegate?.updateWorkspaceMenu() },
+            mainWindow: { [weak delegate] in delegate?.window },
+            showMainWindow: { [weak delegate] in delegate?.showMainWindow() }
+        )
     }
 }

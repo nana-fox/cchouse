@@ -797,19 +797,21 @@ final class ClipboardBridgeTests: XCTestCase {
         XCTAssertEqual(push(&b, id, change: 9), .none)
     }
 
-    /// Source lint for AppModel wiring: oauth_url and terminal links mark a programmatic focus and switch tabs with
-    /// byUser: false; only GuestDisplayView input and user tab choices call userGesture.
+    /// Source lint for AppModel's clipboard wiring (ClipboardOAuthCoordinator): oauth_url and terminal links mark a
+    /// programmatic focus and switch tabs with byUser: false; only GuestDisplayView input and user tab choices call userGesture.
     func testSourceLintAppModelClipboardWiring() throws {
         let kit = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
-        let model = try String(contentsOf: kit.appendingPathComponent("AppModel.swift"), encoding: .utf8)
+        let model = try String(contentsOf: kit.appendingPathComponent("ClipboardOAuthCoordinator.swift"), encoding: .utf8)
         let oauth = try XCTUnwrap(model.range(of: "case .oauthURL:"))
         let branch = String(model[oauth.upperBound...].prefix(600))
         XCTAssertTrue(branch.contains("programmaticFocus(rt)"))
-        let wrapper = try XCTUnwrap(model.range(of: "private func programmaticFocus(_ rt: AccountRuntime) {"))
+        let wrapper = try XCTUnwrap(model.range(of: "func programmaticFocus(_ rt: AccountRuntime) {"))
         XCTAssertTrue(model[wrapper.upperBound...].prefix(200).contains("clipboard.programmaticFocus(rt.id)"))
         XCTAssertTrue(branch.contains("setTab(.browser, byUser: false)"))
         XCTAssertFalse(branch.contains("pushHostClipboard"))
         XCTAssertFalse(model.contains("lastPushedChange"))
+        let facade = try String(contentsOf: kit.appendingPathComponent("AppModel.swift"), encoding: .utf8)
+        XCTAssertFalse(facade.contains("lastPushedChange"))
         let view = try String(contentsOf: kit.appendingPathComponent("GuestDisplayView.swift"), encoding: .utf8)
         let mouseDown = try XCTUnwrap(view.range(of: "override func mouseDown(with event: NSEvent)"))
         let nextMethod = try XCTUnwrap(view.range(of: "override func rightMouseDown", range: mouseDown.upperBound..<view.endIndex))

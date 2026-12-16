@@ -38,8 +38,8 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
             .components(separatedBy: "static let folderChooserAccessMessage").first)
         XCTAssertFalse(section.contains("chooseFolder(for: rt, in: nil)"),
                        "pickFolder must not pass window: nil and trigger blocking NSOpenPanel.runModal()")
-        XCTAssertTrue(section.contains("AppDelegate.shared?.window"),
-                      "pickFolder must default to AppDelegate.shared?.window for non-blocking sheet presentation")
+        XCTAssertTrue(section.contains("hostHooks.mainWindow()"),
+                      "pickFolder must default to the host's main window for non-blocking sheet presentation")
     }
 
     // MARK: - M-10: Terminal foreground process guard + OSC 7 cwd sync
