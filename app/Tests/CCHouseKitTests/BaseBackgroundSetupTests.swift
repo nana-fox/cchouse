@@ -381,6 +381,121 @@ final class BaseBackgroundSetupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: partFile.path))
     }
 
+    // MARK: - #480 unstopped provisioning VM
+
+    private func stagingDirectories(_ paths: CCHPaths) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: paths.runDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter(paths.isBaseStagingDirectory)
+    }
+
+    func testUnstoppedProvisioningVMBlocksStartsAndReprovisionWithoutATaskThenResumes() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let machine = UnstoppedProvisioningMachine()
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, unstoppedOnce: machine)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer {
+            machine.stopped = true
+            MediaOccupancy.shared.refresh()
+            dispose(model, rt, root)
+        }
+        let paths = model.store.paths
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil(timeout: .seconds(10)) {
+            await worker.provisionCalls == 1 && !model.baseSetup.hasActiveWork
+        }
+        // No finished task stands in for the lock, yet the staging media is kept and claimed.
+        XCTAssertFalse(model.baseSetup.hasActiveWork)
+        XCTAssertTrue(model.baseSetup.provisioningMediaOccupied)
+        XCTAssertEqual(stagingDirectories(paths).count, 1, "staging must survive while its VM may write it")
+        XCTAssertTrue(model.baseSetup.needsYieldForAccountStart)
+
+        // Account admission: the start is refused once, never booted next to the unstopped VM.
+        var results: [String] = []
+        rt.onStartVMForTesting = { _, _, _ in XCTFail("account VM booted beside an unstopped provisioning VM"); return true }
+        rt.start { if case .failure(let error) = $0 { results.append(String(describing: error)) } }
+        try await waitUntil { !results.isEmpty }
+        XCTAssertEqual(results, [AccountRuntime.provisioningVMUnstopped])
+        XCTAssertEqual(rt.vmState, .stopped)
+
+        // Retry and foreground setup cannot re-provision over the claimed media.
+        model.baseSetup.retryBackgroundUpdate()
+        try await waitUntil { model.baseSetup.backgroundPhase == .waitingForIdle && !model.baseSetup.hasActiveWork }
+        model.baseSetup.start()
+        XCTAssertEqual(model.baseSetup.state, .failed(BaseSetup.unstoppedMessage, detail: nil))
+        XCTAssertFalse(model.baseSetup.hasActiveWork)
+        let calls = await worker.provisionCalls
+        XCTAssertEqual(calls, 1)
+
+        // Once VZ confirms the stop, the orphaned staging goes and preparation resumes.
+        rt.onStartVMForTesting = nil
+        machine.stopped = true
+        MediaOccupancy.shared.refresh()
+        XCTAssertFalse(model.baseSetup.provisioningMediaOccupied)
+        try await waitUntil(timeout: .seconds(10)) { model.store.baseInfo?.diskID == newDiskID }
+        let resumed = await worker.provisionCalls
+        XCTAssertEqual(resumed, 2)
+        XCTAssertFalse(model.baseSetup.needsYieldForAccountStart)
+    }
+
+    func testForegroundTakeoverRefusesWhenDrainedBackgroundVMGoesUnstopped() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let machine = UnstoppedProvisioningMachine()
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                unstoppedOnCancel: machine)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer {
+            machine.stopped = true
+            MediaOccupancy.shared.refresh()
+            dispose(model, rt, root)
+        }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.provisionCalls == 1 }
+        XCTAssertFalse(model.baseSetup.provisioningMediaOccupied, "free when the takeover starts")
+
+        // The claim appears only while the foreground drains the cancelled background VM.
+        model.baseSetup.start()
+        try await waitUntil(timeout: .seconds(10)) { !model.baseSetup.hasActiveWork }
+        XCTAssertTrue(model.baseSetup.provisioningMediaOccupied)
+        let calls = await worker.provisionCalls
+        XCTAssertEqual(calls, 1, "no second provisioning VM beside the unstopped one")
+        XCTAssertEqual(model.baseSetup.state, .failed(BaseSetup.unstoppedMessage, detail: nil))
+        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+    }
+
+    func testQuitWithUnstoppedProvisioningVMIsBounded() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let machine = UnstoppedProvisioningMachine()
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, unstoppedOnce: machine)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer {
+            machine.stopped = true
+            MediaOccupancy.shared.refresh()
+            dispose(model, rt, root)
+        }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil(timeout: .seconds(10)) {
+            await worker.provisionCalls == 1 && !model.baseSetup.hasActiveWork
+        }
+        XCTAssertTrue(model.baseSetup.provisioningMediaOccupied)
+
+        let quit = expectation(description: "quit completes while the provisioning VM is unstopped")
+        let started = ContinuousClock.now
+        model.stopAll { quit.fulfill() }
+        await fulfillment(of: [quit], timeout: 3)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(3))
+        XCTAssertTrue(model.baseSetup.provisioningMediaOccupied, "quit keeps the claim until process exit")
+        XCTAssertEqual(stagingDirectories(model.store.paths).count, 1)
+    }
+
     // MARK: - Second-round P1 & P2 regression tests
 
     func testYieldWhenBaseBecomesUnreadableExitsProvisioningAndStartsOnce() async throws {
@@ -400,7 +515,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         let originalYield = rt.yieldBeforeStartVM
         rt.yieldBeforeStartVM = {
             yieldCount += 1
-            await originalYield()
+            return await originalYield()
         }
 
         var startFinished = false
@@ -1485,6 +1600,10 @@ final class BaseBackgroundSetupTests: XCTestCase {
     }
 }
 
+final class UnstoppedProvisioningMachine: @unchecked Sendable {
+    var stopped = false
+}
+
 private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProvisionerProtocol, GuestBinProviding {
     let newDiskID: String
     let suspendDownload: Bool
@@ -1495,6 +1614,10 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
     var transientDownloadFailures: Int
     var throwBusyYieldOnce: Bool
     let claudeMedia: Data?
+    /// The next provisioning VM never confirms its stop (#480).
+    var unstoppedOnce: UnstoppedProvisioningMachine?
+    /// The suspended provisioning VM goes unstopped only when cancelled (takeover/shutdown).
+    var unstoppedOnCancel: UnstoppedProvisioningMachine?
 
     var downloadCalls = 0
     var provisionCalls = 0
@@ -1508,7 +1631,9 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
     init(newDiskID: String, suspendDownload: Bool = false, suspendStage: ProvisioningStage? = nil,
          delayCancelRelease: Bool = false, downloadError: Error? = nil,
          corruptProvision: Bool = false, transientDownloadFailures: Int = 0,
-         throwBusyYieldOnce: Bool = false, claudeMedia: Data? = nil) {
+         throwBusyYieldOnce: Bool = false, claudeMedia: Data? = nil,
+         unstoppedOnce: UnstoppedProvisioningMachine? = nil,
+         unstoppedOnCancel: UnstoppedProvisioningMachine? = nil) {
         self.newDiskID = newDiskID
         self.suspendDownload = suspendDownload
         self.suspendStage = suspendStage
@@ -1518,6 +1643,8 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
         self.transientDownloadFailures = transientDownloadFailures
         self.throwBusyYieldOnce = throwBusyYieldOnce
         self.claudeMedia = claudeMedia
+        self.unstoppedOnce = unstoppedOnce
+        self.unstoppedOnCancel = unstoppedOnCancel
     }
 
     func releaseProvision() {
@@ -1596,6 +1723,15 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
             throwBusyYieldOnce = false
             throw BaseSetup.ResourceBusyYield()
         }
+        if let machine = unstoppedOnce {
+            unstoppedOnce = nil
+            try Data("half-written".utf8).write(to: stagingDir.appendingPathComponent("disk.raw"))
+            await MainActor.run {
+                _ = MediaOccupancy.shared.hold(instance: ObjectIdentifier(machine), media: [stagingDir], permit: nil,
+                                               retaining: [machine], isTerminal: { machine.stopped })
+            }
+            throw ProvisioningError.stopUnconfirmed
+        }
         if let stage = suspendStage, !provisionReleased {
             progress(.init(stage: stage, fractionCompleted: stage == .verifying ? 0.92 : 0.5))
             do {
@@ -1618,6 +1754,14 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
                     await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                         if cancelReleased { c.resume() } else { cancelReleaseContinuation = c }
                     }
+                }
+                if let machine = unstoppedOnCancel {
+                    unstoppedOnCancel = nil
+                    await MainActor.run {
+                        _ = MediaOccupancy.shared.hold(instance: ObjectIdentifier(machine), media: [stagingDir], permit: nil,
+                                                       retaining: [machine], isTerminal: { machine.stopped })
+                    }
+                    throw ProvisioningError.stopUnconfirmed
                 }
                 throw CancellationError()
             }

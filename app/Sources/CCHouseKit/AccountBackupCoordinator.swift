@@ -332,7 +332,7 @@ enum AccountBackupCoordinator {
             var bootStarted = false
             var shareAttached = false
             var desktopFreezeRequested = false
-            var permitMayBeReleased = true
+            var stopConfirmed = true
             let sealedURL = destinationURL.deletingLastPathComponent()
                 .appendingPathComponent(".cch-backup-\(opID.uuidString).tmp")
 
@@ -341,7 +341,8 @@ enum AccountBackupCoordinator {
                     try? FileManager.default.removeItem(at: dir)
                 }
                 try? FileManager.default.removeItem(at: sealedURL)
-                if permitMayBeReleased { host.finishOperation(permit) }
+                // The runtime keeps the permit until VZ confirms the stop, then settles it once.
+                host.finishOperation(permit)
             }
 
             @MainActor func detachTransferShare() async throws {
@@ -367,7 +368,7 @@ enum AccountBackupCoordinator {
 
             @MainActor func stopVM() async {
                 await host.stopForBackup(owner: permit)
-                permitMayBeReleased = host.vmState == .stopped
+                stopConfirmed = host.vmState == .stopped
                 bootStarted = false
             }
 
@@ -470,7 +471,7 @@ enum AccountBackupCoordinator {
                 if bootStarted {
                     onProgress(.init(stage: .stoppingTempVM))
                     await stopVM()
-                    guard permitMayBeReleased else { throw BackupError.exportStopUnconfirmed }
+                    guard stopConfirmed else { throw BackupError.exportStopUnconfirmed }
                 }
 
                 let manifest = BackupManifest(
@@ -543,11 +544,11 @@ enum AccountBackupCoordinator {
                     }.value
                 } catch let failedStep as ExportCleanupStep {
                     await stopVM()
-                    throw BackupError.exportCleanupFailed(step: failedStep, stopped: permitMayBeReleased)
+                    throw BackupError.exportCleanupFailed(step: failedStep, stopped: stopConfirmed)
                 }
                 if bootStarted {
                     await stopVM()
-                    guard permitMayBeReleased else { throw BackupError.exportStopUnconfirmed }
+                    guard stopConfirmed else { throw BackupError.exportStopUnconfirmed }
                 }
                 throw error
             }

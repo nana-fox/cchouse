@@ -881,7 +881,7 @@ final class AppModel: ObservableObject {
         }
         rt.preparationBlocksStart = { [weak self] in self?.baseBlocksAccountActions == true }
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
-        rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() }
+        rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() ?? true }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
         rt.terminal.onClipboardWrite = { [weak self, weak rt] changeCount in
             guard let self, let rt else { return }

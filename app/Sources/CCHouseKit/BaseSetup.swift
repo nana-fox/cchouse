@@ -61,6 +61,7 @@ final class BaseSetup: ObservableObject {
     private var idleGraceTask: Task<Void, Never>?
     private var backgroundGeneration = UUID()
     private var backgroundProvisioningVMReleased = false
+    private var awaitingMediaRelease = false
     private var backgroundFailureRetryableOnNetwork = false
     private var preparedSystemComponents: PreparedSystemComponents?
     private var backgroundRetryAttempt = 0
@@ -199,7 +200,12 @@ final class BaseSetup: ObservableObject {
         }
     }
 
+    /// A provisioning VM whose stop was never confirmed still claims its staging media. That claim,
+    /// not a lingering task, blocks account starts and re-provisioning until VZ stops it or cchouse quits.
+    var provisioningMediaOccupied: Bool { MediaOccupancy.shared.occupies(store.paths.runDir) }
+
     var needsYieldForAccountStart: Bool {
+        if provisioningMediaOccupied { return true }
         if backgroundPhase == .provisioning, !backgroundProvisioningVMReleased, backgroundTask != nil {
             return true
         }
@@ -219,6 +225,11 @@ final class BaseSetup: ObservableObject {
         guard !stopped, work == nil, !claudeCache.isWorking else { return }
         guard let inputs else {
             state = .failed("应用内置文件缺失，请重新安装 cchouse。", detail: nil)
+            return
+        }
+        guard !provisioningMediaOccupied else {
+            state = .failed(Self.unstoppedMessage, detail: nil)
+            awaitMediaRelease()
             return
         }
         let manifest = inputs.manifest
@@ -260,6 +271,8 @@ final class BaseSetup: ObservableObject {
             var succeeded = false
             do {
                 try Task.checkCancellation()
+                // The drained background VM may have gone unstopped while cancelling.
+                guard !self.provisioningMediaOccupied else { throw ProvisioningError.stopUnconfirmed }
                 let claude = try await Self.prepare(inputs, store: store, systemNeeded: systemNeeded, claudeNeeded: claudeNeeded,
                     systemProgress: downloadCallback(id, total: total, claude: false),
                     claudeProgress: downloadCallback(id, total: total, claude: true),
@@ -304,6 +317,7 @@ final class BaseSetup: ObservableObject {
             }
             work = nil
             cancelling = false
+            if provisioningMediaOccupied { awaitMediaRelease() }
             refreshPartials()
             onFinished(succeeded)
         }
@@ -426,7 +440,9 @@ final class BaseSetup: ObservableObject {
     /// Preempts unfinished provisioning (background or foreground takeover, before VM release) so
     /// an account VM never competes with the 4 GB provisioning VM. Waits until the provisioning VM
     /// has stopped and released, and unconditionally exits `.provisioning` for the yielded task.
-    func yieldForAccountStart() async {
+    /// Returns false when the VM's stop went unconfirmed: the caller must refuse its start.
+    @discardableResult
+    func yieldForAccountStart() async -> Bool {
         if let grace = idleGraceTask {
             grace.cancel()
             idleGraceTask = nil
@@ -435,9 +451,9 @@ final class BaseSetup: ObservableObject {
         if let fg = work, foregroundStage == .drainingBackground || foregroundStage == .provisioning {
             fg.cancel()
             await fg.value
-            return
+            return !provisioningMediaOccupied
         }
-        guard backgroundPhase == .provisioning, !backgroundProvisioningVMReleased else { return }
+        guard backgroundPhase == .provisioning, !backgroundProvisioningVMReleased else { return !provisioningMediaOccupied }
         let components = preparedSystemComponents
         let yieldGen = UUID()
         backgroundGeneration = yieldGen
@@ -445,7 +461,7 @@ final class BaseSetup: ObservableObject {
         task?.cancel()
         await task?.value
         // Only the caller that still owns `yieldGen` transitions state out of `.provisioning`.
-        guard backgroundGeneration == yieldGen else { return }
+        guard backgroundGeneration == yieldGen else { return !provisioningMediaOccupied }
         backgroundProvisioningVMReleased = false
         if !stopped, !downloadPaused, work == nil, backgroundTask == nil, let components,
            let inputs, RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) {
@@ -458,6 +474,21 @@ final class BaseSetup: ObservableObject {
         } else {
             preparedSystemComponents = nil
             backgroundPhase = .idle
+        }
+        return !provisioningMediaOccupied
+    }
+
+    /// Once the unstopped provisioning VM finally stops, drop its orphaned staging and resume.
+    /// During quit the staging stays for the next launch's cleanup.
+    private func awaitMediaRelease() {
+        guard !awaitingMediaRelease else { return }
+        awaitingMediaRelease = true
+        MediaOccupancy.shared.whenReleased(store.paths.runDir) { [weak self] in
+            guard let self else { return }
+            self.awaitingMediaRelease = false
+            guard !self.stopped else { return }
+            if !self.hasActiveWork { Self.cleanStaging(in: self.store.paths) }
+            self.notifyResourceAvailabilityChanged()
         }
     }
 
@@ -497,6 +528,12 @@ final class BaseSetup: ObservableObject {
     private func scheduleBackgroundProvisioningWhenIdle(inputs: Inputs, components: PreparedSystemComponents) {
         guard !stopped, !downloadPaused, work == nil, backgroundTask == nil, canProvisionNow() else {
             backgroundPhase = .waitingForIdle
+            return
+        }
+        guard !provisioningMediaOccupied else {
+            preparedSystemComponents = components
+            backgroundPhase = .waitingForIdle
+            awaitMediaRelease()
             return
         }
         guard idleGraceDelay > .zero else {
@@ -605,6 +642,12 @@ final class BaseSetup: ObservableObject {
     }
 
     private func startBackgroundProvisioning(inputs: Inputs, components: PreparedSystemComponents) {
+        guard !provisioningMediaOccupied else {
+            preparedSystemComponents = components
+            backgroundPhase = .waitingForIdle
+            awaitMediaRelease()
+            return
+        }
         let id = UUID()
         let taskID = UUID()
         backgroundGeneration = id
@@ -617,6 +660,7 @@ final class BaseSetup: ObservableObject {
             defer {
                 if self.backgroundTaskID == taskID { self.backgroundTask = nil }
                 if self.backgroundGeneration == id { self.backgroundProvisioningVMReleased = false }
+                if self.provisioningMediaOccupied { self.awaitMediaRelease() }
                 if shouldRecheckIdle, !self.stopped, !self.downloadPaused, self.work == nil,
                    self.backgroundTask == nil, self.backgroundPhase == .waitingForIdle,
                    self.canProvisionNow() {
@@ -706,8 +750,9 @@ final class BaseSetup: ObservableObject {
     ) async throws {
         let manifest = inputs.manifest
         let staging = store.paths.baseStagingDir(UUID())
-        defer { try? FileManager.default.removeItem(at: staging) }
+        defer { removeStaging(staging) }
         let bin = try await inputs.guestBin.prepareGuestBin()
+        try requireProvisioningMediaFree(store.paths)
         let result = try await inputs.provisioner.provision(components, stagingDir: staging, guestBinDir: bin,
                                                             progress: onProgress)
         guard result.succeeded else { throw ProvisioningError.invalidImage }
@@ -749,13 +794,14 @@ final class BaseSetup: ObservableObject {
     ) async throws -> PreparedClaudeComponent? {
         let manifest = inputs.manifest
         let staging = store.paths.baseStagingDir(UUID())
-        defer { try? FileManager.default.removeItem(at: staging) }
+        defer { removeStaging(staging) }
         return try await withThrowingTaskGroup(of: Prepared.self) { group in
             if systemNeeded {
                 group.addTask {
                     let components = try await inputs.downloader.prepareSystemComponents(manifest, progress: systemProgress)
                     await onProvisionStart()
                     let bin = try await inputs.guestBin.prepareGuestBin()
+                    try requireProvisioningMediaFree(store.paths)
                     let result = try await inputs.provisioner.provision(components, stagingDir: staging, guestBinDir: bin,
                                                                 progress: installProgress)
                     guard result.succeeded else { throw ProvisioningError.invalidImage }
@@ -886,9 +932,22 @@ final class BaseSetup: ObservableObject {
     nonisolated static func cleanStaging(in paths: CCHPaths) {
         guard let files = try? FileManager.default.contentsOfDirectory(at: paths.runDir, includingPropertiesForKeys: nil) else { return }
         for file in files where paths.isBaseStagingDirectory(file) {
-            try? FileManager.default.removeItem(at: file)
+            removeStaging(file)
         }
     }
+
+    /// Checked immediately before any provisioning VM boots: never start one beside an unstopped VM.
+    nonisolated static func requireProvisioningMediaFree(_ paths: CCHPaths) throws {
+        if MediaOccupancy.shared.occupies(paths.runDir) { throw ProvisioningError.stopUnconfirmed }
+    }
+
+    /// Staging media stays in place while an unstopped VM may still write it.
+    private nonisolated static func removeStaging(_ staging: URL) {
+        guard !MediaOccupancy.shared.occupies(staging) else { return }
+        try? FileManager.default.removeItem(at: staging)
+    }
+
+    nonisolated static let unstoppedMessage = "上次准备系统组件的虚拟机未能停止，请重启 cchouse 后重试。"
 
     private static func failure(_ error: Error) -> State {
         let message: String
@@ -899,6 +958,8 @@ final class BaseSetup: ObservableObject {
             detail = sources.map { "\($0.host)（\($0.statusOrReason)）" }.joined(separator: "\n")
         case let error as ComponentDownloader.Failure:
             message = error.localizedDescription
+        case ProvisioningError.stopUnconfirmed:
+            message = unstoppedMessage
         case let error as ProvisioningError:
             message = "安装未完成，请重试。"
             detail = error.localizedDescription

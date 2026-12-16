@@ -251,6 +251,7 @@ final class VMResourcePlanTests: XCTestCase {
         rt.yieldBeforeStartVM = {
             await withCheckedContinuation { cont in releaseYield = cont }
             yielding = false
+            return true
         }
         rt.hostMemoryPressure = { .normal }
 

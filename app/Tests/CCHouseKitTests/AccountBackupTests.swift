@@ -189,7 +189,15 @@ final class AccountBackupTests: XCTestCase {
             return permit
         }
 
+        /// Set when the coordinator handed back a permit the runtime keeps for an unconfirmed stop.
+        var finishDeferred = false
+
         func finishOperation(_ permit: AccountTxn.Permit) {
+            // Mirrors AccountRuntime: an unconfirmed stop keeps the permit until VZ settles it.
+            if currentPermit == permit, stopLeavesVMRunning, vmState != .stopped {
+                finishDeferred = true
+                return
+            }
             if currentPermit == permit {
                 exportSteps.append("finish")
                 currentPermit = nil
@@ -593,6 +601,7 @@ final class AccountBackupTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("未能确认环境已关机"), "\(error)")
         }
         XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "resume", "stop"])
+        XCTAssertTrue(host.finishDeferred, "export hands the permit back for the runtime to settle")
         XCTAssertEqual(host.currentPermit?.kind, .exportBackup)
         XCTAssertNil(host.beginOperation(.reset))
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
