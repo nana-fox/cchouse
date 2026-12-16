@@ -1439,7 +1439,7 @@ final class BackupLinkClient: @unchecked Sendable {
 
     private func performDataRequest(_ request: URLRequest, context: RequestContext) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
-        let box = DataTaskBox()
+        let box = SessionTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 let dataTask = session.dataTask(with: request) { [weak self] data, response, error in
@@ -1793,7 +1793,7 @@ final class BackupLinkClient: @unchecked Sendable {
         req.setValue("\(data.count)", forHTTPHeaderField: "Content-Length")
         req.setValue("bytes \(start)-\(end)/\(totalSize)", forHTTPHeaderField: "Content-Range")
 
-        let box = UploadTaskBox()
+        let box = SessionTaskBox()
         let result: Result<(Data, HTTPURLResponse), Error> = await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 let task = session.uploadTask(with: req, from: data) { [weak self] body, response, error in
@@ -1902,7 +1902,7 @@ final class BackupLinkClient: @unchecked Sendable {
         expectedSize: UInt64
     ) async throws -> BreakpointQueryOutcome {
         let req = makeRequest(url: uploadURL, method: "GET")
-        let box = DataTaskBox()
+        let box = SessionTaskBox()
         let result: Result<(Data, HTTPURLResponse), Error> = await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 let dataTask = session.dataTask(with: req) { [weak self] data, response, error in
@@ -1992,7 +1992,7 @@ final class BackupLinkClient: @unchecked Sendable {
             offset += UInt64(n)
         }
         try Task.checkCancellation()
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return PluginTreeDigest.hex(hasher.finalize())
     }
 
     private static func parseRetryAfter(http: HTTPURLResponse, envelope: WireErrorEnvelope?) -> Int? {
@@ -2117,14 +2117,14 @@ final class BackupLinkClient: @unchecked Sendable {
     }
 }
 
-private final class DataTaskBox: @unchecked Sendable {
+private final class SessionTaskBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var task: URLSessionDataTask?
+    private var task: URLSessionTask?
     private var cancelled = false
 
     var taskID: Int? { lock.withLock { task?.taskIdentifier } }
 
-    func set(_ task: URLSessionDataTask) {
+    func set(_ task: URLSessionTask) {
         let shouldCancel = lock.withLock { () -> Bool in
             self.task = task
             return cancelled
@@ -2133,31 +2133,7 @@ private final class DataTaskBox: @unchecked Sendable {
     }
 
     func cancel() {
-        let current = lock.withLock { () -> URLSessionDataTask? in
-            cancelled = true
-            return task
-        }
-        current?.cancel()
-    }
-}
-
-private final class UploadTaskBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: URLSessionUploadTask?
-    private var cancelled = false
-
-    var taskID: Int? { lock.withLock { task?.taskIdentifier } }
-
-    func set(_ task: URLSessionUploadTask) {
-        let shouldCancel = lock.withLock { () -> Bool in
-            self.task = task
-            return cancelled
-        }
-        if shouldCancel { task.cancel() }
-    }
-
-    func cancel() {
-        let current = lock.withLock { () -> URLSessionUploadTask? in
+        let current = lock.withLock { () -> URLSessionTask? in
             cancelled = true
             return task
         }
