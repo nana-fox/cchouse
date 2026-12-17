@@ -209,6 +209,7 @@ extension AccountRuntime {
     func markNodeReplaced() {
         nodeReplacementGeneration &+= 1
         dismissedDegradedBannerGeneration = nil
+        clearSocksAuthRejectionStreak()
         xray.resetDegradedWindow()
         clearNetworkDegraded()
     }
@@ -264,6 +265,7 @@ extension AccountRuntime {
         guard hasLiveFixedNetwork else { return }
         clearPendingAcceptedIP()
         clearInitialConnect()
+        clearSocksAuthRejectionStreak()
         let alreadyRevoked = pendingHostPath != nil
         pendingHostPath = signature
         if alreadyRevoked {
@@ -332,6 +334,7 @@ extension AccountRuntime {
         pendingConnectProbe = nil
         clearPendingAcceptedIP()
         clearPendingExitConfirmation()
+        clearSocksAuthRejectionStreak()
         netGate.close()
         bindingRetry = nil
         upstream = nil
@@ -389,6 +392,7 @@ extension AccountRuntime {
             clearInitialConnect(matchingGeneration: generation)
             clearPendingAcceptedIP()
             clearPendingExitConfirmation()
+            clearSocksAuthRejectionStreak()
             if let pendingProbe {
                 recordProbe(pendingProbe.result, checkedAt: pendingProbe.sampledAt)
             }
@@ -411,6 +415,7 @@ extension AccountRuntime {
             guard vmState == .running || vmState == .starting else { return }
             pendingConnectProbe = nil
             clearInitialConnect()
+            clearSocksAuthRejectionStreak()
             if hostOutageReason == .sleep { hostOutageReason = .network }
             networkLog.record(.gatewayPaused)
             plugins.networkChanged(generation: nil)
@@ -423,6 +428,7 @@ extension AccountRuntime {
             clearInitialConnect()
             clearPendingAcceptedIP()
             clearPendingExitConfirmation()
+            clearSocksAuthRejectionStreak()
             if hostOutageReason == .sleep { hostOutageReason = .network }
             networkLog.record(.gatewayPaused)
             plugins.networkChanged(generation: nil)
@@ -437,6 +443,7 @@ extension AccountRuntime {
             clearInitialConnect()
             clearPendingAcceptedIP()
             clearPendingExitConfirmation()
+            clearSocksAuthRejectionStreak()
             if hostOutageReason == .sleep { hostOutageReason = .network }
             networkLog.record(.gatewayPaused)
             plugins.networkChanged(generation: nil)
@@ -452,8 +459,11 @@ extension AccountRuntime {
     static let gatewayFlushFailure = "网络连接未能及时重置，已暂停联网。请关机后重新启动环境。"
     static let gatewayDnsHijackFailure = "网址解析被改写（fake-ip），已暂停联网。若连接的是本机 Clash / Surge 等软件端口，请关闭其 fake-ip，或更换远程网络后点「重试」。"
     static let gatewayProxyAuthFailure = "代理用户名或密码被拒绝，已暂停联网。请核对节点凭据后点「重试」。"
+    static let socksAuthRejectedRetryingFailure = "代理拒绝了用户名或密码，正在自动重试。"
+    static let socksAuthRejectedHoldFailure = "代理连续两次拒绝用户名或密码，已暂停联网。请核对节点凭据或稍后点「重试」。"
     static let initialConnectTimeoutFailure = "连接耗时过长，仍在自动重试。"
     nonisolated static let defaultInitialConnectTimeout: Duration = .seconds(60)
+    nonisolated static let defaultXrayDiagnosticsDrainDelay: TimeInterval = 0.15
 
     private var effectiveInitialConnectTimeout: Duration {
         #if DEBUG
@@ -522,6 +532,7 @@ extension AccountRuntime {
             return
         }
         clearInitialConnect(matchingGeneration: generation)
+        clearSocksAuthRejectionStreak()
         if hostOutageReason == .sleep { hostOutageReason = .network }
         networkError = Self.initialConnectTimeoutFailure
         scheduleReconnect(reason: Self.initialConnectTimeoutFailure, revokeGate: false)
@@ -533,6 +544,10 @@ extension AccountRuntime {
 
     func clearPendingExitConfirmation() {
         pendingExitConfirmation = nil
+    }
+
+    func clearSocksAuthRejectionStreak() {
+        lastSocksAuthRejection = nil
     }
 
     private func isExitIPAccepted(_ ip: String, hostEpoch: UInt64) -> Bool {
@@ -587,6 +602,7 @@ extension AccountRuntime {
     func requireExitConfirmation(expected: String, observed: String) {
         clearInitialConnect()
         clearPendingAcceptedIP()
+        clearSocksAuthRejectionStreak()
         pendingExitConfirmation = readyVM.map {
             PendingExitConfirmation(vmID: $0, nodeBindingGeneration: nodeReplacementGeneration, observedIP: observed)
         }
@@ -608,6 +624,7 @@ extension AccountRuntime {
         clearInitialConnect()
         clearPendingAcceptedIP()
         clearPendingExitConfirmation()
+        clearSocksAuthRejectionStreak()
         hostOutageReason = nil
         holdForUser = true
         networkError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
@@ -652,6 +669,81 @@ extension AccountRuntime {
         if let override = probeSigkillGraceForTesting { return override }
         #endif
         return 1.0
+    }
+
+    private var resolvedXrayDiagnosticsDrainDelay: TimeInterval {
+        #if DEBUG
+        if let override = xrayDiagnosticsDrainDelayForTesting { return max(0, override) }
+        #endif
+        return Self.defaultXrayDiagnosticsDrainDelay
+    }
+
+    private nonisolated static func waitForXrayDiagnosticsDrain(
+        delay: TimeInterval,
+        token: ProxyProbe.Cancellation,
+        gate: NetGate,
+        generation: Int,
+        session: XraySupervisor.LaunchSession
+    ) -> Bool {
+        guard !token.isCancelled, gate.current == generation, session.isCurrent() else { return false }
+        let delayMs = max(0, Int((delay * 1000).rounded(.up)))
+        guard delayMs > 0 else { return true }
+        let deadline = ContinuousClock.now + .milliseconds(delayMs)
+        while ContinuousClock.now < deadline {
+            if token.isCancelled || gate.current != generation || !session.isCurrent() {
+                return false
+            }
+            usleep(10_000)
+        }
+        return !token.isCancelled && gate.current == generation && session.isCurrent()
+    }
+
+    private func handleConfirmedSocksAccountRejection(
+        vmID: UUID?,
+        nodeBindingGeneration: UInt64,
+        hostPathEpoch: UInt64,
+        childSessionID: UUID
+    ) {
+        guard hasLiveFixedNetwork,
+              let currentVM = readyVM,
+              vmID == currentVM,
+              nodeReplacementGeneration == nodeBindingGeneration,
+              pendingHostPath == nil else {
+            clearSocksAuthRejectionStreak()
+            return
+        }
+        clearPendingAcceptedIP()
+        clearPendingExitConfirmation()
+        guard hostRevocation.currentHostEpoch == hostPathEpoch else {
+            clearSocksAuthRejectionStreak()
+            networkError = Self.socksAuthRejectedRetryingFailure
+            scheduleReconnect(reason: Self.socksAuthRejectedRetryingFailure)
+            return
+        }
+        if let previous = lastSocksAuthRejection,
+           previous.vmID == currentVM,
+           previous.nodeReplacementGeneration == nodeBindingGeneration,
+           previous.hostPathEpoch == hostPathEpoch {
+            if previous.childSessionID == childSessionID {
+                networkError = Self.socksAuthRejectedRetryingFailure
+                scheduleReconnect(reason: Self.socksAuthRejectedRetryingFailure)
+                return
+            }
+            clearSocksAuthRejectionStreak()
+            networkError = Self.socksAuthRejectedHoldFailure
+            holdForUser = true
+            reconnecting = false
+            pauseNetwork()
+            return
+        }
+        lastSocksAuthRejection = ConsecutiveSocksAuthRejection(
+            vmID: currentVM,
+            nodeReplacementGeneration: nodeBindingGeneration,
+            hostPathEpoch: hostPathEpoch,
+            childSessionID: childSessionID
+        )
+        networkError = Self.socksAuthRejectedRetryingFailure
+        scheduleReconnect(reason: Self.socksAuthRejectedRetryingFailure)
     }
 
     /// Immediately revokes all guest flows without blocking the main actor on gateway FFI.
@@ -717,17 +809,24 @@ extension AccountRuntime {
         let tracker = probeTracker
         let x = xray
         let vmID = readyVM
+        let bindingGen = nodeReplacementGeneration
+        let isSingleHopSOCKS5 = secret.isSingleHopSOCKS5
         let helper = resolvedProbeHelper
         let sigkillGrace = resolvedProbeSigkillGrace
+        let drainDelay = resolvedXrayDiagnosticsDrainDelay
         #if DEBUG
         let startUpstream = startUpstreamForTesting
+        let startUpstreamSession = startUpstreamSessionForTesting
         let onSetProxy = onGatewaySetProxyForTesting
         #endif
         if initialIntent, let vmID {
             beginInitialConnectWatchdog(vmID: vmID, generation: gen)
         }
         reconnecting = true
-        if userInitiated { holdForUser = false }
+        if userInitiated {
+            holdForUser = false
+            clearSocksAuthRejectionStreak()
+        }
         let expectedIP = config.lastProbe?.ip
         let onUnexpectedExit: @Sendable (Int32) -> Void = { [weak self] code in
             guard let revoked = gate.advance(ifCurrent: gen) else { return }
@@ -742,6 +841,7 @@ extension AccountRuntime {
                         return
                     }
                     guard self.netGeneration == revoked else { return }
+                    self.clearSocksAuthRejectionStreak()
                     if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
                     self.networkLog.record(.xrayExited)
                     self.netConnected = false
@@ -749,7 +849,7 @@ extension AccountRuntime {
                 }
             }
         }
-        let finishConnect: @Sendable (Result<(UpstreamEndpoint, ProxyProbe.Result), Error>) -> Void = { [weak self] outcome in
+        let finishConnect: @Sendable (Result<(UpstreamEndpoint, ProxyProbe.Result), Error>, (kind: NodeCheckReport.RuntimeRefinementKind, sessionID: UUID)?) -> Void = { [weak self] outcome, refinedAuth in
             DispatchQueue.main.async {
                 guard let self, self.netGeneration == gen else { return }
                 switch outcome {
@@ -762,9 +862,20 @@ extension AccountRuntime {
                     self.clearInitialConnect(matchingGeneration: gen)
                     if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
                     self.networkLog.record(.connectProbeFailed)
+                    if let refinedAuth, refinedAuth.kind == .socksAccountRejected {
+                        self.handleConfirmedSocksAccountRejection(
+                            vmID: vmID,
+                            nodeBindingGeneration: bindingGen,
+                            hostPathEpoch: admittedEpoch,
+                            childSessionID: refinedAuth.sessionID
+                        )
+                        return
+                    }
+                    self.clearSocksAuthRejectionStreak()
                     self.networkError = "\(e)"
                     if let pe = e as? ProxyProbe.ProbeError, pe.needsUserAction {
-                        // Retrying the same node cannot fix this (e.g. fake-ip DNS); wait for the user.
+                        // Retrying the same node cannot fix this (e.g. fake-ip DNS, native proxyAuth,
+                        // unsupported SOCKS auth method); wait for the user.
                         self.clearPendingAcceptedIP()
                         self.clearPendingExitConfirmation()
                         self.holdForUser = true
@@ -774,6 +885,7 @@ extension AccountRuntime {
                     }
                     self.scheduleReconnect(reason: "\(e)")
                 case .success(let (ep, probe)):
+                    self.clearSocksAuthRejectionStreak()
                     if let expectedIP, expectedIP != probe.ip, !self.isExitIPAccepted(probe.ip, hostEpoch: admittedEpoch) {
                         self.requireExitConfirmation(expected: expectedIP, observed: probe.ip)
                         return
@@ -811,6 +923,7 @@ extension AccountRuntime {
                                 guard self.netGeneration == gen else { return }
                                 self.pendingConnectProbe = nil
                                 self.clearInitialConnect(matchingGeneration: gen)
+                                self.clearSocksAuthRejectionStreak()
                                 if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
                                 self.networkLog.record(.connectSetProxyFailed)
                                 let formatted = UserErrorFormatter.message(error)
@@ -825,18 +938,28 @@ extension AccountRuntime {
         netQueue.async {
             guard gate.current == gen else { return }
             let ep: UpstreamEndpoint
+            let launchSession: XraySupervisor.LaunchSession?
             do {
                 #if DEBUG
-                if let startUpstream {
+                if let startUpstreamSession {
+                    let started = try startUpstreamSession(secret, onUnexpectedExit)
+                    ep = started.endpoint
+                    launchSession = started
+                } else if let startUpstream {
                     ep = try startUpstream(secret, onUnexpectedExit)
+                    launchSession = nil
                 } else {
-                    ep = try x.start(secret: secret, onUnexpectedExit: onUnexpectedExit)
+                    let started = try x.startSession(secret: secret, onUnexpectedExit: onUnexpectedExit)
+                    ep = started.endpoint
+                    launchSession = started
                 }
                 #else
-                ep = try x.start(secret: secret, onUnexpectedExit: onUnexpectedExit)
+                let started = try x.startSession(secret: secret, onUnexpectedExit: onUnexpectedExit)
+                ep = started.endpoint
+                launchSession = started
                 #endif
             } catch {
-                finishConnect(.failure(error))
+                finishConnect(.failure(error), nil)
                 return
             }
             guard gate.current == gen else {
@@ -853,13 +976,43 @@ extension AccountRuntime {
             }
             probes.async {
                 defer { tracker.unregister(probeID) }
-                let outcome = Result { () throws -> (UpstreamEndpoint, ProxyProbe.Result) in
+                do {
                     // Probe the exit (HTTPS via nethelper) and the gateway's DNS path through the same
                     // upstream before any guest traffic flows.
-                    return (ep, try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper, cancellation: token))
+                    let probe = try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper, cancellation: token)
+                    if token.isCancelled || gate.current != gen { return }
+                    finishConnect(.success((ep, probe)), nil)
+                } catch {
+                    if token.isCancelled || gate.current != gen { return }
+                    var finalError: Error = error
+                    var refinedAuth: (kind: NodeCheckReport.RuntimeRefinementKind, sessionID: UUID)? = nil
+                    if isSingleHopSOCKS5,
+                       let launchSession,
+                       NodeCheckReport.canRefineForRuntimeSocks(error) {
+                        guard Self.waitForXrayDiagnosticsDrain(
+                            delay: drainDelay,
+                            token: token,
+                            gate: gate,
+                            generation: gen,
+                            session: launchSession
+                        ) else {
+                            return
+                        }
+                        let snap = launchSession.diagnostics.snapshot
+                        guard !token.isCancelled, gate.current == gen, launchSession.isCurrent() else { return }
+                        let refined = NodeCheckReport.refineForRuntime(
+                            error,
+                            xrayFailures: snap.failures,
+                            strongEvidence: snap.strongEvidence
+                        )
+                        finalError = refined.error
+                        if refined.kind == .socksAccountRejected || refined.kind == .socksAuthMethodUnsupported {
+                            refinedAuth = (refined.kind, snap.sessionID)
+                        }
+                    }
+                    if token.isCancelled || gate.current != gen { return }
+                    finishConnect(.failure(finalError), refinedAuth)
                 }
-                if token.isCancelled || gate.current != gen { return }
-                finishConnect(outcome)
             }
         }
     }
@@ -913,6 +1066,7 @@ extension AccountRuntime {
                 )
             }
             clearPendingExitConfirmation()
+            clearSocksAuthRejectionStreak()
             networkLog.record(.manualRetry)
             pendingHostPath = nil
             hostOutageReason = nil
@@ -1044,6 +1198,7 @@ extension AccountRuntime {
                 case .holdForUser(let reason):
                     self.clearPendingAcceptedIP()
                     self.clearPendingExitConfirmation()
+                    self.clearSocksAuthRejectionStreak()
                     self.networkLog.record(.recheckNeedsAction)
                     self.networkError = "检测失败：\(reason)"
                     self.holdForUser = true
@@ -1051,6 +1206,7 @@ extension AccountRuntime {
                     self.pauseNetwork()
                     completion?(self.networkError)
                 case .reconnect(let reason):
+                    self.clearSocksAuthRejectionStreak()
                     switch trigger {
                     case .manual: self.networkLog.record(.manualRecheckFailed)
                     case .periodic: self.networkLog.record(.periodicRecheckFailed)

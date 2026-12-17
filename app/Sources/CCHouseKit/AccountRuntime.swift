@@ -54,6 +54,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let exactIP: String
     }
 
+    struct ConsecutiveSocksAuthRejection: Equatable {
+        let vmID: UUID
+        let nodeReplacementGeneration: UInt64
+        let hostPathEpoch: UInt64
+        let childSessionID: UUID
+    }
+
     struct GatewayHealthPollToken: Equatable, Sendable {
         let token: UUID
         let gatewayID: ObjectIdentifier
@@ -276,6 +283,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var pendingExitConfirmation: PendingExitConfirmation?
     /// Exact exit IP approved by the user for the current VM, binding generation, and host path epoch.
     var pendingAcceptedIP: PendingAcceptedIP?
+    /// Most recent confirmed single-hop SOCKS5 account rejection for consecutive 2-strike hold (#529).
+    var lastSocksAuthRejection: ConsecutiveSocksAuthRejection?
     /// Which gateway callbacks belong to the current upstream (see GatewayArming).
     var arming = GatewayArming()
     var armedGeneration: Int?
@@ -385,6 +394,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var probeHelperOverrideForTesting: URL?
     var probeSigkillGraceForTesting: TimeInterval?
     var startUpstreamForTesting: (@Sendable (ProxySecret, @escaping @Sendable (Int32) -> Void) throws -> UpstreamEndpoint)?
+    var startUpstreamSessionForTesting: (@Sendable (ProxySecret, @escaping @Sendable (Int32) -> Void) throws -> XraySupervisor.LaunchSession)?
+    var xrayDiagnosticsDrainDelayForTesting: TimeInterval?
     var onGatewaySetProxyForTesting: (@Sendable (UpstreamEndpoint) -> Void)?
     var reconnectBackoffDelayForTesting: TimeInterval?
     var initialConnectTimeoutForTesting: Duration?

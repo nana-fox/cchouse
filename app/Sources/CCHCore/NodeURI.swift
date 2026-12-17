@@ -497,4 +497,10 @@ public struct ProxySecret: Codable, Equatable, Sendable {
     public init(exit: String, front: String? = nil) { self.exit = exit; self.front = front }
 
     public var isTwoHop: Bool { !(front ?? "").isEmpty }
+
+    /// True only for a single-hop SOCKS5 node (including `socks://`, `socks5://`, `socks5h://` aliases).
+    public var isSingleHopSOCKS5: Bool {
+        guard !isTwoHop, case .success(let spec) = NodeURI.parseStored(exit) else { return false }
+        return spec.proto == .socks5
+    }
 }

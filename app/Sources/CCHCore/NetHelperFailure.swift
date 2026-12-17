@@ -46,6 +46,7 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
         "exit_lookup_failed": .exitLookup, "ip_lookup_failed": .exitLookup, "lookup_failed": .exitLookup,
         "exit_probe_failed": .exitLookup, "probe_failed": .exitLookup,
         "invalid_request": .config, "invalid_config": .config, "config_invalid": .config,
+        "proxy_auth_method_unsupported": .config,
         "entropy_failed": .unknown, "helper_io_failed": .unknown,
     ]
 

@@ -197,6 +197,7 @@ extension AccountRuntime {
         pendingConnectProbe = nil
         clearPendingAcceptedIP()
         clearPendingExitConfirmation()
+        clearSocksAuthRejectionStreak()
         netGate.open()
         guiReady = false
         claude = nil
@@ -824,6 +825,7 @@ extension AccountRuntime {
         pendingConnectProbe = nil
         clearPendingAcceptedIP()
         clearPendingExitConfirmation()
+        clearSocksAuthRejectionStreak()
         holdForUser = false
         networkError = nil
         if let error { lastError = error }

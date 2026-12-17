@@ -113,8 +113,16 @@ final class XraySupervisor: @unchecked Sendable {
     static func track(_ pid: pid_t) { _ = childLock.withLock { children.insert(pid) } }
     private static func untrack(_ pid: pid_t) { _ = childLock.withLock { children.remove(pid) } }
 
+    /// Per-child handle returned by `startSession`, pinning async probe callbacks to the exact
+    /// launched Xray child's `XrayDiagnosticLog` rather than reading mutable `supervisor.diagnostics`.
+    struct LaunchSession: Sendable {
+        let endpoint: UpstreamEndpoint
+        let diagnostics: XrayDiagnosticLog
+        let isCurrent: @Sendable () -> Bool
+    }
+
     private let lock = NSLock()
-    private var child: (process: Process, onUnexpectedExit: ((Int32) -> Void)?)?
+    private var child: (process: Process, sessionID: UUID, onUnexpectedExit: ((Int32) -> Void)?)?
     private var _endpoint: UpstreamEndpoint?
     var endpoint: UpstreamEndpoint? { lock.withLock { _endpoint } }
     private let logURL: URL
@@ -125,6 +133,11 @@ final class XraySupervisor: @unchecked Sendable {
         get { lock.withLock { _onDiagnosticsUpdated } }
         set { lock.withLock { _onDiagnosticsUpdated = newValue } }
     }
+    /// True only while the exact child identified by `sessionID` is still the active supervised child.
+    func isCurrentSession(_ sessionID: UUID) -> Bool {
+        lock.withLock { child?.sessionID == sessionID && _diagnostics?.sessionID == sessionID }
+    }
+
     /// Failure categories the current / last child reported (labels only).
     var diagnostics: [String] { lock.withLock { _diagnostics }?.failures ?? [] }
     /// Categorized recent failure counts within the current child's 60s in-memory sliding window.
@@ -236,6 +249,10 @@ final class XraySupervisor: @unchecked Sendable {
     var isRunning: Bool { lock.withLock { child?.process }?.isRunning ?? false }
 
     func start(secret: ProxySecret, onUnexpectedExit: ((Int32) -> Void)? = nil) throws -> UpstreamEndpoint {
+        try startSession(secret: secret, onUnexpectedExit: onUnexpectedExit).endpoint
+    }
+
+    func startSession(secret: ProxySecret, onUnexpectedExit: ((Int32) -> Void)? = nil) throws -> LaunchSession {
         stop()
         guard let xray = Helpers.xray else { throw Failure.missingBinary }
         guard let port = Helpers.freeLoopbackPort() else { throw Failure.noPort }
@@ -247,7 +264,7 @@ final class XraySupervisor: @unchecked Sendable {
         p.executableURL = xray
         p.arguments = ["run", "-format", "json", "-config", "stdin:"]
         p.environment = ["PATH": "/usr/bin:/bin", "XRAY_LOCATION_ASSET": xray.deletingLastPathComponent().path]
-        try launch(p, config: config, onUnexpectedExit: onUnexpectedExit)
+        let diag = try launch(p, config: config, onUnexpectedExit: onUnexpectedExit)
 
         // Wait for the loopback listener.
         let deadline = Date().addingTimeInterval(5)
@@ -256,7 +273,10 @@ final class XraySupervisor: @unchecked Sendable {
             if Self.canConnect(port: port) {
                 let ep = UpstreamEndpoint(ipv4: "127.0.0.1", port: port, user: inbound.user, pass: inbound.pass)
                 lock.withLock { if child?.process === p { _endpoint = ep } }
-                return ep
+                let sessionID = diag.sessionID
+                return LaunchSession(endpoint: ep, diagnostics: diag) { [weak self] in
+                    self?.isCurrentSession(sessionID) ?? false
+                }
             }
             usleep(50_000)
         }
@@ -266,7 +286,8 @@ final class XraySupervisor: @unchecked Sendable {
 
     /// Runs `p` as the supervised child: output is drained into the diagnostics log, `config` goes in on
     /// stdin, and an exit that `stop()` did not cause reports `onUnexpectedExit`. Tests launch stand-ins.
-    func launch(_ p: Process, config: Data, onUnexpectedExit: ((Int32) -> Void)? = nil) throws {
+    @discardableResult
+    func launch(_ p: Process, config: Data, onUnexpectedExit: ((Int32) -> Void)? = nil) throws -> XrayDiagnosticLog {
         let stdin = Pipe()
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         p.standardInput = stdin
@@ -320,7 +341,7 @@ final class XraySupervisor: @unchecked Sendable {
             finishing.leave()
         }
         // Register the process and its generation's callback together, before run() can report an exit.
-        lock.withLock { child = (p, onUnexpectedExit); _endpoint = nil }
+        lock.withLock { child = (p, diag.sessionID, onUnexpectedExit); _endpoint = nil }
         launchHook?(.beforeRun)
         finishing.enter()
         do {
@@ -363,6 +384,7 @@ final class XraySupervisor: @unchecked Sendable {
         launchHook?(.afterRun)
         // A stop() that took `p` before run() had nothing to terminate: halt the late start here.
         if lock.withLock({ child?.process !== p }) { halt(p) }
+        return diag
     }
 
     enum LaunchPoint { case beforeLogReplace, beforeRun, afterRun }

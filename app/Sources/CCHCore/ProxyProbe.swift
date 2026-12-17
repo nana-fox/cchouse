@@ -288,6 +288,24 @@ public enum NodeCheckReport {
         }
     }
 
+    /// Outcome of runtime failure refinement using a single Xray child's strong outbound evidence.
+    public enum RuntimeRefinementKind: Equatable, Sendable {
+        case unchanged
+        case tlsHandshake
+        case socksAccountRejected
+        case socksAuthMethodUnsupported
+    }
+
+    public struct RuntimeRefinement: Sendable {
+        public let error: Error
+        public let kind: RuntimeRefinementKind
+
+        public init(error: Error, kind: RuntimeRefinementKind) {
+            self.error = error
+            self.kind = kind
+        }
+    }
+
     /// Xray's SOCKS inbound answers CONNECT before dialing, so a REALITY/TLS failure to the node reaches
     /// nethelper only as a closed stream (`upstream_connect_failed`). When the same attempt's Xray
     /// categories prove a handshake failure, report that instead.
@@ -297,6 +315,52 @@ public enum NodeCheckReport {
         f.kind = .tlsHandshake
         f.code = "tls_handshake_failed"
         return ProxyProbe.ProbeError.nethelper(f)
+    }
+
+    /// Whether a runtime probe error is an eligible ordinary failure (`.upstreamConnect` or `.dnsProbe`)
+    /// that may be refined with strong outbound SOCKS5 diagnostics from the same Xray child.
+    public static func canRefineForRuntimeSocks(_ error: Error) -> Bool {
+        guard case .nethelper(let failure)? = error as? ProxyProbe.ProbeError else { return false }
+        return failure.kind == .upstreamConnect || failure.kind == .dnsProbe
+    }
+
+    /// Explicit runtime refinement using strong outbound SOCKS5 evidence from the current Xray child.
+    /// Does not alter wizard `refine(_:xrayFailures:)` defaults. Native terminal failures (`dnsHijack`,
+    /// native `proxyAuth`, `config`, `.helperMissing`, etc.) and TLS/REALITY mixed evidence always take
+    /// priority and never trigger SOCKS auth refinement. When refining, the old helper message is replaced
+    /// so stale connect/DNS text never contaminates the resulting error or diagnostics code.
+    public static func refineForRuntime(
+        _ error: Error,
+        xrayFailures: [String],
+        strongEvidence: Set<XrayDiagnostics.StrongEvidence>
+    ) -> RuntimeRefinement {
+        guard case .nethelper(var f)? = error as? ProxyProbe.ProbeError,
+              f.kind == .upstreamConnect || f.kind == .dnsProbe else {
+            return RuntimeRefinement(error: error, kind: .unchanged)
+        }
+        let hasTLSEvidence = xrayFailures.contains(where: { $0.contains("REALITY") || $0.contains("TLS") })
+        if hasTLSEvidence {
+            guard f.kind == .upstreamConnect else {
+                return RuntimeRefinement(error: error, kind: .unchanged)
+            }
+            f.kind = .tlsHandshake
+            f.code = "tls_handshake_failed"
+            f.message = "上游连接在 TLS/REALITY 握手阶段被关闭"
+            return RuntimeRefinement(error: ProxyProbe.ProbeError.nethelper(f), kind: .tlsHandshake)
+        }
+        if strongEvidence.contains(.socksAccountRejected) {
+            f.kind = .proxyAuth
+            f.code = "proxy_auth_failed"
+            f.message = "代理拒绝了用户名或密码"
+            return RuntimeRefinement(error: ProxyProbe.ProbeError.nethelper(f), kind: .socksAccountRejected)
+        }
+        if strongEvidence.contains(.socksAuthMethodUnsupported) {
+            f.kind = .config
+            f.code = "proxy_auth_method_unsupported"
+            f.message = "代理不支持当前认证方式"
+            return RuntimeRefinement(error: ProxyProbe.ProbeError.nethelper(f), kind: .socksAuthMethodUnsupported)
+        }
+        return RuntimeRefinement(error: error, kind: .unchanged)
     }
 
     /// Short red label for the failed row.
