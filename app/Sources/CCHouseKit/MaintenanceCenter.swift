@@ -114,7 +114,18 @@ final class MaintenanceCenter: ObservableObject {
 
     // MARK: 导出诊断包
 
-    func exportDiagnostics(accounts: [DiagnosticsExporter.AccountState], secretStore: SecretStoreKind, window: NSWindow?) {
+    #if DEBUG
+    /// Test hook to drive save-panel confirmation without presenting a real modal dialog.
+    var presentDiagnosticsSavePanelForTesting: ((NSSavePanel, NSWindow?, @escaping @MainActor (NSApplication.ModalResponse, URL?) -> Void) -> Void)?
+    /// Test hook invoked on main actor once the background diagnostics export completes.
+    var onDiagnosticsExportFinishedForTesting: ((Result<URL, Error>) -> Void)?
+    #endif
+
+    func exportDiagnostics(
+        collectAccounts: @escaping @MainActor () -> [DiagnosticsExporter.AccountState],
+        secretStore: SecretStoreKind,
+        window: NSWindow?
+    ) {
         guard !exporting else { return }
         let panel = NSSavePanel()
         panel.title = "导出诊断包"
@@ -123,9 +134,10 @@ final class MaintenanceCenter: ObservableObject {
         panel.allowedContentTypes = [.zip]
         let stamp = DiagnosticsExporter.stamp(Date())
         panel.nameFieldStringValue = "cchouse-diagnostics-\(stamp).zip"
-        let run: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-            guard let self, resp == .OK, let dest = panel.url else { return }
+        let run: @MainActor (NSApplication.ModalResponse, URL?) -> Void = { [weak self] resp, dest in
+            guard let self, resp == .OK, let dest, !self.exporting else { return }
             self.exporting = true
+            let accounts = collectAccounts()
             let exporter = DiagnosticsExporter(paths: self.paths, accounts: accounts, secretStore: secretStore,
                                                appVersion: Self.appVersion, appBuild: Self.appBuild,
                                                screens: NSScreen.screens.map { ($0.backingScaleFactor, $0.frame.size) })
@@ -133,6 +145,9 @@ final class MaintenanceCenter: ObservableObject {
                 let r = Result { try exporter.export(to: dest) }
                 DispatchQueue.main.async {
                     self.exporting = false
+                    #if DEBUG
+                    self.onDiagnosticsExportFinishedForTesting?(r.map { dest })
+                    #endif
                     switch r {
                     case .success: AppModel.shared?.showToast("诊断包已导出")
                     case .failure(let e): AppModel.shared?.dialog = .error(UserErrorFormatter.prefixed("导出诊断包失败", e))
@@ -140,7 +155,17 @@ final class MaintenanceCenter: ObservableObject {
                 }
             }
         }
-        PanelPresenter.present(panel, over: window, completion: run)
+        #if DEBUG
+        if let override = presentDiagnosticsSavePanelForTesting {
+            override(panel, window, run)
+            return
+        }
+        #endif
+        PanelPresenter.present(panel, over: window) { resp in
+            MainActor.assumeIsolated {
+                run(resp, panel.url)
+            }
+        }
     }
 }
 

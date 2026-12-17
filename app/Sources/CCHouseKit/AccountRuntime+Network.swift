@@ -82,14 +82,30 @@ extension AccountRuntime {
         pollGatewayHealthStatsOnce()
     }
 
-    func stopGatewayHealthPolling() {
-        gatewayHealthPollTimer?.invalidate()
-        gatewayHealthPollTimer = nil
-        gatewayHealthPollInFlight = nil
+    /// Resets gateway health polling state, evaluator state, and observability cache.
+    /// Records `gateway_weak_reset` once if gateway degradation was active.
+    private func resetGatewayHealthState(stopTimer: Bool = true) {
+        if stopTimer {
+            gatewayHealthPollTimer?.invalidate()
+            gatewayHealthPollTimer = nil
+            gatewayHealthPollInFlight = nil
+        }
+        let wasDegraded = gatewayNetworkDegraded
         gatewayWeakNetworkState = nil
         observedGatewayStatsGeneration = nil
-        if gatewayNetworkDegraded {
-            gatewayNetworkDegraded = false
+        gatewayHealthSnapshotCache = nil
+        gatewayHealthPollFailureCount = 0
+        gatewayHealthGenerationMismatchCount = 0
+        gatewayNetworkDegraded = false
+        if wasDegraded {
+            networkLog.record(.gatewayWeakReset)
+        }
+    }
+
+    func stopGatewayHealthPolling() {
+        let wasDegraded = gatewayNetworkDegraded
+        resetGatewayHealthState(stopTimer: true)
+        if wasDegraded {
             refreshNetworkDegraded()
         }
     }
@@ -150,25 +166,117 @@ extension AccountRuntime {
               armedGeneration == token.netGeneration,
               netGeneration == token.netGeneration,
               netGate.forwardingIsCurrent(token.netGeneration) else {
+            if !isGatewayHealthPollingEligible {
+                stopGatewayHealthPolling()
+            }
             return
         }
 
-        guard case .success(let stats) = result else { return }
+        guard case .success(let stats) = result else {
+            gatewayHealthPollFailureCount &+= 1
+            return
+        }
         if let expectedGen = observedGatewayStatsGeneration {
             // Lock this active online session to its first observed non-zero Rust generation:
             // discard any backwards or jumped cross-generation snapshot without mutating state.
-            guard stats.generation == expectedGen else { return }
+            guard stats.generation == expectedGen else {
+                gatewayHealthGenerationMismatchCount &+= 1
+                return
+            }
         } else if stats.generation != 0 {
             observedGatewayStatsGeneration = stats.generation
         }
 
+        let previousState = gatewayWeakNetworkState
         let evaluation = GatewayWeakNetworkEvaluator.evaluate(
             stats: stats,
-            previous: gatewayWeakNetworkState
+            previous: previousState
         )
+        let sameGeneration = previousState?.generation == stats.generation
+        let wasDegraded = sameGeneration ? (previousState?.isDegraded ?? false) : false
+        let previousCutoff = sameGeneration ? (previousState?.recoveredAfterSeq ?? 0) : 0
+        let nowDegraded = evaluation.state.isDegraded
+
+        if !sameGeneration, previousState?.isDegraded == true {
+            networkLog.record(.gatewayWeakReset)
+        }
+        if !wasDegraded && nowDegraded {
+            networkLog.record(.gatewayWeakOn)
+        } else if wasDegraded && !nowDegraded {
+            if evaluation.state.recoveredAfterSeq > previousCutoff {
+                networkLog.record(.gatewayWeakOffActive)
+            } else {
+                networkLog.record(.gatewayWeakOffWindow)
+            }
+        }
+
         gatewayWeakNetworkState = evaluation.state
-        gatewayNetworkDegraded = evaluation.state.isDegraded
+        gatewayNetworkDegraded = nowDegraded
+        gatewayHealthSnapshotCache = GatewayHealthSnapshotCache(
+            stats: stats,
+            evaluation: evaluation,
+            acceptedAt: currentMonotonicNow()
+        )
         refreshNetworkDegraded()
+    }
+
+    /// Pure-value sanitized diagnostics snapshot built from the cached accepted gateway poll
+    /// plus live dual-source degraded & dismissal flags (zero FFI, zero `@Published` writes).
+    /// Synchronously re-verifies live online polling eligibility (including off-main `netGate`
+    /// revocation) so an export taken in the revocation-to-main-actor cleanup window never
+    /// exposes a stale cached snapshot.
+    func gatewayWeakNetworkDiagnostics() -> GatewayWeakNetworkDiagnostics? {
+        guard mode == .fixedNode,
+              isGatewayHealthPollingEligible,
+              netGate.acceptsTraffic,
+              gateway?.hasFlushFailed != true,
+              !hostRevocation.isFlushFailed(for: readyVM) else {
+            return nil
+        }
+        let snapshot: GatewayWeakNetworkDiagnostics.Snapshot? = gatewayHealthSnapshotCache.map { cache in
+            let elapsed = cache.acceptedAt.duration(to: currentMonotonicNow())
+            return GatewayWeakNetworkDiagnostics.Snapshot(
+                generation: cache.generation,
+                totalRounds: cache.totalRounds,
+                lastAdmitMs: cache.lastAdmitMs,
+                recoveredAfterSeq: cache.recoveredAfterSeq,
+                activeSlowColdCount: cache.activeSlowColdCount,
+                nextWindowExpiryMs: cache.nextWindowExpiryMs,
+                snapshotAgeMs: Self.nonNegativeMilliseconds(elapsed),
+                windowSampleCount: cache.windowSampleCount,
+                earliestSeq: cache.earliestSeq,
+                truncated: cache.truncated,
+                samples: cache.samples
+            )
+        }
+        guard snapshot != nil
+            || gatewayHealthPollFailureCount > 0
+            || gatewayHealthGenerationMismatchCount > 0
+            || gatewayNetworkDegraded
+            || xrayNetworkDegraded
+            || networkDegraded else {
+            return nil
+        }
+        return GatewayWeakNetworkDiagnostics(
+            gatewayDegraded: gatewayNetworkDegraded,
+            xrayDegraded: xrayNetworkDegraded,
+            effectiveDegraded: networkDegraded,
+            bannerDismissed: isDegradedNetworkBannerDismissed,
+            pollFailureCount: gatewayHealthPollFailureCount,
+            generationMismatchCount: gatewayHealthGenerationMismatchCount,
+            snapshot: snapshot
+        )
+    }
+
+    private nonisolated static func nonNegativeMilliseconds(_ duration: Duration) -> UInt64 {
+        guard duration > .zero else { return 0 }
+        let (seconds, attoseconds) = duration.components
+        let sec = UInt64(max(0, seconds))
+        let msFromAtto = UInt64(max(0, attoseconds) / 1_000_000_000_000_000)
+        let (secMs, mulOverflow) = sec.multipliedReportingOverflow(by: 1_000)
+        if mulOverflow { return UInt64.max }
+        let (total, addOverflow) = secMs.addingReportingOverflow(msFromAtto)
+        return addOverflow ? UInt64.max : total
     }
 
     func refreshNetworkDegraded() {
@@ -176,7 +284,7 @@ extension AccountRuntime {
         degradedExpiryWorkItem = nil
         guard phase == .online, mode == .fixedNode, !NodeWizard.needsBinding(self) else {
             xrayNetworkDegraded = false
-            gatewayNetworkDegraded = false
+            resetGatewayHealthState(stopTimer: true)
             if networkDegraded { networkDegraded = false }
             return
         }
@@ -196,13 +304,8 @@ extension AccountRuntime {
     func clearNetworkDegraded() {
         degradedExpiryWorkItem?.cancel()
         degradedExpiryWorkItem = nil
-        gatewayHealthPollTimer?.invalidate()
-        gatewayHealthPollTimer = nil
-        gatewayHealthPollInFlight = nil
-        gatewayWeakNetworkState = nil
-        observedGatewayStatsGeneration = nil
+        resetGatewayHealthState(stopTimer: true)
         xrayNetworkDegraded = false
-        gatewayNetworkDegraded = false
         if networkDegraded { networkDegraded = false }
     }
 
@@ -398,9 +501,7 @@ extension AccountRuntime {
             }
             if !netConnected {
                 xray.resetDegradedWindow()
-                gatewayWeakNetworkState = nil
-                observedGatewayStatsGeneration = nil
-                gatewayNetworkDegraded = false
+                resetGatewayHealthState(stopTimer: true)
                 netConnected = true
                 networkLog.record(.connected)
             } else {

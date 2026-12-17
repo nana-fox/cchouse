@@ -198,3 +198,127 @@ struct GatewayWeakNetworkEvaluator {
         )
     }
 }
+
+extension Gateway.ConfirmSample.Trigger {
+    var diagnosticLabel: String {
+        switch self {
+        case .stall: return "stall"
+        case .fastFail: return "fast_fail"
+        }
+    }
+}
+
+extension Gateway.ConfirmSample.Winner {
+    var diagnosticLabel: String {
+        switch self {
+        case .warm: return "warm"
+        case .cold: return "cold"
+        case .business: return "business"
+        }
+    }
+}
+
+/// Non-published per-session value cache of the latest accepted gateway health-stats evaluation.
+/// Reuses existing polling results without issuing extra FFI calls or triggering SwiftUI refreshes.
+struct GatewayHealthSnapshotCache: Equatable, Sendable {
+    static let maxSampleCount = 128
+
+    struct Sample: Equatable, Sendable {
+        let seq: UInt64
+        /// Relative age inside the Rust snapshot (`max(0, stats.nowMonotonicMs - sample.monotonicMs)`).
+        /// Never subtracts across host and Rust monotonic timebases.
+        let ageMs: UInt64
+        let trigger: Gateway.ConfirmSample.Trigger
+        let hadWarm: Bool
+        let startedCold: Bool
+        let winner: Gateway.ConfirmSample.Winner
+        let firstProofMs: UInt32
+        let queueWaitMs: UInt32
+    }
+
+    let generation: UInt64
+    let totalRounds: UInt64
+    let lastAdmitMs: UInt32
+    let recoveredAfterSeq: UInt64
+    let activeSlowColdCount: Int
+    let gatewayDegraded: Bool
+    let nextWindowExpiryMs: UInt64?
+    /// Bounded ring of samples retained from the accepted snapshot (≤128).
+    let samples: [Sample]
+    /// Number of samples in the accepted snapshot within the 180s observation window.
+    let windowSampleCount: Int
+    /// Lowest sequence number retained in `samples`, or `nil` when empty.
+    let earliestSeq: UInt64?
+    /// True if older rounds in this generation were evicted from the bounded ring or capped on export.
+    let truncated: Bool
+    /// Host monotonic instant when this snapshot was accepted (used exclusively to measure cache
+    /// freshness against host monotonic `now`, never mixed with Rust `monotonicMs`).
+    let acceptedAt: ContinuousClock.Instant
+
+    init(
+        stats: Gateway.HealthStats,
+        evaluation: GatewayWeakNetworkEvaluator.Evaluation,
+        acceptedAt: ContinuousClock.Instant,
+        thresholds: GatewayWeakNetworkEvaluator.Thresholds = .production
+    ) {
+        self.generation = stats.generation
+        self.totalRounds = stats.totalRounds
+        self.lastAdmitMs = stats.lastAdmitMs
+        self.recoveredAfterSeq = evaluation.state.recoveredAfterSeq
+        self.activeSlowColdCount = evaluation.activeSlowColdCount
+        self.gatewayDegraded = evaluation.state.isDegraded
+        self.nextWindowExpiryMs = evaluation.nextWindowExpiryMs
+        self.acceptedAt = acceptedAt
+
+        let now = stats.nowMonotonicMs
+        var inWindow = 0
+        for s in stats.samples where now >= s.monotonicMs && (now - s.monotonicMs) <= thresholds.windowMs {
+            inWindow += 1
+        }
+        self.windowSampleCount = inWindow
+
+        let retained = stats.samples.suffix(Self.maxSampleCount)
+        self.samples = retained.map { s in
+            Sample(
+                seq: s.seq,
+                ageMs: now >= s.monotonicMs ? (now - s.monotonicMs) : 0,
+                trigger: s.trigger,
+                hadWarm: s.hadWarm,
+                startedCold: s.startedCold,
+                winner: s.winner,
+                firstProofMs: s.firstProofMs,
+                queueWaitMs: s.queueWaitMs
+            )
+        }
+        self.earliestSeq = self.samples.first?.seq
+        self.truncated = stats.samples.count > Self.maxSampleCount
+            || stats.totalRounds > UInt64(self.samples.count)
+    }
+}
+
+/// Pure-value, fully sanitized weak-network observability block exported in diagnostics.
+/// Contains only fixed enums, booleans, and numeric counters/timings — never IPs, hostnames, or credentials.
+struct GatewayWeakNetworkDiagnostics: Equatable, Sendable {
+    struct Snapshot: Equatable, Sendable {
+        let generation: UInt64
+        let totalRounds: UInt64
+        let lastAdmitMs: UInt32
+        let recoveredAfterSeq: UInt64
+        let activeSlowColdCount: Int
+        let nextWindowExpiryMs: UInt64?
+        /// Elapsed milliseconds on host monotonic clock between last accepted snapshot and export time.
+        let snapshotAgeMs: UInt64
+        let windowSampleCount: Int
+        let earliestSeq: UInt64?
+        let truncated: Bool
+        let samples: [GatewayHealthSnapshotCache.Sample]
+    }
+
+    let gatewayDegraded: Bool
+    let xrayDegraded: Bool
+    let effectiveDegraded: Bool
+    let bannerDismissed: Bool
+    let pollFailureCount: Int
+    let generationMismatchCount: Int
+    let snapshot: Snapshot?
+}

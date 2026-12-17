@@ -1622,14 +1622,20 @@ final class AppModel: ObservableObject {
             networkError: rt.networkError,
             claudeLoggedIn: rt.claude?.loggedIn,
             claudePlan: rt.claude?.plan,
-            recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil
+            recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil,
+            gatewayWeakNetwork: rt.mode == .fixedNode ? rt.gatewayWeakNetworkDiagnostics() : nil
         )
     }
 
     func exportDiagnostics() {
         guard canPresentGlobalSheet else { return }
-        let states = runtimes.map(Self.diagnosticsAccountState(for:))
-        maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: hostHooks.mainWindow())
+        maintenance.exportDiagnostics(
+            collectAccounts: { [weak self] in
+                self?.runtimes.map(Self.diagnosticsAccountState(for:)) ?? []
+            },
+            secretStore: store.secrets.kind,
+            window: hostHooks.mainWindow()
+        )
     }
 
     func refreshDiskUsage() {
