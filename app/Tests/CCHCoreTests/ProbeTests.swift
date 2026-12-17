@@ -315,4 +315,54 @@ final class NodeCheckReportTests: XCTestCase {
             XCTAssertFalse(rendered.lowercased().contains(hardcodedFP), "Must not hard-recommend \(hardcodedFP)")
         }
     }
+
+    func testSecondRefineUpgradesGeneralTLSToConfirmedRealityValidation() throws {
+        let generalCategory = try XCTUnwrap(XrayDiagnostics.category(of: "[Error] transport/internet/tls: handshake failed"))
+        let realityCategory = try XCTUnwrap(XrayDiagnostics.category(of: "[Error] transport/internet/reality: received real certificate from fallback host"))
+        let up = ProxyProbe.ProbeError.nethelper(NetHelperFailure(stderr: Data(#"{"error_code":"upstream_connect_failed","message":"无法连接远端"}"#.utf8)))
+
+        let first = NodeCheckReport.refine(up, xrayFailures: [generalCategory])
+        guard case .nethelper(let firstFailure)? = first as? ProxyProbe.ProbeError else {
+            return XCTFail("Expected nethelper failure after first refine")
+        }
+        XCTAssertEqual(firstFailure.kind, .tlsHandshake)
+        XCTAssertEqual(firstFailure.code, "tls_handshake_failed")
+        XCTAssertNotEqual(firstFailure.message, NetHelperFailure.realityValidationMessage)
+
+        let second = NodeCheckReport.refine(first, xrayFailures: [generalCategory, realityCategory])
+        guard case .nethelper(let secondFailure)? = second as? ProxyProbe.ProbeError else {
+            return XCTFail("Expected nethelper failure after second refine")
+        }
+        XCTAssertEqual(secondFailure.kind, .tlsHandshake)
+        XCTAssertEqual(secondFailure.code, "tls_handshake_failed")
+        XCTAssertEqual(secondFailure.message, NetHelperFailure.realityValidationMessage)
+
+        // Idempotent on repeat refine.
+        let third = NodeCheckReport.refine(second, xrayFailures: [generalCategory, realityCategory])
+        XCTAssertEqual(third as? ProxyProbe.ProbeError, second as? ProxyProbe.ProbeError)
+
+        let rendered = NodeCheckReport.message(for: second, at: .connectivity, xrayDiagnostics: [generalCategory, realityCategory])
+        XCTAssertTrue(rendered.contains("REALITY 校验未通过，连接已阻止"))
+        XCTAssertTrue(rendered.contains("fp"))
+        XCTAssertTrue(rendered.contains("替换"))
+        XCTAssertTrue(rendered.contains("补充"))
+        XCTAssertFalse(rendered.contains("pbk/sni/sid 不匹配或被重定向"))
+    }
+
+    func testNativeTLSHandshakeFailureUpgradesWithConfirmedRealityEvidence() throws {
+        let realityCategory = try XCTUnwrap(XrayDiagnostics.category(of: "[Warning] transport/internet/reality: processed invalid connection"))
+        let nativeTLS = ProxyProbe.ProbeError.nethelper(NetHelperFailure(stderr: Data(#"{"error_code":"tls_handshake_failed","message":"TLS 握手失败"}"#.utf8)))
+
+        let refined = NodeCheckReport.refine(nativeTLS, xrayFailures: [realityCategory])
+        guard case .nethelper(let failure)? = refined as? ProxyProbe.ProbeError else {
+            return XCTFail("Expected nethelper failure")
+        }
+        XCTAssertEqual(failure.kind, .tlsHandshake)
+        XCTAssertEqual(failure.code, "tls_handshake_failed")
+        XCTAssertEqual(failure.message, NetHelperFailure.realityValidationMessage)
+
+        // General TLS evidence alone leaves native TLS failure unchanged.
+        let generalOnly = NodeCheckReport.refine(nativeTLS, xrayFailures: ["TLS/REALITY 握手失败"])
+        XCTAssertEqual(generalOnly as? ProxyProbe.ProbeError, nativeTLS)
+    }
 }

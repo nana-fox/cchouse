@@ -310,7 +310,14 @@ public enum NodeCheckReport {
     /// nethelper only as a closed stream (`upstream_connect_failed`). When the same attempt's Xray
     /// categories prove a handshake failure, report that instead.
     public static func refine(_ error: Error, xrayFailures: [String]) -> Error {
-        guard case .nethelper(var f)? = error as? ProxyProbe.ProbeError, f.kind == .upstreamConnect,
+        guard case .nethelper(var f)? = error as? ProxyProbe.ProbeError else { return error }
+        if f.kind == .tlsHandshake {
+            guard xrayFailures.contains(XrayDiagnostics.realityValidationFailureLabel) else { return error }
+            f.code = "tls_handshake_failed"
+            f.message = NetHelperFailure.realityValidationMessage
+            return ProxyProbe.ProbeError.nethelper(f)
+        }
+        guard f.kind == .upstreamConnect,
               xrayFailures.contains(where: { $0.contains("REALITY") || $0.contains("TLS") }) else { return error }
         f.kind = .tlsHandshake
         f.code = "tls_handshake_failed"
