@@ -238,7 +238,7 @@ final class WeakNetworkObservabilityTests: XCTestCase {
             vmState: .running, phase: .online, mode: .hostDirect, networkDegraded: true
         ))
 
-        // Lowest priority: disconnect scrim, startup/boot overlays, higher-priority banners, clipboard hint all suppress it.
+        // Lowest priority: disconnect scrim, startup/boot overlays, higher-priority banners all suppress it.
         XCTAssertFalse(BrowserChrome.showsDegradedBanner(
             vmState: .running, phase: .online, mode: .fixedNode, networkDegraded: true, showsDisconnect: true
         ))
@@ -250,9 +250,6 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         ))
         XCTAssertFalse(BrowserChrome.showsDegradedBanner(
             vmState: .running, phase: .online, mode: .fixedNode, networkDegraded: true, workspaceBannerActive: true
-        ))
-        XCTAssertFalse(BrowserChrome.showsDegradedBanner(
-            vmState: .running, phase: .online, mode: .fixedNode, networkDegraded: true, clipboardPaused: true
         ))
 
         // Dismissed banner stays hidden.

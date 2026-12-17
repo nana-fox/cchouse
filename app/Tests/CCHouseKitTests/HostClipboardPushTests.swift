@@ -117,6 +117,69 @@ final class HostClipboardPushTests: XCTestCase {
         }
     }
 
+    /// Issue #534: resuming from a programmatic pause via a user gesture immediately syncs host clipboard
+    /// without waiting for the 0.5 s timer, while a gesture when already unpaused does not emit extra pushes.
+    func testNoteUserGestureImmediatelySyncsOnlyWhenResumingFromPause() throws {
+        try withGuest { guest in
+            guest.model.clipboardOAuthCoordinator.hostPasteboard = { guest.pasteboard }
+            guest.model.hostHooks.isAppActive = { true }
+            guest.model.hostHooks.isMainWindowKey = { true }
+
+            guest.model.showGuestBrowser(for: guest.runtime)
+            XCTAssertTrue(guest.model.clipboardPaused.contains(guest.runtime.id))
+            XCTAssertTrue(try guest.drainPushes().isEmpty, "programmatic focus must not push clipboard")
+
+            // Simulated mouseDown / user gesture resumes and immediately sends one clipboard_set.
+            guest.model.noteUserGesture(guest.runtime)
+            XCTAssertFalse(guest.model.clipboardPaused.contains(guest.runtime.id))
+            let firstPush = try guest.singlePush()
+            try guest.reply(to: firstPush, ok: true)
+
+            // Subsequent gestures when not paused must not trigger extra pushes even if pasteboard changed.
+            guest.pasteboard.clearContents()
+            XCTAssertTrue(guest.pasteboard.setString("fixture host text", forType: .string))
+            guest.model.noteUserGesture(guest.runtime)
+            XCTAssertTrue(try guest.drainPushes().isEmpty, "gesture while already unpaused must not emit a push")
+        }
+    }
+
+    /// Issue #534: pressing ⌘V in GuestDisplayView while clipboard-paused unpauses, coalesces the immediate
+    /// gesture push and the paste push into a single clipboard_set via waiters, and holds the HID paste key
+    /// until guestd replies.
+    func testPausedCommandVInGuestDisplayViewCoalescesPushAndWaitsBeforeSendingPasteKey() throws {
+        try withGuest { guest in
+            guest.model.clipboardOAuthCoordinator.hostPasteboard = { guest.pasteboard }
+            guest.model.hostHooks.isAppActive = { true }
+            guest.model.hostHooks.isMainWindowKey = { true }
+            guest.model.showGuestBrowser(for: guest.runtime)
+            XCTAssertTrue(guest.model.clipboardPaused.contains(guest.runtime.id))
+
+            let view = GuestDisplayView(runtime: guest.runtime)
+            view.inputRuntimeOverride = guest.runtime
+            var hidEvents: [(NSEvent.EventType, UInt16)] = []
+            view.hidEventSink = { hidEvents.append(($0.type, $0.keyCode)) }
+
+            let cgDown = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true))
+            cgDown.flags = .maskCommand
+            let cmdVDown = try XCTUnwrap(NSEvent(cgEvent: cgDown))
+            let cgUp = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false))
+            cgUp.flags = .maskCommand
+            let cmdVUp = try XCTUnwrap(NSEvent(cgEvent: cgUp))
+
+            view.keyDown(with: cmdVDown)
+            view.keyUp(with: cmdVUp)
+
+            XCTAssertFalse(guest.model.clipboardPaused.contains(guest.runtime.id))
+            let pushID = try guest.singlePush()
+            XCTAssertTrue(hidEvents.isEmpty, "⌘V keyDown/keyUp must wait for clipboard_set reply")
+
+            try guest.reply(to: pushID, ok: true)
+            XCTAssertEqual(hidEvents.map(\.0), [.keyDown, .keyUp])
+            XCTAssertEqual(hidEvents.map(\.1), [9, 9])
+            XCTAssertTrue(try guest.drainPushes().isEmpty, "must not send a duplicate clipboard_set")
+        }
+    }
+
     private func withGuest(_ test: (Guest) throws -> Void) throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }

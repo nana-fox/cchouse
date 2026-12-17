@@ -116,7 +116,7 @@ final class AppModel: ObservableObject {
         didSet { if oldValue != tab { desktopCoordinator.cancelFocusRequest() } }
     }
     @Published var oauthPending: AccountID?
-    /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
+    /// Accounts whose host→guest clipboard is suspended after a programmatic focus (for diagnostics and tests).
     /// Written by ClipboardOAuthCoordinator.
     @Published var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
@@ -2028,6 +2028,12 @@ struct AppHostHooks {
     var updateWorkspaceMenu: @MainActor () -> Void = {}
     var mainWindow: @MainActor () -> NSWindow? = { nil }
     var showMainWindow: @MainActor () -> Void = {}
+    var isAppActive: @MainActor () -> Bool = { NSApp?.isActive ?? false }
+    var isMainWindowKey: (@MainActor () -> Bool)?
+
+    @MainActor func resolvedIsMainWindowKey() -> Bool {
+        isMainWindowKey?() ?? (mainWindow()?.isKeyWindow ?? false)
+    }
 }
 
 /// Every account's host revocation handle, for the network watcher queue (#135).

@@ -2080,14 +2080,14 @@ final class UXSnapshotTests: XCTestCase {
         try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
     }
 
-    /// Issue #387: clipboard sync is built-in always-on (no Overview card, no browser capsule toggle,
-    /// no focus-stealing Ctrl-V modal), while retaining the invisible focus gate and login-jump banner.
+    /// Issue #387 & #534: clipboard sync is built-in always-on (no Overview card, no browser capsule toggle,
+    /// no focus-stealing Ctrl-V modal), retaining the invisible focus gate while removing the #387 top paste banner (#534).
     func testSourceLintClipboardBuiltInAlwaysOnWithoutClutterAndKeepsFocusGate() throws {
         let tabs = try source("UI/Tabs.swift")
         XCTAssertFalse(tabs.contains("ClipboardCard"), "Overview must not render a dedicated Clipboard card")
         XCTAssertFalse(tabs.contains("setClipboardSync"), "No clipboard toggle plumbing in Tabs.swift")
         XCTAssertFalse(tabs.contains(".clipboardSync"), "No OverviewSpec.clipboardSync control")
-        XCTAssertTrue(tabs.contains("点击页面后可粘贴"), "Keep low-noise login-jump paste banner")
+        XCTAssertFalse(tabs.contains("点击页面后可粘贴"), "Issue #534 supersedes #387: no top clipboard-paused paste banner")
         XCTAssertTrue(tabs.contains("中文输入"), "Keep browser capsule 中文输入 button")
 
         let control = try source("ControlServer.swift")
