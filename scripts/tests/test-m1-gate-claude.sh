@@ -12,7 +12,7 @@ declare -F run_l2_claude >/dev/null || { echo 'RED: L2 has no host cache contrac
 
 # Exercise the gate's actual parser and seed the same share root and media metadata as AccountStore.create.
 swiftc -warnings-as-errors "$ROOT/app/Sources/CCHCore/BaseManifest.swift" "$ROOT/scripts/m1-gate-manifest.swift" -o "$work/manifest"
-mkdir -p "$work/home/accounts/acct" "$work/share"
+mkdir -p "$work/home/secrets" "$work/share"
 cat > "$work/official.json" <<'JSON'
 {
   "version": "13.20261202.1208",
@@ -23,20 +23,65 @@ cat > "$work/official.json" <<'JSON'
 }
 JSON
 "$work/manifest" "$work/official.json" > "$work/metadata"
-python3 -I "$ROOT/scripts/m1-gate-kit.py" seed "$work/home" acct "$work/share" offline < "$work/metadata"
-python3 -I - "$work/home/accounts/acct/config.json" <<'PY'
+for mode in offline host_direct fixed_node; do
+  acct="acct-$mode"
+  mkdir -p "$work/home/accounts/$acct"
+  CCH_GATE_NODES="" python3 -I "$ROOT/scripts/m1-gate-kit.py" seed "$work/home" "$acct" "$work/share" "$mode" < "$work/metadata"
+  python3 -I - "$work/home/accounts/$acct/config.json" "$work/metadata" "$mode" "$work/home/secrets/$acct.json" <<'PY'
 import json
+import os
 import sys
 with open(sys.argv[1]) as stream:
     config = json.load(stream)
+with open(sys.argv[2]) as stream:
+    metadata = json.load(stream)
+mode = sys.argv[3]
+secret_path = sys.argv[4]
+assert config["network"]["mode"] == mode
 assert config["shared_folders"][0]["guest_mount"] == "/home/claude/share/share"
-assert config["base_version"] == "13.20261202.1208" and config["base_disk_sha256"].startswith("30dedee7")
+assert config["base_version"] == metadata["base_version"] == "13.20261202.1208"
+assert config["base_disk_sha256"] == metadata["base_disk_sha256"]
+assert config["base_disk_sha256"].startswith("30dedee7")
+assert config["base_disk_id"] == metadata["disk_id"]
+assert os.path.exists(secret_path) == (mode == "fixed_node")
 PY
+done
 sed 's/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/invalid/' \
   "$work/official.json" > "$work/unknown.json"
 # The Swift helper reports invalid manifests with a nonzero exit.
 if "$work/manifest" "$work/unknown.json" > /dev/null 2>&1; then
   echo 'gate accepted a malformed disk identity' >&2
+  exit 1
+fi
+python3 -I - "$work/official.json" "$work/missing-disk-id.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as src:
+    data = json.load(src)
+data.pop("disk_id")
+with open(sys.argv[2], "w") as dst:
+    json.dump(data, dst)
+PY
+if "$work/manifest" "$work/missing-disk-id.json" > /dev/null 2>&1; then
+  echo 'gate accepted a manifest missing disk_id' >&2
+  exit 1
+fi
+python3 -I - "$work/metadata" "$work/metadata-missing-disk-id.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as src:
+    data = json.load(src)
+data.pop("disk_id")
+with open(sys.argv[2], "w") as dst:
+    json.dump(data, dst)
+PY
+mkdir -p "$work/home/accounts/acct-missing"
+if CCH_GATE_NODES="" python3 -I "$ROOT/scripts/m1-gate-kit.py" seed "$work/home" acct-missing "$work/share" offline < "$work/metadata-missing-disk-id.json" > /dev/null 2>&1; then
+  echo 'gate seed accepted metadata missing disk_id' >&2
+  exit 1
+fi
+if [ -e "$work/home/accounts/acct-missing/config.json" ]; then
+  echo 'gate seed wrote config.json despite missing disk_id' >&2
   exit 1
 fi
 

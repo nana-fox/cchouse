@@ -339,6 +339,10 @@ def cmd_seed(args):
         "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     cfg.update({key: metadata[key] for key in ("base_version", "base_disk_sha256")})
+    disk_id = metadata.get("disk_id")
+    if not isinstance(disk_id, str) or not disk_id.strip():
+        sys.exit("seed: missing disk_id")
+    cfg["base_disk_id"] = disk_id
     n = read_nodes() if mode == "fixed_node" else {}
     exit_link = n.get("exit") or "socks5://gate:gate@192.0.2.1:1080"  # unreachable placeholder
     front = n.get("front")
