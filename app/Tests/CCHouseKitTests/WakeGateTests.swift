@@ -395,9 +395,9 @@ final class WakeGateTests: XCTestCase {
 
         model.handleSystemWake()
         let reconnected = await waitUntil(timeout: .seconds(4)) {
-            rt.netConnected && rt.lastError == nil && rt.hostOutageReason == nil
+            rt.netConnected && rt.networkError == nil && rt.hostOutageReason == nil
         }
-        XCTAssertTrue(reconnected, "same-network wake with unchanged IP must reconnect cleanly (err=\(String(describing: rt.lastError)))")
+        XCTAssertTrue(reconnected, "same-network wake with unchanged IP must reconnect cleanly (err=\(String(describing: rt.networkError)))")
         XCTAssertEqual(setProxyCount.value, 1)
         XCTAssertFalse(rt.holdForUser)
     }
@@ -426,7 +426,7 @@ final class WakeGateTests: XCTestCase {
 
         model.handleSystemWake()
         let held = await waitUntil(timeout: .seconds(4)) {
-            rt.holdForUser && rt.lastError?.contains("198.51.100.99") == true
+            rt.holdForUser && rt.networkError?.contains("198.51.100.99") == true
         }
         XCTAssertTrue(held, "drifted IP must trigger requireExitConfirmation")
         XCTAssertFalse(rt.netConnected)
@@ -460,7 +460,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertFalse(rt.netConnected)
 
         let held = await waitUntil(timeout: .seconds(4)) {
-            rt.holdForUser && rt.lastError?.contains("198.51.100.88") == true
+            rt.holdForUser && rt.networkError?.contains("198.51.100.88") == true
         }
         XCTAssertTrue(held)
         XCTAssertFalse(rt.netConnected)
@@ -518,7 +518,7 @@ final class WakeGateTests: XCTestCase {
         pathBox.value = wifi
         model.handleHostPathUpdateForTesting(wifi)
         let reconnected = await waitUntil(timeout: .seconds(4)) {
-            rt.netConnected && rt.lastError == nil && rt.hostOutageReason == nil
+            rt.netConnected && rt.networkError == nil && rt.hostOutageReason == nil
         }
         XCTAssertTrue(reconnected)
         XCTAssertEqual(setProxyCount.value, 1)
@@ -562,7 +562,7 @@ final class WakeGateTests: XCTestCase {
 
         // First attempt fails transiently -> logs connect_probe_failed, backoff retry runs -> second attempt sees drift -> holdForUser, 0 setProxy.
         let settled = await waitUntil(timeout: .seconds(4)) {
-            rt.holdForUser && rt.lastError?.contains("198.51.100.77") == true
+            rt.holdForUser && rt.networkError?.contains("198.51.100.77") == true
         }
         XCTAssertTrue(settled, "retry must re-check expectedIP and fail closed on drift")
         XCTAssertEqual(setProxyCount.value, 0, "transient failure + drifted retry must never call setProxy")
@@ -599,7 +599,7 @@ final class WakeGateTests: XCTestCase {
         model2.handleSystemWillSleep()
         model2.handleSystemWake()
         let recovered = await waitUntil(timeout: .seconds(4)) {
-            rt2.netConnected && rt2.lastError == nil
+            rt2.netConnected && rt2.networkError == nil
         }
         XCTAssertTrue(recovered)
         XCTAssertEqual(setProxyCount2.value, 1)
@@ -693,8 +693,8 @@ final class WakeGateTests: XCTestCase {
 
         driftRT.requireExitConfirmation(expected: "203.0.113.10", observed: "198.51.100.50")
         XCTAssertTrue(flaggedRT.pauseNetworkForFlaggedExit(ip: "203.0.113.11", reason: .banned))
-        let driftErrBefore = driftRT.lastError
-        let flaggedErrBefore = flaggedRT.lastError
+        let driftErrBefore = try XCTUnwrap(driftRT.networkError)
+        let flaggedErrBefore = try XCTUnwrap(flaggedRT.networkError)
 
         model.handleSystemWillSleep()
         XCTAssertFalse(driftRT.showsWakeVerification, "held account must not show neutral wake banner")
@@ -707,8 +707,8 @@ final class WakeGateTests: XCTestCase {
         XCTAssertTrue(flaggedRT.holdForUser)
         XCTAssertFalse(driftRT.netConnected)
         XCTAssertFalse(flaggedRT.netConnected)
-        XCTAssertEqual(driftRT.lastError, driftErrBefore)
-        XCTAssertEqual(flaggedRT.lastError, flaggedErrBefore)
+        XCTAssertEqual(driftRT.networkError, driftErrBefore)
+        XCTAssertEqual(flaggedRT.networkError, flaggedErrBefore)
         XCTAssertEqual(setProxyCount.value, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "held accounts must not auto-probe on wake")
     }
@@ -889,7 +889,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertTrue(settled, "all 3 fixed_node accounts and 1 host_direct must settle independently")
         XCTAssertTrue(rtA.netConnected)
         XCTAssertFalse(rtB.netConnected)
-        XCTAssertTrue(rtB.lastError?.contains("198.51.100.222") == true)
+        XCTAssertTrue(rtB.networkError?.contains("198.51.100.222") == true)
         XCTAssertTrue(rtC.netConnected)
         XCTAssertEqual(rtD.phase, .online)
 
@@ -963,17 +963,16 @@ final class WakeGateTests: XCTestCase {
         let rt = try XCTUnwrap(model.runtime(AccountID("fixed-log")!))
         _ = try bootOnline(rt, mode: .fixedNode, socksPort: server.port, probeHelper: helper)
         // Stale non-held error before sleep must be cleared on sleep gating so wake shows neutral banner.
-        rt.lastError = "上次连接曾超时"
+        rt.networkError = "上次连接曾超时"
 
         model.handleSystemWillSleep()
 
         // During sleep / wake verification: neutral info banner + neutral status spec.
-        XCTAssertNil(rt.lastError)
+        XCTAssertNil(rt.networkError)
         XCTAssertEqual(rt.hostOutageReason, .sleep)
         XCTAssertTrue(rt.showsWakeVerification)
         XCTAssertEqual(
-            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 error: rt.lastError, oauthPending: false),
+            WorkspaceBanner.pick(for: rt, oauthPending: false),
             .wakeVerifying
         )
         XCTAssertEqual(WakeVerifyingBanner.message, "正在核对出口…")
@@ -1042,7 +1041,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertEqual(rtA.hostOutageReason, .sleep)
 
         modelA.handleSystemWake()
-        let reconnectedA = await waitUntil(timeout: .seconds(4)) { rtA.netConnected && rtA.lastError == nil }
+        let reconnectedA = await waitUntil(timeout: .seconds(4)) { rtA.netConnected && rtA.networkError == nil }
         XCTAssertTrue(reconnectedA)
         XCTAssertEqual(setProxyA.value, 1)
 
@@ -1064,7 +1063,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertFalse(rtB.netConnected)
 
         let heldB = await waitUntil(timeout: .seconds(4)) {
-            rtB.holdForUser && rtB.lastError?.contains("198.51.100.71") == true
+            rtB.holdForUser && rtB.networkError?.contains("198.51.100.71") == true
         }
         XCTAssertTrue(heldB)
         XCTAssertFalse(rtB.netConnected)
@@ -1105,7 +1104,7 @@ final class WakeGateTests: XCTestCase {
         // 3. Real lid-open wake: must still run exit-IP verification and refuse drifted IP with zero setProxy calls.
         model.handleSystemWake()
         let held = await waitUntil(timeout: .seconds(4)) {
-            rt.holdForUser && rt.lastError?.contains("198.51.100.66") == true
+            rt.holdForUser && rt.networkError?.contains("198.51.100.66") == true
         }
         XCTAssertTrue(held, "real wake after dark wake must still verify exit IP and hold on drift")
         XCTAssertFalse(rt.netConnected)

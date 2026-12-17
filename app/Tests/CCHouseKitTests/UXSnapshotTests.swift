@@ -3209,7 +3209,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(runtime.vmState, .stopped)
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         let disconnected = AccountRuntime(config: fixed, store: model.store)
-        disconnected.lastError = AccountRuntime.gatewayProbeFailure
+        disconnected.networkError = AccountRuntime.gatewayProbeFailure
         try shot("banner-disconnect", DisconnectBanner(rt: disconnected).frame(width: 720), model: model)
         try shot("banner-connecting", ConnectingBanner(rt: disconnected).frame(width: 720), model: model)
         try shot("banner-connecting-dark", ConnectingBanner(rt: disconnected).frame(width: 720), model: model, dark: true)

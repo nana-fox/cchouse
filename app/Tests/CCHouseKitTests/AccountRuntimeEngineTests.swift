@@ -145,13 +145,13 @@ final class AccountRuntimeEngineTests: XCTestCase {
         rt.confirmGuestStartup(for: attempt, desktopReady: true)
 
         // The same words without a failed reset flush do not ask for a restart.
-        rt.lastError = AccountRuntime.gatewayFlushFailure
+        rt.networkError = AccountRuntime.gatewayFlushFailure
         XCTAssertFalse(rt.gatewayFlushFailed)
         XCTAssertFalse(model.gatewayRestartRequired.contains(rt.id))
 
         rt.recordGatewayFlushFailure(for: attempt)
         XCTAssertTrue(rt.gatewayFlushFailed)
-        XCTAssertEqual(rt.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertEqual(rt.networkError, AccountRuntime.gatewayFlushFailure)
         XCTAssertTrue(model.gatewayRestartRequired.contains(rt.id))
 
         // A later, unrelated error does not clear it; only the end of that VM does.

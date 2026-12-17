@@ -253,6 +253,19 @@ enum WorkspaceBanner: Equatable {
         if oauthPending { return .oauth }
         return baseNeedsSetup ? .baseSetup : nil
     }
+
+    @MainActor
+    static func pick(for rt: AccountRuntime,
+                     oauthPending: Bool = false,
+                     baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
+        pick(disconnected: rt.showsDisconnect,
+             wakeVerifying: rt.showsWakeVerification,
+             connecting: rt.showsConnectingBanner,
+             error: rt.workspaceBannerError,
+             oauthPending: oauthPending,
+             startupError: rt.guestStartupError,
+             baseNeedsSetup: baseNeedsSetup)
+    }
 }
 
 /// One banner + tab content, for one account (the unified toolbar lives on NavigationSplitView detail).
@@ -266,12 +279,8 @@ struct WorkspaceView: View {
             if model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
                 DisconnectBanner(rt: rt, restartRequired: true)
             } else {
-                switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
-                                            wakeVerifying: rt.showsWakeVerification,
-                                            connecting: rt.showsConnectingBanner,
-                                            error: rt.lastError,
+                switch WorkspaceBanner.pick(for: rt,
                                             oauthPending: model.oauthPending == rt.id,
-                                            startupError: rt.guestStartupError,
                                             baseNeedsSetup: model.baseNeedsSetup) {
                 case .wakeVerifying?:
                     WakeVerifyingBanner()
@@ -584,12 +593,12 @@ struct DisconnectBanner: View {
             } else {
                 let detail = Self.detailText(reconnecting: rt.reconnecting,
                                              retryCount: rt.retryCount,
-                                             lastError: rt.lastError)
+                                             lastError: rt.networkError)
                 (Text(Self.title).bold().foregroundStyle(Palette.dangerStrong)
                  + Text(detail).foregroundStyle(Palette.dangerText))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .help(rt.lastError ?? "")
+                    .help(rt.networkError ?? "")
             }
             Spacer(minLength: 0)
             if restartRequired {

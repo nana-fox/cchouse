@@ -106,12 +106,12 @@ extension AccountRuntime {
         clearPendingAcceptedIP()
         clearPendingExitConfirmation()
         if pendingHostPath?.satisfied == false {
-            lastError = "网络设置已保存，等待这台 Mac 重新联网。"
+            networkError = "网络设置已保存，等待这台 Mac 重新联网。"
             return
         }
         pendingHostPath = nil
         hostOutageReason = nil
-        lastError = nil
+        networkError = nil
         hostRevocation.endOutage(expectedHostEpoch: hostEpoch)
         connectNetwork(secret: secret, userInitiated: false, hostEpoch: hostEpoch, initialIntent: true)
     }

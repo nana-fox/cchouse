@@ -203,7 +203,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         let settled = expectation(description: "flush failure propagated to main actor")
         let deadline = ContinuousClock.now + .seconds(2)
         func pollUntilSettled() {
-            if rt.lastError == AccountRuntime.gatewayFlushFailure {
+            if rt.networkError == AccountRuntime.gatewayFlushFailure {
                 settled.fulfill()
                 return
             }
@@ -217,7 +217,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         pollUntilSettled()
         wait(for: [settled], timeout: 3)
 
-        XCTAssertEqual(rt.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertEqual(rt.networkError, AccountRuntime.gatewayFlushFailure)
         XCTAssertFalse(gate.acceptsTraffic)
         XCTAssertTrue(gw.hasFlushFailed)
         XCTAssertTrue(rt.hostRevocation.isFlushFailed(for: instance))
@@ -229,7 +229,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         let replacement = ProxySecret(exit: "socks5://192.0.2.2:1080")
         try rt.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)
         XCTAssertFalse(gate.acceptsTraffic)
-        XCTAssertEqual(rt.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertEqual(rt.networkError, AccountRuntime.gatewayFlushFailure)
     }
 
     /// M-38a: Wake clock sync retries on bounded backoff (0s/1s/3s) until guestd acknowledges,
@@ -370,7 +370,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
 
         // Put heldRT into user confirmation hold before sleep/wake.
         heldRT.requireExitConfirmation(expected: "203.0.113.10", observed: "198.51.100.50")
-        let heldOriginalError = heldRT.lastError
+        let heldOriginalError = try XCTUnwrap(heldRT.networkError)
 
         // Fire Mac sleep + wake handlers across all accounts.
         model.handleSystemWillSleep()
@@ -378,7 +378,7 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         model.handleSystemWake()
 
         let settled = await waitUntil(timeout: .seconds(4)) {
-            !liveRT.netConnected && liveRT.lastError?.contains("198.51.100.99") == true && clockSyncIDs.count == 3
+            !liveRT.netConnected && liveRT.networkError?.contains("198.51.100.99") == true && clockSyncIDs.count == 3
         }
         XCTAssertTrue(settled)
 
@@ -387,13 +387,13 @@ final class PerfMainThreadAndWakeTests: XCTestCase {
         XCTAssertFalse(liveRT.netConnected, "Same-network wake verification must pause on exit IP drift")
         XCTAssertTrue(liveRT.holdForUser)
         XCTAssertTrue(liveRT.pluginNetworkPaused)
-        XCTAssertTrue(liveRT.lastError?.contains("198.51.100.99") == true, String(describing: liveRT.lastError))
+        XCTAssertTrue(liveRT.networkError?.contains("198.51.100.99") == true, String(describing: liveRT.networkError))
 
         // Only liveRT should have invoked the probe helper (heldRT and directRT skipped).
         let invocations = (try? String(contentsOf: markerLog, encoding: .utf8))?
             .split(separator: "\n").count ?? 0
         XCTAssertEqual(invocations, 1, "Only eligible live fixed-node account should probe on wake")
-        XCTAssertEqual(heldRT.lastError, heldOriginalError, "Held account must remain undisturbed")
+        XCTAssertEqual(heldRT.networkError, heldOriginalError, "Held account must remain undisturbed")
         XCTAssertFalse(directRT.checking)
     }
 }

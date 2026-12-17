@@ -87,7 +87,7 @@ final class DisconnectBannerTests: XCTestCase {
         baselineHost.layoutSubtreeIfNeeded()
         let baselineHeight = baselineHost.fittingSize.height
 
-        rt.lastError = "TLS/REALITY 握手失败：无法验证上游服务器证书链，请检查网络配置或更换出口后重试。"
+        rt.networkError = "TLS/REALITY 握手失败：无法验证上游服务器证书链，请检查网络配置或更换出口后重试。"
 
         let longErrorHost = NSHostingView(rootView: DisconnectBanner(rt: rt).frame(width: 460).environmentObject(model))
         longErrorHost.layoutSubtreeIfNeeded()

@@ -154,7 +154,7 @@ final class SameExitBulkPauseTests: XCTestCase {
         XCTAssertFalse(peerB.netConnected)
         XCTAssertNil(peerA.networkRetrySecret(userInitiated: false), "holdForUser must block auto-reconnect")
         XCTAssertNil(peerB.networkRetrySecret(userInitiated: false), "holdForUser must block auto-reconnect")
-        XCTAssertTrue(peerA.lastError?.contains("已封禁") == true)
+        XCTAssertTrue(peerA.networkError?.contains("已封禁") == true)
         XCTAssertEqual(otherIP.phase, .online, "unrelated exit IP must stay online")
         XCTAssertEqual(stoppedPeer.phase, .stopped)
     }

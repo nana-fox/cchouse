@@ -135,7 +135,7 @@ final class GatewayArmingTests: XCTestCase {
         XCTAssertNil(runtime.pendingConnectProbe)
         XCTAssertNil(runtime.pendingAcceptedIP)
         XCTAssertEqual(runtime.retryCount, 0)
-        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayProxyAuthFailure)
+        XCTAssertEqual(runtime.networkError, AccountRuntime.gatewayProxyAuthFailure)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
     }
 
@@ -184,7 +184,7 @@ final class GatewayArmingTests: XCTestCase {
         XCTAssertNil(runtime.pendingConnectProbe)
         XCTAssertNil(runtime.pendingAcceptedIP)
         XCTAssertEqual(runtime.retryCount, 0, "gateway DNS hijack must not increment backoff retry count")
-        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayDnsHijackFailure)
+        XCTAssertEqual(runtime.networkError, AccountRuntime.gatewayDnsHijackFailure)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false), "auto-retry must stay blocked while held")
     }
 }

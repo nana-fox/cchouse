@@ -316,10 +316,10 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertTrue(rt.showsGuestNetworkScrim)
         XCTAssertEqual(rt.accountStatus.short, "正在核对出口…")
 
-        // Terminal/explicit blocks (lastError, holdForUser, gatewayFlushFailed, non-sleep pendingHostPath) beat both neutral states.
-        rt.lastError = "上游超时"
+        // Terminal/explicit blocks (networkError, holdForUser, gatewayFlushFailed, non-sleep pendingHostPath) beat both neutral states.
+        rt.networkError = "上游超时"
         XCTAssertEqual(rt.fixedNetworkDisplayState, .disconnected)
-        rt.lastError = nil
+        rt.networkError = nil
         XCTAssertEqual(rt.fixedNetworkDisplayState, .wakeVerifying)
 
         rt.holdForUser = true
@@ -339,7 +339,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         // Real failure while bootText != nil (guestStartup == .ready, desktop still loading) must NOT be mislabeled "正在连接…".
         rt.clearInitialConnect()
         rt.bootText = "正在启动…"
-        rt.lastError = "连接失败"
+        rt.networkError = "连接失败"
         XCTAssertEqual(rt.fixedNetworkDisplayState, .disconnected)
         XCTAssertEqual(rt.accountStatus.dot, .disconnected)
         XCTAssertEqual(rt.accountStatus.short, AccountPhase.pausedDisconnected.label)
@@ -405,6 +405,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertEqual(rt.liveProbe?.isp, "FreshISP")
         XCTAssertEqual(rt.config.lastProbe?.isp, "FreshISP")
         XCTAssertEqual(rt.retryCount, 0)
+        XCTAssertNil(rt.networkError)
         XCTAssertNil(rt.lastError)
     }
 
@@ -480,7 +481,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting)
 
         let timedOut = await waitUntil(timeout: .seconds(2)) {
-            rt.lastError == AccountRuntime.initialConnectTimeoutFailure
+            rt.networkError == AccountRuntime.initialConnectTimeoutFailure
         }
         XCTAssertTrue(timedOut)
         XCTAssertNil(rt.initialConnectAttempt)
@@ -499,13 +500,13 @@ final class InitialConnectProjectionTests: XCTestCase {
         defer { rt.teardown(error: nil) }
 
         rt.startUpstreamForTesting = { _, _ in throw CancellationError() }
-        rt.lastError = "旧节点超时"
+        rt.networkError = "旧节点超时"
 
         let nextSecret = ProxySecret(exit: "socks5://198.51.100.20:1080")
         let nextNode = try NodeURI.parse(nextSecret.exit).get()
         try rt.applyNewNode(secret: nextSecret, node: nextNode, probe: nil)
 
-        XCTAssertNil(rt.lastError, "online hot-bind must clear stale error from previous node")
+        XCTAssertNil(rt.networkError, "online hot-bind must clear stale error from previous node")
         XCTAssertNotNil(rt.initialConnectAttempt)
         XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting)
 
@@ -518,7 +519,7 @@ final class InitialConnectProjectionTests: XCTestCase {
 
         XCTAssertNil(rt.initialConnectAttempt)
         XCTAssertEqual(rt.fixedNetworkDisplayState, .disconnected)
-        XCTAssertTrue(rt.lastError?.contains("等待这台 Mac 重新联网") == true)
+        XCTAssertTrue(rt.networkError?.contains("等待这台 Mac 重新联网") == true)
 
         rt.hostNetworkRestored(.init(satisfied: true, interfaces: ["en0"]))
         rt.hostNetworkRecovered()
@@ -566,7 +567,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         rt.connectNetwork(secret: secret, userInitiated: false, initialIntent: true)
 
         let heldForB = await waitUntil(timeout: .seconds(4)) {
-            rt.holdForUser && rt.lastError?.contains("198.51.100.20") == true
+            rt.holdForUser && rt.networkError?.contains("198.51.100.20") == true
         }
         XCTAssertTrue(heldForB)
         XCTAssertEqual(setProxyCount.value, 0)
@@ -607,7 +608,7 @@ final class InitialConnectProjectionTests: XCTestCase {
 
         rt.connectNetwork(secret: secret, userInitiated: false)
         let heldForB2 = await waitUntil(timeout: .seconds(4)) {
-            rt.holdForUser && rt.lastError?.contains("198.51.100.21") == true
+            rt.holdForUser && rt.networkError?.contains("198.51.100.21") == true
         }
         XCTAssertTrue(heldForB2)
         XCTAssertEqual(setProxyCount.value, setProxyBeforeBC)
@@ -615,7 +616,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         // User confirms B2 -> attempt 2 observes B2 & arms closedPort (1 setProxy, fails) -> attempt 3 observes C -> MUST hold for C!
         rt.reconnectNow(userInitiated: true)
         let heldForC = await waitUntil(timeout: .seconds(5)) {
-            rt.holdForUser && rt.lastError?.contains("198.51.100.22") == true
+            rt.holdForUser && rt.networkError?.contains("198.51.100.22") == true
         }
         XCTAssertTrue(heldForC, "B->C drift during retry chain must require fresh confirmation")
         XCTAssertEqual(setProxyCount.value, setProxyBeforeBC + 1, "C must never reach setProxy")
@@ -708,7 +709,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertEqual(rt.netGeneration, revokedGen, "timeout must not advance netGate a second time")
         XCTAssertEqual(rt.retryCount, 0, "lost timeout must not increment reconnectBackoff")
         XCTAssertNil(rt.initialConnectAttempt, "stale matching initialConnectAttempt must be cleared")
-        XCTAssertNil(rt.lastError, "lost timeout must not overwrite lastError with timeout failure")
+        XCTAssertNil(rt.networkError, "lost timeout must not overwrite networkError with timeout failure")
     }
 
     // MARK: 9. P1-2: .connected synchronously checks off-main gateway flush failure before committing probe
@@ -812,7 +813,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         fakeNow = t0 + .seconds(60)
         rt.gatewayStateChanged(.connected, epoch: 22, instance: instance)
         XCTAssertFalse(rt.netConnected, "late .connected at 60s must lose to monotonic deadline")
-        XCTAssertEqual(rt.lastError, AccountRuntime.initialConnectTimeoutFailure)
+        XCTAssertEqual(rt.networkError, AccountRuntime.initialConnectTimeoutFailure)
         XCTAssertEqual(rt.retryCount, 1)
         XCTAssertEqual(rt.netGeneration, gen60 + 1)
         XCTAssertEqual(rt.config.lastProbe?.isp, "ISP59", "late .connected must not persist probe")
@@ -824,7 +825,7 @@ final class InitialConnectProjectionTests: XCTestCase {
 
         // Case C: 61s (> 60s) -> late .connected also loses identically.
         rt.resetReconnectBackoff()
-        rt.lastError = nil
+        rt.networkError = nil
         rt.pauseNetwork()
         let gen61 = rt.netGeneration
         let token61 = UUID()
@@ -836,7 +837,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         fakeNow = t0 + .seconds(61)
         rt.gatewayStateChanged(.connected, epoch: 23, instance: instance)
         XCTAssertFalse(rt.netConnected, "late .connected at 61s must lose to monotonic deadline")
-        XCTAssertEqual(rt.lastError, AccountRuntime.initialConnectTimeoutFailure)
+        XCTAssertEqual(rt.networkError, AccountRuntime.initialConnectTimeoutFailure)
         XCTAssertEqual(rt.retryCount, 1)
         XCTAssertEqual(rt.config.lastProbe?.isp, "ISP59")
     }
@@ -883,6 +884,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertEqual(rt.initialConnectAttempt, newAttempt)
         XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting)
         XCTAssertEqual(rt.retryCount, 0)
+        XCTAssertNil(rt.networkError)
         XCTAssertNil(rt.lastError)
 
         // Duplicate .connected callbacks for the same epoch must persist config.lastProbe exactly once.
@@ -942,26 +944,23 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertTrue(rt.showsConnecting)
         XCTAssertFalse(rt.showsConnectingBanner, "ConnectingBanner must not stack above BootOverlay")
         XCTAssertNil(
-            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 connecting: rt.showsConnectingBanner, error: rt.lastError, oauthPending: false)
+            WorkspaceBanner.pick(for: rt, oauthPending: false)
         )
 
         // Real failure during bootText != nil still surfaces DisconnectBanner immediately.
-        rt.lastError = "上游连接失败"
+        rt.networkError = "上游连接失败"
         XCTAssertTrue(rt.showsDisconnect)
         XCTAssertEqual(
-            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 connecting: rt.showsConnectingBanner, error: rt.lastError, oauthPending: false),
+            WorkspaceBanner.pick(for: rt, oauthPending: false),
             .disconnect
         )
 
         // Clearing bootText with active initial connect reveals ConnectingBanner.
-        rt.lastError = nil
+        rt.networkError = nil
         rt.bootText = nil
         XCTAssertTrue(rt.showsConnectingBanner)
         XCTAssertEqual(
-            WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 connecting: rt.showsConnectingBanner, error: rt.lastError, oauthPending: false),
+            WorkspaceBanner.pick(for: rt, oauthPending: false),
             .connecting
         )
     }

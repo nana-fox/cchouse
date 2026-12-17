@@ -310,13 +310,13 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         XCTAssertFalse(runtime.reconnecting)
         XCTAssertEqual(runtime.retryCount, 0)
         XCTAssertFalse(gate.acceptsTraffic)
-        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertEqual(runtime.networkError, AccountRuntime.gatewayFlushFailure)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
         runtime.reconnectNow()
         XCTAssertEqual(runtime.retryCount, 0)
         XCTAssertEqual(runtime.phase, .pausedDisconnected)
         XCTAssertEqual(runtime.mode, .fixedNode)
-        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertEqual(runtime.networkError, AccountRuntime.gatewayFlushFailure)
     }
 
     func testTerminalGatewayCallbackSurvivesHostOutageAndIsScopedToVM() throws {
@@ -336,7 +336,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         let settled = expectation(description: "terminal callback passed through the gateway queue and main actor")
         runtime.hostRevocation.gatewayQueue.async { DispatchQueue.main.async { settled.fulfill() } }
         wait(for: [settled], timeout: 1)
-        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertEqual(runtime.networkError, AccountRuntime.gatewayFlushFailure)
         XCTAssertFalse(gate.acceptsTraffic)
         XCTAssertTrue(runtime.pluginNetworkPaused)
 
@@ -352,7 +352,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         try runtime.applyNewNode(secret: replacementSecret, node: try NodeURI.parse(replacementSecret.exit).get(), probe: nil)
         XCTAssertEqual(try store.secrets.load(runtime.id), replacementSecret)
         XCTAssertFalse(gate.acceptsTraffic)
-        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertEqual(runtime.networkError, AccountRuntime.gatewayFlushFailure)
 
         runtime.teardown(error: nil)
         let replacement = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
@@ -361,7 +361,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         connect(runtime, gate, epoch: 4, instance: replacement)
         XCTAssertEqual(runtime.phase, .online)
         XCTAssertTrue(gate.acceptsTraffic)
-        XCTAssertNil(runtime.lastError)
+        XCTAssertNil(runtime.networkError)
     }
 
     private func backpressureGateway(_ gateway: Gateway) {
@@ -540,7 +540,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         XCTAssertEqual(gate.current, armed + 1, "the loss must not advance the gate a second time")
         XCTAssertFalse(runtime.netConnected)
         runtime.reconnectNow()
-        XCTAssertTrue(runtime.lastError?.contains("这台 Mac 尚未联网") == true, "the loss must still be pending")
+        XCTAssertTrue(runtime.networkError?.contains("这台 Mac 尚未联网") == true, "the loss must still be pending")
     }
 
     /// A manual retry during the debounce ends the outage; the next host change must revoke again

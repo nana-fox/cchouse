@@ -1129,12 +1129,8 @@ struct BrowserView: View {
     private var showsDegradedBanner: Bool {
         let workspaceBannerActive =
             (model.gatewayRestartRequired.contains(rt.id) && rt.vmState == .running)
-            || WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
-                                    wakeVerifying: rt.showsWakeVerification,
-                                    connecting: rt.showsConnectingBanner,
-                                    error: rt.lastError,
+            || WorkspaceBanner.pick(for: rt,
                                     oauthPending: model.oauthPending == rt.id,
-                                    startupError: rt.guestStartupError,
                                     baseNeedsSetup: model.baseNeedsSetup) != nil
         let desktopAppOverlay: Bool
         if case .app = rt.desktopAppProjection.focus {

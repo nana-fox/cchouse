@@ -1613,13 +1613,22 @@ final class AppModel: ObservableObject {
 
     // MARK: diagnostics
 
+    static func diagnosticsAccountState(for rt: AccountRuntime) -> DiagnosticsExporter.AccountState {
+        DiagnosticsExporter.AccountState(
+            config: rt.config,
+            vmState: "\(rt.vmState)",
+            netConnected: rt.netConnected,
+            lastError: rt.lastError,
+            networkError: rt.networkError,
+            claudeLoggedIn: rt.claude?.loggedIn,
+            claudePlan: rt.claude?.plan,
+            recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil
+        )
+    }
+
     func exportDiagnostics() {
         guard canPresentGlobalSheet else { return }
-        let states = runtimes.map { rt in
-            DiagnosticsExporter.AccountState(config: rt.config, vmState: "\(rt.vmState)", netConnected: rt.netConnected,
-                                             lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan,
-                                             recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil)
-        }
+        let states = runtimes.map(Self.diagnosticsAccountState(for:))
         maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: hostHooks.mainWindow())
     }
 
