@@ -1806,4 +1806,228 @@ final class WeakNetworkObservabilityTests: XCTestCase {
         defer { offlineRT.teardown(error: nil) }
         XCTAssertNil(AppModel.diagnosticsAccountState(for: offlineRT).gatewayWeakNetwork)
     }
+
+    @MainActor
+    func testDiagnosticsSnapshotRejectsStaleCacheDuringOffMainRevocationWindow() throws {
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let config = makeDirectSocksConfig(latencyMs: 110)
+        try store.save(config)
+        let rt = AccountRuntime(config: config, store: store)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "wk-rev-win-cb")) { _ in }
+        defer {
+            rt.teardown(error: nil)
+            gw.stop()
+        }
+
+        let stats = Gateway.HealthStats(
+            generation: 7, nowMonotonicMs: 25_000, lastAdmitMs: 800, totalRounds: 1,
+            samples: [
+                sample(seq: 1, ms: 20_000, trigger: .stall, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 320),
+            ]
+        )
+        rt.gatewayHealthPollIntervalForTesting = 60
+        rt.fetchGatewayHealthStatsForTesting = { _, done in done(.success(stats)) }
+        rt.attachGatewayForTesting(gw)
+        let attempt = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        let instance = try XCTUnwrap(rt.readyVM)
+        rt.gatewayDidArm(60, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 60, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        // Live online session exposes accepted snapshot.
+        XCTAssertEqual(rt.gatewayWeakNetworkDiagnostics()?.snapshot?.generation, 7)
+
+        // Case 1: Pending host path outage set before pause/clear finishes -> no stale cache exported.
+        rt.pendingHostPath = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
+        XCTAssertNil(rt.gatewayWeakNetworkDiagnostics())
+        XCTAssertNil(AppModel.diagnosticsAccountState(for: rt).gatewayWeakNetwork)
+        rt.pendingHostPath = nil
+        XCTAssertEqual(rt.gatewayWeakNetworkDiagnostics()?.snapshot?.generation, 7)
+
+        // Case 2: Off-main Rust forwarding revocation before main actor settles -> no stale cache exported.
+        rt.netGate.revokeForwarding(ifCurrent: rt.netGeneration)
+        XCTAssertNotNil(rt.gatewayHealthSnapshotCache, "main actor cleanup has not run yet")
+        XCTAssertNil(rt.gatewayWeakNetworkDiagnostics(), "forwarding revocation must immediately hide stale cache")
+        XCTAssertNil(AppModel.diagnosticsAccountState(for: rt).gatewayWeakNetwork)
+
+        // Re-arm and re-accept snapshot for Case 3.
+        let gen2 = rt.netGate.advance()
+        rt.gatewayDidArm(61, generation: gen2, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 61, instance: instance)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(rt.gatewayWeakNetworkDiagnostics()?.snapshot?.generation, 7)
+
+        // Case 3: Off-main netGate.advance() (generation bump) before main actor settles -> no stale cache exported.
+        _ = rt.netGate.advance()
+        XCTAssertNotNil(rt.gatewayHealthSnapshotCache)
+        XCTAssertNil(rt.gatewayWeakNetworkDiagnostics(), "off-main netGate generation advance must hide stale cache")
+
+        // Re-arm and re-accept snapshot for Case 4.
+        let gen3 = rt.netGeneration
+        rt.gatewayDidArm(62, generation: gen3, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 62, instance: instance)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(rt.gatewayWeakNetworkDiagnostics()?.snapshot?.generation, 7)
+
+        // Case 4: Off-main netGate.close() before main actor cleanup -> no stale cache exported.
+        rt.netGate.close()
+        XCTAssertNotNil(rt.gatewayHealthSnapshotCache)
+        XCTAssertNil(rt.gatewayWeakNetworkDiagnostics(), "closed netGate must immediately hide stale cache")
+        XCTAssertNil(AppModel.diagnosticsAccountState(for: rt).gatewayWeakNetwork)
+    }
+
+    @MainActor
+    func testExportDiagnosticsCapturesLiveAccountStateAfterSavePanelConfirmation() throws {
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let config = makeDirectSocksConfig(latencyMs: 110)
+        try store.save(config)
+
+        let model = try AppModel(paths: paths, secrets: nil)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "wk-panel-cb")) { _ in }
+        defer {
+            rt.teardown(error: nil)
+            gw.stop()
+        }
+
+        var fakeHostNow = ContinuousClock.now
+        rt.monotonicNowForTesting = { fakeHostNow }
+
+        var nextStats = Gateway.HealthStats(
+            generation: 1, nowMonotonicMs: 35_000, lastAdmitMs: 900, totalRounds: 3,
+            samples: [
+                sample(seq: 1, ms: 10_000, firstProofMs: 6_000),
+                sample(seq: 2, ms: 20_000, firstProofMs: 6_000),
+                sample(seq: 3, ms: 30_000, firstProofMs: 6_000),
+            ]
+        )
+        rt.gatewayHealthPollIntervalForTesting = 60
+        rt.fetchGatewayHealthStatsForTesting = { _, done in
+            let snap = nextStats
+            done(.success(snap))
+        }
+        rt.attachGatewayForTesting(gw)
+        let attempt = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        let instance = try XCTUnwrap(rt.readyVM)
+        rt.gatewayDidArm(70, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 70, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(rt.gatewayNetworkDegraded)
+
+        // Sub-check A: Cancelling the save panel never invokes collectAccounts.
+        var cancelCollectCalls = 0
+        var pendingCancelConfirm: (@MainActor (NSApplication.ModalResponse, URL?) -> Void)?
+        model.maintenance.presentDiagnosticsSavePanelForTesting = { _, _, confirm in
+            pendingCancelConfirm = confirm
+        }
+        model.maintenance.exportDiagnostics(
+            collectAccounts: {
+                cancelCollectCalls += 1
+                return []
+            },
+            secretStore: .file,
+            window: nil
+        )
+        XCTAssertEqual(cancelCollectCalls, 0, "collectAccounts must not run before save panel confirmation")
+        pendingCancelConfirm?(.cancel, nil)
+        XCTAssertEqual(cancelCollectCalls, 0, "cancelled save panel must never invoke collectAccounts")
+
+        // Sub-check B: While save panel is open via AppModel.exportDiagnostics(), network disconnects & reconnects
+        // to generation 2; confirming the panel MUST export generation 2 (not stale pre-panel generation 1).
+        var pendingConfirm: (@MainActor (NSApplication.ModalResponse, URL?) -> Void)?
+        model.maintenance.presentDiagnosticsSavePanelForTesting = { _, _, confirm in
+            pendingConfirm = confirm
+        }
+
+        let exportDone = expectation(description: "diagnostics zip exported")
+        var exportResult: Result<URL, Error>?
+        model.maintenance.onDiagnosticsExportFinishedForTesting = { res in
+            exportResult = res
+            exportDone.fulfill()
+        }
+
+        model.exportDiagnostics()
+        XCTAssertNotNil(pendingConfirm, "save panel hook must have been presented")
+        XCTAssertFalse(model.maintenance.exporting)
+
+        // Mutate state while user is sitting in the save panel: pause -> reconnect to gen 2 -> advance clock 1.5s.
+        rt.pauseNetwork(pauseGateway: false)
+        nextStats = Gateway.HealthStats(
+            generation: 2, nowMonotonicMs: 12_000, lastAdmitMs: 650, totalRounds: 1,
+            samples: [
+                sample(seq: 1, ms: 9_000, trigger: .stall, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 260),
+            ]
+        )
+        rt.gatewayDidArm(71, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 71, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        fakeHostNow = fakeHostNow.advanced(by: .milliseconds(1_500))
+
+        let zipURL = root.appendingPathComponent("deferred-diag.zip")
+        pendingConfirm?(.OK, zipURL)
+        wait(for: [exportDone], timeout: 10)
+        _ = try XCTUnwrap(exportResult).get()
+
+        // Extract accounts.json from exported zip and verify post-confirmation gen 2 snapshot & fresh age.
+        let extractDir = root.appendingPathComponent("extracted-diag", isDirectory: true)
+        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let unzip = Process()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        unzip.arguments = ["-x", "-k", zipURL.path, extractDir.path]
+        try unzip.run()
+        unzip.waitUntilExit()
+        XCTAssertEqual(unzip.terminationStatus, 0)
+
+        let accountsData = try Data(contentsOf: extractDir.appendingPathComponent("cchouse-diagnostics/accounts.json"))
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: accountsData) as? [[String: Any]])
+        let first = try XCTUnwrap(parsed.first)
+        let gwDiag = try XCTUnwrap(first["gateway_weak_network"] as? [String: Any])
+        XCTAssertEqual(gwDiag["generation"] as? Int, 2, "must export post-confirmation generation, not stale pre-panel gen 1")
+        XCTAssertEqual(gwDiag["last_admit_ms"] as? Int, 650)
+        XCTAssertEqual(gwDiag["gateway_degraded"] as? Bool, false)
+        XCTAssertEqual(gwDiag["snapshot_age_ms"] as? Int, 1_500)
+
+        // Sub-check C: If network disconnects/pauses while save panel is open, confirming exports NO stale gateway block.
+        let exportDone2 = expectation(description: "diagnostics zip exported after disconnect")
+        var exportResult2: Result<URL, Error>?
+        model.maintenance.onDiagnosticsExportFinishedForTesting = { res in
+            exportResult2 = res
+            exportDone2.fulfill()
+        }
+        pendingConfirm = nil
+        model.exportDiagnostics()
+        XCTAssertNotNil(pendingConfirm)
+
+        rt.pauseNetwork(pauseGateway: false)
+        let zipURL2 = root.appendingPathComponent("deferred-diag-paused.zip")
+        pendingConfirm?(.OK, zipURL2)
+        wait(for: [exportDone2], timeout: 10)
+        _ = try XCTUnwrap(exportResult2).get()
+
+        let extractDir2 = root.appendingPathComponent("extracted-diag-paused", isDirectory: true)
+        try FileManager.default.createDirectory(at: extractDir2, withIntermediateDirectories: true)
+        let unzip2 = Process()
+        unzip2.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        unzip2.arguments = ["-x", "-k", zipURL2.path, extractDir2.path]
+        try unzip2.run()
+        unzip2.waitUntilExit()
+        XCTAssertEqual(unzip2.terminationStatus, 0)
+
+        let accountsData2 = try Data(contentsOf: extractDir2.appendingPathComponent("cchouse-diagnostics/accounts.json"))
+        let parsed2 = try XCTUnwrap(try JSONSerialization.jsonObject(with: accountsData2) as? [[String: Any]])
+        let first2 = try XCTUnwrap(parsed2.first)
+        XCTAssertEqual(first2["net_connected"] as? Bool, false)
+        XCTAssertNil(first2["gateway_weak_network"], "disconnecting while save panel is open must not export stale gateway cache")
+    }
 }

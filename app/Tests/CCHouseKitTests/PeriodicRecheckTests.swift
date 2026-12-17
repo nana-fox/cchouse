@@ -231,4 +231,25 @@ final class PeriodicRecheckTests: XCTestCase {
         XCTAssertFalse(clean.contains("gateway_weak_unknown"))
         XCTAssertTrue(clean.contains("已省略 4 行"))
     }
+
+    func testNetworkEventLogSanitizerRejectsTimestampSuffixLeakageAndCanonicalizes() {
+        let raw = """
+        2026-12-17T08:00:00Z net: gateway_weak_on
+        2026-12-17T08:00:01Z/private/demo net: gateway_weak_on
+        2026-12-17T08:00:02Z192.168.1.5 net: gateway_weak_off_active
+        2026-12-17T08:00:03Z:10.0.0.42 net: gateway_weak_off_window
+        2026-12-17T08:00:04+08:00/private/secret net: gateway_weak_reset
+        2026-12-17T16:00:05+08:00 net: gateway_weak_reset
+        """
+        let clean = NetworkEventLog.sanitizedLog(raw)
+        XCTAssertTrue(clean.contains("2026-12-17T08:00:00Z net: gateway_weak_on"))
+        // Valid offset timestamp is canonicalized via ISO8601DateFormatter rather than echoing raw input slices.
+        XCTAssertTrue(clean.contains("2026-12-17T08:00:05Z net: gateway_weak_reset"))
+        XCTAssertFalse(clean.contains("+08:00"))
+        XCTAssertFalse(clean.contains("/private/demo"))
+        XCTAssertFalse(clean.contains("/private/secret"))
+        XCTAssertFalse(clean.contains("192.168.1.5"))
+        XCTAssertFalse(clean.contains("10.0.0.42"))
+        XCTAssertTrue(clean.contains("已省略 4 行"))
+    }
 }

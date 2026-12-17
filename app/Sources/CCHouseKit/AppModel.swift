@@ -1629,8 +1629,13 @@ final class AppModel: ObservableObject {
 
     func exportDiagnostics() {
         guard canPresentGlobalSheet else { return }
-        let states = runtimes.map(Self.diagnosticsAccountState(for:))
-        maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: hostHooks.mainWindow())
+        maintenance.exportDiagnostics(
+            collectAccounts: { [weak self] in
+                self?.runtimes.map(Self.diagnosticsAccountState(for:)) ?? []
+            },
+            secretStore: store.secrets.kind,
+            window: hostHooks.mainWindow()
+        )
     }
 
     func refreshDiskUsage() {

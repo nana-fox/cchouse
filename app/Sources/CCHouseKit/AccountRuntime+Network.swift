@@ -222,8 +222,17 @@ extension AccountRuntime {
 
     /// Pure-value sanitized diagnostics snapshot built from the cached accepted gateway poll
     /// plus live dual-source degraded & dismissal flags (zero FFI, zero `@Published` writes).
+    /// Synchronously re-verifies live online polling eligibility (including off-main `netGate`
+    /// revocation) so an export taken in the revocation-to-main-actor cleanup window never
+    /// exposes a stale cached snapshot.
     func gatewayWeakNetworkDiagnostics() -> GatewayWeakNetworkDiagnostics? {
-        guard mode == .fixedNode else { return nil }
+        guard mode == .fixedNode,
+              isGatewayHealthPollingEligible,
+              netGate.acceptsTraffic,
+              gateway?.hasFlushFailed != true,
+              !hostRevocation.isFlushFailed(for: readyVM) else {
+            return nil
+        }
         let snapshot: GatewayWeakNetworkDiagnostics.Snapshot? = gatewayHealthSnapshotCache.map { cache in
             let elapsed = cache.acceptedAt.duration(to: currentMonotonicNow())
             return GatewayWeakNetworkDiagnostics.Snapshot(

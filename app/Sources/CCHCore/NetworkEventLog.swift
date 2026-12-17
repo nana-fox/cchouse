@@ -119,6 +119,37 @@ public final class NetworkEventLog: @unchecked Sendable {
         }
     }
 
+    /// Strict structural check for an ISO-8601 internet timestamp with no trailing suffix
+    /// (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS±HH:MM`). Foundation's `ISO8601DateFormatter`
+    /// ignores trailing characters after the timezone specifier, so we reject suffixes explicitly
+    /// and always re-format the parsed `Date` when emitting sanitized lines.
+    private static func isStrictISO8601Timestamp(_ s: Substring) -> Bool {
+        let bytes = Array(s.utf8)
+        let count = bytes.count
+        guard count == 20 || count == 25 else { return false }
+        func isDigit(_ i: Int) -> Bool { bytes[i] >= 0x30 && bytes[i] <= 0x39 }
+        guard isDigit(0), isDigit(1), isDigit(2), isDigit(3),
+              bytes[4] == 0x2D, // '-'
+              isDigit(5), isDigit(6),
+              bytes[7] == 0x2D, // '-'
+              isDigit(8), isDigit(9),
+              bytes[10] == 0x54, // 'T'
+              isDigit(11), isDigit(12),
+              bytes[13] == 0x3A, // ':'
+              isDigit(14), isDigit(15),
+              bytes[16] == 0x3A, // ':'
+              isDigit(17), isDigit(18) else {
+            return false
+        }
+        if count == 20 {
+            return bytes[19] == 0x5A // 'Z'
+        }
+        return (bytes[19] == 0x2B || bytes[19] == 0x2D) // '+' or '-'
+            && isDigit(20) && isDigit(21)
+            && bytes[22] == 0x3A // ':'
+            && isDigit(23) && isDigit(24)
+    }
+
     /// Strict allowlist filter for diagnostics export: only `<ISO8601> net: <known-event>` lines survive.
     public static func sanitizedLog(_ raw: String) -> String {
         let iso = ISO8601DateFormatter()
@@ -130,12 +161,13 @@ public final class NetworkEventLog: @unchecked Sendable {
             let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
             guard parts.count == 3,
                   parts[1] == "net:",
-                  iso.date(from: String(parts[0])) != nil,
-                  allLabels.contains(String(parts[2])) else {
+                  isStrictISO8601Timestamp(parts[0]),
+                  let parsedDate = iso.date(from: String(parts[0])),
+                  let event = Event(rawValue: String(parts[2])) else {
                 dropped += 1
                 continue
             }
-            kept.append("\(parts[0]) net: \(parts[2])")
+            kept.append("\(iso.string(from: parsedDate)) net: \(event.rawValue)")
         }
         if dropped > 0 {
             kept.append("# （已省略 \(dropped) 行非标准网络事件日志）")
