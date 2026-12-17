@@ -1,5 +1,6 @@
 import CCHCore
 import CCHGateway
+import Darwin
 import Foundation
 import XCTest
 @testable import CCHouseKit
@@ -298,10 +299,28 @@ final class NetworkErrorSplitTests: XCTestCase {
         rt.networkError = priorNetError
         rt.lastError = folderReason
 
-        // Seal account writes so persistNodeBinding throws before reaching the online hot-bind clear.
-        store.closeAccountWrites()
+        // Fail the prepared journal write after staging the replacement, before commit,
+        // exercising the real persistence failure & rollback path in persistNodeBinding.
+        let originalSecret = try XCTUnwrap(try store.secrets.load(rt.id))
+        let originalConfig = try store.load(rt.id)
+        let journal = store.paths.accountsDir.appendingPathComponent(".txn/\(rt.id.rawValue)/op.json").path
+        var rolledBack = false
+        store.diskCheckpoint = { point in
+            if point == "node.secret" { XCTAssertEqual(chflags(journal, UInt32(UF_IMMUTABLE)), 0) }
+            if point == "node.rollbackSecret" {
+                XCTAssertEqual(chflags(journal, 0), 0)
+                rolledBack = true
+            }
+        }
+        defer { chflags(journal, 0) }
         let nextSecret = ProxySecret(exit: "socks5://198.51.100.30:1080")
         XCTAssertThrowsError(try rt.applyNewNode(secret: nextSecret, node: try NodeURI.parse(nextSecret.exit).get(), probe: nil))
+        XCTAssertTrue(rolledBack, "must exercise real persistence failure and rollback in persistNodeBinding")
+        XCTAssertFalse(store.bindingPending(rt.id))
+        XCTAssertEqual(try store.load(rt.id), originalConfig)
+        XCTAssertEqual(try store.secrets.load(rt.id), originalSecret)
+        XCTAssertFalse(rt.hostRevocation.netGate.acceptsTraffic)
+        XCTAssertTrue(rt.showsDisconnect)
         XCTAssertEqual(rt.networkError, priorNetError, "failed node persistence must not clear existing networkError")
         XCTAssertEqual(rt.lastError, folderReason)
     }
