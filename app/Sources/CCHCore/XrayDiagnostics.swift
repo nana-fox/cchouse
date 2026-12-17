@@ -5,13 +5,16 @@ import Foundation
 /// fragments on errors, and no redactor reliably covers every JSON-escaped / URL-encoded spelling of
 /// a node credential). The raw text is dropped in memory; the log contains only strings from this file.
 public enum XrayDiagnostics {
+    /// Persisted/exported diagnostic label for confirmed REALITY real-certificate validation failure.
+    public static let realityValidationFailureLabel = "REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）"
+
     /// Failure causes, checked in order on error / warning lines; the first match wins.
     /// The supervised child runs at `info` (XrayConfig.withDiagnosticsLogging): Xray reports outbound
     /// dial / handshake failures at that level, so they are classified here instead of vanishing.
     /// Routine Info lines (dialing, detours) carry no error marker and are dropped.
     static let causes: [(needles: [String], label: String)] = [
         (["failed to parse", "failed to load config", "invalid config", "unknown field", "failed to build"], "配置被拒绝"),
-        (["received real certificate", "processed invalid connection"], "REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）"),
+        (["received real certificate", "processed invalid connection"], realityValidationFailureLabel),
         (["auth method not supported"], "代理认证方式不受支持"),
         (["authenticat", "invalid user", "unauthorized", "bad password", "auth failed", "server rejects account"], "上游认证失败"),
         (["reality", "tls", "handshake", "certificate", "x509"], "TLS/REALITY 握手失败"),
@@ -36,10 +39,15 @@ public enum XrayDiagnostics {
     /// Failure categories representing confirmed node config, REALITY validation, or auth errors
     /// that can arm the degraded latch window. Broad `TLS/REALITY 握手失败` is intentionally excluded.
     public static let tlsOrAuthFailureLabels: Set<String> = [
-        "REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）",
+        realityValidationFailureLabel,
         "上游认证失败",
         "配置被拒绝",
     ]
+
+    /// Maps diagnostic labels for wizard error display without changing persisted or exported keys.
+    public static func wizardDisplayReason(for label: String) -> String {
+        label == realityValidationFailureLabel ? "REALITY 校验失败（收到真实证书）" : label
+    }
 
     /// In-memory sliding-window snapshot of recent categorized Xray failures (labels + counts only).
     public struct RecentFailureSummary: Equatable, Sendable {

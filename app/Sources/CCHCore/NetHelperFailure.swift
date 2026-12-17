@@ -114,11 +114,14 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
         }
     }
 
+    /// Self-contained guidance when Xray confirms a REALITY validation failure (received real certificate).
+    public static let realityValidationMessage = "REALITY 校验未通过，连接已阻止。请先核对链接中的 pbk、sni 和 sid，并检查连接是否被重定向；若参数无误且其他客户端可用，请向节点提供方确认兼容的 TLS 指纹（fp），替换链接中已有 fp 参数（无 fp 时在 # 片段前补充）后重新检测。"
+
     /// User-facing hint for kinds whose helper text may still be generic.
     public var hint: String? {
         switch kind {
         case .upstreamConnect: return "请确认网络地址和端口可连接；经中转连接时，中转网络也要可用。"
-        case .tlsHandshake: return "请核对 VLESS REALITY 的 pbk / sni / sid / flow 是否与服务端一致，或连接是否被拦截。"
+        case .tlsHandshake: return "请核对服务端证书、SNI 或连接是否被拦截；若使用 VLESS REALITY，请核对 pbk / sni / sid 及兼容的 TLS 指纹（fp）。"
         case .proxyAuth: return "请核对网络的用户名、密码或 UUID。"
         case .dnsProbe: return "经此网络的 TCP 网址解析（53 / 443 端口）未通过，请确认网络支持 TCP 转发并能返回有效解析结果。"
         case .dnsHijack: return "若连接的是本机 Clash / Surge 等软件端口，请关闭其 fake-ip，或换用远程网络。"
@@ -131,7 +134,7 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
 
     public var description: String {
         var s = message.isEmpty ? title : "\(title)：\(message)"
-        if let hint, !message.contains(hint) { s += "\n" + hint }
+        if let hint, !message.contains(hint), message != Self.realityValidationMessage { s += "\n" + hint }
         return s
     }
 }

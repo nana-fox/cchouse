@@ -314,6 +314,11 @@ public enum NodeCheckReport {
               xrayFailures.contains(where: { $0.contains("REALITY") || $0.contains("TLS") }) else { return error }
         f.kind = .tlsHandshake
         f.code = "tls_handshake_failed"
+        if xrayFailures.contains(XrayDiagnostics.realityValidationFailureLabel) {
+            f.message = NetHelperFailure.realityValidationMessage
+        } else {
+            f.message = "上游连接在 TLS/REALITY 握手阶段失败"
+        }
         return ProxyProbe.ProbeError.nethelper(f)
     }
 
@@ -386,7 +391,10 @@ public enum NodeCheckReport {
     /// Full multi-line message for the error bar (complete text, selectable).
     public static func message(for error: Error, at step: NodeCheckStep, xrayDiagnostics: [String] = []) -> String {
         var lines = ["「\(step.title)」未通过：\(error)"]
-        if !xrayDiagnostics.isEmpty { lines.append("详细原因：" + xrayDiagnostics.joined(separator: "、")) }
+        if !xrayDiagnostics.isEmpty {
+            let reasons = xrayDiagnostics.map(XrayDiagnostics.wizardDisplayReason(for:))
+            lines.append("详细原因：" + reasons.joined(separator: "、"))
+        }
         return lines.joined(separator: "\n")
     }
 }

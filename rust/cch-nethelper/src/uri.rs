@@ -417,4 +417,41 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn vless_reality_fingerprint_passthrough_and_defaults() {
+        let base = "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=reality&sni=example.com&pbk=0123456789abcdef0123456789abcdef0123456789a&sid=abcd";
+        let cases = [
+            ("", "chrome"),
+            ("&fp=", "chrome"),
+            ("&fp=hellochrome_120", "hellochrome_120"),
+            ("&fp=HelloChrome_120", "HelloChrome_120"),
+            ("&fp=hellochrome%5F120", "hellochrome_120"),
+            ("&fp=hellochrome_120&fp=", "chrome"),
+            ("&fp=chrome&fp=hellochrome_120", "hellochrome_120"),
+            ("&fp=bogus_fp_123", "bogus_fp_123"),
+        ];
+
+        for (query_suffix, expected_fp) in cases {
+            let uri = format!("{base}{query_suffix}#node");
+            let node = parse_uri(&uri).unwrap_or_else(|e| panic!("{uri} failed: {e:?}"));
+            let rendered = crate::render(RenderRequest {
+                listen_port: 10808,
+                exit: node,
+                front: None,
+                local_auth: Some(Auth {
+                    username: "fixture-user".into(),
+                    password: "fixture-password".into(),
+                }),
+            })
+            .unwrap_or_else(|e| panic!("{uri} render failed: {e:?}"));
+            crate::config::validate(&rendered)
+                .unwrap_or_else(|e| panic!("{uri} validate failed: {e:?}"));
+            assert_eq!(
+                rendered["outbounds"][1]["streamSettings"]["realitySettings"]["fingerprint"],
+                expected_fp,
+                "uri: {uri}"
+            );
+        }
+    }
 }
