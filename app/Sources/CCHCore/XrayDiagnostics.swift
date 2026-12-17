@@ -12,7 +12,8 @@ public enum XrayDiagnostics {
     static let causes: [(needles: [String], label: String)] = [
         (["failed to parse", "failed to load config", "invalid config", "unknown field", "failed to build"], "配置被拒绝"),
         (["received real certificate", "processed invalid connection"], "REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）"),
-        (["authenticat", "invalid user", "unauthorized", "bad password", "auth failed"], "上游认证失败"),
+        (["auth method not supported"], "代理认证方式不受支持"),
+        (["authenticat", "invalid user", "unauthorized", "bad password", "auth failed", "server rejects account"], "上游认证失败"),
         (["reality", "tls", "handshake", "certificate", "x509"], "TLS/REALITY 握手失败"),
         (["connection refused", "i/o timeout", "timed out", "timeout", "no route", "network is unreachable",
           "failed to dial", "failed to open connection", "connection reset", "eof"], "连接上游失败"),
@@ -73,6 +74,31 @@ public enum XrayDiagnostics {
         }
     }
 
+    /// In-memory-only high-precision outbound SOCKS5 evidence extracted from Xray's exact
+    /// client-side error lines. Never written to disk and never inferred from broad auth labels.
+    public enum StrongEvidence: String, Hashable, Equatable, Sendable {
+        case socksAccountRejected
+        case socksAuthMethodUnsupported
+    }
+
+    /// Thread-safe, per-child diagnostic snapshot (memory only).
+    public struct DiagnosticSnapshot: Equatable, Sendable {
+        public let sessionID: UUID
+        public let failures: [String]
+        public let strongEvidence: Set<StrongEvidence>
+
+        public init(sessionID: UUID = UUID(), failures: [String] = [], strongEvidence: Set<StrongEvidence> = []) {
+            self.sessionID = sessionID
+            self.failures = failures
+            self.strongEvidence = strongEvidence
+        }
+    }
+
+    private static let tlsOrRealityNeedles = [
+        "received real certificate", "processed invalid connection",
+        "reality", "tls", "handshake", "certificate", "x509",
+    ]
+
     /// The category of one output line, or nil for routine lines (info, access logs).
     public static func category(of line: String) -> String? {
         let l = line.lowercased()
@@ -80,6 +106,47 @@ public enum XrayDiagnostics {
         if hasErrorMarker(in: l) { return cause ?? "其他错误" }
         if l.contains(" started") { return "已启动" }
         if l.contains("[warning]") { return cause ?? "警告" }
+        return nil
+    }
+
+    /// Extracts strong outbound SOCKS5 evidence from a single Xray output line, or `nil`.
+    /// Requires outbound context (`app/proxyman/outbound`), `proxy/socks`, an error marker,
+    /// no mixed TLS/REALITY markers, and an exact trailing SOCKS5 error phrase.
+    public static func strongEvidence(of line: String) -> StrongEvidence? {
+        let l = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !l.isEmpty,
+              hasErrorMarker(in: l),
+              !l.contains("app/proxyman/inbound"),
+              !tlsOrRealityNeedles.contains(where: l.contains),
+              let outRange = l.range(of: "app/proxyman/outbound"),
+              let socksRange = l.range(of: "proxy/socks", range: outRange.upperBound..<l.endIndex) else {
+            return nil
+        }
+        let afterSocks = socksRange.upperBound..<l.endIndex
+        let accountPrefix = "server rejects account: "
+        if let range = l.range(of: accountPrefix, options: .backwards, range: afterSocks) {
+            let boundaryOK = range.lowerBound == socksRange.upperBound
+                || l[l.index(before: range.lowerBound)] == " "
+                || l[l.index(before: range.lowerBound)] == ":"
+            let statusText = l[range.upperBound...]
+            if boundaryOK,
+               !statusText.isEmpty,
+               statusText.allSatisfy({ $0.isASCII && $0.isNumber }),
+               let status = UInt64(statusText),
+               status > 0 {
+                return .socksAccountRejected
+            }
+        }
+        let methodSuffix = "auth method not supported."
+        if l.hasSuffix(methodSuffix),
+           let suffixStart = l.index(l.endIndex, offsetBy: -methodSuffix.count, limitedBy: socksRange.upperBound) {
+            let boundaryOK = suffixStart == socksRange.upperBound
+                || l[l.index(before: suffixStart)] == " "
+                || l[l.index(before: suffixStart)] == ":"
+            if boundaryOK {
+                return .socksAuthMethodUnsupported
+            }
+        }
         return nil
     }
 
@@ -144,11 +211,13 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
 
     private static let maxRecentFailureEvents = 4096
 
+    public let sessionID = UUID()
     private let lock = NSLock()
     private let sink: Sink
     private var pending = Data()
     private var last: String?
     private var seenFailures: [String] = []
+    private var seenStrongEvidence: Set<XrayDiagnostics.StrongEvidence> = []
     private var recentFailureEvents: [FailureEvent] = []
     private var nextEventSeq: UInt64 = 0
     private var alarmMinSeq: UInt64 = 0
@@ -189,6 +258,20 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
 
     /// Distinct failure categories seen so far, in order (memory only; labels from `XrayDiagnostics`).
     public var failures: [String] { lock.withLock { seenFailures } }
+
+    /// High-precision outbound SOCKS5 evidence seen so far for this child (memory only).
+    public var strongEvidence: Set<XrayDiagnostics.StrongEvidence> { lock.withLock { seenStrongEvidence } }
+
+    /// Atomic snapshot of this child's diagnostic labels and strong outbound evidence (memory only).
+    public var snapshot: XrayDiagnostics.DiagnosticSnapshot {
+        lock.withLock {
+            XrayDiagnostics.DiagnosticSnapshot(
+                sessionID: sessionID,
+                failures: seenFailures,
+                strongEvidence: seenStrongEvidence
+            )
+        }
+    }
 
     /// Clears any active degraded latch and advances the alert baseline so earlier failures cannot
     /// arm the degraded state later. In-window categorized counts stay intact for diagnostics export.
@@ -287,9 +370,13 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
     }
 
     private func classify(_ line: Data) -> Bool {
-        guard let label = XrayDiagnostics.category(of: String(decoding: line, as: UTF8.self)) else { return false }
+        let text = String(decoding: line, as: UTF8.self)
+        guard let label = XrayDiagnostics.category(of: text) else { return false }
         let now = clock()
         var recordedFailure = false
+        if let evidence = XrayDiagnostics.strongEvidence(of: text) {
+            seenStrongEvidence.insert(evidence)
+        }
         if XrayDiagnostics.failureLabels.contains(label) {
             pruneRecentFailuresLocked(now: now)
             expireLatchIfNeededLocked(now: now)
