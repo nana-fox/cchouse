@@ -1,6 +1,7 @@
 import AppKit
 import CCHCore
 import CCHGateway
+import Combine
 import SwiftUI
 import XCTest
 @testable import CCHouseKit
@@ -1125,5 +1126,684 @@ final class WeakNetworkObservabilityTests: XCTestCase {
 
         rt.markNodeReplaced()
         XCTAssertFalse(rt.isDegradedNetworkBannerDismissed, "markNodeReplaced must clear user dismissal memory")
+    }
+
+    // MARK: - #530 Gateway weak-network observability, event transitions & structured diagnostics
+
+    private func readNetworkEventLabels(paths: CCHPaths, accountID: AccountID) -> [String] {
+        let logURL = paths.logsDir(accountID).appendingPathComponent("network.log")
+        guard let clean = NetworkEventLog.readSanitized(at: logURL) else { return [] }
+        return clean
+            .split(separator: "\n")
+            .compactMap { line -> String? in
+                let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+                guard parts.count == 3, parts[1] == "net:" else { return nil }
+                return String(parts[2])
+            }
+    }
+
+    func testGatewayWeakNetworkEvaluatorBatchedVsSplitWithNewSlowAfterRecovery() {
+        // Documents current evaluator contract (without altering thresholds/algorithm):
+        // single generation, lastAdmitMs=600, stall, hadWarm=true, queueWaitMs=0, 12s spacing.
+        // Warm-fallback threshold = clamp(2*600, 4500, 10000) + 2500 = 7000 ms.
+        let three6000 = Gateway.HealthStats(
+            generation: 1, nowMonotonicMs: 40_000, lastAdmitMs: 600, totalRounds: 3,
+            samples: [
+                sample(seq: 1, ms: 12_000, hadWarm: true, startedCold: true, winner: .cold, firstProofMs: 6_000),
+                sample(seq: 2, ms: 24_000, hadWarm: true, startedCold: true, winner: .cold, firstProofMs: 6_000),
+                sample(seq: 3, ms: 36_000, hadWarm: true, startedCold: true, winner: .cold, firstProofMs: 6_000),
+            ]
+        )
+        let eval6000 = GatewayWeakNetworkEvaluator.evaluate(stats: three6000, previous: nil)
+        XCTAssertFalse(eval6000.state.isDegraded)
+        XCTAssertEqual(eval6000.activeSlowColdCount, 0)
+
+        let three4800Warm = Gateway.HealthStats(
+            generation: 1, nowMonotonicMs: 40_000, lastAdmitMs: 600, totalRounds: 3,
+            samples: [
+                sample(seq: 1, ms: 12_000, hadWarm: true, startedCold: true, winner: .warm, firstProofMs: 4_800),
+                sample(seq: 2, ms: 24_000, hadWarm: true, startedCold: true, winner: .warm, firstProofMs: 4_800),
+                sample(seq: 3, ms: 36_000, hadWarm: true, startedCold: true, winner: .warm, firstProofMs: 4_800),
+            ]
+        )
+        let eval4800Warm = GatewayWeakNetworkEvaluator.evaluate(stats: three4800Warm, previous: nil)
+        XCTAssertFalse(eval4800Warm.state.isDegraded)
+        XCTAssertEqual(eval4800Warm.activeSlowColdCount, 0)
+
+        let slow3Samples = [
+            sample(seq: 1, ms: 12_000, hadWarm: true, startedCold: true, winner: .cold, firstProofMs: 7_600),
+            sample(seq: 2, ms: 24_000, hadWarm: true, startedCold: true, winner: .cold, firstProofMs: 7_600),
+            sample(seq: 3, ms: 36_000, hadWarm: true, startedCold: true, winner: .cold, firstProofMs: 7_600),
+        ]
+        let atSeq3 = Gateway.HealthStats(
+            generation: 1, nowMonotonicMs: 40_000, lastAdmitMs: 600, totalRounds: 3, samples: slow3Samples
+        )
+        let evalSeq3 = GatewayWeakNetworkEvaluator.evaluate(stats: atSeq3, previous: nil)
+        XCTAssertTrue(evalSeq3.state.isDegraded)
+        XCTAssertEqual(evalSeq3.activeSlowColdCount, 3)
+        XCTAssertEqual(evalSeq3.state.recoveredAfterSeq, 0)
+
+        let atSeq5 = Gateway.HealthStats(
+            generation: 1, nowMonotonicMs: 64_000, lastAdmitMs: 600, totalRounds: 5,
+            samples: slow3Samples + [
+                sample(seq: 4, ms: 48_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 500),
+                sample(seq: 5, ms: 60_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 500),
+            ]
+        )
+        let atSeq6 = Gateway.HealthStats(
+            generation: 1, nowMonotonicMs: 76_000, lastAdmitMs: 600, totalRounds: 6,
+            samples: atSeq5.samples + [
+                sample(seq: 6, ms: 72_000, hadWarm: true, startedCold: true, winner: .cold, firstProofMs: 7_600),
+            ]
+        )
+
+        // Split evaluation (seq 3 -> 5 -> 6): seq 5 advances cutoff to 5, so seq 6 counts as only 1 active slow.
+        let splitSeq5 = GatewayWeakNetworkEvaluator.evaluate(stats: atSeq5, previous: evalSeq3.state)
+        XCTAssertFalse(splitSeq5.state.isDegraded)
+        XCTAssertEqual(splitSeq5.state.recoveredAfterSeq, 5)
+        let splitSeq6 = GatewayWeakNetworkEvaluator.evaluate(stats: atSeq6, previous: splitSeq5.state)
+        XCTAssertFalse(splitSeq6.state.isDegraded)
+        XCTAssertEqual(splitSeq6.activeSlowColdCount, 1)
+        XCTAssertEqual(splitSeq6.state.recoveredAfterSeq, 5)
+
+        // Batched evaluation (seq 3 -> directly 6): evaluator scans after latest slow sample (seq 6),
+        // skipping the intermediate seq 4..5 healthy pair and keeping 4 slow samples degraded.
+        let batchedSeq6 = GatewayWeakNetworkEvaluator.evaluate(stats: atSeq6, previous: evalSeq3.state)
+        XCTAssertTrue(batchedSeq6.state.isDegraded)
+        XCTAssertEqual(batchedSeq6.activeSlowColdCount, 4)
+        XCTAssertEqual(batchedSeq6.state.recoveredAfterSeq, 0)
+    }
+
+    @MainActor
+    func testGatewayWeakNetworkTransitionEventLoggingExactness() throws {
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let config = makeDirectSocksConfig(latencyMs: 110)
+        try store.save(config)
+        let rt = AccountRuntime(config: config, store: store)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "wk-events-cb")) { _ in }
+        defer {
+            rt.teardown(error: nil)
+            gw.stop()
+        }
+
+        var nextStats = Gateway.HealthStats(generation: 1, nowMonotonicMs: 5_000, lastAdmitMs: 900, totalRounds: 0, samples: [])
+        rt.gatewayHealthPollIntervalForTesting = 60
+        rt.fetchGatewayHealthStatsForTesting = { _, done in
+            let snap = nextStats
+            done(.success(snap))
+        }
+        rt.attachGatewayForTesting(gw)
+        let attempt = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        let instance = try XCTUnwrap(rt.readyVM)
+        rt.gatewayDidArm(30, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 30, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        // 1. Healthy start: only `connected`, no weak-network events.
+        XCTAssertEqual(readNetworkEventLabels(paths: paths, accountID: config.id), ["connected"])
+
+        // 2. false -> false with batched active recovery (3 slow + 2 healthy in one poll):
+        //    advances cutoff to 5 without EVER fabricating gateway_weak_on / gateway_weak_off_active.
+        let batchedRecovery = [
+            sample(seq: 1, ms: 10_000, firstProofMs: 6_000),
+            sample(seq: 2, ms: 15_000, firstProofMs: 6_000),
+            sample(seq: 3, ms: 20_000, firstProofMs: 6_000),
+            sample(seq: 4, ms: 25_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 300),
+            sample(seq: 5, ms: 30_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 300),
+        ]
+        nextStats = Gateway.HealthStats(generation: 1, nowMonotonicMs: 32_000, lastAdmitMs: 900, totalRounds: 5, samples: batchedRecovery)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(rt.gatewayWeakNetworkState?.recoveredAfterSeq, 5)
+        XCTAssertEqual(readNetworkEventLabels(paths: paths, accountID: config.id), ["connected"])
+
+        // 3. false -> true: exactly 1 `gateway_weak_on`.
+        let slowRound1 = batchedRecovery + [
+            sample(seq: 6, ms: 40_000, firstProofMs: 6_000),
+            sample(seq: 7, ms: 50_000, firstProofMs: 6_000),
+            sample(seq: 8, ms: 60_000, firstProofMs: 6_000),
+        ]
+        nextStats = Gateway.HealthStats(generation: 1, nowMonotonicMs: 62_000, lastAdmitMs: 900, totalRounds: 8, samples: slowRound1)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(readNetworkEventLabels(paths: paths, accountID: config.id), ["connected", "gateway_weak_on"])
+
+        // 4. Duplicate snapshot while already degraded: MUST NOT emit a duplicate `gateway_weak_on`.
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(readNetworkEventLabels(paths: paths, accountID: config.id), ["connected", "gateway_weak_on"])
+
+        // 5. true -> false via active recovery (recoveredAfterSeq advances 5 -> 10): exactly 1 `gateway_weak_off_active`.
+        let activeRecovered = slowRound1 + [
+            sample(seq: 9, ms: 66_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 300),
+            sample(seq: 10, ms: 72_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 280),
+        ]
+        nextStats = Gateway.HealthStats(generation: 1, nowMonotonicMs: 75_000, lastAdmitMs: 900, totalRounds: 10, samples: activeRecovered)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            ["connected", "gateway_weak_on", "gateway_weak_off_active"]
+        )
+
+        // Duplicate recovered poll: no extra event.
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            ["connected", "gateway_weak_on", "gateway_weak_off_active"]
+        )
+
+        // 6. Re-degrade (false -> true), then expire by sliding window (recoveredAfterSeq unchanged):
+        //    exactly 1 `gateway_weak_on` followed by 1 `gateway_weak_off_window`.
+        let slowRound2 = activeRecovered + [
+            sample(seq: 11, ms: 80_000, firstProofMs: 6_000),
+            sample(seq: 12, ms: 90_000, firstProofMs: 6_000),
+            sample(seq: 13, ms: 100_000, firstProofMs: 6_000),
+        ]
+        nextStats = Gateway.HealthStats(generation: 1, nowMonotonicMs: 102_000, lastAdmitMs: 900, totalRounds: 13, samples: slowRound2)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(rt.gatewayNetworkDegraded)
+
+        nextStats = Gateway.HealthStats(generation: 1, nowMonotonicMs: 80_000 + 180_001, lastAdmitMs: 900, totalRounds: 13, samples: slowRound2)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(rt.gatewayWeakNetworkState?.recoveredAfterSeq, 10)
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            ["connected", "gateway_weak_on", "gateway_weak_off_active", "gateway_weak_on", "gateway_weak_off_window"]
+        )
+
+        // 7. Pause while NOT degraded: MUST NOT emit `gateway_weak_reset`.
+        rt.pauseNetwork(pauseGateway: false)
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            ["connected", "gateway_weak_on", "gateway_weak_off_active", "gateway_weak_on", "gateway_weak_off_window"]
+        )
+
+        // 8. Reconnect -> degrade -> pauseNetwork while degraded -> exactly 1 `gateway_weak_reset`.
+        let slowGen2 = Gateway.HealthStats(
+            generation: 2, nowMonotonicMs: 40_000, lastAdmitMs: 900, totalRounds: 3,
+            samples: [
+                sample(seq: 1, ms: 10_000, firstProofMs: 6_000),
+                sample(seq: 2, ms: 20_000, firstProofMs: 6_000),
+                sample(seq: 3, ms: 30_000, firstProofMs: 6_000),
+            ]
+        )
+        nextStats = slowGen2
+        rt.gatewayDidArm(31, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 31, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(rt.gatewayNetworkDegraded)
+
+        rt.pauseNetwork(pauseGateway: false)
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            [
+                "connected", "gateway_weak_on", "gateway_weak_off_active", "gateway_weak_on", "gateway_weak_off_window",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+            ]
+        )
+
+        // 9. Reconnect -> degrade -> markNodeReplaced while degraded -> exactly 1 `gateway_weak_reset`.
+        let slowGen3 = Gateway.HealthStats(
+            generation: 3, nowMonotonicMs: 40_000, lastAdmitMs: 900, totalRounds: 3,
+            samples: slowGen2.samples
+        )
+        nextStats = slowGen3
+        rt.gatewayDidArm(32, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 32, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(rt.gatewayNetworkDegraded)
+
+        rt.markNodeReplaced()
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            [
+                "connected", "gateway_weak_on", "gateway_weak_off_active", "gateway_weak_on", "gateway_weak_off_window",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+            ]
+        )
+
+        // 10. Reconnect -> degrade -> stopGatewayHealthPolling (ineligibility) while degraded -> exactly 1 `gateway_weak_reset`.
+        let slowGen4 = Gateway.HealthStats(
+            generation: 4, nowMonotonicMs: 40_000, lastAdmitMs: 900, totalRounds: 3,
+            samples: slowGen2.samples
+        )
+        nextStats = slowGen4
+        rt.netConnected = false
+        rt.gatewayDidArm(33, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 33, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(rt.gatewayNetworkDegraded)
+
+        rt.stopGatewayHealthPolling()
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            [
+                "connected", "gateway_weak_on", "gateway_weak_off_active", "gateway_weak_on", "gateway_weak_off_window",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+            ]
+        )
+
+        // 11. Reconnect -> degrade -> teardown while degraded -> exactly 1 `gateway_weak_reset` (no duplicate across stop/clear).
+        let slowGen5 = Gateway.HealthStats(
+            generation: 5, nowMonotonicMs: 40_000, lastAdmitMs: 900, totalRounds: 3,
+            samples: slowGen2.samples
+        )
+        nextStats = slowGen5
+        rt.netConnected = false
+        rt.gatewayDidArm(34, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 34, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(rt.gatewayNetworkDegraded)
+
+        rt.teardown(error: nil)
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+        XCTAssertEqual(
+            readNetworkEventLabels(paths: paths, accountID: config.id),
+            [
+                "connected", "gateway_weak_on", "gateway_weak_off_active", "gateway_weak_on", "gateway_weak_off_window",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+                "connected", "gateway_weak_on", "gateway_weak_reset",
+            ]
+        )
+    }
+
+    @MainActor
+    func testSnapshotCacheCountersFreshnessTimebasesAndCleanupBoundaries() throws {
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let config = makeDirectSocksConfig(latencyMs: 110)
+        try store.save(config)
+        let rt = AccountRuntime(config: config, store: store)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "wk-cache-cb")) { _ in }
+        defer {
+            rt.teardown(error: nil)
+            gw.stop()
+        }
+
+        var fakeHostNow = ContinuousClock.now
+        rt.monotonicNowForTesting = { fakeHostNow }
+
+        var completions: [@Sendable (Result<Gateway.HealthStats, Gateway.Failure>) -> Void] = []
+        rt.gatewayHealthPollIntervalForTesting = 60
+        rt.fetchGatewayHealthStatsForTesting = { _, done in
+            completions.append(done)
+        }
+        rt.attachGatewayForTesting(gw)
+        let attempt = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        let instance = try XCTUnwrap(rt.readyVM)
+
+        // Session 1 online -> Poll #1 in flight.
+        rt.gatewayDidArm(40, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 40, instance: instance)
+        XCTAssertEqual(completions.count, 1)
+
+        // Poll #1 fails before any snapshot accepted: increments pollFailureCount and exposes failure in diagnostics.
+        completions[0](.failure(.io))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertNil(rt.gatewayHealthSnapshotCache)
+        XCTAssertEqual(rt.gatewayHealthPollFailureCount, 1)
+        XCTAssertEqual(rt.gatewayHealthGenerationMismatchCount, 0)
+        let diagAfterFail = try XCTUnwrap(rt.gatewayWeakNetworkDiagnostics())
+        XCTAssertNil(diagAfterFail.snapshot)
+        XCTAssertEqual(diagAfterFail.pollFailureCount, 1)
+
+        // Observe objectWillChange: steady-state poll acceptance (networkDegraded stays false) MUST NOT fire @Published.
+        var changeCount = 0
+        let cancellable = rt.objectWillChange.sink { _ in changeCount += 1 }
+        defer { cancellable.cancel() }
+
+        // Poll #2 succeeds with generation 2 and 2 samples (1 in-window, 1 outside 180s window) + ring-wrapped totalRounds=150.
+        rt.pollGatewayHealthStatsOnce()
+        XCTAssertEqual(completions.count, 2)
+        let statsGen2 = Gateway.HealthStats(
+            generation: 2,
+            nowMonotonicMs: 300_000,
+            lastAdmitMs: 850,
+            totalRounds: 150,
+            samples: [
+                sample(seq: 23, ms: 50_000, trigger: .fastFail, hadWarm: true, startedCold: true, winner: .cold, queueWaitMs: 120, firstProofMs: 1_500),
+                sample(seq: 150, ms: 292_500, trigger: .stall, hadWarm: true, startedCold: false, winner: .warm, queueWaitMs: 0, firstProofMs: 420),
+            ]
+        )
+        completions[1](.success(statsGen2))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(changeCount, 0, "non-published snapshot cache update must not trigger SwiftUI objectWillChange")
+
+        // Advance host clock by 3.25s while Rust snapshot remains unchanged:
+        // sample.ageMs uses Rust snapshot clock; snapshotAgeMs uses host monotonic clock.
+        fakeHostNow = fakeHostNow.advanced(by: .milliseconds(3_250))
+        let diagGen2 = try XCTUnwrap(rt.gatewayWeakNetworkDiagnostics())
+        let snapGen2 = try XCTUnwrap(diagGen2.snapshot)
+        XCTAssertEqual(snapGen2.generation, 2)
+        XCTAssertEqual(snapGen2.totalRounds, 150)
+        XCTAssertEqual(snapGen2.lastAdmitMs, 850)
+        XCTAssertEqual(snapGen2.recoveredAfterSeq, 0)
+        XCTAssertEqual(snapGen2.activeSlowColdCount, 0)
+        XCTAssertEqual(snapGen2.snapshotAgeMs, 3_250)
+        XCTAssertEqual(snapGen2.windowSampleCount, 1)
+        XCTAssertEqual(snapGen2.earliestSeq, 23)
+        XCTAssertTrue(snapGen2.truncated)
+        XCTAssertEqual(snapGen2.samples.count, 2)
+        XCTAssertEqual(snapGen2.samples[0].seq, 23)
+        XCTAssertEqual(snapGen2.samples[0].ageMs, 250_000)
+        XCTAssertEqual(snapGen2.samples[0].trigger, .fastFail)
+        XCTAssertEqual(snapGen2.samples[0].winner, .cold)
+        XCTAssertEqual(snapGen2.samples[0].queueWaitMs, 120)
+        XCTAssertEqual(snapGen2.samples[0].firstProofMs, 1_500)
+        XCTAssertEqual(snapGen2.samples[1].seq, 150)
+        XCTAssertEqual(snapGen2.samples[1].ageMs, 7_500)
+        XCTAssertEqual(snapGen2.samples[1].trigger, .stall)
+        XCTAssertEqual(snapGen2.samples[1].winner, .warm)
+
+        // Poll #3: backwards generation (1) -> increments generationMismatchCount, preserves gen 2 cache.
+        rt.pollGatewayHealthStatsOnce()
+        XCTAssertEqual(completions.count, 3)
+        completions[2](.success(Gateway.HealthStats(
+            generation: 1, nowMonotonicMs: 310_000, lastAdmitMs: 900, totalRounds: 3,
+            samples: [
+                sample(seq: 1, ms: 300_000, firstProofMs: 8_000),
+                sample(seq: 2, ms: 302_000, firstProofMs: 8_000),
+                sample(seq: 3, ms: 305_000, firstProofMs: 8_000),
+            ]
+        )))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(rt.gatewayHealthGenerationMismatchCount, 1)
+        XCTAssertEqual(rt.gatewayHealthSnapshotCache?.generation, 2)
+        XCTAssertFalse(rt.gatewayNetworkDegraded)
+
+        // Poll #4: forward-jumped generation (3) -> increments generationMismatchCount, preserves gen 2 cache.
+        rt.pollGatewayHealthStatsOnce()
+        XCTAssertEqual(completions.count, 4)
+        completions[3](.success(Gateway.HealthStats(
+            generation: 3, nowMonotonicMs: 320_000, lastAdmitMs: 900, totalRounds: 3, samples: []
+        )))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(rt.gatewayHealthGenerationMismatchCount, 2)
+        XCTAssertEqual(rt.gatewayHealthSnapshotCache?.generation, 2)
+
+        // Start Poll #5 in Session 1, then pause & reconnect into Session 2 (Poll #6 in flight).
+        rt.pollGatewayHealthStatsOnce()
+        XCTAssertEqual(completions.count, 5)
+        let staleSession1Completion = completions[4]
+
+        // Pause clears old cache & resets counters completely.
+        rt.pauseNetwork(pauseGateway: false)
+        XCTAssertNil(rt.gatewayHealthSnapshotCache)
+        XCTAssertEqual(rt.gatewayHealthPollFailureCount, 0)
+        XCTAssertEqual(rt.gatewayHealthGenerationMismatchCount, 0)
+        XCTAssertNil(rt.gatewayWeakNetworkDiagnostics())
+
+        // Reconnect starts Session 2 with Poll #6 in flight.
+        rt.gatewayDidArm(41, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 41, instance: instance)
+        XCTAssertEqual(completions.count, 6)
+        let session2Token = try XCTUnwrap(rt.gatewayHealthPollInFlight)
+
+        // Late failure from Session 1's Poll #5 MUST NOT clear Session 2's in-flight token or increment counters.
+        staleSession1Completion(.failure(.io))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(rt.gatewayHealthPollInFlight, session2Token)
+        XCTAssertEqual(rt.gatewayHealthPollFailureCount, 0)
+        XCTAssertEqual(rt.gatewayHealthGenerationMismatchCount, 0)
+        XCTAssertNil(rt.gatewayHealthSnapshotCache)
+
+        // Complete Session 2 Poll #6 with 140 samples -> capped at 128, earliestSeq=13, truncated=true.
+        let manySamples = (1...140).map { i in
+            sample(seq: UInt64(i), ms: UInt64(i) * 1_000, hadWarm: true, startedCold: false, winner: .warm, firstProofMs: 250)
+        }
+        completions[5](.success(Gateway.HealthStats(
+            generation: 5, nowMonotonicMs: 141_000, lastAdmitMs: 700, totalRounds: 140, samples: manySamples
+        )))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let cappedCache = try XCTUnwrap(rt.gatewayHealthSnapshotCache)
+        XCTAssertEqual(cappedCache.samples.count, 128)
+        XCTAssertEqual(cappedCache.earliestSeq, 13)
+        XCTAssertTrue(cappedCache.truncated)
+        XCTAssertEqual(cappedCache.windowSampleCount, 140)
+
+        // markNodeReplaced clears cache & counters.
+        rt.markNodeReplaced()
+        XCTAssertNil(rt.gatewayHealthSnapshotCache)
+        XCTAssertEqual(rt.gatewayHealthPollFailureCount, 0)
+        XCTAssertEqual(rt.gatewayHealthGenerationMismatchCount, 0)
+        XCTAssertNil(rt.gatewayWeakNetworkDiagnostics())
+    }
+
+    @MainActor
+    func testDualSourceDiagnosticsExportDismissalDiffAndPrivacyRedaction() throws {
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let config = makeFixedConfig(latencyMs: 115)
+        try store.save(config)
+        let rt = AccountRuntime(config: config, store: store)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "wk-diag-cb")) { _ in }
+        defer {
+            rt.teardown(error: nil)
+            gw.stop()
+        }
+
+        var fakeHostNow = ContinuousClock.now
+        rt.monotonicNowForTesting = { fakeHostNow }
+
+        var nextStats = Gateway.HealthStats(generation: 4, nowMonotonicMs: 40_000, lastAdmitMs: 920, totalRounds: 0, samples: [])
+        rt.gatewayHealthPollIntervalForTesting = 60
+        rt.fetchGatewayHealthStatsForTesting = { _, done in
+            let snap = nextStats
+            done(.success(snap))
+        }
+        rt.attachGatewayForTesting(gw)
+        let attempt = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        let instance = try XCTUnwrap(rt.readyVM)
+        rt.gatewayDidArm(50, generation: rt.netGeneration, instance: instance)
+        rt.gatewayStateChanged(.connected, epoch: 50, instance: instance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        // Arm both Xray confirmed-failure latch and Gateway weak-network alert.
+        let xrayProc = Process()
+        xrayProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        xrayProc.arguments = ["-c", """
+        echo "[Error] upstream auth failed: bad password"
+        echo "[Error] upstream auth failed: invalid user"
+        sleep 10
+        """]
+        try rt.launchXrayForTesting(xrayProc)
+        defer { xrayProc.terminate() }
+
+        let xrayDeadline = Date().addingTimeInterval(3)
+        while !rt.xrayNetworkDegraded && Date() < xrayDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(rt.xrayNetworkDegraded)
+
+        let slowSamples = [
+            sample(seq: 1, ms: 10_000, trigger: .stall, hadWarm: true, startedCold: true, winner: .cold, queueWaitMs: 100, firstProofMs: 8_200),
+            sample(seq: 2, ms: 20_000, trigger: .stall, hadWarm: false, startedCold: true, winner: .cold, queueWaitMs: 0, firstProofMs: 5_800),
+            sample(seq: 3, ms: 30_000, trigger: .fastFail, hadWarm: true, startedCold: true, winner: .cold, queueWaitMs: 50, firstProofMs: 6_100),
+        ]
+        nextStats = Gateway.HealthStats(generation: 4, nowMonotonicMs: 35_000, lastAdmitMs: 920, totalRounds: 3, samples: slowSamples)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        // Gateway recovers independently while Xray remains latched.
+        let recoveredSamples = slowSamples + [
+            sample(seq: 4, ms: 38_000, trigger: .stall, hadWarm: true, startedCold: false, winner: .warm, queueWaitMs: 0, firstProofMs: 280),
+            sample(seq: 5, ms: 42_000, trigger: .stall, hadWarm: true, startedCold: false, winner: .warm, queueWaitMs: 0, firstProofMs: 290),
+            sample(seq: 6, ms: 44_000, trigger: .stall, hadWarm: true, startedCold: false, winner: .business, queueWaitMs: 0, firstProofMs: 120),
+        ]
+        nextStats = Gateway.HealthStats(generation: 4, nowMonotonicMs: 45_000, lastAdmitMs: 920, totalRounds: 6, samples: recoveredSamples)
+        rt.pollGatewayHealthStatsOnce()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        // User dismisses degraded banner: sidebar stays amber (.degraded), browser banner hides.
+        rt.dismissDegradedNetworkBanner()
+        XCTAssertEqual(rt.accountStatus.dot, .degraded, "sidebar must stay amber after banner dismissal while effective degraded is true")
+        XCTAssertFalse(BrowserChrome.showsDegradedBanner(
+            vmState: rt.vmState, phase: rt.phase, mode: rt.mode, pendingBinding: NodeWizard.needsBinding(rt),
+            networkDegraded: rt.networkDegraded, dismissed: rt.isDegradedNetworkBannerDismissed
+        ))
+
+        // Inject a forged dynamic line into network.log on disk to verify sanitizer strips it during export.
+        let netLogURL = paths.logsDir(config.id).appendingPathComponent("network.log")
+        let forgedLine = "2026-12-17T08:10:00Z net: gateway_weak_off(reason=active, slow=3) vless://test-secret@node.example.invalid:443\n"
+        let handle = try FileHandle(forWritingTo: netLogURL)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(forgedLine.utf8))
+
+        // Advance host clock by 2_500ms before exporting.
+        fakeHostNow = fakeHostNow.advanced(by: .milliseconds(2_500))
+        rt.lastError = "文件夹「/Users/example/PrivateDir」已被替换"
+
+        func collectDiagnostics() throws -> (account: [String: Any], rawJSON: String, netLog: String, outDir: URL) {
+            let outDir = root.appendingPathComponent("diag-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+            var exporter = DiagnosticsExporter(
+                paths: paths,
+                accounts: [AppModel.diagnosticsAccountState(for: rt)],
+                secretStore: .file,
+                appVersion: "0.1.41",
+                appBuild: "42"
+            )
+            exporter.routingTable = { "" }
+            try exporter.collect(into: outDir)
+            let accountsURL = outDir.appendingPathComponent("accounts.json")
+            let netLogOutURL = outDir.appendingPathComponent("logs/account-1-network.log")
+            let accountsPerms = (try FileManager.default.attributesOfItem(atPath: accountsURL.path)[.posixPermissions] as? NSNumber)?.intValue
+            XCTAssertEqual(accountsPerms, 0o600)
+            let netLogPerms = (try FileManager.default.attributesOfItem(atPath: netLogOutURL.path)[.posixPermissions] as? NSNumber)?.intValue
+            XCTAssertEqual(netLogPerms, 0o600)
+            let data = try Data(contentsOf: accountsURL)
+            let raw = String(decoding: data, as: UTF8.self)
+            let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+            let netLog = try String(contentsOf: netLogOutURL, encoding: .utf8)
+            return (try XCTUnwrap(parsed.first), raw, netLog, outDir)
+        }
+
+        let exported = try collectDiagnostics()
+
+        // Existing error codes & Xray summary remain intact.
+        XCTAssertTrue(exported.account["network_error_code"] is NSNull)
+        XCTAssertEqual(exported.account["general_error_code"] as? String, "folder_rejected")
+        XCTAssertEqual(exported.account["last_error_code"] as? String, "folder_rejected")
+        XCTAssertNotNil(exported.account["xray_recent_failures"] as? [String: Any])
+
+        // Structured gateway_weak_network block reflects independent gateway recovery + Xray latch + dismissal.
+        let gwDiag = try XCTUnwrap(exported.account["gateway_weak_network"] as? [String: Any])
+        XCTAssertEqual(gwDiag["has_snapshot"] as? Bool, true)
+        XCTAssertEqual(gwDiag["generation"] as? Int, 4)
+        XCTAssertEqual(gwDiag["total_rounds"] as? Int, 6)
+        XCTAssertEqual(gwDiag["last_admit_ms"] as? Int, 920)
+        XCTAssertEqual(gwDiag["recovered_after_seq"] as? Int, 6)
+        XCTAssertEqual(gwDiag["active_slow_cold_count"] as? Int, 0)
+        XCTAssertEqual(gwDiag["gateway_degraded"] as? Bool, false)
+        XCTAssertEqual(gwDiag["xray_degraded"] as? Bool, true)
+        XCTAssertEqual(gwDiag["effective_degraded"] as? Bool, true)
+        XCTAssertEqual(gwDiag["banner_dismissed"] as? Bool, true)
+        XCTAssertEqual(gwDiag["snapshot_age_ms"] as? Int, 2_500)
+        XCTAssertEqual(gwDiag["poll_failure_count"] as? Int, 0)
+        XCTAssertEqual(gwDiag["generation_mismatch_count"] as? Int, 0)
+        XCTAssertEqual(gwDiag["window_sample_count"] as? Int, 6)
+        XCTAssertEqual(gwDiag["earliest_seq"] as? Int, 1)
+        XCTAssertEqual(gwDiag["truncated"] as? Bool, false)
+        XCTAssertTrue(gwDiag["next_window_expiry_ms"] is NSNull)
+
+        let exportedSamples = try XCTUnwrap(gwDiag["samples"] as? [[String: Any]])
+        XCTAssertEqual(exportedSamples.count, 6)
+        XCTAssertEqual(exportedSamples[0]["seq"] as? Int, 1)
+        XCTAssertEqual(exportedSamples[0]["age_ms"] as? Int, 35_000)
+        XCTAssertEqual(exportedSamples[0]["trigger"] as? String, "stall")
+        XCTAssertEqual(exportedSamples[0]["had_warm"] as? Bool, true)
+        XCTAssertEqual(exportedSamples[0]["started_cold"] as? Bool, true)
+        XCTAssertEqual(exportedSamples[0]["winner"] as? String, "cold")
+        XCTAssertEqual(exportedSamples[0]["first_proof_ms"] as? Int, 8_200)
+        XCTAssertEqual(exportedSamples[0]["queue_wait_ms"] as? Int, 100)
+        XCTAssertEqual(exportedSamples[2]["trigger"] as? String, "fast_fail")
+        XCTAssertEqual(exportedSamples[4]["winner"] as? String, "warm")
+        XCTAssertEqual(exportedSamples[4]["age_ms"] as? Int, 3_000)
+        XCTAssertEqual(exportedSamples[5]["winner"] as? String, "business")
+        XCTAssertEqual(exportedSamples[5]["age_ms"] as? Int, 1_000)
+
+        // Exported network.log keeps fixed enum events and drops the forged dynamic line.
+        XCTAssertTrue(exported.netLog.contains("net: connected"))
+        XCTAssertTrue(exported.netLog.contains("net: gateway_weak_on"))
+        XCTAssertTrue(exported.netLog.contains("net: gateway_weak_off_active"))
+        XCTAssertFalse(exported.netLog.contains("reason=active"))
+        XCTAssertFalse(exported.netLog.contains("test-secret"))
+        XCTAssertFalse(exported.netLog.contains("node.example.invalid"))
+        XCTAssertTrue(exported.netLog.contains("已省略 1 行"))
+
+        // Zero sensitive fields leaked in accounts.json.
+        for forbidden in ["192.0.2.10", "198.51.100.42", "PrivateDir", "/Users/example", "test-secret", "node.example.invalid"] {
+            XCTAssertFalse(exported.rawJSON.contains(forbidden), "accounts.json leaked \(forbidden)")
+        }
+
+        // After teardown, stale gateway_weak_network cache MUST NOT be exported.
+        rt.teardown(error: nil)
+        let afterStop = try collectDiagnostics()
+        XCTAssertNil(afterStop.account["gateway_weak_network"], "stale gateway snapshot must not be exported after teardown")
+
+        // Diagnostics export with poll failures before any accepted snapshot exports has_snapshot=false cleanly.
+        let failOnlyState = DiagnosticsExporter.AccountState(
+            config: config, vmState: "running", netConnected: true, lastError: nil,
+            claudeLoggedIn: nil, claudePlan: nil, recentXrayFailures: nil,
+            gatewayWeakNetwork: GatewayWeakNetworkDiagnostics(
+                gatewayDegraded: false, xrayDegraded: true, effectiveDegraded: true,
+                bannerDismissed: false, pollFailureCount: 3, generationMismatchCount: 0, snapshot: nil
+            )
+        )
+        let failOnlyOut = root.appendingPathComponent("diag-fail-only", isDirectory: true)
+        try FileManager.default.createDirectory(at: failOnlyOut, withIntermediateDirectories: true)
+        var failExporter = DiagnosticsExporter(
+            paths: paths, accounts: [failOnlyState], secretStore: .file, appVersion: "0.1.41", appBuild: "42"
+        )
+        failExporter.routingTable = { "" }
+        try failExporter.collect(into: failOnlyOut)
+        let failData = try Data(contentsOf: failOnlyOut.appendingPathComponent("accounts.json"))
+        let failParsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: failData) as? [[String: Any]])
+        let failGW = try XCTUnwrap(failParsed.first?["gateway_weak_network"] as? [String: Any])
+        XCTAssertEqual(failGW["has_snapshot"] as? Bool, false)
+        XCTAssertTrue(failGW["generation"] is NSNull)
+        XCTAssertTrue(failGW["snapshot_age_ms"] is NSNull)
+        XCTAssertEqual(failGW["poll_failure_count"] as? Int, 3)
+        XCTAssertEqual(failGW["xray_degraded"] as? Bool, true)
+        XCTAssertEqual(failGW["effective_degraded"] as? Bool, true)
+        XCTAssertEqual((failGW["samples"] as? [[String: Any]])?.count, 0)
+
+        // Non-fixed-node account MUST NOT export gateway_weak_network.
+        let offlineID = AccountID("off01")!
+        let offlineConfig = AccountConfig(
+            id: offlineID, displayName: "离线环境", macAddress: "02:11:22:33:44:77",
+            cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA"
+        )
+        try store.save(offlineConfig)
+        let offlineRT = AccountRuntime(config: offlineConfig, store: store)
+        defer { offlineRT.teardown(error: nil) }
+        XCTAssertNil(AppModel.diagnosticsAccountState(for: offlineRT).gatewayWeakNetwork)
     }
 }

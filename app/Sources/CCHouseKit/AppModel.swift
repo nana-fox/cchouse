@@ -1622,7 +1622,8 @@ final class AppModel: ObservableObject {
             networkError: rt.networkError,
             claudeLoggedIn: rt.claude?.loggedIn,
             claudePlan: rt.claude?.plan,
-            recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil
+            recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil,
+            gatewayWeakNetwork: rt.mode == .fixedNode ? rt.gatewayWeakNetworkDiagnostics() : nil
         )
     }
 

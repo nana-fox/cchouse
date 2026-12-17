@@ -17,6 +17,7 @@ struct DiagnosticsExporter {
         var claudeLoggedIn: Bool?
         var claudePlan: String?
         var recentXrayFailures: XrayDiagnostics.RecentFailureSummary? = nil
+        var gatewayWeakNetwork: GatewayWeakNetworkDiagnostics? = nil
     }
 
     let paths: CCHPaths
@@ -75,7 +76,7 @@ struct DiagnosticsExporter {
 
         try write("README.txt", """
         cchouse 诊断包（本地生成，零遥测，不会自动上传）
-        包含：App 版本、macOS/机型/架构、显示缩放、系统组件 manifest 摘要、各环境非敏感状态、Xray 固定类别日志、路由摘要、磁盘占用。
+        包含：App 版本、macOS/机型/架构、显示缩放、系统组件 manifest 摘要、各环境非敏感状态、Xray 与网络固定类别日志、网关弱网统计、路由摘要、磁盘占用。
         不包含：secrets/ 节点密钥和扩展令牌、节点链接与 host:port、任何 IP 地址（含网关）、邮箱、环境显示名、共享文件夹路径、错误原文（仅类别码）、环境控制台输出。
         磁盘占用按 APFS 克隆统计：各环境与基础镜像共享数据块，实际总占用远小于各项之和。
         环境以 account-1、account-2… 编号。
@@ -137,6 +138,56 @@ struct DiagnosticsExporter {
                     "high_frequency_degraded": recent.isHighFrequencyDegraded,
                     "by_category": categories,
                 ]
+            }
+            if let gw = a.gatewayWeakNetwork {
+                var gwJSON: [String: Any] = [
+                    "has_snapshot": gw.snapshot != nil,
+                    "gateway_degraded": gw.gatewayDegraded,
+                    "xray_degraded": gw.xrayDegraded,
+                    "effective_degraded": gw.effectiveDegraded,
+                    "banner_dismissed": gw.bannerDismissed,
+                    "poll_failure_count": gw.pollFailureCount,
+                    "generation_mismatch_count": gw.generationMismatchCount,
+                ]
+                if let snap = gw.snapshot {
+                    let retained = Array(snap.samples.suffix(GatewayHealthSnapshotCache.maxSampleCount))
+                    let wasCapped = snap.samples.count > GatewayHealthSnapshotCache.maxSampleCount
+                    gwJSON["generation"] = snap.generation
+                    gwJSON["total_rounds"] = snap.totalRounds
+                    gwJSON["last_admit_ms"] = snap.lastAdmitMs
+                    gwJSON["recovered_after_seq"] = snap.recoveredAfterSeq
+                    gwJSON["active_slow_cold_count"] = snap.activeSlowColdCount
+                    gwJSON["next_window_expiry_ms"] = snap.nextWindowExpiryMs ?? NSNull()
+                    gwJSON["snapshot_age_ms"] = snap.snapshotAgeMs
+                    gwJSON["window_sample_count"] = snap.windowSampleCount
+                    gwJSON["earliest_seq"] = (wasCapped ? retained.first?.seq : snap.earliestSeq) ?? NSNull()
+                    gwJSON["truncated"] = snap.truncated || wasCapped
+                    gwJSON["samples"] = retained.map { sample -> [String: Any] in
+                        [
+                            "seq": sample.seq,
+                            "age_ms": sample.ageMs,
+                            "trigger": sample.trigger.diagnosticLabel,
+                            "had_warm": sample.hadWarm,
+                            "started_cold": sample.startedCold,
+                            "winner": sample.winner.diagnosticLabel,
+                            "first_proof_ms": sample.firstProofMs,
+                            "queue_wait_ms": sample.queueWaitMs,
+                        ]
+                    }
+                } else {
+                    gwJSON["generation"] = NSNull()
+                    gwJSON["total_rounds"] = 0
+                    gwJSON["last_admit_ms"] = NSNull()
+                    gwJSON["recovered_after_seq"] = 0
+                    gwJSON["active_slow_cold_count"] = 0
+                    gwJSON["next_window_expiry_ms"] = NSNull()
+                    gwJSON["snapshot_age_ms"] = NSNull()
+                    gwJSON["window_sample_count"] = 0
+                    gwJSON["earliest_seq"] = NSNull()
+                    gwJSON["truncated"] = false
+                    gwJSON["samples"] = []
+                }
+                o["gateway_weak_network"] = gwJSON
             }
             list.append(o)
             // Xray log: only well-formed category lines (XrayDiagnostics) survive; capped, and redacted again.

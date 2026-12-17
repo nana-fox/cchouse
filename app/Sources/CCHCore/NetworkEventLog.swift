@@ -21,6 +21,10 @@ public final class NetworkEventLog: @unchecked Sendable {
         case recheckNeedsAction = "recheck_needs_action"
         case exitIPChanged = "exit_ip_changed"
         case manualRetry = "manual_retry"
+        case gatewayWeakOn = "gateway_weak_on"
+        case gatewayWeakOffActive = "gateway_weak_off_active"
+        case gatewayWeakOffWindow = "gateway_weak_off_window"
+        case gatewayWeakReset = "gateway_weak_reset"
     }
 
     public static let allLabels: Set<String> = Set(Event.allCases.map(\.rawValue))

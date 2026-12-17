@@ -191,4 +191,44 @@ final class PeriodicRecheckTests: XCTestCase {
         XCTAssertFalse(clean.contains("not-a-timestamp"))
         XCTAssertTrue(clean.contains("已省略 2 行"))
     }
+
+    func testNetworkEventLogGatewayWeakFixedEnumAllowlistAndDynamicRejection() throws {
+        let url = dir.appendingPathComponent("network-weak.log")
+        let log = NetworkEventLog(url: url, maxBytes: 4096)
+        let base = Date(timeIntervalSince1970: 1_766_000_000)
+
+        log.record(.gatewayWeakOn, at: base)
+        log.record(.gatewayWeakOffActive, at: base.addingTimeInterval(1))
+        log.record(.gatewayWeakOffWindow, at: base.addingTimeInterval(2))
+        log.record(.gatewayWeakReset, at: base.addingTimeInterval(3))
+
+        let cleanOnDisk = try XCTUnwrap(NetworkEventLog.readSanitized(at: url))
+        XCTAssertTrue(cleanOnDisk.contains("net: gateway_weak_on"))
+        XCTAssertTrue(cleanOnDisk.contains("net: gateway_weak_off_active"))
+        XCTAssertTrue(cleanOnDisk.contains("net: gateway_weak_off_window"))
+        XCTAssertTrue(cleanOnDisk.contains("net: gateway_weak_reset"))
+        XCTAssertFalse(cleanOnDisk.contains("已省略"))
+
+        // Fabricated dynamic strings (including parameterized off labels or extra tokens) MUST be dropped.
+        let raw = """
+        2026-12-17T08:00:00Z net: gateway_weak_on
+        2026-12-17T08:00:01Z net: gateway_weak_off(reason=active, slow=3)
+        2026-12-17T08:00:02Z net: gateway_weak_off(reason=window)
+        2026-12-17T08:00:03Z net: gateway_weak_on slow=4
+        2026-12-17T08:00:04Z net: gateway_weak_unknown
+        2026-12-17T08:00:05Z net: gateway_weak_off_active
+        2026-12-17T08:00:06Z net: gateway_weak_off_window
+        2026-12-17T08:00:07Z net: gateway_weak_reset
+        """
+        let clean = NetworkEventLog.sanitizedLog(raw)
+        XCTAssertTrue(clean.contains("2026-12-17T08:00:00Z net: gateway_weak_on"))
+        XCTAssertTrue(clean.contains("2026-12-17T08:00:05Z net: gateway_weak_off_active"))
+        XCTAssertTrue(clean.contains("2026-12-17T08:00:06Z net: gateway_weak_off_window"))
+        XCTAssertTrue(clean.contains("2026-12-17T08:00:07Z net: gateway_weak_reset"))
+        XCTAssertFalse(clean.contains("reason=active"))
+        XCTAssertFalse(clean.contains("reason=window"))
+        XCTAssertFalse(clean.contains("slow=4"))
+        XCTAssertFalse(clean.contains("gateway_weak_unknown"))
+        XCTAssertTrue(clean.contains("已省略 4 行"))
+    }
 }
