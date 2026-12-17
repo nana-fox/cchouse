@@ -116,7 +116,8 @@ final class AppModel: ObservableObject {
         didSet { if oldValue != tab { desktopCoordinator.cancelFocusRequest() } }
     }
     @Published var oauthPending: AccountID?
-    /// Accounts whose host→guest clipboard is suspended after a programmatic focus (for diagnostics and tests).
+    /// Accounts whose host→guest clipboard is suspended after a programmatic focus; preserves
+    /// suspension across VM restarts (see ClipboardOAuthCoordinator) and is observed by diagnostics/tests.
     /// Written by ClipboardOAuthCoordinator.
     @Published var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false

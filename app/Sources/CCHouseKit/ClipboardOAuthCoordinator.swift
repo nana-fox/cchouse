@@ -124,11 +124,10 @@ final class ClipboardOAuthCoordinator {
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
     func noteUserGesture(_ rt: AccountRuntime) {
-        let session = clipboardSession(for: rt)
-        let wasPaused = model.clipboardPaused.contains(rt.id) || session.clipboard.isSuspended(rt.id)
-        session.clipboard.userGesture(rt.id)
-        if model.clipboardPaused.contains(rt.id) { model.clipboardPaused.remove(rt.id) }
+        let wasPaused = model.clipboardPaused.contains(rt.id)
+        clipboardSession(for: rt).clipboard.userGesture(rt.id)
         if wasPaused {
+            model.clipboardPaused.remove(rt.id)
             pushHostClipboard(to: rt, completion: nil)
         }
     }

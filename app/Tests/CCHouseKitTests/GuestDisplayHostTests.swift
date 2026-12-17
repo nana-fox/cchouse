@@ -824,80 +824,71 @@ final class GuestDisplayHostTests: XCTestCase {
                        "RootView must not animate content-area tab switches")
     }
 
+    private final class OfflineURLProtocol: URLProtocol, @unchecked Sendable {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        }
+    }
+
+    private func runOpenDesktopAutoSwitchCase(isAppActive: Bool, isMainWindowKey: Bool,
+                                              expectPaused: Bool, message: String,
+                                              file: StaticString = #filePath, line: UInt = #line) async throws {
+        let f = try DesktopFixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), rt = f.runtime
+        let catalog = model.store.desktopCatalog
+        catalog.openRefreshTimeout = .milliseconds(50)
+        catalog.artifacts = DesktopArtifactStore(
+            paths: rt.paths,
+            https: PluginHTTPS(testProtocol: OfflineURLProtocol.self)
+        )
+        catalog.reload()
+
+        let instance = DesktopGuest.newID()
+        try await handshakeWithAppWindow(f, instance: instance)
+        model.hostHooks.isAppActive = { isAppActive }
+        model.hostHooks.isMainWindowKey = { isMainWindowKey }
+        model.tab = .overview
+
+        model.openDesktop(rt, replacing: nil)
+        let statusReq = try await f.guest.request("desktop_status")
+        try await f.guest.reply(statusReq, f.guest.snapshot(installed: true, window: instance))
+        let req = try await f.guest.request("desktop_activate")
+        try await f.guest.reply(
+            req,
+            focusReplyPayload(focusID: try XCTUnwrap(req["focus_id"]?.string), target: "app", instance: instance)
+        )
+        try await eventually { model.tab == .application && model.desktopActions[ObjectIdentifier(rt)] == nil }
+        XCTAssertEqual(model.clipboardPaused.contains(rt.id), expectPaused, message, file: file, line: line)
+    }
+
     /// Issue #534: completing `openDesktop` auto-switches to `.application`. Only pause host→guest
     /// clipboard when the app is inactive or the main window is not key; staying in the active key
     /// window keeps clipboard seamless.
     func testOpenDesktopAutoSwitchClipboardPauseFollowsActiveKeyWindow() async throws {
         // Case 1: App active AND main window is key → do NOT pause clipboard.
-        do {
-            let f = try DesktopFixture(installed: true, withModel: true)
-            defer { f.close() }
-            let model = try XCTUnwrap(f.model), rt = f.runtime
-            let instance = DesktopGuest.newID()
-            try await handshakeWithAppWindow(f, instance: instance)
-            model.hostHooks.isAppActive = { true }
-            model.hostHooks.isMainWindowKey = { true }
-            model.tab = .overview
-
-            model.openDesktop(rt, replacing: nil)
-            let statusReq = try await f.guest.request("desktop_status")
-            try await f.guest.reply(statusReq, f.guest.snapshot(installed: true, window: instance))
-            let req = try await f.guest.request("desktop_activate")
-            try await f.guest.reply(
-                req,
-                focusReplyPayload(focusID: try XCTUnwrap(req["focus_id"]?.string), target: "app", instance: instance)
-            )
-            try await eventually { model.tab == .application && model.desktopActions[ObjectIdentifier(rt)] == nil }
-            XCTAssertFalse(model.clipboardPaused.contains(rt.id),
-                           "openDesktop finishing while app is active and main window is key must not pause clipboard")
-        }
-
+        try await runOpenDesktopAutoSwitchCase(
+            isAppActive: true,
+            isMainWindowKey: true,
+            expectPaused: false,
+            message: "openDesktop finishing while app is active and main window is key must not pause clipboard"
+        )
         // Case 2: App inactive (even if main window reports key) → MUST pause clipboard.
-        do {
-            let f = try DesktopFixture(installed: true, withModel: true)
-            defer { f.close() }
-            let model = try XCTUnwrap(f.model), rt = f.runtime
-            let instance = DesktopGuest.newID()
-            try await handshakeWithAppWindow(f, instance: instance)
-            model.hostHooks.isAppActive = { false }
-            model.hostHooks.isMainWindowKey = { true }
-            model.tab = .overview
-
-            model.openDesktop(rt, replacing: nil)
-            let statusReq = try await f.guest.request("desktop_status")
-            try await f.guest.reply(statusReq, f.guest.snapshot(installed: true, window: instance))
-            let req = try await f.guest.request("desktop_activate")
-            try await f.guest.reply(
-                req,
-                focusReplyPayload(focusID: try XCTUnwrap(req["focus_id"]?.string), target: "app", instance: instance)
-            )
-            try await eventually { model.tab == .application && model.desktopActions[ObjectIdentifier(rt)] == nil }
-            XCTAssertTrue(model.clipboardPaused.contains(rt.id),
-                          "openDesktop finishing while app is inactive must pause clipboard")
-        }
-
+        try await runOpenDesktopAutoSwitchCase(
+            isAppActive: false,
+            isMainWindowKey: true,
+            expectPaused: true,
+            message: "openDesktop finishing while app is inactive must pause clipboard"
+        )
         // Case 3: App active, main window NOT key → MUST pause clipboard.
-        do {
-            let f = try DesktopFixture(installed: true, withModel: true)
-            defer { f.close() }
-            let model = try XCTUnwrap(f.model), rt = f.runtime
-            let instance = DesktopGuest.newID()
-            try await handshakeWithAppWindow(f, instance: instance)
-            model.hostHooks.isAppActive = { true }
-            model.hostHooks.isMainWindowKey = { false }
-            model.tab = .overview
-
-            model.openDesktop(rt, replacing: nil)
-            let statusReq = try await f.guest.request("desktop_status")
-            try await f.guest.reply(statusReq, f.guest.snapshot(installed: true, window: instance))
-            let req = try await f.guest.request("desktop_activate")
-            try await f.guest.reply(
-                req,
-                focusReplyPayload(focusID: try XCTUnwrap(req["focus_id"]?.string), target: "app", instance: instance)
-            )
-            try await eventually { model.tab == .application && model.desktopActions[ObjectIdentifier(rt)] == nil }
-            XCTAssertTrue(model.clipboardPaused.contains(rt.id),
-                          "openDesktop finishing while main window is not key must pause clipboard")
-        }
+        try await runOpenDesktopAutoSwitchCase(
+            isAppActive: true,
+            isMainWindowKey: false,
+            expectPaused: true,
+            message: "openDesktop finishing while main window is not key must pause clipboard"
+        )
     }
 }
