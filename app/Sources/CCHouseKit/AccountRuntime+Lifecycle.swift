@@ -192,6 +192,7 @@ extension AccountRuntime {
         pendingHostPath = nil
         hostOutageReason = nil
         gatewayFlushFailed = false
+        networkError = nil
         clearInitialConnect()
         pendingConnectProbe = nil
         clearPendingAcceptedIP()
@@ -315,6 +316,7 @@ extension AccountRuntime {
         }
         if needsYieldBeforeStartVM() {
             lastError = nil
+            networkError = nil
             bootText = bootLabel ?? "正在启动…"
             vmState = .starting
             let yieldID = UUID()
@@ -348,6 +350,7 @@ extension AccountRuntime {
             return
         }
         lastError = nil
+        networkError = nil
         do {
             config = try store.load(id)
             if !skipUpgrade, owner == nil, bootNetworkOverride == nil, !desktopMaintenance,
@@ -822,6 +825,7 @@ extension AccountRuntime {
         clearPendingAcceptedIP()
         clearPendingExitConfirmation()
         holdForUser = false
+        networkError = nil
         if let error { lastError = error }
         if let stoppedVM {
             flushStartWaiters(for: stoppedVM, error.map { .failure(RuntimeError($0)) } ?? .failure(RuntimeError("已关机")))

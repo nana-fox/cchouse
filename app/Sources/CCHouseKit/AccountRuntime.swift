@@ -123,7 +123,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
     @Published var bootText: String?
+    /// General (non-network) runtime error: shared folders, maintenance, VM start/stop failures.
     @Published var lastError: String?
+    /// Network-originated error for fixed-node connectivity, gateway revocation, and exit-IP checks.
+    @Published var networkError: String?
     @Published private(set) var restorePending: Bool = false
     @Published var restoredFolderNames: [String] = []
     @Published var desktopAppProjection = DesktopAppProjection()
@@ -479,7 +482,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Priority: terminal/explicit block > sleep/wake verification > granted initial connect > real disconnect.
     var fixedNetworkDisplayState: FixedNetworkDisplayState {
         guard isFixedNetworkBlocked else { return .none }
-        if gatewayFlushFailed || holdForUser || lastError != nil {
+        if gatewayFlushFailed || holdForUser || networkError != nil {
             return .disconnected
         }
         if hostOutageReason == .sleep && (pendingHostPath != nil || reconnecting) {
@@ -508,6 +511,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// is still covering the workspace so two neutral progress indicators never stack on screen.
     /// Real failures (`showsDisconnect` / `guestStartupError`) still surface immediately.
     var showsConnectingBanner: Bool { showsConnecting && bootText == nil }
+    /// True while a fixed-node environment is starting or in its neutral initial-connect phase
+    /// with `bootText` suppressing `ConnectingBanner`; non-network `lastError` banners are deferred
+    /// so boot/initial-connect never flashes red for a non-network notice (e.g. a rejected shared folder).
+    /// Real disconnects (`showsDisconnect`), startup errors (`guestStartupError`), gateway restart notices,
+    /// and non-fixed-node modes are never suppressed.
+    var defersGeneralErrorBanner: Bool {
+        (vmState == .starting && bootedMode == .fixedNode)
+            || (showsConnecting && bootText != nil)
+    }
+    /// General (non-network) error eligible for the workspace banner.
+    var workspaceBannerError: String? { defersGeneralErrorBanner ? nil : lastError }
     var awaitingGuestStartup: Bool { vmState == .starting || (vmState == .running && guestStartup == .waiting) }
     var guestStartupError: String? { guestStartupTimeout?.description }
     var guestStartupTimeout: GuestStartupTimeout? {

@@ -145,7 +145,8 @@ final class DiagnosticsExportTests: XCTestCase {
         var exporter = DiagnosticsExporter(
             paths: store.paths,
             accounts: [.init(config: config, vmState: "running", netConnected: false,
-                             lastError: "出口 IP 已变化（\(exitIP) → 192.0.2.9）\(ssLink) /Users/example/secret-project 网关 192.168.77.1 pw=Zq9x",
+                             lastError: nil,
+                             networkError: "出口 IP 已变化（\(exitIP) → 192.0.2.9）\(ssLink) /Users/example/secret-project 网关 192.168.77.1 pw=Zq9x",
                              claudeLoggedIn: true, claudePlan: "Claude Max · example-user's Workspace")],
             secretStore: .file, appVersion: "0.1.1", appBuild: "2",
             screens: [(2, CGSize(width: 1512, height: 982))])
@@ -189,6 +190,8 @@ final class DiagnosticsExportTests: XCTestCase {
         XCTAssertTrue(text.contains("13.20261130.0800"))
         XCTAssertTrue(text.contains("\"network_mode\" : \"fixed_node\""))
         XCTAssertTrue(text.contains("\"last_error_code\" : \"exit_ip_changed\""), text)
+        XCTAssertTrue(text.contains("\"network_error_code\" : \"exit_ip_changed\""), text)
+        XCTAssertTrue(text.contains("\"general_error_code\" : null"), text)
         XCTAssertTrue(text.contains("\"claude_plan\" : \"max\""))
         XCTAssertTrue(text.contains(fixtureDigest("13.20261130.0800")))
         XCTAssertFalse(text.contains("requires_reset"))
@@ -422,14 +425,14 @@ final class RuntimeNetworkEntryTests: XCTestCase {
 
         runtime.hostNetworkInvalidated(switched)
         XCTAssertFalse(runtime.netConnected)
-        XCTAssertNil(runtime.lastError, "credential read happened in invalidation")
+        XCTAssertNil(runtime.networkError, "credential read happened in invalidation")
         XCTAssertNotEqual(gate.current, armed)
         XCTAssertThrowsError(try gate.admit(armed))
         let revoked = gate.current
         runtime.hostNetworkInvalidated(switched)
         XCTAssertEqual(gate.current, revoked)
         runtime.hostNetworkRecovered()
-        XCTAssertTrue(runtime.lastError?.contains("没有找到该环境的代理信息") == true)
+        XCTAssertTrue(runtime.networkError?.contains("没有找到该环境的代理信息") == true)
         XCTAssertFalse(runtime.netConnected)
     }
 
@@ -463,10 +466,10 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         let (runtime, gate, store, instance) = try fixture()
         defer { clean(runtime, store) }
         runtime.requireExitConfirmation(expected: "192.0.2.1", observed: "192.0.2.2")
-        let held = try XCTUnwrap(runtime.lastError)
+        let held = try XCTUnwrap(runtime.networkError)
         runtime.hostNetworkInvalidated(switched)
         runtime.hostNetworkRecovered()
-        XCTAssertEqual(runtime.lastError, held)
+        XCTAssertEqual(runtime.networkError, held)
         XCTAssertFalse(runtime.netConnected)
 
         runtime.hostNetworkInvalidated(switched)
@@ -502,7 +505,7 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         watcher.observe(.init(satisfied: false, interfaces: []))
         XCTAssertEqual(gate.current, revoked)
         await fulfillment(of: [recovery], timeout: 0.15)
-        XCTAssertNil(runtime.lastError)
+        XCTAssertNil(runtime.networkError)
     }
 
     func testManualRetryDuringUsableHostDebounceReachesNodeSelection() throws {
@@ -545,7 +548,7 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         runtime.reconnectNow()
         XCTAssertEqual(gate.current, lostGen)
         XCTAssertEqual(runtime.retryCount, 0)
-        XCTAssertTrue(runtime.lastError?.contains("这台 Mac 尚未联网") == true)
+        XCTAssertTrue(runtime.networkError?.contains("这台 Mac 尚未联网") == true)
 
         watcher.observe(switched)
         XCTAssertFalse(recovered)
@@ -587,12 +590,12 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         runtime.reconnectNow()
         XCTAssertEqual(gate.current, revoked)
         XCTAssertEqual(runtime.retryCount, 0)
-        XCTAssertTrue(runtime.lastError?.contains("这台 Mac 尚未联网") == true)
+        XCTAssertTrue(runtime.networkError?.contains("这台 Mac 尚未联网") == true)
 
         let replacement = ProxySecret(exit: "socks5://192.0.2.1:1080")
         try runtime.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)
         XCTAssertEqual(try store.secrets.load(runtime.id), replacement)
-        XCTAssertTrue(runtime.lastError?.contains("网络设置已保存") == true)
+        XCTAssertTrue(runtime.networkError?.contains("网络设置已保存") == true)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
         runtime.hostNetworkRecovered()
         XCTAssertEqual(runtime.networkRetrySecret(userInitiated: false), replacement)

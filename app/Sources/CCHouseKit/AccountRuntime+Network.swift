@@ -278,7 +278,7 @@ extension AccountRuntime {
         if !revokedOffMain { _ = netGate.advance() }
         hostOutageReason = reason
         if reason == .sleep && !holdForUser && !gatewayFlushFailed {
-            lastError = nil
+            networkError = nil
         }
         networkLog.record(reason == .sleep ? .hostSleepGated : .hostNetworkInvalidated)
         upstream = nil
@@ -338,7 +338,7 @@ extension AccountRuntime {
         pauseNetwork(pauseGateway: false)
         reconnecting = false
         networkLog.record(.gatewayPaused)
-        lastError = Self.gatewayFlushFailure
+        networkError = Self.gatewayFlushFailure
     }
 
     func gatewayStateChanged(_ state: Gateway.State, epoch: UInt64,
@@ -405,7 +405,7 @@ extension AccountRuntime {
             plugins.networkChanged(generation: generation)
             reconnecting = false
             hostOutageReason = nil
-            lastError = nil
+            networkError = nil
             startReconnectStabilityCheck()
         case .failed:
             guard vmState == .running || vmState == .starting else { return }
@@ -415,7 +415,7 @@ extension AccountRuntime {
             networkLog.record(.gatewayPaused)
             plugins.networkChanged(generation: nil)
             netConnected = false
-            lastError = Self.gatewayProbeFailure
+            networkError = Self.gatewayProbeFailure
             scheduleReconnect(reason: Self.gatewayProbeFailure)
         case .failedDnsHijack:
             guard vmState == .running || vmState == .starting else { return }
@@ -429,7 +429,7 @@ extension AccountRuntime {
             netConnected = false
             holdForUser = true
             reconnecting = false
-            lastError = Self.gatewayDnsHijackFailure
+            networkError = Self.gatewayDnsHijackFailure
             pauseNetwork()
         case .failedProxyAuth:
             guard vmState == .running || vmState == .starting else { return }
@@ -443,7 +443,7 @@ extension AccountRuntime {
             netConnected = false
             holdForUser = true
             reconnecting = false
-            lastError = Self.gatewayProxyAuthFailure
+            networkError = Self.gatewayProxyAuthFailure
             pauseNetwork()
         }
     }
@@ -523,7 +523,7 @@ extension AccountRuntime {
         }
         clearInitialConnect(matchingGeneration: generation)
         if hostOutageReason == .sleep { hostOutageReason = .network }
-        lastError = Self.initialConnectTimeoutFailure
+        networkError = Self.initialConnectTimeoutFailure
         scheduleReconnect(reason: Self.initialConnectTimeoutFailure, revokeGate: false)
     }
 
@@ -592,7 +592,7 @@ extension AccountRuntime {
         }
         networkLog.record(.exitIPChanged)
         hostOutageReason = nil
-        lastError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「重试」。"
+        networkError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「重试」。"
         holdForUser = true
         pauseNetwork()
         reconnecting = false
@@ -610,7 +610,7 @@ extension AccountRuntime {
         clearPendingExitConfirmation()
         hostOutageReason = nil
         holdForUser = true
-        lastError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
+        networkError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
         pauseNetwork()
         reconnecting = false
         return true
@@ -762,7 +762,7 @@ extension AccountRuntime {
                     self.clearInitialConnect(matchingGeneration: gen)
                     if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
                     self.networkLog.record(.connectProbeFailed)
-                    self.lastError = "\(e)"
+                    self.networkError = "\(e)"
                     if let pe = e as? ProxyProbe.ProbeError, pe.needsUserAction {
                         // Retrying the same node cannot fix this (e.g. fake-ip DNS); wait for the user.
                         self.clearPendingAcceptedIP()
@@ -814,7 +814,7 @@ extension AccountRuntime {
                                 if self.hostOutageReason == .sleep { self.hostOutageReason = .network }
                                 self.networkLog.record(.connectSetProxyFailed)
                                 let formatted = UserErrorFormatter.message(error)
-                                self.lastError = formatted
+                                self.networkError = formatted
                                 self.scheduleReconnect(reason: formatted)
                             }
                         }
@@ -928,10 +928,10 @@ extension AccountRuntime {
             guard userInitiated else { return nil }
             guard pendingHostPath.satisfied else {
                 let message = "这台 Mac 尚未联网，请稍后重试。"
-                if holdForUser, let lastError {
-                    if !lastError.hasSuffix(message) { self.lastError = "\(lastError) \(message)" }
+                if holdForUser, let networkError {
+                    if !networkError.hasSuffix(message) { self.networkError = "\(networkError) \(message)" }
                 } else {
-                    lastError = message
+                    networkError = message
                 }
                 return nil
             }
@@ -941,7 +941,7 @@ extension AccountRuntime {
         let secret: ProxySecret
         if netGate.acceptsTraffic {
             guard let active = try? store.secrets.load(id) else {
-                lastError = "没有找到该环境的代理信息（\(store.secrets.kind.label)）"
+                networkError = "没有找到该环境的代理信息（\(store.secrets.kind.label)）"
                 return nil
             }
             secret = active
@@ -1040,24 +1040,24 @@ extension AccountRuntime {
                     completion?(nil)
                 case .confirmExitChange(let exp, let obs):
                     self.requireExitConfirmation(expected: exp, observed: obs)
-                    completion?(self.lastError)
+                    completion?(self.networkError)
                 case .holdForUser(let reason):
                     self.clearPendingAcceptedIP()
                     self.clearPendingExitConfirmation()
                     self.networkLog.record(.recheckNeedsAction)
-                    self.lastError = "检测失败：\(reason)"
+                    self.networkError = "检测失败：\(reason)"
                     self.holdForUser = true
                     self.reconnecting = false
                     self.pauseNetwork()
-                    completion?(self.lastError)
+                    completion?(self.networkError)
                 case .reconnect(let reason):
                     switch trigger {
                     case .manual: self.networkLog.record(.manualRecheckFailed)
                     case .periodic: self.networkLog.record(.periodicRecheckFailed)
                     }
-                    self.lastError = "检测失败：\(reason)"
+                    self.networkError = "检测失败：\(reason)"
                     self.scheduleReconnect(reason: reason)
-                    completion?(self.lastError)
+                    completion?(self.networkError)
                 case .ignoreTransientFailure:
                     self.networkLog.record(.periodicRecheckFailed)
                     completion?(nil)

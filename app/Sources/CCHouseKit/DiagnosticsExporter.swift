@@ -13,6 +13,7 @@ struct DiagnosticsExporter {
         var vmState: String
         var netConnected: Bool
         var lastError: String?
+        var networkError: String? = nil
         var claudeLoggedIn: Bool?
         var claudePlan: String?
         var recentXrayFailures: XrayDiagnostics.RecentFailureSummary? = nil
@@ -103,6 +104,9 @@ struct DiagnosticsExporter {
         var list: [[String: Any]] = []
         for (i, a) in accounts.enumerated() {
             let c = a.config
+            let networkErrorCode = DiagnosticFields.errorCode(a.networkError)
+            let generalErrorCode = DiagnosticFields.errorCode(a.lastError)
+            let lastErrorCode = networkErrorCode ?? generalErrorCode
             var o: [String: Any] = [
                 "label": labels[i], "network_mode": c.network.rawValue, "cpus": c.cpus, "memory_mib": c.memoryMiB,
                 "base_version": c.baseVersion ?? NSNull(),
@@ -110,7 +114,9 @@ struct DiagnosticsExporter {
                 "clipboard_sync": c.clipboardSync, "same_path": c.samePath, "created_at": ISO8601DateFormatter().string(from: c.createdAt),
                 "vm_state": a.vmState, "net_connected": a.netConnected,
                 "fixed_node_locked": FileManager.default.fileExists(atPath: paths.fixedNodeLock(c.id).path),
-                "last_error_code": DiagnosticFields.errorCode(a.lastError) ?? NSNull(),
+                "last_error_code": lastErrorCode ?? NSNull(),
+                "network_error_code": networkErrorCode ?? NSNull(),
+                "general_error_code": generalErrorCode ?? NSNull(),
                 "claude_logged_in": a.claudeLoggedIn ?? NSNull(), "claude_plan": DiagnosticFields.plan(a.claudePlan) ?? NSNull(),
             ]
             if let p = c.proxy { o["proxy"] = ["protocol": p.proto, "mode": p.mode] }
