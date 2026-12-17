@@ -310,10 +310,22 @@ public enum NodeCheckReport {
     /// nethelper only as a closed stream (`upstream_connect_failed`). When the same attempt's Xray
     /// categories prove a handshake failure, report that instead.
     public static func refine(_ error: Error, xrayFailures: [String]) -> Error {
-        guard case .nethelper(var f)? = error as? ProxyProbe.ProbeError, f.kind == .upstreamConnect,
+        guard case .nethelper(var f)? = error as? ProxyProbe.ProbeError else { return error }
+        if f.kind == .tlsHandshake {
+            guard xrayFailures.contains(XrayDiagnostics.realityValidationFailureLabel) else { return error }
+            f.code = "tls_handshake_failed"
+            f.message = NetHelperFailure.realityValidationMessage
+            return ProxyProbe.ProbeError.nethelper(f)
+        }
+        guard f.kind == .upstreamConnect,
               xrayFailures.contains(where: { $0.contains("REALITY") || $0.contains("TLS") }) else { return error }
         f.kind = .tlsHandshake
         f.code = "tls_handshake_failed"
+        if xrayFailures.contains(XrayDiagnostics.realityValidationFailureLabel) {
+            f.message = NetHelperFailure.realityValidationMessage
+        } else {
+            f.message = "上游连接在 TLS/REALITY 握手阶段失败"
+        }
         return ProxyProbe.ProbeError.nethelper(f)
     }
 
@@ -386,7 +398,10 @@ public enum NodeCheckReport {
     /// Full multi-line message for the error bar (complete text, selectable).
     public static func message(for error: Error, at step: NodeCheckStep, xrayDiagnostics: [String] = []) -> String {
         var lines = ["「\(step.title)」未通过：\(error)"]
-        if !xrayDiagnostics.isEmpty { lines.append("详细原因：" + xrayDiagnostics.joined(separator: "、")) }
+        if !xrayDiagnostics.isEmpty {
+            let reasons = xrayDiagnostics.map(XrayDiagnostics.wizardDisplayReason(for:))
+            lines.append("详细原因：" + reasons.joined(separator: "、"))
+        }
         return lines.joined(separator: "\n")
     }
 }

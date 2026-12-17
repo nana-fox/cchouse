@@ -29,6 +29,7 @@ final class NodeWizardProbeTests: XCTestCase {
             (["dns_hijack_fake_ip"], [], "dns_hijack_fake_ip", 1),
             (["upstream_unreachable"], [], "upstream_unreachable", 1),
             ([upstream], ["TLS handshake failed"], "tls_handshake_failed", 1),
+            ([upstream], [XrayDiagnostics.realityValidationFailureLabel], "tls_handshake_failed", 1),
         ]
         for scenario in cases {
             try withHelper(replies: scenario.replies) { helper, calls in
