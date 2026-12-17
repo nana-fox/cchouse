@@ -1017,7 +1017,9 @@ final class DesktopAppCoordinator {
                 model.desktopActions[key] = nil
                 if model.selected === rt, desktopLaunchNavigation == navigation, model.oauthPending != rt.id,
                    model.visibleTabs.contains(.application) {
-                    model.clipboardOAuthCoordinator.programmaticFocus(rt)
+                    if !model.hostHooks.isAppActive() || !model.hostHooks.resolvedIsMainWindowKey() {
+                        model.clipboardOAuthCoordinator.programmaticFocus(rt)
+                    }
                     model.setTab(.application, byUser: false, focusGuest: false)
                 }
             } catch {

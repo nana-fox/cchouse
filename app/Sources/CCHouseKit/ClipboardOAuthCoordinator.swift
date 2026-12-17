@@ -17,6 +17,7 @@ final class ClipboardOAuthCoordinator {
     }
     private var clipboardSessions: [AccountID: ClipboardSession] = [:]
     private var oauthTimer: Timer?
+    var hostPasteboard: () -> NSPasteboard = { .general }
 
     init(model: AppModel) { self.model = model }
 
@@ -53,8 +54,8 @@ final class ClipboardOAuthCoordinator {
 
     func context(for rt: AccountRuntime) -> ClipboardPolicy.Context {
         ClipboardPolicy.Context(syncEnabled: rt.clipboardSyncEnabled,
-                                appActive: NSApp.isActive,
-                                windowKey: model.hostHooks.mainWindow()?.isKeyWindow ?? false,
+                                appActive: model.hostHooks.isAppActive(),
+                                windowKey: model.hostHooks.resolvedIsMainWindowKey(),
                                 isSelectedAccount: model.selectedID == rt.id,
                                 browserVisible: guestDisplayVisible(for: rt))
     }
@@ -73,7 +74,7 @@ final class ClipboardOAuthCoordinator {
     /// Suspended after a programmatic focus (oauth_url, terminal link) until `noteUserGesture`.
     func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
         guard rt.lifecycleRefusal == nil else { completion?(); return }
-        sendHostClipboard(to: rt, context: context(for: rt), pasteboard: .general, completion: completion)
+        sendHostClipboard(to: rt, context: context(for: rt), pasteboard: hostPasteboard(), completion: completion)
     }
 
     func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
@@ -123,8 +124,12 @@ final class ClipboardOAuthCoordinator {
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
     func noteUserGesture(_ rt: AccountRuntime) {
+        let wasPaused = model.clipboardPaused.contains(rt.id)
         clipboardSession(for: rt).clipboard.userGesture(rt.id)
-        if model.clipboardPaused.contains(rt.id) { model.clipboardPaused.remove(rt.id) }
+        if wasPaused {
+            model.clipboardPaused.remove(rt.id)
+            pushHostClipboard(to: rt, completion: nil)
+        }
     }
 
     /// The app focused `rt`'s browser on its own: suspend host→guest clipboard until the user acts.
@@ -134,7 +139,7 @@ final class ClipboardOAuthCoordinator {
     }
 
     private func clipboardTick() {
-        guard NSApp.isActive, let rt = model.selected, rt.vmState == .running, guestDisplayVisible(for: rt) else { return }
+        guard model.hostHooks.isAppActive(), let rt = model.selected, rt.vmState == .running, guestDisplayVisible(for: rt) else { return }
         pushHostClipboard(to: rt, completion: nil)
     }
 

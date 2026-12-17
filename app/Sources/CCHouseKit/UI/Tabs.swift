@@ -1057,7 +1057,7 @@ private struct StoppedPageAction: ViewModifier {
 }
 
 /// Shared overlay for guest display workspaces (`BrowserView` and `DesktopAppWorkspace`):
-/// disconnect scrim, clipboard-paused hint, floating IME bar, and bottom-trailing 中文输入 pill.
+/// disconnect scrim, floating IME bar, and bottom-trailing 中文输入 pill.
 struct GuestSurfaceOverlay<Content: View>: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -1083,17 +1083,7 @@ struct GuestSurfaceOverlay<Content: View>: View {
         }
         .background(Palette.canvas)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if showsInteractiveChrome, model.clipboardPaused.contains(rt.id), !rt.showsGuestNetworkScrim {
-                HStack(spacing: 6) {
-                    Image(systemName: "hand.tap")
-                    Text("点击页面后可粘贴")
-                    Spacer()
-                }
-                .font(.cc(.footnote))
-                .foregroundStyle(Palette.amber)
-                .padding(.horizontal, 22).padding(.vertical, 6)
-                .background(Palette.amberSoft)
-            } else if showsDegradedBanner {
+            if showsDegradedBanner {
                 BrowserDegradedBanner(rt: rt)
             }
         }
@@ -1149,7 +1139,6 @@ struct BrowserView: View {
             awaitingStartup: rt.awaitingGuestStartup,
             bootOverlayActive: bootOverlayActive,
             workspaceBannerActive: workspaceBannerActive,
-            clipboardPaused: model.clipboardPaused.contains(rt.id),
             dismissed: rt.isDegradedNetworkBannerDismissed
         )
     }
@@ -1249,7 +1238,6 @@ enum BrowserChrome {
         awaitingStartup: Bool = false,
         bootOverlayActive: Bool = false,
         workspaceBannerActive: Bool = false,
-        clipboardPaused: Bool = false,
         dismissed: Bool = false
     ) -> Bool {
         guard vmState == .running,
@@ -1261,7 +1249,6 @@ enum BrowserChrome {
               !awaitingStartup,
               !bootOverlayActive,
               !workspaceBannerActive,
-              !clipboardPaused,
               !dismissed else {
             return false
         }
