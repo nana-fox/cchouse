@@ -136,6 +136,30 @@ LEGACY_SHARED_FILES = {
     "/home/claude/.xinitrc": b"exec openbox-session\n",
 }
 
+LEGACY_V0136_CHROMIUM = (
+    b"#!/bin/sh\n"
+    b"# Keep one maximized Chromium alive (\xe2\x8c\x98W on the last tab exits it). Profile stays on the local ext4 disk.\n"
+    b"# Launch /usr/lib/chromium/chromium directly (sourcing only apikeys) so /dev/shm is used without Debian wrapper flags.\n"
+    b"# Preserve Debian wrapper desktop identity so WM_CLASS stays chromium/Chromium for X11 and Openbox rules.\n"
+    b"export CHROME_DESKTOP=chromium.desktop\n"
+    b"export CHROME_WRAPPER=/usr/bin/chromium\n"
+    b"if [ -r /etc/chromium.d/apikeys ]; then\n"
+    b"  . /etc/chromium.d/apikeys\n"
+    b"fi\n"
+    b"while true; do\n"
+    b'  if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&\n'
+    b'    [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then\n'
+    b"    exit 0\n"
+    b"  fi\n"
+    b"  /usr/lib/chromium/chromium --no-first-run --no-default-browser-check \\\n"
+    b"    --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \\\n"
+    b"    --disable-domain-reliability --disable-sync \\\n"
+    b"    --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \\\n"
+    b"    --disable-features=Translate,MediaRouter about:blank\n"
+    b"  sleep 1\n"
+    b"done\n"
+)
+
 LEGACY_V0121_FILES = {
     "/usr/local/bin/cch-chromium": (
         b"#!/bin/sh\n"
@@ -504,6 +528,29 @@ class UpgradeTests(unittest.TestCase):
                     pending_paths(files)
             verified, _steps = run_update_through_paths(base, files, directories, links)
             self.assertFalse(verified)
+
+    def test_v0136_stock_chromium_wrapper_is_upgraded_and_user_edits_skip(self):
+        # v0.1.36-v0.1.42 shipped an about:blank-only wrapper; #543 replaces it with session restore.
+        digest = hashlib.sha256(LEGACY_V0136_CHROMIUM).hexdigest()
+        self.assertEqual(digest, "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650")
+        self.assertIn(digest, upgrade["LEGACY"]["cch-chromium"])
+        pending_paths = upgrade["pending_paths"]
+        for content, upgraded in ((LEGACY_V0136_CHROMIUM, True), (LEGACY_V0136_CHROMIUM + b"# custom\n", False)):
+            with self.subTest(upgraded=upgraded), tempfile.TemporaryDirectory() as root:
+                base = Path(root).resolve()
+                files, directories, links = remap_managed_state(base)
+                populate_rootfs(base, files, directories, links, generation="v0.1.21")
+                target = base / "usr/local/bin/cch-chromium"
+                target.write_bytes(content)
+                target.chmod(0o755)
+                with patch.dict(pending_paths.__globals__, DIRECTORIES=directories, LINKS=links), \
+                        patch.object(Path, "lstat", emulated_lstat(base)):
+                    if upgraded:
+                        self.assertEqual(pending_paths(files), [target])
+                        self.assertIn(b"--restore-last-session", files[target][0])
+                    else:
+                        with self.assertRaises(ValueError):
+                            pending_paths(files)
 
     def test_three_generation_rootfs_pass_pending_paths(self):
         pending_paths = upgrade["pending_paths"]
