@@ -25,13 +25,13 @@ final class GuestChannelAdmissionTests: XCTestCase {
         XCTAssertNil(rt.beginOperation(.exportBackup))
         XCTAssertNil(rt.beginPluginEdit("hello-http"))
         XCTAssertTrue(terminal.isLive)
-        terminal.changeDirectory("hello-http")
+        terminal.send(source: terminal.view, data: ArraySlice("pwd\r".utf8))
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         var decoder = PTYFrameDecoder()
         var frames: [PTYFrame] = []
         while frames.count < 2 { frames += try decoder.feed(peer.receive(upTo: 4096, by: deadline)) }
         XCTAssertEqual(frames.map(\.kind), [.open, .data])
-        XCTAssertEqual(frames.last?.payload, Data("cd 'hello-http'\r".utf8))
+        XCTAssertEqual(frames.last?.payload, Data("pwd\r".utf8))
         rt.finishPluginEdit(permit)
         XCTAssertTrue(terminal.isLive)
         XCTAssertEqual(externalRevocations, 0)

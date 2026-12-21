@@ -1192,7 +1192,7 @@ final class AppModel: ObservableObject {
                 }
             }
         }
-        if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
+        if t == .terminal { rt.terminal.openIfNeeded() }
         if (t == .browser || t == .application), let v = rt.vmView {
             DispatchQueue.main.async { [weak self, weak rt, weak v] in
                 guard let self, let rt, let v else { return }
@@ -1396,29 +1396,32 @@ final class AppModel: ObservableObject {
 
     /// Re-checked at the click: a folder that became unusable since the menu opened keeps the current directory.
     @discardableResult
-    func openTerminalProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> Bool {
+    func openTerminalProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> TerminalSession.ChangeDirectoryOutcome {
         let name = (folder.hostPath as NSString).lastPathComponent
         if let reason = rt.folderUnavailable(folder) {
             showToast("「\(name)」\(reason.label)，终端仍在原目录")
-            return false
+            return .refused
         }
         return changeTerminalDirectory(projectGuestPath(folder, in: rt), in: rt, displayName: name)
     }
 
-    /// Changes the terminal directory while refusing blind `cd` injection into a busy TUI foreground process.
+    /// Changes the terminal directory (#549): a live or connecting terminal is never typed into; the
+    /// menu offers the `cd` command for the user to copy (`.copyCommand`), the pasteboard is untouched here.
     @discardableResult
-    func changeTerminalDirectory(_ guestPath: String, in rt: AccountRuntime, displayName: String? = nil) -> Bool {
-        switch rt.terminal.requestChangeDirectory(guestPath) {
-        case .changed:
-            return true
-        case .busy(let command):
-            _ = CCCopyLink.copyText(command)
-            showToast("终端正忙，已复制 cd 命令，退出当前程序后可粘贴")
-            return false
-        case .invalidPath:
-            dialog = .error("无法进入「\(displayName ?? guestPath)」，终端仍在原目录")
-            return false
+    func changeTerminalDirectory(_ guestPath: String, in rt: AccountRuntime, displayName: String? = nil) -> TerminalSession.ChangeDirectoryOutcome {
+        let outcome = rt.terminal.requestChangeDirectory(guestPath)
+        switch outcome {
+        case .invalidPath: dialog = .error("无法进入「\(displayName ?? guestPath)」，终端仍在原目录")
+        case .needsNewTerminal: showToast("上次会话已结束，请先点「新开终端」")
+        case .opened, .copyCommand, .refused: break
         }
+        return outcome
+    }
+
+    /// The directory menu's explicit 「复制命令」.
+    func copyTerminalDirectoryCommand(_ command: String) {
+        _ = CCCopyLink.copyText(command)
+        showToast("已复制 cd 命令，回到命令提示符后粘贴")
     }
 
     #if DEBUG

@@ -3273,7 +3273,7 @@ final class UXSnapshotTests: XCTestCase {
         model.tab = .overview
         model.loginInTerminal(rt)
         XCTAssertEqual(model.tab, .overview)
-        XCTAssertNil(rt.terminal.pendingInput)
+        XCTAssertNil(rt.terminal.pendingLaunch)
 
         // 2. When a usable base already exists, background base update does not block starting/logging in (#341).
         rt.setVMStateForTesting(.stopped)
@@ -3296,7 +3296,7 @@ final class UXSnapshotTests: XCTestCase {
         unreadyModel.tab = .overview
         unreadyModel.loginInTerminal(unreadyRT)
         XCTAssertEqual(unreadyModel.tab, .overview)
-        XCTAssertNil(unreadyRT.terminal.pendingInput)
+        XCTAssertNil(unreadyRT.terminal.pendingLaunch)
 
         // Desktop row also reflects startRefusal when stopped during blocking preparation.
         var desktopFacts = DesktopAppRowSpec.Facts(stopped: true)

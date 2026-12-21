@@ -1461,22 +1461,33 @@ struct TerminalTabView: View {
                     onReset: { fontPref.reset() }
                 ))
         }
-        .onAppear {
-            if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
-        }
+        .onAppear { rt.terminal.openIfNeeded() }
         .onChange(of: rt.vmState) { _, s in
-            if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
+            if s == .running { rt.terminal.openIfNeeded() }
         }
     }
 }
 
-private struct TerminalToolbarStatus: View {
+struct TerminalToolbarStatus: View {
     @ObservedObject var terminal: TerminalSession
     let externalSessions: Int
     let chrome: TerminalChrome
 
     var body: some View {
         HStack(spacing: 10) {
+            if !terminal.isLive, !terminal.connecting,
+               let status = TerminalSession.endedStatus(terminal.ended, launch: terminal.launch) {
+                Text(status)
+                    .font(.cc(.caption))
+                    .foregroundStyle(chrome.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(status)
+                Button("新开终端") { terminal.openNewShell() }
+                    .buttonStyle(.cc)
+                    .controlSize(.small)
+                    .help("打开普通登录 Shell，不会重新运行上一条命令")
+            }
             if terminal.connecting {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
@@ -1572,6 +1583,7 @@ private struct TerminalDirectoryMenu: View {
     let chrome: TerminalChrome
     @State private var open = false
     @State private var hovered = false
+    @State private var copyCommand: String?
 
     private var currentPath: String { terminal.cwd ?? "~" }
     private var displayLabel: String {
@@ -1608,36 +1620,93 @@ private struct TerminalDirectoryMenu: View {
         .onHover { hovered = $0 }
         .animation(.easeOut(duration: 0.12), value: hovered)
         .popover(isPresented: $open, arrowEdge: .bottom) {
-            // Design order: ~/share/<alias> entries, separator, ~（客机家目录）. The popover takes the
-            // toolbar's color so custom palettes keep their ink readable.
-            VStack(alignment: .leading, spacing: 2) {
-                if !rt.config.sharedFolders.isEmpty {
-                    TerminalDirRow(chrome: chrome, label: FolderPolicy.guestDisplay(rt.config.shareRoot), selected: currentPath == rt.config.shareRoot) {
+            Group {
+                if let command = copyCommand {
+                    TerminalCdCopyPane(chrome: chrome, command: command, copy: {
                         open = false
-                        model.changeTerminalDirectory(rt.config.shareRoot, in: rt)
-                    }
-                    // Mac folder name first (aliases like ~/share/----- are hard to tell apart), guest path below.
-                    ForEach(model.terminalProjects(in: rt)) { project in
-                        TerminalDirRow(chrome: chrome, label: project.name, detail: FolderPolicy.guestDisplay(project.path),
-                                       status: project.unavailable?.label, selected: currentPath == project.path) {
-                            open = false
-                            model.openTerminalProject(project.folder, in: rt)
-                        }
-                        .disabled(project.unavailable != nil)
-                        .help(project.unavailable?.detail ?? FolderPolicy.display(project.folder.hostPath))
-                    }
-                    Rectangle().fill(chrome.overlay.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
-                }
-                TerminalDirRow(chrome: chrome, label: "~", selected: currentPath == "~") {
-                    open = false
-                    model.changeTerminalDirectory("~", in: rt)
+                        model.copyTerminalDirectoryCommand(command)
+                    }, cancel: { open = false })
+                } else {
+                    rows
                 }
             }
-            .padding(5)
-            .frame(minWidth: 200, maxWidth: 360)
             .environment(\.colorScheme, chrome.colorScheme)
             .presentationBackground(chrome.toolbar)
         }
+        .onChange(of: open) { _, isOpen in if !isOpen { copyCommand = nil } }
+    }
+
+    /// A live or connecting terminal is never typed into (#549): the menu turns into the copy pane.
+    private func pick(_ outcome: TerminalSession.ChangeDirectoryOutcome) {
+        if case .copyCommand(let command) = outcome { copyCommand = command } else { open = false }
+    }
+
+    /// Design order: ~/share/<alias> entries, separator, ~（客机家目录）. The popover takes the
+    /// toolbar's color so custom palettes keep their ink readable.
+    private var rows: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if !rt.config.sharedFolders.isEmpty {
+                TerminalDirRow(chrome: chrome, label: FolderPolicy.guestDisplay(rt.config.shareRoot), selected: currentPath == rt.config.shareRoot) {
+                    pick(model.changeTerminalDirectory(rt.config.shareRoot, in: rt))
+                }
+                // Mac folder name first (aliases like ~/share/----- are hard to tell apart), guest path below.
+                ForEach(model.terminalProjects(in: rt)) { project in
+                    TerminalDirRow(chrome: chrome, label: project.name, detail: FolderPolicy.guestDisplay(project.path),
+                                   status: project.unavailable?.label, selected: currentPath == project.path) {
+                        pick(model.openTerminalProject(project.folder, in: rt))
+                    }
+                    .disabled(project.unavailable != nil)
+                    .help(project.unavailable?.detail ?? FolderPolicy.display(project.folder.hostPath))
+                }
+                Rectangle().fill(chrome.overlay.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
+            }
+            TerminalDirRow(chrome: chrome, label: "~", selected: currentPath == "~") {
+                pick(model.changeTerminalDirectory("~", in: rt))
+            }
+        }
+        .padding(5)
+        .frame(minWidth: 200, maxWidth: 360)
+    }
+}
+
+/// Shown instead of the directory rows when the terminal is in use: the exact `cd` line and an
+/// explicit 「复制命令」. Nothing reaches the terminal from here.
+struct TerminalCdCopyPane: View {
+    static let title = "终端正在使用，不会自动输入"
+    static let detail = "复制后回到命令提示符粘贴并回车。"
+    static let copyTitle = "复制命令"
+
+    var chrome: TerminalChrome
+    var command: String
+    var copy: () -> Void
+    var cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(Self.title)
+                .font(.cc(.footnote, weight: .semibold))
+                .foregroundStyle(chrome.ink)
+            Text(Self.detail)
+                .font(.cc(.caption))
+                .foregroundStyle(chrome.ink2)
+            Text(command)
+                .font(.cc(.footnote, design: .monospaced))
+                .foregroundStyle(chrome.ink)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous)
+                    .fill(chrome.overlay.opacity(0.07)))
+            HStack(spacing: 8) {
+                Spacer()
+                Button("取消", action: cancel).buttonStyle(.cc).keyboardShortcut(.cancelAction)
+                Button(Self.copyTitle, action: copy).buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(12)
+        .frame(width: 320)
     }
 }
 
@@ -1706,17 +1775,7 @@ struct TerminalRepresentable: NSViewRepresentable {
         if v.font.pointSize != fontSize {
             v.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         }
-        guard v.superview !== container else { return }
-        v.removeFromSuperview()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(v)
-        NSLayoutConstraint.activate([
-            v.leadingAnchor.constraint(equalTo: container.leadingAnchor), v.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            v.topAnchor.constraint(equalTo: container.topAnchor), v.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        DispatchQueue.main.async { [weak container, weak v, weak session] in
-            guard let container, let v, let session, v.superview === container else { return }
-            _ = AppModel.shared?.focusTerminalIfAllowed(v, for: session)
-        }
+        // The session swaps in a new connection's view itself; this only (re)mounts the current one.
+        session.mount(in: container)
     }
 }
