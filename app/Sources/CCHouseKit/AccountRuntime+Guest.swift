@@ -13,6 +13,10 @@ extension AccountRuntime {
     }
 
     func wireGuestReady(for readyVM: UUID) {
+        let epoch = pingEpoch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.claudeHandshakeDeadline(for: readyVM, epoch: epoch)
+        }
         guest.onEvent = { [weak self] e in
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             if case .guiReady = e {
@@ -31,6 +35,8 @@ extension AccountRuntime {
             // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.pingEpoch = UUID()
+            self.resetClaudeQuery()
+            self.claudeStatusError = "环境连接已断开，等待重连"
             self.lastSyncedGuestTimeZone = nil
             self.geoSyncGeneration &+= 1
             self.plugins.disconnected()
@@ -46,15 +52,20 @@ extension AccountRuntime {
             self.guestScroll = .unknown
             // A reconnected guestd may be another build: wait for its own ping/ime_state.
             self.applyIMEState(.inactive)
-            self.claudeRetry = 0
+            self.resetClaudeQuery()
             self.shareFence.awaitingPing()
             self.syncGuestClock()
             self.syncGuestGeo(force: true)
             self.sendDisplayScale()
             self.sendColorScheme()
-            self.refreshClaudeStatus()
             self.pingGuest(for: readyVM, epoch: self.pingEpoch)
         }
+    }
+
+    func claudeHandshakeDeadline(for instance: UUID, epoch: UUID) {
+        guard acceptsReadyVM(instance), pingEpoch == epoch, case .awaitingPing = claudeQuery,
+              claudeStatusError == nil else { return }
+        claudeStatusError = "暂时无法连接环境，正在重试"
     }
 
     private func pingGuest(for instance: UUID, epoch: UUID) {
@@ -64,6 +75,9 @@ extension AccountRuntime {
             if case .success(let body) = result {
                 self.confirmGuestPing(for: instance, body: body)
             } else {
+                if self.acceptsReadyVM(instance), case .awaitingPing = self.claudeQuery {
+                    self.claudeStatusError = "暂时无法确认环境版本，正在重试"
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                     self?.pingGuest(for: instance, epoch: epoch)
                 }
@@ -73,6 +87,16 @@ extension AccountRuntime {
 
     func confirmGuestPing(for instance: UUID, body: GuestChannel.Body) {
         guard acceptsReadyVM(instance) else { return }
+        if guest.isConnected, case .awaitingPing = claudeQuery {
+            claudeStatusError = nil
+            if ClaudeStatus.supportsIdentity(body) {
+                claudeQuery = .idle
+                refreshClaudeStatus()
+            } else {
+                claudeQuery = .unsupported
+                claudeStatusError = "此环境版本无法核验登录状态，可在终端查看"
+            }
+        }
         guestBuild = body["build"]?.string
         plugins.receivePing(body)
         desktopApps.receivePing(body, vm: instance)
@@ -310,44 +334,74 @@ extension AccountRuntime {
         return nil
     }
 
-    /// Manually resets retry exhaustion and re-probes Claude login status.
-    func retryClaudeStatus() {
+    func resetClaudeQuery() {
+        claudeQuery = .awaitingPing
         claudeRetry = 0
+        if claude?.loggedIn == true { usageBoundary = Date() }
+        claude = nil
         claudeStatusError = nil
-        refreshClaudeStatus()
     }
 
-    /// Reads login + quota; retries quickly while booting so the overview never sits on
-    /// 「正在读取登录状态…」 for minutes, and surfaces a clear message if guestd can't answer.
-    /// The reply and its retries belong to the VM that sent the request: once that VM is replaced
-    /// they neither publish its status nor count against the new VM's retries.
+    /// All triggers share one request and at most one follow-up. A disconnected
+    /// channel fails pending requests before notifying its owner, so the epoch
+    /// alone cannot fence their callbacks.
     func refreshClaudeStatus() {
         #if DEBUG
-        if isUIPreviewAccount, claude != nil { return }
+        if isUIPreviewAccount { return }
         #endif
-        guard guest.isConnected else { return }
-        let instance = readyVM
-        guest.send(.claudeStatus, timeout: 8) { [weak self] r in
-            guard let self, self.readyVM == instance else { return }
-            switch r {
+        guard let instance = readyVM, acceptsReadyVM(instance), guest.isConnected,
+              mode != .offline, lifecycleRefusal == nil else { return }
+        switch claudeQuery {
+        case .awaitingPing, .unsupported: return
+        case .loading(let id, _):
+            claudeQuery = .loading(id, again: true)
+            return
+        case .idle, .retry: break
+        }
+        let epoch = pingEpoch, ticket = UUID()
+        claudeQuery = .loading(ticket, again: false)
+        guest.send(.claudeStatus, timeout: 8) { [weak self] result in
+            guard let self, self.acceptsReadyVM(instance), self.guest.isConnected,
+                  self.pingEpoch == epoch, case .loading(let current, let again) = self.claudeQuery,
+                  current == ticket else { return }
+            self.claudeQuery = .idle
+            guard self.mode != .offline, self.lifecycleRefusal == nil else {
+                if self.claude?.loggedIn == true { self.usageBoundary = Date() }
+                self.claude = nil
+                return
+            }
+            switch result {
             case .success(let body):
-                self.claude = ClaudeStatus(body: body)
+                var status = ClaudeStatus(body: body)
+                if let previous = self.claude, previous.loggedIn,
+                   !status.loggedIn || previous.email != status.email || previous.plan != status.plan {
+                    self.usageBoundary = status.fetchedAt
+                }
+                if let boundary = self.usageBoundary { status.suppressUsage(since: boundary) }
+                self.claude = status
                 self.claudeStatusError = nil
                 self.claudeRetry = 0
-            case .failure(let e):
+            case .failure(let error):
+                if self.claude?.loggedIn == true { self.usageBoundary = Date() }
+                self.claude = nil
                 self.claudeRetry += 1
-                if let msg = Self.claudeStatusErrorMessage(attempt: self.claudeRetry, error: e) {
-                    self.claudeStatusError = msg
-                }
-                if self.claudeRetry < 8 {
+                self.claudeStatusError = Self.claudeStatusErrorMessage(attempt: self.claudeRetry, error: error)
+                    ?? "暂时无法读取登录状态，稍后自动重试"
+                if !again && self.claudeRetry < 8 {
+                    self.claudeQuery = .retry(ticket)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                        guard let self, self.readyVM == instance, self.vmState == .running,
-                              self.claude == nil else { return }
-                        self.refreshClaudeStatus()
+                        self?.retryIfCurrent(instance: instance, epoch: epoch, ticket: ticket)
                     }
                 }
             }
+            if again { self.refreshClaudeStatus() }
         }
+    }
+
+    func retryIfCurrent(instance: UUID, epoch: UUID, ticket: UUID) {
+        guard acceptsReadyVM(instance), guest.isConnected, pingEpoch == epoch,
+              case .retry(let current) = claudeQuery, current == ticket else { return }
+        refreshClaudeStatus()
     }
 
     var hasActiveTerminalSessions: Bool {

@@ -399,11 +399,52 @@ final class GuestProtocolTests: XCTestCase {
         XCTAssertEqual(resumeObj["lease_token"] as? String, "deadbeef")
     }
 
+    func testIndependentUsageWindowsAndUnknownStatus() {
+        let now = Date(timeIntervalSince1970: 100)
+        var body: [String: SendableJSON] = ["claude_status_version": .unsigned(2), "logged_in": .bool(true),
+            "source": .string("claude_auth_status"), "auth_state": .string("logged_in"),
+            "browser_logged_in": .bool(true), "browser_email": .string("other@example.invalid"),
+            "usage_cache": .object(["five_hour": .object(["used_percentage": .number(26), "resets_at": .unsigned(203)]),
+                                    "seven_day": .object(["used_percentage": .number(55)])])]
+        let status = ClaudeStatus(body: body, fetchedAt: now)
+        XCTAssertTrue(status.loggedIn)
+        XCTAssertNil(status.email)
+        XCTAssertNil(status.browserEmail)
+        XCTAssertEqual(status.visibleUsage(at: now).map(\.percent), [26])
+        XCTAssertTrue(status.visibleUsage(at: now.addingTimeInterval(103)).isEmpty)
+        XCTAssertTrue(status.visibleUsage(at: now.addingTimeInterval(-1)).isEmpty)
+        var filtered = status
+        filtered.suppressUsage(since: now)
+        XCTAssertTrue(filtered.usageCache.isEmpty)
+        var later = status
+        later.suppressUsage(since: now.addingTimeInterval(-5 * 3600))
+        XCTAssertEqual(later.usageCache.count, 1)
+        body["auth_state"] = .string("unknown")
+        XCTAssertNil(ClaudeStatus(body: body).login)
+        body["auth_state"] = .string("logged_out")
+        XCTAssertNil(ClaudeStatus(body: body).login)
+        body["logged_in"] = .bool(false)
+        let out = ClaudeStatus(body: body, fetchedAt: now)
+        XCTAssertTrue(out.usageCache.isEmpty)
+        XCTAssertEqual(out.browserEmail, "other@example.invalid")
+    }
+
+    func testLegacyStatusCannotClaimIdentity() {
+        let status = ClaudeStatus(body: ["logged_in": .bool(true), "email": .string("old@example.invalid"),
+                                         "plan": .string("Max"), "source": .string("claude_auth_status"),
+                                         "rate_5h_pct": .number(26)])
+        XCTAssertFalse(status.loggedIn)
+        XCTAssertNil(status.email)
+        XCTAssertNil(status.plan)
+        XCTAssertNil(status.login)
+        XCTAssertTrue(status.usageCache.isEmpty)
+    }
+
     func testDecode() {
-        if case .response(let id, let ok, let body)? = GuestProtocol.decode(line: Data(#"{"id":"3","ok":true,"logged_in":true,"rate_5h_pct":38,"plan":"Max 5x"}"#.utf8)) {
+        if case .response(let id, let ok, let body)? = GuestProtocol.decode(line: Data(#"{"id":"3","ok":true,"logged_in":true,"auth_state":"logged_in","source":"claude_auth_status","claude_status_version":2,"plan":"Max 5x"}"#.utf8)) {
             XCTAssertEqual(id, "3"); XCTAssertTrue(ok)
             let s = ClaudeStatus(body: body)
-            XCTAssertTrue(s.loggedIn); XCTAssertEqual(s.rate5hPct, 38); XCTAssertEqual(s.plan, "Max 5x")
+            XCTAssertTrue(s.loggedIn); XCTAssertEqual(s.plan, "Max 5x")
         } else { XCTFail() }
         if case .event(.guiReady(2560, 1600))? = GuestProtocol.decode(line: Data(#"{"event":"gui_ready","width":2560,"height":1600}"#.utf8)) {} else { XCTFail() }
         XCTAssertNil(GuestProtocol.decode(line: Data(#"{"event":"oauth_url","url":"file:///x"}"#.utf8)))
@@ -423,7 +464,7 @@ final class GuestProtocolTests: XCTestCase {
         XCTAssertFalse(try status(#"{"id":"1","ok":true,"logged_in":true,"email":"a@example.invalid"}"#).browserLoggedIn)
         XCTAssertFalse(try status(#"{"id":"1","ok":true,"logged_in":false,"browser_logged_in":false}"#).browserLoggedIn)
         XCTAssertFalse(try status(#"{"id":"1","ok":true,"logged_in":false,"browser_logged_in":"yes"}"#).browserLoggedIn)
-        let browser = try status(#"{"id":"1","ok":true,"logged_in":false,"browser_logged_in":true,"source":"claude_auth_status"}"#)
+        let browser = try status(#"{"id":"1","ok":true,"logged_in":false,"browser_logged_in":true,"source":"claude_auth_status","claude_status_version":2,"auth_state":"logged_out"}"#)
         XCTAssertTrue(browser.browserLoggedIn)
         XCTAssertFalse(browser.loggedIn)
         XCTAssertNil(browser.email)
@@ -434,7 +475,7 @@ final class GuestProtocolTests: XCTestCase {
     /// and never feeds `loggedIn` / `email` / `plan` (which `watchOAuth` and diagnostics read).
     func testClaudeStatusBrowserAccountIsStrict() throws {
         func status(_ fields: String) throws -> ClaudeStatus {
-            let json = #"{"id":"1","ok":true,"# + fields + "}"
+            let json = #"{"id":"1","ok":true,"source":"claude_auth_status","claude_status_version":2,"auth_state":"logged_out","# + fields + "}"
             guard case .response(_, true, let body)? = GuestProtocol.decode(line: Data(json.utf8)) else {
                 throw CocoaError(.coderReadCorrupt)
             }

@@ -2051,12 +2051,19 @@ final class UXSnapshotTests: XCTestCase {
         let rt = try XCTUnwrap(model.selected)
         let longEmail = "alice.with.a.very.long.mailbox.name@subdomain.example.invalid"
         let states = [
+            ClaudeStatus(loggedIn: nil),
+            ClaudeStatus(loggedIn: true),
+            ClaudeStatus(loggedIn: true, email: longEmail, plan: "Pro", usageCache: [
+                try XCTUnwrap(ClaudeStatus.Window(period: .fiveHour, percent: 26,
+                                                  reset: Date().addingTimeInterval(3600), now: Date())),
+            ]),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: longEmail, browserPlan: "Max 20x"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid", browserPlan: "Free"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserPlan: "Team"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true),
         ]
+        try shot("claude-environment-usage", CachedUsage(status: states[2]), model: model)
         try shot("claude-card-browser-states",
                  VStack(spacing: 12) {
                      ForEach(states.indices, id: \.self) { index in
@@ -3262,8 +3269,7 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: config)
         defer { dispose(model, root) }
         let rt = try XCTUnwrap(model.selected)
-        let loggedOut = ClaudeStatus(loggedIn: false, email: nil, plan: nil, rate5hPct: nil, rate5hReset: nil,
-                                     rate7dPct: nil, rate7dReset: nil, fetchedAt: .distantPast)
+        let loggedOut = ClaudeStatus(loggedIn: false, fetchedAt: .distantPast)
         // 1. Normal shutdown in progress (no exclusive lifecycleRefusal): login button hidden, click does not queue or switch.
         rt.setVMStateForTesting(.stopping)
         XCTAssertNil(rt.lifecycleRefusal)
