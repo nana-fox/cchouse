@@ -298,9 +298,10 @@ impl Runtime {
             Local::Callback { url } | Local::Open { url } => self.deliver_deeplink(url),
             Local::Browser { url } if url.starts_with("claude://") => self.deliver_deeplink(url),
             Local::Browser { url } => {
+                let key = self.request_key()?;
                 self.refresh_mime_cache_if_needed();
                 let (id, generation) = {
-                    let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                    let mut inner = self.keyed_lock(&key)?;
                     self.refresh(&mut inner);
                     let installed = self
                         .check_launch(&inner, inner.policy.generation)
@@ -324,20 +325,32 @@ impl Runtime {
                     (id, inner.generation)
                 };
                 self.open_browser(&url).map_err(|_| store::invalid())?;
+                // The browser is open: the request succeeded. One outlived by a
+                // new connection only skips moving the guest focus that
+                // connection now owns.
+                let current = self.keyed_lock(&key).is_ok_and(|inner| {
+                    inner.instance.as_ref().is_some_and(|inst| inst.id == id)
+                        && inner.generation == generation
+                });
+                if !current {
+                    return Ok(None);
+                }
                 // Best-effort raise/focus Chromium so Openbox focus does not stay stuck on the
                 // desktop app if the browser window is already mapped.
                 let activation = self.activate_window(&BTreeSet::new(), false);
-                if let Ok(mut inner) = self.inner.lock()
+                // Report focus only for the connection the request was made under.
+                if let Ok(inner) = self.keyed_lock(&key).as_mut()
                     && inner.instance.as_ref().is_some_and(|inst| inst.id == id)
                     && inner.generation == generation
                 {
-                    self.apply_browser_activation(&mut inner, &id, activation);
+                    self.apply_browser_activation(inner, &id, activation);
                 }
                 Ok(None)
             }
             Local::Managed => {
+                let key = self.request_key()?;
                 self.refresh_mime_cache_if_needed();
-                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                let mut inner = self.keyed_lock(&key)?;
                 self.refresh(&mut inner);
                 self.check_launch(&inner, inner.policy.generation)
                     .map_err(|_| store::invalid())?;
@@ -360,8 +373,9 @@ impl Runtime {
                 Ok(None)
             }
             Local::Receive => {
+                let key = self.request_key()?;
                 self.refresh_mime_cache_if_needed();
-                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                let mut inner = self.keyed_lock(&key)?;
                 self.refresh(&mut inner);
                 let installed = self
                     .check_launch(&inner, inner.policy.generation)
@@ -442,6 +456,11 @@ impl Runtime {
     /// newer permissions (a new connection may reset the same generation).
     fn settled_lock(&self, key: &RequestKey) -> io::Result<MutexGuard<'_, super::Inner>> {
         self.settle(None);
+        self.keyed_lock(key)
+    }
+
+    /// Lock only if the request still targets what it was made under.
+    fn keyed_lock(&self, key: &RequestKey) -> io::Result<MutexGuard<'_, super::Inner>> {
         let inner = self.inner.lock().map_err(|_| store::invalid())?;
         if !key.holds(&RequestKey::of(&inner)) {
             return Err(store::invalid());

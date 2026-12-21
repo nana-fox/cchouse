@@ -726,6 +726,17 @@ impl Budget {
         }
     }
 
+    /// Spend the whole budget as an observation of a live process whose
+    /// reads never settle would (waiting only when lock-free).
+    #[cfg(test)]
+    pub(super) fn exhaust(&mut self) -> io::Error {
+        if self.wait {
+            std::thread::sleep(self.until.saturating_duration_since(Instant::now()));
+        }
+        self.rounds = 0;
+        unsettled(fault(Stage::Cgroup, io::ErrorKind::NotFound.into()), 0)
+    }
+
     /// Take one re-read; with `exit` and a lock-free budget, first wait a
     /// slice for that handle to report exit.
     fn spend(&mut self, exit: Option<&OwnedFd>) -> bool {

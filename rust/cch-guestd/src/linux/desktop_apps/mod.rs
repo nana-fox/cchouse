@@ -125,6 +125,8 @@ struct TestHooks {
     installed_identities: Option<InstalledIdentitiesHook>,
     mime_heal: Option<MimeHealHook>,
     installed_record: Option<InstalledRecordHook>,
+    /// Every instance scan meets a live process whose reads never settle.
+    unsettled_scan: bool,
 }
 
 pub(super) struct Runtime {
@@ -374,6 +376,10 @@ struct Instance {
     stopping: bool,
     #[serde(skip)]
     stop_unverified: bool,
+    /// Verified anchors held in memory that the on-disk record lacks: the
+    /// state is reported unknown and the write retried on every observation.
+    #[serde(skip)]
+    unpersisted: bool,
 }
 
 struct PlatformProbe {
@@ -1084,10 +1090,8 @@ impl Runtime {
         // and persisted, so a partial failure leaves no trace.
         let mut staged = current.clone();
         let pids = self.scan_instance(&mut staged, records, &mut process::Budget::locked())?;
-        if staged != *current {
-            self.persist_instance(&staged)?;
-            inner.instance = Some(staged);
-        }
+        let before = inner.instance.clone();
+        self.keep_observation(inner, &before, staged)?;
         Ok(pids)
     }
 
@@ -1110,6 +1114,10 @@ impl Runtime {
         records: &BTreeSet<process::Identity>,
         budget: &mut process::Budget,
     ) -> io::Result<BTreeSet<i32>> {
+        #[cfg(test)]
+        if self.hooks.lock().is_ok_and(|h| h.unsettled_scan) {
+            return Err(budget.exhaust());
+        }
         #[cfg(test)]
         if let Some(hook) = self.hooks.lock().ok().and_then(|h| h.scan_instance.clone()) {
             return hook(instance);
@@ -1186,7 +1194,7 @@ impl Runtime {
                 if self.scan_instance(&mut observed, &records, &mut budget).is_ok()
                     && let Ok(mut inner) = self.inner.lock()
                 {
-                    self.keep_observation(&mut inner, &instance, observed);
+                    let _ = self.keep_observation(&mut inner, &instance, observed);
                 }
             }
             None => {
@@ -1242,7 +1250,7 @@ impl Runtime {
         };
         let run_state = match (&inner.instance, &pids) {
             _ if inner.instance_unverified => "unknown",
-            (Some(instance), _) if instance.stop_unverified => "unknown",
+            (Some(instance), _) if instance.stop_unverified || instance.unpersisted => "unknown",
             (None, _) => "stopped",
             (_, Err(_)) => "unknown",
             (Some(instance), _) if instance.stopping => "stopping",
@@ -1463,14 +1471,13 @@ impl Runtime {
                 return;
             }
             if pids.is_ok()
-                && observed != original
+                && inner.instance == original
                 && let Some(instance) = observed
             {
-                // Persist only new lineage, before using it as authority to
-                // signal or accept an instance on a subsequent request.
-                match self.persist_instance(&instance) {
-                    Ok(()) => inner.instance = Some(instance),
-                    Err(error) => pids = Err(error),
+                // New lineage is kept even if it cannot be written: dropping it
+                // would leave stale anchors. Unwritten, it fails this tick.
+                if let Err(error) = self.keep_observation(&mut inner, &original, instance) {
+                    pids = Err(error);
                 }
             }
             let now_locked = Instant::now();
@@ -2264,6 +2271,7 @@ impl Runtime {
             main: None,
             stopping: false,
             stop_unverified: false,
+            unpersisted: false,
         };
         let unit = instance.unit();
         inner.instance = Some(instance);
@@ -2589,8 +2597,14 @@ impl Runtime {
     }
 
     fn stop_instance(&self, id: &str, deadline: Instant) -> Result<(), &'static str> {
-        // One budget and absolute deadline for every observation of this stop.
-        let mut budget = process::Budget::until(deadline);
+        // Observations of the graceful phase end at the escalation point, so
+        // a process that keeps a read pending cannot delay SIGKILL; those
+        // after it share the stop's absolute deadline.
+        let escalate_at = deadline
+            .checked_sub(KILL_GRACE)
+            .unwrap_or_else(Instant::now);
+        let mut grace = process::Budget::until(escalate_at);
+        let mut last = process::Budget::until(deadline);
         let (mut groups, records, main) = {
             let mut inner = self.inner.lock().map_err(|_| UNVERIFIED)?;
             // Without the package record nothing can be proven stopped, but
@@ -2636,11 +2650,12 @@ impl Runtime {
             // instance, including its descendant anchors: an unverifiable or
             // escaped descendant keeps the record, so no package change or
             // export can follow.
+            let budget = if killed { &mut last } else { &mut grace };
             let mut observed = before.clone();
             let verified = match (&mut observed, &records) {
                 (_, None) => Err(()),
                 (Some(instance), Some(records)) => self
-                    .scan_instance(instance, records, &mut budget)
+                    .scan_instance(instance, records, &mut *budget)
                     .map(|pids| pids.is_empty() && instance.spawned.is_empty())
                     .map_err(|_| ()),
                 (None, Some(_)) => Ok(true),
@@ -2650,7 +2665,7 @@ impl Runtime {
                     .keys()
                     .all(|group| self.group_populated(group).is_ok_and(|populated| !populated))
                 && records.as_ref().is_some_and(|records| {
-                    process::scan(records, &mut budget).is_ok_and(|matches| matches.is_empty())
+                    process::scan(records, &mut *budget).is_ok_and(|matches| matches.is_empty())
                 });
             let mut inner = self.inner.lock().map_err(|_| UNVERIFIED)?;
             if inner
@@ -2661,8 +2676,14 @@ impl Runtime {
                 return Err("stale_instance");
             }
             // Commit only if the lock-free observation still holds: the
-            // instance is unchanged and no launch started meanwhile.
-            if quiet && !inner.any_in_flight() && inner.instance == before {
+            // instance is unchanged, no launch started meanwhile, and it was
+            // completed within the stop's deadline (a late empty scan proves
+            // nothing about the 8 second limit).
+            if quiet
+                && Instant::now() < deadline
+                && !inner.any_in_flight()
+                && inner.instance == before
+            {
                 inner.instance = None;
                 inner.last_stopped = Some(id.into());
                 inner.launches.clear();
@@ -2677,7 +2698,7 @@ impl Runtime {
             if verified.is_ok()
                 && let Some(observed) = observed
             {
-                self.keep_observation(&mut inner, &before, observed);
+                let _ = self.keep_observation(&mut inner, &before, observed);
             }
             let spawned = inner
                 .instance
@@ -2685,7 +2706,7 @@ impl Runtime {
                 .map(|instance| instance.spawned.clone())
                 .unwrap_or_default();
             drop(inner);
-            if !killed && deadline.saturating_duration_since(Instant::now()) <= KILL_GRACE {
+            if !killed && Instant::now() >= escalate_at {
                 killed = true;
                 for (&pid, &start) in main.iter().map(|(pid, start)| (pid, start)).chain(&spawned) {
                     let _ = process::signal_exact(pid, start, libc::SIGKILL);
@@ -2701,15 +2722,27 @@ impl Runtime {
         Err(UNVERIFIED)
     }
 
-    /// Adopt a successful lock-free re-verification (new descendants, scope
-    /// groups) only while the record is unchanged since its snapshot.
-    fn keep_observation(&self, inner: &mut Inner, before: &Option<Instance>, observed: Instance) {
-        if inner.instance == *before
-            && before.as_ref() != Some(&observed)
-            && self.persist_instance(&observed).is_ok()
+    /// Adopt a successful re-verification (new descendants, scope groups)
+    /// while the record is unchanged since its snapshot. The verified anchors
+    /// replace the record in memory even when the write fails: the old ones
+    /// could no longer see a child that later loses its parent, so nothing
+    /// could then be proven stopped. An unwritten record is reported unknown
+    /// and written again on the next observation.
+    fn keep_observation(
+        &self,
+        inner: &mut Inner,
+        before: &Option<Instance>,
+        mut observed: Instance,
+    ) -> io::Result<()> {
+        if inner.instance != *before
+            || (before.as_ref() == Some(&observed) && !observed.unpersisted)
         {
-            inner.instance = Some(observed);
+            return Ok(());
         }
+        let written = self.persist_instance(&observed);
+        observed.unpersisted = written.is_err();
+        inner.instance = Some(observed);
+        written
     }
 
     fn run_job(&self, mut job: store::Job, lease_id: &str, policy: u64, owner: &str) {
@@ -4402,6 +4435,7 @@ mod tests {
                 main: Some((777, 777)),
                 stopping: false,
                 stop_unverified: false,
+                unpersisted: false,
             });
             // Simulate a restored instance with empty in-memory launches and window_seen=false.
             inner.launches.clear();
@@ -4727,6 +4761,100 @@ mod tests {
         assert_eq!(instance.spawned.get(&4243), Some(&9));
     }
 
+    /// The observation that would have proven a stop if only the old anchors
+    /// were kept: the child 4243 is visible only through its own anchor once
+    /// its parent exited and it moved out and exec'd something unmanaged.
+    fn migrating_child(instance: &mut Instance) -> io::Result<BTreeSet<i32>> {
+        if instance.spawned.contains_key(&4243) {
+            return Err(process::violation("outside"));
+        }
+        instance.spawned.clear();
+        Ok(BTreeSet::new())
+    }
+
+    #[tokio::test]
+    async fn stop_never_proves_clear_when_new_descendants_cannot_be_written() {
+        use std::os::unix::process::ExitStatusExt;
+        let h = Harness::new();
+        let id = launched(&h);
+        h.runtime.hooks.lock().unwrap().installed_record =
+            Some(Arc::new(|| Ok(Some(fake_installed("1.0.0-1")))));
+        h.runtime.hooks.lock().unwrap().persist_instance =
+            Some(Arc::new(|_| Err(io::ErrorKind::StorageFull.into())));
+        h.runtime.hooks.lock().unwrap().populated = Some(Arc::new(|_| Ok(false)));
+        h.runtime.inner.lock().unwrap().launches.clear();
+        // Locked pre-check fails; the first lock-free observation verifies a
+        // new unmanaged child (whose write fails); then the parent exits and
+        // the child migrates out.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        h.runtime.hooks.lock().unwrap().scan_instance = Some(Arc::new(move |instance| {
+            match calls.fetch_add(1, AtomicOrdering::SeqCst) {
+                0 => Err(io::ErrorKind::NotFound.into()),
+                1 => {
+                    instance.spawned.insert(4243, 9);
+                    Ok(BTreeSet::from([1]))
+                }
+                _ => migrating_child(instance),
+            }
+        }));
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let start = process::start_time(pid).unwrap();
+        h.runtime.inner.lock().unwrap().instance.as_mut().unwrap().main = Some((pid, start));
+        let runtime = Arc::clone(&h.runtime);
+        let stop_id = id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            runtime.stop_until(&stop_id, Instant::now() + Duration::from_millis(600))
+        })
+        .await
+        .unwrap();
+        let status = exited_within(&mut child, Duration::from_secs(1));
+        // The known main process is still driven to exit.
+        assert_eq!(status.and_then(|status| status.signal()), Some(libc::SIGTERM));
+        assert_eq!(result, Err(UNVERIFIED), "no stop proof from stale anchors");
+        let inner = h.runtime.inner.lock().unwrap();
+        let instance = inner.instance.as_ref().expect("record kept");
+        assert_eq!(instance.spawned.get(&4243), Some(&9));
+        assert!(instance.unpersisted);
+        assert_ne!(inner.last_stopped.as_deref(), Some(id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn tick_keeps_verified_descendants_whose_write_failed_and_reports_unknown() {
+        let h = Harness::new();
+        launched(&h);
+        h.runtime.hooks.lock().unwrap().persist_instance =
+            Some(Arc::new(|_| Err(io::ErrorKind::StorageFull.into())));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        h.runtime.hooks.lock().unwrap().scan_instance = Some(Arc::new(move |instance| {
+            if calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                instance.spawned.insert(4243, 9);
+                return Ok(BTreeSet::from([1]));
+            }
+            migrating_child(instance)
+        }));
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+        {
+            let inner = h.runtime.inner.lock().unwrap();
+            let instance = inner.instance.as_ref().expect("instance");
+            assert_eq!(instance.spawned.get(&4243), Some(&9));
+            assert!(instance.unpersisted);
+        }
+        // Later observations keep seeing the migrated child through its anchor.
+        h.runtime.tick(&mut probe);
+        let inner = h.runtime.inner.lock().unwrap();
+        assert!(
+            inner
+                .instance
+                .as_ref()
+                .is_some_and(|instance| instance.spawned.contains_key(&4243))
+        );
+    }
+
     #[tokio::test]
     async fn shutdown_and_stop_share_one_outer_deadline() {
         let h = Harness::new();
@@ -4802,6 +4930,183 @@ mod tests {
             let expected = if change { Some("second".into()) } else { original };
             assert_eq!(token, expected, "the wait really happened");
         }
+    }
+
+    /// A new connection takes over with the same session and policy
+    /// generation (it owns the event stream), as a reconnect would.
+    fn reconnect(runtime: &Runtime) {
+        if let Ok(mut inner) = runtime.inner.try_lock()
+            && let Some(link) = inner.link.as_mut()
+        {
+            link.token = "second".into();
+            runtime.event_owner.send_replace(Some("second".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_and_admission_requests_stay_bound_to_their_connection() {
+        // (request, where the reconnect happens)
+        for (browser, during) in [
+            (true, Some("mime")),
+            (true, Some("open")),
+            (true, None),
+            (false, Some("mime")),
+            (false, None),
+        ] {
+            let h = Harness::new();
+            h.runtime.local(1, local::Local::Launch).unwrap();
+            let (main_unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+            let main_group = h.group_for(&main_unit);
+            h.pid_cgroups.lock().unwrap().insert(300, main_group.clone());
+            h.pid_cgroups.lock().unwrap().insert(302, main_group);
+            h.runtime.local(300, local::Local::Managed).unwrap();
+            *h.window_activate_result.lock().unwrap() = Some(window::Snapshot::test_browser());
+            h.runtime.inner.lock().unwrap().mime_cache = None;
+            let opened = Arc::new(AtomicBool::new(false));
+            let activated = Arc::new(AtomicBool::new(false));
+            {
+                let mut hooks = h.runtime.hooks.lock().unwrap();
+                let weak = Arc::downgrade(&h.runtime);
+                hooks.mime_verified = Some(Arc::new(move || {
+                    if during == Some("mime")
+                        && let Some(runtime) = weak.upgrade()
+                    {
+                        reconnect(&runtime);
+                    }
+                    true
+                }));
+                let weak = Arc::downgrade(&h.runtime);
+                let flag = Arc::clone(&opened);
+                let activation = Arc::clone(&activated);
+                hooks.window_activate = Some(Arc::new(move |_, _| {
+                    activation.store(true, AtomicOrdering::SeqCst);
+                    Ok(Some(window::Snapshot::test_browser()))
+                }));
+                hooks.browser_open = Some(Arc::new(move |_| {
+                    flag.store(true, AtomicOrdering::SeqCst);
+                    if during == Some("open")
+                        && let Some(runtime) = weak.upgrade()
+                    {
+                        reconnect(&runtime);
+                    }
+                    Ok(())
+                }));
+            }
+            let case = format!("browser={browser} during={during:?}");
+            if browser {
+                let result = h.runtime.local(
+                    300,
+                    local::Local::Browser {
+                        url: "https://claude.ai/oauth/authorize?state=abc".into(),
+                    },
+                );
+                let inner = h.runtime.inner.lock().unwrap();
+                match during {
+                    // The old request never opens a browser for the new connection.
+                    Some("mime") => {
+                        assert!(result.is_err(), "{case}");
+                        assert!(!opened.load(AtomicOrdering::SeqCst), "{case}");
+                    }
+                    // Opened before the takeover: the guest focus is neither
+                    // moved nor reported for the new connection.
+                    Some(_) => {
+                        assert!(result.is_ok(), "{case} {result:?}");
+                        assert!(!activated.load(AtomicOrdering::SeqCst), "{case}");
+                        assert!(inner.last_focus.is_none(), "{case}");
+                    }
+                    None => {
+                        assert!(result.is_ok(), "{case} {result:?}");
+                        assert!(activated.load(AtomicOrdering::SeqCst), "{case}");
+                        assert!(inner.last_focus.is_some(), "{case}");
+                    }
+                }
+            } else {
+                let result = h.runtime.local(302, local::Local::Managed);
+                let inner = h.runtime.inner.lock().unwrap();
+                let admitted = inner
+                    .instance
+                    .as_ref()
+                    .is_some_and(|instance| instance.spawned.contains_key(&302));
+                assert_eq!(result.is_ok(), during.is_none(), "{case} {result:?}");
+                assert_eq!(admitted, during.is_none(), "{case}");
+            }
+        }
+    }
+
+    /// A main process that ignores SIGTERM, as an app stuck saving would.
+    fn stubborn_main(h: &Harness) -> std::process::Child {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; exec sleep 30"])
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(format!("/proc/{pid}/comm")).ok().as_deref() != Some("sleep\n") {
+            assert!(Instant::now() < until, "no exec");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = process::start_time(pid).unwrap();
+        h.runtime.inner.lock().unwrap().instance.as_mut().unwrap().main = Some((pid, start));
+        child
+    }
+
+    #[tokio::test]
+    async fn a_pending_observation_never_delays_escalation_past_the_graceful_phase() {
+        use std::os::unix::process::ExitStatusExt;
+        let h = Harness::new();
+        let id = launched(&h);
+        h.runtime.hooks.lock().unwrap().installed_record =
+            Some(Arc::new(|| Ok(Some(fake_installed("1.0.0-1")))));
+        h.runtime.hooks.lock().unwrap().unsettled_scan = true;
+        let mut child = stubborn_main(&h);
+        let runtime = Arc::clone(&h.runtime);
+        let started = Instant::now();
+        // Escalation point 1 s in; the deadline 2.7 s after it.
+        let deadline = started + KILL_GRACE + Duration::from_secs(1);
+        let stopping =
+            tokio::task::spawn_blocking(move || runtime.stop_until(&id, deadline));
+        let status = exited_within(&mut child, Duration::from_secs(5));
+        let killed_after = started.elapsed();
+        assert_eq!(stopping.await.unwrap(), Err(UNVERIFIED));
+        assert_eq!(status.and_then(|status| status.signal()), Some(libc::SIGKILL));
+        assert!(
+            killed_after < Duration::from_millis(1600),
+            "escalated only after {killed_after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_scan_finishing_after_the_deadline_never_clears_the_record() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let h = Harness::new();
+        let id = launched(&h);
+        h.runtime.hooks.lock().unwrap().installed_record =
+            Some(Arc::new(|| Ok(Some(fake_installed("1.0.0-1")))));
+        h.runtime.hooks.lock().unwrap().populated = Some(Arc::new(|_| Ok(false)));
+        h.runtime.inner.lock().unwrap().launches.clear();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        h.runtime.hooks.lock().unwrap().scan_instance = Some(Arc::new(move |instance| {
+            if calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            // A pending read held the observation past the stop's deadline.
+            std::thread::sleep(Duration::from_millis(500));
+            instance.spawned.clear();
+            Ok(BTreeSet::new())
+        }));
+        let runtime = Arc::clone(&h.runtime);
+        let stop_id = id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            runtime.stop_until(&stop_id, Instant::now() + Duration::from_millis(300))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(UNVERIFIED));
+        let inner = h.runtime.inner.lock().unwrap();
+        assert!(inner.instance.as_ref().is_some_and(|instance| instance.id == id));
+        assert_ne!(inner.last_stopped.as_deref(), Some(id.as_str()));
     }
 
     #[tokio::test]
