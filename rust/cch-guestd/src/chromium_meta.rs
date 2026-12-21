@@ -294,7 +294,7 @@ mod tests {
         );
         let launch_line = logical_lines
             .iter()
-            .find(|line| line.starts_with(CHROMIUM_BINARY))
+            .find(|line| line.split_whitespace().next() == Some(CHROMIUM_BINARY))
             .expect("cch-chromium must invoke CHROMIUM_BINARY directly");
         let tokens: Vec<&str> = launch_line.split_whitespace().collect();
         assert_eq!(tokens[0], CHROMIUM_BINARY);
