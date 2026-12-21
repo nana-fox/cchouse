@@ -7,7 +7,7 @@
 Requires an **Apple Silicon Mac with macOS 14 or later**. Free and open source. No cchouse account or telemetry.
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="Environment overview with usage, network and shared project folders" width="900">
+  <img src="docs/screenshots/overview.png" alt="Environment overview with sign-in status, network and shared project folders" width="900">
 </p>
 
 ## Install or upgrade
@@ -30,8 +30,12 @@ The interface is in Chinese. The labels below match the controls in the app.
 
 1. Open cchouse and wait for system components and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试). [Troubleshooting download issues (Chinese)](https://cchouse.app/docs/troubleshooting)
 2. Click **New environment** (+ 新建环境) and enter a name. For **Dedicated network** (独立网络, the default), paste one network link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线). If you already have a backup file or backup link, press `⌘⇧R` to restore.
-3. Once online, sign in to claude.ai in **Browser** (浏览器). For Claude Code, open **Terminal** (终端), type `claude` and follow the sign-in prompts. Browser sign-in alone may leave the CLI signed out.
+3. For the web app, sign in to claude.ai in **Browser** (浏览器). For Claude Code, run `claude` in **Terminal** (终端). If it asks for authorization, press `⌘2` in the same environment, check the account and authorize. Press `⌘3` to see the result in Terminal.
 4. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The environment can read and write the folder.
+
+The browser and Claude Code can use different accounts. Overview shows the details Claude Code can confirm. Some sign-in methods omit the email or plan. Cached usage in this environment may come from an earlier session.
+
+To change folders in a connected terminal, choose **Copy Command** (复制命令) and paste the command at an empty shell prompt. Switching tabs keeps the session running. When the built-in Claude session ends, choose **New Terminal** (新开终端) to open a login shell. If you use custom shell settings, run `claude` there.
 
 After a normal shutdown or restart, the browser reopens your regular tabs the next time you start that environment. Incognito tabs stay closed. A forced shutdown can lose tabs.
 
