@@ -149,6 +149,7 @@ struct ClaudeCard: View {
     var compact: Bool = false
     /// Snapshot tests render a running account's card without booting a VM.
     var preview: Preview?
+    @State private var showingUsage = false
 
     struct Preview {
         var vmState: AccountRuntime.VMState
@@ -159,7 +160,7 @@ struct ClaudeCard: View {
         let s = preview?.status ?? rt.claude
         let spec = ClaudeCardSpec.derive(status: s, vmState: preview?.vmState ?? rt.vmState, mode: rt.mode,
                                          needsBinding: NodeWizard.needsBinding(rt), loadError: rt.claudeStatusError)
-        Card(label: "Claude 账号", fillHeight: compact) {
+        Card(label: spec.label, fillHeight: compact) {
             if spec.body == .account, let s {
                 Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
                     .font(.cc(.caption)).foregroundStyle(Palette.ink3)
@@ -182,19 +183,21 @@ struct ClaudeCard: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    // Usage is reported by Claude Code itself: until it has run once both bars read 「—」.
-                    if compact {
-                        VStack(spacing: 12) {
-                            QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset, compact: true)
-                            QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset, compact: true)
-                        }
-                        .padding(.top, 16)
-                    } else {
-                        HStack(spacing: 24) {
-                            QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset)
-                            QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
-                        }
-                        .padding(.top, 16)
+                    if spec.missingIdentity {
+                        Text(ClaudeCardSpec.missingFields)
+                            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if spec.showsUsage {
+                        Button(ClaudeCardSpec.usageTitle) { showingUsage = true }
+                            .buttonStyle(.link)
+                            .accessibilityHint(ClaudeCardSpec.cacheWarning)
+                            .popover(isPresented: $showingUsage) {
+                                CurrentUsage(rt: rt, model: model)
+                            }
+                            .onDisappear { showingUsage = false }
+                            .onChange(of: model.selectedID) { _, _ in showingUsage = false }
+                            .onChange(of: ObjectIdentifier(rt)) { _, _ in showingUsage = false }
                     }
                 }
             case .browserSession:
@@ -211,6 +214,7 @@ struct ClaudeCard: View {
                     }
                     Spacer(minLength: 0)
                 }
+                Text("Claude Code 未登录").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             case .note(let text):
                 // 离线 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 let note = Text(text).font(.cc(.emphasis)).foregroundStyle(Palette.ink2)
@@ -237,6 +241,44 @@ struct ClaudeCard: View {
     }
 }
 
+/// The popover can outlive its anchor during transitions. Never hold its old snapshot.
+private struct CurrentUsage: View {
+    @ObservedObject var rt: AccountRuntime
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        if model.selected === rt, rt.vmState == .running, rt.mode != .offline,
+           let current = rt.claude, current.loggedIn, !current.usageCache.isEmpty {
+            CachedUsage(status: current)
+        } else {
+            Text("暂无有效缓存").padding()
+        }
+    }
+}
+
+/// Read the time again while open, including after sleep. These are environment
+/// records, not an account's current quota.
+struct CachedUsage: View {
+    let status: ClaudeStatus
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let windows = status.visibleUsage(at: context.date)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(ClaudeCardSpec.cacheWarning).font(.cc(.emphasis))
+                if windows.isEmpty {
+                    Text("暂无有效缓存").font(.cc(.footnote))
+                }
+                ForEach(windows, id: \.period.rawValue) { window in
+                    QuotaBar(name: window.period == .fiveHour ? "缓存 · 5 小时" : "缓存 · 7 天",
+                             pct: window.percent, reset: String(window.reset.timeIntervalSince1970))
+                }
+            }
+            .padding(16).frame(width: 330)
+        }
+    }
+}
+
 /// The plan capsule shared by Claude Code and browser accounts.
 struct PlanBadge: View {
     var plan: String
@@ -254,26 +296,16 @@ struct QuotaBar: View {
     var name: String
     var pct: Double?
     var reset: String?
-    var compact: Bool = false
-
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(name).foregroundStyle(Palette.ink2).font(.cc(.footnote, weight: .medium))
-                if compact {
-                    Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
-                        .font(.cc(.numeral(.s), weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(Palette.ink)
-                }
-                Spacer(minLength: 8)
-                Text(Fmt.resetLabel(reset) ?? "").font(.cc(.caption)).foregroundStyle(Palette.ink3).lineLimit(1)
-            }
-            if !compact {
                 Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
-                    .font(.cc(.numeral(.m), weight: .medium, design: .monospaced))
+                    .font(.cc(.numeral(.s), weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(Palette.ink)
+                Spacer(minLength: 8)
+                Text(Fmt.resetLabel(reset) ?? "").font(.cc(.caption)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
             GeometryReader { g in
                 ZStack(alignment: .leading) {

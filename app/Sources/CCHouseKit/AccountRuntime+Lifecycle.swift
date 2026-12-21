@@ -210,8 +210,7 @@ extension AccountRuntime {
         clearSocksAuthRejectionStreak()
         netGate.open()
         guiReady = false
-        claude = nil
-        claudeStatusError = nil
+        resetClaudeQuery()
         applyIMEState(.inactive)
         bootText = bootLabel ?? "正在启动 \(config.displayName)…"
         resetReconnectBackoff()
@@ -798,6 +797,7 @@ extension AccountRuntime {
         lastSyncedGuestTimeZone = nil
         geoSyncGeneration &+= 1
         pingEpoch = UUID()
+        resetClaudeQuery()
         cancelWakeClockSync()
         let stoppedVM = readyVM
         readyVM = nil

@@ -611,11 +611,10 @@ final class AppModel: ObservableObject {
                     loggedIn: true,
                     email: "alice@example.com",
                     plan: "Max",
-                    rate5hPct: 28,
-                    rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
-                    rate7dPct: 44,
-                    rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
-                    source: "preview",
+                    usageCache: [
+                        ClaudeStatus.Window(period: .fiveHour, percent: 28, reset: Date().addingTimeInterval(3600), now: Date()),
+                        ClaudeStatus.Window(period: .sevenDay, percent: 44, reset: Date().addingTimeInterval(4 * 86400), now: Date()),
+                    ].compactMap { $0 },
                     fetchedAt: Date()
                 )
                 work.applyUIPreviewState(mode: .fixedNode, claude: status, externalSessions: 1, showcase: true)
@@ -632,11 +631,10 @@ final class AppModel: ObservableObject {
                     loggedIn: true,
                     email: "alice@example.com",
                     plan: "Max",
-                    rate5hPct: 28,
-                    rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
-                    rate7dPct: 44,
-                    rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
-                    source: "preview",
+                    usageCache: [
+                        ClaudeStatus.Window(period: .fiveHour, percent: 28, reset: Date().addingTimeInterval(3600), now: Date()),
+                        ClaudeStatus.Window(period: .sevenDay, percent: 44, reset: Date().addingTimeInterval(4 * 86400), now: Date()),
+                    ].compactMap { $0 },
                     fetchedAt: Date()
                 )
                 cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
@@ -1621,7 +1619,7 @@ final class AppModel: ObservableObject {
             netConnected: rt.netConnected,
             lastError: rt.lastError,
             networkError: rt.networkError,
-            claudeLoggedIn: rt.claude?.loggedIn,
+            claudeLoggedIn: rt.claude?.login,
             claudePlan: rt.claude?.plan,
             recentXrayFailures: rt.mode == .fixedNode ? rt.recentXrayFailures : nil,
             gatewayWeakNetwork: rt.mode == .fixedNode ? rt.gatewayWeakNetworkDiagnostics() : nil

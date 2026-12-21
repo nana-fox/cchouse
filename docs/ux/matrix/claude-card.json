@@ -17,19 +17,19 @@
     "header" : "—",
     "id" : "fixedNode-stopped-cc",
     "loggedIn" : "1",
-    "login" : false,
-    "text" : "Claude Code 账号",
+    "login" : true,
+    "text" : "已关机",
     "vmState" : "stopped"
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "fixedNode",
     "header" : "—",
     "id" : "fixedNode-stopped-cc+browser",
     "loggedIn" : "1",
-    "login" : false,
-    "text" : "Claude Code 账号",
+    "login" : true,
+    "text" : "已关机",
     "vmState" : "stopped"
   },
   {
@@ -111,6 +111,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-stopped-unknown",
+    "loggedIn" : "—",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-stopped-token",
+    "loggedIn" : "1",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-stopped-cache",
+    "loggedIn" : "1",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "fixedNode",
     "header" : "—",
@@ -128,18 +161,18 @@
     "id" : "fixedNode-starting-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "starting"
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "fixedNode",
     "header" : "—",
     "id" : "fixedNode-starting-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "starting"
   },
   {
@@ -221,6 +254,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-starting-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-starting-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-starting-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "fixedNode",
     "header" : "—",
@@ -243,7 +309,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "fixedNode",
     "header" : "—",
     "id" : "fixedNode-running-cc+browser",
@@ -331,6 +397,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-running-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "无法确认登录状态，可在终端查看",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-running-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号 · 当前登录方式未提供邮箱或套餐",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-running-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号 · 查看缓存用量",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "fixedNode",
     "header" : "—",
@@ -348,18 +447,18 @@
     "id" : "fixedNode-stopping-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "stopping"
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "fixedNode",
     "header" : "—",
     "id" : "fixedNode-stopping-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "stopping"
   },
   {
@@ -441,6 +540,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-stopping-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-stopping-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-stopping-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "hostDirect",
     "header" : "—",
@@ -457,19 +589,19 @@
     "header" : "—",
     "id" : "hostDirect-stopped-cc",
     "loggedIn" : "1",
-    "login" : false,
-    "text" : "Claude Code 账号",
+    "login" : true,
+    "text" : "已关机",
     "vmState" : "stopped"
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "hostDirect",
     "header" : "—",
     "id" : "hostDirect-stopped-cc+browser",
     "loggedIn" : "1",
-    "login" : false,
-    "text" : "Claude Code 账号",
+    "login" : true,
+    "text" : "已关机",
     "vmState" : "stopped"
   },
   {
@@ -551,6 +683,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-stopped-unknown",
+    "loggedIn" : "—",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-stopped-token",
+    "loggedIn" : "1",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-stopped-cache",
+    "loggedIn" : "1",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "hostDirect",
     "header" : "—",
@@ -568,18 +733,18 @@
     "id" : "hostDirect-starting-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "starting"
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "hostDirect",
     "header" : "—",
     "id" : "hostDirect-starting-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "starting"
   },
   {
@@ -661,6 +826,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-starting-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-starting-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-starting-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "hostDirect",
     "header" : "—",
@@ -683,7 +881,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "hostDirect",
     "header" : "—",
     "id" : "hostDirect-running-cc+browser",
@@ -771,6 +969,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-running-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "无法确认登录状态，可在终端查看",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-running-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号 · 当前登录方式未提供邮箱或套餐",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-running-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号 · 查看缓存用量",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "hostDirect",
     "header" : "—",
@@ -788,18 +1019,18 @@
     "id" : "hostDirect-stopping-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "stopping"
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "hostDirect",
     "header" : "—",
     "id" : "hostDirect-stopping-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "Claude Code 账号",
+    "text" : "已关机",
     "vmState" : "stopping"
   },
   {
@@ -881,6 +1112,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-stopping-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-stopping-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-stopping-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "offline",
     "header" : "—",
@@ -903,7 +1167,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "offline",
     "header" : "—",
     "id" : "offline-stopped-cc+browser",
@@ -991,6 +1255,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-stopped-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-stopped-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-stopped-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "offline",
     "header" : "—",
@@ -1013,7 +1310,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "offline",
     "header" : "—",
     "id" : "offline-starting-cc+browser",
@@ -1101,6 +1398,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-starting-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-starting-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-starting-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "offline",
     "header" : "—",
@@ -1123,7 +1453,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "offline",
     "header" : "—",
     "id" : "offline-running-cc+browser",
@@ -1211,6 +1541,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-running-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-running-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-running-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "offline",
     "header" : "—",
@@ -1233,7 +1596,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "offline",
     "header" : "—",
     "id" : "offline-stopping-cc+browser",
@@ -1321,6 +1684,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-stopping-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-stopping-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-stopping-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "pendingFixedNode",
     "header" : "—",
@@ -1343,7 +1739,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "pendingFixedNode",
     "header" : "—",
     "id" : "pendingFixedNode-stopped-cc+browser",
@@ -1431,6 +1827,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-stopped-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-stopped-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-stopped-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "pendingFixedNode",
     "header" : "—",
@@ -1453,7 +1882,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "pendingFixedNode",
     "header" : "—",
     "id" : "pendingFixedNode-starting-cc+browser",
@@ -1541,6 +1970,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-starting-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-starting-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-starting-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "pendingFixedNode",
     "header" : "—",
@@ -1563,7 +2025,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "pendingFixedNode",
     "header" : "—",
     "id" : "pendingFixedNode-running-cc+browser",
@@ -1651,6 +2113,39 @@
   },
   {
     "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-running-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-running-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-running-cache",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "running"
+  },
+  {
+    "badge" : "—",
     "browserLoggedIn" : "—",
     "gate" : "pendingFixedNode",
     "header" : "—",
@@ -1673,7 +2168,7 @@
   },
   {
     "badge" : "—",
-    "browserLoggedIn" : "1",
+    "browserLoggedIn" : "0",
     "gate" : "pendingFixedNode",
     "header" : "—",
     "id" : "pendingFixedNode-stopping-cc+browser",
@@ -1755,6 +2250,39 @@
     "header" : "—",
     "id" : "pendingFixedNode-stopping-none",
     "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-stopping-unknown",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-stopping-token",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-stopping-cache",
+    "loggedIn" : "1",
     "login" : false,
     "text" : "绑定网络后可登录",
     "vmState" : "stopping"
