@@ -38,12 +38,11 @@ const POLL_STEP: Duration = Duration::from_millis(100);
 const QUIET_CHECKS: usize = 4;
 const QUIET_STEP: Duration = Duration::from_millis(400);
 /// Chromium's CommandStorageManager batches session commands every 2500ms; give a live browser
-/// main one batch to persist recently opened or closed tabs before SIGTERM.
+/// main one batch to persist recently opened or closed tabs before backup SIGTERM.
 const SESSION_FLUSH_WINDOW: Duration = Duration::from_millis(2600);
 
 const PAUSE_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
     session_flush: SESSION_FLUSH_WINDOW,
-    flush_shares_term_wait: false,
     term_wait: TERM_WAIT,
     straggler_term_wait: STRAGGLER_TERM_WAIT,
     kill_wait: KILL_WAIT,
@@ -52,8 +51,8 @@ const PAUSE_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
 };
 
 const SHUTDOWN_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
-    session_flush: SESSION_FLUSH_WINDOW,
-    flush_shares_term_wait: true,
+    // Chromium also receives logind's shutdown event directly. A wait here is already too late.
+    session_flush: Duration::ZERO,
     term_wait: SHUTDOWN_TERM_WAIT,
     straggler_term_wait: SHUTDOWN_STRAGGLER_TERM_WAIT,
     kill_wait: SHUTDOWN_KILL_WAIT,
@@ -414,23 +413,11 @@ struct ChromiumPid {
 struct TerminateBudget {
     /// Wait this long for a live browser main to persist session state before SIGTERM.
     session_flush: Duration,
-    /// Deduct the flush wait from `term_wait` so the total deadline never grows.
-    flush_shares_term_wait: bool,
     term_wait: Duration,
     straggler_term_wait: Duration,
     kill_wait: Duration,
     orphan_grace: Duration,
     poll_step: Duration,
-}
-
-impl TerminateBudget {
-    fn remaining_term_wait(self, elapsed: Duration) -> Duration {
-        if self.flush_shares_term_wait {
-            self.term_wait.saturating_sub(elapsed)
-        } else {
-            self.term_wait
-        }
-    }
 }
 
 trait ProcessOps {
@@ -503,7 +490,7 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
         stragglers_termed = true;
     }
 
-    let term_deadline = Instant::now() + budget.remaining_term_wait(started.elapsed());
+    let term_deadline = Instant::now() + budget.term_wait;
     let mut orphan_since: Option<Instant> = None;
     loop {
         let remaining = ops.list();
@@ -942,7 +929,6 @@ mod tests {
 
     const FAST_BUDGET: TerminateBudget = TerminateBudget {
         session_flush: Duration::ZERO,
-        flush_shares_term_wait: false,
         term_wait: Duration::from_millis(120),
         straggler_term_wait: Duration::from_millis(60),
         kill_wait: Duration::from_millis(100),
@@ -1078,22 +1064,12 @@ mod tests {
             worst_case <= Duration::from_secs(6),
             "shutdown budget {worst_case:?} must leave headroom inside logind's 8s delay"
         );
-        let shutdown = SHUTDOWN_TERMINATE_BUDGET;
-        let pause = PAUSE_TERMINATE_BUDGET;
-        assert_eq!(
-            shutdown.remaining_term_wait(shutdown.session_flush) + shutdown.session_flush,
-            shutdown.term_wait
-        );
-        assert_eq!(
-            shutdown.remaining_term_wait(Duration::from_secs(8)),
-            Duration::ZERO
-        );
-        assert_eq!(pause.remaining_term_wait(pause.session_flush), TERM_WAIT);
+        assert_eq!(SHUTDOWN_TERMINATE_BUDGET.session_flush, Duration::ZERO);
+        assert_eq!(PAUSE_TERMINATE_BUDGET.session_flush, SESSION_FLUSH_WINDOW);
     }
 
     const FLUSH_BUDGET: TerminateBudget = TerminateBudget {
         session_flush: Duration::from_millis(200),
-        flush_shares_term_wait: true,
         term_wait: Duration::from_millis(250),
         ..FAST_BUDGET
     };
