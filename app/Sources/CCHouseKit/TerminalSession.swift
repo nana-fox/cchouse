@@ -78,9 +78,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     #endif
 
     private var currentView: TerminalView?
-    /// True once `currentView` has served a PTY connection or a dial that failed or was cancelled;
-    /// the next connection then replaces it.
-    private var viewUsed = false
     /// Where the tab mounts the view, so a replaced view swaps in place without a SwiftUI update.
     private weak var container: NSView?
 
@@ -119,13 +116,14 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         }
     }
 
-    /// A new PTY connection never inherits the previous view: its mouse/focus/keyboard modes, IME
-    /// composition, selection and screen stay with the retired view, whose callbacks go nowhere.
-    /// Size, font and colors carry over.
+    /// A new PTY connection never inherits an earlier view, including the placeholder shown before the
+    /// first connection: its mouse/focus/keyboard modes, IME composition, keys queued while dialing,
+    /// selection and screen stay with the retired view, whose callbacks go nowhere. Size, font and
+    /// colors carry over. A live connection keeps its view across tab switches (`mount`).
     private func replaceViewForNewConnection() {
-        guard viewUsed, let old = currentView else { return }
+        guard let old = currentView else { return }
+        retireCurrentView()
         let fresh = makeView(frame: old.frame, font: old.font)
-        old.terminalDelegate = nil // already cleared when its connection ended
         old.removeFromSuperview()
         currentView = fresh
         if let container { mount(in: container) }
@@ -247,9 +245,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         pendingLaunch = nil
         retireLink() // never two live connections; the old writer and reader go first
         replaceViewForNewConnection()
-        // A view never dialed for keeps its delegate, but text composed before any connection is dropped.
-        if let v = currentView, v.hasMarkedText() { v.unmarkText() }
-        viewUsed = true
         self.launch = launch
         ended = nil
         sawOutput = false
@@ -359,22 +354,21 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         link = nil
         l?.tearDown()
         isLive = false
-        if viewUsed { retireCurrentView() }
+        if l != nil { retireCurrentView() }
     }
 
     /// The current view keeps showing what happened but loses its delegate and IME composition, and the
-    /// next connection replaces it. Used when a connection ends and when a dial fails or is cancelled
-    /// before any PTY existed: input composed in that view must never reach a later shell.
+    /// next connection replaces it. Used when a connection ends, when a dial fails or is cancelled, and
+    /// by every `adopt`: input composed or queued in that view must never reach a later shell.
     private func retireCurrentView() {
         guard let v = currentView else { return }
         v.terminalDelegate = nil
         if v.hasMarkedText() { v.unmarkText() }
-        viewUsed = true
     }
 
-    /// Only the view of the live connection (or the unused first view, for its size) may call back.
+    /// Only the view of the live connection may call back.
     private func accepts(_ source: TerminalView) -> Bool {
-        source === currentView && (link != nil || !viewUsed)
+        source === currentView && link != nil
     }
 
     func close() {
@@ -470,8 +464,9 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         write(.data(Data(data)))
     }
 
+    /// The placeholder before a connection also reports its size, so the first OPEN fits the tab.
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        guard accepts(source) else { return }
+        guard source === currentView, source.terminalDelegate === self else { return }
         size = (newCols, newRows)
         if isLive { write(.resize(cols: newCols, rows: newRows)) }
     }

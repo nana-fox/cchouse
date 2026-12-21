@@ -287,17 +287,38 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(drainPeer().isEmpty, "the new PTY received input from the dial's view", file: file, line: line)
     }
 
-    /// Text composed before any dial is dropped when the first connection adopts the same view.
-    func testCompositionBeforeFirstConnectionNeverReachesThePTY() {
+    /// P1 (#549): even a first dial that succeeds directly gets a fresh view. Keys typed into the
+    /// placeholder while connecting sit in SwiftTerm's real `inputSender` queue and are delivered after
+    /// adoption; they and any IME composition stay with the retired placeholder. Size and style carry over.
+    func testFirstDirectConnectionRetiresThePlaceholderView() {
         start()
-        let v = session.view
-        v.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
-                        replacementRange: NSRange(location: NSNotFound, length: 0))
+        let placeholder = session.view
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 400))
+        session.mount(in: host)
+        placeholder.frame = NSRect(x: 0, y: 0, width: 640, height: 380)
+        let font = placeholder.font
+        placeholder.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                                  replacementRange: NSRange(location: NSNotFound, length: 0))
+        placeholder.send(data: [13]) // queued by the real input sender, delivered on a later main hop
+
         adopt()
         XCTAssertEqual(waitFrames(1).map(\.kind), [.open])
-        XCTAssertFalse(session.view.hasMarkedText())
+        let fresh = session.view
+        XCTAssertFalse(fresh === placeholder, "the first PTY never reuses the placeholder view")
+        XCTAssertNil(placeholder.terminalDelegate)
+        XCTAssertFalse(placeholder.hasMarkedText())
+        XCTAssertNil(placeholder.superview)
+        XCTAssertTrue(fresh.superview === host, "the fresh view swaps in place")
+        XCTAssertEqual(fresh.frame.size, placeholder.frame.size)
+        XCTAssertEqual(fresh.font, font)
+        XCTAssertFalse(fresh.hasMarkedText())
+
+        placeholder.insertText("你好", replacementRange: NSRange(location: NSNotFound, length: 0))
+        fresh.send(data: [33])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         flushWrites(session)
-        XCTAssertTrue(drainPeer().isEmpty)
+        XCTAssertEqual(drainPeer().filter { $0.kind == .data }.map { Array($0.payload) }, [[33]],
+                       "only the fresh view's input reaches the PTY")
     }
 
     /// Tab switches with a live connection keep the same view and screen (no rebuild).
@@ -673,10 +694,10 @@ final class TerminalSessionTests: XCTestCase {
         }
 
         /// The session owns `ours` from here on (this object may be released before it).
-        func attach(_ session: TerminalSession) {
+        func attach(_ session: TerminalSession, launch: TerminalSession.Launch? = nil) {
             let fd = ours
             ours = -1
-            session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil)
+            session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil, launch: launch)
         }
 
         func drain() {
@@ -925,7 +946,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .terminal)
         try assertLoginToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", model: model,
-                             matrixRow: "取消授权，当前环境的主会话仍打开")
+                             matrixRow: "取消授权，主会话是仍打开的普通 Shell")
         try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
 
         model.setTab(.overview)
@@ -948,6 +969,34 @@ final class TerminalSessionTests: XCTestCase {
         flushWrites(rt.terminal)
         main.drain()
         XCTAssertEqual(main.typed, ["\u{3}", "claude\r"])
+    }
+
+    /// #549: a built-in Claude (OPEN.cmd) is the session's only process. Cancelling never suggests typing
+    /// `claude` into it or into an ended session; the retry is 「登录」, which starts a new session.
+    func testCancelledAuthorizationInBuiltInClaudePointsToLogin() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        let main = FakePTY()
+        main.attach(rt.terminal, launch: .claude)
+        main.serve(.data(Data("Enter authorization code: ".utf8)))
+        XCTAssertTrue(spin {
+            rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("Enter authorization code:") }
+        })
+        model.tab = .browser
+        model.oauthPending = rt.id
+        model.cancelOAuth()
+        try assertLoginToast("已取消登录。若仍在等授权码，按 Ctrl+C 结束后点「登录」重试", model: model,
+                             matrixRow: "取消授权，主会话是仍打开的内置 Claude")
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertTrue(main.typed.isEmpty, "cancelling types nothing")
+
+        main.serve(PTYFrame(.exit, Data(#"{"code":130}"#.utf8)))
+        XCTAssertTrue(spin { rt.terminal.ended != nil })
+        model.oauthPending = rt.id
+        model.cancelOAuth()
+        try assertLoginToast("已取消登录，可点「登录」重试", model: model, matrixRow: "取消授权，主会话未连接或已结束")
+        XCTAssertTrue(rt.terminal.startClaudeInNewSession(), "「登录」 starts a fresh built-in Claude")
     }
 
 }

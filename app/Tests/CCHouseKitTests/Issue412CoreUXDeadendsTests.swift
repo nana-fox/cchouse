@@ -118,14 +118,14 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
         _ = kittyOn.withUnsafeBytes { write(peer, $0.baseAddress!, kittyOn.count) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("untouched", forType: .string)
+        var copied: [String] = []
+        model.copyTerminalText = { copied.append($0); return true }
         XCTAssertEqual(model.changeTerminalDirectory("/home/claude/share/app", in: rt), .copyCommand("cd '/home/claude/share/app'"))
         XCTAssertEqual(rt.terminal.cwd, "/home/claude/share")
         // #549: copying is the user's explicit choice in the menu, never automatic.
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "untouched")
+        XCTAssertEqual(copied, [])
         model.copyTerminalDirectoryCommand("cd '/home/claude/share/app'")
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "cd '/home/claude/share/app'")
+        XCTAssertEqual(copied, ["cd '/home/claude/share/app'"])
         XCTAssertTrue(model.toast?.message.contains("已复制 cd 命令") == true)
     }
 

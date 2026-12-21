@@ -246,10 +246,14 @@ final class ClipboardOAuthCoordinator {
         if model.selectedID == id, model.tab != .terminal {
             if model.selected?.vmState == .running { model.setTab(.terminal, byUser: false) } else { model.tab = .terminal; model.imeVisible = false }
         }
-        if model.selectedID == id, model.selected?.terminal.isLive == true {
+        // A built-in Claude is the session's own process (#549): Ctrl+C ends the session, no shell remains.
+        let terminal = model.selectedID == id ? model.selected?.terminal : nil
+        if let terminal, terminal.isLive, terminal.launch == .claude {
+            model.showToast("已取消登录。若仍在等授权码，按 Ctrl+C 结束后点「登录」重试", duration: 6)
+        } else if let terminal, terminal.isLive {
             model.showToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", duration: 6)
         } else {
-            model.showToast("已取消登录，可在终端输入 claude 重试")
+            model.showToast("已取消登录，可点「登录」重试")
         }
     }
 

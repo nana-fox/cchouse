@@ -1420,9 +1420,13 @@ final class AppModel: ObservableObject {
 
     /// The directory menu's explicit 「复制命令」.
     func copyTerminalDirectoryCommand(_ command: String) {
-        _ = CCCopyLink.copyText(command)
+        guard copyTerminalText(command) else { return }
         showToast("已复制 cd 命令，回到命令提示符后粘贴")
     }
+
+    /// Writes the terminal menu's text to the pasteboard. Tests swap in a recorder so they never touch
+    /// the system pasteboard.
+    var copyTerminalText: (String) -> Bool = { CCCopyLink.copyText($0) }
 
     #if DEBUG
     func previewGuestSamePath(_ folder: AccountConfig.SharedFolder) -> String? {

@@ -190,7 +190,7 @@ final class V014UITests: XCTestCase {
         model.cancelOAuth()
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .terminal)
-        XCTAssertEqual(model.toast?.message, "已取消登录，可在终端输入 claude 重试")
+        XCTAssertEqual(model.toast?.message, "已取消登录，可点「登录」重试")
         XCTAssertEqual(rt.vmState, .stopped, "cancelling never boots the account")
     }
 
@@ -203,6 +203,6 @@ final class V014UITests: XCTestCase {
         model.cancelOAuth()
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .browser, "only the account on screen switches")
-        XCTAssertEqual(model.toast?.message, "已取消登录，可在终端输入 claude 重试")
+        XCTAssertEqual(model.toast?.message, "已取消登录，可点「登录」重试")
     }
 }

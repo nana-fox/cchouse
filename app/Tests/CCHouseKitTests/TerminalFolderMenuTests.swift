@@ -125,16 +125,16 @@ final class TerminalFolderMenuTests: XCTestCase {
         rt.setMountedSharesForTests(["kept"])
         let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
         _ = pty.frames(1) // open
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("untouched", forType: .string)
+        var copied: [String] = []
+        model.copyTerminalText = { copied.append($0); return true }
 
         XCTAssertEqual(model.openTerminalProject(kept, in: rt), .copyCommand("cd '\(kept.guestMount)'"))
         XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "nothing reaches the shell")
         XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "untouched")
+        XCTAssertEqual(copied, [])
 
         model.copyTerminalDirectoryCommand("cd '\(kept.guestMount)'")
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "cd '\(kept.guestMount)'")
+        XCTAssertEqual(copied, ["cd '\(kept.guestMount)'"])
         XCTAssertEqual(model.toast?.message, "已复制 cd 命令，回到命令提示符后粘贴")
         XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "copying types nothing either")
     }
