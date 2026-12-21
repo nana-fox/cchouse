@@ -143,15 +143,19 @@ extension AccountRuntime {
         let state: @MainActor () -> VZVirtualMachine.State
         let canStop: @MainActor () -> Bool
         let stop: @MainActor (@escaping @Sendable (Error?) -> Void) -> Void
+        /// Graceful ACPI request; a no-op when the target cannot request a stop.
+        let requestStop: @MainActor () -> Void
 
         init(id: ObjectIdentifier,
              state: @escaping @MainActor () -> VZVirtualMachine.State,
              canStop: @escaping @MainActor () -> Bool,
-             stop: @escaping @MainActor (@escaping @Sendable (Error?) -> Void) -> Void) {
+             stop: @escaping @MainActor (@escaping @Sendable (Error?) -> Void) -> Void,
+             requestStop: @escaping @MainActor () -> Void = {}) {
             self.id = id
             self.state = state
             self.canStop = canStop
             self.stop = stop
+            self.requestStop = requestStop
         }
 
         init(_ machine: VZVirtualMachine) {
@@ -162,10 +166,16 @@ extension AccountRuntime {
             self.stop = { completion in
                 target.stop { error in completion(error) }
             }
+            self.requestStop = {
+                if target.canRequestStop { try? target.requestStop() }
+            }
         }
     }
 
     nonisolated static let gracefulStopGrace: TimeInterval = 12
+    /// Chromium can exit on logind PrepareForShutdown before its 2.5 s batched session
+    /// write lands. Allow one write cycle after closing the upstream gate, before ACPI.
+    nonisolated static let acpiDelayAfterNetworkPause: TimeInterval = 2.6
     nonisolated static let hardStopRetrySeconds: TimeInterval = 10
     nonisolated static let hardStopRetryLimit: Duration = .seconds(10)
     nonisolated static let quitNetworkDrainLimit: TimeInterval = 2
@@ -553,10 +563,7 @@ extension AccountRuntime {
                 finishStoppingTarget(target)
                 return true
             }
-            let grace = stopGraceForTesting ?? Self.gracefulStopGrace
-            DispatchQueue.main.asyncAfter(deadline: .now() + grace) { [weak self] in
-                self?.finishStoppingTarget(target)
-            }
+            scheduleGracefulStop(target, grace: stopGraceForTesting ?? Self.gracefulStopGrace)
             return true
         }
         if vm == nil, vmState == .running || vmState == .starting, let onStopForTesting {
@@ -590,13 +597,36 @@ extension AccountRuntime {
             finishStopping(machine)
             return true
         }
-        if machine.canRequestStop {
-            try? machine.requestStop()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.gracefulStopGrace) { [weak self] in
-            self?.finishStopping(machine)
-        }
+        scheduleGracefulStop(StopTarget(machine), grace: Self.gracefulStopGrace)
         return true
+    }
+
+    /// The upstream gate and interaction admission are already closed. Requests ACPI (deferred while the browser is
+    /// up) and keeps the hard-stop deadline measured from the stop request itself.
+    private func scheduleGracefulStop(_ target: StopTarget, grace: TimeInterval) {
+        let deadline = DispatchTime.now() + grace
+        var delay: TimeInterval = 0
+        if guiReady {
+            delay = Self.acpiDelayAfterNetworkPause
+            #if DEBUG
+            if let override = acpiDelayForTesting { delay = override }
+            #endif
+            delay = min(delay, grace)
+        }
+        if delay <= 0 {
+            target.requestStop()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                // Never after a hard stop began, teardown, or for another machine.
+                guard let self, self.isCurrentStopTarget(target), self.vmState == .stopping,
+                      !self.stopWedged, self.hardStopDeadline == nil, !self.hardStopInFlight,
+                      DispatchTime.now() < deadline else { return }
+                target.requestStop()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
+            self?.finishStoppingTarget(target)
+        }
     }
 
     private func isCurrentStopTarget(_ target: StopTarget) -> Bool {
