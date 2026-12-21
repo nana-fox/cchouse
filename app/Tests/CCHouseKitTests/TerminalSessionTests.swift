@@ -999,7 +999,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNotNil(rt.lastError, "the terminal tab attempted to boot")
     }
 
-    func testLoginAfterCancelledAuthorizationLeavesTheOldCommandToTheUser() throws {
+    func testLoginAfterManualReturnLeavesTheOldCommandToTheUser() throws {
         let (model, rt, root) = try makeModel()
         defer { dispose(model, rt, root) }
         let main = FakePTY()
@@ -1009,13 +1009,13 @@ final class TerminalSessionTests: XCTestCase {
             rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("Enter authorization code:") }
         })
         model.tab = .browser
-        model.oauthPending = rt.id
-        model.cancelOAuth()
-        XCTAssertNil(model.oauthPending)
+        rt.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        rt.browserOpened = true
+        model.returnToTerminal(from: rt)
+        XCTAssertFalse(rt.browserOpened)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", model: model,
-                             matrixRow: "取消授权，主会话是仍打开的普通 Shell")
-        try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
+        try assertLoginToast(nil, model: model, matrixRow: "返回终端，当前环境的主会话仍打开")
+        try verifyLoginShot("terminal-login-return", model: model, runtime: rt)
 
         model.setTab(.overview)
         model.loginInTerminal(rt)
@@ -1038,33 +1038,4 @@ final class TerminalSessionTests: XCTestCase {
         main.drain()
         XCTAssertEqual(main.typed, ["\u{3}", "claude\r"])
     }
-
-    /// #549: a built-in Claude (OPEN.cmd) is the session's only process. Cancelling never suggests typing
-    /// `claude` into it or into an ended session; the retry is 「登录」, which starts a new session.
-    func testCancelledAuthorizationInBuiltInClaudePointsToLogin() throws {
-        let (model, rt, root) = try makeModel()
-        defer { dispose(model, rt, root) }
-        let main = FakePTY()
-        main.attach(rt.terminal, launch: .claude)
-        main.serve(.data(Data("Enter authorization code: ".utf8)))
-        XCTAssertTrue(spin {
-            rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("Enter authorization code:") }
-        })
-        model.tab = .browser
-        model.oauthPending = rt.id
-        model.cancelOAuth()
-        try assertLoginToast("已取消登录。若仍在等授权码，按 Ctrl+C 结束后点「登录」重试", model: model,
-                             matrixRow: "取消授权，主会话是仍打开的内置 Claude")
-        flushWrites(rt.terminal)
-        main.drain()
-        XCTAssertTrue(main.typed.isEmpty, "cancelling types nothing")
-
-        main.serve(PTYFrame(.exit, Data(#"{"code":130}"#.utf8)))
-        XCTAssertTrue(spin { rt.terminal.ended != nil })
-        model.oauthPending = rt.id
-        model.cancelOAuth()
-        try assertLoginToast("已取消登录，可点「登录」重试", model: model, matrixRow: "取消授权，主会话未连接或已结束")
-        XCTAssertTrue(rt.terminal.startClaudeInNewSession(), "「登录」 starts a fresh built-in Claude")
-    }
-
 }

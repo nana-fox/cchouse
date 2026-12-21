@@ -241,6 +241,12 @@ final class PowerEntryTests: XCTestCase {
         XCTAssertEqual(model.tab, .application)
         model.setTab(.browser, focusGuest: false)
         await Task { @MainActor in }.value
+        model.hostHooks.isAppActive = { true }
+        model.hostHooks.isMainWindowKey = { true }
+        XCTAssertFalse(model.desktopCoordinator.hasActiveFocusRequest)
+        rt.desktopApps.onFocus?(.app(instance: DesktopGuest.newID()))
+        XCTAssertEqual(model.tab, .browser, "A late event must not undo the explicit tab choice")
+        model.noteUserGesture(rt)
         rt.desktopApps.onFocus?(.app(instance: DesktopGuest.newID()))
         XCTAssertEqual(model.tab, .application)
     }

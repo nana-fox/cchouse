@@ -218,7 +218,6 @@ struct ClaudeCard: View {
             case .note(let text):
                 // 离线 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 let note = Text(text).font(.cc(.emphasis)).foregroundStyle(Palette.ink2)
-                // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
                 let login = Button(spec.loginActionTitle ?? ClaudeCardSpec.loginTitle) { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
                     .gated(.login, by: rt.overview)
                 if compact, spec.login {
@@ -1152,7 +1151,6 @@ struct BrowserView: View {
         let workspaceBannerActive =
             (model.gatewayRestartRequired.contains(rt.id) && rt.vmState == .running)
             || WorkspaceBanner.pick(for: rt,
-                                    oauthPending: model.oauthPending == rt.id,
                                     baseNeedsSetup: model.baseNeedsSetup) != nil
         let desktopAppOverlay: Bool
         if case .app = rt.desktopAppProjection.focus {

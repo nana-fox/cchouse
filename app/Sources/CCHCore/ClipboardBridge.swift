@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Besides `ClipboardPolicy` (sync on, app active, key window, selected account, browser visible),
 /// a push needs the user's own presence: when the browser was brought forward *programmatically* —
-/// the guest sending `oauth_url`, a link from guest terminal output — host→guest sync for that
+/// a desktop focus event, a link from guest terminal output — host→guest sync for that
 /// account is suspended until a real user gesture (click / key in the guest view, or the user picking
 /// a tab). Otherwise a guest could pull focus and receive whatever the user last copied (Codex P1).
 public struct ClipboardBridge: Sendable {

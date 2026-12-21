@@ -366,7 +366,8 @@ public enum GuestProtocol {
     public enum Event: Equatable, Sendable {
         case guiReady(width: Int, height: Int)
         case clipboardChanged(String)
-        case oauthURL(String)
+        /// The guest browser opened a page on its own (BROWSER, xdg-open). Carries no URL and proves no login.
+        case browserOpened
         case imeState(GuestIMEState)
         case pluginState(bootID: String, generation: UInt64, status: GuestPluginProtocol.Status)
         case pluginForward(bootID: String, ready: Bool)
@@ -406,9 +407,10 @@ public enum GuestProtocol {
         case "clipboard_changed":
             guard let t = obj["text"] as? String, t.utf8.count <= clipboardMax else { return nil }
             return .event(.clipboardChanged(t))
-        case "oauth_url":
-            guard let u = obj["url"] as? String, URLPolicy.isWebURL(u) else { return nil }
-            return .event(.oauthURL(u))
+        case "browser_opened", "oauth_url":
+            // Older guestd names every generic open `oauth_url` and attaches the URL: the guest already
+            // opened it, so the host neither keeps nor reopens it, and nothing here implies authorization.
+            return .event(.browserOpened)
         case "ime_state":
             func boolVal(_ key: String) -> Bool {
                 guard let n = obj[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return false }

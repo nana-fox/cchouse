@@ -39,6 +39,7 @@ extension AccountRuntime {
             self.claudeStatusError = "环境连接已断开，等待重连"
             self.lastSyncedGuestTimeZone = nil
             self.geoSyncGeneration &+= 1
+            self.browserOpened = false
             self.plugins.disconnected()
             self.desktopApps.disconnected()
             if self.operation?.kind == .exportBackup, self.activeBootNetworkOverride == nil {
