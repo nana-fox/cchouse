@@ -49,7 +49,7 @@ final class TerminalFolderMenuTests: XCTestCase {
         XCTAssertTrue(entries.allSatisfy { $0.unavailable == nil })
 
         for entry in entries {
-            XCTAssertTrue(model.openTerminalProject(entry.folder, in: rt))
+            XCTAssertEqual(model.openTerminalProject(entry.folder, in: rt), .opened)
             XCTAssertEqual(rt.terminal.cwd, entry.path)
         }
     }
@@ -75,11 +75,11 @@ final class TerminalFolderMenuTests: XCTestCase {
     func testPickingAProjectThatVanishedKeepsTheCurrentDirectory() throws {
         let rt = try prepare([("kept", "kept"), ("moved", "moved")])
         let entries = model.terminalProjects(in: rt)
-        XCTAssertTrue(model.openTerminalProject(entries[0].folder, in: rt))
+        XCTAssertEqual(model.openTerminalProject(entries[0].folder, in: rt), .opened)
         XCTAssertEqual(rt.terminal.cwd, entries[0].path)
 
         try FileManager.default.removeItem(atPath: entries[1].folder.hostPath)
-        XCTAssertFalse(model.openTerminalProject(entries[1].folder, in: rt))
+        XCTAssertEqual(model.openTerminalProject(entries[1].folder, in: rt), .refused)
         XCTAssertEqual(rt.terminal.cwd, entries[0].path, "label must stay on the last valid directory")
         XCTAssertEqual(model.toast?.message, "「moved」已不存在，终端仍在原目录")
     }
@@ -108,7 +108,7 @@ final class TerminalFolderMenuTests: XCTestCase {
         XCTAssertNil(entries[0].unavailable)
         XCTAssertEqual(entries[1].unavailable, .notMounted)
         XCTAssertEqual(entries[1].unavailable?.label, "未就绪")
-        XCTAssertFalse(model.openTerminalProject(moved, in: rt))
+        XCTAssertEqual(model.openTerminalProject(moved, in: rt), .refused)
         XCTAssertEqual(model.toast?.message, "「moved」未就绪，终端仍在原目录")
         XCTAssertEqual(rt.terminal.availableCwd(moved.guestMount, in: rt), rt.config.shareRoot)
         XCTAssertEqual(rt.terminal.availableCwd(entries[0].path, in: rt), entries[0].path)
@@ -117,17 +117,26 @@ final class TerminalFolderMenuTests: XCTestCase {
         XCTAssertNil(model.terminalProjects(in: rt)[1].unavailable)
     }
 
-    /// A usable project types a plain `cd` into the live shell and moves the label.
-    func testPickingAProjectTypesAPlainCd() throws {
+    /// #549: a live shell's input line is unknown, so a usable project is never typed in. The menu gets
+    /// the quoted `cd` for an explicit copy; the label stays and the pasteboard is untouched until then.
+    func testPickingAProjectInALiveTerminalOffersTheCommandWithoutTyping() throws {
         let rt = try prepare([("kept", "kept")])
         let kept = rt.config.sharedFolders[0]
         rt.setMountedSharesForTests(["kept"])
         let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
         _ = pty.frames(1) // open
+        var copied: [String] = []
+        model.copyTerminalText = { copied.append($0); return true }
 
-        XCTAssertTrue(model.openTerminalProject(kept, in: rt))
-        XCTAssertEqual(pty.frames(1).first?.payload, Data("cd '\(kept.guestMount)'\r".utf8))
-        XCTAssertEqual(rt.terminal.cwd, kept.guestMount)
+        XCTAssertEqual(model.openTerminalProject(kept, in: rt), .copyCommand("cd '\(kept.guestMount)'"))
+        XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "nothing reaches the shell")
+        XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
+        XCTAssertEqual(copied, [])
+
+        model.copyTerminalDirectoryCommand("cd '\(kept.guestMount)'")
+        XCTAssertEqual(copied, ["cd '\(kept.guestMount)'"])
+        XCTAssertEqual(model.toast?.message, "已复制 cd 命令，回到命令提示符后粘贴")
+        XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "copying types nothing either")
     }
 
     /// #235: moved away while the guest runs: the click re-checks, types nothing, keeps the label, says why.
@@ -140,7 +149,7 @@ final class TerminalFolderMenuTests: XCTestCase {
         XCTAssertNil(model.terminalProjects(in: rt)[1].unavailable, "usable when the menu opened")
 
         try FileManager.default.removeItem(atPath: moved.hostPath)
-        XCTAssertFalse(model.openTerminalProject(moved, in: rt))
+        XCTAssertEqual(model.openTerminalProject(moved, in: rt), .refused)
         XCTAssertEqual(model.toast?.message, "「moved」已不存在，终端仍在原目录")
         XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
         XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "nothing reaches the shell")
@@ -154,7 +163,7 @@ final class TerminalFolderMenuTests: XCTestCase {
         let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
         _ = pty.frames(1) // open
 
-        XCTAssertFalse(model.openTerminalProject(odd, in: rt))
+        XCTAssertEqual(model.openTerminalProject(odd, in: rt), .invalidPath)
         guard case .error(let message)? = model.dialog else { return XCTFail("Expected a persistent directory error") }
         XCTAssertEqual(message, "无法进入「odd」，终端仍在原目录")
         XCTAssertNil(model.toast)

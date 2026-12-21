@@ -2,6 +2,7 @@ import AppKit
 import CCHCore
 import Darwin
 import Foundation
+import SwiftTerm
 import SwiftUI
 import XCTest
 @testable import CCHouseKit
@@ -43,13 +44,13 @@ final class TerminalSessionTests: XCTestCase {
 
     // MARK: helpers
 
-    private func adopt(cwd: String? = "/mnt/share/proj") {
+    private func adopt(cwd: String? = "/mnt/share/proj", launch: TerminalSession.Launch? = nil) {
         let fd = ours
         session.adopt(fd: fd, owner: nil, release: { [weak self] in
             self?.released += 1
             Darwin.close(fd)
             self?.ours = -1
-        }, cwd: cwd)
+        }, cwd: cwd, launch: launch)
     }
 
     @discardableResult
@@ -119,34 +120,332 @@ final class TerminalSessionTests: XCTestCase {
         _ = waitFrames(1)
         session.send(source: session.view, data: ArraySlice(Array("ls\r".utf8)))
         session.sizeChanged(source: session.view, newCols: 100, newRows: 30)
-        session.changeDirectory("/mnt/share/it's")
-        let frames = waitFrames(3)
-        XCTAssertEqual(frames.map(\.kind), [.data, .resize, .data])
-        XCTAssertEqual(frames.first?.payload, Data("ls\r".utf8))
-        XCTAssertEqual(frames.last?.payload, Data("cd '/mnt/share/it'\\''s'\r".utf8))
-    }
-
-    /// 「在终端中登录」: `claude` typed before the session is up is sent right after the open frame,
-    /// once; a live session will not accept another automatic command.
-    func testRunQueuesUntilOpenThenSendsOnce() {
-        start()
-        XCTAssertTrue(session.queueCommandForNewSession("claude"))
-        XCTAssertNotNil(session.pendingInput)
-        adopt()
+        // #549: a live shell is never typed into; the picker hands the quoted command back instead.
+        XCTAssertEqual(session.requestChangeDirectory("/mnt/share/it's"), .copyCommand("cd '/mnt/share/it'\\''s'"))
         let frames = waitFrames(2)
-        XCTAssertEqual(frames.map(\.kind), [.open, .data])
-        XCTAssertEqual(frames.last?.payload, Data("\u{15}claude\r".utf8))
-        XCTAssertNil(session.pendingInput)
-        XCTAssertFalse(session.queueCommandForNewSession("claude -c"))
+        XCTAssertEqual(frames.map(\.kind), [.data, .resize])
+        XCTAssertEqual(frames.first?.payload, Data("ls\r".utf8))
         flushWrites(session)
-        XCTAssertTrue(drainPeer().isEmpty, "queued command must not be sent twice")
+        XCTAssertTrue(drainPeer().isEmpty, "no cd line may reach a live shell")
+        XCTAssertEqual(session.cwd, nil)
     }
 
-    func testCloseDropsQueuedCommand() {
+    private func openFields(_ frame: PTYFrame?) -> [String: Any]? {
+        frame.flatMap { try? JSONSerialization.jsonObject(with: $0.payload) as? [String: Any] }
+    }
+
+    /// #549 「在终端中登录」: the built-in Claude starts through the OPEN frame's fixed command, with no
+    /// Ctrl-U, typed `claude` or Enter; the request is consumed by exactly one connection.
+    func testClaudeLaunchUsesOpenCommandOnceAndTypesNothing() {
         start()
-        XCTAssertTrue(session.queueCommandForNewSession("claude"))
+        XCTAssertTrue(session.startClaudeInNewSession())
+        XCTAssertEqual(session.pendingLaunch, .claude)
+        adopt()
+        let frames = waitFrames(1)
+        XCTAssertEqual(frames.map(\.kind), [.open])
+        XCTAssertEqual(openFields(frames.first)?["cmd"] as? [String], ["/usr/local/bin/claude"])
+        XCTAssertNil(session.pendingLaunch)
+        XCTAssertEqual(session.launch, .claude)
+        XCTAssertFalse(session.startClaudeInNewSession(), "a live session never gets another launch")
+        flushWrites(session)
+        XCTAssertTrue(drainPeer().isEmpty, "nothing is typed after OPEN")
+    }
+
+    /// A plain connection (first open, 「新开终端」, reconnect) asks for the login shell: empty `cmd`.
+    func testShellConnectionSendsEmptyCommand() {
+        start()
+        adopt()
+        XCTAssertEqual(openFields(waitFrames(1).first)?["cmd"] as? [String], [])
+        XCTAssertEqual(session.launch, .shell)
+    }
+
+    func testCloseDropsPendingLaunch() {
+        start()
+        XCTAssertTrue(session.startClaudeInNewSession())
         session.close()
-        XCTAssertNil(session.pendingInput)
+        XCTAssertNil(session.pendingLaunch)
+    }
+
+    /// The guest refuses to spawn (ERROR before any output): a start failure with its reason, kept
+    /// apart from a normal exit; Enter does not turn it into a shell.
+    func testClaudeStartFailureIsDistinctFromExit() {
+        start()
+        adopt(launch: .claude)
+        _ = waitFrames(1)
+        serve(PTYFrame(.error, Data("{\"message\":\"PTY process could not start\"}".utf8)))
+        XCTAssertTrue(spin { !session.isLive })
+        XCTAssertEqual(session.ended, .startFailed(reason: "PTY process could not start"))
+        XCTAssertEqual(TerminalSession.endedStatus(session.ended, launch: session.launch),
+                       "Claude 未能启动：PTY process could not start")
+        XCTAssertTrue(spin { screen.contains("新开终端") }, screen)
+        XCTAssertTrue(session.needsExplicitNewSession)
+    }
+
+    func testClaudeExitShowsCodeAndWaitsForNewTerminal() {
+        start()
+        adopt(launch: .claude)
+        _ = waitFrames(1)
+        serve(.data(Data("bye\r\n".utf8)))
+        serve(PTYFrame(.exit, Data("{\"code\":69}".utf8)))
+        XCTAssertTrue(spin { !session.isLive })
+        XCTAssertEqual(session.ended, .exited(code: 69))
+        XCTAssertEqual(TerminalSession.endedStatus(session.ended, launch: .claude), "Claude 已退出（69）")
+        XCTAssertTrue(spin { screen.contains("Claude 已退出（69）") }, screen)
+        XCTAssertEqual(released, 1)
+        // A stray Enter (e.g. buffered from the dying TUI) must not open a shell.
+        session.send(source: session.view, data: [13])
+        XCTAssertFalse(session.connecting)
+        XCTAssertTrue(session.needsExplicitNewSession)
+    }
+
+    /// B1–B2 (#549): a program enables mouse + focus reporting and bracketed paste, the PTY ends and a
+    /// new one is adopted. The new connection gets a fresh view; the old view's late keystrokes,
+    /// focus/mouse reports, resizes, OSC 7 and link callbacks reach nothing.
+    func testNewConnectionGetsFreshViewAndRejectsOldViewCallbacks() {
+        start()
+        adopt()
+        _ = waitFrames(1)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        session.mount(in: container)
+        let old = session.view
+        XCTAssertTrue(old.superview === container)
+        serve(.data(Data("old-screen \u{1b}[?1000h\u{1b}[?1006h\u{1b}[?1004h\u{1b}[?2004h".utf8)))
+        XCTAssertTrue(spin { screen.contains("old-screen") })
+        XCTAssertTrue(old.terminalStateSnapshot().bracketedPasteMode, "the program's modes are live in SwiftTerm")
+        Darwin.close(peer); peer = -1
+        XCTAssertTrue(spin { !session.isLive })
+        XCTAssertTrue(session.view === old, "the ended view stays to show what happened")
+
+        // Second PTY.
+        var sv: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        let fd = sv[0]; peer = sv[1]; peerDecoder = PTYFrameDecoder(); peerEOF = false
+        _ = fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) | O_NONBLOCK)
+        session.cwd = "/mnt/share/proj"
+        session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: "/mnt/share/proj")
+        XCTAssertEqual(waitFrames(1).map(\.kind), [.open])
+        let fresh = session.view
+        XCTAssertFalse(fresh === old, "a new PTY must not reuse the previous emulator")
+        XCTAssertTrue(fresh.superview === container, "the fresh view swaps into the same place")
+        XCTAssertNil(old.superview)
+        XCTAssertNil(old.terminalDelegate)
+        XCTAssertEqual(fresh.font, old.font)
+        XCTAssertFalse(fresh.terminalStateSnapshot().bracketedPasteMode, "the new emulator starts with default modes")
+        XCTAssertFalse(screen.contains("old-screen"), "old screen must not mix into the new session")
+
+        // Late callbacks from the retired view.
+        session.send(source: old, data: ArraySlice(Array("\u{1b}[I\u{1b}[<0;3;4M\r".utf8)))
+        session.sizeChanged(source: old, newCols: 20, newRows: 5)
+        session.hostCurrentDirectoryUpdate(source: old, directory: "file://h/tmp/old")
+        flushWrites(session)
+        XCTAssertTrue(drainPeer().isEmpty, "the new shell received input from the retired view")
+        XCTAssertEqual(session.cwd, "/mnt/share/proj")
+
+        // The fresh view's own input goes through.
+        session.send(source: fresh, data: ArraySlice(Array("pwd\r".utf8)))
+        XCTAssertEqual(waitFrames(1).first?.payload, Data("pwd\r".utf8))
+    }
+
+    /// P1 (#549): the first dial fails or is cancelled before any PTY existed, while the user is composing
+    /// with an IME in the on-screen view. That view must lose its delegate and composition and be
+    /// replaced by the next PTY, so neither its later insertText nor a late delegate Enter reaches it.
+    func testFailedFirstDialRetiresTheComposingView() {
+        assertComposingViewRetired { session in
+            session.recordConnectFailureForTests("refused")
+            session.openNewShell()
+        }
+    }
+
+    func testCancelledFirstDialRetiresTheComposingView() {
+        assertComposingViewRetired { session in
+            session.markConnectingForTests()
+            session.close()
+        }
+    }
+
+    private func assertComposingViewRetired(_ endDial: (TerminalSession) -> Void,
+                                            file: StaticString = #filePath, line: UInt = #line) {
+        start()
+        let old = session.view
+        old.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                          replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(old.hasMarkedText(), file: file, line: line)
+        endDial(session)
+        XCTAssertNil(old.terminalDelegate, "the dial's view keeps no delegate", file: file, line: line)
+        XCTAssertFalse(old.hasMarkedText(), "IME composition is dropped", file: file, line: line)
+
+        adopt()
+        XCTAssertEqual(waitFrames(1).map(\.kind), [.open], file: file, line: line)
+        XCTAssertFalse(session.view === old, "the next PTY gets a new view", file: file, line: line)
+        XCTAssertFalse(session.view.hasMarkedText(), file: file, line: line)
+
+        let captured: TerminalViewDelegate = session
+        old.insertText("你好", replacementRange: NSRange(location: NSNotFound, length: 0))
+        captured.send(source: old, data: [13])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        flushWrites(session)
+        XCTAssertTrue(drainPeer().isEmpty, "the new PTY received input from the dial's view", file: file, line: line)
+    }
+
+    /// P1 (#549): even a first dial that succeeds directly gets a fresh view. Keys typed into the
+    /// placeholder while connecting sit in SwiftTerm's real `inputSender` queue and are delivered after
+    /// adoption; they and any IME composition stay with the retired placeholder. Size and style carry over.
+    func testFirstDirectConnectionRetiresThePlaceholderView() {
+        start()
+        let placeholder = session.view
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 400))
+        session.mount(in: host)
+        placeholder.frame = NSRect(x: 0, y: 0, width: 640, height: 380)
+        let font = placeholder.font
+        placeholder.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                                  replacementRange: NSRange(location: NSNotFound, length: 0))
+        placeholder.send(data: [13]) // queued by the real input sender, delivered on a later main hop
+
+        adopt()
+        XCTAssertEqual(waitFrames(1).map(\.kind), [.open])
+        let fresh = session.view
+        XCTAssertFalse(fresh === placeholder, "the first PTY never reuses the placeholder view")
+        XCTAssertNil(placeholder.terminalDelegate)
+        XCTAssertFalse(placeholder.hasMarkedText())
+        XCTAssertNil(placeholder.superview)
+        XCTAssertTrue(fresh.superview === host, "the fresh view swaps in place")
+        XCTAssertEqual(fresh.frame.size, placeholder.frame.size)
+        XCTAssertEqual(fresh.font, font)
+        XCTAssertFalse(fresh.hasMarkedText())
+
+        placeholder.insertText("你好", replacementRange: NSRange(location: NSNotFound, length: 0))
+        fresh.send(data: [33])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        flushWrites(session)
+        XCTAssertEqual(drainPeer().filter { $0.kind == .data }.map { Array($0.payload) }, [[33]],
+                       "only the fresh view's input reaches the PTY")
+    }
+
+    func testNewShellOpensAtMountedGridAfterResizingEndedView() throws {
+        start()
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 580))
+        session.mount(in: host)
+        host.layoutSubtreeIfNeeded()
+        adopt()
+        _ = waitFrames(1)
+        let ended = session.view
+        let original = ended.terminalDimensions
+        serve(PTYFrame(.exit, Data(#"{"code":0}"#.utf8)))
+        XCTAssertTrue(spin { !session.isLive })
+
+        host.setFrameSize(NSSize(width: 676, height: 422))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(ended.terminalDelegate)
+        session.openNewShell()
+        let next = FakePTY()
+        next.attach(session)
+        host.layoutSubtreeIfNeeded()
+        flushWrites(session)
+        next.drain()
+
+        let grid = session.view.terminalDimensions
+        XCTAssertLessThan(grid.cols, original.cols)
+        XCTAssertLessThan(grid.rows, original.rows)
+        XCTAssertEqual(next.frames.first?.kind, .open)
+        let open = try XCTUnwrap(openFields(next.frames.first))
+        XCTAssertEqual(open["cols"] as? Int, grid.cols)
+        XCTAssertEqual(open["rows"] as? Int, grid.rows)
+    }
+
+    /// Tab switches with a live connection keep the same view and screen (no rebuild).
+    func testLiveConnectionKeepsItsViewAcrossRemounts() {
+        start()
+        adopt()
+        _ = waitFrames(1)
+        let first = NSView(), second = NSView()
+        session.mount(in: first)
+        let v = session.view
+        serve(.data(Data("kept-screen".utf8)))
+        XCTAssertTrue(spin { screen.contains("kept-screen") })
+        session.mount(in: second)
+        session.mount(in: first)
+        XCTAssertTrue(session.view === v)
+        XCTAssertTrue(v.superview === first)
+        XCTAssertTrue(screen.contains("kept-screen"))
+    }
+
+    /// Review blocker (#549): between the end of a connection and the next adopt, the ended view keeps
+    /// showing its screen but has no rights: no Enter reconnect, no size, no link, no OSC 7, no OSC 52.
+    /// Callbacks SwiftTerm queued while it still had a delegate are refused as well.
+    func testEndedViewLosesAllCallbackRightsUntilExplicitNewTerminal() {
+        start()
+        adopt()
+        _ = waitFrames(1)
+        session.sizeChanged(source: session.view, newCols: 90, newRows: 20)
+        _ = waitFrames(1)
+        let ended = session.view
+        Darwin.close(peer); peer = -1
+        XCTAssertTrue(spin { !session.isLive })
+        XCTAssertNil(ended.terminalDelegate, "the ended view's delegate is revoked at once")
+        // Delivered through a delegate reference captured before the revocation.
+        let captured: TerminalViewDelegate = session
+        captured.send(source: ended, data: [13])
+        captured.sizeChanged(source: ended, newCols: 10, newRows: 4)
+        captured.hostCurrentDirectoryUpdate(source: ended, directory: "/tmp/elsewhere")
+        captured.requestOpenLink(source: ended, request: TerminalLinkRequest(link: "https://example.com", params: [:], isExplicit: false))
+        XCTAssertFalse(session.connecting, "Enter on an ended view must not dial")
+        XCTAssertEqual(session.cwd, nil)
+        XCTAssertTrue(session.needsExplicitNewSession)
+        XCTAssertTrue(screen.contains("新开终端"), screen)
+
+        // The next connection (what 「新开终端」 dials) opens at the last live size, not the stale one.
+        var sv: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        let fd = sv[0]; peer = sv[1]; peerDecoder = PTYFrameDecoder(); peerEOF = false
+        _ = fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) | O_NONBLOCK)
+        session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil)
+        let open = openFields(waitFrames(1).first)
+        XCTAssertEqual(open?["cols"] as? Int, 90)
+        XCTAssertEqual(open?["rows"] as? Int, 20)
+        XCTAssertNil(session.ended)
+    }
+
+    /// Review blocker (#549): after any end (Claude exit, shell EOF, failed dial) the directory menu
+    /// does not dial a shell; only the explicit 「新开终端」 does.
+    func testDirectoryMenuAfterEndRequiresNewTerminal() {
+        start()
+        adopt(launch: .claude)
+        _ = waitFrames(1)
+        serve(PTYFrame(.exit, Data("{\"code\":0}".utf8)))
+        XCTAssertTrue(spin { !session.isLive })
+        XCTAssertEqual(session.requestChangeDirectory("/mnt/share/other"), .needsNewTerminal)
+        XCTAssertFalse(session.connecting)
+        XCTAssertNil(session.cwd)
+
+        session.close() // VM restart: a fresh start opens automatically again
+        session.recordConnectFailureForTests("refused")
+        XCTAssertEqual(session.ended, .connectFailed)
+        XCTAssertTrue(session.needsExplicitNewSession, "a failed dial must not be retried as a shell by a tab switch")
+        XCTAssertEqual(session.requestChangeDirectory("/mnt/share/other"), .needsNewTerminal)
+        XCTAssertTrue(screen.contains("新开终端"), screen)
+    }
+
+    /// Review (#549): picking 「~」 remembers home, so the next connection is not sent to the default project.
+    func testPickingHomeIsRememberedForTheNextConnection() {
+        start()
+        session.cwd = "/mnt/share/proj"
+        XCTAssertEqual(session.requestChangeDirectory("~"), .opened)
+        XCTAssertNil(session.cwd)
+        XCTAssertTrue(session.cwdIsHome)
+        session.cwd = "/mnt/share/proj"
+        XCTAssertFalse(session.cwdIsHome)
+    }
+
+    /// The ended view's leftover input modes are switched off so its Enter stays a plain CR.
+    func testEndedViewDropsLeftoverInputModes() {
+        start()
+        adopt()
+        _ = waitFrames(1)
+        serve(.data(Data("\u{1b}[?1000h\u{1b}[?1004h\u{1b}[?2004h".utf8)))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        serve(PTYFrame(.exit, Data("{\"code\":0}".utf8)))
+        XCTAssertTrue(spin { !session.isLive })
+        XCTAssertTrue(spin { !session.view.terminalStateSnapshot().bracketedPasteMode })
     }
 
     func testCloseReleasesOnceAndNeverWritesAgain() {
@@ -426,10 +725,10 @@ final class TerminalSessionTests: XCTestCase {
         }
 
         /// The session owns `ours` from here on (this object may be released before it).
-        func attach(_ session: TerminalSession) {
+        func attach(_ session: TerminalSession, launch: TerminalSession.Launch? = nil) {
             let fd = ours
             ours = -1
-            session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil)
+            session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil, launch: launch)
         }
 
         func drain() {
@@ -598,11 +897,11 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(main.frames.map(\.kind).filter { $0 != .resize }, [.open])
         XCTAssertTrue(main.typed.isEmpty, "loginInTerminal injected input into live terminal: \(main.typed)")
         XCTAssertTrue(rt.terminal.isLive, "the open terminal is kept as it is")
-        XCTAssertNil(rt.terminal.pendingInput)
+        XCTAssertNil(rt.terminal.pendingLaunch)
         XCTAssertEqual(model.selectedID, rt.id)
         XCTAssertTrue(spin { window.firstResponder === rt.terminal.view })
         try assertLoginToast("回到命令提示符后输入 claude", model: model,
-                             matrixRow: "点击「登录」，主会话已连接（空闲 shell 或正在执行任务）")
+                             matrixRow: "点击「登录」，普通 Shell 已连接（空闲或正在执行任务）")
         try verifyLoginShot("terminal-login-active", host: host, terminal: rt.terminal)
 
         // Typing the retry by hand is what reaches the shell.
@@ -635,10 +934,10 @@ final class TerminalSessionTests: XCTestCase {
 
         model.loginInTerminal(rt)
         XCTAssertTrue(rt.terminal.connecting)
-        XCTAssertNil(rt.terminal.pendingInput)
+        XCTAssertNil(rt.terminal.pendingLaunch)
         XCTAssertEqual(model.tab, .terminal)
         try assertLoginToast("回到命令提示符后输入 claude", model: model,
-                             matrixRow: "点击「登录」，主会话正在连接")
+                             matrixRow: "点击「登录」，普通 Shell 正在连接")
         let main = FakePTY()
         main.attach(rt.terminal)
         flushWrites(rt.terminal)
@@ -646,20 +945,57 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(main.frames.map(\.kind), [.open])
     }
 
+    func testLoginInTerminalReturnsToLiveBuiltInClaudeWithoutTyping() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        let main = FakePTY()
+        main.attach(rt.terminal, launch: .claude)
+
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertNil(rt.terminal.pendingLaunch)
+        try assertLoginToast("请在当前 Claude 会话中继续登录", model: model,
+                             matrixRow: "点击「登录」，内置 Claude 已连接")
+        try verifyLoginShot("terminal-login-claude", model: model, runtime: rt)
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.frames.map(\.kind).filter { $0 != .resize }, [.open])
+    }
+
+    func testLoginInTerminalWaitsForConnectingBuiltInClaudeWithoutQueuing() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        XCTAssertTrue(rt.terminal.startClaudeInNewSession())
+        rt.terminal.markConnectingForTests()
+
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertTrue(rt.terminal.connecting)
+        XCTAssertNil(rt.terminal.pendingLaunch)
+        try assertLoginToast("连接后请在当前 Claude 会话中继续登录", model: model,
+                             matrixRow: "点击「登录」，内置 Claude 正在连接")
+        let main = FakePTY()
+        main.attach(rt.terminal, launch: rt.terminal.launch)
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.frames.map(\.kind), [.open])
+        XCTAssertEqual(openFields(main.frames.first)?["cmd"] as? [String], TerminalSession.claudeCommand)
+    }
+
     func testLoginInTerminalWithoutSessionQueuesFirstLoginBeforeBoot() throws {
         let (model, rt, root) = try makeModel()
         defer { dispose(model, rt, root) }
         // The socket fixture has no guest disk. Observe the queue before the tab switch
         // attempts to boot and clears it. testRunQueuesUntilOpenThenSendsOnce covers adoption.
-        var queued: Data?
-        let tabChange = model.$tab.sink { if $0 == .terminal { queued = rt.terminal.pendingInput } }
+        var queued: TerminalSession.Launch?
+        let tabChange = model.$tab.sink { if $0 == .terminal { queued = rt.terminal.pendingLaunch } }
         defer { tabChange.cancel() }
 
         model.loginInTerminal(rt)
-        XCTAssertEqual(queued, Data("\u{15}claude\r".utf8))
+        XCTAssertEqual(queued, .claude, "the next connection starts Claude via OPEN.cmd, nothing typed")
         XCTAssertEqual(model.selectedID, rt.id)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast(nil, model: model, matrixRow: "点击「登录」，尚无会话")
+        try assertLoginToast(nil, model: model, matrixRow: "点击「登录」，尚无会话（含上次会话已结束）")
         XCTAssertNotNil(rt.lastError, "the terminal tab attempted to boot")
     }
 
@@ -678,7 +1014,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .terminal)
         try assertLoginToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", model: model,
-                             matrixRow: "取消授权，当前环境的主会话仍打开")
+                             matrixRow: "取消授权，主会话是仍打开的普通 Shell")
         try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
 
         model.setTab(.overview)
@@ -701,6 +1037,34 @@ final class TerminalSessionTests: XCTestCase {
         flushWrites(rt.terminal)
         main.drain()
         XCTAssertEqual(main.typed, ["\u{3}", "claude\r"])
+    }
+
+    /// #549: a built-in Claude (OPEN.cmd) is the session's only process. Cancelling never suggests typing
+    /// `claude` into it or into an ended session; the retry is 「登录」, which starts a new session.
+    func testCancelledAuthorizationInBuiltInClaudePointsToLogin() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        let main = FakePTY()
+        main.attach(rt.terminal, launch: .claude)
+        main.serve(.data(Data("Enter authorization code: ".utf8)))
+        XCTAssertTrue(spin {
+            rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("Enter authorization code:") }
+        })
+        model.tab = .browser
+        model.oauthPending = rt.id
+        model.cancelOAuth()
+        try assertLoginToast("已取消登录。若仍在等授权码，按 Ctrl+C 结束后点「登录」重试", model: model,
+                             matrixRow: "取消授权，主会话是仍打开的内置 Claude")
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertTrue(main.typed.isEmpty, "cancelling types nothing")
+
+        main.serve(PTYFrame(.exit, Data(#"{"code":130}"#.utf8)))
+        XCTAssertTrue(spin { rt.terminal.ended != nil })
+        model.oauthPending = rt.id
+        model.cancelOAuth()
+        try assertLoginToast("已取消登录，可点「登录」重试", model: model, matrixRow: "取消授权，主会话未连接或已结束")
+        XCTAssertTrue(rt.terminal.startClaudeInNewSession(), "「登录」 starts a fresh built-in Claude")
     }
 
 }
