@@ -278,7 +278,8 @@ fi
     assert sorted(p.name for p in sessions.iterdir()) == ["Session_1"]
     # Live profile owner (e.g. guestd cold-started an external link) is waited out, not handed our arguments.
     assert 'readlink "$profile/SingletonLock"' in chromium_src
-    assert '"/usr/lib/chromium/chromium"*) sleep 1; continue ;;' in chromium_src
+    assert 'readlink "/proc/$pid/exe"' in chromium_src
+    assert '"/usr/lib/chromium/chromium (deleted)") sleep 1; continue ;;' in chromium_src
 
     # 4. openbox-rc.xml: Chromium browser windows fullscreen/undecorated, pop-ups decorated/floating/centered.
     import xml.etree.ElementTree as ET

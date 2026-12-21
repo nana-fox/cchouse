@@ -530,7 +530,7 @@ class UpgradeTests(unittest.TestCase):
             self.assertFalse(verified)
 
     def test_v0136_stock_chromium_wrapper_is_upgraded_and_user_edits_skip(self):
-        # v0.1.36-v0.1.42 shipped an about:blank-only wrapper; #543 replaces it with session restore.
+        # v0.1.36-v0.1.41 shipped an about:blank-only wrapper; #543 replaces it with session restore.
         digest = hashlib.sha256(LEGACY_V0136_CHROMIUM).hexdigest()
         self.assertEqual(digest, "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650")
         self.assertIn(digest, upgrade["LEGACY"]["cch-chromium"])

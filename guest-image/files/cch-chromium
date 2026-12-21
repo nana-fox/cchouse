@@ -17,11 +17,17 @@ while true; do
   fi
   # A Chromium cold-started for an external link owns the profile: wait for it instead of forwarding our arguments.
   owner=$(readlink "$profile/SingletonLock" 2>/dev/null) || owner=
-  case $(readlink "/proc/${owner##*-}/exe" 2>/dev/null) in
-    "/usr/lib/chromium/chromium"*) sleep 1; continue ;;
+  pid=${owner##*-}
+  case "$pid" in
+    ''|*[!0-9]*) ;;
+    *)
+      case $(readlink "/proc/$pid/exe" 2>/dev/null) in
+        /usr/lib/chromium/chromium|"/usr/lib/chromium/chromium (deleted)") sleep 1; continue ;;
+      esac
+      ;;
   esac
   set -- about:blank
-  if grep -qs '"exit_type": *"SessionEnded"' "$profile/Default/Preferences"; then
+  if [ -f "$profile/Default/Preferences" ] && grep -qs '"exit_type": *"SessionEnded"' "$profile/Default/Preferences"; then
     if grep -qs '"restore_on_startup": *[0-9]' "$profile/Default/Preferences"; then
       set --
     else
