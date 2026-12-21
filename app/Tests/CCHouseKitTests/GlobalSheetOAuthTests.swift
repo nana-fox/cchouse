@@ -123,50 +123,53 @@ final class GlobalSheetOAuthTests: XCTestCase {
         }
     }
 
-    func testOAuthCompletionKeepsTheOtherAccountsCurrentTab() throws {
+    func testBrowserNoticeKeepsTheOtherAccountsCurrentTab() throws {
         try withModel { model in
             let original = try addAccount("cc01", to: model)
-            model.oauthPending = original.id
+            original.browserOpened = true
             let other = try addAccount("cc02", to: model)
             model.tab = .browser
 
-            model.finishOAuth(original)
+            model.returnToTerminal(from: original)
 
             XCTAssertTrue(model.selected === other)
             XCTAssertEqual(model.tab, .browser)
-            XCTAssertNil(model.oauthPending)
+            XCTAssertTrue(original.browserOpened)
         }
     }
 
-    func testOAuthCompletionDoesNotNavigateAReplacementRuntimeWithTheSameID() throws {
+    func testBrowserNoticeDoesNotNavigateAReplacementRuntimeWithTheSameID() throws {
         try withModel { model in
             let original = try addAccount("cc01", to: model)
-            model.oauthPending = original.id
+            original.browserOpened = true
             model.delete(original)
             XCTAssertNil(model.runtime(original.id))
             let replacement = try addAccount("cc01", to: model)
+            replacement.browserOpened = true
             XCTAssertFalse(original === replacement)
             XCTAssertEqual(model.selectedID, original.id)
             model.tab = .browser
 
-            model.finishOAuth(original)
+            model.returnToTerminal(from: original)
 
             XCTAssertTrue(model.selected === replacement)
             XCTAssertEqual(model.tab, .browser)
-            XCTAssertNil(model.oauthPending)
+            model.dismissBrowserOpened(original)
+            XCTAssertTrue(replacement.browserOpened)
         }
     }
 
-    func testOAuthCompletionReturnsToTerminalForTheOriginalSelectedRuntime() throws {
+    func testBrowserNoticeReturnsToTerminalForTheOriginalSelectedRuntime() throws {
         try withModel { model in
             let account = try addAccount("cc01", to: model)
-            model.oauthPending = account.id
+            account.applyUIPreviewState(mode: .hostDirect, claude: nil)
+            account.browserOpened = true
             model.tab = .browser
 
-            model.finishOAuth(account)
+            model.returnToTerminal(from: account)
 
             XCTAssertEqual(model.tab, .terminal)
-            XCTAssertNil(model.oauthPending)
+            XCTAssertFalse(account.browserOpened)
         }
     }
 

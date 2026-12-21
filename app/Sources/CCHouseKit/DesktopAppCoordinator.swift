@@ -18,6 +18,10 @@ final class DesktopAppCoordinator {
     private var desktopLaunchNavigation: UUID?
     private var unsolicitedFocusGenerations: [ObjectIdentifier: UInt64] = [:]
     private var userGestureGeneration: UInt64 = 0
+    /// An unsolicited focus event carries no host navigation ID. Until the next guest input,
+    /// it can update the guest projection but cannot reverse an explicit workspace choice.
+    private weak var userSelectedWorkspace: AccountRuntime?
+
     private(set) var browserFocusSwitchFailures: Set<AccountID> = [] {
         didSet {
             if oldValue != browserFocusSwitchFailures {
@@ -70,7 +74,19 @@ final class DesktopAppCoordinator {
         }
     }
 
+    func recordTabChoice(_ tab: AppModel.Tab, in rt: AccountRuntime) {
+        userSelectedWorkspace = tab == .application || tab == .browser ? rt : nil
+    }
+
+    private func mayFollowGuest(_ rt: AccountRuntime) -> Bool {
+        model.selected === rt && userSelectedWorkspace !== rt && model.canPresentGlobalSheet
+            && model.hostHooks.isAppActive() && model.hostHooks.resolvedIsMainWindowKey()
+            && rt.vmState == .running && rt.lifecycleRefusal == nil && !model.isQuitting
+            && model.visibleTabs.contains(.application) && (model.tab == .browser || model.tab == .application)
+    }
+
     func noteUserGesture(for rt: AccountRuntime) {
+        if userSelectedWorkspace === rt { userSelectedWorkspace = nil }
         userGestureGeneration &+= 1
         if desktopFocusRuntime === rt {
             cancelFocusRequest()
@@ -94,11 +110,7 @@ final class DesktopAppCoordinator {
         rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
             guard let self, let rt else { return }
             let model = self.model
-            guard self.desktopFocusRequest == nil,
-                  model.selected === rt, model.visibleTabs.contains(.application),
-                  model.sheet == nil, model.dialog == nil, model.oauthPending != rt.id,
-                  rt.lifecycleRefusal == nil, rt.vmState != .stopping,
-                  model.tab == .browser || model.tab == .application else { return }
+            guard self.desktopFocusRequest == nil, self.mayFollowGuest(rt) else { return }
             if stage == .browserOpened { self.desktopLaunchNavigation = nil }
             model.clipboardOAuthCoordinator.programmaticFocus(rt)
             model.setTab(stage == .browserOpened ? .browser : .application, byUser: false, focusGuest: false)
@@ -172,8 +184,7 @@ final class DesktopAppCoordinator {
 
     private func canContinueFocusSwitch(request: DesktopFocusRequest, rt: AccountRuntime, target: AppModel.Tab,
                                         expectedVM: UUID?, expectedFocusGen: UInt64,
-                                        expectedUserGestureGen: UInt64,
-                                        expectedOAuthPending: AccountID?) -> Bool {
+                                        expectedUserGestureGen: UInt64) -> Bool {
         guard request.isCurrent, desktopFocusRequest === request, desktopFocusRuntime === rt else { return false }
         guard model.selected === rt,
               rt.vmState == .running,
@@ -184,8 +195,6 @@ final class DesktopAppCoordinator {
               model.visibleTab == target,
               model.sheet == nil,
               model.dialog == nil,
-              model.oauthPending == expectedOAuthPending,
-              (target != .application || model.oauthPending != rt.id),
               unsolicitedFocusGenerations[ObjectIdentifier(rt), default: 0] == expectedFocusGen,
               userGestureGeneration == expectedUserGestureGen else {
             return false
@@ -259,7 +268,6 @@ final class DesktopAppCoordinator {
             && model.visibleTab == target
             && model.sheet == nil
             && model.dialog == nil
-            && (target != .application || model.oauthPending != rt.id)
             && rt.lifecycleRefusal == nil
 
         guard canIssueRPC else {
@@ -280,7 +288,6 @@ final class DesktopAppCoordinator {
         let expectedVM = rt.readyVM
         let expectedFocusGen = unsolicitedFocusGenerations[ObjectIdentifier(rt), default: 0]
         let expectedUserGestureGen = userGestureGeneration
-        let expectedOAuthPending = model.oauthPending
         let retryDelay = focusSwitchRetryDelay
         let deadline = ContinuousClock.now.advanced(by: focusSwitchTimeout)
         let sleep: @MainActor (Duration) async throws -> Void = focusSwitchSleep ?? { duration in
@@ -308,8 +315,7 @@ final class DesktopAppCoordinator {
                 return model.desktopCoordinator.canContinueFocusSwitch(
                     request: request, rt: rt, target: target,
                     expectedVM: expectedVM, expectedFocusGen: expectedFocusGen,
-                    expectedUserGestureGen: expectedUserGestureGen,
-                    expectedOAuthPending: expectedOAuthPending
+                    expectedUserGestureGen: expectedUserGestureGen
                 )
             }
 
@@ -419,9 +425,12 @@ final class DesktopAppCoordinator {
     }
 
     private func followDesktopFocus(_ focus: DesktopGuest.Focus, in rt: AccountRuntime) {
-        guard desktopFocusRequest == nil, model.visibleTabs.contains(.application), model.sheet == nil,
-              model.dialog == nil, model.oauthPending != rt.id,
-              rt.lifecycleRefusal == nil, model.tab == .application || model.tab == .browser else { return }
+        guard desktopFocusRequest == nil, mayFollowGuest(rt) else {
+            if model.selected === rt, model.visibleTab == .browser, case .app = focus {
+                browserFocusSwitchFailures.insert(rt.id)
+            }
+            return
+        }
         let target: AppModel.Tab
         switch focus {
         case .browser: target = .browser
@@ -1015,7 +1024,7 @@ final class DesktopAppCoordinator {
                 } else { try await rt.desktopApps.open() }
                 guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
                 model.desktopActions[key] = nil
-                if model.selected === rt, desktopLaunchNavigation == navigation, model.oauthPending != rt.id,
+                if model.selected === rt, desktopLaunchNavigation == navigation,
                    model.visibleTabs.contains(.application) {
                     if !model.hostHooks.isAppActive() || !model.hostHooks.resolvedIsMainWindowKey() {
                         model.clipboardOAuthCoordinator.programmaticFocus(rt)

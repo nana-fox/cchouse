@@ -309,9 +309,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
         // Links from guest output open inside the guest browser (keeps the session on the account's IP).
         let url = request.link
-        guard URLPolicy.isWebURL(url), let runtime, runtime.lifecycleRefusal == nil else { return }
-        runtime.guest.send(.openURL(url))
-        AppModel.shared?.showGuestBrowser(for: runtime)
+        guard source === view, isLive, let runtime, runtime.lifecycleRefusal == nil else { return }
+        AppModel.shared?.openTerminalLink(url, from: runtime)
     }
 
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}

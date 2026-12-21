@@ -502,7 +502,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertFalse(rt.showsWakeVerification)
         XCTAssertEqual(
             WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 error: rt.lastError, oauthPending: false),
+                                 error: rt.lastError, browserOpened: false),
             .disconnect
         )
         XCTAssertEqual(rt.accountStatus.dot, .disconnected)
@@ -972,7 +972,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertEqual(rt.hostOutageReason, .sleep)
         XCTAssertTrue(rt.showsWakeVerification)
         XCTAssertEqual(
-            WorkspaceBanner.pick(for: rt, oauthPending: false),
+            WorkspaceBanner.pick(for: rt),
             .wakeVerifying
         )
         XCTAssertEqual(WakeVerifyingBanner.message, "正在核对出口…")
@@ -989,7 +989,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertTrue(reconnected)
         XCTAssertFalse(rt.showsWakeVerification)
         XCTAssertNil(WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                          error: rt.lastError, oauthPending: false))
+                                          error: rt.lastError, browserOpened: false))
 
         let logURL = store.paths.logsDir(rt.id).appendingPathComponent("network.log")
         let sanitized = try XCTUnwrap(NetworkEventLog.readSanitized(at: logURL))
@@ -1008,7 +1008,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertFalse(rt.showsWakeVerification)
         XCTAssertEqual(
             WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 error: rt.lastError, oauthPending: false),
+                                 error: rt.lastError, browserOpened: false),
             .disconnect
         )
         XCTAssertEqual(rt.accountStatus.dot, .disconnected)

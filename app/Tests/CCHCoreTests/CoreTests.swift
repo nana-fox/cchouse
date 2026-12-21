@@ -406,12 +406,16 @@ final class GuestProtocolTests: XCTestCase {
             XCTAssertTrue(s.loggedIn); XCTAssertEqual(s.rate5hPct, 38); XCTAssertEqual(s.plan, "Max 5x")
         } else { XCTFail() }
         if case .event(.guiReady(2560, 1600))? = GuestProtocol.decode(line: Data(#"{"event":"gui_ready","width":2560,"height":1600}"#.utf8)) {} else { XCTFail() }
-        XCTAssertNil(GuestProtocol.decode(line: Data(#"{"event":"oauth_url","url":"file:///x"}"#.utf8)))
-        if case .event(.oauthURL)? = GuestProtocol.decode(line: Data(#"{"event":"oauth_url","url":"https://claude.ai/oauth"}"#.utf8)) {} else { XCTFail() }
+        for wire in [#"{"event":"browser_opened"}"#,
+                     #"{"event":"oauth_url","url":"https://example.invalid/ordinary"}"#,
+                     #"{"event":"oauth_url","url":"file:///x"}"#] {
+            guard case .event(.browserOpened)? = GuestProtocol.decode(line: Data(wire.utf8)) else {
+                return XCTFail("The event carries no URL or login information")
+            }
+        }
     }
 
-    /// Issue #161: older guestd omits `browser_logged_in`; a browser session never counts as a Claude Code
-    /// login, so `watchOAuth` (which waits on `loggedIn`) neither returns to the terminal nor toasts 已登录.
+    /// Older guests omit browser_logged_in. Browser state is independent of the CLI.
     func testClaudeStatusBrowserSession() throws {
         func status(_ json: String) throws -> ClaudeStatus {
             guard case .response(_, true, let body)? = GuestProtocol.decode(line: Data(json.utf8)) else {
@@ -431,7 +435,7 @@ final class GuestProtocolTests: XCTestCase {
     }
 
     /// Issue #169: the browser account is display-only, decoded strictly and only for a browser-only session,
-    /// and never feeds `loggedIn` / `email` / `plan` (which `watchOAuth` and diagnostics read).
+    /// and never feeds `loggedIn` / `email` / `plan`.
     func testClaudeStatusBrowserAccountIsStrict() throws {
         func status(_ fields: String) throws -> ClaudeStatus {
             let json = #"{"id":"1","ok":true,"# + fields + "}"

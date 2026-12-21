@@ -412,26 +412,36 @@ impl Control {
         }
     }
 
-    async fn open_from_guest(&self, mut stream: UnixStream) -> io::Result<()> {
-        let mut bytes = Vec::new();
-        let ok = read_line(
-            &mut BufReader::new(&mut stream),
-            &mut bytes,
-            2 * MAX_URL + 64,
-        )
-        .await?
-            && match serde_json::from_slice::<OpenUrl>(&bytes) {
-                Ok(request) if self.desktop.open_url(&request.url).await.is_ok() => {
-                    let _ = self
-                        .desktop
-                        .events
-                        .send(json!({"event": "oauth_url", "url": request.url}));
-                    true
-                }
-                _ => false,
-            };
-        stream.write_all(&line(&json!({"ok": ok}), MAX_LINE)?).await
+    async fn open_from_guest(&self, stream: UnixStream) -> io::Result<()> {
+        handle_browser_open(stream, &self.desktop.events, async |url| {
+            self.desktop.open_url(url).await
+        })
+        .await
     }
+}
+
+/// A generic BROWSER request is opened in the guest once. Only a successful handoff emits a
+/// URL-free notice. Older hosts ignore it as an unknown event, without OAuth or extension effects.
+async fn handle_browser_open(
+    mut stream: UnixStream,
+    events: &broadcast::Sender<Value>,
+    open: impl AsyncFnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    let ok = read_line(
+        &mut BufReader::new(&mut stream),
+        &mut bytes,
+        2 * MAX_URL + 64,
+    )
+    .await?
+        && match serde_json::from_slice::<OpenUrl>(&bytes) {
+            Ok(request) => open(&request.url).await.is_ok(),
+            Err(_) => false,
+        };
+    if ok {
+        let _ = events.send(json!({"event": "browser_opened"}));
+    }
+    stream.write_all(&line(&json!({"ok": ok}), MAX_LINE)?).await
 }
 
 struct DesktopRequest {
@@ -687,6 +697,53 @@ mod tests {
 
     const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
     const BLOCKED_CHECK: Duration = Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn guest_browser_socket_notifies_once_without_url_only_after_acceptance() {
+        for (request, delivered, accepted) in [
+            (json!({"url": "https://example.invalid/page"}), true, true),
+            (json!({"url": "https://example.invalid/page"}), true, false),
+            (json!({"other": "missing URL"}), false, false),
+        ] {
+            let (events, mut notices) = broadcast::channel(2);
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .write_all(&line(&request, MAX_LINE).unwrap())
+                .await
+                .unwrap();
+            let mut opened = false;
+            handle_browser_open(server, &events, async |url| {
+                assert_eq!(url, "https://example.invalid/page");
+                assert!(notices.is_empty());
+                opened = true;
+                if accepted {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(opened, delivered);
+            let mut reply = Vec::new();
+            assert!(
+                read_line(&mut BufReader::new(client), &mut reply, MAX_LINE)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply).unwrap(),
+                json!({"ok": accepted})
+            );
+            if accepted {
+                assert_eq!(
+                    notices.try_recv().unwrap(),
+                    json!({"event": "browser_opened"})
+                );
+            }
+            assert!(notices.is_empty());
+        }
+    }
 
     struct Connection {
         client: BufReader<DuplexStream>,

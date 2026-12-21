@@ -78,7 +78,7 @@ final class AppModelCoordinatorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(log.menuUpdates, 1, "selection change reconciles tabs and refreshes the workspace menu")
     }
 
-    func testOAuthURLShowsMainWindowThroughInjectedHook() throws {
+    func testGenericBrowserOpenDoesNotSelectAnotherAccountOrActivateTheHost() throws {
         let model = try makeModel([config("cc01"), config("cc02")])
         let log = HookLog()
         model.hostHooks = recordingHooks(log)
@@ -86,17 +86,202 @@ final class AppModelCoordinatorTests: XCTestCase {
         makeOnline(rt)
         let deliver = try XCTUnwrap(rt.onGuestEvent)
 
-        deliver(rt, .oauthURL("https://claude.ai/oauth/authorize"))
-
-        XCTAssertEqual(log.showMainWindow, 1)
-        XCTAssertEqual(model.selectedID, rt.id)
-        XCTAssertEqual(model.oauthPending, rt.id)
-        XCTAssertEqual(model.tab, .browser)
-        XCTAssertTrue(model.clipboardPaused.contains(rt.id), "oauth_url is a programmatic focus")
-
-        model.cancelOAuth()
-        XCTAssertNil(model.oauthPending)
+        let current = try XCTUnwrap(model.runtime(AccountID("cc01")!))
+        makeOnline(current)
+        model.selectedID = current.id
+        model.tab = .terminal
+        rt.claude = ClaudeStatus(loggedIn: true)
+        model.showGuestBrowser(for: rt)
+        deliver(rt, .browserOpened)
+        XCTAssertEqual(log.showMainWindow, 0)
+        XCTAssertEqual(model.selectedID, current.id)
         XCTAssertEqual(model.tab, .terminal)
+        XCTAssertTrue(rt.browserOpened)
+        XCTAssertFalse(current.browserOpened)
+        XCTAssertTrue(model.clipboardPaused.isEmpty)
+        XCTAssertNil(model.toast)
+        deliver(current, .browserOpened)
+        model.viewOpenedBrowser(current)
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertTrue(current.browserOpened)
+        model.returnToTerminal(from: current)
+        XCTAssertFalse(current.browserOpened)
+        XCTAssertTrue(rt.browserOpened)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertNil(model.toast)
+    }
+
+    func testTerminalLinkOnlyLatestAcceptedClickNavigates() throws {
+        try withTerminal { model, rt, peer in
+            let first = try peer.click()
+            let second = try peer.click()
+            try peer.reply(first)
+            XCTAssertEqual(model.tab, .terminal)
+            XCTAssertTrue(model.clipboardPaused.isEmpty)
+            try peer.reply(second)
+            XCTAssertEqual(model.tab, .browser)
+            XCTAssertTrue(model.clipboardPaused.contains(rt.id))
+            XCTAssertTrue(try peer.drain().isEmpty, "No retry or clipboard push")
+        }
+    }
+
+    func testTerminalLinkRejectsObsoleteOrUnconfirmedReplies() throws {
+        try withTerminal { model, rt, peer in
+            let other = try XCTUnwrap(model.runtimes.first { $0 !== rt })
+            let late = try peer.click()
+            model.selectedID = other.id
+            model.selectedID = rt.id
+            model.tab = .terminal
+            try peer.reply(late)
+            XCTAssertEqual(model.tab, .terminal)
+
+            let sheet = try peer.click()
+            model.sheet = .preferences
+            model.sheet = nil
+            try peer.reply(sheet)
+            XCTAssertEqual(model.tab, .terminal)
+
+            let dialog = try peer.click()
+            model.dialog = .error("示例")
+            model.dialog = nil
+            try peer.reply(dialog)
+            XCTAssertEqual(model.tab, .terminal)
+
+            let reselect = try peer.click()
+            model.setTab(.terminal)
+            try peer.reply(reselect)
+            XCTAssertEqual(model.tab, .terminal)
+
+            let key = try peer.click()
+            model.hostHooks.isMainWindowKey = { false }
+            try peer.reply(key)
+            XCTAssertEqual(model.tab, .terminal)
+            model.hostHooks.isMainWindowKey = { true }
+            let interrupted = try peer.click()
+            model.workspaceResignedKey()
+            try peer.reply(interrupted)
+            XCTAssertEqual(model.tab, .terminal)
+
+            let retired = try peer.click()
+            try peer.attachPTY()
+            try peer.reply(retired)
+            XCTAssertEqual(model.tab, .terminal)
+            let refused = try peer.click()
+            try peer.reply(refused, ok: false)
+            XCTAssertEqual(model.tab, .terminal)
+            XCTAssertTrue(model.toast?.message.contains("未能确认") == true)
+            XCTAssertTrue(model.clipboardPaused.isEmpty)
+            XCTAssertTrue(try peer.drain().isEmpty)
+        }
+    }
+
+    func testTerminalLinkTimeoutDoesNotRetryOrAcceptLateSuccess() throws {
+        try withTerminal { model, rt, peer in
+            model.clipboardOAuthCoordinator.openTerminalLink("https://example.invalid/page", from: rt, timeout: 0.02)
+            let id = try peer.readClick()
+            let deadline = Date().addingTimeInterval(2)
+            while model.toast == nil && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertTrue(model.toast?.message.contains("未能确认") == true)
+            try peer.reply(id)
+            XCTAssertEqual(model.tab, .terminal)
+            XCTAssertTrue(model.clipboardPaused.isEmpty)
+            XCTAssertTrue(try peer.drain().isEmpty)
+        }
+    }
+
+    func testOrdinaryPageNoticeNeverReopensAndExpiresOnDisconnect() throws {
+        try withTerminal { model, rt, peer in
+            let id = try peer.click()
+            rt.guest.handle(Data(#"{"event":"oauth_url","url":"https://example.invalid/ordinary"}"#.utf8))
+            XCTAssertTrue(rt.browserOpened)
+            model.dismissBrowserOpened(rt)
+            rt.guest.handle(Data(#"{"event":"browser_opened"}"#.utf8))
+            XCTAssertTrue(rt.browserOpened)
+            XCTAssertEqual(model.tab, .terminal)
+            XCTAssertTrue(try peer.drain().isEmpty, "No second open, status probe or clipboard traffic")
+            rt.guest.dropConnection()
+            XCTAssertFalse(rt.browserOpened)
+            rt.guest.adopt(writer: SerialFDWriter(fd: peer.fd, generation: 2))
+            try peer.reply(id)
+            XCTAssertEqual(model.tab, .terminal)
+            XCTAssertTrue(model.clipboardPaused.isEmpty)
+        }
+    }
+
+    /// The real control channel and PTY use independent socket pairs. No window or system clipboard is needed.
+    private func withTerminal(_ body: (AppModel, AccountRuntime, BrowserPeer) throws -> Void) throws {
+        let model = try makeModel([config("cc01"), config("cc02")])
+        let rt = try XCTUnwrap(model.selected)
+        makeOnline(rt)
+        rt.wireGuestReady(for: try XCTUnwrap(rt.readyVM))
+        model.tab = .terminal
+        model.hostHooks.isAppActive = { true }
+        model.hostHooks.isMainWindowKey = { true }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        model.clipboardOAuthCoordinator.hostPasteboard = { board }
+        var pair: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw CocoaError(.fileReadUnknown) }
+        defer { close(pair[0]); close(pair[1]) }
+        let writer = SerialFDWriter(fd: pair[0], generation: 1)
+        rt.guest.adopt(writer: writer)
+        let peer = BrowserPeer(model: model, runtime: rt, writer: writer, fd: pair[0], peer: pair[1])
+        defer { rt.terminal.close(); rt.guest.close() }
+        try peer.attachPTY()
+        try body(model, rt, peer)
+    }
+
+    @MainActor
+    private struct BrowserPeer {
+        let model: AppModel
+        let runtime: AccountRuntime
+        let writer: SerialFDWriter
+        let fd: Int32
+        let peer: Int32
+
+        func attachPTY() throws {
+            var sockets: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw CocoaError(.fileReadUnknown) }
+            let input = sockets[0], output = sockets[1]
+            runtime.terminal.adopt(fd: input, owner: nil, release: { close(input); close(output) }, cwd: nil)
+        }
+
+        func click() throws -> String {
+            model.openTerminalLink("https://example.invalid/page", from: runtime)
+            return try readClick()
+        }
+
+        func readClick() throws -> String {
+            let requests = try drain()
+            XCTAssertEqual(requests.count, 1)
+            let request = try XCTUnwrap(requests.first)
+            XCTAssertEqual(request["op"] as? String, "open_url")
+            return try XCTUnwrap(request["id"] as? String)
+        }
+
+        func reply(_ id: String, ok: Bool = true) throws {
+            runtime.guest.handle(try JSONSerialization.data(withJSONObject: ["id": id, "ok": ok]))
+        }
+
+        func drain() throws -> [[String: Any]] {
+            let sent = DispatchSemaphore(value: 0)
+            writer.afterPendingWrites { sent.signal() }
+            XCTAssertEqual(sent.wait(timeout: .now() + 2), .success)
+            var bytes = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = recv(peer, &buffer, buffer.count, MSG_DONTWAIT)
+                if count < 0 && errno == EINTR { continue }
+                if count < 0 && errno == EAGAIN { break }
+                guard count > 0 else { throw CocoaError(.fileReadUnknown) }
+                bytes.append(contentsOf: buffer.prefix(count))
+            }
+            return try bytes.split(separator: 10).map {
+                try XCTUnwrap(JSONSerialization.jsonObject(with: $0) as? [String: Any])
+            }
+        }
     }
 
     func testClipboardContextReadsKeyWindowThroughInjectedHook() throws {
@@ -199,10 +384,10 @@ final class AppModelCoordinatorTests: XCTestCase {
         model.noteUserGesture(rt)
         XCTAssertTrue(model.clipboardPaused.isEmpty)
 
-        model.oauthPending = rt.id
-        model.finishOAuth(rt)
-        XCTAssertNil(model.oauthPending)
-        XCTAssertEqual(model.toast?.message, "\(rt.config.displayName) 已登录")
+        rt.browserOpened = true
+        model.dismissBrowserOpened(rt)
+        XCTAssertFalse(rt.browserOpened)
+        XCTAssertNil(model.toast)
     }
 
     func testDesktopAndPluginCoordinatorsReportUpdateActivity() throws {

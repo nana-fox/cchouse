@@ -577,6 +577,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
     #endif
 
+    public func windowDidResignKey(_ notification: Notification) {
+        guard let window, notification.object as? NSWindow === window else { return }
+        model?.workspaceResignedKey()
+    }
+
     public func windowWillClose(_ notification: Notification) {
         model.global.windowFrame = window?.frameDescriptor
         #if DEBUG

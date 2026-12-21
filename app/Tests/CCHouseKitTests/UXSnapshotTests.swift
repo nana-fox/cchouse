@@ -640,22 +640,22 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// The workspace shows at most one banner: 未响应 > 唤醒核对 > 首连中 > 断开 > 错误 > 登录中 > 系统组件.
+    /// The workspace shows at most one banner: 未响应 > 唤醒核对 > 首连中 > 断开 > 错误 > 已打开网页 > 系统组件.
     func testOneBannerAtATime() {
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, connecting: true,
-                                           error: "x", oauthPending: true,
+                                           error: "x", browserOpened: true,
                                            startupError: "未响应", baseNeedsSetup: true), .startupError("未响应"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, connecting: true,
-                                           error: "x", oauthPending: true, baseNeedsSetup: true),
+                                           error: "x", browserOpened: true, baseNeedsSetup: true),
                        .wakeVerifying)
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: false, connecting: true,
-                                           error: "x", oauthPending: true, baseNeedsSetup: true),
+                                           error: "x", browserOpened: true, baseNeedsSetup: true),
                        .connecting)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true, baseNeedsSetup: true), .disconnect)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", oauthPending: true, baseNeedsSetup: true), .error("x"))
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: true, baseNeedsSetup: true), .oauth)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: false, baseNeedsSetup: true), .baseSetup)
-        XCTAssertNil(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: false))
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", browserOpened: true, baseNeedsSetup: true), .disconnect)
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", browserOpened: true, baseNeedsSetup: true), .error("x"))
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, browserOpened: true, baseNeedsSetup: true), .browserOpened)
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, browserOpened: false, baseNeedsSetup: true), .baseSetup)
+        XCTAssertNil(WorkspaceBanner.pick(disconnected: false, error: nil, browserOpened: false))
     }
 
     // MARK: offscreen layout
@@ -2098,7 +2098,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(clipboard.contains("ClipboardPolicy.mayExchange"), "Keep ClipboardPolicy foreground focus gate")
     }
 
-    @MainActor func testDesktopOAuthRespectsModalCLIAndAccountOperationGates() throws {
+    @MainActor func testDesktopOAuthRespectsModalAndAccountOperationGates() throws {
         let account = fixtureAccount(.hostDirect)
         let (model, root) = try makeModel(account: account)
         defer { dispose(model, root) }
@@ -2106,6 +2106,8 @@ final class UXSnapshotTests: XCTestCase {
         model.selectedID = rt.id
         rt.applyUIPreviewState(mode: .hostDirect, claude: nil)
         model.desktopPreview = .init(account: rt.id, installed: true, window: true)
+        model.hostHooks.isAppActive = { true }
+        model.hostHooks.isMainWindowKey = { true }
         let receive = try XCTUnwrap(rt.desktopApps.onOAuth)
 
         model.tab = .application
@@ -2125,11 +2127,11 @@ final class UXSnapshotTests: XCTestCase {
 
         model.tab = .browser
         model.noteUserGesture(rt)
-        model.oauthPending = rt.id
+        rt.browserOpened = true
         receive(.appActivated)
-        XCTAssertEqual(model.tab, .browser, "The CLI OAuth flow retains its Browser workspace")
-        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
-        model.oauthPending = nil
+        XCTAssertEqual(model.tab, .application, "An ordinary page notice never supersedes Desktop activation")
+        XCTAssertTrue(model.clipboardPaused.contains(rt.id))
+        rt.browserOpened = false
 
         model.tab = .application
         model.noteUserGesture(rt)
@@ -3207,6 +3209,11 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         let runtime = try XCTUnwrap(model.selected)
         XCTAssertEqual(runtime.vmState, .stopped)
+        model.tab = .terminal
+        try shot("browser-opened-terminal", BrowserOpenedBanner(rt: runtime).frame(width: 640), model: model)
+        model.tab = .browser
+        try shot("browser-opened-browser-dark", BrowserOpenedBanner(rt: runtime).frame(width: 640), model: model, dark: true)
+        model.tab = .overview
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         let disconnected = AccountRuntime(config: fixed, store: model.store)
         disconnected.networkError = AccountRuntime.gatewayProbeFailure

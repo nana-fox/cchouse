@@ -113,9 +113,21 @@ final class AppModel: ObservableObject {
         didSet { if oldValue != selectedID { selectionChanged() } }
     }
     @Published var tab: Tab = .overview {
-        didSet { if oldValue != tab { desktopCoordinator.cancelFocusRequest() } }
+        didSet {
+            guard oldValue != tab else { return }
+            navigationGeneration &+= 1
+            desktopCoordinator.cancelFocusRequest()
+        }
     }
-    @Published var oauthPending: AccountID?
+    /// Bumped on every tab or account change: a reply that arrives later only navigates if nothing moved.
+    private(set) var navigationGeneration: UInt64 = 0
+
+    /// Loss of the main window interrupts a pending click even if it becomes key again before the reply.
+    func workspaceResignedKey() {
+        navigationGeneration &+= 1
+        desktopCoordinator.clearLaunchNavigation()
+    }
+
     /// Accounts whose host→guest clipboard is suspended after a programmatic focus; preserves
     /// suspension across VM restarts (see ClipboardOAuthCoordinator) and is observed by diagnostics/tests.
     /// Written by ClipboardOAuthCoordinator.
@@ -126,13 +138,16 @@ final class AppModel: ObservableObject {
     /// Bumped when 从备份恢复账号… is asked for while the account-entry sheet is already open.
     @Published private(set) var accountEntryRestoreRequest = 0
     @Published var toast: Toast?
-    @Published var dialog: Dialog?
+    @Published var dialog: Dialog? {
+        didSet { navigationGeneration &+= 1 }
+    }
     @Published var desktopActions: [ObjectIdentifier: DesktopAppAction] = [:]
     /// Written by DesktopAppCoordinator; read through `capacityWarning(for:)` and the desktop row.
     @Published var desktopCapacity: [ObjectIdentifier: DesktopSpaceFailure] = [:]
     @Published var desktopReinstallAccounts: Set<AccountID> = []
     @Published var sheet: Sheet? {
         didSet {
+            navigationGeneration &+= 1
             if oldValue == nil, sheet != nil {
                 pendingAfterSheetDismiss = nil
             }
@@ -885,6 +900,7 @@ final class AppModel: ObservableObject {
     }
 
     private func selectionChanged() {
+        navigationGeneration &+= 1
         desktopCoordinator.cancelFocusRequest()
         desktopCoordinator.clearLaunchNavigation()
         imeVisible = false
@@ -1175,11 +1191,17 @@ final class AppModel: ObservableObject {
         guard !isQuitting, visibleTabs.contains(t) else { return }
         if t == .application, !canSelectWorkspaceTab(t) { return }
         if t != .overview, let rt = selected, !lifecycleAllowed(rt) { return }
-        if byUser { desktopCoordinator.clearLaunchNavigation() }
+        if byUser {
+            navigationGeneration &+= 1
+            desktopCoordinator.clearLaunchNavigation()
+        }
         tab = t
         imeVisible = false
         guard let rt = selected else { return }
-        if byUser { noteUserGesture(rt) }
+        if byUser {
+            noteUserGesture(rt)
+            desktopCoordinator.recordTabChoice(t, in: rt)
+        }
         // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
         if t == .browser || t == .terminal {
             if rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) {
@@ -1543,10 +1565,7 @@ final class AppModel: ObservableObject {
                 cleanupError = error
             }
             rt.finishOperation(owner)
-            if self.oauthPending == rt.id {
-                self.oauthPending = nil
-                self.clipboardOAuthCoordinator.cancelOAuthTimer()
-            }
+            rt.browserOpened = false
             self.runtimes.removeAll { $0.id == rt.id }
             self.baseSetup?.notifyResourceAvailabilityChanged()
             self.bag[rt.id] = nil
@@ -1811,15 +1830,16 @@ final class AppModel: ObservableObject {
         clipboardOAuthCoordinator.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
     }
 
-    func finishOAuth(_ rt: AccountRuntime) { clipboardOAuthCoordinator.finishOAuth(rt) }
-
     /// 「在终端中登录」 (#17, #233).
     func loginInTerminal(_ rt: AccountRuntime) { clipboardOAuthCoordinator.loginInTerminal(rt) }
 
-    /// Login banner 「取消」 (Issue #12).
-    func cancelOAuth() { clipboardOAuthCoordinator.cancelOAuth() }
+    /// Browser notice actions (Issue #551): view the guest browser, go back to the terminal by hand, or dismiss.
+    func viewOpenedBrowser(_ rt: AccountRuntime) { clipboardOAuthCoordinator.viewOpenedBrowser(rt) }
+    func returnToTerminal(from rt: AccountRuntime) { clipboardOAuthCoordinator.returnToTerminal(from: rt) }
+    func dismissBrowserOpened(_ rt: AccountRuntime) { clipboardOAuthCoordinator.dismissBrowserOpened(rt) }
 
     /// Links clicked in the built-in terminal open in the guest browser.
+    func openTerminalLink(_ url: String, from rt: AccountRuntime) { clipboardOAuthCoordinator.openTerminalLink(url, from: rt) }
     func showGuestBrowser(for rt: AccountRuntime) { clipboardOAuthCoordinator.showGuestBrowser(for: rt) }
 
 

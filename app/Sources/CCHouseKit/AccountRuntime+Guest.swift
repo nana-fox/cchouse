@@ -33,6 +33,7 @@ extension AccountRuntime {
             self.pingEpoch = UUID()
             self.lastSyncedGuestTimeZone = nil
             self.geoSyncGeneration &+= 1
+            self.browserOpened = false
             self.plugins.disconnected()
             self.desktopApps.disconnected()
             if self.operation?.kind == .exportBackup, self.activeBootNetworkOverride == nil {

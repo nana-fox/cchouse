@@ -663,7 +663,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNotNil(rt.lastError, "the terminal tab attempted to boot")
     }
 
-    func testLoginAfterCancelledAuthorizationLeavesTheOldCommandToTheUser() throws {
+    func testLoginAfterManualReturnLeavesTheOldCommandToTheUser() throws {
         let (model, rt, root) = try makeModel()
         defer { dispose(model, rt, root) }
         let main = FakePTY()
@@ -673,13 +673,13 @@ final class TerminalSessionTests: XCTestCase {
             rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("Enter authorization code:") }
         })
         model.tab = .browser
-        model.oauthPending = rt.id
-        model.cancelOAuth()
-        XCTAssertNil(model.oauthPending)
+        rt.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        rt.browserOpened = true
+        model.returnToTerminal(from: rt)
+        XCTAssertFalse(rt.browserOpened)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", model: model,
-                             matrixRow: "取消授权，当前环境的主会话仍打开")
-        try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
+        try assertLoginToast(nil, model: model, matrixRow: "返回终端，当前环境的主会话仍打开")
+        try verifyLoginShot("terminal-login-return", model: model, runtime: rt)
 
         model.setTab(.overview)
         model.loginInTerminal(rt)

@@ -6,7 +6,7 @@
 
 | vsock 端口 | 方向（连接发起方） | 用途 |
 |---|---|---|
-| `1024` | 宿主 → 客机 | **控制长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、OAuth URL 通知、VirtioFS 缓存刷新与共享代次栅栏、Claude 状态查询、桌面应用控制） |
+| `1024` | 宿主 → 客机 | **控制长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、网页打开通知、VirtioFS 缓存刷新与共享代次栅栏、Claude 状态查询、桌面应用控制） |
 | `1025` | 宿主 → 客机 | **终端会话**（`OPEN` 交互式 PTY，`OPEN2` 严格 PTY 或独立 stdin/stdout/stderr 管道） |
 | `1026` | 宿主 → 客机 | **SSH TCP 透明转发**（`cch ssh-proxy <账号>` 透传至客机 `127.0.0.1:22`） |
 | `1028` | 宿主 → 客机 | **扩展转发**（每个 HTTP 请求一条连接，首行握手绑定 `(guestd_boot_id, sync_generation, plugin_id, instance_id)`，随后裸字节转发至运行实例在专属目录中监听的 `AF_UNIX` socket，归属由 `SO_PEERCRED` 证明）。见 [扩展契约 §5](plugin.md#5-vsock-协议与宿主回环代理) |
@@ -84,9 +84,9 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 | `clipboard_changed` | `text: string`（≤1 MiB） | 客机内用户复制新纯文本（排除宿主刚通过 `clipboard_set` / `paste_text` 写入的内容，防回环） |
 | `plugin_state` | `guestd_boot_id: string`、`sync_generation: uint64`、`id: string`、`state: string`、`code?: string` | 扩展运行状态变化（`starting`、`running`、`stopped`、`failed`），`running` 附 `instance_id?: string`。每次状态变化或实例更换时发送，`sync_generation` 为发送时已接受的代次；`stopped` 附被停实例的 `instance_id`，即其关闭回执（连接表已空、监听已关闭、叶子已删除）。宿主只采纳当前 `guestd_boot_id` 且 `sync_generation` 不小于已确认代次的事件 |
 | `plugin_forward` | `guestd_boot_id: string`、`ready: bool` | `1028` 监听可用性变化（绑定失败后每 5 秒重试） |
-| `oauth_url` | `url: string` | 客机终端内 `BROWSER=/usr/local/bin/cch-open-url` 被触发（如 `claude login`），宿主收到后自动切换到「浏览器」标签并通知客机 Chromium 打开（或客机直接打开并通知宿主切页） |
+| `browser_opened` | 无 | 客机已受理通用网页打开，宿主仅在相应环境显示手动查看和返回入口 |
 
-> 约定：`cch-open-url <url>` 通过客机本地 Unix socket `/run/cch-guestd/open-url.sock` 通知 `cch-guestd`；`cch-guestd` 一方面在客机 Chromium 打开该 URL，另一方面向宿主推送 `oauth_url` 事件，宿主自动切到「浏览器」标签页。
+> `cch-open-url <url>` 经客机本地 Unix socket 让客机打开一次网页。新通知不传 URL，旧宿主视作未知事件。新宿主收到旧 `oauth_url` 也只提示，忽略内容，不重放。终端显式点击链接通过 `open_url` 请求同一客机，宿主等对应应答再判断是否仍可展示，超时不重发。受理只说明打开请求已处理，授权是否完成由原应用确认。
 
 在 IBus 报告普通可编辑上下文聚焦时 `active: true`。桥每次收到普通可编辑焦点进入回调或从密码用途切回普通输入时分配一个递增的 `generation`。当 `!available || !active || password` 时，`generation` 为 0。IBus 输入用途为 `8` 或 `9` 的聚焦上下文报告 `password: true`、`active: false`。客机依赖输入客户端上报的 IBus 用途。Chromium 的 X11/GTK 路径通过简单输入上下文处理密码框，忽略私有 IBus 的提交，且不发送密码用途。光标矩形以 X11 左上角为原点，单位为物理像素。客户端尚未送出坐标时报告四个零。桥断开后 `available`、`active`、`password` 全部重置为 `false`，世代和矩形字段全部为零。
 
@@ -136,7 +136,7 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 | `desktop_quiesced` | `quiescence` | 与冻结请求同型，可作为相同 lease、用途与代次的停止回执 |
 | `desktop_oauth` | `app_id,instance_id,stage`，`stage` 为 `browser_opened` 或 `app_activated` | **兼容保留（已退役发送）**：`desktop_oauth_v1` 能力位、握手协商与宿主闭集合解码保持兼容，但 `cch-guestd` 不再发送此事件；宿主浏览器/应用切页统一由 EWMH 驱动的 `desktop_focus` 驱动。帧无 `claude://`、授权码、state 值、完整登录 URL 或用户数据 |
 
-同一控制连接上，由请求引起的事件在其应答写出后发送。宿主忽略非当前连接/会话/账号/VM/实例与过时代次的事件。焦点事件仅确认或更新实际选择，不反向再发同一次激活。桌面应用与浏览器间切页统一由 `desktop_focus` 驱动（仅用于当前前台账号且无弹窗或操作冻结时），独立于 CLI `oauth_url`，不调用 `watchOAuth`、不触发宿主外部客户端，不获得剪贴板权限。
+同一控制连接上，由请求引起的事件在其应答写出后发送。宿主忽略非当前连接/会话/账号/VM/实例与过时代次的事件。焦点事件仅确认或更新实际选择，不反向再发同一次激活。桌面应用与浏览器间切页统一由 `desktop_focus` 驱动（仅用于当前前台账号且无弹窗或操作冻结时），独立于通用 `browser_opened`、不触发宿主外部客户端，不获得剪贴板权限。
 
 [共同 wire 向量](desktop-wire.tsv)每行以唯一名称和一个 TAB 开头，之后是原始 JSON 字节和一个 LF。按名称取样，保留重复键、指数写法和末尾 LF。`versions` 是撤回版本的等价对与升序样本。各帧独立验报文，不构成连续作业。
 

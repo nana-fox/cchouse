@@ -204,7 +204,8 @@ final class HostClipboardPushTests: XCTestCase {
         defer { close(fds[0]); close(fds[1]) }
         let writer = SerialFDWriter(fd: fds[0], generation: 1)
         defer { writer.cancelAndDrain() }
-        let runtime = AccountRuntime(config: saved, store: model.store, guest: GuestChannel(writer: writer))
+        let runtime = model.added(saved)
+        runtime.guest.adopt(writer: writer)
         let guest = Guest(model: model, runtime: runtime, pasteboard: pasteboard, writer: writer, peer: fds[1])
         guest.startNextVM()
         try test(guest)

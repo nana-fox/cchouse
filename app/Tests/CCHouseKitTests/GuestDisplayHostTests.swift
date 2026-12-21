@@ -807,8 +807,13 @@ final class GuestDisplayHostTests: XCTestCase {
         try await eventually { rt.desktopAppProjection.focus == .app(instance: instance) }
         XCTAssertEqual(model.tab, .application)
 
-        // Part C: once idle (no focus request in flight), legacy onOAuth fallback still switches tabs.
+        // Part C: even a late event after the reply must not reverse the user's selection.
         try await eventually { !model.desktopCoordinator.hasActiveFocusRequest }
+        model.hostHooks.isAppActive = { true }
+        model.hostHooks.isMainWindowKey = { true }
+        rt.desktopApps.onOAuth?(.browserOpened)
+        XCTAssertEqual(model.tab, .application)
+        model.noteUserGesture(rt)
         rt.desktopApps.onOAuth?(.browserOpened)
         XCTAssertEqual(model.tab, .browser)
         XCTAssertTrue(model.clipboardPaused.contains(rt.id))
