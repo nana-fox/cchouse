@@ -230,8 +230,45 @@ final class AccountRuntimeEngineTests: XCTestCase {
         XCTAssertNotNil(rt.claude)
         XCTAssertNil(rt.claude?.login)
         XCTAssertNil(rt.claudeStatusError)
+        XCTAssertEqual(rt.claudeRetry, 2)
+        guard case .retry(let ticket) = rt.claudeQuery else { return XCTFail("unknown should retry") }
+        let instance = try XCTUnwrap(rt.readyVM)
+        rt.retryIfCurrent(instance: instance, epoch: rt.pingEpoch, ticket: ticket)
+        reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "new@example.invalid")
+        XCTAssertEqual(rt.claude?.email, "new@example.invalid")
+        XCTAssertEqual(rt.claude?.usageCache.count, 0)
         XCTAssertEqual(rt.claudeRetry, 0)
+        rt.retryIfCurrent(instance: instance, epoch: rt.pingEpoch, ticket: ticket)
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
         rt.teardown(error: nil)
+    }
+
+    func testUnknownIdentityRetriesAtMostEightAttemptsThenAllowsExplicitRefresh() throws {
+        let (rt, peer) = try makeConnectedRuntime()
+        defer { rt.teardown(error: nil) }
+        let instance = bootVM(rt)
+        rt.confirmGuestPing(for: instance, body: capability)
+        for attempt in 1...8 {
+            let ids = try sentClaudeStatusIDs(rt, peerFD: peer)
+            XCTAssertEqual(ids.count, 1)
+            let id = try XCTUnwrap(ids.first)
+            rt.guest.handle(Data(#"{"id":"\#(id)","ok":true,"source":"unavailable","auth_state":"unknown","logged_in":false,"claude_status_version":2}"#.utf8))
+            XCTAssertNil(rt.claude?.login)
+            XCTAssertNil(rt.claudeStatusError)
+            XCTAssertEqual(rt.claudeRetry, attempt)
+            if attempt < 8 {
+                guard case .retry(let ticket) = rt.claudeQuery else { return XCTFail("missing retry") }
+                rt.retryIfCurrent(instance: instance, epoch: rt.pingEpoch, ticket: ticket)
+            }
+        }
+        guard case .idle = rt.claudeQuery else { return XCTFail("retry budget exhausted") }
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+        rt.refreshClaudeStatus()
+        let logout = try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first)
+        rt.guest.handle(Data(#"{"id":"\#(logout)","ok":true,"claude_status_version":2,"source":"claude_auth_status","auth_state":"logged_out","logged_in":false}"#.utf8))
+        XCTAssertEqual(rt.claude?.login, false)
+        XCTAssertEqual(rt.claudeRetry, 0)
+        guard case .idle = rt.claudeQuery else { return XCTFail("explicit logout should not retry") }
     }
 
     // MARK: gateway flush failure is typed, not matched on its copy

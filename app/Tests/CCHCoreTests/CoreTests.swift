@@ -709,6 +709,7 @@ final class FileOpsTests: XCTestCase {
         XCTAssertEqual(Fmt.resetLabel("下午 3 点", now: now), "下午 3 点")
         XCTAssertEqual(Fmt.resetLabel("1799999000", now: now), "已重置")
         XCTAssertEqual(Fmt.resetLabel("1800000600", now: now), "10 分钟后重置")
+        XCTAssertEqual(Fmt.resetLabel(String(now.addingTimeInterval(600).timeIntervalSince1970), now: now), "10 分钟后重置")
         XCTAssertEqual(Fmt.resetLabel("1800007500", now: now), "2 小时 5 分后重置")
         XCTAssertEqual(Fmt.resetLabel("1800172800", now: now, calendar: cal), "1月17日 16:00 重置")
     }

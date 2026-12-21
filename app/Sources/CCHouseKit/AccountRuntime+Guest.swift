@@ -323,8 +323,10 @@ extension AccountRuntime {
         waiters.forEach { $0(text) }
     }
 
+    private static let claudeAttemptLimit = 8
+
     static func claudeStatusErrorMessage(attempt: Int, error: Error) -> String? {
-        if attempt >= 8 {
+        if attempt >= claudeAttemptLimit {
             return "暂时无法读取登录状态，请切换页面重试或重启环境"
         }
         if attempt >= 4 {
@@ -370,6 +372,9 @@ extension AccountRuntime {
                 self.claude = nil
                 return
             }
+            // A successful transport may still carry an unknown identity (e.g. CLI timeout).
+            // Only a confirmed login or logout starts a fresh retry budget.
+            let attempt = min(self.claudeRetry + 1, Self.claudeAttemptLimit)
             switch result {
             case .success(let body):
                 var status = ClaudeStatus(body: body)
@@ -380,21 +385,22 @@ extension AccountRuntime {
                 if let boundary = self.usageBoundary { status.suppressUsage(since: boundary) }
                 self.claude = status
                 self.claudeStatusError = nil
-                self.claudeRetry = 0
+                self.claudeRetry = status.login == nil ? attempt : 0
             case .failure(let error):
                 if self.claude?.loggedIn == true { self.usageBoundary = Date() }
                 self.claude = nil
-                self.claudeRetry += 1
-                self.claudeStatusError = Self.claudeStatusErrorMessage(attempt: self.claudeRetry, error: error)
+                self.claudeRetry = attempt
+                self.claudeStatusError = Self.claudeStatusErrorMessage(attempt: attempt, error: error)
                     ?? "暂时无法读取登录状态，稍后自动重试"
-                if !again && self.claudeRetry < 8 {
-                    self.claudeQuery = .retry(ticket)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                        self?.retryIfCurrent(instance: instance, epoch: epoch, ticket: ticket)
-                    }
+            }
+            if again {
+                self.refreshClaudeStatus()
+            } else if (1..<Self.claudeAttemptLimit).contains(self.claudeRetry) {
+                self.claudeQuery = .retry(ticket)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    self?.retryIfCurrent(instance: instance, epoch: epoch, ticket: ticket)
                 }
             }
-            if again { self.refreshClaudeStatus() }
         }
     }
 

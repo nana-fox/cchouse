@@ -652,7 +652,8 @@ fn auth_result(code: i32, text: &[u8]) -> Option<Value> {
     // exits 0 if the binary is absent. That does not establish logout.
     match (code, claude::login_flag(&auth)?) {
         (0, true) | (1, false) => Some(auth),
-        (0, false) if auth.as_object()?.len() > 1 => Some(auth),
+        // On a successful exit require an explicit logged-out method.
+        (0, false) if auth.get("authMethod")?.as_str()? == "none" => Some(auth),
         _ => None,
     }
 }
@@ -1037,6 +1038,7 @@ mod tests {
     fn launcher_without_a_binary_does_not_report_logout() {
         let no_binary = br#"{"loggedIn":false}"#;
         assert!(auth_result(0, no_binary).is_none());
+        assert!(auth_result(0, br#"{"loggedIn":false,"error":"unavailable"}"#).is_none());
         assert!(auth_result(1, no_binary).is_some());
         assert!(auth_result(1, br#"{"loggedIn":true}"#).is_none());
         assert!(auth_result(0, br#"{"loggedIn":false,"authMethod":"none"}"#).is_some());
