@@ -72,18 +72,14 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// Bumped by every ensureOpen / close: a connect that completes for an older attempt is discarded.
     private var attempt = 0
     private var decoder = PTYFrameDecoder()
-    private var modeTracker = TerminalModeTracker()
     private var size = (cols: 120, rows: 36)
-    /// Optional test/probe override for foreground busy detection.
-    var foregroundBusyOverride: Bool?
-    /// True when the live PTY appears to be running a fullscreen/interactive TUI rather than an idle shell.
-    var isForegroundBusy: Bool { foregroundBusyOverride ?? modeTracker.isForegroundTUIActive }
     #if DEBUG
     private var previewSeeded = false
     #endif
 
     private var currentView: TerminalView?
-    /// True once `currentView` has served a PTY connection; the next connection then replaces it.
+    /// True once `currentView` has served a PTY connection or a dial that failed or was cancelled;
+    /// the next connection then replaces it.
     private var viewUsed = false
     /// Where the tab mounts the view, so a replaced view swaps in place without a SwiftUI update.
     private weak var container: NSView?
@@ -251,6 +247,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         pendingLaunch = nil
         retireLink() // never two live connections; the old writer and reader go first
         replaceViewForNewConnection()
+        // A view never dialed for keeps its delegate, but text composed before any connection is dropped.
+        if let v = currentView, v.hasMarkedText() { v.unmarkText() }
         viewUsed = true
         self.launch = launch
         ended = nil
@@ -264,7 +262,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         })
         link = l
         decoder = PTYFrameDecoder()
-        modeTracker.reset()
         isLive = true
         write(.open(cols: size.cols, rows: size.rows, cwd: cwd, cmd: launch == .claude ? Self.claudeCommand : []))
     }
@@ -289,6 +286,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// A dial that never connected ends like any other connection: no automatic retry as a shell.
     private func connectFailed(_ message: String) {
         ended = .connectFailed
+        retireCurrentView()
         view.feed(text: Self.connectionFailureText(message))
     }
 
@@ -299,7 +297,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         switch f.kind {
         case .data:
             sawOutput = true
-            modeTracker.feed(f.payload)
             view.feed(byteArray: ArraySlice(f.payload))
         case .exit: finish(.exited(code: f.exitCode ?? 1))
         case .error:
@@ -362,11 +359,17 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         link = nil
         l?.tearDown()
         isLive = false
-        modeTracker.reset()
-        if viewUsed, let v = currentView {
-            v.terminalDelegate = nil
-            if v.hasMarkedText() { v.unmarkText() }
-        }
+        if viewUsed { retireCurrentView() }
+    }
+
+    /// The current view keeps showing what happened but loses its delegate and IME composition, and the
+    /// next connection replaces it. Used when a connection ends and when a dial fails or is cancelled
+    /// before any PTY existed: input composed in that view must never reach a later shell.
+    private func retireCurrentView() {
+        guard let v = currentView else { return }
+        v.terminalDelegate = nil
+        if v.hasMarkedText() { v.unmarkText() }
+        viewUsed = true
     }
 
     /// Only the view of the live connection (or the unused first view, for its size) may call back.
@@ -376,7 +379,9 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     func close() {
         attempt += 1
+        let wasDialing = connecting
         retireLink()
+        if wasDialing { retireCurrentView() } // cancelled dial
         connecting = false
         pendingLaunch = nil
         ended = nil
@@ -566,104 +571,4 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         view.feed(text: lines.joined())
     }
     #endif
-}
-
-/// Lightweight streaming parser for PTY output tracking DEC private modes and Kitty keyboard protocol
-/// that interactive TUIs (vim, less, htop, tmux, Claude Code) enable while an idle bash/zsh shell does not.
-private struct TerminalModeTracker {
-    private enum State { case ground, escape, csi }
-    private var state: State = .ground
-    private var csiPrefix: UInt8 = 0
-    private var csiParams: [UInt8] = []
-
-    private var alternateScreenModes: Set<Int> = []
-    private var mouseModes: Set<Int> = []
-    private var focusReporting = false
-    private var applicationCursor = false
-    private var kittyKeyboardDepth = 0
-
-    var isForegroundTUIActive: Bool {
-        !alternateScreenModes.isEmpty || !mouseModes.isEmpty || focusReporting || applicationCursor || kittyKeyboardDepth > 0
-    }
-
-    mutating func reset() {
-        state = .ground
-        csiPrefix = 0
-        csiParams.removeAll(keepingCapacity: true)
-        alternateScreenModes.removeAll()
-        mouseModes.removeAll()
-        focusReporting = false
-        applicationCursor = false
-        kittyKeyboardDepth = 0
-    }
-
-    mutating func feed(_ data: Data) {
-        for byte in data {
-            switch state {
-            case .ground:
-                if byte == 0x1B { state = .escape }
-            case .escape:
-                if byte == 0x5B { // '['
-                    state = .csi
-                    csiPrefix = 0
-                    csiParams.removeAll(keepingCapacity: true)
-                } else if byte == 0x63 { // 'c' (RIS full terminal reset)
-                    reset()
-                } else if byte == 0x1B {
-                    state = .escape
-                } else {
-                    state = .ground
-                }
-            case .csi:
-                if csiPrefix == 0 && csiParams.isEmpty && (byte == 0x3F || byte == 0x3E || byte == 0x3C || byte == 0x3D) {
-                    // '?' '>' '<' '=' private prefix
-                    csiPrefix = byte
-                } else if (byte >= 0x30 && byte <= 0x39) || byte == 0x3B { // '0'...'9' or ';'
-                    if csiParams.count < 64 { csiParams.append(byte) }
-                } else if byte >= 0x40 && byte <= 0x7E { // final byte
-                    applyCSI(finalByte: byte)
-                    state = .ground
-                } else if byte == 0x1B {
-                    state = .escape
-                } else if byte < 0x20 {
-                    // Ignore embedded C0 controls in CSI per ECMA-48.
-                } else {
-                    state = .ground
-                }
-            }
-        }
-    }
-
-    private mutating func applyCSI(finalByte: UInt8) {
-        let params = String(decoding: csiParams, as: UTF8.self)
-            .split(separator: ";")
-            .compactMap { Int($0) }
-
-        if csiPrefix == 0x3F, finalByte == 0x68 || finalByte == 0x6C { // DECSET 'h' / DECRST 'l'
-            let enable = finalByte == 0x68
-            for mode in params {
-                switch mode {
-                case 47, 1047, 1049:
-                    if enable { alternateScreenModes.insert(mode) } else { alternateScreenModes.remove(mode) }
-                case 1000, 1002, 1003, 1005, 1006, 1015:
-                    if enable { mouseModes.insert(mode) } else { mouseModes.remove(mode) }
-                case 1004:
-                    focusReporting = enable
-                case 1:
-                    applicationCursor = enable
-                default:
-                    break
-                }
-            }
-        } else if finalByte == 0x75 { // Kitty keyboard protocol 'u'
-            if csiPrefix == 0x3E { // '>' push
-                kittyKeyboardDepth += 1
-            } else if csiPrefix == 0x3C { // '<' pop
-                let count = max(1, params.first ?? 1)
-                kittyKeyboardDepth = max(0, kittyKeyboardDepth - count)
-            } else if csiPrefix == 0x3D, params.first == 0 { // '=0u' reset
-                kittyKeyboardDepth = 0
-            }
-        }
-    }
 }

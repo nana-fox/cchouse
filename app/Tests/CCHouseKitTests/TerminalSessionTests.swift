@@ -211,7 +211,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(old.superview === container)
         serve(.data(Data("old-screen \u{1b}[?1000h\u{1b}[?1006h\u{1b}[?1004h\u{1b}[?2004h".utf8)))
         XCTAssertTrue(spin { screen.contains("old-screen") })
-        XCTAssertTrue(session.isForegroundBusy)
+        XCTAssertTrue(old.terminalStateSnapshot().bracketedPasteMode, "the program's modes are live in SwiftTerm")
         Darwin.close(peer); peer = -1
         XCTAssertTrue(spin { !session.isLive })
         XCTAssertTrue(session.view === old, "the ended view stays to show what happened")
@@ -230,7 +230,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNil(old.superview)
         XCTAssertNil(old.terminalDelegate)
         XCTAssertEqual(fresh.font, old.font)
-        XCTAssertFalse(session.isForegroundBusy)
+        XCTAssertFalse(fresh.terminalStateSnapshot().bracketedPasteMode, "the new emulator starts with default modes")
         XCTAssertFalse(screen.contains("old-screen"), "old screen must not mix into the new session")
 
         // Late callbacks from the retired view.
@@ -244,6 +244,60 @@ final class TerminalSessionTests: XCTestCase {
         // The fresh view's own input goes through.
         session.send(source: fresh, data: ArraySlice(Array("pwd\r".utf8)))
         XCTAssertEqual(waitFrames(1).first?.payload, Data("pwd\r".utf8))
+    }
+
+    /// P1 (#549): the first dial fails or is cancelled before any PTY existed, while the user is composing
+    /// with an IME in the on-screen view. That view must lose its delegate and composition and be
+    /// replaced by the next PTY, so neither its later insertText nor a late delegate Enter reaches it.
+    func testFailedFirstDialRetiresTheComposingView() {
+        assertComposingViewRetired { session in
+            session.recordConnectFailureForTests("refused")
+            session.openNewShell()
+        }
+    }
+
+    func testCancelledFirstDialRetiresTheComposingView() {
+        assertComposingViewRetired { session in
+            session.markConnectingForTests()
+            session.close()
+        }
+    }
+
+    private func assertComposingViewRetired(_ endDial: (TerminalSession) -> Void,
+                                            file: StaticString = #filePath, line: UInt = #line) {
+        start()
+        let old = session.view
+        old.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                          replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(old.hasMarkedText(), file: file, line: line)
+        endDial(session)
+        XCTAssertNil(old.terminalDelegate, "the dial's view keeps no delegate", file: file, line: line)
+        XCTAssertFalse(old.hasMarkedText(), "IME composition is dropped", file: file, line: line)
+
+        adopt()
+        XCTAssertEqual(waitFrames(1).map(\.kind), [.open], file: file, line: line)
+        XCTAssertFalse(session.view === old, "the next PTY gets a new view", file: file, line: line)
+        XCTAssertFalse(session.view.hasMarkedText(), file: file, line: line)
+
+        let captured: TerminalViewDelegate = session
+        old.insertText("你好", replacementRange: NSRange(location: NSNotFound, length: 0))
+        captured.send(source: old, data: [13])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        flushWrites(session)
+        XCTAssertTrue(drainPeer().isEmpty, "the new PTY received input from the dial's view", file: file, line: line)
+    }
+
+    /// Text composed before any dial is dropped when the first connection adopts the same view.
+    func testCompositionBeforeFirstConnectionNeverReachesThePTY() {
+        start()
+        let v = session.view
+        v.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: 0))
+        adopt()
+        XCTAssertEqual(waitFrames(1).map(\.kind), [.open])
+        XCTAssertFalse(session.view.hasMarkedText())
+        flushWrites(session)
+        XCTAssertTrue(drainPeer().isEmpty)
     }
 
     /// Tab switches with a live connection keep the same view and screen (no rebuild).
