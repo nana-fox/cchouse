@@ -53,16 +53,21 @@ final class LocalProvisionerTests: XCTestCase {
         let inputs = try Dictionary(uniqueKeysWithValues: keys.map { ($0, try XCTUnwrap(fields[$0])) })
         let canonical = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys, .withoutEscapingSlashes])
         XCTAssertEqual(digest(canonical), manifest.diskID, "Recompute disk_id using generate-manifest.py's canonical JSON formula.")
-        XCTAssertEqual(manifest.diskID, "b888483b5cc4f9892a2f882e149191e74cc921a5b9e9d21a4929c1ce2495106f")
+        XCTAssertTrue(AccountUpgrade.supports(manifest), "The bundled recipe must support existing account upgrades.")
+        XCTAssertEqual(manifest.diskID, "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2")
         XCTAssertTrue(
             manifest.supersedesDiskIDs?.contains("f29b3106e70b60f1b02d6365f69be269e91f2266d3f40ecaf64503fdd97e3943") == true,
             "supersedes_disk_ids must include the previous v0.1.35 disk_id"
         )
+        XCTAssertTrue(
+            manifest.supersedesDiskIDs?.contains("b888483b5cc4f9892a2f882e149191e74cc921a5b9e9d21a4929c1ce2495106f") == true,
+            "supersedes_disk_ids must include the previous 13.20261215.1 disk_id"
+        )
     }
 
     func testBundledManifestVersionLocksGuestFilesRecipe() throws {
-        let pinnedManifestVersion = "13.20261215.1"
-        let pinnedRecipeDigest = "0f8df0b53ef601353780a49949eca15755e51c65221b0483670cb95c71b7d640"
+        let pinnedManifestVersion = "13.20261221.1"
+        let pinnedRecipeDigest = "88314510785a464eca5ed6bcd32fb30071e8020a76210dab995515c1e2594922"
         let updateInstructions = "When guest-image/files/ changes, bump manifest_version in "
             + "app/Resources/runtime-manifest.json, recompute disk_id, and update the pinned version and recipe digest in this test."
         let manifestURL = appDirectory.appendingPathComponent("Resources/runtime-manifest.json")
