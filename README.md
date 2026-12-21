@@ -31,6 +31,8 @@ curl -fsSL https://cchouse.app/install.sh | bash
 3. 联网后，在「浏览器」登录 claude.ai，或在「终端」输入 `claude`，按提示完成 Claude Code 登录（仅在浏览器登录不会同步登录终端中的 Claude Code）。需要读写代码时，在「概览 → 项目文件夹」点「+ 添加」。
 4. 使用桌面应用或服务扩展时，先选中目标环境并打开「扩展管理…」（多环境共享同一份本机下载缓存，未安装扩展的环境概览自动隐藏「扩展」卡片）。点击 Claude Desktop 的「安装」完成缓存后，会自动衔接一次确认并装入当前环境（内存和 CPU 会按用途在开机时自动分配；若环境正在运行，会提示重启一次以增加内存）。关闭窗口后应用可能仍在运行，可在「操作」菜单中点「退出」。
 
+正常关机或重启后，再打开同一环境，浏览器默认恢复上次保留的普通标签页。隐身页不会恢复，强制退出时可能丢失页面。
+
 [快速开始](https://cchouse.app/docs/quickstart) · [授权项目文件夹](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 
 <p align="center">

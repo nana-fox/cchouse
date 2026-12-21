@@ -207,6 +207,7 @@ exit 0
 printf '%s\\n' "$*" >> "{chrome_log}"
 next=$(head -n 1 "{plan}")
 tail -n +2 "{plan}" > "{plan}.rest" && mv "{plan}.rest" "{plan}"
+if [ "$next" = startup-crash ]; then exit 139; fi
 if [ -n "$next" ]; then
   printf '{{"profile":{{"exit_type":"%s","exited_cleanly":true}}}}' "$next" > "{prefs}"
 else
@@ -274,6 +275,8 @@ fi
         "--restore-last-session",
         "about:blank",
     ]
+    # A crash before Preferences was updated must not create a restore loop.
+    assert launches(ended, ["Session_1"], exits=("startup-crash",)) == ["--restore-last-session", "about:blank"]
     # Wrapper never writes into the profile.
     assert sorted(p.name for p in sessions.iterdir()) == ["Session_1"]
     # Live profile owner (e.g. guestd cold-started an external link) is waited out, not handed our arguments.

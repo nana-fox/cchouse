@@ -10,6 +10,7 @@ if [ -r /etc/chromium.d/apikeys ]; then
   . /etc/chromium.d/apikeys
 fi
 profile=$HOME/.config/chromium
+last_status=0
 while true; do
   if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&
     [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then
@@ -27,7 +28,9 @@ while true; do
       ;;
   esac
   set -- about:blank
-  if [ -f "$profile/Default/Preferences" ] && grep -qs '"exit_type": *"SessionEnded"' "$profile/Default/Preferences"; then
+  # After a startup crash Preferences may still describe the previous clean shutdown.
+  if [ "$last_status" = 0 ] && [ -f "$profile/Default/Preferences" ] &&
+    grep -qs '"exit_type": *"SessionEnded"' "$profile/Default/Preferences"; then
     if grep -qs '"restore_on_startup": *[0-9]' "$profile/Default/Preferences"; then
       set --
     else
@@ -42,5 +45,6 @@ while true; do
     --disable-domain-reliability --disable-sync \
     --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \
     --disable-features=Translate,MediaRouter "$@"
+  last_status=$?
   sleep 1
 done
