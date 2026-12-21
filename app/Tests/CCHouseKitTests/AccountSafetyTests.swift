@@ -783,7 +783,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(runtime.vmState, .running)
         XCTAssertNil(runtime.bootText)
         XCTAssertEqual(runtime.startupStatusLabel, "未响应")
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: nil, oauthPending: true,
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: nil, browserOpened: true,
                                            startupError: runtime.guestStartupError), .startupError(message))
 
         let repeated = try await Self.control(.start(id), socket: store.paths.controlSocket.path)

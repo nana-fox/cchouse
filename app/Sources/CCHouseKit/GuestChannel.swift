@@ -144,6 +144,8 @@ final class GuestChannel {
     private var io: FDConnection?
     private var writer: SerialFDWriter?
     private var generation = 0
+    /// Rises with every adopted connection: a caller can tell a reply belongs to the connection it asked on.
+    var connectionGeneration: Int { generation }
     private var splitter = LineSplitter()
     private var nextID = 1
     private var pending: [String: (Result<Body, Error>) -> Void] = [:]

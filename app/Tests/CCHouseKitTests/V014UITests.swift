@@ -179,30 +179,17 @@ final class V014UITests: XCTestCase {
         XCTAssertFalse(terminal.contains("内置终端"))
     }
 
-    // MARK: #12 cancelling the login banner
-
-    func testCancelLoginGoesBackToTheTerminalWithAToast() throws {
+    func testStaleBrowserNoticeDoesNotStartStoppedAccount() throws {
         let (model, rt, root) = try makeModel()
         defer { dispose(model, root) }
         model.selectedID = rt.id
         model.tab = .browser
-        model.oauthPending = rt.id
-        model.cancelOAuth()
-        XCTAssertNil(model.oauthPending)
-        XCTAssertEqual(model.tab, .terminal)
-        XCTAssertEqual(model.toast?.message, "已取消登录，可点「登录」重试")
-        XCTAssertEqual(rt.vmState, .stopped, "cancelling never boots the account")
-    }
-
-    func testCancelLoginForAnotherAccountKeepsTheCurrentTab() throws {
-        let (model, rt, root) = try makeModel()
-        defer { dispose(model, root) }
-        model.selectedID = nil
-        model.tab = .browser
-        model.oauthPending = rt.id
-        model.cancelOAuth()
-        XCTAssertNil(model.oauthPending)
-        XCTAssertEqual(model.tab, .browser, "only the account on screen switches")
-        XCTAssertEqual(model.toast?.message, "已取消登录，可点「登录」重试")
+        rt.browserOpened = true
+        model.returnToTerminal(from: rt)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertEqual(model.tab, .browser)
+        model.dismissBrowserOpened(rt)
+        XCTAssertFalse(rt.browserOpened)
+        XCTAssertNil(model.toast)
     }
 }

@@ -239,30 +239,29 @@ enum WorkspaceBanner: Equatable {
     case connecting
     case startupError(String)
     case error(String)
-    case oauth
+    case browserOpened
     case baseSetup
 
     static func pick(disconnected: Bool, wakeVerifying: Bool = false, connecting: Bool = false,
-                     error: String?, oauthPending: Bool,
+                     error: String?, browserOpened: Bool,
                      startupError: String? = nil, baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
         if let startupError { return .startupError(startupError) }
         if wakeVerifying { return .wakeVerifying }
         if connecting { return .connecting }
         if disconnected { return .disconnect }
         if let error { return .error(error) }
-        if oauthPending { return .oauth }
+        if browserOpened { return .browserOpened }
         return baseNeedsSetup ? .baseSetup : nil
     }
 
     @MainActor
     static func pick(for rt: AccountRuntime,
-                     oauthPending: Bool = false,
                      baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
         pick(disconnected: rt.showsDisconnect,
              wakeVerifying: rt.showsWakeVerification,
              connecting: rt.showsConnectingBanner,
              error: rt.workspaceBannerError,
-             oauthPending: oauthPending,
+             browserOpened: rt.browserOpened,
              startupError: rt.guestStartupError,
              baseNeedsSetup: baseNeedsSetup)
     }
@@ -275,12 +274,11 @@ struct WorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // At most one banner: 网关终态 > 启动未确认 > 唤醒核对 > 首连中 > 断开 > 错误 > 登录中 > 系统组件.
+            // At most one banner: 网关终态 > 启动未确认 > 唤醒核对 > 首连中 > 断开 > 错误 > 已打开网页 > 系统组件.
             if model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
                 DisconnectBanner(rt: rt, restartRequired: true)
             } else {
                 switch WorkspaceBanner.pick(for: rt,
-                                            oauthPending: model.oauthPending == rt.id,
                                             baseNeedsSetup: model.baseNeedsSetup) {
                 case .wakeVerifying?:
                     WakeVerifyingBanner()
@@ -299,9 +297,8 @@ struct WorkspaceView: View {
                     errorBanner(err) {
                         Button("好") { rt.lastError = nil }.buttonStyle(.cc)
                     }
-                case .oauth?:
-                    // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
-                    OAuthBanner(rt: rt)
+                case .browserOpened?:
+                    BrowserOpenedBanner(rt: rt)
                 case .baseSetup?:
                     HStack(spacing: 12) {
                         Text(model.baseSetup.isWorking ? "正在准备系统组件…" : "系统组件未就绪，暂无法新建、恢复或重置环境。")
@@ -705,17 +702,25 @@ struct ConnectingBanner: View {
     }
 }
 
-struct OAuthBanner: View {
+struct BrowserOpenedBanner: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
     var body: some View {
         HStack(spacing: 8) {
-            ProgressView().controlSize(.mini)
-            Text(model.tab == .browser ? "请在下方完成授权" : "等待浏览器授权…")
+            Text("已在此环境的浏览器中打开网页")
             Spacer()
-            if model.tab != .browser { Button("去授权") { model.setTab(.browser) }.buttonStyle(CCLinkButtonStyle(tint: Palette.infoText)) }
-            Button("取消") { model.cancelOAuth() }.buttonStyle(.cc)
+            if model.visibleTab != .browser {
+                Button("查看浏览器") { model.viewOpenedBrowser(rt) }.buttonStyle(.cc)
+            }
+            if model.visibleTab != .terminal {
+                Button("返回终端") { model.returnToTerminal(from: rt) }.buttonStyle(.cc)
+            }
+            Button { model.dismissBrowserOpened(rt) } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(CCLinkButtonStyle(tint: Palette.infoText))
+            .accessibilityLabel("关闭网页提示")
         }
         .font(.cc(.footnote))
         .foregroundStyle(Palette.infoText)

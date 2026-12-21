@@ -280,7 +280,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertEqual(rt.accountStatus.short, "正在连接…")
         XCTAssertEqual(
             WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 connecting: rt.showsConnecting, error: rt.lastError, oauthPending: false),
+                                 connecting: rt.showsConnecting, error: rt.lastError, browserOpened: false),
             .connecting
         )
 
@@ -944,14 +944,14 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertTrue(rt.showsConnecting)
         XCTAssertFalse(rt.showsConnectingBanner, "ConnectingBanner must not stack above BootOverlay")
         XCTAssertNil(
-            WorkspaceBanner.pick(for: rt, oauthPending: false)
+            WorkspaceBanner.pick(for: rt)
         )
 
         // Real failure during bootText != nil still surfaces DisconnectBanner immediately.
         rt.networkError = "上游连接失败"
         XCTAssertTrue(rt.showsDisconnect)
         XCTAssertEqual(
-            WorkspaceBanner.pick(for: rt, oauthPending: false),
+            WorkspaceBanner.pick(for: rt),
             .disconnect
         )
 
@@ -960,7 +960,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         rt.bootText = nil
         XCTAssertTrue(rt.showsConnectingBanner)
         XCTAssertEqual(
-            WorkspaceBanner.pick(for: rt, oauthPending: false),
+            WorkspaceBanner.pick(for: rt),
             .connecting
         )
     }

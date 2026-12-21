@@ -2,8 +2,9 @@ import AppKit
 import CCHCore
 import Foundation
 
-/// Host ↔ guest clipboard bridge (vsock only, foreground account only) and the oauth_url → 浏览器 →
-/// 终端 login hand-off, behind AppModel's facade. `oauthPending` and `clipboardPaused` stay published on AppModel.
+/// Host ↔ guest clipboard bridge (vsock only, foreground account only) and guest-browser navigation, behind
+/// AppModel's facade. The guest opens pages;
+/// the host only decides what to show, and the CLI or app that started a login confirms it.
 @MainActor
 final class ClipboardOAuthCoordinator {
     private unowned let model: AppModel
@@ -16,14 +17,14 @@ final class ClipboardOAuthCoordinator {
         init(vm: UUID?) { self.vm = vm }
     }
     private var clipboardSessions: [AccountID: ClipboardSession] = [:]
-    private var oauthTimer: Timer?
+    /// Only the latest terminal link click may navigate.
+    private var terminalLinkClick: UInt64 = 0
     var hostPasteboard: () -> NSPasteboard = { .general }
 
     init(model: AppModel) { self.model = model }
 
     deinit {
         clipboardTimer?.invalidate()
-        oauthTimer?.invalidate()
     }
 
     /// Foreground pushes every 0.5 s while the guest display is on screen (started with the runtime services).
@@ -34,11 +35,6 @@ final class ClipboardOAuthCoordinator {
     /// An account left the model: its deliveries are dropped with it.
     func forgetSession(_ id: AccountID) {
         clipboardSessions[id] = nil
-    }
-
-    func cancelOAuthTimer() {
-        oauthTimer?.invalidate()
-        oauthTimer = nil
     }
 
     // MARK: clipboard bridge
@@ -71,7 +67,7 @@ final class ClipboardOAuthCoordinator {
     }
 
     /// Host → guest when the pasteboard changed since the last push. Completion always runs.
-    /// Suspended after a programmatic focus (oauth_url, terminal link) until `noteUserGesture`.
+    /// Suspended after a programmatic focus (terminal link, desktop follow) until `noteUserGesture`.
     func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
         guard rt.lifecycleRefusal == nil else { completion?(); return }
         sendHostClipboard(to: rt, context: context(for: rt), pasteboard: hostPasteboard(), completion: completion)
@@ -156,57 +152,76 @@ final class ClipboardOAuthCoordinator {
             pb.clearContents()
             pb.setString(text, forType: .string)
             clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: pb.changeCount) // don't echo it back
-        case .oauthURL:
-            // cch-guestd already opened the URL in guest Chromium; bring that browser forward — as a
-            // programmatic focus, so the host clipboard is not pushed until the user acts in it.
-            programmaticFocus(rt)
-            model.hostHooks.showMainWindow()
-            model.selectedID = rt.id
-            model.oauthPending = rt.id
-            model.setTab(.browser, byUser: false)
-            watchOAuth(rt)
+        case .browserOpened:
+            // The guest already opened the page in its own browser. Without a user click the host only notes it
+            // for that environment: no window, account, tab or clipboard change, and no login inference.
+            guard model.runtime(rt.id) === rt, rt.lifecycleRefusal == nil else { return }
+            rt.browserOpened = true
         case .guiReady, .imeState, .pluginForward, .pluginState, .unknown:
             break
         }
     }
 
-    // MARK: OAuth
+    // MARK: guest browser navigation
 
-    /// Returns to the terminal once `claude_status` reports a login.
-    private func watchOAuth(_ rt: AccountRuntime) {
-        oauthTimer?.invalidate()
-        let started = Date()
-        oauthTimer = mainTimer(withTimeInterval: 3, repeats: true) { [weak self, weak rt] t in
-            guard let self, let rt, self.model.oauthPending == rt.id, self.model.runtime(rt.id) === rt else {
-                t.invalidate()
-                if let self, self.oauthTimer === t { self.oauthTimer = nil }
-                return
-            }
-            guard Date().timeIntervalSince(started) < 600 else {
-                t.invalidate()
-                self.oauthTimer = nil
-                self.model.oauthPending = nil
-                self.model.showToast("\(rt.config.displayName) 的登录等待已超时，可在终端重新运行 claude 登录")
-                return
-            }
-            rt.guest.send(.claudeStatus) { [weak self, weak rt] r in
-                guard let self, let rt, self.oauthTimer === t,
-                      self.model.runtime(rt.id) === rt,
-                      case .success(let body) = r, ClaudeStatus(body: body).loggedIn else { return }
-                self.finishOAuth(rt)
-            }
-        }
+    /// Browser notice 「查看浏览器」: a user choice, so it counts as a gesture like any tab click.
+    func viewOpenedBrowser(_ rt: AccountRuntime) {
+        guard canUseNotice(rt) else { return }
+        model.setTab(.browser)
     }
 
-    func finishOAuth(_ rt: AccountRuntime) {
-        guard model.oauthPending == rt.id else { return }
-        oauthTimer?.invalidate()
-        oauthTimer = nil
-        model.oauthPending = nil
-        guard model.runtime(rt.id) === rt else { return }
-        if model.selectedID == rt.id { model.setTab(.terminal, byUser: false) }
-        rt.refreshClaudeStatus()
-        model.showToast("\(rt.config.displayName) 已登录")
+    /// Browser notice 「返回终端」 (manual return: the host never decides a login has finished).
+    func returnToTerminal(from rt: AccountRuntime) {
+        guard canUseNotice(rt) else { return }
+        rt.browserOpened = false
+        model.setTab(.terminal)
+    }
+
+    private func canUseNotice(_ rt: AccountRuntime) -> Bool {
+        model.selected === rt && rt.browserOpened && rt.vmState == .running
+            && rt.lifecycleRefusal == nil && model.canPresentGlobalSheet && !model.isQuitting
+    }
+
+    func dismissBrowserOpened(_ rt: AccountRuntime) {
+        guard model.selected === rt else { return }
+        rt.browserOpened = false
+    }
+
+    /// A link the user clicked in `rt`'s built-in terminal: one open request in the same guest. The browser is
+    /// shown only for the latest click, once guestd accepts it on the same VM, control connection and PTY, and
+    /// nothing has moved since (tab, account, sheet or dialog opened and closed, app or main window focus).
+    /// A failure or timeout cannot prove the page did not open: it is reported as unconfirmed, never retried,
+    /// and the link is not kept.
+    func openTerminalLink(_ url: String, from rt: AccountRuntime, timeout: TimeInterval = 10) {
+        guard URLPolicy.isWebURL(url), model.selected === rt, rt.lifecycleRefusal == nil,
+              rt.vmState == .running, model.visibleTab == .terminal, model.canPresentGlobalSheet,
+              !model.isQuitting, model.hostHooks.isAppActive(), model.hostHooks.resolvedIsMainWindowKey(),
+              let pty = rt.terminal.link else { return }
+        guard rt.guest.isConnected else {
+            model.showToast("环境尚未连接，请稍后重试")
+            return
+        }
+        terminalLinkClick &+= 1
+        let click = terminalLinkClick
+        let navigation = model.navigationGeneration
+        let vm = rt.readyVM
+        let channel = rt.guest.connectionGeneration
+        rt.guest.send(.openURL(url), timeout: timeout) { [weak self, weak rt, weak pty] result in
+            guard let self, let rt, let pty else { return }
+            let model = self.model
+            let current = click == self.terminalLinkClick && model.runtime(rt.id) === rt && rt.readyVM == vm
+                && rt.guest.isConnected && rt.guest.connectionGeneration == channel && rt.terminal.link === pty
+                && model.navigationGeneration == navigation && model.selected === rt && model.visibleTab == .terminal
+                && model.canPresentGlobalSheet && !model.isQuitting && rt.lifecycleRefusal == nil && rt.vmState == .running
+            guard current else { return }
+            switch result {
+            case .success:
+                guard model.hostHooks.isAppActive(), model.hostHooks.resolvedIsMainWindowKey() else { return }
+                self.showGuestBrowser(for: rt)
+            case .failure:
+                model.showToast("未能确认链接已在环境浏览器中打开，可切到「浏览器」查看")
+            }
+        }
     }
 
     /// 「在终端中登录」 starts the built-in Claude Code as a new terminal session through the PTY OPEN
@@ -242,34 +257,12 @@ final class ClipboardOAuthCoordinator {
         }
     }
 
-    /// Login banner 「取消」 (Issue #12): stop waiting, go back to that account's terminal if it is the one
-    /// on screen (never booting it), and say how to start over.
-    func cancelOAuth() {
-        let id = model.oauthPending
-        model.oauthPending = nil
-        oauthTimer?.invalidate()
-        oauthTimer = nil
-        guard let id else { return }
-        if model.selectedID == id, model.tab != .terminal {
-            if model.selected?.vmState == .running { model.setTab(.terminal, byUser: false) } else { model.tab = .terminal; model.imeVisible = false }
-        }
-        // A built-in Claude is the session's own process (#549): Ctrl+C ends the session, no shell remains.
-        let terminal = model.selectedID == id ? model.selected?.terminal : nil
-        if let terminal, terminal.isLive, terminal.launch == .claude {
-            model.showToast("已取消登录。若仍在等授权码，按 Ctrl+C 结束后点「登录」重试", duration: 6)
-        } else if let terminal, terminal.isLive {
-            model.showToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", duration: 6)
-        } else {
-            model.showToast("已取消登录，可点「登录」重试")
-        }
-    }
-
-    /// Links clicked in the built-in terminal open in the guest browser.
-    /// The link comes from guest output, so this is a programmatic focus for clipboard purposes.
+    /// Shows the guest browser after an accepted terminal link. The link comes from guest output, so this is
+    /// a programmatic focus for clipboard purposes.
     func showGuestBrowser(for rt: AccountRuntime) {
-        guard rt.lifecycleRefusal == nil else { return }
+        guard model.selected === rt, rt.lifecycleRefusal == nil else { return }
         programmaticFocus(rt)
-        model.selectedID = rt.id
+        model.desktopCoordinator.recordTabChoice(.browser, in: rt)
         model.setTab(.browser, byUser: false)
     }
 }

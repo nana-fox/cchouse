@@ -763,7 +763,7 @@ final class ClipboardBridgeTests: XCTestCase {
         XCTAssertEqual(push(&b, id, change: 2, text: String(repeating: "x", count: GuestProtocol.clipboardMax + 1)), .tooLarge)
     }
 
-    /// oauth_url (or a terminal link) switching to the browser must not send the host clipboard —
+    /// A terminal link switching to the browser must not send the host clipboard —
     /// not from the 0.5 s tick, not from the view becoming first responder — until a user gesture.
     func testProgrammaticFocusNeverSendsClipboardSet() {
         var b = ClipboardBridge()
@@ -797,13 +797,19 @@ final class ClipboardBridgeTests: XCTestCase {
         XCTAssertEqual(push(&b, id, change: 9), .none)
     }
 
-    /// Source lint for AppModel's clipboard wiring (ClipboardOAuthCoordinator): oauth_url and terminal links mark a
+    /// Source lint for AppModel's clipboard wiring (ClipboardOAuthCoordinator): terminal links mark a
     /// programmatic focus and switch tabs with byUser: false; only GuestDisplayView input and user tab choices call userGesture.
     func testSourceLintAppModelClipboardWiring() throws {
         let kit = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
         let model = try String(contentsOf: kit.appendingPathComponent("ClipboardOAuthCoordinator.swift"), encoding: .utf8)
-        let oauth = try XCTUnwrap(model.range(of: "case .oauthURL:"))
-        let branch = String(model[oauth.upperBound...].prefix(600))
+        let notice = try XCTUnwrap(model.range(of: "case .browserOpened:"))
+        let next = try XCTUnwrap(model.range(of: "case .guiReady", range: notice.upperBound..<model.endIndex))
+        let action = model[notice.upperBound..<next.lowerBound]
+        XCTAssertFalse(action.contains("setTab"))
+        XCTAssertFalse(action.contains("pushHostClipboard"))
+        XCTAssertFalse(action.contains("refreshClaudeStatus"))
+        let link = try XCTUnwrap(model.range(of: "func showGuestBrowser(for rt: AccountRuntime)"))
+        let branch = String(model[link.upperBound...].prefix(600))
         XCTAssertTrue(branch.contains("programmaticFocus(rt)"))
         let wrapper = try XCTUnwrap(model.range(of: "func programmaticFocus(_ rt: AccountRuntime) {"))
         XCTAssertTrue(model[wrapper.upperBound...].prefix(200).contains("clipboard.programmaticFocus(rt.id)"))
