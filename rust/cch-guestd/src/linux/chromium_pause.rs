@@ -37,8 +37,12 @@ const ORPHAN_GRACE: Duration = Duration::from_millis(500);
 const POLL_STEP: Duration = Duration::from_millis(100);
 const QUIET_CHECKS: usize = 4;
 const QUIET_STEP: Duration = Duration::from_millis(400);
+/// Chromium's CommandStorageManager batches session commands every 2500ms; give a live browser
+/// main one batch to persist recently opened or closed tabs before backup SIGTERM.
+const SESSION_FLUSH_WINDOW: Duration = Duration::from_millis(2600);
 
 const PAUSE_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
+    session_flush: SESSION_FLUSH_WINDOW,
     term_wait: TERM_WAIT,
     straggler_term_wait: STRAGGLER_TERM_WAIT,
     kill_wait: KILL_WAIT,
@@ -47,6 +51,8 @@ const PAUSE_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
 };
 
 const SHUTDOWN_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
+    // Chromium also receives logind's shutdown event directly. A wait here is already too late.
+    session_flush: Duration::ZERO,
     term_wait: SHUTDOWN_TERM_WAIT,
     straggler_term_wait: SHUTDOWN_STRAGGLER_TERM_WAIT,
     kill_wait: SHUTDOWN_KILL_WAIT,
@@ -311,7 +317,15 @@ impl ChromiumHost for GuestChromium {
             stop_matching_wrappers(uid);
             let stray = find_chromium_processes(uid);
             if !stray.is_empty() {
-                terminate_chromium_processes(uid, PAUSE_TERMINATE_BUDGET).await?;
+                // A respawn during an active lease cannot have accepted browser input.
+                terminate_chromium_processes(
+                    uid,
+                    TerminateBudget {
+                        session_flush: Duration::ZERO,
+                        ..PAUSE_TERMINATE_BUDGET
+                    },
+                )
+                .await?;
                 sleep(QUIET_STEP).await;
                 if !find_chromium_processes(uid).is_empty() {
                     return Err(io::Error::other("chromium respawned during quiesce"));
@@ -397,6 +411,8 @@ struct ChromiumPid {
 
 #[derive(Clone, Copy, Debug)]
 struct TerminateBudget {
+    /// Wait this long for a live browser main to persist session state before SIGTERM.
+    session_flush: Duration,
     term_wait: Duration,
     straggler_term_wait: Duration,
     kill_wait: Duration,
@@ -432,9 +448,22 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
     ops: &O,
     budget: TerminateBudget,
 ) -> io::Result<()> {
-    let initial = ops.list();
+    let mut initial = ops.list();
     if initial.is_empty() {
         return Ok(());
+    }
+    let started = Instant::now();
+    while !budget.session_flush.is_zero() && initial.iter().any(|proc| proc.is_main) {
+        let remaining = budget.session_flush.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        sleep(budget.poll_step.min(remaining)).await;
+        // Never signal PIDs observed before the wait.
+        initial = ops.list();
+        if initial.is_empty() {
+            return Ok(());
+        }
     }
 
     let mut termed_pids = BTreeSet::new();
@@ -899,6 +928,7 @@ mod tests {
     }
 
     const FAST_BUDGET: TerminateBudget = TerminateBudget {
+        session_flush: Duration::ZERO,
         term_wait: Duration::from_millis(120),
         straggler_term_wait: Duration::from_millis(60),
         kill_wait: Duration::from_millis(100),
@@ -1034,5 +1064,60 @@ mod tests {
             worst_case <= Duration::from_secs(6),
             "shutdown budget {worst_case:?} must leave headroom inside logind's 8s delay"
         );
+        assert_eq!(SHUTDOWN_TERMINATE_BUDGET.session_flush, Duration::ZERO);
+        assert_eq!(PAUSE_TERMINATE_BUDGET.session_flush, SESSION_FLUSH_WINDOW);
+    }
+
+    const FLUSH_BUDGET: TerminateBudget = TerminateBudget {
+        session_flush: Duration::from_millis(200),
+        term_wait: Duration::from_millis(250),
+        ..FAST_BUDGET
+    };
+
+    #[tokio::test]
+    async fn live_main_gets_flush_window_then_only_reenumerated_pids_are_termed() {
+        let table = FakeProcessTable::new(
+            vec![ChromiumPid {
+                pid: 500,
+                is_main: true,
+            }],
+            |procs, pid, sig| {
+                if sig == libc::SIGTERM {
+                    procs.retain(|p| p.pid != pid);
+                }
+            },
+        );
+        let started = Instant::now();
+        let restart_main = async {
+            *table.procs.lock().unwrap() = vec![ChromiumPid {
+                pid: 510,
+                is_main: true,
+            }];
+        };
+        let (result, ()) = tokio::join!(biased; terminate_chromium_processes_with(&table, FLUSH_BUDGET), restart_main);
+        result.unwrap();
+        assert!(started.elapsed() >= FLUSH_BUDGET.session_flush);
+        assert_eq!(table.signals(), vec![(510, libc::SIGTERM)]);
+    }
+
+    #[tokio::test]
+    async fn no_main_process_skips_flush_window() {
+        let table = FakeProcessTable::new(
+            vec![ChromiumPid {
+                pid: 600,
+                is_main: false,
+            }],
+            |procs, pid, sig| {
+                if sig == libc::SIGTERM {
+                    procs.retain(|p| p.pid != pid);
+                }
+            },
+        );
+        tokio::select! {
+            biased;
+            result = terminate_chromium_processes_with(&table, FLUSH_BUDGET) => result.unwrap(),
+            () = std::future::ready(()) => panic!("unexpected flush wait without browser main"),
+        }
+        assert_eq!(table.signals(), vec![(600, libc::SIGTERM)]);
     }
 }

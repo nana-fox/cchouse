@@ -4,6 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,10 @@ exit 0
 
     (stubs / "sleep").write_text("#!/bin/sh\nexit 0\n")
     (stubs / "sleep").chmod(0o755)
+    # Never read the developer's own Chromium profile.
+    chromium_home = tmp / "chromium-home"
+    chromium_home.mkdir()
+    base_env["HOME"] = str(chromium_home)
 
     # Mismatched token exits 0 immediately without launching chromium.
     token_file.write_text("live-token\n")
@@ -189,6 +194,95 @@ exit 0
         chrome_env_log.read_text().strip()
         == "CHROME_DESKTOP=chromium.desktop CHROME_WRAPPER=/usr/bin/chromium GOOGLE_API_KEY="
     )
+
+    # 3b. Session restore (#543): only after Chromium ended on a signal (exit_type SessionEnded) with a saved
+    # session; never after closing the last tab (Normal) or a crash; an explicit startup choice is left to Chromium.
+    profile_dir = chromium_home / ".config/chromium"
+    prefs = profile_dir / "Default/Preferences"
+    sessions = profile_dir / "Default/Sessions"
+    plan = tmp / "exit-plan"
+    sequence_stub = tmp / "chromium-sequence-stub"
+    # Each launch logs its argv, then records the next planned exit type in Preferences (empty plan: rotate token).
+    sequence_stub.write_text(f"""#!/bin/sh
+printf '%s\\n' "$*" >> "{chrome_log}"
+next=$(head -n 1 "{plan}")
+tail -n +2 "{plan}" > "{plan}.rest" && mv "{plan}.rest" "{plan}"
+if [ "$next" = startup-crash ]; then exit 139; fi
+if [ -n "$next" ]; then
+  printf '{{"profile":{{"exit_type":"%s","exited_cleanly":true}}}}' "$next" > "{prefs}"
+else
+  printf 'rotated-token\\n' > "{token_file}"
+fi
+""")
+    sequence_stub.chmod(0o755)
+    sequence_copy = tmp / "cch-chromium-sequence"
+    sequence_copy.write_text(
+        chromium_src
+        .replace("/usr/lib/chromium/chromium", str(sequence_stub))
+        .replace("/etc/chromium.d/apikeys", str(tmp / "missing-apikeys"))
+    )
+    sequence_copy.chmod(0o755)
+
+    def launches(preferences, session_files, exits=()):
+        if profile_dir.exists():
+            shutil.rmtree(profile_dir)
+        if preferences is not None:
+            prefs.parent.mkdir(parents=True)
+            prefs.write_text(preferences)
+        for name in session_files:
+            sessions.mkdir(parents=True, exist_ok=True)
+            (sessions / name).write_bytes(b"SNSS")
+        plan.write_text("".join(f"{value}\n" for value in exits))
+        if chrome_log.exists():
+            chrome_log.unlink()
+        token_file.write_text("restore-token\n")
+        res = subprocess.run(
+            ["sh", str(sequence_copy)],
+            env=dict(base_env, CCH_X_SESSION_TOKEN="restore-token", CCH_IME_DIR=str(ime_dir)),
+            timeout=10,
+        )
+        assert res.returncode == 0
+        # Arguments after the fixed flag set: the restore/blank choice of each launch.
+        tail_args = []
+        for line in chrome_log.read_text().splitlines():
+            tokens = line.split()
+            tail_args.append(" ".join(tokens[tokens.index("--disable-features=Translate,MediaRouter") + 1:]))
+        return tail_args
+
+    ended = '{"profile":{"exit_type":"SessionEnded","exited_cleanly":true}}'
+    # New environment: no profile yet keeps the about:blank start.
+    assert launches(None, []) == ["about:blank"]
+    # Upgraded environment with a saved session after poweroff/restart/app quit: native restore, no extra blank tab.
+    assert launches(ended, ["Session_13370000000000000", "Tabs_13370000000000000"]) == ["--restore-last-session"]
+    # Spaced JSON is accepted too.
+    assert launches('{"profile": {"exit_type": "SessionEnded"}}', ["Session_1"]) == ["--restore-last-session"]
+    # Closing the last tab (Normal) or a crash / forced stop (Crashed) never reopens the old tabs.
+    assert launches('{"profile":{"exit_type":"Normal"}}', ["Session_1"]) == ["about:blank"]
+    assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"]) == ["about:blank"]
+    # Signal exit without any saved session file (e.g. only Tabs_ or nothing) stays blank.
+    assert launches(ended, []) == ["about:blank"]
+    assert launches(ended, ["Tabs_1"]) == ["about:blank"]
+    # Explicit startup choice in Chromium settings: no forced flag and no blank tab, Chromium follows the user.
+    assert launches('{"profile":{"exit_type":"SessionEnded"},"session":{"restore_on_startup":4}}', ["Session_1"]) == [""]
+    # A tracked-pref MAC string is not a user choice.
+    assert launches('{"profile":{"exit_type":"SessionEnded"},"protection":{"macs":{"session":{"restore_on_startup":"AB"}}}}',
+                    ["Session_1"]) == ["--restore-last-session"]
+    # Restart loop: boot restore -> user closes last tab (Normal) -> blank -> backup pause SIGTERM (SessionEnded)
+    # -> restore -> crash -> blank. No restore after Normal/Crashed, so no reopened tabs and no crash loop.
+    assert launches(ended, ["Session_1"], exits=("Normal", "SessionEnded", "Crashed")) == [
+        "--restore-last-session",
+        "about:blank",
+        "--restore-last-session",
+        "about:blank",
+    ]
+    # A crash before Preferences was updated must not create a restore loop.
+    assert launches(ended, ["Session_1"], exits=("startup-crash",)) == ["--restore-last-session", "about:blank"]
+    # Wrapper never writes into the profile.
+    assert sorted(p.name for p in sessions.iterdir()) == ["Session_1"]
+    # Live profile owner (e.g. guestd cold-started an external link) is waited out, not handed our arguments.
+    assert 'readlink "$profile/SingletonLock"' in chromium_src
+    assert 'readlink "/proc/$pid/exe"' in chromium_src
+    assert '"/usr/lib/chromium/chromium (deleted)") sleep 1; continue ;;' in chromium_src
 
     # 4. openbox-rc.xml: Chromium browser windows fullscreen/undecorated, pop-ups decorated/floating/centered.
     import xml.etree.ElementTree as ET

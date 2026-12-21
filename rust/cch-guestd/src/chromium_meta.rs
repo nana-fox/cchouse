@@ -50,7 +50,8 @@ pub const MANAGED_POLICY_CONTENT: &[u8] = concat!(
 .as_bytes();
 
 /// Core `cch-chromium` flags used if `open_url` must cold-spawn Chromium when no live singleton
-/// socket is available. Kept strictly identical to `/usr/local/bin/cch-chromium` by unit test.
+/// socket is available. Kept strictly identical to `/usr/local/bin/cch-chromium` by unit test; the
+/// wrapper alone decides between `about:blank` and session restore.
 pub const CHROMIUM_FALLBACK_ARGS: &[&str] = &[
     "--no-first-run",
     "--no-default-browser-check",
@@ -293,16 +294,21 @@ mod tests {
         );
         let launch_line = logical_lines
             .iter()
-            .find(|line| line.starts_with(CHROMIUM_BINARY))
+            .find(|line| line.split_whitespace().next() == Some(CHROMIUM_BINARY))
             .expect("cch-chromium must invoke CHROMIUM_BINARY directly");
         let tokens: Vec<&str> = launch_line.split_whitespace().collect();
         assert_eq!(tokens[0], CHROMIUM_BINARY);
-        assert_eq!(tokens.last().copied(), Some("about:blank"));
+        // The wrapper appends `about:blank` or `--restore-last-session` (#543); cold spawns append the URL.
+        assert_eq!(tokens.last().copied(), Some("\"$@\""));
         let script_flags = &tokens[1..tokens.len() - 1];
         assert_eq!(
             script_flags, CHROMIUM_FALLBACK_ARGS,
             "CHROMIUM_FALLBACK_ARGS drifted from guest-image/files/cch-chromium"
         );
+        assert!(script.contains("set -- about:blank"));
+        assert!(script.contains("set -- --restore-last-session"));
+        assert!(script.contains("\"exit_type\": *\"SessionEnded\""));
+        assert!(!CHROMIUM_FALLBACK_ARGS.contains(&"--restore-last-session"));
 
         // Required invariants & forbidden flags (shm, background networking, component update, lang, WebGL/SwiftShader).
         assert!(CHROMIUM_FALLBACK_ARGS.contains(&"--password-store=basic"));

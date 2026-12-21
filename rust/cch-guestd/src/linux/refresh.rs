@@ -129,6 +129,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
             "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
             "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
             "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650",
+            "1da4851c653b26b0889ce5046f462668042725adc4cec37d812a59dfb2e233dd",
         ],
         post_refresh: PostRefresh::None,
     },
