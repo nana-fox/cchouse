@@ -838,6 +838,62 @@ final class GuestDisplayHostTests: XCTestCase {
         }
     }
 
+    func testExplicitDesktopLaunchSupersedesEarlierTabChoiceWithoutGuestInput() async throws {
+        let f = try DesktopFixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), rt = f.runtime
+        let catalog = model.store.desktopCatalog
+        catalog.openRefreshTimeout = .milliseconds(50)
+        catalog.artifacts = DesktopArtifactStore(paths: rt.paths, https: PluginHTTPS(testProtocol: OfflineURLProtocol.self))
+        catalog.reload()
+        let instance = DesktopGuest.newID()
+        rt.wireGuestReady(for: try XCTUnwrap(rt.readyVM))
+        f.ping(capabilities: desktopCapabilities + [DesktopGuest.oauthCapability], build: nil)
+        let hello = try await f.guest.request("desktop_hello")
+        try await f.guest.reply(hello, ["events": ["desktop_focus", "desktop_oauth"]])
+        let status = try await f.guest.request("desktop_status")
+        try await f.guest.reply(status, f.guest.snapshot(installed: true, window: instance))
+        _ = try await f.guest.request("desktop_policy")
+        try await eventually { rt.desktopApps.hasControl && rt.desktopAppProjection.installed?.hasWindow == true }
+        model.hostHooks.isAppActive = { true }
+        model.hostHooks.isMainWindowKey = { true }
+        model.setTab(.application, focusGuest: false)
+        model.requestDesktopOpen(rt)
+        let refresh = try await f.guest.request("desktop_status")
+        try await f.guest.reply(refresh, f.guest.snapshot(installed: true, window: instance))
+        let activate = try await f.guest.request("desktop_activate")
+        try await f.guest.reply(activate, focusReplyPayload(focusID: try XCTUnwrap(activate["focus_id"]?.string),
+                                                         target: "app", instance: instance))
+        try await eventually { model.desktopActions[ObjectIdentifier(rt)] == nil }
+
+        func receive(_ event: String, _ payload: [String: Any]) throws {
+            var body = payload
+            body["event"] = event
+            body["guestd_boot_id"] = try XCTUnwrap(hello["guestd_boot_id"]?.string)
+            body["client_session_id"] = try XCTUnwrap(hello["client_session_id"]?.string)
+            body["session_generation"] = 1
+            rt.guest.handle(try JSONSerialization.data(withJSONObject: body))
+        }
+        try receive("desktop_oauth", ["app_id": DesktopGuest.appID, "instance_id": DesktopGuest.newID(), "stage": "browser_opened"])
+        XCTAssertEqual(model.tab, .application, "A different instance has no navigation authority")
+        try receive("desktop_oauth", ["app_id": DesktopGuest.appID, "instance_id": instance, "stage": "browser_opened"])
+        XCTAssertEqual(model.tab, .browser)
+        try receive("desktop_oauth", ["app_id": DesktopGuest.appID, "instance_id": instance, "stage": "app_activated"])
+        XCTAssertEqual(model.tab, .application)
+        try receive("desktop_focus", ["focus": ["target": "browser"]])
+        XCTAssertEqual(rt.desktopAppProjection.focus, .browser)
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertTrue(model.clipboardPaused.contains(rt.id))
+
+        model.setTab(.application, focusGuest: false)
+        model.noteUserGesture(rt)
+        model.hostHooks.isMainWindowKey = { false }
+        try receive("desktop_focus", ["focus": ["target": "browser"]])
+        XCTAssertEqual(model.tab, .application)
+        XCTAssertFalse(GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: .application))
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.open, .current, "The user can explicitly reopen the app")
+    }
+
     private func runOpenDesktopAutoSwitchCase(isAppActive: Bool, isMainWindowKey: Bool,
                                               expectPaused: Bool, message: String,
                                               file: StaticString = #filePath, line: UInt = #line) async throws {

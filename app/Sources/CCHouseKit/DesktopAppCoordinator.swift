@@ -18,8 +18,9 @@ final class DesktopAppCoordinator {
     private var desktopLaunchNavigation: UUID?
     private var unsolicitedFocusGenerations: [ObjectIdentifier: UInt64] = [:]
     private var userGestureGeneration: UInt64 = 0
-    /// An unsolicited focus event carries no host navigation ID. Until the next guest input,
-    /// it can update the guest projection but cannot reverse an explicit workspace choice.
+    /// An unsolicited focus event carries no host navigation ID. Until the next guest input or
+    /// explicit Desktop launch, it cannot reverse an explicit tab or terminal link choice.
+    /// Navigation intent alone never authorizes host clipboard delivery.
     private weak var userSelectedWorkspace: AccountRuntime?
 
     private(set) var browserFocusSwitchFailures: Set<AccountID> = [] {
@@ -438,6 +439,7 @@ final class DesktopAppCoordinator {
         case .none: return
         }
         guard target != model.tab else { return }
+        if target == .browser { clearLaunchNavigation() }
         model.clipboardOAuthCoordinator.programmaticFocus(rt)
         model.setTab(target, byUser: false, focusGuest: false)
     }
@@ -895,6 +897,12 @@ final class DesktopAppCoordinator {
         let wasInstalled = desktopPresentation(for: rt).installed != nil
         let willInstall = selection != nil || expectSystemUpgrade
         let navigation = UUID()
+        if model.selected === rt {
+            // An explicit Open supersedes a previous tab click, including an unfinished focus request.
+            // Clear it here, never when the asynchronous open finishes over a newer user selection.
+            cancelFocusRequest()
+            userSelectedWorkspace = nil
+        }
         desktopLaunchNavigation = navigation
         let initialWork: DesktopAppRowSpec.Work = willInstall ? (wasInstalled ? .upgrading : .installing) : .opening
         let initialProgress: String? = if expectSystemUpgrade { "正在更新系统组件…" }
