@@ -226,7 +226,14 @@ final class ClipboardOAuthCoordinator {
         model.tab = .terminal
         model.imeVisible = false
         noteUserGesture(rt)
-        model.showToast("回到命令提示符后输入 claude", duration: 6)
+        let hint: String
+        switch rt.terminal.launch {
+        case .shell:
+            hint = "回到命令提示符后输入 claude"
+        case .claude:
+            hint = rt.terminal.connecting ? "连接后请在当前 Claude 会话中继续登录" : "请在当前 Claude 会话中继续登录"
+        }
+        model.showToast(hint, duration: 6)
         // Resolved when the hop runs: the view of the current connection, through the same sheet,
         // dialog, lifecycle and selected-tab checks as every other terminal focus.
         DispatchQueue.main.async { [weak model = self.model, weak rt] in

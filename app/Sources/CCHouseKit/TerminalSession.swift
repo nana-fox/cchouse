@@ -34,7 +34,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// The fixed guest path of the built-in Claude Code launcher.
     nonisolated static let claudeCommand = ["/usr/local/bin/claude"]
 
-    /// The kind of the current (or last) connection.
+    /// The kind of the current (including dialing) or last connection.
     @Published private(set) var launch: Launch = .shell
     @Published private(set) var ended: Ended?
     /// A built-in Claude launch requested for the next new connection. Consumed once, when dialing starts.
@@ -126,7 +126,13 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         let fresh = makeView(frame: old.frame, font: old.font)
         old.removeFromSuperview()
         currentView = fresh
-        if let container { mount(in: container) }
+        if let container {
+            mount(in: container)
+            // Resizing an ended view cannot update the cached size. A fresh view that fits its
+            // container already may never send a resize, so use its grid for OPEN.
+            let grid = fresh.terminalDimensions
+            size = (grid.cols, grid.rows)
+        }
     }
 
     /// Recolors the view (16 ANSI colors included) in place; a no-op when nothing changed, so SwiftUI
@@ -166,9 +172,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         #endif
         guard !isLive, !connecting, let runtime, runtime.lifecycleRefusal == nil, let vm = runtime.vm, runtime.vmState == .running else { return }
         let cwd = availableCwd(cwd, in: runtime)
-        let launch = pendingLaunch ?? .shell
-        pendingLaunch = nil // a launch request is consumed by exactly one dial
-        connecting = true
+        let launch = beginConnecting()
         self.cwd = cwd
         attempt += 1
         let mine = attempt
@@ -275,8 +279,16 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         }
     }
 
+    /// A repeat login during the dial needs to know which process this connection will start.
+    private func beginConnecting() -> Launch {
+        launch = pendingLaunch ?? .shell
+        pendingLaunch = nil
+        connecting = true
+        return launch
+    }
+
     /// Tests simulate a vsock connection that has yet to complete.
-    func markConnectingForTests() { connecting = true }
+    func markConnectingForTests() { _ = beginConnecting() }
 
     /// A dial that never connected ends like any other connection: no automatic retry as a shell.
     private func connectFailed(_ message: String) {

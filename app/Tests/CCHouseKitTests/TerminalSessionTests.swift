@@ -321,6 +321,37 @@ final class TerminalSessionTests: XCTestCase {
                        "only the fresh view's input reaches the PTY")
     }
 
+    func testNewShellOpensAtMountedGridAfterResizingEndedView() throws {
+        start()
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 580))
+        session.mount(in: host)
+        host.layoutSubtreeIfNeeded()
+        adopt()
+        _ = waitFrames(1)
+        let ended = session.view
+        let original = ended.terminalDimensions
+        serve(PTYFrame(.exit, Data(#"{"code":0}"#.utf8)))
+        XCTAssertTrue(spin { !session.isLive })
+
+        host.setFrameSize(NSSize(width: 676, height: 422))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(ended.terminalDelegate)
+        session.openNewShell()
+        let next = FakePTY()
+        next.attach(session)
+        host.layoutSubtreeIfNeeded()
+        flushWrites(session)
+        next.drain()
+
+        let grid = session.view.terminalDimensions
+        XCTAssertLessThan(grid.cols, original.cols)
+        XCTAssertLessThan(grid.rows, original.rows)
+        XCTAssertEqual(next.frames.first?.kind, .open)
+        let open = try XCTUnwrap(openFields(next.frames.first))
+        XCTAssertEqual(open["cols"] as? Int, grid.cols)
+        XCTAssertEqual(open["rows"] as? Int, grid.rows)
+    }
+
     /// Tab switches with a live connection keep the same view and screen (no rebuild).
     func testLiveConnectionKeepsItsViewAcrossRemounts() {
         start()
@@ -870,7 +901,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(model.selectedID, rt.id)
         XCTAssertTrue(spin { window.firstResponder === rt.terminal.view })
         try assertLoginToast("回到命令提示符后输入 claude", model: model,
-                             matrixRow: "点击「登录」，主会话已连接（空闲 shell 或正在执行任务）")
+                             matrixRow: "点击「登录」，普通 Shell 已连接（空闲或正在执行任务）")
         try verifyLoginShot("terminal-login-active", host: host, terminal: rt.terminal)
 
         // Typing the retry by hand is what reaches the shell.
@@ -906,12 +937,49 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNil(rt.terminal.pendingLaunch)
         XCTAssertEqual(model.tab, .terminal)
         try assertLoginToast("回到命令提示符后输入 claude", model: model,
-                             matrixRow: "点击「登录」，主会话正在连接")
+                             matrixRow: "点击「登录」，普通 Shell 正在连接")
         let main = FakePTY()
         main.attach(rt.terminal)
         flushWrites(rt.terminal)
         main.drain()
         XCTAssertEqual(main.frames.map(\.kind), [.open])
+    }
+
+    func testLoginInTerminalReturnsToLiveBuiltInClaudeWithoutTyping() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        let main = FakePTY()
+        main.attach(rt.terminal, launch: .claude)
+
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertNil(rt.terminal.pendingLaunch)
+        try assertLoginToast("请在当前 Claude 会话中继续登录", model: model,
+                             matrixRow: "点击「登录」，内置 Claude 已连接")
+        try verifyLoginShot("terminal-login-claude", model: model, runtime: rt)
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.frames.map(\.kind).filter { $0 != .resize }, [.open])
+    }
+
+    func testLoginInTerminalWaitsForConnectingBuiltInClaudeWithoutQueuing() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        XCTAssertTrue(rt.terminal.startClaudeInNewSession())
+        rt.terminal.markConnectingForTests()
+
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertTrue(rt.terminal.connecting)
+        XCTAssertNil(rt.terminal.pendingLaunch)
+        try assertLoginToast("连接后请在当前 Claude 会话中继续登录", model: model,
+                             matrixRow: "点击「登录」，内置 Claude 正在连接")
+        let main = FakePTY()
+        main.attach(rt.terminal, launch: rt.terminal.launch)
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.frames.map(\.kind), [.open])
+        XCTAssertEqual(openFields(main.frames.first)?["cmd"] as? [String], TerminalSession.claudeCommand)
     }
 
     func testLoginInTerminalWithoutSessionQueuesFirstLoginBeforeBoot() throws {
