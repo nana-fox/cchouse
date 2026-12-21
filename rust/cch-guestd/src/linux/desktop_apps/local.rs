@@ -8,7 +8,7 @@ use std::{
         net::UnixStream as SyncStream,
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -24,8 +24,8 @@ use url::Url;
 
 use super::{
     DEEPLINK_DEDUP_WINDOW, DEEPLINK_MAX_INFLIGHT, DEEPLINK_RATE_LIMIT, DEEPLINK_TTL, Event,
-    FocusIntent, Launch, LaunchKind, PendingDeeplink, Runtime, SHUTDOWN_INFLIGHT_WAIT, process,
-    session, store, window,
+    FocusIntent, Launch, LaunchKind, PendingDeeplink, Runtime, SHUTDOWN_INFLIGHT_WAIT, STOP_LIMIT,
+    process, session, store, window,
 };
 use crate::protocol::read_line;
 
@@ -256,6 +256,8 @@ async fn serve_for_uid(
 
 impl Runtime {
     pub(super) fn shutdown(&self) -> Result<(), &'static str> {
+        // One outer deadline for the in-flight drain, the settle and the stop.
+        let limit = Instant::now() + STOP_LIMIT;
         let id = {
             let mut inner = self.inner.lock().map_err(|_| "stop_unverified")?;
             inner.shutdown = true;
@@ -267,20 +269,26 @@ impl Runtime {
                 std::thread::sleep(Duration::from_millis(25));
                 inner = self.inner.lock().map_err(|_| "stop_unverified")?;
             }
+            if inner.instance.is_none() {
+                drop(inner);
+                self.settle(Some(deadline));
+                inner = self.inner.lock().map_err(|_| "stop_unverified")?;
+            }
             match &inner.instance {
                 Some(instance) => instance.id.clone(),
                 None if self.proof(&inner, None) == super::Proof::Clear => return Ok(()),
                 None => return Err("stop_unverified"),
             }
         };
-        self.stop(&id)
+        self.stop_until(&id, limit)
     }
 
     pub(super) fn local(&self, pid: i32, request: Local) -> io::Result<Option<String>> {
         match request {
             Local::Launch => {
+                let key = self.request_key()?;
                 self.refresh_mime_cache_if_needed();
-                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                let mut inner = self.settled_lock(&key)?;
                 self.refresh(&mut inner);
                 let policy = inner.policy.generation;
                 self.launch_managed(inner, policy, None)
@@ -290,11 +298,15 @@ impl Runtime {
             Local::Callback { url } | Local::Open { url } => self.deliver_deeplink(url),
             Local::Browser { url } if url.starts_with("claude://") => self.deliver_deeplink(url),
             Local::Browser { url } => {
+                let key = self.request_key()?;
                 self.refresh_mime_cache_if_needed();
                 let (id, generation) = {
-                    let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                    let mut inner = self.keyed_lock(&key)?;
                     self.refresh(&mut inner);
-                    self.check_launch(&inner, inner.policy.generation)
+                    let installed = self
+                        .check_launch(&inner, inner.policy.generation)
+                        .map_err(|_| store::invalid())?;
+                    self.verify_instance(&mut inner, &installed.identities)
                         .map_err(|_| store::invalid())?;
                     let id = {
                         let instance = inner.instance.as_ref().ok_or_else(store::invalid)?;
@@ -313,20 +325,32 @@ impl Runtime {
                     (id, inner.generation)
                 };
                 self.open_browser(&url).map_err(|_| store::invalid())?;
+                // The browser is open: the request succeeded. One outlived by a
+                // new connection only skips moving the guest focus that
+                // connection now owns.
+                let current = self.keyed_lock(&key).is_ok_and(|inner| {
+                    inner.instance.as_ref().is_some_and(|inst| inst.id == id)
+                        && inner.generation == generation
+                });
+                if !current {
+                    return Ok(None);
+                }
                 // Best-effort raise/focus Chromium so Openbox focus does not stay stuck on the
                 // desktop app if the browser window is already mapped.
                 let activation = self.activate_window(&BTreeSet::new(), false);
-                if let Ok(mut inner) = self.inner.lock()
+                // Report focus only for the connection the request was made under.
+                if let Ok(inner) = self.keyed_lock(&key).as_mut()
                     && inner.instance.as_ref().is_some_and(|inst| inst.id == id)
                     && inner.generation == generation
                 {
-                    self.apply_browser_activation(&mut inner, &id, activation);
+                    self.apply_browser_activation(inner, &id, activation);
                 }
                 Ok(None)
             }
             Local::Managed => {
+                let key = self.request_key()?;
                 self.refresh_mime_cache_if_needed();
-                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                let mut inner = self.keyed_lock(&key)?;
                 self.refresh(&mut inner);
                 self.check_launch(&inner, inner.policy.generation)
                     .map_err(|_| store::invalid())?;
@@ -345,17 +369,18 @@ impl Runtime {
                     process::slice(self.user.uid()).join(instance.unit())
                 };
                 let instance = inner.instance.as_mut().ok_or_else(store::invalid)?;
-                if group == expected_main && instance.main.is_none() {
-                    instance.main = Some((pid, self.pid_start_time(pid)?));
-                }
-                self.register_process(instance, group, pid)?;
+                *instance = self.admit(instance, &expected_main, group, pid)?;
                 Ok(None)
             }
             Local::Receive => {
+                let key = self.request_key()?;
                 self.refresh_mime_cache_if_needed();
-                let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+                let mut inner = self.keyed_lock(&key)?;
                 self.refresh(&mut inner);
-                self.check_launch(&inner, inner.policy.generation)
+                let installed = self
+                    .check_launch(&inner, inner.policy.generation)
+                    .map_err(|_| store::invalid())?;
+                self.verify_instance(&mut inner, &installed.identities)
                     .map_err(|_| store::invalid())?;
                 let now = Instant::now();
                 let group = self.pid_cgroup(pid)?;
@@ -378,10 +403,7 @@ impl Runtime {
                 };
                 {
                     let instance = inner.instance.as_mut().ok_or_else(store::invalid)?;
-                    if group == expected_main && instance.main.is_none() {
-                        instance.main = Some((pid, self.pid_start_time(pid)?));
-                    }
-                    self.register_process(instance, group.clone(), pid)?;
+                    *instance = self.admit(instance, &expected_main, group.clone(), pid)?;
                 }
                 let url = match inner.launches.get_mut(&group) {
                     Some(Launch {
@@ -403,14 +425,58 @@ impl Runtime {
         }
     }
 
+    /// Stage a caller's admission: every fact is read, the record verified and
+    /// persisted before it replaces the live instance. A caller that exits
+    /// meanwhile fails only its own request.
+    fn admit(
+        &self,
+        instance: &super::Instance,
+        expected_main: &Path,
+        group: PathBuf,
+        pid: i32,
+    ) -> io::Result<super::Instance> {
+        let mut staged = instance.clone();
+        if group == expected_main && staged.main.is_none() {
+            staged.main = Some((pid, self.pid_start_time(pid)?));
+        }
+        self.register_process(&mut staged, group, pid)?;
+        Ok(staged)
+    }
+
+    /// What a local request acts for: session, connection, policy and
+    /// instance, taken before any wait of the request.
+    fn request_key(&self) -> io::Result<RequestKey> {
+        let inner = self.inner.lock().map_err(|_| store::invalid())?;
+        Ok(RequestKey::of(&inner))
+    }
+
+    /// Let racing exits settle without the lock, then lock again only if the
+    /// request still targets the same session, connection, policy and
+    /// instance it was made under: a wait never lets an old request act under
+    /// newer permissions (a new connection may reset the same generation).
+    fn settled_lock(&self, key: &RequestKey) -> io::Result<MutexGuard<'_, super::Inner>> {
+        self.settle(None);
+        self.keyed_lock(key)
+    }
+
+    /// Lock only if the request still targets what it was made under.
+    fn keyed_lock(&self, key: &RequestKey) -> io::Result<MutexGuard<'_, super::Inner>> {
+        let inner = self.inner.lock().map_err(|_| store::invalid())?;
+        if !key.holds(&RequestKey::of(&inner)) {
+            return Err(store::invalid());
+        }
+        Ok(inner)
+    }
+
     fn deliver_deeplink(&self, url: String) -> io::Result<Option<String>> {
         if let Err(reason) = validate_deeplink(&url) {
             log_deeplink_reject(reason);
             return Err(store::invalid());
         }
+        let key = self.request_key()?;
         self.refresh_mime_cache_if_needed();
         let reservation = {
-            let mut inner = self.inner.lock().map_err(|_| store::invalid())?;
+            let mut inner = self.settled_lock(&key)?;
             self.refresh(&mut inner);
             let installed = match self.check_launch(&inner, inner.policy.generation) {
                 Ok(record) => record,
@@ -446,6 +512,13 @@ impl Runtime {
                 return Err(store::invalid());
             }
 
+            if self
+                .verify_instance(&mut inner, &installed.identities)
+                .is_err()
+            {
+                log_deeplink_reject(DeeplinkReject::NotAllowed);
+                return Err(store::invalid());
+            }
             let cold_starting = inner.instance.as_ref().is_some_and(|instance| {
                 let main_group = process::slice(self.user.uid()).join(instance.unit());
                 inner.cold_starting(now, &main_group)
@@ -506,14 +579,54 @@ impl Runtime {
     }
 }
 
+struct RequestKey {
+    generation: u64,
+    session: Option<String>,
+    link: Option<String>,
+    policy: u64,
+    allow_launch: bool,
+    instance: Option<String>,
+}
+
+impl RequestKey {
+    fn of(inner: &super::Inner) -> Self {
+        Self {
+            generation: inner.generation,
+            session: inner.session.clone(),
+            link: inner.link.as_ref().map(|link| link.token.clone()),
+            policy: inner.policy.generation,
+            allow_launch: inner.policy.allow_launch,
+            instance: inner.instance.as_ref().map(|instance| instance.id.clone()),
+        }
+    }
+
+    /// Unchanged, except that an instance may have appeared meanwhile (a
+    /// concurrent launch); a replaced or removed one never matches.
+    fn holds(&self, now: &Self) -> bool {
+        let fixed = |key: &Self| {
+            (
+                key.generation,
+                key.session.clone(),
+                key.link.clone(),
+                key.policy,
+                key.allow_launch,
+            )
+        };
+        fixed(self) == fixed(now) && (self.instance.is_none() || self.instance == now.instance)
+    }
+}
+
 pub(super) fn register(instance: &mut super::Instance, group: PathBuf, pid: i32) -> io::Result<()> {
-    let stamp = instance.groups.get_mut(&group).ok_or_else(store::invalid)?;
+    // Read every fact first: a caller that exits during admission fails only
+    // its own request and leaves the instance unchanged.
+    let start = process::start_time(pid)?;
     let identity = process::group_identity(&group)?;
+    let stamp = instance.groups.get_mut(&group).ok_or_else(store::invalid)?;
     if stamp.is_some_and(|stamp| stamp != identity) {
         return Err(store::invalid());
     }
     *stamp = Some(identity);
-    instance.spawned.insert(pid, process::start_time(pid)?);
+    instance.spawned.insert(pid, start);
     instance.persist()
 }
 
