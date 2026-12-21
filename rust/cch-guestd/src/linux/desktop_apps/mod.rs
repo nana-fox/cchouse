@@ -2542,7 +2542,7 @@ impl Runtime {
 
     /// Stop within an absolute deadline shared with the caller's own waits.
     pub(super) fn stop_until(&self, id: &str, deadline: Instant) -> Result<(), &'static str> {
-        {
+        let (main, groups) = {
             let mut inner = self.inner.lock().map_err(|_| UNVERIFIED)?;
             if inner.last_stopped.as_deref() == Some(id) {
                 return Ok(());
@@ -2562,20 +2562,28 @@ impl Runtime {
                     Err(UNVERIFIED)
                 };
             }
-            if inner
+            let instance = inner
                 .instance
-                .as_ref()
-                .is_none_or(|instance| instance.id != id)
-            {
-                return Err("stale_instance");
-            }
+                .as_mut()
+                .filter(|instance| instance.id == id)
+                .ok_or("stale_instance")?;
+            instance.stopping = true;
+            let main = instance.main;
+            let groups = instance.groups.clone();
             inner.stop_inflight = Some(id.into());
+            self.clear_deeplink_delivery(&mut inner);
+            (main, groups)
+        };
+        // Send TERM before any package lookup, process scan or record write.
+        if let Some((pid, start)) = main {
+            let _ = process::signal_exact(pid, start, libc::SIGTERM);
         }
-        let result = self.stop_instance(id, deadline);
+        let result = self.stop_instance(id, deadline, main, groups);
         if let Ok(mut inner) = self.inner.lock() {
             inner.stop_inflight = None;
             if result.is_err()
                 && let Some(instance) = &mut inner.instance
+                && instance.id == id
             {
                 instance.stop_unverified = true;
             }
@@ -2596,7 +2604,13 @@ impl Runtime {
         store::installed_record()
     }
 
-    fn stop_instance(&self, id: &str, deadline: Instant) -> Result<(), &'static str> {
+    fn stop_instance(
+        &self,
+        id: &str,
+        deadline: Instant,
+        main: Option<(i32, u64)>,
+        mut groups: BTreeMap<PathBuf, Option<process::Identity>>,
+    ) -> Result<(), &'static str> {
         // Observations of the graceful phase end at the escalation point, so
         // a process that keeps a read pending cannot delay SIGKILL; those
         // after it share the stop's absolute deadline.
@@ -2605,30 +2619,13 @@ impl Runtime {
             .unwrap_or_else(Instant::now);
         let mut grace = process::Budget::until(escalate_at);
         let mut last = process::Budget::until(deadline);
-        let (mut groups, records, main) = {
-            let mut inner = self.inner.lock().map_err(|_| UNVERIFIED)?;
-            // Without the package record nothing can be proven stopped, but
-            // the exit is still driven through the recorded processes and groups.
-            let records = self.installed_for_stop().ok().flatten().map(|record| record.identities);
-            if let Some(records) = &records {
-                let _ = self.pids(&mut inner, records);
-            }
-            let instance = inner
-                .instance
-                .as_mut()
-                .filter(|instance| instance.id == id)
-                .ok_or("stale_instance")?;
-            instance.stopping = true;
-            let groups = instance.groups.clone();
-            let main = instance.main;
-            self.clear_deeplink_delivery(&mut inner);
-            (groups, records, main)
-        };
-        // Signal the recorded main process directly: no unrelated fault in a
-        // VM-wide scan may skip or delay it.
-        if let Some((pid, start)) = main {
-            let _ = process::signal_exact(pid, start, libc::SIGTERM);
-        }
+        // Only the proof needs the package record. The loop below verifies
+        // and retains descendants without a separate scan under the lock.
+        let records = self
+            .installed_for_stop()
+            .ok()
+            .flatten()
+            .map(|record| record.identities);
         let mut killed = false;
         while Instant::now() < deadline {
             let before = {
@@ -2660,9 +2657,16 @@ impl Runtime {
                     .map_err(|_| ()),
                 (None, Some(_)) => Ok(true),
             };
+            // A scope discovered by this scan can outlive its last known
+            // process. Check it now, even if no PID or anchor remains.
+            let new_groups = observed
+                .iter()
+                .flat_map(|instance| instance.groups.keys())
+                .filter(|group| !groups.contains_key(*group));
             let quiet = verified == Ok(true)
                 && groups
                     .keys()
+                    .chain(new_groups)
                     .all(|group| self.group_populated(group).is_ok_and(|populated| !populated))
                 && records.as_ref().is_some_and(|records| {
                     process::scan(records, &mut *budget).is_ok_and(|matches| matches.is_empty())
@@ -2700,13 +2704,18 @@ impl Runtime {
             {
                 let _ = self.keep_observation(&mut inner, &before, observed);
             }
-            let spawned = inner
-                .instance
-                .as_ref()
-                .map(|instance| instance.spawned.clone())
-                .unwrap_or_default();
+            // Escalate using committed anchors only, including any groups
+            // adopted on this very iteration.
+            let escalation = (!killed && Instant::now() >= escalate_at).then(|| {
+                if let Some(instance) = &inner.instance {
+                    groups.extend(instance.groups.clone());
+                    instance.spawned.clone()
+                } else {
+                    BTreeMap::new()
+                }
+            });
             drop(inner);
-            if !killed && Instant::now() >= escalate_at {
+            if let Some(spawned) = escalation {
                 killed = true;
                 for (&pid, &start) in main.iter().map(|(pid, start)| (pid, start)).chain(&spawned) {
                     let _ = process::signal_exact(pid, start, libc::SIGKILL);
@@ -4628,6 +4637,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_checks_a_populated_scope_discovered_during_the_first_scan() {
+        let h = Harness::new();
+        let id = launched(&h);
+        h.runtime.inner.lock().unwrap().launches.clear();
+        h.runtime.hooks.lock().unwrap().installed_record =
+            Some(Arc::new(|| Ok(Some(fake_installed("1.0.0-1")))));
+        let scope = h.group_for("app-com.anthropic.Claude-4243.scope");
+        h.populated_groups.lock().unwrap().insert(scope.clone());
+        let observed = scope.clone();
+        // The migrating process exits during verification, but its newly
+        // discovered scope is still populated.
+        h.runtime.hooks.lock().unwrap().scan_instance = Some(Arc::new(move |instance| {
+            instance
+                .groups
+                .insert(observed.clone(), Some(fake_identity(101)));
+            instance.spawned.clear();
+            Ok(BTreeSet::new())
+        }));
+        let result = h
+            .runtime
+            .stop_until(&id, Instant::now() + Duration::from_millis(400));
+        assert_eq!(result, Err(UNVERIFIED));
+        let inner = h.runtime.inner.lock().unwrap();
+        let instance = inner.instance.as_ref().expect("record kept");
+        assert!(instance.groups.contains_key(&scope));
+        assert_ne!(inner.last_stopped.as_deref(), Some(id.as_str()));
+    }
+
+    #[tokio::test]
     async fn stop_clears_only_after_lineage_is_reverified_empty() {
         if unsafe { libc::geteuid() } != 0 {
             return;
@@ -4677,6 +4715,52 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[tokio::test]
+    async fn stop_signals_main_before_reading_the_package_or_scanning() {
+        use std::os::unix::process::ExitStatusExt;
+        let h = Harness::new();
+        let id = launched(&h);
+        let (reading, package) = std::sync::mpsc::channel();
+        let (resume, proceed) = std::sync::mpsc::channel();
+        let proceed = Mutex::new(proceed);
+        h.runtime.hooks.lock().unwrap().installed_record = Some(Arc::new(move || {
+            reading.send(()).unwrap();
+            proceed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(Some(fake_installed("1.0.0-1")))
+        }));
+        let (scanning, release) = blocking_failed_scan(&h);
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let start = process::start_time(pid).unwrap();
+        h.runtime.inner.lock().unwrap().instance.as_mut().unwrap().main = Some((pid, start));
+        let runtime = Arc::clone(&h.runtime);
+        let stopping = tokio::task::spawn_blocking(move || {
+            runtime.stop_until(&id, Instant::now() + Duration::from_secs(2))
+        });
+
+        package.recv_timeout(Duration::from_secs(2)).unwrap();
+        let status = exited_within(&mut child, Duration::from_secs(1));
+        let stopping_during_read = h.runtime.inner.try_lock().is_ok_and(|inner| {
+            inner.instance.as_ref().is_some_and(|instance| instance.stopping)
+        });
+        resume.send(()).unwrap();
+        scanning.recv_timeout(Duration::from_secs(2)).unwrap();
+        let unlocked_during_scan = h.runtime.inner.try_lock().is_ok();
+        release.send(()).unwrap();
+        drop(release);
+        assert_eq!(stopping.await.unwrap(), Err(UNVERIFIED));
+        assert_eq!(status.and_then(|status| status.signal()), Some(libc::SIGTERM));
+        assert!(stopping_during_read && unlocked_during_scan);
+        assert!(h.runtime.inner.lock().unwrap().instance.is_some());
     }
 
     #[tokio::test]
@@ -4735,7 +4819,7 @@ mod tests {
         let id = launched(&h);
         h.runtime.hooks.lock().unwrap().installed_record =
             Some(Arc::new(|| Ok(Some(fake_installed("1.0.0-1")))));
-        // The locked pre-check fails, the first lock-free observation verifies
+        // The first observation fails, the second verifies
         // a running instance with a new child, then that child is lost from
         // view (its parent exited, it moved out and exec'd something else).
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4783,7 +4867,7 @@ mod tests {
             Some(Arc::new(|_| Err(io::ErrorKind::StorageFull.into())));
         h.runtime.hooks.lock().unwrap().populated = Some(Arc::new(|_| Ok(false)));
         h.runtime.inner.lock().unwrap().launches.clear();
-        // Locked pre-check fails; the first lock-free observation verifies a
+        // The first observation fails, the second verifies a
         // new unmanaged child (whose write fails); then the parent exits and
         // the child migrates out.
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
