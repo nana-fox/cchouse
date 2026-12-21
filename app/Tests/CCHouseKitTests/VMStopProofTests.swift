@@ -220,6 +220,117 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertNil(rt.lifecycleRefusal)
     }
 
+    // MARK: #545 deferred ACPI
+
+    final class StopLog {
+        var requests = 0
+        var hardStops = 0
+    }
+
+    private func acpiRuntime(guiReady: Bool) throws -> (AccountRuntime, StopLog) {
+        let rt = try runtime(try fixture())
+        let machine = UnstoppedMachine()
+        let log = StopLog()
+        rt.stopTargetForTesting = AccountRuntime.StopTarget(
+            id: ObjectIdentifier(machine),
+            state: { machine.stopped ? .stopped : .running },
+            canStop: { true },
+            stop: { completion in
+                log.hardStops += 1
+                machine.stopped = true
+                completion(nil)
+            },
+            requestStop: { log.requests += 1 }
+        )
+        rt.setVMStateForTesting(.running)
+        rt.guiReady = guiReady
+        rt.stopGraceForTesting = 1
+        rt.acpiDelayForTesting = 0.2
+        return (rt, log)
+    }
+
+    private func pump(_ seconds: TimeInterval) {
+        let done = expectation(description: "pump")
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { done.fulfill() }
+        wait(for: [done], timeout: seconds + 2)
+    }
+
+    func testACPIDeferredAfterNetworkRevokedWhenGUIReady() throws {
+        let (rt, log) = try acpiRuntime(guiReady: true)
+        let stopped = expectation(description: "stopped")
+        let generation = rt.netGate.open()
+        XCTAssertTrue(rt.netGate.acceptsTraffic)
+        XCTAssertTrue(rt.stop { stopped.fulfill() })
+        XCTAssertEqual(rt.vmState, .stopping)
+        XCTAssertThrowsError(try rt.netGate.admit(generation))
+        XCTAssertFalse(rt.netGate.acceptsTraffic)
+        XCTAssertEqual(log.requests, 0, "ACPI waits for the browser's batched write")
+        pump(0.4)
+        XCTAssertEqual(log.requests, 1)
+        XCTAssertEqual(log.hardStops, 0)
+        wait(for: [stopped], timeout: 3)
+        XCTAssertEqual(log.hardStops, 1, "the grace deadline still hard-stops")
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
+    func testACPIImmediateWhenGUINotReady() throws {
+        let (rt, log) = try acpiRuntime(guiReady: false)
+        let stopped = expectation(description: "stopped")
+        XCTAssertTrue(rt.stop { stopped.fulfill() })
+        XCTAssertEqual(log.requests, 1)
+        wait(for: [stopped], timeout: 3)
+    }
+
+    func testHardStopSuppressesLateACPI() throws {
+        let (rt, log) = try acpiRuntime(guiReady: true)
+        let stopped = expectation(description: "stopped")
+        XCTAssertTrue(rt.stop { stopped.fulfill() })
+        XCTAssertTrue(rt.stop(immediate: true))
+        wait(for: [stopped], timeout: 3)
+        XCTAssertEqual(log.hardStops, 1)
+        pump(0.4)
+        XCTAssertEqual(log.requests, 0, "a deferred ACPI never follows a hard stop or teardown")
+    }
+
+    func testDeferredACPIIsDiscardedAfterTargetReplacement() throws {
+        let (rt, log) = try acpiRuntime(guiReady: true)
+        XCTAssertTrue(rt.stop())
+        let replacement = UnstoppedMachine()
+        rt.stopTargetForTesting = AccountRuntime.StopTarget(
+            id: ObjectIdentifier(replacement),
+            state: { replacement.stopped ? .stopped : .running },
+            canStop: { true },
+            stop: { _ in XCTFail("stale deadline reached the replacement") },
+            requestStop: { XCTFail("stale ACPI reached the replacement") }
+        )
+        pump(0.4)
+        XCTAssertEqual(log.requests, 0)
+        XCTAssertEqual(log.hardStops, 0)
+        rt.stopTargetForTesting = nil
+        rt.setVMStateForTesting(.stopped)
+    }
+
+    func testGraceTimeoutPreemptsDeferredACPI() throws {
+        let (rt, log) = try acpiRuntime(guiReady: true)
+        rt.stopGraceForTesting = 0.05
+        let stopped = expectation(description: "hard stop")
+        XCTAssertTrue(rt.stop { stopped.fulfill() })
+        wait(for: [stopped], timeout: 1)
+        pump(0.3)
+        XCTAssertEqual(log.requests, 0)
+        XCTAssertEqual(log.hardStops, 1)
+    }
+
+    func testImmediateStopNeverRequestsACPI() throws {
+        let (rt, log) = try acpiRuntime(guiReady: true)
+        let stopped = expectation(description: "stopped")
+        XCTAssertTrue(rt.stop(immediate: true) { stopped.fulfill() })
+        wait(for: [stopped], timeout: 3)
+        pump(0.4)
+        XCTAssertEqual(log.requests, 0)
+        XCTAssertEqual(log.hardStops, 1)
+    }
+
     private func waitUntil(_ timeout: Duration = .seconds(4), _ condition: () -> Bool) async -> Bool {
         let deadline = ContinuousClock.now + timeout
         while !condition() {

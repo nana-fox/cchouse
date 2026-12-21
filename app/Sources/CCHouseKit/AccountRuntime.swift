@@ -393,6 +393,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var onStopForTesting: ((@escaping () -> Void) -> Void)?
     var stopTargetForTesting: StopTarget?
     var stopGraceForTesting: TimeInterval?
+    var acpiDelayForTesting: TimeInterval?
     var hardStopRetryLimitForTesting: Duration?
     var hardStopRetryIntervalForTesting: TimeInterval?
     var probeHelperOverrideForTesting: URL?
