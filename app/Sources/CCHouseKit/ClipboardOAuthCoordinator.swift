@@ -224,27 +224,36 @@ final class ClipboardOAuthCoordinator {
         }
     }
 
-    /// 「在终端中登录」 starts `claude` in a new terminal. An existing or connecting terminal
-    /// may have a foreground task, so bring it back and let the user start login by hand (#17):
-    /// the input gets the focus and the toast names the next step either way (#233).
+    /// 「在终端中登录」 starts the built-in Claude Code as a new terminal session through the PTY OPEN
+    /// command (#549), nothing typed into a shell. An existing or connecting terminal may have a
+    /// foreground task, so bring it back and let the user start login by hand (#17): the input gets
+    /// the focus and the toast names the next step either way (#233).
     func loginInTerminal(_ rt: AccountRuntime) {
         guard !model.isQuitting, model.lifecycleAllowed(rt) else { return }
         if rt.vmState != .running {
             guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return }
         }
         model.selectedID = rt.id
-        if rt.terminal.queueCommandForNewSession("claude") {
+        if rt.terminal.startClaudeInNewSession() {
             model.setTab(.terminal)
             return
         }
         model.tab = .terminal
         model.imeVisible = false
         noteUserGesture(rt)
-        model.showToast("回到命令提示符后输入 claude", duration: 6)
-        let v = rt.terminal.view
-        DispatchQueue.main.async { [weak model = self.model] in
-            guard model?.selected === rt, model?.visibleTab == .terminal else { return }
-            v.window?.makeFirstResponder(v)
+        let hint: String
+        switch rt.terminal.launch {
+        case .shell:
+            hint = "回到命令提示符后输入 claude"
+        case .claude:
+            hint = rt.terminal.connecting ? "连接后请在当前 Claude 会话中继续登录" : "请在当前 Claude 会话中继续登录"
+        }
+        model.showToast(hint, duration: 6)
+        // Resolved when the hop runs: the view of the current connection, through the same sheet,
+        // dialog, lifecycle and selected-tab checks as every other terminal focus.
+        DispatchQueue.main.async { [weak model = self.model, weak rt] in
+            guard let model, let rt else { return }
+            _ = model.focusTerminalIfAllowed(rt.terminal.view, for: rt.terminal)
         }
     }
 

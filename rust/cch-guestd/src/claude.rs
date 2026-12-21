@@ -38,40 +38,26 @@ pub fn valid_browser_plan(plan: &str) -> bool {
     BROWSER_PLANS.contains(&plan)
 }
 
-/// Extracts public account metadata and previously collected rate-limit fields.
-///
-/// `browser` reports a local claude.ai browser session and is only surfaced while Claude Code
-/// itself is logged out, so it never changes the meaning of `logged_in`. Its email and plan are
-/// added only for a live browser session.
+/// Version 2 reports only CLI-confirmed identity and isolates unowned cache data.
+/// Older hosts see a conservative boolean and no personal usage fields.
+pub const STATUS_VERSION: u8 = 2;
+
 pub fn status(
     auth: Option<Value>,
-    local: Option<Value>,
     cache: Option<Value>,
     browser: Option<BrowserSession>,
     now: u64,
 ) -> Value {
-    let passive = local
+    let Some((auth, login)) = auth
         .as_ref()
-        .and_then(|v| v.get("oauthAccount"))
-        .filter(|v| v.is_object());
-    let active = auth
-        .as_ref()
-        .filter(|v| boolean(v, &["loggedIn", "logged_in"]).is_some());
-    let (logged_in, source) = if let Some(auth) = active {
-        (
-            boolean(auth, &["loggedIn", "logged_in"]).unwrap_or(false),
-            "claude_auth_status",
-        )
-    } else if let Some(account) = passive {
-        (
-            text(account, &["emailAddress", "email", "accountUuid"]).is_some(),
-            "claude_json",
-        )
-    } else {
-        (false, "unavailable")
+        .and_then(|a| login_flag(a).map(|flag| (a, flag)))
+    else {
+        return json!({"claude_status_version": STATUS_VERSION, "auth_state":"unknown",
+                      "logged_in":false, "source":"unavailable"});
     };
-    let mut result = json!({"logged_in": logged_in, "source": source});
-    if !logged_in {
+    let mut result = json!({"claude_status_version": STATUS_VERSION, "logged_in": login,
+        "auth_state": if login {"logged_in"} else {"logged_out"}, "source": "claude_auth_status"});
+    if !login {
         if let Some(browser) = browser {
             result["browser_logged_in"] = json!(browser.logged_in);
             if browser.logged_in {
@@ -85,52 +71,51 @@ pub fn status(
         }
         return result;
     }
-    let email_fields = ["email", "emailAddress"];
-    let plan_fields = ["subscriptionType", "plan", "billingType"];
-    for (field, keys) in [
-        ("email", email_fields.as_slice()),
-        ("plan", plan_fields.as_slice()),
-    ] {
-        let entry = active
-            .and_then(|v| text(v, keys))
-            .or_else(|| passive.and_then(|v| text(v, keys)));
-        if let Some(entry) = entry {
-            result[field] = json!(entry);
-        }
+    if let Some(email) = text(auth, &["email", "emailAddress"]).filter(|s| valid_browser_email(s)) {
+        result["email"] = json!(email);
+    }
+    if let Some(plan) = text(auth, &["subscriptionType", "plan"]).and_then(|name| {
+        BROWSER_PLANS
+            .iter()
+            .find(|label| label.eq_ignore_ascii_case(name))
+    }) {
+        result["plan"] = json!(plan);
     }
 
-    let limits = cache
-        .as_ref()
-        .and_then(|value| value.get("rate_limits").or(Some(value)));
-    let mut has_rate = false;
-    for (window, pct_field, reset_field) in [
-        ("five_hour", "rate_5h_pct", "rate_5h_reset"),
-        ("seven_day", "rate_7d_pct", "rate_7d_reset"),
-    ] {
-        if let Some(summary) = limits.and_then(|obj| obj.get(window)) {
-            let time = summary.get("resets_at").and_then(Value::as_u64);
-            // Expired cache entries must not appear as current usage.
-            if time.is_some_and(|time| time <= now) {
+    // statusLine does not bind a sample to an identity. A reset timestamp bounds
+    // display, never attribution. Do not populate the legacy top-level fields.
+    if let Some(cache) = cache {
+        let limits = cache.get("rate_limits").unwrap_or(&cache);
+        for (key, duration) in [("five_hour", 5 * 3600), ("seven_day", 7 * 86400)] {
+            let Some(window) = limits.get(key) else {
                 continue;
-            }
-            if let Some(pct) = summary
+            };
+            let Some(reset) = window
+                .get("resets_at")
+                .and_then(Value::as_u64)
+                .filter(|&t| now > 0 && t > now && t - now <= duration)
+            else {
+                continue;
+            };
+            let Some(pct) = window
                 .get("used_percentage")
                 .and_then(Value::as_f64)
                 .filter(|pct| (0.0..=100.0).contains(pct))
-            {
-                result[pct_field] = json!(pct);
-                has_rate = true;
-            }
-            if let Some(time) = time {
-                result[reset_field] = json!(time);
-                has_rate = true;
-            }
+            else {
+                continue;
+            };
+            result["usage_cache"][key] = json!({"used_percentage":pct,"resets_at":reset});
         }
     }
-    if has_rate {
-        result["source"] = json!(format!("{source}+local_rate_cache"));
-    }
     result
+}
+
+pub fn login_flag(value: &Value) -> Option<bool> {
+    match (value.get("loggedIn"), value.get("logged_in")) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(v), _) | (None, Some(v)) => v.as_bool(),
+        _ => None,
+    }
 }
 
 fn text<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -139,50 +124,76 @@ fn text<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .find(|s| !s.is_empty() && s.len() <= 320 && !s.chars().any(char::is_control))
 }
 
-fn boolean(value: &Value, keys: &[&str]) -> Option<bool> {
-    keys.iter().find_map(|key| value.get(key)?.as_bool())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn explicit_logout_beats_stale_auth_cache() {
+    fn missing_cli_fields_never_borrow_identity_or_personal_usage() {
         let output = status(
-            Some(json!({"loggedIn": false})),
-            Some(json!({"oauthAccount":{"emailAddress":"old@example.invalid"}})),
-            None,
-            None,
-            2,
+            Some(json!({"loggedIn":true})),
+            Some(json!({"five_hour":{"used_percentage":26}})),
+            account("web@example.invalid", "Pro"),
+            100,
         );
-        assert_eq!(
-            output,
-            json!({"logged_in": false, "source": "claude_auth_status"})
-        );
+        assert_eq!(output["logged_in"], true);
+        for key in [
+            "email",
+            "plan",
+            "rate_5h_pct",
+            "usage_cache",
+            "browser_email",
+        ] {
+            assert!(output.get(key).is_none(), "{key}");
+        }
+        for auth in [
+            None,
+            Some(json!({})),
+            Some(json!({"loggedIn":true,"logged_in":false})),
+            Some(json!({"oauthAccount":{"email":"stale@example.invalid"}})),
+        ] {
+            assert_eq!(
+                status(auth, None, session(true), 100),
+                json!({"claude_status_version":2, "logged_in":false,"auth_state":"unknown","source":"unavailable"})
+            );
+        }
     }
 
     #[test]
-    fn skips_expired_windows_and_never_returns_credentials() {
+    fn checks_windows_independently_and_never_returns_credentials() {
         let output = status(
-            None,
-            Some(json!({"oauthAccount":{
-                "emailAddress":"example@example.invalid", "subscriptionType":"pro", "accessToken":"secret"
-            }})),
-            Some(json!({"rate_limits": {
-                "five_hour":{"used_percentage":42.5,"resets_at":201},
-                "seven_day":{"used_percentage":90,"resets_at":99},
-            }})),
+            Some(
+                json!({"logged_in":true,"emailAddress":"example@example.invalid","subscriptionType":"pro","accessToken":"secret"}),
+            ),
+            Some(
+                json!({"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":201},
+                "seven_day":{"used_percentage":90,"resets_at":99}}}),
+            ),
             session(true),
             100,
         );
         assert_eq!(output["email"], "example@example.invalid");
-        assert_eq!(output["plan"], "pro");
-        assert_eq!(output["rate_5h_pct"], 42.5);
-        assert_eq!(output["rate_5h_reset"], 201);
-        assert!(output.get("rate_7d_pct").is_none());
+        assert_eq!(output["plan"], "Pro");
+        assert_eq!(
+            output["usage_cache"],
+            json!({"five_hour":{"used_percentage":42.5,"resets_at":201}})
+        );
+        assert!(output.get("rate_5h_pct").is_none());
         assert!(!output.to_string().contains("secret"));
-        assert!(output.get("browser_logged_in").is_none());
+        for window in [
+            json!({"used_percentage":101,"resets_at":109}),
+            json!({"resets_at":101}),
+            json!({"used_percentage":27,"resets_at":20000}),
+            json!({"used_percentage":3,"resets_at":100}),
+        ] {
+            let output = status(
+                Some(json!({"loggedIn":true})),
+                Some(json!({"five_hour":window})),
+                None,
+                100,
+            );
+            assert!(output.get("usage_cache").is_none());
+        }
     }
 
     fn session(logged_in: bool) -> Option<BrowserSession> {
@@ -210,7 +221,7 @@ mod tests {
             None,
             account("b@example.invalid", "Max"),
         ] {
-            let output = status(logged_in.clone(), None, None, browser.clone(), 1);
+            let output = status(logged_in.clone(), None, browser.clone(), 1);
             assert_eq!(output["logged_in"], true);
             assert_eq!(output["email"], "a@example.invalid");
             for field in ["browser_logged_in", "browser_email", "browser_plan"] {
@@ -218,37 +229,26 @@ mod tests {
             }
         }
         for browser in [true, false] {
-            let output = status(logged_out.clone(), None, None, session(browser), 1);
+            let output = status(logged_out.clone(), None, session(browser), 1);
             assert_eq!(
                 output,
-                json!({"logged_in": false, "source": "claude_auth_status", "browser_logged_in": browser})
+                json!({"claude_status_version":2,"auth_state":"logged_out","logged_in": false, "source": "claude_auth_status", "browser_logged_in": browser})
             );
         }
-        let output = status(logged_out, None, None, None, 1);
+        let output = status(logged_out, None, None, 1);
         assert_eq!(
             output,
-            json!({"logged_in": false, "source": "claude_auth_status"})
-        );
-        let output = status(None, None, None, session(true), 1);
-        assert_eq!(
-            output,
-            json!({"logged_in": false, "source": "unavailable", "browser_logged_in": true})
+            json!({"claude_status_version":2,"auth_state":"logged_out","logged_in": false, "source": "claude_auth_status"})
         );
     }
 
     #[test]
     fn browser_account_is_added_only_for_a_live_browser_session() {
         let logged_out = || Some(json!({"loggedIn": false}));
-        let output = status(
-            logged_out(),
-            None,
-            None,
-            account("a@example.invalid", "Max"),
-            1,
-        );
+        let output = status(logged_out(), None, account("a@example.invalid", "Max"), 1);
         assert_eq!(
             output,
-            json!({"logged_in": false, "source": "claude_auth_status", "browser_logged_in": true,
+            json!({"claude_status_version":2,"auth_state":"logged_out","logged_in": false, "source": "claude_auth_status", "browser_logged_in": true,
                    "browser_email": "a@example.invalid", "browser_plan": "Max"})
         );
         let stale = Some(BrowserSession {
@@ -257,28 +257,27 @@ mod tests {
             plan: Some("Max".into()),
         });
         assert_eq!(
-            status(logged_out(), None, None, stale, 1),
-            json!({"logged_in": false, "source": "claude_auth_status", "browser_logged_in": false})
+            status(logged_out(), None, stale, 1),
+            json!({"claude_status_version":2,"auth_state":"logged_out","logged_in": false, "source": "claude_auth_status", "browser_logged_in": false})
         );
         let only_plan = Some(BrowserSession {
             logged_in: true,
             email: None,
             plan: Some("Free".into()),
         });
-        let output = status(logged_out(), None, None, only_plan, 1);
+        let output = status(logged_out(), None, only_plan, 1);
         assert_eq!(output["browser_plan"], "Free");
         assert!(output.get("browser_email").is_none());
         // Re-validated here even though the probe and `parse` already checked them.
         let output = status(
             logged_out(),
             None,
-            None,
             account("a b@example.invalid", "Ultra"),
             1,
         );
         assert_eq!(
             output,
-            json!({"logged_in": false, "source": "claude_auth_status", "browser_logged_in": true})
+            json!({"claude_status_version":2,"auth_state":"logged_out","logged_in": false, "source": "claude_auth_status", "browser_logged_in": true})
         );
     }
 

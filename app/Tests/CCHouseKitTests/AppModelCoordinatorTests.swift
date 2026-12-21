@@ -1,5 +1,6 @@
 import AppKit
 import CCHCore
+import SwiftTerm
 import XCTest
 @testable import CCHouseKit
 
@@ -163,7 +164,10 @@ final class AppModelCoordinatorTests: XCTestCase {
             XCTAssertEqual(model.tab, .terminal)
 
             let retired = try peer.click()
+            let previous = rt.terminal.view
             try peer.attachPTY()
+            rt.terminal.requestOpenLink(source: previous, request: BrowserPeer.linkRequest)
+            XCTAssertTrue(try peer.drain().isEmpty, "A retired view cannot open another link")
             try peer.reply(retired)
             XCTAssertEqual(model.tab, .terminal)
             let refused = try peer.click()
@@ -248,8 +252,12 @@ final class AppModelCoordinatorTests: XCTestCase {
             runtime.terminal.adopt(fd: input, owner: nil, release: { close(input); close(output) }, cwd: nil)
         }
 
+        static var linkRequest: TerminalLinkRequest {
+            TerminalLinkRequest(link: "https://example.invalid/page", params: [:], isExplicit: true)
+        }
+
         func click() throws -> String {
-            model.openTerminalLink("https://example.invalid/page", from: runtime)
+            runtime.terminal.requestOpenLink(source: runtime.terminal.view, request: Self.linkRequest)
             return try readClick()
         }
 
@@ -377,6 +385,9 @@ final class AppModelCoordinatorTests: XCTestCase {
     func testClipboardOAuthCoordinatorTracksProgrammaticFocusAndGesture() throws {
         let model = try makeModel([config("cc01")])
         let rt = try XCTUnwrap(model.runtime(AccountID("cc01")!))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        model.clipboardOAuthCoordinator.hostPasteboard = { board }
         let clipboard = model.clipboardOAuthCoordinator
 
         clipboard.programmaticFocus(rt)

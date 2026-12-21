@@ -121,7 +121,6 @@ final class HostClipboardPushTests: XCTestCase {
     /// without waiting for the 0.5 s timer, while a gesture when already unpaused does not emit extra pushes.
     func testNoteUserGestureImmediatelySyncsOnlyWhenResumingFromPause() throws {
         try withGuest { guest in
-            guest.model.clipboardOAuthCoordinator.hostPasteboard = { guest.pasteboard }
             guest.model.hostHooks.isAppActive = { true }
             guest.model.hostHooks.isMainWindowKey = { true }
 
@@ -148,7 +147,6 @@ final class HostClipboardPushTests: XCTestCase {
     /// until guestd replies.
     func testPausedCommandVInGuestDisplayViewCoalescesPushAndWaitsBeforeSendingPasteKey() throws {
         try withGuest { guest in
-            guest.model.clipboardOAuthCoordinator.hostPasteboard = { guest.pasteboard }
             guest.model.hostHooks.isAppActive = { true }
             guest.model.hostHooks.isMainWindowKey = { true }
             guest.model.showGuestBrowser(for: guest.runtime)
@@ -190,6 +188,7 @@ final class HostClipboardPushTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = try AppModel(paths: CCHPaths(root: root), secrets: MemorySecretStore())
         defer { model.shutdownControl() }
+        model.clipboardOAuthCoordinator.hostPasteboard = { pasteboard }
         try withConnection(model: model, pasteboard: pasteboard, account: "push", test)
     }
 

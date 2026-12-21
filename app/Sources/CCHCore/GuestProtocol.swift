@@ -521,30 +521,59 @@ public enum URLPolicy {
     }
 }
 
-/// Claude login + quota snapshot from `claude_status`.
+/// Only a versioned CLI reply can establish a login fact. Browser metadata and
+/// unowned statusLine windows are separate, never alternate identity sources.
 public struct ClaudeStatus: Equatable, Sendable {
-    public var loggedIn: Bool
-    public var email: String?
-    public var plan: String?
-    public var rate5hPct: Double?
-    public var rate5hReset: String?
-    public var rate7dPct: Double?
-    public var rate7dReset: String?
-    public var source: String?
-    /// Built-in Chromium holds an unexpired claude.ai session; display only, never implies `loggedIn`.
-    public var browserLoggedIn: Bool
-    /// The browser session's account, read offline by guestd (#169); display only, like `browserLoggedIn`.
-    public var browserEmail: String?
-    public var browserPlan: String?
-    public var fetchedAt: Date
+    public let login: Bool?
+    public var loggedIn: Bool { login == true }
+    public let email: String?
+    public let plan: String?
+    public let browserLoggedIn: Bool
+    public let browserEmail: String?
+    public let browserPlan: String?
+    public let fetchedAt: Date
+    public var usageCache: [Window]
 
-    public init(loggedIn: Bool, email: String? = nil, plan: String? = nil, rate5hPct: Double? = nil, rate5hReset: String? = nil,
-                rate7dPct: Double? = nil, rate7dReset: String? = nil, source: String? = nil, browserLoggedIn: Bool = false,
-                browserEmail: String? = nil, browserPlan: String? = nil, fetchedAt: Date = Date()) {
-        self.loggedIn = loggedIn; self.email = email; self.plan = plan; self.rate5hPct = rate5hPct
-        self.rate5hReset = rate5hReset; self.rate7dPct = rate7dPct; self.rate7dReset = rate7dReset
-        self.source = source; self.browserLoggedIn = browserLoggedIn
-        self.browserEmail = browserEmail; self.browserPlan = browserPlan; self.fetchedAt = fetchedAt
+    public struct Window: Equatable, Sendable {
+        public enum Period: String, Sendable {
+            case fiveHour = "five_hour", sevenDay = "seven_day"
+            var duration: TimeInterval { self == .fiveHour ? 5 * 3600 : 7 * 86400 }
+        }
+        public let period: Period
+        public let percent: Double
+        public let reset: Date
+
+        public init?(period: Period, percent: Double, reset: Date, now: Date) {
+            guard (0...100).contains(percent), reset > now,
+                  reset.timeIntervalSince(now) <= period.duration else { return nil }
+            self.period = period
+            self.percent = percent
+            self.reset = reset
+        }
+    }
+
+    /// Discard windows that could still include observations from before the
+    /// last identity boundary. Later windows are still unverified cache data.
+    public mutating func suppressUsage(since boundary: Date) {
+        usageCache.removeAll { $0.reset.timeIntervalSince(boundary) <= $0.period.duration }
+    }
+
+    public func visibleUsage(at now: Date) -> [Window] {
+        guard loggedIn, now >= fetchedAt else { return [] }
+        return usageCache.filter { $0.reset > now }
+    }
+
+    public init(loggedIn: Bool?, email: String? = nil, plan: String? = nil, usageCache: [Window] = [],
+                browserLoggedIn: Bool = false, browserEmail: String? = nil, browserPlan: String? = nil,
+                fetchedAt: Date = Date()) {
+        self.login = loggedIn
+        self.email = loggedIn == true ? email : nil
+        self.plan = loggedIn == true ? plan : nil
+        self.usageCache = loggedIn == true ? usageCache : []
+        self.browserLoggedIn = loggedIn == false && browserLoggedIn
+        self.browserEmail = self.browserLoggedIn ? browserEmail : nil
+        self.browserPlan = self.browserLoggedIn ? browserPlan : nil
+        self.fetchedAt = fetchedAt
     }
 
     /// Plan labels guestd may report for a browser session; anything else is dropped.
@@ -562,23 +591,33 @@ public struct ClaudeStatus: Equatable, Sendable {
         }
     }
 
+    public static func supportsIdentity(_ body: [String: SendableJSON]) -> Bool {
+        body["claude_status_version"]?.uint64 == 2
+    }
+
     public init(body: [String: SendableJSON], fetchedAt: Date = Date()) {
-        func str(_ k: String) -> String? {
-            if let s = body[k]?.string { return s }
-            if let d = body[k]?.double { return String(Int(d)) }
-            return nil
+        guard Self.supportsIdentity(body), body["source"]?.string == "claude_auth_status",
+              let login = body["logged_in"]?.bool,
+              body["auth_state"]?.string == (login ? "logged_in" : "logged_out") else {
+            self.init(loggedIn: nil, fetchedAt: fetchedAt)
+            return
         }
-        let loggedIn = body["logged_in"]?.bool ?? false
-        let browserLoggedIn = body["browser_logged_in"]?.bool ?? false
-        // Only real JSON strings, only for a browser-only session (an explicit `logged_in: false`), and only
-        // when they pass guestd's own checks.
-        let browser = body["logged_in"]?.bool == false && browserLoggedIn
-        let browserEmail = browser ? body["browser_email"]?.string.flatMap { Self.isValidBrowserEmail($0) ? $0 : nil } : nil
-        let browserPlan = browser ? body["browser_plan"]?.string.flatMap { Self.browserPlans.contains($0) ? $0 : nil } : nil
-        self.init(loggedIn: loggedIn, email: str("email"), plan: str("plan"),
-                  rate5hPct: body["rate_5h_pct"]?.double, rate5hReset: str("rate_5h_reset"),
-                  rate7dPct: body["rate_7d_pct"]?.double, rate7dReset: str("rate_7d_reset"),
-                  source: str("source"), browserLoggedIn: browserLoggedIn,
-                  browserEmail: browserEmail, browserPlan: browserPlan, fetchedAt: fetchedAt)
+        func email(_ key: String) -> String? {
+            body[key]?.string.flatMap { Self.isValidBrowserEmail($0) ? $0 : nil }
+        }
+        func plan(_ key: String) -> String? {
+            body[key]?.string.flatMap { Self.browserPlans.contains($0) ? $0 : nil }
+        }
+        func window(_ period: Window.Period) -> Window? {
+            guard case .object(let cache) = body["usage_cache"],
+                  case .object(let fields) = cache[period.rawValue],
+                  let reset = fields["resets_at"]?.uint64,
+                  let pct = fields["used_percentage"]?.double else { return nil }
+            return Window(period: period, percent: pct, reset: Date(timeIntervalSince1970: Double(reset)), now: fetchedAt)
+        }
+        self.init(loggedIn: login, email: email("email"), plan: plan("plan"),
+                  usageCache: [window(.fiveHour), window(.sevenDay)].compactMap { $0 },
+                  browserLoggedIn: body["browser_logged_in"]?.bool == true,
+                  browserEmail: email("browser_email"), browserPlan: plan("browser_plan"), fetchedAt: fetchedAt)
     }
 }

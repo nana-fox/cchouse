@@ -842,6 +842,9 @@ final class GuestDisplayHostTests: XCTestCase {
         let f = try DesktopFixture(installed: true, withModel: true)
         defer { f.close() }
         let model = try XCTUnwrap(f.model), rt = f.runtime
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        model.clipboardOAuthCoordinator.hostPasteboard = { board }
         let catalog = model.store.desktopCatalog
         catalog.openRefreshTimeout = .milliseconds(50)
         catalog.artifacts = DesktopArtifactStore(paths: rt.paths, https: PluginHTTPS(testProtocol: OfflineURLProtocol.self))

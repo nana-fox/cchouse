@@ -2051,12 +2051,19 @@ final class UXSnapshotTests: XCTestCase {
         let rt = try XCTUnwrap(model.selected)
         let longEmail = "alice.with.a.very.long.mailbox.name@subdomain.example.invalid"
         let states = [
+            ClaudeStatus(loggedIn: nil),
+            ClaudeStatus(loggedIn: true),
+            ClaudeStatus(loggedIn: true, email: longEmail, plan: "Pro", usageCache: [
+                try XCTUnwrap(ClaudeStatus.Window(period: .fiveHour, percent: 26,
+                                                  reset: Date().addingTimeInterval(3600), now: Date())),
+            ]),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: longEmail, browserPlan: "Max 20x"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid", browserPlan: "Free"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserPlan: "Team"),
             ClaudeStatus(loggedIn: false, browserLoggedIn: true),
         ]
+        try shot("claude-environment-usage", CachedUsage(status: states[2]), model: model)
         try shot("claude-card-browser-states",
                  VStack(spacing: 12) {
                      ForEach(states.indices, id: \.self) { index in
@@ -2102,6 +2109,9 @@ final class UXSnapshotTests: XCTestCase {
         let account = fixtureAccount(.hostDirect)
         let (model, root) = try makeModel(account: account)
         defer { dispose(model, root) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        model.clipboardOAuthCoordinator.hostPasteboard = { board }
         let rt = try XCTUnwrap(model.runtime(account.id))
         model.selectedID = rt.id
         rt.applyUIPreviewState(mode: .hostDirect, claude: nil)
@@ -3269,8 +3279,7 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: config)
         defer { dispose(model, root) }
         let rt = try XCTUnwrap(model.selected)
-        let loggedOut = ClaudeStatus(loggedIn: false, email: nil, plan: nil, rate5hPct: nil, rate5hReset: nil,
-                                     rate7dPct: nil, rate7dReset: nil, fetchedAt: .distantPast)
+        let loggedOut = ClaudeStatus(loggedIn: false, fetchedAt: .distantPast)
         // 1. Normal shutdown in progress (no exclusive lifecycleRefusal): login button hidden, click does not queue or switch.
         rt.setVMStateForTesting(.stopping)
         XCTAssertNil(rt.lifecycleRefusal)
@@ -3280,7 +3289,7 @@ final class UXSnapshotTests: XCTestCase {
         model.tab = .overview
         model.loginInTerminal(rt)
         XCTAssertEqual(model.tab, .overview)
-        XCTAssertNil(rt.terminal.pendingInput)
+        XCTAssertNil(rt.terminal.pendingLaunch)
 
         // 2. When a usable base already exists, background base update does not block starting/logging in (#341).
         rt.setVMStateForTesting(.stopped)
@@ -3303,7 +3312,7 @@ final class UXSnapshotTests: XCTestCase {
         unreadyModel.tab = .overview
         unreadyModel.loginInTerminal(unreadyRT)
         XCTAssertEqual(unreadyModel.tab, .overview)
-        XCTAssertNil(unreadyRT.terminal.pendingInput)
+        XCTAssertNil(unreadyRT.terminal.pendingLaunch)
 
         // Desktop row also reflects startRefusal when stopped during blocking preparation.
         var desktopFacts = DesktopAppRowSpec.Facts(stopped: true)

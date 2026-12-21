@@ -330,7 +330,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published var claude: ClaudeStatus?
     /// `claude_status` could not be read after retries (guestd slow / claude missing).
     @Published var claudeStatusError: String?
+    enum ClaudeQuery {
+        case awaitingPing, unsupported, idle, loading(UUID, again: Bool), retry(UUID)
+    }
+    var claudeQuery: ClaudeQuery = .awaitingPing
     var claudeRetry = 0
+    // Never retain the old identity or use a reset time to prove ownership.
+    var usageBoundary: Date?
     @Published var externalSessions = 0
     var lastGuestdBootID: String?
     var pingEpoch = UUID()

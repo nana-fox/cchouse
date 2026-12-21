@@ -1345,6 +1345,12 @@ final class UXMatrixTests: XCTestCase {
             // A dead browser session's leftovers are never shown.
             ("browser-off", ClaudeStatus(loggedIn: false, browserLoggedIn: false, browserEmail: alice, browserPlan: "Max")),
             ("none", ClaudeStatus(loggedIn: false)),
+            ("unknown", ClaudeStatus(loggedIn: nil)),
+            ("token", ClaudeStatus(loggedIn: true)),
+            ("cache", ClaudeStatus(loggedIn: true, email: "user@example.invalid", plan: "Pro", usageCache: [
+                try XCTUnwrap(ClaudeStatus.Window(period: .fiveHour, percent: 26,
+                                                  reset: Date().addingTimeInterval(3600), now: Date())),
+            ])),
         ]
         let gates: [(String, NetworkMode, Bool)] = [
             ("fixedNode", .fixedNode, false), ("hostDirect", .hostDirect, false),
@@ -1360,15 +1366,16 @@ final class UXMatrixTests: XCTestCase {
                     let spec = ClaudeCardSpec.derive(status: status, vmState: vmState, mode: mode,
                                                      needsBinding: needsBinding, loadError: nil)
                     rows.append(Row(id: "\(gate)-\(state)-\(name)", gate: gate, vmState: state,
-                                    loggedIn: status.map { $0.loggedIn ? "1" : "0" } ?? "—",
+                                    loggedIn: status?.login.map { $0 ? "1" : "0" } ?? "—",
                                     browserLoggedIn: status.map { $0.browserLoggedIn ? "1" : "0" } ?? "—",
                                     header: spec.header ?? "—", text: spec.text, badge: spec.badge ?? "—",
                                     login: spec.login))
                     let gated = mode == .offline || needsBinding
                     if gated {
                         XCTAssertEqual(spec, .init(body: .note(ClaudeCardSpec.offlineHint), login: false))
-                    } else if status?.loggedIn == true {
-                        XCTAssertEqual(spec, .init(body: .account, login: false))
+                    } else if vmState == .running && status?.loggedIn == true {
+                        XCTAssertEqual(spec, .init(body: .account, missingIdentity: name == "token",
+                                                   showsUsage: name == "cache", login: false))
                     } else if vmState == .stopped {
                         // A cached browser session must never hide the button that boots a stopped account.
                         XCTAssertEqual(spec, .init(body: .note(ClaudeCardSpec.stopped), login: true, loginActionTitle: ClaudeCardSpec.startAndLoginTitle))
@@ -1391,6 +1398,7 @@ final class UXMatrixTests: XCTestCase {
         let fixed = { (status: ClaudeStatus?, error: String?) in
             ClaudeCardSpec.derive(status: status, vmState: .running, mode: .fixedNode, needsBinding: false, loadError: error)
         }
+        XCTAssertEqual(fixed(ClaudeStatus(loggedIn: nil), nil), .init(body: .note(ClaudeCardSpec.unknown), login: false))
         XCTAssertEqual(fixed(nil, nil), .init(body: .note("正在读取…"), login: false))
         XCTAssertEqual(fixed(nil, "读取失败"), .init(body: .note("读取失败"), login: false))
         XCTAssertEqual(fixed(statuses[3].1, nil), .init(body: .browserSession, login: false))

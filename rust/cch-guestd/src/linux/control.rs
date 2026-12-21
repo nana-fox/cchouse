@@ -624,11 +624,9 @@ async fn claude_status(user: &GuestUser) -> Value {
         || user.home.join(".claude/cchouse-rate-limits.json"),
         std::path::PathBuf::from,
     );
-    let local_json = user.home.join(".claude.json");
     // Probes run concurrently so the worst case stays bounded by the 2 s auth command.
-    let (auth, fallback, cache, browser) = tokio::join!(
+    let (auth, cache, browser) = tokio::join!(
         read_auth_command(user),
-        read_guest_json(user, &local_json),
         read_guest_json(user, &rate_cache),
         browser_session::probe(user)
     );
@@ -636,13 +634,13 @@ async fn claude_status(user: &GuestUser) -> Value {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    claude::status(auth, fallback, cache, browser, now)
+    claude::status(auth, cache, browser, now)
 }
 
 async fn read_auth_command(user: &GuestUser) -> Option<Value> {
     let mut command = user
         .command(
-            "claude",
+            "/usr/local/bin/claude",
             Spawn {
                 offline: true,
                 ..Spawn::default()
@@ -652,10 +650,22 @@ async fn read_auth_command(user: &GuestUser) -> Option<Value> {
     command
         .args(["auth", "status", "--json"])
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-    let (_, text) = bounded_output(command, 64 * 1024, Duration::from_secs(2))
+    let (exit, text) = bounded_output(command, 64 * 1024, Duration::from_secs(2))
         .await
         .ok()?;
-    serde_json::from_slice(&text).ok()
+    auth_result(exit.code()?, &text)
+}
+
+fn auth_result(code: i32, text: &[u8]) -> Option<Value> {
+    let auth = serde_json::from_slice(text).ok()?;
+    // The managed launcher on existing disks synthesizes a bare false and
+    // exits 0 if the binary is absent. That does not establish logout.
+    match (code, claude::login_flag(&auth)?) {
+        (0, true) | (1, false) => Some(auth),
+        // On a successful exit require an explicit logged-out method.
+        (0, false) if auth.get("authMethod")?.as_str()? == "none" => Some(auth),
+        _ => None,
+    }
 }
 
 fn ping(gui_ready: bool, ime_bridge: bool, uptime_ms: u64, state: &GuestState) -> Value {
@@ -668,6 +678,7 @@ fn ping(gui_ready: bool, ime_bridge: bool, uptime_ms: u64, state: &GuestState) -
         "guestd_boot_id": state.boot_id(),
         "cgroup_reap": state.cgroup_reap(),
         "capabilities": state.caps(),
+        "claude_status_version": claude::STATUS_VERSION,
     });
     state.plugins.ping(&mut response);
     response
@@ -1080,6 +1091,17 @@ mod tests {
         conn.finish().await.unwrap();
     }
 
+    #[test]
+    fn launcher_without_a_binary_does_not_report_logout() {
+        let no_binary = br#"{"loggedIn":false}"#;
+        assert!(auth_result(0, no_binary).is_none());
+        assert!(auth_result(0, br#"{"loggedIn":false,"error":"unavailable"}"#).is_none());
+        assert!(auth_result(1, no_binary).is_some());
+        assert!(auth_result(1, br#"{"loggedIn":true}"#).is_none());
+        assert!(auth_result(0, br#"{"loggedIn":false,"authMethod":"none"}"#).is_some());
+        assert!(auth_result(0, b"{}").is_none());
+    }
+
     #[tokio::test]
     async fn slow_claude_status_does_not_block_ping_or_interaction() {
         let started = Arc::new(Notify::new());
@@ -1304,6 +1326,7 @@ mod tests {
         assert_eq!(response["guestd_boot_id"], state::tests::BOOT);
         assert_eq!(response["cgroup_reap"], false);
         assert_eq!(response["capabilities"], json!(state.caps()));
+        assert_eq!(response["claude_status_version"], 2);
     }
 
     #[tokio::test]

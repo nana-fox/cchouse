@@ -32,15 +32,15 @@ final class AccountRuntimeEngineTests: XCTestCase {
     }
 
     /// A runtime whose guest channel writes into a socketpair; `peerFD` reads what it sent.
-    private func makeConnectedRuntime() throws -> (AccountRuntime, Int32) {
+    private func makeConnectedRuntime(_ mode: NetworkMode = .hostDirect) throws -> (AccountRuntime, Int32) {
         var fds: [Int32] = [-1, -1]
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
         openFDs.append(contentsOf: fds)
         let writer = SerialFDWriter(fd: fds[0], generation: 1)
         addTeardownBlock { writer.cancelAndDrain() }
-        let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
+        let store = AccountStore(paths: CCHPaths(root: root.appendingPathComponent(UUID().uuidString)), secrets: MemorySecretStore())
         try store.prepareDirectories()
-        let config = try fixtureConfig(.offline)
+        let config = try fixtureConfig(mode)
         try FileManager.default.createDirectory(at: store.paths.accountDir(config.id), withIntermediateDirectories: true)
         let saved = try store.save(config)
         let rt = AccountRuntime(config: saved, store: store, guest: GuestChannel(writer: writer))
@@ -55,7 +55,7 @@ final class AccountRuntimeEngineTests: XCTestCase {
     }
 
     /// Ids of the `claude_status` requests the guest channel has written so far.
-    private func sentClaudeStatusIDs(_ rt: AccountRuntime, peerFD: Int32) throws -> [String] {
+    private func sentClaudeStatusIDs(_ rt: AccountRuntime, peerFD: Int32, onPing: (String) -> Void = { _ in }) throws -> [String] {
         let sentinel = try XCTUnwrap(rt.guest.send(.ping))
         var buffer = Data()
         var scratch = [UInt8](repeating: 0, count: 4096)
@@ -68,6 +68,7 @@ final class AccountRuntimeEngineTests: XCTestCase {
                 guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
                       let op = object["op"] as? String, let id = object["id"] as? String else { continue }
                 if op == "ping", id == sentinel { return ids }
+                if op == "ping" { onPing(id) }
                 if op == "claude_status" { ids.append(id) }
             }
             var ready = pollfd(fd: peerFD, events: Int16(POLLIN), revents: 0)
@@ -84,14 +85,13 @@ final class AccountRuntimeEngineTests: XCTestCase {
 
     func testClaudeStatusReplyFromReplacedVMIsDiscarded() throws {
         let (rt, peer) = try makeConnectedRuntime()
-        bootVM(rt)
-        rt.refreshClaudeStatus()
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
         let stale = try XCTUnwrap(try sentClaudeStatusIDs(rt, peerFD: peer).first)
 
         // The VM is replaced while the request is still in flight.
         bootVM(rt)
         XCTAssertNil(rt.claude)
-        rt.guest.handle(Data(#"{"id":"\#(stale)","ok":true,"logged_in":true,"email":"old@example.invalid"}"#.utf8))
+        rt.guest.handle(Data(#"{"id":"\#(stale)","ok":true,"claude_status_version":2,"source":"claude_auth_status","auth_state":"logged_in","logged_in":true,"email":"old@example.invalid"}"#.utf8))
 
         XCTAssertNil(rt.claude, "a claude_status reply for an earlier VM must not publish into the current one")
         rt.teardown(error: nil)
@@ -99,10 +99,10 @@ final class AccountRuntimeEngineTests: XCTestCase {
 
     func testClaudeStatusFailuresFromReplacedVMDoNotRaiseCurrentError() throws {
         let (rt, peer) = try makeConnectedRuntime()
-        bootVM(rt)
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
         for _ in 0..<4 { rt.refreshClaudeStatus() }
         let stale = try sentClaudeStatusIDs(rt, peerFD: peer)
-        XCTAssertEqual(stale.count, 4)
+        XCTAssertEqual(stale.count, 1)
 
         bootVM(rt)
         for id in stale {
@@ -115,14 +115,160 @@ final class AccountRuntimeEngineTests: XCTestCase {
 
     func testClaudeStatusReplyForCurrentVMIsApplied() throws {
         let (rt, peer) = try makeConnectedRuntime()
-        bootVM(rt)
-        rt.refreshClaudeStatus()
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
         let id = try XCTUnwrap(try sentClaudeStatusIDs(rt, peerFD: peer).first)
-        rt.guest.handle(Data(#"{"id":"\#(id)","ok":true,"logged_in":true,"email":"now@example.invalid"}"#.utf8))
+        rt.guest.handle(Data(#"{"id":"\#(id)","ok":true,"claude_status_version":2,"source":"claude_auth_status","auth_state":"logged_in","logged_in":true,"email":"now@example.invalid"}"#.utf8))
 
-        XCTAssertNotNil(rt.claude)
+        XCTAssertEqual(rt.claude?.email, "now@example.invalid")
         XCTAssertNil(rt.claudeStatusError)
         rt.teardown(error: nil)
+    }
+
+    private let capability: GuestChannel.Body = ["claude_status_version": .unsigned(2)]
+
+    private func reply(_ rt: AccountRuntime, _ id: String, email: String) {
+        let reset = Int(Date().timeIntervalSince1970) + 1200
+        rt.guest.handle(Data(#"{"id":"\#(id)","ok":true,"claude_status_version":2,"source":"claude_auth_status","auth_state":"logged_in","logged_in":true,"email":"\#(email)","usage_cache":{"five_hour":{"used_percentage":26,"resets_at":\#(reset)}}}"#.utf8))
+    }
+
+    func testClaudeStatusWaitsForPingAndDeclinesLegacyAndOffline() throws {
+        for mode in [NetworkMode.hostDirect, .offline] {
+            let (rt, peer) = try makeConnectedRuntime(mode)
+            let instance = bootVM(rt)
+            rt.refreshClaudeStatus()
+            XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+            rt.confirmGuestPing(for: instance, body: mode == .offline ? capability : [:])
+            rt.refreshClaudeStatus()
+            XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+            XCTAssertNil(rt.claude)
+            if mode != .offline { XCTAssertNotNil(rt.claudeStatusError) }
+            rt.teardown(error: nil)
+        }
+    }
+
+    func testClaudeStatusCoalescesAndSeparatesFirstLoginAndSwitch() throws {
+        let (rt, peer) = try makeConnectedRuntime()
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
+        for _ in 0..<12 { rt.refreshClaudeStatus() }
+        let ids = try sentClaudeStatusIDs(rt, peerFD: peer)
+        XCTAssertEqual(ids.count, 1)
+        let id = try XCTUnwrap(ids.first)
+        rt.guest.handle(Data(#"{"id":"\#(id)","ok":true,"claude_status_version":2,"source":"claude_auth_status","auth_state":"logged_out","logged_in":false}"#.utf8))
+        XCTAssertEqual(rt.claude?.login, false)
+        let follow = try sentClaudeStatusIDs(rt, peerFD: peer)
+        XCTAssertEqual(follow.count, 1)
+        reply(rt, try XCTUnwrap(follow.first), email: "a@example.invalid")
+        XCTAssertEqual(rt.claude?.usageCache.count, 1)
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+        for _ in 0..<2 {
+            rt.refreshClaudeStatus()
+            reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "b@example.invalid")
+            XCTAssertEqual(rt.claude?.email, "b@example.invalid")
+            XCTAssertEqual(rt.claude?.usageCache.count, 0)
+        }
+        rt.teardown(error: nil)
+    }
+
+    func testClaudeStatusDisconnectBeforePendingAndStaleRetry() throws {
+        let (rt, peer) = try makeConnectedRuntime()
+        let instance = bootVM(rt)
+        rt.claudeHandshakeDeadline(for: instance, epoch: UUID())
+        XCTAssertNil(rt.claudeStatusError)
+        rt.claudeHandshakeDeadline(for: instance, epoch: rt.pingEpoch)
+        XCTAssertNotNil(rt.claudeStatusError)
+        rt.confirmGuestPing(for: instance, body: capability)
+        XCTAssertNil(rt.claudeStatusError)
+        let first = try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first)
+        rt.guest.handle(Data(#"{"id":"\#(first)","ok":false,"error":"busy"}"#.utf8))
+        guard case .retry(let ticket) = rt.claudeQuery else { return XCTFail("missing retry") }
+        let epoch = rt.pingEpoch
+        rt.refreshClaudeStatus()
+        let stale = try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first)
+        var count: Int?
+        let disconnected = rt.guest.onDisconnected
+        rt.guest.onDisconnected = { [weak rt] in count = rt?.claudeRetry; disconnected?() }
+        rt.guest.dropConnection()
+        XCTAssertEqual(count, 1, "pending failure on a closed channel cannot consume a retry")
+        XCTAssertEqual(rt.claudeRetry, 0)
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        openFDs.append(contentsOf: fds)
+        let writer = SerialFDWriter(fd: fds[0], generation: 2)
+        addTeardownBlock { writer.cancelAndDrain() }
+        rt.guest.adopt(writer: writer)
+        rt.guest.onConnected?()
+        var ping: String?
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: fds[1]) { ping = $0 }.isEmpty)
+        let pingID = try XCTUnwrap(ping)
+        rt.guest.handle(Data(#"{"id":"\#(pingID)","ok":true,"claude_status_version":2}"#.utf8))
+        let current = try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: fds[1]).first)
+        reply(rt, current, email: "current@example.invalid")
+        reply(rt, stale, email: "old@example.invalid")
+        rt.retryIfCurrent(instance: instance, epoch: epoch, ticket: ticket)
+        XCTAssertEqual(rt.claude?.email, "current@example.invalid")
+        XCTAssertEqual(rt.claudeRetry, 0)
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: fds[1]).isEmpty)
+        rt.guest.dropConnection()
+        XCTAssertNil(rt.claude)
+        XCTAssertNotNil(rt.usageBoundary)
+        rt.teardown(error: nil)
+    }
+
+    func testNoStaleAccountAfterQueryFailureOrUnknown() throws {
+        let (rt, peer) = try makeConnectedRuntime()
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
+        reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "old@example.invalid")
+        XCTAssertEqual(rt.claude?.usageCache.count, 1)
+        rt.refreshClaudeStatus()
+        let failed = try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first)
+        rt.guest.handle(Data(#"{"id":"\#(failed)","ok":false,"error":"busy"}"#.utf8))
+        XCTAssertNil(rt.claude)
+        XCTAssertNotNil(rt.claudeStatusError)
+        rt.refreshClaudeStatus()
+        let unknown = try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first)
+        rt.guest.handle(Data(#"{"id":"\#(unknown)","ok":true,"source":"unavailable","auth_state":"unknown","logged_in":false,"claude_status_version":2}"#.utf8))
+        XCTAssertNotNil(rt.claude)
+        XCTAssertNil(rt.claude?.login)
+        XCTAssertNil(rt.claudeStatusError)
+        XCTAssertEqual(rt.claudeRetry, 2)
+        guard case .retry(let ticket) = rt.claudeQuery else { return XCTFail("unknown should retry") }
+        let instance = try XCTUnwrap(rt.readyVM)
+        rt.retryIfCurrent(instance: instance, epoch: rt.pingEpoch, ticket: ticket)
+        reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "new@example.invalid")
+        XCTAssertEqual(rt.claude?.email, "new@example.invalid")
+        XCTAssertEqual(rt.claude?.usageCache.count, 0)
+        XCTAssertEqual(rt.claudeRetry, 0)
+        rt.retryIfCurrent(instance: instance, epoch: rt.pingEpoch, ticket: ticket)
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+        rt.teardown(error: nil)
+    }
+
+    func testUnknownIdentityRetriesAtMostEightAttemptsThenAllowsExplicitRefresh() throws {
+        let (rt, peer) = try makeConnectedRuntime()
+        defer { rt.teardown(error: nil) }
+        let instance = bootVM(rt)
+        rt.confirmGuestPing(for: instance, body: capability)
+        for attempt in 1...8 {
+            let ids = try sentClaudeStatusIDs(rt, peerFD: peer)
+            XCTAssertEqual(ids.count, 1)
+            let id = try XCTUnwrap(ids.first)
+            rt.guest.handle(Data(#"{"id":"\#(id)","ok":true,"source":"unavailable","auth_state":"unknown","logged_in":false,"claude_status_version":2}"#.utf8))
+            XCTAssertNil(rt.claude?.login)
+            XCTAssertNil(rt.claudeStatusError)
+            XCTAssertEqual(rt.claudeRetry, attempt)
+            if attempt < 8 {
+                guard case .retry(let ticket) = rt.claudeQuery else { return XCTFail("missing retry") }
+                rt.retryIfCurrent(instance: instance, epoch: rt.pingEpoch, ticket: ticket)
+            }
+        }
+        guard case .idle = rt.claudeQuery else { return XCTFail("retry budget exhausted") }
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+        rt.refreshClaudeStatus()
+        let logout = try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first)
+        rt.guest.handle(Data(#"{"id":"\#(logout)","ok":true,"claude_status_version":2,"source":"claude_auth_status","auth_state":"logged_out","logged_in":false}"#.utf8))
+        XCTAssertEqual(rt.claude?.login, false)
+        XCTAssertEqual(rt.claudeRetry, 0)
+        guard case .idle = rt.claudeQuery else { return XCTFail("explicit logout should not retry") }
     }
 
     // MARK: gateway flush failure is typed, not matched on its copy

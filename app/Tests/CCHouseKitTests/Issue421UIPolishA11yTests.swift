@@ -269,7 +269,8 @@ final class Issue421UIPolishA11yTests: XCTestCase {
         XCTAssertEqual(reloaded.size, TerminalFontPreference.defaultSize)
 
         let failureBanner = TerminalSession.connectionFailureText("timeout")
-        XCTAssertTrue(failureBanner.contains("按回车重新连接"), "Connection failure must tell user to press Enter to reconnect")
+        XCTAssertTrue(failureBanner.contains("「新开终端」"), "Connection failure must name the explicit 新开终端 action (#549)")
+        XCTAssertFalse(failureBanner.contains("回车"), "Enter no longer reconnects (#549)")
 
         let tabs = try source("CCHouseKit/UI/Tabs.swift")
         XCTAssertTrue(tabs.contains("maxWidth: 360"), "TerminalDirectoryMenu popover must cap maxWidth to 360")

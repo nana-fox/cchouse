@@ -45,12 +45,24 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
     // MARK: - M-10: Terminal foreground process guard + OSC 7 cwd sync
 
     func testTerminalOSC7UpdatesCurrentDirectory() {
+        var sv: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        let ours = sv[0], peer = sv[1]
+        defer { Darwin.close(peer) }
         let session = TerminalSession(runtime: nil)
+        defer { session.close() }
+        session.adopt(fd: ours, owner: nil, release: { Darwin.close(ours) }, cwd: nil)
         session.hostCurrentDirectoryUpdate(source: session.view, directory: "file://cchouse/home/claude/share/my%20app")
         XCTAssertEqual(session.cwd, "/home/claude/share/my app")
 
         session.hostCurrentDirectoryUpdate(source: session.view, directory: "file://cchouse/home/claude")
         XCTAssertNil(session.cwd, "Guest home directory normalizes to nil (~)")
+        XCTAssertTrue(session.cwdIsHome, "home is remembered so a reopen does not land in the default project")
+
+        // #549: OSC 7 belongs to the live connection; an ended view cannot move the directory.
+        session.close()
+        session.hostCurrentDirectoryUpdate(source: session.view, directory: "file://cchouse/tmp")
+        XCTAssertNil(session.cwd)
     }
 
     func testTerminalChangeDirectoryRefusesInjectionWhenForegroundTUIActive() throws {
@@ -71,20 +83,20 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
         _ = altOn.withUnsafeBytes { write(peer, $0.baseAddress!, altOn.count) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        let changed = session.changeDirectory("/home/claude/share/proj")
-        XCTAssertFalse(changed, "changeDirectory must not blindly inject cd into an active TUI")
+        XCTAssertEqual(session.requestChangeDirectory("/home/claude/share/proj"), .copyCommand("cd '/home/claude/share/proj'"),
+                       "changeDirectory must not blindly inject cd into an active TUI")
         XCTAssertEqual(session.cwd, "/home/claude/share", "cwd must remain unchanged when injection is refused")
         XCTAssertTrue(drainFrames(from: peer, count: 1, timeout: 0.25).isEmpty,
                       "No cd bytes may be written to PTY while a foreground TUI is active")
 
-        // Exiting alternate screen restores idle shell behavior.
+        // #549: an idle-looking shell is no different: its input line is unknown, nothing is typed.
         let altOff = PTYFrame(.data, Data("\u{1b}[?1049l".utf8)).encoded()
         _ = altOff.withUnsafeBytes { write(peer, $0.baseAddress!, altOff.count) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        XCTAssertTrue(session.changeDirectory("/home/claude/share/proj"))
-        XCTAssertEqual(session.cwd, "/home/claude/share/proj")
-        XCTAssertEqual(drainFrames(from: peer, count: 1).first?.payload, Data("cd '/home/claude/share/proj'\r".utf8))
+        XCTAssertFalse(session.changeDirectory("/home/claude/share/proj"))
+        XCTAssertEqual(session.cwd, "/home/claude/share")
+        XCTAssertTrue(drainFrames(from: peer, count: 1, timeout: 0.25).isEmpty)
     }
 
     func testAppModelChangeTerminalDirectoryCopiesCommandAndShowsToastWhenBusy() throws {
@@ -106,9 +118,14 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
         _ = kittyOn.withUnsafeBytes { write(peer, $0.baseAddress!, kittyOn.count) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        XCTAssertFalse(model.changeTerminalDirectory("/home/claude/share/app", in: rt))
+        var copied: [String] = []
+        model.copyTerminalText = { copied.append($0); return true }
+        XCTAssertEqual(model.changeTerminalDirectory("/home/claude/share/app", in: rt), .copyCommand("cd '/home/claude/share/app'"))
         XCTAssertEqual(rt.terminal.cwd, "/home/claude/share")
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "cd '/home/claude/share/app'")
+        // #549: copying is the user's explicit choice in the menu, never automatic.
+        XCTAssertEqual(copied, [])
+        model.copyTerminalDirectoryCommand("cd '/home/claude/share/app'")
+        XCTAssertEqual(copied, ["cd '/home/claude/share/app'"])
         XCTAssertTrue(model.toast?.message.contains("已复制 cd 命令") == true)
     }
 
