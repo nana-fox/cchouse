@@ -286,6 +286,9 @@ impl Inner {
             {
                 *slot = None;
             }
+            if now.saturating_duration_since(launch.reserved_at) >= DEEPLINK_DEDUP_WINDOW {
+                launch.served = None;
+            }
         }
         self.pending_deeplinks
             .retain(|item| now.saturating_duration_since(item.queued_at) < DEEPLINK_TTL);
@@ -330,6 +333,8 @@ enum LaunchKind {
 #[derive(Clone, Debug)]
 struct Launch {
     kind: LaunchKind,
+    /// SHA-256 of a link already taken, kept only to fold duplicates (I-11).
+    served: Option<String>,
     session_generation: u64,
     reserved_at: Instant,
     in_flight: bool,
@@ -711,6 +716,7 @@ impl Runtime {
             if let LaunchKind::Deliver(slot) = &mut launch.kind {
                 *slot = None;
             }
+            launch.served = None;
         }
         inner.pending_deeplinks.clear();
         inner.focus_intent = None;
@@ -2320,6 +2326,7 @@ impl Runtime {
             group.clone(),
             Launch {
                 kind,
+                served: None,
                 session_generation,
                 reserved_at: now,
                 in_flight: true,
@@ -2397,10 +2404,11 @@ impl Runtime {
     ) {
         if let Some(launch) = inner.launches.get_mut(&reservation.group) {
             launch.in_flight = false;
-            if (!start_ok || frozen)
-                && let LaunchKind::Deliver(slot) = &mut launch.kind
-            {
-                *slot = None;
+            if !start_ok || frozen {
+                if let LaunchKind::Deliver(slot) = &mut launch.kind {
+                    *slot = None;
+                }
+                launch.served = None;
             }
         }
         inner.launch_epoch = inner.launch_epoch.wrapping_add(1);
@@ -4144,6 +4152,213 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    fn open_link(h: &Harness, url: &str) -> io::Result<Option<String>> {
+        h.runtime.local(1, local::Local::Open { url: url.into() })
+    }
+
+    /// Receive as `pid` inside the most recently started unit.
+    fn receive_last(h: &Harness, pid: i32) -> io::Result<Option<String>> {
+        let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
+        h.pid_cgroups.lock().unwrap().insert(pid, h.group_for(&unit));
+        h.runtime.local(pid, local::Local::Receive)
+    }
+
+    fn warm_harness() -> Harness {
+        let h = Harness::new();
+        h.runtime.local(1, local::Local::Launch).unwrap();
+        h.runtime.inner.lock().unwrap().window_seen = true;
+        h
+    }
+
+    /// Every started unit receives its link before its start returns.
+    fn receive_during_start(
+        h: &Harness,
+        after: impl Fn(&Runtime, usize) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        let runtime = Arc::downgrade(&h.runtime);
+        let started = Arc::clone(&h.started_units);
+        let cgroups = Arc::clone(&h.pid_cgroups);
+        h.runtime.hooks.lock().unwrap().start = Some(Arc::new(move |unit, _| {
+            let runtime = runtime.upgrade().unwrap();
+            let count = {
+                let mut started = started.lock().unwrap();
+                started.push((unit.to_owned(), vec![]));
+                started.len()
+            };
+            let pid = 700 + i32::try_from(count).unwrap();
+            let group = process::slice(runtime.user.uid()).join(unit);
+            cgroups.lock().unwrap().insert(pid, group);
+            assert!(runtime.local(pid, local::Local::Receive).unwrap().is_some());
+            after(&runtime, count)
+        }));
+    }
+
+    // I-11: a link already taken by its receiver still folds exact duplicates within 1s.
+    #[tokio::test]
+    async fn received_deeplink_folds_exact_duplicate_within_1s() {
+        let raw = "claude://claude.ai/new?q=taken";
+        let h = warm_harness();
+        open_link(&h, raw).unwrap();
+        assert_eq!(receive_last(&h, 601).unwrap().as_deref(), Some(raw));
+        assert_eq!(open_link(&h, raw).unwrap(), None);
+        assert_eq!(h.started_units.lock().unwrap().len(), 2);
+        assert_eq!(h.runtime.inner.lock().unwrap().deeplink_history.len(), 1);
+        assert!(h.runtime.local(601, local::Local::Receive).is_err());
+
+        // Any byte difference is another link, even if the URLs are equivalent.
+        for (pid, other) in [
+            (602, "claude://claude.ai/new?q=takeN"),
+            (603, "claude://claude.ai/new?q=%74aken"),
+        ] {
+            open_link(&h, other).unwrap();
+            assert_eq!(receive_last(&h, pid).unwrap().as_deref(), Some(other));
+        }
+        assert_eq!(h.started_units.lock().unwrap().len(), 4);
+
+        // Cold start: the duplicate must not be queued behind the first window.
+        let h = Harness::new();
+        open_link(&h, raw).unwrap();
+        assert_eq!(receive_last(&h, 604).unwrap().as_deref(), Some(raw));
+        open_link(&h, raw).unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 1);
+        assert!(h.runtime.inner.lock().unwrap().pending_deeplinks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn received_deeplink_is_delivered_again_after_the_window() {
+        let raw = "claude://claude.ai/new?q=later";
+        let h = warm_harness();
+        open_link(&h, raw).unwrap();
+        assert_eq!(receive_last(&h, 601).unwrap().as_deref(), Some(raw));
+        for launch in h.runtime.inner.lock().unwrap().launches.values_mut() {
+            launch.reserved_at = Instant::now() - DEEPLINK_DEDUP_WINDOW;
+        }
+        open_link(&h, raw).unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 3);
+        assert_eq!(receive_last(&h, 602).unwrap().as_deref(), Some(raw));
+        assert_eq!(h.runtime.inner.lock().unwrap().deeplink_history.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_deeplinks_racing_receive_and_start_deliver_once() {
+        // Deterministic: taken while its start is still in flight.
+        let raw = "claude://claude.ai/new?q=race";
+        let h = warm_harness();
+        receive_during_start(&h, move |runtime, count| {
+            // Only the first start repeats the link, so a regression cannot recurse.
+            if count == 2 {
+                runtime.local(1, local::Local::Open { url: raw.into() })?;
+            }
+            Ok(())
+        });
+        open_link(&h, raw).unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 2);
+
+        // Concurrent requests around that receive.
+        let h = warm_harness();
+        receive_during_start(&h, |_, _| Ok(()));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    open_link(&h, raw).unwrap();
+                });
+            }
+        });
+        assert_eq!(h.started_units.lock().unwrap().len(), 2);
+        assert_eq!(h.runtime.inner.lock().unwrap().deeplink_history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn received_deeplink_does_not_fold_across_revocation_session_instance_or_failure() {
+        let raw = "claude://claude.ai/new?q=again";
+
+        // Permission withdrawn: refused, not folded. Granted again: delivered.
+        let h = warm_harness();
+        open_link(&h, raw).unwrap();
+        receive_last(&h, 601).unwrap();
+        for (generation, allow) in [(2, false), (3, true)] {
+            let frame = serde_json::to_vec(&json!({
+                "id": "p",
+                "guestd_boot_id": h.boot,
+                "client_session_id": h.client,
+                "session_generation": 1,
+                "op": "desktop_policy",
+                "policy_generation": generation,
+                "allow_launch": allow,
+                "allow_install": allow,
+                "revoked": [],
+            }))
+            .unwrap();
+            let (reply, _) = h.conn.request("p", &frame, true).await;
+            assert_eq!(reply["ok"], true);
+            assert_eq!(open_link(&h, raw).is_ok(), allow);
+        }
+        assert_eq!(h.started_units.lock().unwrap().len(), 3);
+        assert_eq!(receive_last(&h, 602).unwrap().as_deref(), Some(raw));
+
+        // New session.
+        *h.session_token.lock().unwrap() = Some("sess-2".into());
+        assert!(open_link(&h, raw).is_err());
+        h.runtime.inner.lock().unwrap().policy.allow_launch = true;
+        open_link(&h, raw).unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 4);
+        assert_eq!(receive_last(&h, 603).unwrap().as_deref(), Some(raw));
+
+        // New instance once the exited one is removed.
+        let old = {
+            let mut inner = h.runtime.inner.lock().unwrap();
+            let instance = inner.instance.as_mut().unwrap();
+            instance.spawned.clear();
+            instance.id.clone()
+        };
+        let mut probe = h.probe();
+        h.runtime.tick(&mut probe);
+        assert!(h.runtime.inner.lock().unwrap().instance.is_none());
+        open_link(&h, raw).unwrap();
+        assert_ne!(h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().id, old);
+        assert_eq!(receive_last(&h, 604).unwrap().as_deref(), Some(raw));
+
+        // A start reported as failed stays retryable even if its link was taken.
+        let h = warm_harness();
+        receive_during_start(&h, |_, count| {
+            if count == 2 {
+                Err(io::Error::other("timeout"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(open_link(&h, raw).is_err());
+        open_link(&h, raw).unwrap();
+        assert_eq!(h.started_units.lock().unwrap().len(), 3);
+    }
+
+    // I-10 & I-11: only a digest outlives the receive, and only for the dedup window.
+    #[tokio::test]
+    async fn received_deeplink_fingerprint_is_opaque_and_short_lived() {
+        let raw = "claude://claude.ai/magic-link#secret_frag";
+        let h = warm_harness();
+        open_link(&h, raw).unwrap();
+        receive_last(&h, 601).unwrap();
+        let mut inner = h.runtime.inner.lock().unwrap();
+        assert_eq!(inner.launches.values().filter(|l| l.served.is_some()).count(), 1);
+        assert!(!format!("{:?}", inner.launches).contains("secret_frag"));
+        inner.expire_deeplinks(Instant::now() + DEEPLINK_DEDUP_WINDOW);
+        assert!(inner.launches.values().all(|l| l.served.is_none()));
+        drop(inner);
+
+        // Taken only after the window: nothing is kept.
+        let late = "claude://claude.ai/new?q=late";
+        open_link(&h, late).unwrap();
+        for launch in h.runtime.inner.lock().unwrap().launches.values_mut() {
+            launch.reserved_at = Instant::now() - DEEPLINK_DEDUP_WINDOW;
+        }
+        assert_eq!(receive_last(&h, 602).unwrap().as_deref(), Some(late));
+        let inner = h.runtime.inner.lock().unwrap();
+        assert!(inner.launches.values().all(|l| l.served.is_none()));
     }
 
     // I-12: complete browser + deeplink + receive + tick flow never emits Event::Oauth.
