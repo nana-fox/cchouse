@@ -38,6 +38,21 @@ extension AppModel {
         }
     }
 
+    /// Startup recovery can finish an interrupted uninstall before runtimes are created.
+    /// Keep pending removals, desktop preferences and any unreadable library intact.
+    func reconcileRecoveredSidebarItems() {
+        guard let library = store.pluginLibrary else { return }
+        let services = Set(library.plugins.map(\.id))
+        let keys = sidebarDefaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("sidebar.hidden.") }
+        guard !keys.isEmpty else { return }
+        for rt in runtimes {
+            let prefix = preferencePrefix(rt) + "service."
+            for key in keys where key.hasPrefix(prefix) && !services.contains(String(key.dropFirst(prefix.count))) {
+                sidebarDefaults.removeObject(forKey: key)
+            }
+        }
+    }
+
     func sidebarVisible(_ item: SidebarDestination, in rt: AccountRuntime) -> Bool {
         !sidebarDefaults.bool(forKey: preferenceKey(item, in: rt))
     }

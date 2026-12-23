@@ -455,6 +455,27 @@ private struct WorkspaceButtonStyle: ButtonStyle {
     }
 }
 
+/// Each menu entry tracks its own runtime, including background environments.
+private struct EnvironmentSwitchItem: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var target: AccountRuntime
+
+    var body: some View {
+        Button {
+            guard model.canPresentGlobalSheet, model.runtime(target.id) === target else { return }
+            model.selectedID = target.id
+        } label: {
+            if target === model.selected {
+                Label(target.config.displayName, systemImage: "checkmark")
+            } else {
+                Text(target.config.displayName)
+            }
+            Text(model.showsDefaultControls && model.isDefault(target)
+                 ? target.workspaceSidebarStatus + " · 命令行默认" : target.workspaceSidebarStatus)
+        }
+    }
+}
+
 struct MoreMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -473,18 +494,7 @@ struct MoreMenu: View {
         Menu {
             if model.runtimes.count > 1 {
                 ForEach(model.runtimes) { target in
-                    Button {
-                        guard model.canPresentGlobalSheet, model.runtime(target.id) === target else { return }
-                        model.selectedID = target.id
-                    } label: {
-                        if target === rt {
-                            Label(target.config.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(target.config.displayName)
-                        }
-                        Text(model.showsDefaultControls && model.isDefault(target)
-                             ? target.workspaceSidebarStatus + " · 命令行默认" : target.workspaceSidebarStatus)
-                    }
+                    EnvironmentSwitchItem(target: target)
                 }
                 Divider()
             }

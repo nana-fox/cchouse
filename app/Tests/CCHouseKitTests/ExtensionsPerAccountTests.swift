@@ -269,6 +269,18 @@ final class ExtensionsPerAccountTests: XCTestCase {
         model.setSidebarVisibility(false, for: service, in: first)
         _ = try await model.plugins.remove(entry.id)
         XCTAssertTrue(model.sidebarVisible(service, in: first), "A global uninstall also clears the hidden preference")
+
+        // Interrupted global removal can finish during startup before any runtime exists.
+        model.setSidebarVisibility(false, for: service, in: first)
+        model.setSidebarVisibility(false, for: .tab(.application), in: first)
+        let recovered = model.store.pluginLibrary
+        model.store.pluginLibrary = nil
+        model.reconcileRecoveredSidebarItems()
+        XCTAssertFalse(model.sidebarVisible(service, in: first), "Unreadable is not a confirmed removal")
+        model.store.pluginLibrary = recovered
+        model.reconcileRecoveredSidebarItems()
+        XCTAssertTrue(model.sidebarVisible(service, in: first))
+        XCTAssertFalse(model.sidebarVisible(.tab(.application), in: first))
     }
 
     func testExtensionsCardHidesWhenAccountHasNoKeyAndShowsWhenKeyExistsOrFaults() async throws {

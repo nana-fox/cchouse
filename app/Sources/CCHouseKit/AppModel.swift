@@ -319,6 +319,7 @@ final class AppModel: ObservableObject {
         let loaded = store.loadAllReporting()
         runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store) }
         runtimes.forEach(wire)
+        reconcileRecoveredSidebarItems()
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
         let resolvedInputs = baseSetupInputs ?? (try? BaseSetup.Inputs.bundled(
