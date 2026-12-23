@@ -33,9 +33,11 @@ The interface is in Chinese. The labels below match the controls in the app.
 3. For the web app, sign in to claude.ai in **Browser** (浏览器). For Claude Code, run `claude` in **Terminal** (终端). If it asks for authorization, press `⌘2` in the same environment, check the account and authorize. Press `⌘3` to see the result in Terminal.
 4. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The environment can read and write the folder.
 
+The sidebar shows Overview, Browser and Terminal for the current environment. Click the environment name to start, stop, create or switch environments. Installed apps and services appear under **Extensions** (扩展). Click the sliders next to that heading to manage them. App settings are at the bottom of the sidebar.
+
 The browser and Claude Code can use different accounts. Overview shows the details Claude Code can confirm. Some sign-in methods omit the email or plan. Cached usage in this environment may come from an earlier session.
 
-To change folders in a connected terminal, choose **Copy Command** (复制命令) and paste the command at an empty shell prompt. Switching tabs keeps the session running. When the built-in Claude session ends, choose **New Terminal** (新开终端) to open a login shell. If you use custom shell settings, run `claude` there.
+To change folders in a connected terminal, choose **Copy Command** (复制命令) and paste the command at an empty shell prompt. Switching sidebar views keeps the session running. When the built-in Claude session ends, choose **New Terminal** (新开终端) to open a login shell. If you use custom shell settings, run `claude` there.
 
 After a normal shutdown or restart, the browser reopens your regular tabs the next time you start that environment. Incognito tabs stay closed. A forced shutdown can lose tabs.
 
