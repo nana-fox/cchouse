@@ -867,10 +867,7 @@ final class AppModel: ObservableObject {
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
         rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() ?? true }
         rt.onGuestEvent = { [weak self] rt, e in self?.clipboardOAuthCoordinator.guestEvent(rt, e) }
-        rt.terminal.onClipboardWrite = { [weak self, weak rt] changeCount in
-            guard let self, let rt else { return }
-            self.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
-        }
+        rt.terminal.hostPasteboard = { [weak self] in self?.clipboardOAuthCoordinator.hostPasteboard() ?? .general }
         rt.onBindingRetryConfigChanged = { [weak self] in
             self?.showToast("环境设置已变化，请重新绑定网络，或将此环境关机后再启动。", duration: 6)
         }
@@ -1839,10 +1836,6 @@ final class AppModel: ObservableObject {
     func noteUserGesture(_ rt: AccountRuntime) {
         desktopCoordinator.noteUserGesture(for: rt)
         clipboardOAuthCoordinator.noteUserGesture(rt)
-    }
-
-    func recordTerminalClipboardCopy(for rt: AccountRuntime, changeCount: Int) {
-        clipboardOAuthCoordinator.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
     }
 
     /// 「在终端中登录」 (#17, #233).

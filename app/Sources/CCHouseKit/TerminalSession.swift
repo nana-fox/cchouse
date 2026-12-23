@@ -4,6 +4,17 @@ import Foundation
 import SwiftTerm
 import Virtualization
 
+/// SwiftTerm's standard Copy writes directly to the Mac pasteboard, bypassing OSC 52.
+@MainActor
+private final class EnvironmentTerminalView: TerminalView {
+    var copySelection: ((String) -> Void)?
+
+    override func copy(_ sender: Any) {
+        guard let text = getSelection() else { return }
+        copySelection?(text)
+    }
+}
+
 /// The built-in terminal tab: SwiftTerm ↔ vsock 1025 PTY frames. One live session per account.
 /// A view belongs to one PTY connection: it persists across tab switches while that connection
 /// lives, and the next connection gets a fresh view so no terminal mode, input or callback of the
@@ -91,7 +102,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     }
 
     private func makeView(frame: NSRect, font: NSFont) -> TerminalView {
-        let v = TerminalView(frame: frame, font: font)
+        let v = EnvironmentTerminalView(frame: frame, font: font)
+        v.copySelection = { [weak self] text in self?.copyToHost(text) }
         v.terminalDelegate = self
         v.optionAsMetaKey = true
         TerminalSession.install(palette, on: v)
@@ -507,20 +519,19 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
 
-    /// Notified when OSC 52 writes to the host pasteboard so `ClipboardBridge` suppresses echo.
-    var onClipboardWrite: ((Int) -> Void)?
+    var hostPasteboard: () -> NSPasteboard = { .general }
+
+    // Both terminal paths write only to the Mac. Do not mark the text as already
+    // delivered to the guest browser, which may still need it on an explicit paste.
+    func copyToHost(_ text: String) {
+        _ = ClipboardOAuthCoordinator.writeGuestText(text, to: hostPasteboard())
+    }
 
     /// OSC 52 from guest programs: only into the host pasteboard while this terminal is in front.
     func clipboardCopy(source: TerminalView, content: Data) {
         guard accepts(source), NSApp.isActive, source.window?.isKeyWindow == true, let runtime, runtime.clipboardSyncEnabled,
               content.count <= GuestProtocol.clipboardMax, let text = String(data: content, encoding: .utf8) else { return }
-        let pb = NSPasteboard.general
-        guard ClipboardOAuthCoordinator.writeGuestText(text, to: pb) else { return }
-        if let onClipboardWrite {
-            onClipboardWrite(pb.changeCount)
-        } else {
-            AppModel.shared?.recordTerminalClipboardCopy(for: runtime, changeCount: pb.changeCount)
-        }
+        copyToHost(text)
     }
 
     /// Guests never read the host pasteboard via OSC 52; paste goes through ⌘V explicitly.

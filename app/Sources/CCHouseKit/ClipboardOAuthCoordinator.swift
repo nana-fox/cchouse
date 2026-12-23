@@ -153,11 +153,6 @@ final class ClipboardOAuthCoordinator {
         pushHostClipboard(to: rt, beforePaste: nil)
     }
 
-    func recordTerminalClipboardCopy(for rt: AccountRuntime, changeCount: Int) {
-        guard model.runtime(rt.id) === rt else { return }
-        clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: changeCount)
-    }
-
     func guestEvent(_ rt: AccountRuntime, _ e: GuestProtocol.Event) {
         switch e {
         case .clipboardChanged(let text):

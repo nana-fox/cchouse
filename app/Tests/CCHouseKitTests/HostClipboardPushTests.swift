@@ -1,6 +1,7 @@
 import AppKit
 import CCHCore
 import Darwin
+import SwiftTerm
 import XCTest
 @testable import CCHouseKit
 
@@ -161,6 +162,34 @@ final class HostClipboardPushTests: XCTestCase {
         }
     }
 
+    func testTerminalSelectionNeedsExplicitPasteAfterSwitch() throws {
+        try withGuest { source in
+            let view = source.runtime.terminal.view
+            // Never run SwiftTerm's default copy against the user's general pasteboard.
+            guard type(of: view) != TerminalView.self else {
+                return XCTFail("Terminal selection bypasses the environment clipboard writer")
+            }
+            view.feed(text: "fixture host text")
+            view.selectAll()
+            let expected = try XCTUnwrap(view.getSelection())
+            XCTAssertTrue(expected.contains("fixture host text"))
+            source.pasteboard.clearContents()
+            view.copy(self)
+            XCTAssertEqual(source.pasteboard.string(forType: .string), expected)
+            try withConnection(model: source.model, pasteboard: source.pasteboard, account: "other") { other in
+                defer { other.runtime.teardown(error: nil) }
+                other.push()
+                XCTAssertTrue(try other.drainPushes().isEmpty)
+                var pasted = false
+                other.push { pasted = true }
+                let frames = try other.drainPushes(expectedText: expected)
+                XCTAssertEqual(frames.count, 1)
+                try other.reply(to: XCTUnwrap(frames.first), ok: true)
+                XCTAssertTrue(pasted)
+            }
+        }
+    }
+
     func testAnotherAccountStartingDoesNotResetTheFirstAccountsDelivery() throws {
         try withGuest { first in
             first.push()
@@ -303,7 +332,7 @@ final class HostClipboardPushTests: XCTestCase {
         }
 
         // Drain the writer's FIFO before inspecting the socket, including for zero-frame assertions.
-        func drainPushes() throws -> [String] {
+        func drainPushes(expectedText: String = "fixture host text") throws -> [String] {
             let drained = DispatchSemaphore(value: 0)
             writer.afterPendingWrites { drained.signal() }
             XCTAssertEqual(drained.wait(timeout: .now() + 2), .success)
@@ -319,7 +348,7 @@ final class HostClipboardPushTests: XCTestCase {
             return try received.split(separator: 0x0A).map { line in
                 let request = try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
                 XCTAssertEqual(request["op"] as? String, "clipboard_set")
-                XCTAssertEqual(request["text"] as? String, "fixture host text")
+                XCTAssertEqual(request["text"] as? String, expectedText)
                 return try XCTUnwrap(request["id"] as? String)
             }
         }
