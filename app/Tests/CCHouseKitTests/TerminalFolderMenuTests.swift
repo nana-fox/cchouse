@@ -54,6 +54,23 @@ final class TerminalFolderMenuTests: XCTestCase {
         }
     }
 
+    func testOverviewProjectChecksCurrentAuthorizationAndDoesNotTypeIntoBusyTerminal() throws {
+        let rt = try prepare([("a doc", "doc")])
+        let current = rt.config.sharedFolders[0]
+        var stale = current
+        stale.hostPath += "-old"
+        XCTAssertEqual(model.openOverviewProject(stale, in: rt), .refused)
+        model.sheet = .preferences
+        XCTAssertEqual(model.openOverviewProject(current, in: rt), .refused)
+        model.sheet = nil
+        let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
+        _ = pty.frames(1)
+        model.copyTerminalText = { _ in XCTFail("Must wait for an explicit copy"); return false }
+        XCTAssertEqual(model.openOverviewProject(current, in: rt), .copyCommand("cd '\(current.guestMount)'"))
+        XCTAssertTrue(pty.frames(1, timeout: 0.2).isEmpty)
+        XCTAssertEqual(model.visibleTab, .overview)
+    }
+
     /// #235: a project moved away on the Mac is shown but can't be picked; restoring the path brings it back.
     func testMovedProjectIsUnavailableInTheMenuUntilItsPathReturns() throws {
         let rt = try prepare([("kept", "kept"), ("moved", "moved")])

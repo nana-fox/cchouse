@@ -87,14 +87,27 @@ struct SidebarView: View {
                 Spacer()
             }
             Button { model.presentGlobalSheet(.preferences) } label: {
-                Label("设置", systemImage: "gearshape")
-                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                HStack(spacing: 10) {
+                    Image(systemName: "gearshape").font(.cc(.status)).frame(width: 18)
+                    Text("设置").font(.cc(.emphasis, weight: .medium))
+                }
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.ccLinkQuiet)
+            .buttonStyle(CCLinkButtonStyle(tint: Palette.ink))
             .disabled(!model.canPresentGlobalSheet)
             .accessibilityIdentifier("sidebar.settings")
-            .padding(.horizontal, 16).padding(.bottom, 12)
+            .padding(.horizontal, 18).padding(.bottom, 16)
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 2)
+        .background {
+            RoundedRectangle(cornerRadius: Radius.sidebar, style: .continuous)
+                .fill(.regularMaterial)
+                .hairlineBorder(RoundedRectangle(cornerRadius: Radius.sidebar, style: .continuous))
+                .padding(.leading, 6).padding(.trailing, 2).padding(.vertical, 6)
+                .background(Palette.canvas)
+                .ignoresSafeArea()
         }
     }
 }
@@ -129,14 +142,14 @@ private struct WorkspaceSidebar: View {
     var body: some View {
         VStack(spacing: 0) {
             MoreMenu(rt: rt)
-                .padding(.horizontal, 16).padding(.vertical, 10)
+                .padding(.horizontal, 18).padding(.bottom, 8)
             List(selection: selection) {
                 destination(.overview, "square.grid.2x2")
                 destination(.browser, "safari")
                 destination(.terminal, "terminal")
                 Section {
                     if model.visibleTabs.contains(.application), model.sidebarVisible(desktop, in: rt) {
-                        extensionRow("Claude", item: desktop, entry: nil)
+                        extensionRow(DesktopAppUX.shortName, item: desktop, entry: nil)
                             .disabled(!model.canSelectWorkspaceTab(.application))
                     }
                     ForEach(services ?? knownServices, id: \.id) { entry in
@@ -151,10 +164,10 @@ private struct WorkspaceSidebar: View {
                             .buttonStyle(.ccLinkQuiet).disabled(!model.canOpenExtensions)
                     }
                 } header: {
-                    VStack(spacing: 6) {
-                        Divider()
+                    VStack(spacing: 9) {
+                        Divider().padding(.top, 5)
                         HStack {
-                            Text("扩展")
+                            Text("扩展").font(.cc(.footnote, weight: .semibold))
                             Spacer()
                             Button { model.presentGlobalSheet(.extensions) } label: {
                                 Image(systemName: "slider.horizontal.3").frame(width: 22, height: 22)
@@ -168,7 +181,9 @@ private struct WorkspaceSidebar: View {
                 }
             }
             .listStyle(.sidebar)
-            .environment(\.defaultMinListRowHeight, 30)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 32)
+            .font(.cc(.emphasis, weight: .medium))
         }
         .onChange(of: services, initial: true) { _, current in
             guard let current else { return }
@@ -209,7 +224,7 @@ struct SidebarRow: View {
         let active = model.selectedID == rt.id
         HStack(spacing: 5) {
             Text(rt.config.displayName)
-                .font(.cc(.emphasis, weight: .semibold)).lineLimit(1)
+                .font(.cc(.workspaceName, weight: .semibold)).lineLimit(1)
             Image(systemName: "chevron.down").font(.cc(.inline, weight: .medium)).foregroundStyle(.secondary)
             Spacer(minLength: 0)
             if let flag = rt.workspaceExitFlag {

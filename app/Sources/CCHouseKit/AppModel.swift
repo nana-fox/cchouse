@@ -1420,6 +1420,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func canOpenOverviewProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> Bool {
+        selected === rt && canPresentGlobalSheet && canSelectWorkspaceTab(.terminal)
+            && rt.config.sharedFolders.contains(folder) && rt.vmState != .stopping
+            && !NodeWizard.needsBinding(rt) && (rt.vmState != .stopped || rt.powerControl.startRefusal == nil)
+    }
+
+    /// Choose the directory before setTab can open the default shell. A busy shell stays untouched.
+    func openOverviewProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> TerminalSession.ChangeDirectoryOutcome {
+        guard canOpenOverviewProject(folder, in: rt) else { return .refused }
+        let result = openTerminalProject(folder, in: rt)
+        if result == .opened || result == .needsNewTerminal { setTab(.terminal) }
+        return result
+    }
+
     /// Re-checked at the click: a folder that became unusable since the menu opened keeps the current directory.
     @discardableResult
     func openTerminalProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> TerminalSession.ChangeDirectoryOutcome {
@@ -1445,9 +1459,11 @@ final class AppModel: ObservableObject {
     }
 
     /// The directory menu's explicit 「复制命令」.
-    func copyTerminalDirectoryCommand(_ command: String) {
-        guard copyTerminalText(command) else { return }
+    @discardableResult
+    func copyTerminalDirectoryCommand(_ command: String) -> Bool {
+        guard copyTerminalText(command) else { return false }
         showToast("已复制 cd 命令，回到命令提示符后粘贴")
+        return true
     }
 
     /// Writes the terminal menu's text to the pasteboard. Tests swap in a recorder so they never touch

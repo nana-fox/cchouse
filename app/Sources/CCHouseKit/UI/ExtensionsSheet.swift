@@ -603,6 +603,10 @@ private struct ExtensionsSheetRow: View {
     var update: () -> Void
     var cancel: () -> Void = {}
 
+    private var displayName: String {
+        fallback == .desktopApp && row.id == DesktopAppRules.appID ? DesktopAppUX.shortName : row.name
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
             PluginIconView(name: row.name, artifact: artifact,
@@ -610,7 +614,7 @@ private struct ExtensionsSheetRow: View {
                            fallback: fallback, indexIcon: indexIcon)
             VStack(alignment: .leading, spacing: ExtensionRowMetrics.titleSpacing) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(row.name)
+                    Text(displayName)
                         .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
                     if let badge = row.badge {
@@ -624,7 +628,7 @@ private struct ExtensionsSheetRow: View {
                 if let sidebar {
                     Toggle("在侧栏显示", isOn: sidebar)
                         .toggleStyle(.checkbox).controlSize(.small).fixedSize()
-                        .accessibilityLabel("在侧栏显示 " + row.name)
+                        .accessibilityLabel("在侧栏显示 " + displayName)
                 }
             }
             Spacer(minLength: 8)
@@ -650,7 +654,7 @@ private struct ExtensionsSheetRow: View {
                 .disabled(true)
                 .help(reason)
         case .update:
-            CCActionMenu("操作", accessibilityLabel: "\(row.name) 操作") {
+            CCActionMenu("操作", accessibilityLabel: "\(displayName) 操作") {
                 Button(row.actionTitle, action: update)
                 if let title = row.secondaryActionTitle { Button(title, action: remove) }
             }

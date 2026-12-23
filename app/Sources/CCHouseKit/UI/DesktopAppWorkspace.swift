@@ -128,6 +128,7 @@ struct DesktopAppOpenButton: View {
     let spec: DesktopAppRowSpec
     var primary: Bool = false
     var stoppedTitle: String? = nil
+    var overview = false
     let action: () -> Void
 
     var body: some View {
@@ -141,6 +142,8 @@ struct DesktopAppOpenButton: View {
                 .help(spec.open == .disabled ? spec.help ?? spec.text : "")
             if primary {
                 button.buttonStyle(.ccPrimary)
+            } else if overview {
+                button.buttonStyle(.overviewAction)
             } else {
                 button.buttonStyle(.cc)
             }

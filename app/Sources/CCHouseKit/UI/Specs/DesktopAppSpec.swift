@@ -214,6 +214,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
 }
 
 enum DesktopAppUX {
+    static let shortName = "Claude"
     static let name = "Claude Desktop"
     static let binding = "需绑定独立网络"
     static let legacy = "这个环境建得较早，暂时装不了"

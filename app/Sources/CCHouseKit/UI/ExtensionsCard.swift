@@ -3,7 +3,7 @@ import CCHCore
 import CryptoKit
 import SwiftUI
 
-/// 概览「扩展」 (docs/ux/README.md §11.3): below 项目文件夹, only while an extension is installed or the
+/// 概览「扩展」 (docs/ux/README.md §11.3): below 文件夹访问, only while an extension is installed or the
 /// library cannot be read. Each row keeps the run switch separate from host Claude Code activation.
 struct ExtensionsCard: View {
     @EnvironmentObject var model: AppModel
@@ -104,12 +104,22 @@ struct ExtensionsCard: View {
                 Button("在侧栏显示") { model.setSidebarVisibility(true, for: .service(id), in: rt) }
                     .buttonStyle(.ccLink)
             }
-            Button(ExtensionsCardSpec.manageTitle) { _ = model.presentGlobalSheet(.extensions) }
-                .buttonStyle(.ccLink)
-                .disabled(!model.canOpenExtensions)
-                .accessibilityLabel(ExtensionsEntrySpec.title)
+            Button { _ = model.presentGlobalSheet(.extensions) } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.cc(.emphasis)).frame(width: 26, height: 26)
+            }
+            .buttonStyle(.ccLinkQuiet)
+            .disabled(!model.canOpenExtensions)
+            .accessibilityLabel(ExtensionsEntrySpec.title)
+            .help(ExtensionsCardSpec.manageTitle)
         } content: {
             VStack(spacing: 0) {
+                if let application {
+                    DesktopExtensionRow(rt: rt, name: DesktopAppUX.shortName, spec: application.spec)
+                    if content == .unreadable || (content == .rows && !rows.isEmpty) {
+                        Divider()
+                    }
+                }
                 switch content {
                 case .unreadable:
                     HStack {
@@ -122,7 +132,6 @@ struct ExtensionsCard: View {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 {
                             Rectangle().fill(Palette.hairline).frame(height: 0.5)
-                                .padding(.leading, ExtensionRowMetrics.textLeading)
                         }
                         ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec,
                                      activation: activation ?? .unknown, refresh: reads.refresh,
@@ -132,13 +141,6 @@ struct ExtensionsCard: View {
                     }
                 case .hidden:
                     EmptyView()
-                }
-                if let application {
-                    if content == .unreadable || (content == .rows && !rows.isEmpty) {
-                        Rectangle().fill(Palette.hairline).frame(height: 0.5)
-                            .padding(.leading, content == .unreadable ? 0 : ExtensionRowMetrics.textLeading)
-                    }
-                    DesktopExtensionRow(rt: rt, name: application.name, spec: application.spec)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -294,29 +296,25 @@ private struct DesktopExtensionRow: View {
                         .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
                     if !spec.text.isEmpty {
-                        Text(spec.text).font(.cc(.footnote)).monospacedDigit()
-                            .foregroundStyle(spec.red ? Palette.red : Palette.ink2)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .help(spec.help ?? "")
+                        HStack(spacing: 5) {
+                            if spec.text == "运行中" { StatusDot(color: Palette.green, size: 6) }
+                            Text(spec.text).font(.cc(.footnote)).monospacedDigit()
+                                .foregroundStyle(spec.red ? Palette.red : Palette.ink2)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .help(spec.help ?? "")
+                        }
                     }
                 }
                 .frame(minHeight: ExtensionRowMetrics.iconSlot)
                 Spacer(minLength: ExtensionRowMetrics.iconSpacing)
                 HStack(spacing: 8) {
-                    if spec.exit == .available, spec.remedy != nil || (spec.open != .disabled && spec.open != .progress) {
-                        CCActionMenu("操作", accessibilityLabel: "\(name) 操作") {
-                            actions
-                            exitButton
-                        }
-                    } else {
-                        actions
-                        if spec.exit == .available {
-                            exitButton
-                        } else if spec.exit == .progress {
-                            ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
-                        }
+                    if spec.exit == .available {
+                        exitButton
+                    } else if spec.exit == .progress {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
                     }
+                    actions
                 }
                 .fixedSize()
             }
@@ -327,6 +325,7 @@ private struct DesktopExtensionRow: View {
             }
         }
         .padding(.vertical, ExtensionRowMetrics.verticalPadding)
+        .frame(minHeight: 65)
         .accessibilityElement(children: .contain)
     }
 
@@ -343,7 +342,7 @@ private struct DesktopExtensionRow: View {
                 .buttonStyle(.cc)
                 .accessibilityLabel("安装并打开 \(name)")
         } else if spec.open != .disabled {
-            DesktopAppOpenButton(name: name, spec: spec) { model.requestDesktopOpen(rt) }
+            DesktopAppOpenButton(name: name, spec: spec, overview: true) { model.requestDesktopOpen(rt) }
         }
     }
 
@@ -384,7 +383,7 @@ private struct DesktopExtensionRow: View {
     }
 
     private var exitButton: some View {
-        Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLinkQuiet)
+        Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLink)
             .accessibilityLabel("退出 \(name)")
     }
 }
@@ -428,11 +427,14 @@ private struct ExtensionRow: View {
                         .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
                     if !statusText.isEmpty {
-                        Text(statusText)
-                            .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .help(spec.help ?? "")
+                        HStack(spacing: 5) {
+                            if statusText == "运行中" { StatusDot(color: Palette.green, size: 6) }
+                            Text(statusText)
+                                .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .help(spec.help ?? "")
+                        }
                     }
                 }
                 .frame(minHeight: ExtensionRowMetrics.iconSlot)
@@ -453,13 +455,13 @@ private struct ExtensionRow: View {
                         .buttonStyle(.ccLink)
                     case nil: EmptyView()
                     }
-                    if specAllowsOpening {
-                        Button("打开") { model.showService(id, in: rt) }
-                            .buttonStyle(.ccLinkQuiet)
-                            .accessibilityLabel("打开 " + name)
-                    }
                     if !spec.menu.isEmpty { overflow }
                     power
+                    if specAllowsOpening {
+                        Button("打开") { model.showService(id, in: rt) }
+                            .buttonStyle(.overviewAction)
+                            .accessibilityLabel("打开 " + name)
+                    }
                 }
                 .fixedSize()
             }
@@ -469,6 +471,7 @@ private struct ExtensionRow: View {
             }
         }
         .padding(.vertical, ExtensionRowMetrics.verticalPadding)
+        .frame(minHeight: 65)
         .onDisappear { feedbackReset?.cancel() }
         .alert(manualConfiguration?.title ?? DialogsModifier.errorTitle, isPresented: Binding(
             get: { manualConfiguration != nil },

@@ -31,7 +31,7 @@ The interface is in Chinese. The labels below match the controls in the app.
 1. Open cchouse and wait for system components and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试). [Troubleshooting download issues (Chinese)](https://cchouse.app/docs/troubleshooting)
 2. Click **New environment** (+ 新建环境) and enter a name. For **Dedicated network** (独立网络, the default), paste one network link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线). If you already have a backup file or backup link, press `⌘⇧R` to restore.
 3. For the web app, sign in to claude.ai in **Browser** (浏览器). For Claude Code, run `claude` in **Terminal** (终端). If it asks for authorization, press `⌘2` in the same environment, check the account and authorize. Press `⌘3` to see the result in Terminal.
-4. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The environment can read and write the folder.
+4. To work on a project, go to **Overview → Folder access → Add folder** (概览 → 文件夹访问 → + 添加文件夹). The environment can read and write the folder.
 
 The sidebar shows Overview, Browser and Terminal for the current environment. Click the environment name to start, stop, create or switch environments. Installed apps and services appear under **Extensions** (扩展). Click the sliders next to that heading to manage them. App settings are at the bottom of the sidebar.
 

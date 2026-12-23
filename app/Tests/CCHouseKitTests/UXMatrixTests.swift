@@ -1299,7 +1299,7 @@ final class UXMatrixTests: XCTestCase {
         for row in rows {
             // §9: wherever a network is still missing the button reads 绑定网络 and opens 绑定独立网络.
             let binds = row.id != "fixedNode"
-            XCTAssertEqual(row.action.title, binds ? "绑定网络" : "更换", row.id)
+            XCTAssertEqual(row.action.title, binds ? "绑定网络" : "更换出口网络", row.id)
             XCTAssertEqual(row.wizardTitle, binds ? "绑定独立网络" : "更换网络", row.id)
             XCTAssertEqual(row.action.primary, row.id.hasPrefix("pendingFixedNode"), row.id)
             // A pending fixed-network account cannot start or log in: every page points at 绑定网络 instead.

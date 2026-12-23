@@ -42,10 +42,11 @@ struct OverviewView: View {
                     ExtensionsCard(rt: rt, preview: extensionsPreview, application: application)
                 }
             }
-            .frame(maxWidth: twoColumn ? 860 : 700)
-            .padding(.horizontal, 36).padding(.top, 24).padding(.bottom, 36)
+            .frame(maxWidth: twoColumn ? 868 : 700)
+            .padding(.horizontal, twoColumn ? 30 : 20).padding(.vertical, 31)
             .frame(maxWidth: .infinity)
         }
+        .ignoresSafeArea(.container, edges: .top)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
@@ -120,20 +121,19 @@ struct Card<Content: View, Actions: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(label)
-                    .font(.cc(.footnote, weight: .medium))
-                    .tracking(0.2)
-                    .foregroundStyle(Palette.ink3)
+                    .font(.cc(.emphasis, weight: .semibold))
+                    .foregroundStyle(Palette.ink)
                 Spacer()
                 actions
             }
             .frame(minHeight: 26)
-            .padding(.bottom, 12)
+            .padding(.bottom, fillHeight ? 12 : 4)
             content
             if fillHeight {
-                Spacer(minLength: 0)
+                Spacer(minLength: 0).layoutPriority(-1)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: fillHeight ? 153 : nil, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
         .padding(.horizontal, 22).padding(.vertical, 20)
         .background(
             RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
@@ -161,11 +161,7 @@ struct ClaudeCard: View {
         let spec = ClaudeCardSpec.derive(status: s, vmState: preview?.vmState ?? rt.vmState, mode: rt.mode,
                                          needsBinding: NodeWizard.needsBinding(rt), loadError: rt.claudeStatusError)
         Card(label: spec.label, fillHeight: compact) {
-            if spec.body == .account, let s {
-                Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
-                    .font(.cc(.caption)).foregroundStyle(Palette.ink3)
-            } else if let header = spec.header {
-                // Same place as the timestamp, so it reads as where this account comes from.
+            if let header = spec.header {
                 Text(header).font(.cc(.caption)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
         } content: {
@@ -174,7 +170,7 @@ struct ClaudeCard: View {
                 if let s {
                     HStack(alignment: .center, spacing: 8) {
                         Text(s.email ?? "已登录")
-                            .font(.cc(.title, weight: .semibold))
+                            .font(.cc(.accountName, weight: .semibold))
                             .tracking(-0.2)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -183,14 +179,35 @@ struct ClaudeCard: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    .help(Fmt.relative(s.fetchedAt) + "更新")
+                    if s.email != nil {
+                        HStack(spacing: 6) {
+                            StatusDot(color: Palette.green, size: 6)
+                            Text("已登录").font(.cc(.body))
+                        }
+                        .foregroundStyle(Palette.ink2)
+                        .padding(.top, 9)
+                    }
                     if spec.missingIdentity {
                         Text(ClaudeCardSpec.missingFields)
                             .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if spec.showsUsage {
-                        Button(ClaudeCardSpec.usageTitle) { showingUsage = true }
-                            .buttonStyle(.link)
+                        Spacer(minLength: 26)
+                        Divider().padding(.bottom, 10)
+                        Button { showingUsage = true } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                Text(ClaudeCardSpec.usageTitle)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.cc(.inline, weight: .semibold))
+                            }
+                            .frame(minHeight: 25)
+                            .contentShape(Rectangle())
+                        }
+                            .buttonStyle(.ccLinkQuiet)
+                            .help(ClaudeCardSpec.cacheWarning)
                             .accessibilityHint(ClaudeCardSpec.cacheWarning)
                             .popover(isPresented: $showingUsage) {
                                 CurrentUsage(rt: rt, model: model)
@@ -497,18 +514,13 @@ struct NodeCard: View {
                                                pendingBinding: pending, networkDisplay: networkDisplay)
         return Card(label: "网络", fillHeight: compact) {
             HStack(spacing: 8) {
-                if !pending {
-                    if display.showsLastChecked {
-                        Text(probe.map { "上次检测 \(Fmt.relative($0.checkedAt))" } ?? "未检测")
-                            .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
-                            .lineLimit(1)
-                    }
+                if pending {
+                    networkButton
+                } else {
                     if rt.phase == .online { NodeProbeButton(rt: rt) }
-                    if let flaggableIP {
-                        ExitRiskMenuButton(ip: flaggableIP, flagged: flagged, rt: rt)
-                    }
+                    NetworkSettingsMenu(ip: flaggableIP, flagged: flagged, rt: rt,
+                                        checked: display.showsLastChecked ? probe.map { "上次检测  \(Fmt.relative($0.checkedAt))" } ?? "未检测" : nil)
                 }
-                networkButton
             }
         } content: {
             let endpointTooltip = pending ? nil : rt.config.proxy?.endpointLabel
@@ -522,17 +534,19 @@ struct NodeCard: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(display.primaryText)
                             .font(.cc(display.usesStatusStyle ? .display : .numeral(.l),
-                                      weight: display.usesStatusStyle ? .semibold : .medium,
-                                      design: display.usesStatusStyle ? .default : .monospaced))
+                                      weight: .semibold))
                             .monospacedDigit()
                             .tracking(display.usesStatusStyle ? -0.27 : -0.7)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                             .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
-                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if !pending, let flag = rt.workspaceExitFlag { Text(flag).accessibilityHidden(true) }
+                            Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
+                                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                                .lineLimit(1)
+                        }
+                        .font(.cc(.body)).foregroundStyle(Palette.ink2)
                         if let flagged {
                             flaggedExitBadge(flagged)
                         }
@@ -642,41 +656,49 @@ private struct RouteHopsIndicator: View {
 }
 
 /// Compact menu entry on the 网络 card for flagging/clearing exit IP risk.
-private struct ExitRiskMenuButton: View {
+private struct NetworkSettingsMenu: View {
     @EnvironmentObject var model: AppModel
-    let ip: String
+    let ip: String?
     let flagged: FlaggedExitRecord?
     let rt: AccountRuntime
+    let checked: String?
 
     var body: some View {
         Menu {
-            Button(FlaggedExitReason.kyc.menuTitle) {
-                model.requestFlagExitIP(ip, reason: .kyc, from: rt)
+            if let checked { Text(checked) }
+            Button(OverviewSpec.networkAction(mode: rt.mode, needsBinding: false).title) {
+                guard model.selected === rt, rt.overview.isEnabled(.network) else { return }
+                model.presentGlobalSheet(.replaceNode(rt))
             }
-            Button(FlaggedExitReason.banned.menuTitle) {
-                model.requestFlagExitIP(ip, reason: .banned, from: rt)
-            }
-            if flagged != nil {
+            .disabled(!rt.overview.isEnabled(.network))
+            if let ip {
                 Divider()
-                Button("清除风险标记") {
-                    model.unflagExitIP(ip)
+                Text(ip)
+                Button(FlaggedExitReason.kyc.menuTitle) {
+                    guard model.selected === rt else { return }
+                    model.requestFlagExitIP(ip, reason: .kyc, from: rt)
+                }
+                Button(FlaggedExitReason.banned.menuTitle) {
+                    guard model.selected === rt else { return }
+                    model.requestFlagExitIP(ip, reason: .banned, from: rt)
+                }
+                if flagged != nil {
+                    Button("清除风险标记") {
+                        guard model.selected === rt else { return }
+                        model.unflagExitIP(ip)
+                    }
                 }
             }
         } label: {
-            Image(systemName: flagged != nil ? "flag.fill" : "flag")
-                .font(.cc(.control, weight: .medium))
-                .foregroundStyle(flagged != nil ? Palette.dangerText : Palette.ink2)
-                .frame(width: 24, height: 24)
-                .background(
-                    Circle()
-                        .fill(flagged != nil ? Palette.dangerBg : .clear)
-                )
+            Image(systemName: "slider.horizontal.3")
+                .font(.cc(.emphasis)).frame(width: 26, height: 26)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(flagged.map { "出口风险标记：\($0.reason.label)" } ?? "标记出口风险")
-        .accessibilityLabel("标记出口风险")
+        .disabled(!model.canPresentGlobalSheet)
+        .help(rt.overview.disabledReason(.network) ?? "网络设置")
+        .accessibilityLabel("网络设置")
     }
 }
 
@@ -724,14 +746,14 @@ struct FoldersCard: View {
     @ObservedObject var rt: AccountRuntime
 
     var body: some View {
-        Card(label: "项目文件夹") {
+        Card(label: "文件夹访问") {
             HStack(spacing: 14) {
                 Toggle(isOn: Binding(get: { rt.config.samePath }, set: { model.setSamePath($0, for: rt) })) {
-                    Text("保持相同路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                    Text("沿用 Mac 路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 }
                 .toggleStyle(.checkbox).controlSize(.small)
                 .gated(.samePath, by: rt.overview, help: "在环境内使用与 Mac 相同的绝对路径（支持 Git worktree）")
-                Button { model.pickFolder(for: rt) } label: { Label("添加", systemImage: "plus") }
+                Button { model.pickFolder(for: rt) } label: { Label("添加文件夹", systemImage: "plus") }
                     .buttonStyle(.ccLink)
                     .gated(.addFolder, by: rt.overview)
             }
@@ -746,6 +768,9 @@ struct FoldersCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 2)
             } else {
+                Text(rt.vmState == .stopped ? "启动后可读写以下 Mac 文件夹" : "当前环境可读写以下 Mac 文件夹")
+                    .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                    .padding(.bottom, 3)
                 VStack(spacing: 0) {
                     ForEach(Array(rt.config.sharedFolders.enumerated()), id: \.element.id) { idx, f in
                         if idx > 0 {
@@ -760,14 +785,15 @@ struct FoldersCard: View {
     }
 }
 
-/// `.folder-row`: Mac path → ~/share/<alias>, copy-guest-path and remove buttons (撤销 in toast).
+/// Keep the Mac and guest paths distinguishable when the share uses an alias.
 struct FolderRow: View {
     @EnvironmentObject var model: AppModel
     var folder: AccountConfig.SharedFolder
     @ObservedObject var rt: AccountRuntime
     @State private var hover = false
     @State private var copyHover = false
-    @State private var delHover = false
+    @State private var directoryCommand: String?
+    @Environment(\.colorScheme) private var colorScheme
 
     struct UnavailableBadge: Equatable {
         let label: String
@@ -823,34 +849,25 @@ struct FolderRow: View {
         let unavailable = rt.folderUnavailable(folder)
         let badge = Self.unavailableBadge(for: unavailable)
         HStack(spacing: 10) {
-            HStack(spacing: 9) {
-                FolderIcon()
-                Text(hostDisplayPath)
-                    .font(.cc(.footnote, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Palette.ink)
+            FolderIcon(size: 26).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text((folder.hostPath as NSString).lastPathComponent)
+                    .font(.cc(.emphasis, weight: .medium)).foregroundStyle(Palette.ink)
                     .lineLimit(1).truncationMode(.middle)
-                    .help(hostDisplayPath)
-                Image(systemName: "arrow.right")
-                    .font(.cc(.inline, weight: .medium))
-                    .foregroundStyle(Palette.ink3)
-                Text(guestPath)
-                    .font(.cc(.footnote, design: .monospaced))
-                    .foregroundStyle(Palette.ink2)
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(guestPath)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous).fill(Palette.pillSurface))
-                    .hairlineBorder(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
+                Text(rt.config.samePath ? guestPath : hostDisplayPath)
+                    .lineLimit(1).truncationMode(.middle).help(folder.hostPath)
+                if !rt.config.samePath {
+                    Text("终端路径  \(guestPath)").lineLimit(1).truncationMode(.middle).help(guestPath)
+                }
                 if let badge {
-                    Text(badge.label)
-                        .font(.cc(.caption))
+                    Text(badge.label).font(.cc(.caption))
                         .foregroundStyle(badge.isError ? Palette.red : Palette.amber)
                         .help(badge.detail ?? "")
-                        .fixedSize()
                 }
             }
+            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             Spacer(minLength: 0)
-            HStack(spacing: 2) {
+            HStack(spacing: 14) {
                 if case .needsReauthorization? = unavailable {
                     Button("重新授权") { reauthorizeFolder() }
                         .buttonStyle(.ccLink)
@@ -864,15 +881,34 @@ struct FolderRow: View {
                 }
                 .gated(.copyPath, by: rt.overview, help: "复制路径")
                 .accessibilityLabel("复制路径")
-                // Always visible (quiet ink3), brighter on hover: never hidden until hovered.
-                actionButton("xmark", hovered: $delHover, hoverColor: Palette.ink, hoverFill: 0.06) {
-                    model.removeFolder(folder, from: rt)
+                Button("移除授权") { model.removeFolder(folder, from: rt) }
+                    .buttonStyle(.ccLinkQuiet)
+                    .gated(.removeFolder, by: rt.overview, help: "停止共享，不删除 Mac 上的文件")
+                Button("在终端打开") {
+                    if case .copyCommand(let command) = model.openOverviewProject(folder, in: rt) {
+                        directoryCommand = command
+                    }
                 }
-                .gated(.removeFolder, by: rt.overview, help: "移除")
-                .accessibilityLabel("移除")
+                .buttonStyle(.overviewAction)
+                .disabled(unavailable != nil || !model.canOpenOverviewProject(folder, in: rt))
+                .help(unavailable?.detail ?? rt.lifecycleRefusal ?? "在当前环境的终端打开")
+                .popover(isPresented: Binding(get: { directoryCommand != nil }, set: { if !$0 { directoryCommand = nil } })) {
+                    if let command = directoryCommand {
+                        let chrome = TerminalChrome(palette: model.terminalPalette(appearanceIsDark: colorScheme == .dark))
+                        TerminalCdCopyPane(chrome: chrome, command: command, copy: {
+                            directoryCommand = nil
+                            guard model.canOpenOverviewProject(folder, in: rt), rt.folderUnavailable(folder) == nil,
+                                  TerminalSession.cdCommand(for: model.projectGuestPath(folder, in: rt)) == command else { return }
+                            if model.copyTerminalDirectoryCommand(command) { model.setTab(.terminal) }
+                        }, cancel: { directoryCommand = nil })
+                        .presentationBackground(chrome.toolbar)
+                    }
+                }
             }
+            .fixedSize()
         }
-        .padding(.horizontal, 10).padding(.vertical, 8.5)
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .frame(minHeight: 65)
         .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
             .fill(hover ? Palette.controlSurface : .clear))
         .onHover { hover = $0 }
@@ -894,7 +930,7 @@ struct FolderRow: View {
                 EmptyView()
             }
             Divider()
-            Button("移除", role: .destructive) {
+            Button("移除授权", role: .destructive) {
                 model.removeFolder(folder, from: rt)
             }
             .disabled(!rt.overview.isEnabled(.removeFolder))

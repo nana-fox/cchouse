@@ -50,7 +50,7 @@
   {
     "action" : {
       "primary" : false,
-      "title" : "更换"
+      "title" : "更换出口网络"
     },
     "claudeCard" : "启动并登录",
     "id" : "fixedNode",

@@ -529,6 +529,17 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testOverviewExposesFolderAndExtensionActions() throws {
+        let tabs = try source("UI/Tabs.swift")
+        let card = try source("UI/ExtensionsCard.swift")
+        XCTAssertTrue(tabs.contains("文件夹访问"))
+        XCTAssertTrue(tabs.contains("移除授权"))
+        XCTAssertTrue(tabs.contains("在终端打开"))
+        XCTAssertTrue(tabs.contains("沿用 Mac 路径"))
+        XCTAssertTrue(card.contains("slider.horizontal.3"))
+        XCTAssertFalse(card.contains(#"CCActionMenu("操作""#))
+    }
+
     /// 「＋ 添加」 opens the folder chooser itself: no sheet, a generated alias, the sensitive-folder alert kept.
     func testSourceLintAddFolderGoesStraightToTheChooser() throws {
         XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -1281,7 +1292,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(sheet.contains("role: .destructive"), "移除 confirms with a native destructive alert")
         XCTAssertTrue(sheet.contains("Button(\"完成\")") && sheet.contains(".keyboardShortcut(.defaultAction)"))
         let card = try source("UI/ExtensionsCard.swift")
-        XCTAssertTrue(card.contains("ExtensionsCardSpec.manageTitle"), "Overview card header exposes a quiet 管理… link")
+        XCTAssertTrue(card.contains("ExtensionsCardSpec.manageTitle"), "Overview card header exposes extension management")
         XCTAssertTrue(card.contains("ExtensionRowMetrics"), "Overview card uses shared ExtensionRowMetrics")
         XCTAssertFalse(card.contains("wrapWidth"), "480pt wrap jump is removed")
         XCTAssertTrue(card.contains("BackupPassphraseClipboard.copy(address"), "the address is copied through the private-marker path")

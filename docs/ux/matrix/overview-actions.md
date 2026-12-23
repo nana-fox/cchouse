@@ -8,4 +8,4 @@
 | hostDirect | host_direct | 绑定网络 | 0 | upgrade | 绑定独立网络 | 启动并登录 |
 | pendingFixedNode-no-proxy | fixed_node | 绑定网络 | 1 | configure | 绑定独立网络 | 绑定网络后可登录 |
 | pendingFixedNode-restored | fixed_node | 绑定网络 | 1 | configure | 绑定独立网络 | 绑定网络后可登录 |
-| fixedNode | fixed_node | 更换 | 0 | replace | 更换网络 | 启动并登录 |
+| fixedNode | fixed_node | 更换出口网络 | 0 | replace | 更换网络 | 启动并登录 |
