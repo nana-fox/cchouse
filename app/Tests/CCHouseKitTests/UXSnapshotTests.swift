@@ -1154,6 +1154,18 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testSettingsGroupTerminalAndAppUpdatesIndependently() throws {
+        let source = try source("UI/PreferencesSheet.swift")
+        let start = try XCTUnwrap(source.range(of: "sectionTitle(\"终端\")"))
+        let end = try XCTUnwrap(source.range(of: "sectionTitle(\"应用更新\")"))
+        XCTAssertLessThan(start.lowerBound, end.lowerBound)
+        let terminal = source[start.upperBound..<end.lowerBound]
+        XCTAssertTrue(terminal.contains("claudeRow"))
+        XCTAssertTrue(terminal.contains("cliRow"))
+        XCTAssertFalse(terminal.contains("updateRow"))
+        XCTAssertTrue(source[end.upperBound...].contains("CCGroupBox { updateRow }"))
+    }
+
     /// 偏好设置 in its tallest states still fits the sheet limit.
     func testPreferencesFitSheetLimit() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(), runtimeUpdate: true)

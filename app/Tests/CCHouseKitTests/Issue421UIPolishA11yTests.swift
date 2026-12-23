@@ -371,8 +371,9 @@ final class Issue421UIPolishA11yTests: XCTestCase {
         XCTAssertEqual(OnboardingSpec.Slide.start.stepping(by: 1), .start)
 
         let rootView = try source("CCHouseKit/UI/RootView.swift")
-        XCTAssertTrue(rootView.contains("if !model.runtimes.isEmpty"),
-                      "SidebarView must hide empty 账号 section header when 0 accounts exist")
+        let sidebar = try XCTUnwrap(rootView.components(separatedBy: "struct SidebarView: View").dropFirst().first)
+        XCTAssertTrue(sidebar.contains("if let rt = model.selected {\n                WorkspaceSidebar(rt: rt)"),
+                      "Without an environment the sidebar must not expose workspace controls")
 
         let rename = try source("CCHouseKit/UI/RenameAccountSheet.swift")
         XCTAssertTrue(rename.contains("selectAllOnAppear: true"),

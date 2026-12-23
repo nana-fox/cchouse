@@ -351,7 +351,7 @@ enum WorkspaceBanner: Equatable {
     }
 }
 
-/// One banner + tab content, for one account (the unified toolbar lives on NavigationSplitView detail).
+/// One banner and one workspace for the selected environment.
 struct WorkspaceView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -471,7 +471,8 @@ struct MoreMenu: View {
                         } else {
                             Text(target.config.displayName)
                         }
-                        Text(target.workspaceSidebarStatus)
+                        Text(model.showsDefaultControls && model.isDefault(target)
+                             ? target.workspaceSidebarStatus + " · 命令行默认" : target.workspaceSidebarStatus)
                     }
                 }
                 Divider()

@@ -1475,6 +1475,17 @@ struct TerminalTabView: View {
                 TerminalDirectoryMenu(rt: rt, terminal: rt.terminal, chrome: chrome)
                 Spacer()
                 TerminalToolbarStatus(terminal: rt.terminal, externalSessions: rt.externalSessions, chrome: chrome)
+                Menu {
+                    Button("终端设置") { model.presentGlobalSheet(.preferences) }
+                    if model.cliInstalled {
+                        Button("复制终端命令") { model.performMoreMenuAction(.copyCommand, for: rt) }
+                    }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("终端选项").help("终端选项")
+                .disabled(!model.canPresentGlobalSheet)
             }
             .padding(.horizontal, 18)
             .frame(height: 38)

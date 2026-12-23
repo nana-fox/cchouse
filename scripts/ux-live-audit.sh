@@ -719,8 +719,8 @@ wait_and_capture "$STAGE_DIR/17-sheet-guide-light.png" sheet light cc01 overview
 # 18. Minimum-size 940x600 window
 wait_and_capture "$STAGE_DIR/18-main-minsize-940x600-light.png" main light cc01 overview "" "" 1 600 0
 
-# The segmented Picker is drawn by the native window compositor. Crop the actual
-# toolbar for L3 rather than asking the offscreen SwiftUI renderer to draw it.
+# Keep the audit filenames stable. Capture the actual workspace navigation
+# and extension rows, now in the sidebar rather than the title bar.
 swift - "$STAGE_DIR" <<'SWIFT'
 import Cocoa
 let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -734,7 +734,7 @@ for (source, destination) in pairs {
     guard let image = NSImage(contentsOf: directory.appendingPathComponent(source)),
           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
     let scale = Double(cg.width) / image.size.width
-    guard let strip = cg.cropping(to: CGRect(x: 0, y: 0, width: cg.width, height: Int(60 * scale))),
+    guard let strip = cg.cropping(to: CGRect(x: 0, y: 0, width: Int(200 * scale), height: Int(410 * scale))),
           let data = NSBitmapImageRep(cgImage: strip).representation(using: .png, properties: [:]) else { exit(1) }
     try data.write(to: directory.appendingPathComponent(destination))
 }
