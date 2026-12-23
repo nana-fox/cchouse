@@ -27,7 +27,7 @@ use super::{
     FocusIntent, Launch, LaunchKind, PendingDeeplink, Runtime, SHUTDOWN_INFLIGHT_WAIT, STOP_LIMIT,
     process, session, store, window,
 };
-use crate::protocol::read_line;
+use crate::{linux::digest::sha256_hex, protocol::read_line};
 
 pub(super) fn listen(runtime: &Arc<Runtime>) -> io::Result<()> {
     let path = Path::new(session::RUNTIME);
@@ -408,8 +408,17 @@ impl Runtime {
                 let url = match inner.launches.get_mut(&group) {
                     Some(Launch {
                         kind: LaunchKind::Deliver(slot),
+                        served,
+                        reserved_at,
                         ..
-                    }) => slot.take().ok_or_else(store::invalid)?,
+                    }) => {
+                        let url = slot.take().ok_or_else(store::invalid)?;
+                        // I-11: swap the link for its digest under the same lock.
+                        if now.saturating_duration_since(*reserved_at) < DEEPLINK_DEDUP_WINDOW {
+                            *served = Some(sha256_hex(url.as_bytes()));
+                        }
+                        url
+                    }
                     _ => return Err(store::invalid()),
                 };
                 // I-13: record focus recovery intent; evaluated on tick without blocking activation.sock.
@@ -473,6 +482,7 @@ impl Runtime {
             log_deeplink_reject(reason);
             return Err(store::invalid());
         }
+        let digest = sha256_hex(url.as_bytes());
         let key = self.request_key()?;
         self.refresh_mime_cache_if_needed();
         let reservation = {
@@ -488,10 +498,11 @@ impl Runtime {
             let now = Instant::now();
             inner.expire_deeplinks(now);
 
-            // I-11: fold exact duplicate URLs already in-flight or queued within 1s.
+            // I-11: fold exact duplicate URLs in-flight, queued or already taken within 1s.
             let duplicate = inner.launches.values().any(|launch| {
                 now.saturating_duration_since(launch.reserved_at) < DEEPLINK_DEDUP_WINDOW
-                    && matches!(&launch.kind, LaunchKind::Deliver(Some(existing)) if existing == &url)
+                    && (matches!(&launch.kind, LaunchKind::Deliver(Some(existing)) if existing == &url)
+                        || launch.served.as_ref() == Some(&digest))
             }) || inner.pending_deeplinks.iter().any(|item| {
                 now.saturating_duration_since(item.queued_at) < DEEPLINK_DEDUP_WINDOW
                     && item.url == url
