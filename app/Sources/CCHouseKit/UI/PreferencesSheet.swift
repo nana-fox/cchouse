@@ -17,6 +17,7 @@ struct PreferencesSheet: View {
     @State private var renamingPresetID: UUID? = nil
     @State private var renameDraft = ""
     @State private var presetActionError: String? = nil
+    @State private var defaultError: String?
 
     var body: some View {
         CCSheet("偏好设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
@@ -42,7 +43,12 @@ struct PreferencesSheet: View {
                             ForEach(model.runtimes) { rt in
                                 Button {
                                     guard model.runtime(rt.id) === rt else { return }
-                                    model.setDefault(rt, toast: false)
+                                    do {
+                                        try model.setDefaultAccount(rt)
+                                        defaultError = nil
+                                    } catch {
+                                        defaultError = UserErrorFormatter.prefixed("设为默认环境失败", error)
+                                    }
                                 } label: {
                                     if model.isDefault(rt) { Label(rt.config.displayName, systemImage: "checkmark") }
                                     else { Text(rt.config.displayName) }
@@ -55,6 +61,9 @@ struct PreferencesSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: 180)
                         .accessibilityLabel("命令行默认环境")
+                    }
+                    if let defaultError {
+                        NoteBox(tone: .red, text: defaultError).padding(.horizontal, 12).padding(.bottom, 10)
                     }
                 }
             }

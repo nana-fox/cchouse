@@ -22,8 +22,20 @@ extension AppModel {
             .filter { $0.state == .installed }
     }
 
+    private func preferencePrefix(_ rt: AccountRuntime) -> String {
+        "sidebar.hidden." + rt.id.rawValue + "."
+    }
+
     private func preferenceKey(_ item: SidebarDestination, in rt: AccountRuntime) -> String {
-        "sidebar.hidden." + rt.id.rawValue + "." + item.preferenceID
+        preferencePrefix(rt) + item.preferenceID
+    }
+
+    // A deleted account's slug can be reused. Never pass its hidden items to a new account.
+    func forgetSidebarPreferences(for rt: AccountRuntime) {
+        let prefix = preferencePrefix(rt)
+        for key in sidebarDefaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            sidebarDefaults.removeObject(forKey: key)
+        }
     }
 
     func sidebarVisible(_ item: SidebarDestination, in rt: AccountRuntime) -> Bool {

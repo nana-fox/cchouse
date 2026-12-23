@@ -406,7 +406,10 @@ final class PluginManager {
             try await runtime.plugins.proveStopped(plugin, owner: permit, timeout: .seconds(30))
         }
         let cleaned = try model.store.cleanUninstalledPlugin(plugin, account: account, owner: permit)
-        if cleaned { runtime.plugins.refreshListeners() }
+        if cleaned {
+            model.serviceRemoved(plugin, from: runtime)
+            runtime.plugins.refreshListeners()
+        }
         return cleaned
     }
 

@@ -1579,6 +1579,7 @@ final class AppModel: ObservableObject {
             }
             rt.finishOperation(owner)
             rt.browserOpened = false
+            self.forgetSidebarPreferences(for: rt)
             self.runtimes.removeAll { $0.id == rt.id }
             self.baseSetup?.notifyResourceAvailabilityChanged()
             self.bag[rt.id] = nil

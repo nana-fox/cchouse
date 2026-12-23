@@ -264,6 +264,11 @@ final class ExtensionsPerAccountTests: XCTestCase {
         _ = try await model.plugins.remove(entry.id, from: target)
         XCTAssertNil(model.serviceID)
         XCTAssertTrue(model.sidebarVisible(service, in: first))
+
+        _ = try await model.plugins.enable(entry.id, selection: target)
+        model.setSidebarVisibility(false, for: service, in: first)
+        _ = try await model.plugins.remove(entry.id)
+        XCTAssertTrue(model.sidebarVisible(service, in: first), "A global uninstall also clears the hidden preference")
     }
 
     func testExtensionsCardHidesWhenAccountHasNoKeyAndShowsWhenKeyExistsOrFaults() async throws {
@@ -338,12 +343,18 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
         XCTAssertTrue(model.presentGlobalSheet(.extensions))
         XCTAssertTrue(model.extensionsCatalog.targetAccount === rt)
-
+        let suite = "sidebar-delete-" + UUID().uuidString
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { model.sidebarDefaults.removePersistentDomain(forName: suite) }
+        model.setSidebarVisibility(false, for: .tab(.application), in: rt)
+        model.setSidebarVisibility(false, for: .service(Self.pluginID), in: rt)
         model.delete(rt)
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while model.runtime(rt.id) != nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
+        XCTAssertTrue(model.sidebarVisible(.tab(.application), in: rt))
+        XCTAssertTrue(model.sidebarVisible(.service(Self.pluginID), in: rt))
         XCTAssertNil(model.extensionsCatalog.targetAccount,
                      "Deleting the target account while the sheet is open must fall back to 0-account mode")
     }

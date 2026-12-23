@@ -509,6 +509,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                          backing: .buffered, defer: false)
         w.title = "cchouse"
         w.toolbarStyle = .unified
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
         w.titlebarSeparatorStyle = .none
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 940, height: 600)

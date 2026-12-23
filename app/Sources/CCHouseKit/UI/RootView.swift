@@ -15,7 +15,7 @@ struct RootView: View {
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Palette.canvas)
+                .background(Palette.canvas.ignoresSafeArea(.container, edges: .top))
         }
         .overlay(alignment: .top) { ToastView() }
         .sheet(item: $model.sheet, onDismiss: {
@@ -423,9 +423,8 @@ struct WorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationTitle("")
+        .navigationTitle(rt.config.displayName)
         .toolbarBackground(.hidden, for: .windowToolbar)
-        .ignoresSafeArea(.container, edges: .top)
         .task(id: model.capacityWarning(for: rt)) {
             if let warning = model.capacityWarning(for: rt) {
                 await model.recheckDesktopCapacity(rt, warning: warning)
@@ -441,6 +440,18 @@ struct WorkspaceView: View {
             action()
         }
         .workspaceBanner(background: Palette.dangerBg, divider: Palette.dangerBorder)
+    }
+}
+
+// Native macOS menu buttons reduce custom labels to a centered title and image.
+// Draw the account row in the button style so the read-only status remains visible.
+private struct WorkspaceButtonStyle: ButtonStyle {
+    let rt: AccountRuntime
+
+    func makeBody(configuration: Configuration) -> some View {
+        SidebarRow(rt: rt)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.65 : 1)
     }
 }
 
@@ -499,10 +510,10 @@ struct MoreMenu: View {
                 item(.delete)
             }
         } label: {
-            SidebarRow(rt: rt)
+            Text(rt.config.displayName)
         }
         .menuStyle(.button)
-        .buttonStyle(.borderless)
+        .buttonStyle(WorkspaceButtonStyle(rt: rt))
         .menuIndicator(.hidden)
         .disabled(!model.canPresentGlobalSheet)
         .help(rt.config.displayName + " · " + rt.workspaceSidebarStatus)
