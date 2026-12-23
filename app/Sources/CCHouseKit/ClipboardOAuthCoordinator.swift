@@ -66,32 +66,46 @@ final class ClipboardOAuthCoordinator {
         return false
     }
 
-    /// Host → guest when the pasteboard changed since the last push. Completion always runs.
+    // Publish text and its origin together, without putting an account identifier on the Mac clipboard.
+    // The marker survives a VM restart and disappears on a fresh Mac copy, even of identical text.
+    private static let guestOrigin = NSPasteboard.PasteboardType("com.cchouse.guest-copy")
+
+    static func writeGuestText(_ text: String, to board: NSPasteboard) -> Bool {
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string), item.setData(Data(), forType: guestOrigin) else { return false }
+        board.clearContents()
+        return board.writeObjects([item])
+    }
+
+    /// Supply a continuation only for a queued paste key. Focus and timer pushes are automatic.
     /// Suspended after a programmatic focus (terminal link, desktop follow) until `noteUserGesture`.
-    func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
-        guard rt.lifecycleRefusal == nil else { completion?(); return }
-        sendHostClipboard(to: rt, context: context(for: rt), pasteboard: hostPasteboard(), completion: completion)
+    func pushHostClipboard(to rt: AccountRuntime, beforePaste: (() -> Void)?) {
+        guard rt.lifecycleRefusal == nil else { beforePaste?(); return }
+        sendHostClipboard(to: rt, context: context(for: rt), pasteboard: hostPasteboard(), beforePaste: beforePaste)
     }
 
     func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
-                           completion: (() -> Void)?) {
+                           beforePaste: (() -> Void)?) {
         let session = clipboardSession(for: rt)
         let changeCount = pasteboard.changeCount
+        // Only the queued paste key may forward a guest copy. Skip before hostPush records
+        // this changeCount, so a focus event or timer tick cannot consume a later explicit paste.
+        if beforePaste == nil, pasteboard.types?.contains(Self.guestOrigin) == true { return }
         let readText = { self.hostClipboardText(from: pasteboard, changeCount: changeCount) }
         switch session.clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
                                           changeCount: changeCount, text: readText) {
         case .none:
             // This pasteboard state is already on its way (focus push, timer tick): a ⌘V must not overtake it.
-            if let completion, session.waiters[changeCount] != nil {
-                session.waiters[changeCount]?.append(completion)
+            if let beforePaste, session.waiters[changeCount] != nil {
+                session.waiters[changeCount]?.append(beforePaste)
             } else {
-                completion?()
+                beforePaste?()
             }
         case .tooLarge:
-            model.showToast("剪贴板内容编码后超过 1 MiB，未同步到环境"); completion?()
+            model.showToast("剪贴板内容编码后超过 1 MiB，未同步到环境"); beforePaste?()
         case .send(let req):
             let id = rt.id
-            session.waiters[changeCount] = completion.map { [$0] } ?? []
+            session.waiters[changeCount] = beforePaste.map { [$0] } ?? []
             // Capture this delivery's session. A later VM may already be waiting on the same changeCount.
             rt.guest.send(req, timeout: 2) { result in
                 if case .failure = result { session.clipboard.hostPushFailed(for: id, changeCount: changeCount) }
@@ -124,7 +138,7 @@ final class ClipboardOAuthCoordinator {
         clipboardSession(for: rt).clipboard.userGesture(rt.id)
         if wasPaused {
             model.clipboardPaused.remove(rt.id)
-            pushHostClipboard(to: rt, completion: nil)
+            pushHostClipboard(to: rt, beforePaste: nil)
         }
     }
 
@@ -136,7 +150,7 @@ final class ClipboardOAuthCoordinator {
 
     private func clipboardTick() {
         guard model.hostHooks.isAppActive(), let rt = model.selected, rt.vmState == .running, guestDisplayVisible(for: rt) else { return }
-        pushHostClipboard(to: rt, completion: nil)
+        pushHostClipboard(to: rt, beforePaste: nil)
     }
 
     func recordTerminalClipboardCopy(for rt: AccountRuntime, changeCount: Int) {
@@ -148,9 +162,8 @@ final class ClipboardOAuthCoordinator {
         switch e {
         case .clipboardChanged(let text):
             guard ClipboardPolicy.mayExchange(context(for: rt)), ClipboardPolicy.fits(text) else { return }
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(text, forType: .string)
+            let pb = hostPasteboard()
+            guard Self.writeGuestText(text, to: pb) else { return }
             clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: pb.changeCount) // don't echo it back
         case .browserOpened:
             // The guest already opened the page in its own browser. Without a user click the host only notes it

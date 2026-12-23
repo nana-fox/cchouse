@@ -515,8 +515,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         guard accepts(source), NSApp.isActive, source.window?.isKeyWindow == true, let runtime, runtime.clipboardSyncEnabled,
               content.count <= GuestProtocol.clipboardMax, let text = String(data: content, encoding: .utf8) else { return }
         let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
+        guard ClipboardOAuthCoordinator.writeGuestText(text, to: pb) else { return }
         if let onClipboardWrite {
             onClipboardWrite(pb.changeCount)
         } else {

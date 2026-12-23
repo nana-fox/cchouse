@@ -1825,14 +1825,14 @@ final class AppModel: ObservableObject {
 
     // MARK: clipboard bridge & OAuth (ClipboardOAuthCoordinator)
 
-    /// Host → guest when the pasteboard changed since the last push. Completion always runs.
-    func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
-        clipboardOAuthCoordinator.pushHostClipboard(to: rt, completion: completion)
+    /// Supply a continuation only for a queued paste key. Focus and timer pushes are automatic.
+    func pushHostClipboard(to rt: AccountRuntime, beforePaste: (() -> Void)?) {
+        clipboardOAuthCoordinator.pushHostClipboard(to: rt, beforePaste: beforePaste)
     }
 
     func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
                            completion: (() -> Void)?) {
-        clipboardOAuthCoordinator.sendHostClipboard(to: rt, context: context, pasteboard: pasteboard, completion: completion)
+        clipboardOAuthCoordinator.sendHostClipboard(to: rt, context: context, pasteboard: pasteboard, beforePaste: completion)
     }
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.

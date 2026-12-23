@@ -103,6 +103,64 @@ final class HostClipboardPushTests: XCTestCase {
         }
     }
 
+    func testSwitchDoesNotForwardGuestCopyUntilPasteInEitherDirection() throws {
+        try withGuest { first in
+            let model = first.model
+            model.hostHooks.isAppActive = { true }
+            model.hostHooks.isMainWindowKey = { true }
+            try withConnection(model: model, pasteboard: first.pasteboard, account: "other") { second in
+                defer { second.runtime.teardown(error: nil) }
+                model.tab = .browser
+                for (source, destination) in [(first, second), (second, first)] {
+                    model.selectedID = source.runtime.id
+                    first.pasteboard.clearContents()
+                    model.clipboardOAuthCoordinator.guestEvent(source.runtime, .clipboardChanged("fixture host text"))
+                    XCTAssertEqual(first.pasteboard.string(forType: .string), "fixture host text")
+
+                    model.selectedID = destination.runtime.id
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    model.noteUserGesture(destination.runtime)
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    guard try destination.drainPushes().isEmpty else {
+                        return XCTFail("Switching or clicking forwarded the previous environment's text")
+                    }
+
+                    var pasted = false
+                    model.pushHostClipboard(to: destination.runtime) { pasted = true }
+                    XCTAssertFalse(pasted)
+                    try destination.reply(to: destination.singlePush(), ok: true)
+                    XCTAssertTrue(pasted)
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    XCTAssertTrue(try destination.drainPushes().isEmpty)
+
+                    // Copying the same characters again on the Mac is a new pasteboard item.
+                    first.pasteboard.clearContents()
+                    XCTAssertTrue(first.pasteboard.setString("fixture host text", forType: .string))
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    try destination.reply(to: destination.singlePush(), ok: true)
+                }
+            }
+        }
+    }
+
+    func testGuestMarkerSurvivesRestartAndGestureWithoutConsumingPaste() throws {
+        try withGuest { guest in
+            let model = guest.model
+            model.hostHooks.isAppActive = { true }
+            model.hostHooks.isMainWindowKey = { true }
+            XCTAssertTrue(ClipboardOAuthCoordinator.writeGuestText("fixture host text", to: guest.pasteboard))
+            guest.startNextVM()
+            model.showGuestBrowser(for: guest.runtime)
+            model.noteUserGesture(guest.runtime)
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+            var completed = false
+            guest.push { completed = true }
+            XCTAssertFalse(completed)
+            try guest.reply(to: guest.singlePush(), ok: true)
+            XCTAssertTrue(completed)
+        }
+    }
+
     func testAnotherAccountStartingDoesNotResetTheFirstAccountsDelivery() throws {
         try withGuest { first in
             first.push()

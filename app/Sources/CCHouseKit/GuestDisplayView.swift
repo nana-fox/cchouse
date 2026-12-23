@@ -71,7 +71,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     var hidEventSink: ((NSEvent) -> Void)?
     /// Pushes the host clipboard to the guest, then calls back (tests stand in for AppModel and the vsock round trip).
     var pushClipboard: (AccountRuntime, @escaping () -> Void) -> Void = { rt, done in
-        if let model = AppModel.shared { model.pushHostClipboard(to: rt, completion: done) } else { done() }
+        if let model = AppModel.shared { model.pushHostClipboard(to: rt, beforePaste: done) } else { done() }
     }
     /// Opens / closes the native IME bar (tests count the calls).
     var toggleIMEAction: () -> Void = { AppModel.shared?.toggleIME() }
@@ -566,7 +566,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok { lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock) }
-        if ok, let runtime = inputRuntime { AppModel.shared?.pushHostClipboard(to: runtime, completion: nil) }
+        if ok, let runtime = inputRuntime { AppModel.shared?.pushHostClipboard(to: runtime, beforePaste: nil) }
         return ok
     }
 
