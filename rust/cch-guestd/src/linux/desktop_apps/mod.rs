@@ -4161,7 +4161,10 @@ mod tests {
     /// Receive as `pid` inside the most recently started unit.
     fn receive_last(h: &Harness, pid: i32) -> io::Result<Option<String>> {
         let (unit, _) = h.started_units.lock().unwrap().last().unwrap().clone();
-        h.pid_cgroups.lock().unwrap().insert(pid, h.group_for(&unit));
+        h.pid_cgroups
+            .lock()
+            .unwrap()
+            .insert(pid, h.group_for(&unit));
         h.runtime.local(pid, local::Local::Receive)
     }
 
@@ -4319,7 +4322,17 @@ mod tests {
         h.runtime.tick(&mut probe);
         assert!(h.runtime.inner.lock().unwrap().instance.is_none());
         open_link(&h, raw).unwrap();
-        assert_ne!(h.runtime.inner.lock().unwrap().instance.as_ref().unwrap().id, old);
+        assert_ne!(
+            h.runtime
+                .inner
+                .lock()
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .id,
+            old
+        );
         assert_eq!(receive_last(&h, 604).unwrap().as_deref(), Some(raw));
 
         // A start reported as failed stays retryable even if its link was taken.
@@ -4344,7 +4357,14 @@ mod tests {
         open_link(&h, raw).unwrap();
         receive_last(&h, 601).unwrap();
         let mut inner = h.runtime.inner.lock().unwrap();
-        assert_eq!(inner.launches.values().filter(|l| l.served.is_some()).count(), 1);
+        assert_eq!(
+            inner
+                .launches
+                .values()
+                .filter(|l| l.served.is_some())
+                .count(),
+            1
+        );
         assert!(!format!("{:?}", inner.launches).contains("secret_frag"));
         inner.expire_deeplinks(Instant::now() + DEEPLINK_DEDUP_WINDOW);
         assert!(inner.launches.values().all(|l| l.served.is_none()));
