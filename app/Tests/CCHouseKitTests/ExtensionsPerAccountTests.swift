@@ -221,6 +221,51 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
     // MARK: - Overview card filtering & desktopRowVisible
 
+    func testSidebarServiceRoutingAndIsolation() async throws {
+        let (model, paths, _) = try makeModel(accounts: [
+            ("acct1", .fixedNode, Self.diskA), ("acct2", .fixedNode, Self.diskA)
+        ])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let first = model.runtimes[0], second = model.runtimes[1]
+        model.selectedID = first.id
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let entry = try await model.plugins.addLocal(archive.path)
+        XCTAssertEqual(model.sidebarServices(for: first)?.count, 0)
+        let target = PluginAccountSelection(accountFlag: first.id.rawValue)
+        _ = try await model.plugins.enable(entry.id, selection: target)
+        _ = try await model.plugins.disable(entry.id, selection: target)
+        XCTAssertEqual(model.sidebarServices(for: first)?.map(\.id), [entry.id])
+        XCTAssertFalse(model.visibleTabs.contains(.application))
+        let before = first.plugins.settings
+        let suite = "sidebar-tests-" + UUID().uuidString
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { model.sidebarDefaults.removePersistentDomain(forName: suite) }
+        let service = SidebarDestination.service(entry.id)
+        model.setSidebarVisibility(false, for: service, in: first)
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        XCTAssertFalse(model.sidebarVisible(service, in: first))
+        XCTAssertTrue(model.sidebarVisible(service, in: second))
+        model.showService(entry.id, in: first)
+        XCTAssertEqual(model.serviceID, entry.id)
+        XCTAssertEqual(first.plugins.settings, before)
+        model.setTab(.overview)
+        XCTAssertNil(model.serviceID)
+        model.sheet = .preferences
+        model.showService(entry.id, in: first)
+        XCTAssertNil(model.serviceID)
+        model.sheet = nil
+        model.showService(entry.id, in: first)
+        model.selectedID = second.id
+        XCTAssertNil(model.serviceID)
+        model.showService(entry.id, in: first)
+        XCTAssertNil(model.serviceID)
+        model.selectedID = first.id
+        model.showService(entry.id, in: first)
+        _ = try await model.plugins.remove(entry.id, from: target)
+        XCTAssertNil(model.serviceID)
+        XCTAssertTrue(model.sidebarVisible(service, in: first))
+    }
+
     func testExtensionsCardHidesWhenAccountHasNoKeyAndShowsWhenKeyExistsOrFaults() async throws {
         let (model, paths, _) = try makeModel(accounts: [
             ("acct1", .fixedNode, Self.diskA),

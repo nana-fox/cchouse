@@ -556,7 +556,17 @@ struct ExtensionsSheet: View {
                     preview == nil ? catalog.indexIcon(for: row.id) : nil
                 }
                 let indexIcon = PluginIcon.IndexIconSource(category: application ? .app : .plugin, ref: iconRef)
+                let item: SidebarDestination = application ? .tab(.application) : .service(row.id)
+                let target = catalog.targetAccount
+                let installed = target.map { rt in
+                    application ? model.desktopPresentation(for: rt).installed != nil
+                        : model.sidebarServices(for: rt)?.contains { $0.id == row.id } == true
+                } ?? false
                 ExtensionsSheetRow(row: row, artifact: artifact, indexIcon: indexIcon,
+                                   sidebar: installed ? target.map { rt in
+                                       Binding(get: { model.sidebarVisible(item, in: rt) },
+                                               set: { model.setSidebarVisibility($0, for: item, in: rt) })
+                                   } : nil,
                                    fallback: PluginIcon.fallback(for: row.name, application: application), install: {
                     if application {
                         if let target = catalog.targetAccount, applications.hasCachedBundle {
@@ -586,6 +596,7 @@ private struct ExtensionsSheetRow: View {
     var row: ExtensionsSheetSpec.Row
     var artifact: PluginLibrary.Entry?
     var indexIcon: PluginIcon.IndexIconSource?
+    var sidebar: Binding<Bool>?
     var fallback: PluginIcon.Fallback
     var install: () -> Void
     var remove: () -> Void
@@ -612,6 +623,11 @@ private struct ExtensionsSheetRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
+            if let sidebar {
+                Toggle("在侧栏显示", isOn: sidebar)
+                    .toggleStyle(.checkbox).controlSize(.small).fixedSize()
+                    .accessibilityLabel("在侧栏显示 " + row.name)
+            }
             action
         }
         .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)

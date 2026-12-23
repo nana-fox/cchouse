@@ -112,8 +112,11 @@ final class AppModel: ObservableObject {
         willSet { if newValue != selectedID { selected?.vmView?.invalidateShortcutRouting() } }
         didSet { if oldValue != selectedID { selectionChanged() } }
     }
+    var sidebarDefaults = UserDefaults.standard
+    @Published var serviceID: String?
     @Published var tab: Tab = .overview {
         didSet {
+            if serviceID != nil { serviceID = nil }
             guard oldValue != tab else { return }
             navigationGeneration &+= 1
             desktopCoordinator.cancelFocusRequest()
@@ -898,6 +901,7 @@ final class AppModel: ObservableObject {
     }
 
     private func selectionChanged() {
+        serviceID = nil
         navigationGeneration &+= 1
         desktopCoordinator.cancelFocusRequest()
         desktopCoordinator.clearLaunchNavigation()
@@ -1171,6 +1175,10 @@ final class AppModel: ObservableObject {
     }
 
     private func reconcileWorkspaceTabs() {
+        if let id = serviceID, let rt = selected,
+           rt.lifecycleRefusal != nil || sidebarServices(for: rt)?.contains(where: { $0.id == id }) == false {
+            serviceID = nil
+        }
         let tabs = visibleTabs
         if tabs != lastWorkspaceTabs {
             selected?.vmView?.invalidateShortcutRouting()

@@ -103,47 +103,99 @@ private struct WorkspaceSidebar: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
-    private var selection: Binding<AppModel.Tab?> {
-        Binding(get: { model.visibleTab }, set: { target in
-            guard let target, model.selected === rt, model.canSelectWorkspaceTab(target) else { return }
-            model.setTab(target)
+    @State private var knownServices: [PluginLibrary.Entry] = []
+    private var services: [PluginLibrary.Entry]? { model.sidebarServices(for: rt) }
+    private var desktop: SidebarDestination { .tab(.application) }
+
+    private var selection: Binding<SidebarDestination?> {
+        Binding(get: {
+            if let id = model.serviceID { return .service(id) }
+            return .tab(model.visibleTab)
+        }, set: { target in
+            guard let target, model.selected === rt, model.canPresentGlobalSheet else { return }
+            switch target {
+            case .tab(let tab):
+                guard model.canSelectWorkspaceTab(tab) else { return }
+                model.setTab(tab)
+                if tab == .application, rt.desktopAppProjection.installed?.hasWindow != true,
+                   model.desktopRow(for: rt)?.spec.open == .current {
+                    model.requestDesktopOpen(rt)
+                }
+            case .service(let id): model.showService(id, in: rt)
+            }
         })
     }
 
     var body: some View {
         VStack(spacing: 0) {
             MoreMenu(rt: rt)
-                .padding(.horizontal, 14).padding(.vertical, 10)
+                .padding(.horizontal, 16).padding(.vertical, 10)
             List(selection: selection) {
                 destination(.overview, "square.grid.2x2")
                 destination(.browser, "safari")
                 destination(.terminal, "terminal")
                 Section {
-                    if model.visibleTabs.contains(.application) {
-                        Label("Claude", systemImage: "macwindow").tag(AppModel.Tab.application)
+                    if model.visibleTabs.contains(.application), model.sidebarVisible(desktop, in: rt) {
+                        extensionRow("Claude", item: desktop, entry: nil)
+                            .disabled(!model.canSelectWorkspaceTab(.application))
+                    }
+                    ForEach(services ?? knownServices, id: \.id) { entry in
+                        let item = SidebarDestination.service(entry.id)
+                        if model.sidebarVisible(item, in: rt) {
+                            extensionRow(entry.name, item: item, entry: entry)
+                                .disabled(services == nil || rt.lifecycleRefusal != nil)
+                        }
+                    }
+                    if services == nil || model.desktopPresentation(for: rt).recordUnreadable {
+                        Button("检查扩展") { model.presentGlobalSheet(.extensions) }
+                            .buttonStyle(.ccLinkQuiet).disabled(!model.canOpenExtensions)
                     }
                 } header: {
-                    HStack {
-                        Text("扩展")
-                        Spacer()
-                        Button { model.presentGlobalSheet(.extensions) } label: {
-                            Image(systemName: "slider.horizontal.3").frame(width: 24, height: 24)
+                    VStack(spacing: 6) {
+                        Divider()
+                        HStack {
+                            Text("扩展")
+                            Spacer()
+                            Button { model.presentGlobalSheet(.extensions) } label: {
+                                Image(systemName: "slider.horizontal.3").frame(width: 22, height: 22)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("管理扩展")
+                            .help("管理扩展")
+                            .disabled(!model.canOpenExtensions)
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("管理扩展")
-                        .help("管理扩展")
-                        .disabled(!model.canOpenExtensions)
                     }
                 }
             }
             .listStyle(.sidebar)
             .environment(\.defaultMinListRowHeight, 30)
         }
+        .onChange(of: services, initial: true) { _, current in
+            guard let current else { return }
+            knownServices = current
+        }
     }
 
+    private func extensionRow(_ name: String, item: SidebarDestination, entry: PluginLibrary.Entry?) -> some View {
+        let icon = entry.flatMap { model.plugins.indexIcon(for: $0.id) }
+        let desktopIcon = model.store.desktopCatalog.index?.apps.first { $0.id == DesktopAppRules.appID }?.icon
+        return Label {
+            Text(name).lineLimit(1).truncationMode(.tail)
+        } icon: {
+            PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20,
+                           fallback: entry == nil ? .desktopApp : nil,
+                           indexIcon: .init(category: entry == nil ? .app : .plugin,
+                                            ref: entry == nil ? desktopIcon : icon))
+        }
+        .tag(item).help(name)
+        .contextMenu {
+            Button("从侧栏隐藏") { model.setSidebarVisibility(false, for: item, in: rt) }
+            Button("管理扩展") { model.presentGlobalSheet(.extensions) }.disabled(!model.canOpenExtensions)
+        }
+    }
     private func destination(_ tab: AppModel.Tab, _ icon: String) -> some View {
         Label(tab.title, systemImage: icon)
-            .tag(tab)
+            .tag(SidebarDestination.tab(tab))
             .disabled(!model.canSelectWorkspaceTab(tab))
             .accessibilityIdentifier("sidebar." + tab.rawValue)
     }
@@ -352,7 +404,15 @@ struct WorkspaceView: View {
             ZStack {
                 let visibleTab = model.visibleTab
                 switch visibleTab {
-                case .overview: OverviewView(rt: rt)
+                case .overview:
+                    if let id = model.serviceID {
+                        ScrollView {
+                            ExtensionsCard(rt: rt, serviceID: id)
+                                .frame(maxWidth: 700).padding(32).frame(maxWidth: .infinity)
+                        }.id(id)
+                    } else {
+                        OverviewView(rt: rt)
+                    }
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
                 case .application: DesktopAppWorkspace(rt: rt)
@@ -364,6 +424,8 @@ struct WorkspaceView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("")
+        .toolbarBackground(.hidden, for: .windowToolbar)
+        .ignoresSafeArea(.container, edges: .top)
         .task(id: model.capacityWarning(for: rt)) {
             if let warning = model.capacityWarning(for: rt) {
                 await model.recheckDesktopCapacity(rt, warning: warning)
@@ -438,7 +500,8 @@ struct MoreMenu: View {
         } label: {
             SidebarRow(rt: rt)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .disabled(!model.canPresentGlobalSheet)
         .help(rt.config.displayName + " · " + rt.workspaceSidebarStatus)

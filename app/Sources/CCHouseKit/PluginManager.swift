@@ -342,6 +342,7 @@ final class PluginManager {
     func remove(_ id: String, from selection: PluginAccountSelection) async throws
         -> (account: AccountID, hostRestore: HostPluginActivation.RestoreResult) {
         let change = try beginChange(id, selection: selection, action: .removeFromAccount)
+        model.serviceRemoved(id, from: change.runtime)
         defer { change.runtime.finishPluginEdit(change.owner) }
         try await change.runtime.plugins.proveStopped(id, owner: change.owner,
                                                       timeout: Self.disableTimeout(vm: change.initialState))

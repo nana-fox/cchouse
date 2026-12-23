@@ -8,6 +8,7 @@ import SwiftUI
 struct ExtensionsCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    var serviceID: String?
     /// Snapshot tests pin the rows instead of projecting a live VM.
     var preview: Preview?
     var application: (name: String, spec: DesktopAppRowSpec)?
@@ -99,6 +100,10 @@ struct ExtensionsCard: View {
     var body: some View {
         let account = preview == nil && content == .rows ? rt.id : nil
         Card(label: ExtensionsCardSpec.title) {
+            if let id = serviceID, !model.sidebarVisible(.service(id), in: rt) {
+                Button("在侧栏显示") { model.setSidebarVisibility(true, for: .service(id), in: rt) }
+                    .buttonStyle(.ccLink)
+            }
             Button(ExtensionsCardSpec.manageTitle) { _ = model.presentGlobalSheet(.extensions) }
                 .buttonStyle(.ccLink)
                 .disabled(!model.canOpenExtensions)
@@ -120,7 +125,10 @@ struct ExtensionsCard: View {
                                 .padding(.leading, ExtensionRowMetrics.textLeading)
                         }
                         ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec,
-                                     activation: activation ?? .unknown, refresh: reads.refresh)
+                                     activation: activation ?? .unknown, refresh: reads.refresh,
+                                     specAllowsOpening: serviceID == nil && preview == nil &&
+                                         rt.lifecycleRefusal == nil && rt.plugins.settings != .unreadable &&
+                                         row.entry?.state == .installed)
                     }
                 case .hidden:
                     EmptyView()
@@ -158,6 +166,7 @@ struct ExtensionsCard: View {
     }
 
     private var content: ExtensionsCardSpec.Content {
+        if serviceID != nil, rt.plugins.settings == .unreadable { return .unreadable }
         switch preview {
         case .unreadable?: return .unreadable
         case .rows?: return .rows
@@ -171,7 +180,8 @@ struct ExtensionsCard: View {
         }
         guard let library = model.store.pluginLibrary else { return [] }
         let activeAccountName = activation?.reference.flatMap { model.runtime($0.account)?.config.displayName }
-        return ExtensionsCardSpec.visiblePlugins(in: library, settings: rt.plugins.settings).map { entry in
+        return ExtensionsCardSpec.visiblePlugins(in: library, settings: rt.plugins.settings)
+            .filter { serviceID == nil || $0.id == serviceID }.map { entry in
             let facts = Self.facts(entry, rt: rt, activation: activation, activeAccountName: activeAccountName)
             return (id: entry.id, name: entry.name, entry: entry, spec: .derive(facts, name: entry.name))
         }
@@ -401,6 +411,7 @@ private struct ExtensionRow: View {
     let spec: PluginRowSpec
     let activation: HostActivationSnapshot
     let refresh: () -> Void
+    let specAllowsOpening: Bool
     @State private var feedback: String?
     @State private var feedbackReset: Task<Void, Never>?
     @State private var manualConfiguration: ExtensionsCard.ManualConfiguration?
@@ -441,6 +452,11 @@ private struct ExtensionRow: View {
                         }
                         .buttonStyle(.ccLink)
                     case nil: EmptyView()
+                    }
+                    if specAllowsOpening {
+                        Button("打开") { model.showService(id, in: rt) }
+                            .buttonStyle(.ccLinkQuiet)
+                            .accessibilityLabel("打开 " + name)
                     }
                     if !spec.menu.isEmpty { overflow }
                     power
