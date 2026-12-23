@@ -81,6 +81,14 @@ struct AccountStatusSpec: Equatable {
         }
     }
 
+    // The probe returns either a country code or "city, CC". Never infer a country from a city.
+    static func flag(for location: String) -> String? {
+        guard let code = location.components(separatedBy: ",").last?.trimmingCharacters(in: .whitespaces),
+              code.utf8.count == 2, code.utf8.allSatisfy({ (65...90).contains($0) }),
+              Locale.Region.isoRegions.contains(Locale.Region(code)) else { return nil }
+        return code.unicodeScalars.compactMap { UnicodeScalar(0x1F1E6 + $0.value - 65) }.map(String.init).joined()
+    }
+
     private static func usableLocation(_ location: String) -> String? {
         let city = location.split(separator: ",", maxSplits: 1).first?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,6 +112,12 @@ extension AccountRuntime {
                        connecting: networkDisplay == .connecting,
                        verifyingExit: networkDisplay == .wakeVerifying,
                        networkDegraded: networkDegraded)
+    }
+
+    var workspaceExitFlag: String? {
+        guard accountStatus.dot == .online, (bootedMode ?? mode) == .fixedNode,
+              let location = displayedProbe?.location else { return nil }
+        return AccountStatusSpec.flag(for: location)
     }
 
     var workspaceSidebarStatus: String { accountStatus.long }

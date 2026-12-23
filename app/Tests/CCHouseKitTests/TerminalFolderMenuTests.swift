@@ -54,6 +54,51 @@ final class TerminalFolderMenuTests: XCTestCase {
         }
     }
 
+    func testOverviewOpensAuthorizedDirectoryBeforeShowingTheTerminal() throws {
+        let rt = try prepare([("one", "one"), ("two", "two")])
+        rt.vmState = .running
+        defer { rt.vmState = .stopped }
+        rt.setMountedSharesForTests(["two"])
+        let folders = rt.config.sharedFolders
+        XCTAssertEqual(model.openOverviewProject(folders[0], in: rt), .refused)
+        XCTAssertEqual(model.visibleTab, .overview)
+        XCTAssertEqual(model.openOverviewProject(folders[1], in: rt), .opened)
+        XCTAssertEqual(rt.terminal.cwd, folders[1].guestMount)
+        XCTAssertEqual(model.visibleTab, .terminal)
+    }
+
+    func testOverviewProjectRemembersFolderUntilExplicitNewShell() throws {
+        let rt = try prepare([("first", "first"), ("second", "second")])
+        rt.vmState = .running
+        defer { rt.vmState = .stopped }
+        let target = rt.config.sharedFolders[1]
+        rt.terminal.cwd = rt.config.sharedFolders[0].guestMount
+        rt.terminal.recordConnectFailureForTests("refused")
+        XCTAssertEqual(model.openOverviewProject(target, in: rt), .needsNewTerminal)
+        XCTAssertEqual(model.visibleTab, .terminal)
+        XCTAssertTrue(rt.terminal.needsExplicitNewSession)
+        XCTAssertFalse(rt.terminal.connecting)
+        rt.terminal.openNewShell()
+        XCTAssertEqual(rt.terminal.cwd, target.guestMount)
+    }
+
+    func testOverviewProjectChecksCurrentAuthorizationAndDoesNotTypeIntoBusyTerminal() throws {
+        let rt = try prepare([("a doc", "doc")])
+        let current = rt.config.sharedFolders[0]
+        var stale = current
+        stale.hostPath += "-old"
+        XCTAssertEqual(model.openOverviewProject(stale, in: rt), .refused)
+        model.sheet = .preferences
+        XCTAssertEqual(model.openOverviewProject(current, in: rt), .refused)
+        model.sheet = nil
+        let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
+        _ = pty.frames(1)
+        model.copyTerminalText = { _ in XCTFail("Must wait for an explicit copy"); return false }
+        XCTAssertEqual(model.openOverviewProject(current, in: rt), .copyCommand("cd '\(current.guestMount)'"))
+        XCTAssertTrue(pty.frames(1, timeout: 0.2).isEmpty)
+        XCTAssertEqual(model.visibleTab, .overview)
+    }
+
     /// #235: a project moved away on the Mac is shown but can't be picked; restoring the path brings it back.
     func testMovedProjectIsUnavailableInTheMenuUntilItsPathReturns() throws {
         let rt = try prepare([("kept", "kept"), ("moved", "moved")])

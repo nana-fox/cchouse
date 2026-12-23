@@ -1302,7 +1302,7 @@ final class UXMatrixTests: XCTestCase {
         for row in rows {
             // §9: wherever a network is still missing the button reads 绑定网络 and opens 绑定独立网络.
             let binds = row.id != "fixedNode"
-            XCTAssertEqual(row.action.title, binds ? "绑定网络" : "更换", row.id)
+            XCTAssertEqual(row.action.title, binds ? "绑定网络" : "更换出口网络", row.id)
             XCTAssertEqual(row.wizardTitle, binds ? "绑定独立网络" : "更换网络", row.id)
             XCTAssertEqual(row.action.primary, row.id.hasPrefix("pendingFixedNode"), row.id)
             // A pending fixed-network account cannot start or log in: every page points at 绑定网络 instead.
@@ -1430,10 +1430,10 @@ final class UXMatrixTests: XCTestCase {
             Row(concept: "备份加密用的字串", surface: "导出备份", text: ExportSheetSpec.uploadingNote),
             Row(concept: "在线分享的加密备份", surface: "导出备份", text: ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).extraTitle ?? "—"),
             Row(concept: "环境的出口设置", surface: "概览控件", text: OverviewSpec.Control.network.rawValue),
-            Row(concept: "环境网络断开", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
+            Row(concept: "环境网络断开", surface: "侧栏 / 环境菜单 / 菜单栏", text: paused),
             Row(concept: "环境网络断开", surface: "浏览器遮罩", text: paused),
             Row(concept: "环境网络断开", surface: "工作区横幅", text: DisconnectBanner.title),
-            Row(concept: "环境关机", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
+            Row(concept: "环境关机", surface: "环境菜单 / 侧栏右键", text: PowerControlSpec.title(.running)),
             Row(concept: "环境关机", surface: "确认框", text: AppModel.ActiveTerminalAction.shutdown.rawValue),
             Row(concept: "环境已关机", surface: "浏览器 / 终端 / 桌面工作区", text: StoppedPage.title),
             Row(concept: "给环境绑定网络", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),

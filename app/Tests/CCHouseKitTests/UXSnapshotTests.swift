@@ -529,6 +529,19 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testOverviewExposesFolderAndExtensionActions() throws {
+        let tabs = try source("UI/Tabs.swift")
+        let card = try source("UI/ExtensionsCard.swift")
+        let workspace = try source("UI/DesktopAppWorkspace.swift")
+        XCTAssertTrue(workspace.contains("StoppedPage.title : DesktopAppUX.shortName"))
+        XCTAssertTrue(tabs.contains("文件夹访问"))
+        XCTAssertTrue(tabs.contains("移除授权"))
+        XCTAssertTrue(tabs.contains("在终端打开"))
+        XCTAssertTrue(tabs.contains("沿用 Mac 路径"))
+        XCTAssertTrue(card.contains("slider.horizontal.3"))
+        XCTAssertFalse(card.contains(#"CCActionMenu("操作""#))
+    }
+
     /// 「＋ 添加」 opens the folder chooser itself: no sheet, a generated alias, the sensitive-folder alert kept.
     func testSourceLintAddFolderGoesStraightToTheChooser() throws {
         XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -1154,6 +1167,18 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testSettingsGroupTerminalAndAppUpdatesIndependently() throws {
+        let source = try source("UI/PreferencesSheet.swift")
+        let start = try XCTUnwrap(source.range(of: "sectionTitle(\"终端\")"))
+        let end = try XCTUnwrap(source.range(of: "sectionTitle(\"应用更新\")"))
+        XCTAssertLessThan(start.lowerBound, end.lowerBound)
+        let terminal = source[start.upperBound..<end.lowerBound]
+        XCTAssertTrue(terminal.contains("claudeRow"))
+        XCTAssertTrue(terminal.contains("cliRow"))
+        XCTAssertFalse(terminal.contains("updateRow"))
+        XCTAssertTrue(source[end.upperBound...].contains("CCGroupBox { updateRow }"))
+    }
+
     /// 偏好设置 in its tallest states still fits the sheet limit.
     func testPreferencesFitSheetLimit() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(), runtimeUpdate: true)
@@ -1269,7 +1294,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(sheet.contains("role: .destructive"), "移除 confirms with a native destructive alert")
         XCTAssertTrue(sheet.contains("Button(\"完成\")") && sheet.contains(".keyboardShortcut(.defaultAction)"))
         let card = try source("UI/ExtensionsCard.swift")
-        XCTAssertTrue(card.contains("ExtensionsCardSpec.manageTitle"), "Overview card header exposes a quiet 管理… link")
+        XCTAssertTrue(card.contains("ExtensionsCardSpec.manageTitle"), "Overview card header exposes extension management")
         XCTAssertTrue(card.contains("ExtensionRowMetrics"), "Overview card uses shared ExtensionRowMetrics")
         XCTAssertFalse(card.contains("wrapWidth"), "480pt wrap jump is removed")
         XCTAssertTrue(card.contains("BackupPassphraseClipboard.copy(address"), "the address is copied through the private-marker path")
@@ -1504,17 +1529,15 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(backupSheets.contains("RestoreSheetSpec.failedNodeNote"))
     }
 
-    func testWorkspaceViewOwnsLiveToolbarAndTitles() throws {
+    func testWorkspaceKeepsLifecycleGuardsWithoutDuplicateToolbar() throws {
         let rootView = try source("UI/RootView.swift")
         let rootBody = rootView.components(separatedBy: "struct SidebarView: View").first ?? ""
         XCTAssertFalse(rootBody.contains(".toolbar { workspaceToolbar }"), "RootView must not host rt-dependent toolbar outside WorkspaceView")
         let workspaceTail = try XCTUnwrap(rootView.components(separatedBy: "struct WorkspaceView: View").dropFirst().first)
-        let workspaceBounds = workspaceTail.components(separatedBy: "struct WorkspaceTabPicker: View")
-        XCTAssertEqual(workspaceBounds.count, 2, "WorkspaceTabPicker bounds the WorkspaceView source checks")
-        let workspaceSection = workspaceBounds[0]
-        XCTAssertTrue(workspaceSection.contains(".navigationTitle(rt.config.displayName)"))
-        XCTAssertTrue(workspaceSection.contains(".navigationSubtitle(rt.workspaceToolbarStatus)"))
-        XCTAssertTrue(workspaceSection.contains(".toolbar { workspaceToolbar }"))
+        XCTAssertFalse(workspaceTail.contains(".toolbar { workspaceToolbar }"))
+        XCTAssertFalse(workspaceTail.contains("WorkspaceTabPicker("))
+        XCTAssertTrue(workspaceTail.contains("workspaceBootOverlay(for:"))
+        XCTAssertTrue(workspaceTail.contains("WorkspaceBanner.pick("))
 
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
         defer { dispose(model, root) }

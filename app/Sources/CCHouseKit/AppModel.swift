@@ -112,8 +112,11 @@ final class AppModel: ObservableObject {
         willSet { if newValue != selectedID { selected?.vmView?.invalidateShortcutRouting() } }
         didSet { if oldValue != selectedID { selectionChanged() } }
     }
+    var sidebarDefaults = UserDefaults.standard
+    @Published var serviceID: String?
     @Published var tab: Tab = .overview {
         didSet {
+            if serviceID != nil { serviceID = nil }
             guard oldValue != tab else { return }
             navigationGeneration &+= 1
             desktopCoordinator.cancelFocusRequest()
@@ -316,6 +319,7 @@ final class AppModel: ObservableObject {
         let loaded = store.loadAllReporting()
         runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store) }
         runtimes.forEach(wire)
+        reconcileRecoveredSidebarItems()
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
         let resolvedInputs = baseSetupInputs ?? (try? BaseSetup.Inputs.bundled(
@@ -863,10 +867,7 @@ final class AppModel: ObservableObject {
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
         rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() ?? true }
         rt.onGuestEvent = { [weak self] rt, e in self?.clipboardOAuthCoordinator.guestEvent(rt, e) }
-        rt.terminal.onClipboardWrite = { [weak self, weak rt] changeCount in
-            guard let self, let rt else { return }
-            self.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
-        }
+        rt.terminal.hostPasteboard = { [weak self] in self?.clipboardOAuthCoordinator.hostPasteboard() ?? .general }
         rt.onBindingRetryConfigChanged = { [weak self] in
             self?.showToast("环境设置已变化，请重新绑定网络，或将此环境关机后再启动。", duration: 6)
         }
@@ -898,6 +899,7 @@ final class AppModel: ObservableObject {
     }
 
     private func selectionChanged() {
+        serviceID = nil
         navigationGeneration &+= 1
         desktopCoordinator.cancelFocusRequest()
         desktopCoordinator.clearLaunchNavigation()
@@ -1171,6 +1173,10 @@ final class AppModel: ObservableObject {
     }
 
     private func reconcileWorkspaceTabs() {
+        if let id = serviceID, let rt = selected,
+           rt.lifecycleRefusal != nil || sidebarServices(for: rt)?.contains(where: { $0.id == id }) == false {
+            serviceID = nil
+        }
         let tabs = visibleTabs
         if tabs != lastWorkspaceTabs {
             selected?.vmView?.invalidateShortcutRouting()
@@ -1414,6 +1420,22 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func canOpenOverviewProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> Bool {
+        selected === rt && canPresentGlobalSheet && canSelectWorkspaceTab(.terminal)
+            && rt.config.sharedFolders.contains(folder) && rt.vmState != .stopping
+            && !NodeWizard.needsBinding(rt) && (rt.vmState != .stopped || rt.powerControl.startRefusal == nil)
+    }
+
+    /// Choose the directory before setTab can open the default shell. A busy shell stays untouched.
+    func openOverviewProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> TerminalSession.ChangeDirectoryOutcome {
+        guard canOpenOverviewProject(folder, in: rt) else { return .refused }
+        let result = openTerminalProject(folder, in: rt)
+        // Keep the requested directory for 「新开终端」 without reopening an ended connection.
+        if result == .needsNewTerminal { rt.terminal.cwd = projectGuestPath(folder, in: rt) }
+        if result == .opened || result == .needsNewTerminal { setTab(.terminal) }
+        return result
+    }
+
     /// Re-checked at the click: a folder that became unusable since the menu opened keeps the current directory.
     @discardableResult
     func openTerminalProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> TerminalSession.ChangeDirectoryOutcome {
@@ -1439,9 +1461,11 @@ final class AppModel: ObservableObject {
     }
 
     /// The directory menu's explicit 「复制命令」.
-    func copyTerminalDirectoryCommand(_ command: String) {
-        guard copyTerminalText(command) else { return }
+    @discardableResult
+    func copyTerminalDirectoryCommand(_ command: String) -> Bool {
+        guard copyTerminalText(command) else { return false }
         showToast("已复制 cd 命令，回到命令提示符后粘贴")
+        return true
     }
 
     /// Writes the terminal menu's text to the pasteboard. Tests swap in a recorder so they never touch
@@ -1571,6 +1595,7 @@ final class AppModel: ObservableObject {
             }
             rt.finishOperation(owner)
             rt.browserOpened = false
+            self.forgetSidebarPreferences(for: rt)
             self.runtimes.removeAll { $0.id == rt.id }
             self.baseSetup?.notifyResourceAvailabilityChanged()
             self.bag[rt.id] = nil
@@ -1815,24 +1840,20 @@ final class AppModel: ObservableObject {
 
     // MARK: clipboard bridge & OAuth (ClipboardOAuthCoordinator)
 
-    /// Host → guest when the pasteboard changed since the last push. Completion always runs.
-    func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
-        clipboardOAuthCoordinator.pushHostClipboard(to: rt, completion: completion)
+    /// Supply a continuation only for a queued paste key. Focus and timer pushes are automatic.
+    func pushHostClipboard(to rt: AccountRuntime, beforePaste: (() -> Void)?) {
+        clipboardOAuthCoordinator.pushHostClipboard(to: rt, beforePaste: beforePaste)
     }
 
     func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
                            completion: (() -> Void)?) {
-        clipboardOAuthCoordinator.sendHostClipboard(to: rt, context: context, pasteboard: pasteboard, completion: completion)
+        clipboardOAuthCoordinator.sendHostClipboard(to: rt, context: context, pasteboard: pasteboard, beforePaste: completion)
     }
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
     func noteUserGesture(_ rt: AccountRuntime) {
         desktopCoordinator.noteUserGesture(for: rt)
         clipboardOAuthCoordinator.noteUserGesture(rt)
-    }
-
-    func recordTerminalClipboardCopy(for rt: AccountRuntime, changeCount: Int) {
-        clipboardOAuthCoordinator.recordTerminalClipboardCopy(for: rt, changeCount: changeCount)
     }
 
     /// 「在终端中登录」 (#17, #233).

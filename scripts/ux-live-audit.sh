@@ -700,9 +700,10 @@ wait_and_capture "$STAGE_DIR/08-main-dark.png" main dark cc01 overview
 # - 11: cc01 cached-only (no account install key/record) -> overview hides「扩展」card
 # - 12: cc01 installed (narrow dark) -> overview shows「扩展」card with service & desktop rows
 # - 14: local account without installed extensions -> overview hides「扩展」card
-wait_and_capture "$STAGE_DIR/09-extensions-groups-light.png" sheet light cc01 overview extensions window
+# The window fixture persists a service install in this temporary home. Capture cached-only states first.
 wait_and_capture "$STAGE_DIR/10-extensions-independent-failure-dark.png" sheet dark cc01 overview extensions cached 1
 wait_and_capture "$STAGE_DIR/11-extensions-card-cached-light.png" main light cc01 overview "" cached
+wait_and_capture "$STAGE_DIR/09-extensions-groups-light.png" sheet light cc01 overview extensions window
 wait_and_capture "$STAGE_DIR/12-extensions-card-installed-narrow-dark.png" main dark cc01 overview "" installed 1
 wait_and_capture "$STAGE_DIR/13-application-workspace-narrow-light.png" main light cc01 application "" installed 1
 wait_and_capture "$STAGE_DIR/14-extensions-other-account-dark.png" main dark local overview "" installed
@@ -719,8 +720,8 @@ wait_and_capture "$STAGE_DIR/17-sheet-guide-light.png" sheet light cc01 overview
 # 18. Minimum-size 940x600 window
 wait_and_capture "$STAGE_DIR/18-main-minsize-940x600-light.png" main light cc01 overview "" "" 1 600 0
 
-# The segmented Picker is drawn by the native window compositor. Crop the actual
-# toolbar for L3 rather than asking the offscreen SwiftUI renderer to draw it.
+# Keep the audit filenames stable. Capture the actual workspace navigation
+# and extension rows, now in the sidebar rather than the title bar.
 swift - "$STAGE_DIR" <<'SWIFT'
 import Cocoa
 let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -734,7 +735,7 @@ for (source, destination) in pairs {
     guard let image = NSImage(contentsOf: directory.appendingPathComponent(source)),
           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
     let scale = Double(cg.width) / image.size.width
-    guard let strip = cg.cropping(to: CGRect(x: 0, y: 0, width: cg.width, height: Int(60 * scale))),
+    guard let strip = cg.cropping(to: CGRect(x: 0, y: 0, width: Int(200 * scale), height: Int(410 * scale))),
           let data = NSBitmapImageRep(cgImage: strip).representation(using: .png, properties: [:]) else { exit(1) }
     try data.write(to: directory.appendingPathComponent(destination))
 }

@@ -342,6 +342,7 @@ final class PluginManager {
     func remove(_ id: String, from selection: PluginAccountSelection) async throws
         -> (account: AccountID, hostRestore: HostPluginActivation.RestoreResult) {
         let change = try beginChange(id, selection: selection, action: .removeFromAccount)
+        model.serviceRemoved(id, from: change.runtime)
         defer { change.runtime.finishPluginEdit(change.owner) }
         try await change.runtime.plugins.proveStopped(id, owner: change.owner,
                                                       timeout: Self.disableTimeout(vm: change.initialState))
@@ -405,7 +406,10 @@ final class PluginManager {
             try await runtime.plugins.proveStopped(plugin, owner: permit, timeout: .seconds(30))
         }
         let cleaned = try model.store.cleanUninstalledPlugin(plugin, account: account, owner: permit)
-        if cleaned { runtime.plugins.refreshListeners() }
+        if cleaned {
+            model.serviceRemoved(plugin, from: runtime)
+            runtime.plugins.refreshListeners()
+        }
         return cleaned
     }
 

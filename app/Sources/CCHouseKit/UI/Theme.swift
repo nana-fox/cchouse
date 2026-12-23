@@ -20,6 +20,8 @@ struct CCType {
     static let footnote = Self(size: 12)
     static let body = Self(size: 13)
     static let emphasis = Self(size: 13.5)
+    static let workspaceName = Self(size: 14)
+    static let accountName = Self(size: 20)
     static let title = Self(size: 16)
     static let display = Self(size: 18)
 
@@ -48,6 +50,7 @@ enum Radius {
     static let control: CGFloat = 8
     static let field: CGFloat = 10
     static let card: CGFloat = 14
+    static let sidebar: CGFloat = 18
 }
 
 /// Adaptive macOS design tokens (Light / Dark).
@@ -192,9 +195,10 @@ struct CCButtonStyle: ButtonStyle {
     enum Kind { case normal, primary }
     var kind: Kind = .normal
     var large = false
+    var overview = false
 
     func makeBody(configuration: Configuration) -> some View {
-        CCButtonBody(configuration: configuration, kind: kind, large: large)
+        CCButtonBody(configuration: configuration, kind: kind, large: large, overview: overview)
     }
 }
 
@@ -204,6 +208,7 @@ private struct CCButtonBody: View {
     let configuration: ButtonStyle.Configuration
     let kind: CCButtonStyle.Kind
     let large: Bool
+    let overview: Bool
 
     var body: some View {
         let activeHover = hovered && isEnabled
@@ -221,10 +226,11 @@ private struct CCButtonBody: View {
         } else {
             switch kind {
             case .normal:
-                bg = pressed || activeHover ? Palette.controlSurface : Palette.cardSurface
+                bg = overview ? (pressed || activeHover ? Palette.hairline2 : Palette.controlSurface)
+                    : (pressed || activeHover ? Palette.controlSurface : Palette.cardSurface)
                 fg = Palette.ink
                 shadowColor = .clear
-                border = Palette.hairline2
+                border = overview ? .clear : Palette.hairline2
             case .primary:
                 bg = pressed ? Palette.accent.opacity(0.82) : (activeHover ? Palette.accentHover : Palette.accent)
                 fg = .white
@@ -235,7 +241,8 @@ private struct CCButtonBody: View {
 
         let label = configuration.label
             .labelStyle(CCButtonLabelStyle())
-            .font(.cc(large ? .body : .footnote, weight: .medium))
+            .font(.cc(large ? .body : .footnote, weight: overview ? .semibold : .medium))
+            .frame(minWidth: overview ? 40 : nil)
             .foregroundStyle(fg)
             .lineLimit(1)
             .frame(height: large ? 36 : 26)
@@ -425,6 +432,7 @@ private struct IconButtonBody: View {
 
 extension ButtonStyle where Self == CCButtonStyle {
     static var cc: CCButtonStyle { CCButtonStyle() }
+    static var overviewAction: CCButtonStyle { CCButtonStyle(overview: true) }
     static var ccPrimary: CCButtonStyle { CCButtonStyle(kind: .primary) }
 }
 
@@ -597,9 +605,10 @@ struct ErrorNote: View {
 }
 
 struct FolderIcon: View {
+    var size: CGFloat = 18
     private static let finderIcon: NSImage = {
         let img = NSWorkspace.shared.icon(for: .folder)
-        img.size = NSSize(width: 18, height: 18)
+        img.size = NSSize(width: 26, height: 26)
         return img
     }()
 
@@ -607,6 +616,6 @@ struct FolderIcon: View {
         Image(nsImage: Self.finderIcon)
             .resizable()
             .interpolation(.high)
-            .frame(width: 18, height: 18)
+            .frame(width: size, height: size)
     }
 }

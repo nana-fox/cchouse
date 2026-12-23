@@ -509,6 +509,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                          backing: .buffered, defer: false)
         w.title = "cchouse"
         w.toolbarStyle = .unified
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
         w.titlebarSeparatorStyle = .none
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 940, height: 600)
@@ -764,7 +766,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         if item.action == #selector(selectTab(_:)) {
             guard let model, let tab = (item.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return false }
-            item.state = model.selected != nil && model.visibleTab == tab ? .on : .off
+            item.state = model.selected != nil && model.serviceID == nil && model.visibleTab == tab ? .on : .off
             return model.canSelectWorkspaceTab(tab)
         }
         if item.action == #selector(accountPower) {

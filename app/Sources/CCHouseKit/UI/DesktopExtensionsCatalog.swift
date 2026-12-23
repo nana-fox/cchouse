@@ -353,6 +353,9 @@ final class DesktopExtensionsCatalog: ObservableObject {
             defer { removing = false }
             do {
                 try await catalog.remove(using: model.runtimes)
+                for rt in model.runtimes {
+                    model.setSidebarVisibility(true, for: .tab(.application), in: rt)
+                }
                 if case .extensions? = model.sheet, listing == .loading {
                     keepLoadingVisible = true
                     load() // Joins an in-flight listing, or starts one if none is left.

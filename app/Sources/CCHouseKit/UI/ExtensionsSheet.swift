@@ -556,7 +556,17 @@ struct ExtensionsSheet: View {
                     preview == nil ? catalog.indexIcon(for: row.id) : nil
                 }
                 let indexIcon = PluginIcon.IndexIconSource(category: application ? .app : .plugin, ref: iconRef)
+                let item: SidebarDestination = application ? .tab(.application) : .service(row.id)
+                let target = catalog.targetAccount
+                let installed = target.map { rt in
+                    application ? model.desktopPresentation(for: rt).installed != nil
+                        : model.sidebarServices(for: rt)?.contains { $0.id == row.id } == true
+                } ?? false
                 ExtensionsSheetRow(row: row, artifact: artifact, indexIcon: indexIcon,
+                                   sidebar: installed ? target.map { rt in
+                                       Binding(get: { model.sidebarVisible(item, in: rt) },
+                                               set: { model.setSidebarVisibility($0, for: item, in: rt) })
+                                   } : nil,
                                    fallback: PluginIcon.fallback(for: row.name, application: application), install: {
                     if application {
                         if let target = catalog.targetAccount, applications.hasCachedBundle {
@@ -586,11 +596,16 @@ private struct ExtensionsSheetRow: View {
     var row: ExtensionsSheetSpec.Row
     var artifact: PluginLibrary.Entry?
     var indexIcon: PluginIcon.IndexIconSource?
+    var sidebar: Binding<Bool>?
     var fallback: PluginIcon.Fallback
     var install: () -> Void
     var remove: () -> Void
     var update: () -> Void
     var cancel: () -> Void = {}
+
+    private var displayName: String {
+        fallback == .desktopApp && row.id == DesktopAppRules.appID ? DesktopAppUX.shortName : row.name
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
@@ -599,7 +614,7 @@ private struct ExtensionsSheetRow: View {
                            fallback: fallback, indexIcon: indexIcon)
             VStack(alignment: .leading, spacing: ExtensionRowMetrics.titleSpacing) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(row.name)
+                    Text(displayName)
                         .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
                     if let badge = row.badge {
@@ -610,6 +625,11 @@ private struct ExtensionsSheetRow: View {
                     .font(.cc(.footnote)).foregroundStyle(row.detailIsError ? Palette.red : Palette.ink2)
                     .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
+                if let sidebar {
+                    Toggle("在侧栏显示", isOn: sidebar)
+                        .toggleStyle(.checkbox).controlSize(.small).fixedSize()
+                        .accessibilityLabel("在侧栏显示 " + displayName)
+                }
             }
             Spacer(minLength: 8)
             action
@@ -634,7 +654,7 @@ private struct ExtensionsSheetRow: View {
                 .disabled(true)
                 .help(reason)
         case .update:
-            CCActionMenu("操作", accessibilityLabel: "\(row.name) 操作") {
+            CCActionMenu("操作", accessibilityLabel: "\(displayName) 操作") {
                 Button(row.actionTitle, action: update)
                 if let title = row.secondaryActionTitle { Button(title, action: remove) }
             }

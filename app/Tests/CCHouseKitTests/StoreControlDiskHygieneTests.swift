@@ -530,9 +530,7 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         XCTAssertEqual(rt2.config.sharedFolders, [replacementFolder])
     }
 
-    // MARK: - M-72: Terminal OSC 52 callback notifies AppModel clipboard echo suppression
-
-    func testTerminalOSC52WiresClipboardWriteToAppModel() throws {
+    func testTerminalClipboardUsesMarkedHostPasteboard() throws {
         let (paths, store) = try makeStoreWithBase()
         _ = try store.create(id: AccountID("osc52")!, displayName: "OSC52",
                              network: .offline, node: nil, secret: nil, probe: nil)
@@ -540,8 +538,12 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         defer { model.shutdownControl() }
 
         let rt = try XCTUnwrap(model.runtime(AccountID("osc52")!))
-        XCTAssertNotNil(rt.terminal.onClipboardWrite, "AppModel.wire must bind terminal.onClipboardWrite")
-        // Triggering the callback records guestWrote without crashing or throwing.
-        rt.terminal.onClipboardWrite?(42)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        model.clipboardOAuthCoordinator.hostPasteboard = { board }
+        rt.terminal.copyToHost("terminal text")
+        let item = try XCTUnwrap(board.pasteboardItems?.first)
+        XCTAssertEqual(item.string(forType: .string), "terminal text")
+        XCTAssertTrue(item.types.contains(.init("com.cchouse.guest-copy")))
     }
 }

@@ -146,7 +146,10 @@ final class V014UITests: XCTestCase {
         let src = try source("UI/RootView.swift")
         let sidebar = try XCTUnwrap(src.components(separatedBy: "struct SidebarView: View").last?
             .components(separatedBy: "struct SidebarRow: View").first)
-        XCTAssertTrue(sidebar.contains("List(selection: $model.selectedID)"), "native selectable sidebar list")
+        XCTAssertFalse(sidebar.contains("List(selection: $model.selectedID)"))
+        XCTAssertTrue(sidebar.contains("List(selection: selection)"), "native workspace selection")
+        XCTAssertTrue(sidebar.contains("presentGlobalSheet(.extensions)"))
+        XCTAssertTrue(sidebar.contains("presentGlobalSheet(.preferences)"))
         XCTAssertTrue(sidebar.contains(".listStyle(.sidebar)"))
         let row = try XCTUnwrap(src.components(separatedBy: "struct SidebarRow: View").last?
             .components(separatedBy: "struct WorkspaceView").first)

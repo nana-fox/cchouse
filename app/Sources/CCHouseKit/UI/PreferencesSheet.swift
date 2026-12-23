@@ -17,27 +17,61 @@ struct PreferencesSheet: View {
     @State private var renamingPresetID: UUID? = nil
     @State private var renameDraft = ""
     @State private var presetActionError: String? = nil
+    @State private var defaultError: String?
 
     var body: some View {
         CCSheet("偏好设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
             CCGroupBox { AppearancePreferenceRows() }
-            if !relayPresets.isEmpty {
-                CCGroupBox { relayPresetsSection }
-            }
+            if model.baseNeedsSetup { CCGroupBox { baseSetupRow } }
+
+            sectionTitle("终端")
             CCGroupBox {
-                if model.baseNeedsSetup {
-                    baseSetupRow
+                TerminalPreferenceRows()
+                if !model.baseNeedsSetup {
                     CCGroupDivider()
-                } else {
                     claudeRow
-                    CCGroupDivider()
                 }
+                CCGroupDivider()
                 cliRow
                 if let error = model.cliError {
                     NoteBox(tone: .red, text: error).padding(.horizontal, 12).padding(.bottom, 10)
                 }
-                CCGroupDivider()
-                updateRow
+                if model.showsDefaultControls {
+                    CCGroupDivider()
+                    CCSettingsRow(title: "命令行默认环境") {
+                        Menu {
+                            ForEach(model.runtimes) { rt in
+                                Button {
+                                    guard model.runtime(rt.id) === rt else { return }
+                                    do {
+                                        try model.setDefaultAccount(rt)
+                                        defaultError = nil
+                                    } catch {
+                                        defaultError = UserErrorFormatter.prefixed("设为默认环境失败", error)
+                                    }
+                                } label: {
+                                    if model.isDefault(rt) { Label(rt.config.displayName, systemImage: "checkmark") }
+                                    else { Text(rt.config.displayName) }
+                                }
+                            }
+                        } label: {
+                            Text(model.runtimes.first(where: { model.isDefault($0) })?.config.displayName ?? "未选择")
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 180)
+                        .accessibilityLabel("命令行默认环境")
+                    }
+                    if let defaultError {
+                        NoteBox(tone: .red, text: defaultError).padding(.horizontal, 12).padding(.bottom, 10)
+                    }
+                }
+            }
+
+            sectionTitle("应用更新")
+            CCGroupBox { updateRow }
+            if !relayPresets.isEmpty {
+                CCGroupBox { relayPresetsSection }
             }
             CCGroupBox { usageRow }
         } footer: {
@@ -48,6 +82,12 @@ struct PreferencesSheet: View {
             model.clearCLIError()
             model.refreshDiskUsage()
         }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.cc(.body, weight: .semibold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private var usage: MaintenanceCenter.DiskReport? { previewUsage ?? model.maintenance.usage }
@@ -360,7 +400,18 @@ struct AppearancePreferenceRows: View {
                 .frame(width: Self.modeWidth)
                 .accessibilityLabel("外观")
         }
-        CCGroupDivider()
+    }
+
+    static func contrastHint(_ colors: TerminalCustomColors) -> String? {
+        colors.foreground.contrast(with: colors.background) < 4.5 ? "对比度偏低" : nil
+    }
+}
+
+private struct TerminalPreferenceRows: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject private var font = TerminalFontPreference.shared
+
+    var body: some View {
         CCSettingsRow(title: "终端配色") {
             Picker("终端配色", selection: Binding(get: { model.global.terminalTheme }, set: { model.setTerminalTheme($0) })) {
                 ForEach(TerminalThemeID.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -372,7 +423,7 @@ struct AppearancePreferenceRows: View {
         if model.global.terminalTheme == .custom {
             CCGroupDivider()
             let colors = model.global.terminalCustomColors ?? .initial
-            let contrastWarning = Self.contrastHint(colors)
+            let contrastWarning = AppearancePreferenceRows.contrastHint(colors)
             CCSettingsRow(title: "自定义配色", subtitle: contrastWarning,
                           subtitleColor: contrastWarning == nil ? Palette.ink2 : Palette.amber) {
                 HStack(spacing: 10) {
@@ -391,10 +442,19 @@ struct AppearancePreferenceRows: View {
                 }
             }
         }
-    }
-
-    static func contrastHint(_ colors: TerminalCustomColors) -> String? {
-        colors.foreground.contrast(with: colors.background) < 4.5 ? "对比度偏低" : nil
+        CCGroupDivider()
+        CCSettingsRow(title: "字号") {
+            Stepper {
+                Text("\(Int(font.size)) pt").monospacedDigit()
+            } onIncrement: {
+                font.zoomIn()
+            } onDecrement: {
+                font.zoomOut()
+            }
+            .fixedSize()
+            .accessibilityLabel("终端字号")
+            .accessibilityValue("\(Int(font.size)) pt")
+        }
     }
 
     private func colorWell(_ title: String, _ key: WritableKeyPath<TerminalCustomColors, RGB>) -> some View {

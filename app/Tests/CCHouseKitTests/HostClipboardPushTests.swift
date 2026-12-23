@@ -1,6 +1,7 @@
 import AppKit
 import CCHCore
 import Darwin
+import SwiftTerm
 import XCTest
 @testable import CCHouseKit
 
@@ -100,6 +101,92 @@ final class HostClipboardPushTests: XCTestCase {
             try guest.reply(to: guest.singlePush(), ok: true)
             guest.push()
             XCTAssertTrue(try guest.drainPushes().isEmpty)
+        }
+    }
+
+    func testSwitchDoesNotForwardGuestCopyUntilPasteInEitherDirection() throws {
+        try withGuest { first in
+            let model = first.model
+            model.hostHooks.isAppActive = { true }
+            model.hostHooks.isMainWindowKey = { true }
+            try withConnection(model: model, pasteboard: first.pasteboard, account: "other") { second in
+                defer { second.runtime.teardown(error: nil) }
+                model.tab = .browser
+                for (source, destination) in [(first, second), (second, first)] {
+                    model.selectedID = source.runtime.id
+                    first.pasteboard.clearContents()
+                    model.clipboardOAuthCoordinator.guestEvent(source.runtime, .clipboardChanged("fixture host text"))
+                    XCTAssertEqual(first.pasteboard.string(forType: .string), "fixture host text")
+
+                    model.selectedID = destination.runtime.id
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    model.noteUserGesture(destination.runtime)
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    guard try destination.drainPushes().isEmpty else {
+                        return XCTFail("Switching or clicking forwarded the previous environment's text")
+                    }
+
+                    var pasted = false
+                    model.pushHostClipboard(to: destination.runtime) { pasted = true }
+                    XCTAssertFalse(pasted)
+                    try destination.reply(to: destination.singlePush(), ok: true)
+                    XCTAssertTrue(pasted)
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    XCTAssertTrue(try destination.drainPushes().isEmpty)
+
+                    // Copying the same characters again on the Mac is a new pasteboard item.
+                    first.pasteboard.clearContents()
+                    XCTAssertTrue(first.pasteboard.setString("fixture host text", forType: .string))
+                    model.pushHostClipboard(to: destination.runtime, beforePaste: nil)
+                    try destination.reply(to: destination.singlePush(), ok: true)
+                }
+            }
+        }
+    }
+
+    func testGuestMarkerSurvivesRestartAndGestureWithoutConsumingPaste() throws {
+        try withGuest { guest in
+            let model = guest.model
+            model.hostHooks.isAppActive = { true }
+            model.hostHooks.isMainWindowKey = { true }
+            XCTAssertTrue(ClipboardOAuthCoordinator.writeGuestText("fixture host text", to: guest.pasteboard))
+            guest.startNextVM()
+            model.showGuestBrowser(for: guest.runtime)
+            model.noteUserGesture(guest.runtime)
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+            var completed = false
+            guest.push { completed = true }
+            XCTAssertFalse(completed)
+            try guest.reply(to: guest.singlePush(), ok: true)
+            XCTAssertTrue(completed)
+        }
+    }
+
+    func testTerminalSelectionNeedsExplicitPasteAfterSwitch() throws {
+        try withGuest { source in
+            let view = source.runtime.terminal.view
+            // Never run SwiftTerm's default copy against the user's general pasteboard.
+            guard type(of: view) != TerminalView.self else {
+                return XCTFail("Terminal selection bypasses the environment clipboard writer")
+            }
+            view.feed(text: "fixture host text")
+            view.selectAll()
+            let expected = try XCTUnwrap(view.getSelection())
+            XCTAssertTrue(expected.contains("fixture host text"))
+            source.pasteboard.clearContents()
+            view.copy(self)
+            XCTAssertEqual(source.pasteboard.string(forType: .string), expected)
+            try withConnection(model: source.model, pasteboard: source.pasteboard, account: "other") { other in
+                defer { other.runtime.teardown(error: nil) }
+                other.push()
+                XCTAssertTrue(try other.drainPushes().isEmpty)
+                var pasted = false
+                other.push { pasted = true }
+                let frames = try other.drainPushes(expectedText: expected)
+                XCTAssertEqual(frames.count, 1)
+                try other.reply(to: XCTUnwrap(frames.first), ok: true)
+                XCTAssertTrue(pasted)
+            }
         }
     }
 
@@ -245,7 +332,7 @@ final class HostClipboardPushTests: XCTestCase {
         }
 
         // Drain the writer's FIFO before inspecting the socket, including for zero-frame assertions.
-        func drainPushes() throws -> [String] {
+        func drainPushes(expectedText: String = "fixture host text") throws -> [String] {
             let drained = DispatchSemaphore(value: 0)
             writer.afterPendingWrites { drained.signal() }
             XCTAssertEqual(drained.wait(timeout: .now() + 2), .success)
@@ -261,7 +348,7 @@ final class HostClipboardPushTests: XCTestCase {
             return try received.split(separator: 0x0A).map { line in
                 let request = try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
                 XCTAssertEqual(request["op"] as? String, "clipboard_set")
-                XCTAssertEqual(request["text"] as? String, "fixture host text")
+                XCTAssertEqual(request["text"] as? String, expectedText)
                 return try XCTUnwrap(request["id"] as? String)
             }
         }

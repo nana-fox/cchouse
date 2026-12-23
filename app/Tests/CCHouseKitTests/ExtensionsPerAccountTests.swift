@@ -221,6 +221,78 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
     // MARK: - Overview card filtering & desktopRowVisible
 
+    func testSidebarServiceRoutingAndIsolation() async throws {
+        let (model, paths, _) = try makeModel(accounts: [
+            ("acct1", .fixedNode, Self.diskA), ("acct2", .fixedNode, Self.diskA)
+        ])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let first = model.runtimes[0], second = model.runtimes[1]
+        model.selectedID = first.id
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let entry = try await model.plugins.addLocal(archive.path)
+        XCTAssertEqual(model.sidebarServices(for: first)?.count, 0)
+        let target = PluginAccountSelection(accountFlag: first.id.rawValue)
+        _ = try await model.plugins.enable(entry.id, selection: target)
+        _ = try await model.plugins.disable(entry.id, selection: target)
+        XCTAssertEqual(model.sidebarServices(for: first)?.map(\.id), [entry.id])
+        XCTAssertFalse(model.visibleTabs.contains(.application))
+        let before = first.plugins.settings
+        let suite = "sidebar-tests-" + UUID().uuidString
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { model.sidebarDefaults.removePersistentDomain(forName: suite) }
+        let service = SidebarDestination.service(entry.id)
+        model.setSidebarVisibility(false, for: service, in: first)
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        XCTAssertFalse(model.sidebarVisible(service, in: first))
+        XCTAssertTrue(model.sidebarVisible(service, in: second))
+        model.showService(entry.id, in: first)
+        XCTAssertEqual(model.serviceID, entry.id)
+        XCTAssertEqual(first.plugins.settings, before)
+        model.setTab(.overview)
+        XCTAssertNil(model.serviceID)
+        model.sheet = .preferences
+        model.showService(entry.id, in: first)
+        XCTAssertNil(model.serviceID)
+        model.sheet = nil
+        model.showService(entry.id, in: first)
+        model.selectedID = second.id
+        XCTAssertNil(model.serviceID)
+        model.showService(entry.id, in: first)
+        XCTAssertNil(model.serviceID)
+        model.selectedID = first.id
+        model.showService(entry.id, in: first)
+        _ = try await model.plugins.remove(entry.id, from: target)
+        XCTAssertNil(model.serviceID)
+        XCTAssertTrue(model.sidebarVisible(service, in: first))
+
+        _ = try await model.plugins.enable(entry.id, selection: target)
+        model.setSidebarVisibility(false, for: service, in: first)
+        _ = try await model.plugins.remove(entry.id)
+        XCTAssertTrue(model.sidebarVisible(service, in: first), "A global uninstall also clears the hidden preference")
+
+        // Interrupted global removal can finish during startup before any runtime exists.
+        model.setSidebarVisibility(false, for: service, in: first)
+        model.setSidebarVisibility(false, for: .tab(.application), in: first)
+        let recovered = model.store.pluginLibrary
+        model.store.pluginLibrary = nil
+        model.reconcileRecoveredSidebarItems()
+        XCTAssertFalse(model.sidebarVisible(service, in: first), "Unreadable is not a confirmed removal")
+        var pending = entry
+        pending.state = .removing
+        pending.pendingAccounts = [second.id]
+        var partial = PluginLibrary()
+        partial.plugins = [pending]
+        model.store.pluginLibrary = partial
+        model.setSidebarVisibility(false, for: service, in: second)
+        model.reconcileRecoveredSidebarItems()
+        XCTAssertTrue(model.sidebarVisible(service, in: first), "This environment has finished cleanup")
+        XCTAssertFalse(model.sidebarVisible(service, in: second), "The pending environment keeps its preference")
+        model.store.pluginLibrary = recovered
+        model.reconcileRecoveredSidebarItems()
+        XCTAssertTrue(model.sidebarVisible(service, in: second))
+        XCTAssertFalse(model.sidebarVisible(.tab(.application), in: first))
+    }
+
     func testExtensionsCardHidesWhenAccountHasNoKeyAndShowsWhenKeyExistsOrFaults() async throws {
         let (model, paths, _) = try makeModel(accounts: [
             ("acct1", .fixedNode, Self.diskA),
@@ -293,12 +365,18 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
         XCTAssertTrue(model.presentGlobalSheet(.extensions))
         XCTAssertTrue(model.extensionsCatalog.targetAccount === rt)
-
+        let suite = "sidebar-delete-" + UUID().uuidString
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { model.sidebarDefaults.removePersistentDomain(forName: suite) }
+        model.setSidebarVisibility(false, for: .tab(.application), in: rt)
+        model.setSidebarVisibility(false, for: .service(Self.pluginID), in: rt)
         model.delete(rt)
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while model.runtime(rt.id) != nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
+        XCTAssertTrue(model.sidebarVisible(.tab(.application), in: rt))
+        XCTAssertTrue(model.sidebarVisible(.service(Self.pluginID), in: rt))
         XCTAssertNil(model.extensionsCatalog.targetAccount,
                      "Deleting the target account while the sheet is open must fall back to 0-account mode")
     }
