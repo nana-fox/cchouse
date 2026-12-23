@@ -67,6 +67,21 @@ final class TerminalFolderMenuTests: XCTestCase {
         XCTAssertEqual(model.visibleTab, .terminal)
     }
 
+    func testOverviewProjectRemembersFolderUntilExplicitNewShell() throws {
+        let rt = try prepare([("first", "first"), ("second", "second")])
+        rt.vmState = .running
+        defer { rt.vmState = .stopped }
+        let target = rt.config.sharedFolders[1]
+        rt.terminal.cwd = rt.config.sharedFolders[0].guestMount
+        rt.terminal.recordConnectFailureForTests("refused")
+        XCTAssertEqual(model.openOverviewProject(target, in: rt), .needsNewTerminal)
+        XCTAssertEqual(model.visibleTab, .terminal)
+        XCTAssertTrue(rt.terminal.needsExplicitNewSession)
+        XCTAssertFalse(rt.terminal.connecting)
+        rt.terminal.openNewShell()
+        XCTAssertEqual(rt.terminal.cwd, target.guestMount)
+    }
+
     func testOverviewProjectChecksCurrentAuthorizationAndDoesNotTypeIntoBusyTerminal() throws {
         let rt = try prepare([("a doc", "doc")])
         let current = rt.config.sharedFolders[0]

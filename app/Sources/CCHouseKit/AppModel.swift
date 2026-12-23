@@ -1430,6 +1430,8 @@ final class AppModel: ObservableObject {
     func openOverviewProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> TerminalSession.ChangeDirectoryOutcome {
         guard canOpenOverviewProject(folder, in: rt) else { return .refused }
         let result = openTerminalProject(folder, in: rt)
+        // Keep the requested directory for 「新开终端」 without reopening an ended connection.
+        if result == .needsNewTerminal { rt.terminal.cwd = projectGuestPath(folder, in: rt) }
         if result == .opened || result == .needsNewTerminal { setTab(.terminal) }
         return result
     }

@@ -848,10 +848,15 @@ struct FolderRow: View {
     var body: some View {
         let unavailable = rt.folderUnavailable(folder)
         let badge = Self.unavailableBadge(for: unavailable)
+        let name = (folder.hostPath as NSString).lastPathComponent
+        let terminalHelp = unavailable?.detail ?? unavailable?.label ?? rt.lifecycleRefusal
+            ?? (NodeWizard.needsBinding(rt) ? "需先绑定网络" : nil)
+            ?? (rt.vmState == .stopped ? rt.powerControl.startRefusal : nil)
+            ?? (rt.vmState == .stopping ? "正在关机" : "在当前环境的终端打开")
         HStack(spacing: 10) {
             FolderIcon(size: 26).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text((folder.hostPath as NSString).lastPathComponent)
+                Text(name)
                     .font(.cc(.emphasis, weight: .medium)).foregroundStyle(Palette.ink)
                     .lineLimit(1).truncationMode(.middle)
                 Text(rt.config.samePath ? guestPath : hostDisplayPath)
@@ -884,6 +889,7 @@ struct FolderRow: View {
                 Button("移除授权") { model.removeFolder(folder, from: rt) }
                     .buttonStyle(.ccLinkQuiet)
                     .gated(.removeFolder, by: rt.overview, help: "停止共享，不删除 Mac 上的文件")
+                    .accessibilityLabel("移除授权，\(name)")
                 Button("在终端打开") {
                     if case .copyCommand(let command) = model.openOverviewProject(folder, in: rt) {
                         directoryCommand = command
@@ -891,7 +897,8 @@ struct FolderRow: View {
                 }
                 .buttonStyle(.overviewAction)
                 .disabled(unavailable != nil || !model.canOpenOverviewProject(folder, in: rt))
-                .help(unavailable?.detail ?? rt.lifecycleRefusal ?? "在当前环境的终端打开")
+                .help(terminalHelp)
+                .accessibilityLabel("在终端打开，\(name)")
                 .popover(isPresented: Binding(get: { directoryCommand != nil }, set: { if !$0 { directoryCommand = nil } })) {
                     if let command = directoryCommand {
                         let chrome = TerminalChrome(palette: model.terminalPalette(appearanceIsDark: colorScheme == .dark))
