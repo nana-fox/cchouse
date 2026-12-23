@@ -2122,14 +2122,17 @@ async fn xray_cold_fallback_survives_slow_proxy_path() {
     let mut h = Harness::with_timing(None).await;
     h.configure(inbound).await;
     h.state(State::Connected).await;
-    let admitted = proxy.health.replies.load(Ordering::SeqCst);
-    sleep(Duration::from_millis(100)).await;
+    // Connected needs only the fast path; the delayed backup is admitted later.
+    proxy.wait_for_replies(2).await;
 
     while proxy.events.try_recv().is_ok() {}
     let mut flow = active(&h, 42511).await;
     proxy.health.expire_health.send_modify(|n| *n += 1);
     // Let both Xray hops forward the idle half-close before the next request.
     sleep(Duration::from_secs(3)).await;
+    // Sample right before the fault so only the cold backup can raise the count.
+    let admitted = proxy.health.replies.load(Ordering::SeqCst);
+    assert_eq!(admitted, 2, "both admission replies precede the fault");
     proxy.health.hold_business.store(true, Ordering::SeqCst);
     proxy.health.blocked.store(1, Ordering::SeqCst);
     // Xray's local CONNECT can succeed while the remote handshake is pending.
