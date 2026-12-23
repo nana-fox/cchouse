@@ -343,6 +343,44 @@ extension AccountStore {
         }
     }
 
+    /// Whether `snapshot` is still the stored record and belongs to the account that exists now, checked
+    /// under one lock. Throws when either cannot be read.
+    func isCurrentBackupLinkRecord(_ snapshot: BackupLinkRecord, for id: AccountID) throws -> Bool {
+        try withAccountLock {
+            try ensureLayout()
+            switch BackupLinkStore(paths: paths).read(id) {
+            case .missing: return false
+            case .unreadable: throw POSIXError(.EIO)
+            case .loaded(let current):
+                guard current == snapshot else { return false }
+                return try readConfig(id).machineIdB64 == snapshot.accountMachineIDB64
+            }
+        }
+    }
+
+    /// Clears `active` only while it is still `linkID` of the same account instance, checked and written
+    /// under one lock. `activationPending` always survives; an unreadable record throws and stays intact.
+    @discardableResult
+    func clearRevokedBackupLink(_ linkID: String, for id: AccountID, expectedMachineIDB64: String) throws -> BackupLinkClearResult {
+        try withAccountLock {
+            try ensureLayout()
+            try requireWritesOpen()
+            let links = BackupLinkStore(paths: paths)
+            var record: BackupLinkRecord
+            switch links.read(id) {
+            case .missing: return .missing
+            case .unreadable: throw POSIXError(.EIO)
+            case .loaded(let current): record = current
+            }
+            guard record.accountMachineIDB64 == expectedMachineIDB64 else { return .superseded }
+            guard let active = record.active else { return .missing }
+            guard active.linkID == linkID, try readConfig(id).machineIdB64 == expectedMachineIDB64 else { return .superseded }
+            record.active = nil
+            try links.writeRaw(record, for: id)
+            return .cleared
+        }
+    }
+
     func deleteBackupLinkRecord(for id: AccountID, expectedMachineIDB64: String) throws {
         try withAccountLock {
             try ensureLayout()

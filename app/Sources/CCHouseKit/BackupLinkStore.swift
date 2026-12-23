@@ -59,6 +59,15 @@ enum BackupLinkReadResult: Equatable, Sendable {
     case unreadable
 }
 
+/// Outcome of clearing one revoked link. Read and write failures throw instead.
+enum BackupLinkClearResult: Equatable, Sendable {
+    case cleared
+    /// No record, or no `active` entry left to clear.
+    case missing
+    /// The record now belongs to another account instance or a newer link; left untouched.
+    case superseded
+}
+
 struct BackupLinkStore: Sendable {
     let paths: CCHPaths
     private static let maxRecordBytes = 64 * 1024

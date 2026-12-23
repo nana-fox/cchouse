@@ -54,6 +54,11 @@ struct ExportSheetSpec: Encodable {
     static let standardNote = "仅备份环境配置和已有登录状态，其他文件请另存。"
     static let nodeSecretNote = "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。"
     static let uploadingNote = "上传的是加密后的文件，没有密码无法打开。"
+    static let previousLinkTitle = "上次的备份链接"
+    static let previousLinkRevoke = "撤销上次链接"
+    static let previousLinkConfirmation = "撤销后，上次的链接不能再用来恢复备份。"
+    static let previousLinkConfirm = "确认撤销"
+    static let previousLinkKeep = "保留"
     let primaryTitle: String?
     var extraTitle: String? = nil
     var secondaryTitle: String? = nil

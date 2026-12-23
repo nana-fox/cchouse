@@ -1880,6 +1880,24 @@ final class UXSnapshotTests: XCTestCase {
             try shot("export-link-custom\(suffix)",
                      ExportBackupSheet(rt: runtime, previewPhase: .linkCreated(sampleReceipt, randomPassword: nil)),
                      model: model, dark: dark)
+            // Issue #557: dead on the server, local record not cleared.
+            let cleanup = BackupLinkRevocation(accountID: runtime.id, machineIDB64: runtime.config.machineIdB64, linkID: sampleReceipt.linkID)
+            try shot("export-link-cleanup-failed\(suffix)",
+                     ExportBackupSheet(rt: runtime,
+                                       previewPhase: .linkCreated(sampleReceipt, randomPassword: nil, revokeNotice: "链接已撤销。", isRevoked: true),
+                                       previewCleanup: cleanup),
+                     model: model, dark: dark)
+            // The form after reopening, with that record still on disk.
+            try model.store.saveBackupLinkRecord(
+                BackupLinkRecord(accountMachineIDB64: runtime.config.machineIdB64,
+                                 active: .init(linkID: sampleReceipt.linkID, url: sampleReceipt.url, revokeToken: sampleReceipt.revokeToken,
+                                               createdAt: Date(), expiresAt: Date().addingTimeInterval(86_400))),
+                for: runtime.id
+            )
+            let reopened = ExportBackupSheet(rt: runtime)
+            XCTAssertLessThanOrEqual(fitting(reopened, model: model).height, Self.sheetLimit)
+            try shot("export-form-previous-link\(suffix)", reopened, model: model, dark: dark)
+            try model.store.deleteBackupLinkRecord(for: runtime.id, expectedMachineIDB64: runtime.config.machineIdB64)
 
             let wrongPw = RestoreFlow(model: model)
             wrongPw.sourceInput = sampleReceipt.url

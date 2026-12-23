@@ -74,6 +74,8 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     var dropResponseOnFirstComplete = false
     private var droppedFirstComplete = false
     var forceStatusOnRevoke: Int?
+    /// Runs after a revoke request arrives and before it is answered.
+    var revokeHook: (() -> Void)?
     var force403OnPayloadCount = 0
     var delayPayloadMs: Int = 0
     var putUploadActions: [(status: Int, code: String?, uploadedBytes: UInt64?, retryAfter: Int?, location: String?, advanceChunk: Bool)] = []
@@ -808,6 +810,8 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     }
 
     private func handleRevoke(conn: NWConnection, linkID: String, headers: [String: String]) {
+        let hook = lock.withLock { revokeHook }
+        hook?()
         if let forced = lock.withLock({ forceStatusOnRevoke }) {
             sendJSON(conn, status: forced, object: ["error": ["code": "service_unavailable", "message": "forced"]])
             return
