@@ -1504,17 +1504,15 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(backupSheets.contains("RestoreSheetSpec.failedNodeNote"))
     }
 
-    func testWorkspaceViewOwnsLiveToolbarAndTitles() throws {
+    func testWorkspaceKeepsLifecycleGuardsWithoutDuplicateToolbar() throws {
         let rootView = try source("UI/RootView.swift")
         let rootBody = rootView.components(separatedBy: "struct SidebarView: View").first ?? ""
         XCTAssertFalse(rootBody.contains(".toolbar { workspaceToolbar }"), "RootView must not host rt-dependent toolbar outside WorkspaceView")
         let workspaceTail = try XCTUnwrap(rootView.components(separatedBy: "struct WorkspaceView: View").dropFirst().first)
-        let workspaceBounds = workspaceTail.components(separatedBy: "struct WorkspaceTabPicker: View")
-        XCTAssertEqual(workspaceBounds.count, 2, "WorkspaceTabPicker bounds the WorkspaceView source checks")
-        let workspaceSection = workspaceBounds[0]
-        XCTAssertTrue(workspaceSection.contains(".navigationTitle(rt.config.displayName)"))
-        XCTAssertTrue(workspaceSection.contains(".navigationSubtitle(rt.workspaceToolbarStatus)"))
-        XCTAssertTrue(workspaceSection.contains(".toolbar { workspaceToolbar }"))
+        XCTAssertFalse(workspaceTail.contains(".toolbar { workspaceToolbar }"))
+        XCTAssertFalse(workspaceTail.contains("WorkspaceTabPicker("))
+        XCTAssertTrue(workspaceTail.contains("workspaceBootOverlay(for:"))
+        XCTAssertTrue(workspaceTail.contains("WorkspaceBanner.pick("))
 
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
         defer { dispose(model, root) }

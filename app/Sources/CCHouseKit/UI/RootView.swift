@@ -11,7 +11,7 @@ struct RootView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
-                .navigationSplitViewColumnWidth(min: 206, ideal: 224, max: 270)
+                .navigationSplitViewColumnWidth(min: 168, ideal: 184, max: 250)
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -80,32 +80,72 @@ struct SidebarView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        List(selection: $model.selectedID) {
-            if !model.runtimes.isEmpty {
-                Section("环境") {
-                    ForEach(model.runtimes) { rt in
-                        SidebarRow(rt: rt)
-                            .tag(rt.id)
+        VStack(spacing: 0) {
+            if let rt = model.selected {
+                WorkspaceSidebar(rt: rt).id(rt.id)
+            } else {
+                Spacer()
+            }
+            Button { model.presentGlobalSheet(.preferences) } label: {
+                Label("设置", systemImage: "gearshape")
+                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.ccLinkQuiet)
+            .disabled(!model.canPresentGlobalSheet)
+            .accessibilityIdentifier("sidebar.settings")
+            .padding(.horizontal, 16).padding(.bottom, 12)
+        }
+    }
+}
+
+private struct WorkspaceSidebar: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    private var selection: Binding<AppModel.Tab?> {
+        Binding(get: { model.visibleTab }, set: { target in
+            guard let target, model.selected === rt, model.canSelectWorkspaceTab(target) else { return }
+            model.setTab(target)
+        })
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MoreMenu(rt: rt)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+            List(selection: selection) {
+                destination(.overview, "square.grid.2x2")
+                destination(.browser, "safari")
+                destination(.terminal, "terminal")
+                Section {
+                    if model.visibleTabs.contains(.application) {
+                        Label("Claude", systemImage: "macwindow").tag(AppModel.Tab.application)
+                    }
+                } header: {
+                    HStack {
+                        Text("扩展")
+                        Spacer()
+                        Button { model.presentGlobalSheet(.extensions) } label: {
+                            Image(systemName: "slider.horizontal.3").frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("管理扩展")
+                        .help("管理扩展")
+                        .disabled(!model.canOpenExtensions)
                     }
                 }
             }
+            .listStyle(.sidebar)
+            .environment(\.defaultMinListRowHeight, 30)
         }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            Button { model.newAccount() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus").font(.cc(.control, weight: .medium)).accessibilityHidden(true)
-                    Text("新建环境")
-                }
-            }
-            .buttonStyle(SidebarAddButtonStyle())
-            // Every account is cloned from the runtime environment: none can be created before it is ready.
-            .disabled(!model.canCreateAccount)
-            .help(model.newAccountHelp)
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-        }
+    }
+
+    private func destination(_ tab: AppModel.Tab, _ icon: String) -> some View {
+        Label(tab.title, systemImage: icon)
+            .tag(tab)
+            .disabled(!model.canSelectWorkspaceTab(tab))
+            .accessibilityIdentifier("sidebar." + tab.rawValue)
     }
 }
 
@@ -115,26 +155,18 @@ struct SidebarRow: View {
 
     var body: some View {
         let active = model.selectedID == rt.id
-        HStack(spacing: 10) {
-            StatusDot(color: rt.workspaceStatusDot, size: 7.5, halo: active ? false : rt.workspaceStatusHalo,
-                      ring: active ? Color.white.opacity(0.85) : nil)
-                .frame(width: 12, height: 12)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(rt.config.displayName)
-                        .font(.cc(.body, weight: active ? .semibold : .medium))
-                        .tracking(-0.1)
-                        .lineLimit(1)
-                    if model.showsDefaultControls, model.isDefault(rt) { DefaultPill() }
-                }
-                Text(rt.workspaceSidebarStatus)
-                    .font(.cc(.caption))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+        HStack(spacing: 5) {
+            Text(rt.config.displayName)
+                .font(.cc(.emphasis, weight: .semibold)).lineLimit(1)
+            Image(systemName: "chevron.down").font(.cc(.inline, weight: .medium)).foregroundStyle(.secondary)
             Spacer(minLength: 0)
+            if let flag = rt.workspaceExitFlag {
+                Text(flag)
+            } else {
+                StatusDot(color: rt.workspaceStatusDot, size: 7, halo: false)
+            }
         }
-        .padding(.vertical, 3)
+        .frame(height: 30)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: rt.workspaceSidebarStatus))
         .accessibilityAddTraits(Self.accessibilityTraits(active: active))
@@ -331,47 +363,11 @@ struct WorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationTitle(rt.config.displayName)
-        .navigationSubtitle(rt.workspaceToolbarStatus)
-        .toolbar { workspaceToolbar }
+        .navigationTitle("")
         .task(id: model.capacityWarning(for: rt)) {
             if let warning = model.capacityWarning(for: rt) {
                 await model.recheckDesktopCapacity(rt, warning: warning)
             }
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var workspaceToolbar: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            WorkspaceTabPicker(tabs: model.visibleTabs, selection: Binding(
-                get: { model.visibleTab },
-                set: { tab in
-                    model.setTab(tab)
-                }
-            ))
-            .disabled(rt.lifecycleRefusal != nil)
-        }
-
-        ToolbarItem(placement: .primaryAction) {
-            HStack(spacing: 6) {
-                if model.showsDefaultControls, model.isDefault(rt) {
-                    Image(systemName: "star.fill")
-                        .font(.cc(.control))
-                        .foregroundStyle(Palette.accent)
-                        .help("cch claude 使用此环境")
-                }
-                WorkspacePowerSwitch(rt: rt)
-            }
-            .padding(.horizontal, 4)
-        }
-
-        if #available(macOS 26.0, *) {
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-        }
-
-        ToolbarItem(placement: .primaryAction) {
-            MoreMenu(rt: rt, inToolbar: true)
         }
     }
 
@@ -386,57 +382,9 @@ struct WorkspaceView: View {
     }
 }
 
-private struct WorkspacePowerSwitch: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var rt: AccountRuntime
-
-    var body: some View {
-        let title = PowerControlSpec.title(rt.vmState)
-        let power = rt.powerControl
-        let refusal = power.toggleRefusal
-        let isOn = power.isOn
-        // Only a confirmed VM transition can change the switch appearance.
-        Button { model.powerToggle(rt) } label: {
-            ZStack {
-                Toggle(title, isOn: .constant(isOn))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .tint(Palette.green)
-                    .labelsHidden()
-                    .lightSwitchOutline(isOn: isOn)
-                    .accessibilityLabel(title)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityRepresentation {
-            Toggle(title, isOn: Binding(get: { isOn }, set: { _ in model.powerToggle(rt) }))
-                .accessibilityValue(power.accessibilityValue)
-        }
-        .disabled(refusal != nil)
-        .help(refusal ?? title)
-    }
-}
-
-struct WorkspaceTabPicker: View {
-    let tabs: [AppModel.Tab]
-    @Binding var selection: AppModel.Tab
-
-    var body: some View {
-        Picker("", selection: $selection) {
-            ForEach(tabs) { tab in Text(tab.title).tag(tab) }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-    }
-}
-
-/// The 5-row native Liquid Glass "…" menu matching `.dropdown.more-menu`.
 struct MoreMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
-    var inToolbar = false
     var previewOpen = false
     var previewCLIInstalled: Bool?
 
@@ -450,31 +398,68 @@ struct MoreMenu: View {
 
     private var trigger: some View {
         Menu {
-            ForEach(Array(spec.entries.enumerated()), id: \.offset) { _, entry in
-                switch entry {
-                case .status(let text):
-                    Text(text)
-                case .separator:
-                    Divider()
-                case .item(let item):
-                    Button(role: item.danger ? .destructive : nil) {
-                        perform(item.action)
+            if model.runtimes.count > 1 {
+                ForEach(model.runtimes) { target in
+                    Button {
+                        guard model.canPresentGlobalSheet, model.runtime(target.id) === target else { return }
+                        model.selectedID = target.id
                     } label: {
-                        Text(item.title)
-                        if let subtitle = Self.menuSubtitle(for: item, headerStatus: headerStatus) {
-                            Text(subtitle)
+                        if target === rt {
+                            Label(target.config.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(target.config.displayName)
                         }
+                        Text(target.workspaceSidebarStatus)
                     }
-                    .disabled(!isEnabled(item))
-                    .help(help(for: item))
                 }
+                Divider()
+            }
+            Text(headerStatus ?? rt.workspaceSidebarStatus)
+            Button {
+                guard model.selected === rt else { return }
+                model.powerToggle(rt)
+            } label: {
+                Text(PowerControlSpec.title(rt.vmState))
+                if let reason = rt.powerControl.toggleRefusal, reason != headerStatus { Text(reason) }
+            }
+            .disabled(rt.powerControl.toggleRefusal != nil || !model.canPresentGlobalSheet)
+            item(.rename)
+            item(.restart)
+            item(.exportBackup)
+            Divider()
+            Button("新建环境") { model.newAccount() }.disabled(!model.canCreateAccount)
+            Button("从备份恢复") { model.restoreBackup() }.disabled(!model.canCreateAccount)
+            Menu("管理环境") {
+                item(.copyCommand)
+                item(.setDefault)
+                item(.reset)
+                item(.delete)
             }
         } label: {
-            Image(systemName: "ellipsis")
+            SidebarRow(rt: rt)
         }
+        .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .help("更多")
-        .accessibilityLabel("更多")
+        .disabled(!model.canPresentGlobalSheet)
+        .help(rt.config.displayName + " · " + rt.workspaceSidebarStatus)
+        .accessibilityLabel("环境菜单，" + rt.config.displayName + "，" + rt.workspaceSidebarStatus)
+    }
+
+    @ViewBuilder private func item(_ action: MoreMenuSpec.Action) -> some View {
+        if let item = spec.item(for: action) {
+            Button(role: item.danger ? .destructive : nil) {
+                guard model.selected === rt, model.canPresentGlobalSheet,
+                      model.moreMenuSpec(for: rt).item(for: action)?.isEnabled == true else { return }
+                perform(action)
+            } label: {
+                Text(item.title.hasSuffix("…") ? String(item.title.dropLast()) : item.title)
+                if let subtitle = Self.menuSubtitle(for: item, headerStatus: headerStatus) {
+                    Text(subtitle)
+                }
+            }
+            .disabled(!isEnabled(item))
+            .help(help(for: item))
+        }
     }
 
     static func menuSubtitle(for item: MoreMenuSpec.Item) -> String? {
