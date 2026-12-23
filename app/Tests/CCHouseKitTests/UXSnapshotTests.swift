@@ -1884,7 +1884,8 @@ final class UXSnapshotTests: XCTestCase {
             let cleanup = BackupLinkRevocation(accountID: runtime.id, machineIDB64: runtime.config.machineIdB64, linkID: sampleReceipt.linkID)
             try shot("export-link-cleanup-failed\(suffix)",
                      ExportBackupSheet(rt: runtime,
-                                       previewPhase: .linkCreated(sampleReceipt, randomPassword: nil, revokeNotice: "链接已撤销。", isRevoked: true),
+                                       previewPhase: .linkCreated(sampleReceipt, randomPassword: "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ",
+                                                                  revokeNotice: "链接已撤销。", isRevoked: true),
                                        previewCleanup: cleanup),
                      model: model, dark: dark)
             // The form after reopening, with that record still on disk.

@@ -275,8 +275,15 @@ struct ExportBackupSheet: View {
 
         case .linkCreated(let receipt, let randomPassword, let revokeNotice, let isRevoked):
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
-                Text("备份链接已生成").bold().foregroundStyle(Palette.ink)
+                if isRevoked {
+                    // Neutral: the link may also turn out expired or already used.
+                    Image(systemName: "info.circle").font(.cc(.status)).foregroundStyle(Palette.ink3)
+                    Text(revokeNotice ?? "链接已失效。").bold().foregroundStyle(Palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
+                    Text("备份链接已生成").bold().foregroundStyle(Palette.ink)
+                }
                 Spacer()
             }
 
@@ -291,29 +298,31 @@ struct ExportBackupSheet: View {
                 }
             }
 
-            Text(revokeNotice ?? "只能使用一次，\(Self.formatExpiryDate(receipt.expiresAt))前有效。")
-                .font(.cc(.footnote))
-                .foregroundStyle(Palette.ink3)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let randomPassword {
-                CCFormField("备份密码") {
-                    nonSelectableValueBox(randomPassword, dimmed: false)
-                } trailing: {
-                    CCCopyLink(title: "复制", copiedTitle: "已复制") {
-                        BackupPassphraseClipboard.copy(randomPassword, to: .general)
-                    }
-                }
-                Text("关闭后将无法再查看密码，请先保存。")
+            if !isRevoked {
+                Text("只能使用一次，\(Self.formatExpiryDate(receipt.expiresAt))前有效。")
                     .font(.cc(.footnote))
-                    .foregroundStyle(Palette.amber)
+                    .foregroundStyle(Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let randomPassword {
+                    CCFormField("备份密码") {
+                        nonSelectableValueBox(randomPassword, dimmed: false)
+                    } trailing: {
+                        CCCopyLink(title: "复制", copiedTitle: "已复制") {
+                            BackupPassphraseClipboard.copy(randomPassword, to: .general)
+                        }
+                    }
+                    Text("关闭后将无法再查看密码，请先保存。")
+                        .font(.cc(.footnote))
+                        .foregroundStyle(Palette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("在其他设备的 cchouse 中按 ⇧⌘R，或从菜单栏选择「环境 → 从备份恢复环境…」，粘贴链接并输入密码。")
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Text("在其他设备的 cchouse 中按 ⇧⌘R，或从菜单栏选择「环境 → 从备份恢复环境…」，粘贴链接并输入密码。")
-                .font(.cc(.footnote))
-                .foregroundStyle(Palette.ink2)
-                .fixedSize(horizontal: false, vertical: true)
 
             if let revokeError {
                 ErrorNote(text: revokeError)
