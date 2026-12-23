@@ -621,13 +621,13 @@ private struct ExtensionsSheetRow: View {
                     .font(.cc(.footnote)).foregroundStyle(row.detailIsError ? Palette.red : Palette.ink2)
                     .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
+                if let sidebar {
+                    Toggle("在侧栏显示", isOn: sidebar)
+                        .toggleStyle(.checkbox).controlSize(.small).fixedSize()
+                        .accessibilityLabel("在侧栏显示 " + row.name)
+                }
             }
             Spacer(minLength: 8)
-            if let sidebar {
-                Toggle("在侧栏显示", isOn: sidebar)
-                    .toggleStyle(.checkbox).controlSize(.small).fixedSize()
-                    .accessibilityLabel("在侧栏显示 " + row.name)
-            }
             action
         }
         .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)

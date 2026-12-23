@@ -33,10 +33,15 @@ struct DesktopUXPreview {
                                                 description: nil)
         let installed = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
                                                           description: nil, local: false)
+        // Mirror the installed account fixture behind the sheet, including its sidebar entry.
+        let hasService = accountName != nil && !applicationFailure
         let account = accountName.map {
-            ExtensionsSheetSpec.AccountContext(name: $0, access: .allowed, installedPluginIDs: [])
+            ExtensionsSheetSpec.AccountContext(name: $0, access: .allowed,
+                                                installedPluginIDs: hasService ? [service.id] : [])
         }
-        return (.derive(listing: .loaded([service]), library: [], account: account),
+        let cachedService = ExtensionsSheetSpec.InstalledItem(id: service.id, name: service.name,
+            version: service.version, description: service.description, local: false)
+        return (.derive(listing: .loaded([service]), library: hasService ? [cachedService] : [], account: account),
                 DesktopExtensionsCatalog.spec(listing: applicationFailure ? .failed("无法连接") : .loaded([app]),
                                               library: applicationFailure ? [installed] : [],
                                               progress: applicationFailure ? nil : .init(receivedBytes: 47_200_000, totalBytes: 121_000_000)))
