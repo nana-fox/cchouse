@@ -13,7 +13,11 @@ public struct FolderIdentity: Codable, Hashable, Sendable {
 public struct FolderSnapshot: Equatable, Sendable {
     public var realPath: String
     public var identity: FolderIdentity
-    public init(realPath: String, identity: FolderIdentity) { self.realPath = realPath; self.identity = identity }
+    /// Recorded with the approval. Nil when the volume offers no lasting identity or could not be read.
+    public var volume: UUID?
+    public init(realPath: String, identity: FolderIdentity, volume: UUID? = nil) {
+        self.realPath = realPath; self.identity = identity; self.volume = volume
+    }
 }
 
 public enum FolderCheckError: Error, Equatable, CustomStringConvertible {
@@ -35,9 +39,12 @@ public final class PinnedFolder: @unchecked Sendable {
     public let fd: Int32
     public fileprivate(set) var path = ""
     public fileprivate(set) var identity = FolderIdentity(dev: 0, ino: 0)
+    public fileprivate(set) var volume: UUID?
     fileprivate var sensitiveAck = false
     fileprivate init(fd: Int32) { self.fd = fd }
     deinit { close(fd) }
+
+    public var snapshot: FolderSnapshot { FolderSnapshot(realPath: path, identity: identity, volume: volume) }
 
     /// The pinned vnode is still at `path` (no rename/replace since pinning).
     public var isStillInPlace: Bool {
@@ -50,7 +57,6 @@ public final class PinnedFolder: @unchecked Sendable {
 
     public func isStillShareable(dataRoot: String) -> Bool {
         guard isStillInPlace else { return false }
-        let snapshot = FolderSnapshot(realPath: path, identity: identity)
         return (try? FolderPolicy.revalidate(snapshot, allowWarning: sensitiveAck, dataRoot: dataRoot)) != nil
     }
 }
@@ -248,7 +254,13 @@ public enum FolderPolicy {
         // lstat on the resolved path: it must itself be a directory, not another link.
         guard lstat(real, &st) == 0 else { throw FolderCheckError.missing(real) }
         guard (st.st_mode & S_IFMT) == S_IFDIR else { throw FolderCheckError.notDirectory(real) }
-        return FolderSnapshot(realPath: real, identity: identity(st))
+        // An unreadable directory can still be described, only without volume evidence.
+        let fd = Darwin.open(real, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return FolderSnapshot(realPath: real, identity: identity(st)) }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, identity(opened) == identity(st) else { throw FolderCheckError.changed(real) }
+        return FolderSnapshot(realPath: real, identity: identity(st), volume: VolumeIdentity.uuid(of: fd))
     }
 
     static func isReadableDirectory(_ snapshot: FolderSnapshot) -> Bool {
@@ -265,7 +277,8 @@ public enum FolderPolicy {
     public static func revalidate(_ shown: FolderSnapshot, allowWarning: Bool = false, home: String = NSHomeDirectory(),
                                   dataRoot: String = FolderPolicy.defaultDataRoot) throws -> FolderSnapshot {
         let now = try inspect(shown.realPath)
-        guard now == shown else { throw FolderCheckError.changed(shown.realPath) }
+        guard now.realPath == shown.realPath, now.identity == shown.identity,
+              shown.volume == nil || now.volume == shown.volume else { throw FolderCheckError.changed(shown.realPath) }
         try check(now, acknowledged: allowWarning, home: home, dataRoot: dataRoot)
         return now
     }
@@ -290,7 +303,7 @@ public enum FolderPolicy {
         guard pinned.path.utf8.elementsEqual(normalize(rawPath).utf8) else {
             throw FolderCheckError.changed(rawPath)
         }
-        return FolderSnapshot(realPath: pinned.path, identity: pinned.identity)
+        return pinned.snapshot
     }
 
     private static func openCanonical(_ path: String) throws -> PinnedFolder {
@@ -308,6 +321,7 @@ public enum FolderPolicy {
               String(cString: buf).utf8.elementsEqual(path.utf8) else { throw FolderCheckError.changed(path) }
         pinned.path = path
         pinned.identity = identity(st)
+        pinned.volume = VolumeIdentity.uuid(of: fd)
         return pinned
     }
 
@@ -315,13 +329,21 @@ public enum FolderPolicy {
     /// on the kernel path. The returned fd stays open for the lifetime of the pin.
     public static func pin(_ f: AccountConfig.SharedFolder, home: String = NSHomeDirectory(),
                            dataRoot: String = FolderPolicy.defaultDataRoot) throws -> PinnedFolder {
-        guard let approved = f.identity else { throw FolderCheckError.needsReauth(f.hostPath) }
+        guard f.identity != nil else { throw FolderCheckError.needsReauth(f.hostPath) }
         let pinned = try openCanonical(f.hostPath)
-        guard pinned.identity == approved else { throw FolderCheckError.changed(f.hostPath) }
-        try check(FolderSnapshot(realPath: pinned.path, identity: pinned.identity),
-                  acknowledged: f.sensitiveAck, home: home, dataRoot: dataRoot)
+        guard f.approves(pinned.snapshot) else { throw FolderCheckError.changed(f.hostPath) }
+        try check(pinned.snapshot, acknowledged: f.sensitiveAck, home: home, dataRoot: dataRoot)
         pinned.sensitiveAck = f.sensitiveAck
         return pinned
+    }
+
+    /// A record without a volume UUID gains one only while its original dev/ino check still passes.
+    public static func recordingVolume(_ f: AccountConfig.SharedFolder, home: String = NSHomeDirectory(),
+                                       dataRoot: String = FolderPolicy.defaultDataRoot) -> AccountConfig.SharedFolder {
+        guard f.hostVolume == nil, let pinned = try? pin(f, home: home, dataRoot: dataRoot) else { return f }
+        var updated = f
+        updated.hostVolume = pinned.volume
+        return updated
     }
 
     /// Default alias under ~/share: the folder's basename, deduplicated (`app`, `app-2`, ...).
@@ -351,7 +373,7 @@ public enum FolderPolicy {
             ?? shareName(for: snap.realPath, existing: taken)
         return AccountConfig.SharedFolder(id: "proj-" + randomToken(6).lowercased(), hostPath: snap.realPath,
                                           guestMount: "\(root)/\(name)", readOnly: readOnly,
-                                          identity: snap.identity, sensitiveAck: sensitiveAck)
+                                          identity: snap.identity, volume: snap.volume, sensitiveAck: sensitiveAck)
     }
 
     private static func pathComponents(_ normalized: String) -> [ArraySlice<UInt8>] {

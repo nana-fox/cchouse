@@ -340,12 +340,13 @@ extension AccountStore {
             try retireTxn(record)
             return config
         }
-        guard record.phase == .prepared, let media = record.upgrade, media.original != media.backup,
-              media.registration == nil || media.registration?.disk == media.original else {
+        guard record.phase == .prepared, let recorded = record.upgrade, recorded.original != recorded.backup,
+              recorded.registration == nil || recorded.registration?.disk == recorded.original else {
             throw StoreError.transactionPending(id)
         }
         let disk = paths.disk(id), backup = journalDirectory(record).appendingPathComponent("backup.raw")
         let live = try DesktopDiskIdentity(disk: disk), saved = try DesktopDiskIdentity(disk: backup)
+        let media = recorded.rebased(onto: live)
         let directory = paths.accountDir(id)
         let registration = try DesktopAppRegistration.read(in: directory, root: paths.root)
         let originalPair = live == media.original && saved == media.backup && registration == media.registration
@@ -398,13 +399,16 @@ extension AccountStore {
     }
 
     private func mediaIdentity(_ url: URL) throws -> AccountTxn.MediaIdentity? {
-        var metadata = stat()
-        if lstat(url.path, &metadata) != 0 {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
             if errno == ENOENT { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        defer { close(fd) }
+        var metadata = stat()
+        guard fstat(fd, &metadata) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard metadata.st_mode & S_IFMT == S_IFREG, metadata.st_uid == getuid() else { throw RuntimeError("活动介质类型或归属异常") }
-        return .init(device: metadata.st_dev, inode: metadata.st_ino)
+        return .init(device: metadata.st_dev, inode: metadata.st_ino, volume: VolumeIdentity.uuid(of: fd))
     }
 
     private func finishMedia(_ record: AccountTxn.Journal, config: AccountConfig, committed: Bool) throws -> AccountConfig {
@@ -425,7 +429,8 @@ extension AccountStore {
         let id = record.account
         let current = try readConfig(id)
         guard let settled = record.settlement, current.generation == settled.generation,
-              try mediaIdentity(paths.disk(id)) == settled.disk, try mediaIdentity(paths.efi(id)) == settled.efi else {
+              let disk = try mediaIdentity(paths.disk(id)), settled.disk.rebased(onto: disk) == disk,
+              try mediaIdentity(paths.efi(id)) == settled.efi?.rebased(onto: disk) else {
             throw StoreError.transactionPending(id)
         }
         var expected = try snapshot(settled.committed ? record.target : record.before, id: id)

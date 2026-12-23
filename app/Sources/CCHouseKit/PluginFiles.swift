@@ -158,20 +158,26 @@ final class PluginDirectory {
         return file
     }
 
-    func readPrivate(_ name: String, limit: Int) throws -> Data? {
+    /// `inspect` sees the verified descriptor, so metadata it reads belongs to the returned bytes.
+    /// If it throws, no bytes are returned.
+    func readPrivate(_ name: String, limit: Int, inspect: (Int32) throws -> Void = { _ in }) throws -> Data? {
         guard let file = try openRegular(name, mode: 0o600) else { return nil }
         let info = try PluginFiles.stat(file.fileDescriptor)
         guard info.st_size <= limit else { throw PluginStoreError.storeUnavailable }
+        try inspect(file.fileDescriptor)
         let bytes = try file.read(upToCount: limit + 1) ?? Data()
         guard bytes.count == info.st_size else { throw PluginStoreError.storeUnavailable }
         return bytes
     }
 
-    func writePrivate(_ data: Data, to name: String) throws {
+    /// `prepare` can attach metadata that becomes visible together with the new contents. If it throws,
+    /// the existing file stays and the temporary one is removed.
+    func writePrivate(_ data: Data, to name: String, prepare: (Int32) throws -> Void = { _ in }) throws {
         let temporary = ".\(UUID().uuidString).tmp"
         defer { unlinkat(fd, temporary, 0) }
         let file = try createFile(temporary)
         try file.write(contentsOf: data)
+        try prepare(file.fileDescriptor)
         try file.synchronize()
         try file.close()
         guard renameat(fd, temporary, fd, name) == 0, fsync(fd) == 0 else {

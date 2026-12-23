@@ -104,10 +104,26 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 ### 桌面应用与布局兼容
 
 - 保留 `layout-version = 3`。桌面应用的库、缓存、签名信封、高水位及账号登记均有独立路径，旧 App 忽略这些宿主文件，既有 `config.json`、代理凭据和服务库读写照常。旧 App 不附加 `cchapps` 或握手，客机托管入口默认禁止启动。
-- `apps/library.json` 包含 `version:1` 与 `entries`。每项含 `id`、`name`、可选 `description`、`state`（`cached` 或 `removing`）、`bundles:[{app_version,base_disk_id,manifest_sha256}]`，`removing` 可含待续做的 `pending_accounts` 账号 ID 列表。账号登记为 `{version:1,account_instance_uuid,disk_generation,disk_file_identity,never_admitted,apps:[{id,app_version,manifest_sha256}],pending_job?}`，其中 `disk_generation` 为本次账号盘的 UUID，重置或恢复时更换。`disk_file_identity` 为真实文件的 `{device,inode,birthtime_sec,birthtime_nsec}`，与 `disk_generation` 同步记录。`pending_job` 仅存 `{job_id,kind,id}`。账号实例 UUID 在同名重建时不可复用，账号软重启保持身份。客机 dpkg 状态和作业账本是装入的事实来源，宿主文件用于对账及 UI 投影。
+- `apps/library.json` 包含 `version:1` 与 `entries`。每项含 `id`、`name`、可选 `description`、`state`（`cached` 或 `removing`）、`bundles:[{app_version,base_disk_id,manifest_sha256}]`，`removing` 可含待续做的 `pending_accounts` 账号 ID 列表。账号登记为 `{version:1,account_instance_uuid,disk_generation,disk_file_identity,never_admitted,apps:[{id,app_version,manifest_sha256}],pending_job?}`，其中 `disk_generation` 为本次账号盘的 UUID，重置或恢复时更换。`disk_file_identity` 为真实文件的 `{device,inode,birthtime_sec,birthtime_nsec}`，与 `disk_generation` 同步记录，跨重启的比对规则见 [跨重启的卷身份](#跨重启的卷身份)。`pending_job` 仅存 `{job_id,kind,id}`。账号实例 UUID 在同名重建时不可复用，账号软重启保持身份。客机 dpkg 状态和作业账本是装入的事实来源，宿主文件用于对账及 UI 投影。
 - `never_admitted:true` 仅在本版本从已核验、未含应用的黄金盘新建磁盘代次时，在账号目录公开前原子登记。每次为该盘附加应用设备或放行应用装入/启动前，先在账号许可内持久写为 `false`，该磁盘代次不恢复为 `true`。已有盘的登记缺失（`ENOENT`）或缺少该字段均属历史未知，首次对账不能据此建立 `true`。已知空列表或卸载成功也不恢复该标记。导出使用该标记前，在账号许可内核对登记身份与 VM 构建时绑定的实际磁盘文件身份，拒绝仅凭路径或两处相同的磁盘代次字符串证明身份。
 - 未知版本、解析、权限或类型错误保留原件，相关变更失败，原有桌面应用可受控退出，其他账号/应用域照常。宿主读回时核对账号、磁盘代次与本次 VM 绑定。删号随账号目录退役，重置和恢复不继承旧盘的应用登记，缓存可以保留。全局清理按当前登记和活跃租约判断可回收范围。
 - 只读设备 `cchapps` 与账号共享、服务制品和底包制备设备各自独立。轮换版本只新增不可变摘要目录，发布前 staging 与断点不外露。规则见[桌面应用契约](desktop-app.md)。
+
+### 跨重启的卷身份
+
+macOS 在挂载时分配设备号，重启或重新挂载后同一卷的设备号可能改变。目录授权、账号盘登记和未决事务日志因此同时记录卷 UUID。卷必须能跨挂载保持 inode，否则视为没有卷 UUID。
+
+| 记录 | 卷 UUID 的位置 |
+|---|---|
+| 共享目录授权 | `config.json` 的 `host_volume_uuid` |
+| 账号盘登记 | `desktop-apps.json` 的扩展属性 `com.cchouse.disk-volume-uuid`。旧版拒绝 JSON 中的未知字段，JSON 结构因此不变 |
+| 事务日志 | `op.json` 中升级记录的 `volume`，以及介质身份的 `volume` |
+
+- 记录含卷 UUID 时，当前卷 UUID 必须相同，设备号可以不同。其余身份字段仍须一致：目录比对路径与 inode，账号盘比对 inode 与创建时间，重置收尾的介质比对 inode。确认共享时，若界面展示的目录带卷 UUID，确认瞬间的设备号、inode 与卷 UUID 都须一致。
+- 记录不含卷 UUID 时，设备号必须与原记录一致。普通启动只为此时仍通过完整校验的旧记录补写卷 UUID，升级事务开始前也为账号盘登记补写。
+- 只有扩展属性不存在或卷不支持扩展属性，才按不含卷 UUID 处理。属性长度错误、内容无法解析或读取失败时，登记视为不可读，不附加桌面应用设备，启动补写也不覆盖它。
+- 扩展属性在原子替换前写入临时文件。除卷不支持扩展属性外，写入失败即放弃本次提交，保留原登记。
+- 旧版记录若在补写前设备号已经改变，就没有证据证明仍是原对象，不能凭 inode 或创建时间认领。共享目录须由用户重新授权。账号盘登记保持不匹配并拒绝桌面应用，磁盘与登记原件保留。
 
 ### 备份暂存与恢复标记
 
@@ -149,6 +165,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
       "read_only": false,
       "host_dev": 16777234,
       "host_ino": 12345678,
+      "host_volume_uuid": "00000000-0000-4000-8000-000000000001",
       "sensitive_ack": false
     }
   ],
@@ -159,7 +176,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 ```
 - **出口时区字段兼容**：`last_probe.timezone` 为可选的 IANA 时区标识（经白名单校验，如 `"America/Los_Angeles"`、`"Asia/Tokyo"`）；旧版配置不含该字段或含非法值时均正常解码为缺省，旧版 App 亦忽略该新增字段，不升级 `layout-version`。
 - **资源基线与兼容**：`cpus` 与 `memory_mib` 保留为兼容字段（新账号默认写入 `2` / `3072`）。实际开机资源在每次启动前按用途计算（普通用途 2 核 / 3072 MiB，桌面应用用途 4 核 / 6144 MiB，不回写 `config.json`），若旧账号配置高于目标值则按 `max` 保留不降配。`state.json` 不再读写旧 `default_tier` 字段，读取旧文件时自动忽略。
-- **目录身份防替换（TOCTOU）**：每个共享目录在授权与保存时必须记录规范化后的 `host_dev` 与 `host_ino`（选敏感目录且用户显式确认时写入 `sensitive_ack: true`）；开机与热挂载前必须重新校验目录身份与敏感路径，不匹配即拒绝挂载并要求重新授权。
+- **目录身份防替换（TOCTOU）**：每个共享目录在授权与保存时必须记录规范化后的 `host_dev` 与 `host_ino`，并在卷可提供时记录 `host_volume_uuid`（选敏感目录且用户显式确认时写入 `sensitive_ack: true`），比对规则见[跨重启的卷身份](#跨重启的卷身份)；开机与热挂载前必须重新校验目录身份与敏感路径，不匹配即拒绝挂载并要求重新授权。
 - **Mac 同路径**：`same_path` 缺省为 `false`。启用时只接受互不重叠的个人目录子文件夹及外置卷路径。宿主每次提交共享代次后重新确认同路径绑定，严格工作目录只使用已确认的绑定。见 [guest-vsock §2.3](guest-vsock.md#23-同路径挂载与图片剪贴板)。
 - **凭据底线（M1b 最佳实践定案）**：
   - 代理完整 URI、用户名、密码、UUID、私钥等敏感字段**严禁写入 `config.json` 或任何日志**；

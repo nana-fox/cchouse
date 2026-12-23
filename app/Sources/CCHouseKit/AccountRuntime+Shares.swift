@@ -120,6 +120,15 @@ extension AccountRuntime {
         if vmState == .running { shareFence.remount() }
     }
 
+    /// Records from earlier releases carry only a device number, which the next restart may change.
+    /// Those that still pass the original check gain a volume UUID. A failure leaves them as they were.
+    func recordVolumes() {
+        try? DesktopAppRegistration.recordVolume(in: paths.accountDir(id), root: paths.root)
+        var updated = config
+        updated.sharedFolders = config.sharedFolders.map { FolderPolicy.recordingVolume($0, dataRoot: paths.root.path) }
+        if updated != config, let saved = try? store.save(updated) { config = saved }
+    }
+
     func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws {
         if dir != nil, !readOnly, let operation, operation.kind == .exportBackup,
            activeBootNetworkOverride == nil, !desktopApps.backupProofStillBound(operation) {

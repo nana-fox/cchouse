@@ -368,6 +368,7 @@ extension AccountRuntime {
             if hostMemoryPressure() == .critical {
                 throw VMResourceError.criticalMemoryPressure
             }
+            if owner == nil, bootNetworkOverride == nil, !desktopMaintenance { recordVolumes() }
             let directory = paths.accountDir(id)
             let media = try? DesktopDiskIdentity(disk: paths.disk(id))
             var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)

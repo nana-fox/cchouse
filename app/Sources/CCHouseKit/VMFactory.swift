@@ -322,7 +322,7 @@ enum VMFactory {
     }
 
     /// Every boot and every hot-mount re-verifies each folder right before handing it to VZ:
-    /// `FolderPolicy.pin` opens the directory (O_DIRECTORY|O_NOFOLLOW), checks st_dev/st_ino against
+    /// `FolderPolicy.pin` opens the directory (O_DIRECTORY|O_NOFOLLOW), checks volume and st_ino against
     /// the approval, takes the kernel's path via F_GETPATH and re-runs FolderPolicy's system-volume
     /// and sensitive-directory checks, including vnode ancestry across firmlink spellings.
     ///
