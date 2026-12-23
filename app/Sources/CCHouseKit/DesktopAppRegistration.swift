@@ -3,10 +3,13 @@ import Darwin
 import Foundation
 
 struct DesktopDiskIdentity: Codable, Equatable, Sendable {
-    let device: Int32
+    private(set) var device: Int32
     let inode: UInt64
     let birthSeconds: Int64
     let birthNanoseconds: Int
+    /// Not part of the JSON: released versions refuse unknown keys here. Every record that outlives a
+    /// mount stores it alongside; a freshly decoded identity has none.
+    var volume: UUID?
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case device, inode, birthSeconds = "birthtime_sec", birthNanoseconds = "birthtime_nsec"
@@ -25,6 +28,7 @@ struct DesktopDiskIdentity: Codable, Equatable, Sendable {
         inode = info.st_ino
         birthSeconds = Int64(info.st_birthtimespec.tv_sec)
         birthNanoseconds = info.st_birthtimespec.tv_nsec
+        volume = VolumeIdentity.uuid(of: fd)
     }
 
     init(from decoder: Decoder) throws {
@@ -35,6 +39,19 @@ struct DesktopDiskIdentity: Codable, Equatable, Sendable {
         birthNanoseconds = try c.decode(Int.self, forKey: .birthNanoseconds)
         guard inode > 0, birthSeconds > 0, (0..<1_000_000_000).contains(birthNanoseconds)
         else { throw DesktopAppError.corruptState }
+    }
+
+    /// Expresses a stored identity in terms of the current mount, so that callers keep comparing exactly.
+    /// A recorded volume UUID proves which device number is meant now. Without one, only an unchanged
+    /// device number is accepted, as in earlier releases.
+    func rebased(onto live: Self) -> Self {
+        var result = self
+        if let volume {
+            if volume == live.volume { result.device = live.device }
+        } else if device == live.device {
+            result.volume = live.volume
+        }
+        return result
     }
 }
 
@@ -144,10 +161,43 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
         case unreadable
     }
 
-    static func read(in directory: URL, root: URL? = nil) throws -> Self? {
+    /// Kept on the registration file itself: it is replaced atomically with the contents, and a release
+    /// that does not know it drops it with its next write.
+    private static let volumeAttribute = "com.cchouse.disk-volume-uuid"
+
+    /// Nil only when there is no evidence to read. Damaged or unreadable evidence must not make the record
+    /// look like one from an earlier release, which would be trusted by device number and then rewritten.
+    private static func recordedVolume(_ file: Int32) throws -> UUID? {
+        var bytes = [UInt8](repeating: 0, count: 36)
+        let count = fgetxattr(file, volumeAttribute, &bytes, bytes.count, 0, 0)
+        if count < 0, errno == ENOATTR || errno == ENOTSUP { return nil }
+        guard count == bytes.count, let volume = UUID(uuidString: String(decoding: bytes, as: UTF8.self))
+        else { throw DesktopAppError.corruptState }
+        return volume
+    }
+
+    private static func load(in directory: URL, root: URL?) throws -> (record: Self, hasVolume: Bool)? {
         let fd = try openDirectory(directory, root: root)
-        guard let bytes = try fd.readPrivate(CCHPaths.accountDesktopAppsName, limit: 32_768) else { return nil }
-        return try PluginJSON.decode(Self.self, from: bytes, limit: 32_768)
+        var volume: UUID?
+        guard let bytes = try fd.readPrivate(CCHPaths.accountDesktopAppsName, limit: 32_768,
+                                             inspect: { volume = try recordedVolume($0) }) else { return nil }
+        var record = try PluginJSON.decode(Self.self, from: bytes, limit: 32_768)
+        record.disk.volume = volume
+        if let live = try? DesktopDiskIdentity(disk: directory.appendingPathComponent("disk.raw")) {
+            record.disk = record.disk.rebased(onto: live)
+        }
+        return (record, volume != nil)
+    }
+
+    static func read(in directory: URL, root: URL? = nil) throws -> Self? {
+        try load(in: directory, root: root)?.record
+    }
+
+    /// Adds the volume UUID to a registration written without one, only while it still matches the disk.
+    static func recordVolume(in directory: URL, root: URL? = nil) throws {
+        guard let (record, hasVolume) = try load(in: directory, root: root), !hasVolume, record.disk.volume != nil,
+              try record.disk == DesktopDiskIdentity(disk: directory.appendingPathComponent("disk.raw")) else { return }
+        try record.write(in: directory, root: root)
     }
 
     /// Read-only inspection distinguishing a valid registration whose disk identity no longer matches
@@ -164,7 +214,13 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
 
     func write(in directory: URL, root: URL? = nil) throws {
         let fd = try Self.openDirectory(directory, root: root)
-        try fd.writePrivate(JSONEncoder().encode(self), to: CCHPaths.accountDesktopAppsName)
+        try fd.writePrivate(JSONEncoder().encode(self), to: CCHPaths.accountDesktopAppsName) { file in
+            guard let volume = disk.volume else { return }
+            let bytes = Array(volume.uuidString.utf8)
+            // Without attribute support, later reads require the exact device number.
+            guard fsetxattr(file, Self.volumeAttribute, bytes, bytes.count, 0, 0) == 0 || errno == ENOTSUP
+            else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
     }
 
     static func recordFreshClone(in directory: URL, root: URL? = nil, accountInstance: UUID = UUID()) throws {

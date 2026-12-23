@@ -675,6 +675,8 @@ extension AccountStore {
             guard before.needsSystemUpgrade(to: target), !isRestorePending(id),
                   !before.machineIdB64.isEmpty else { throw StoreError.staleConfig(id) }
             let disk = try DesktopDiskIdentity(disk: paths.disk(id))
+            // Settling after a restart compares the registration with the journal; both need the volume.
+            try DesktopAppRegistration.recordVolume(in: paths.accountDir(id), root: paths.root)
             let registration = try DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root)
             guard registration?.pending == nil, registration == nil || registration?.disk == disk else {
                 throw DesktopAppError.busy
@@ -685,7 +687,8 @@ extension AccountStore {
             let directory = journalDirectory(record)
             let backup = directory.appendingPathComponent("backup.raw")
             try clonePrivate(paths.disk(id), to: backup)
-            record.upgrade = try .init(original: disk, backup: DesktopDiskIdentity(disk: backup), registration: registration)
+            record.upgrade = try .init(original: disk, backup: DesktopDiskIdentity(disk: backup), registration: registration,
+                                       volume: disk.volume)
             try mark(.prepared, in: &record)
             return directory
         }
@@ -695,10 +698,10 @@ extension AccountStore {
         try withAccountLock {
             let id = permit.account
             try requireOwner(id, permit, kind: .desktopApps)
-            let record = try journal(id)
+            let record = try journal(id), live = try DesktopDiskIdentity(disk: paths.disk(id))
             guard record.id == permit.id, record.kind == .desktopApps, record.phase == .prepared,
-                  let media = record.upgrade, try readConfig(id) == snapshot(record.before, id: id),
-                  try DesktopDiskIdentity(disk: paths.disk(id)) == media.original,
+                  let media = record.upgrade?.rebased(onto: live), try readConfig(id) == snapshot(record.before, id: id),
+                  live == media.original,
                   try DesktopDiskIdentity(disk: journalDirectory(record).appendingPathComponent("backup.raw")) == media.backup,
                   try DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root) == media.registration
             else { throw StoreError.transactionPending(id) }

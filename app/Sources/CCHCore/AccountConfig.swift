@@ -94,13 +94,17 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         /// Absent in configs written before M1b → treated as "needs re-authorization".
         public var hostDev: UInt64?
         public var hostIno: UInt64?
+        /// Volume UUID of the approved directory. When present it is compared instead of `hostDev`, which
+        /// macOS may renumber at every restart; when absent the device number must still match.
+        public var hostVolume: UUID?
         /// The user explicitly accepted a sensitive-folder warning for this exact directory.
         public var sensitiveAck: Bool
 
         public init(id: String, hostPath: String, guestMount: String, readOnly: Bool = false,
-                    identity: FolderIdentity? = nil, sensitiveAck: Bool = false) {
+                    identity: FolderIdentity? = nil, volume: UUID? = nil, sensitiveAck: Bool = false) {
             self.id = id; self.hostPath = hostPath; self.guestMount = guestMount; self.readOnly = readOnly
             self.hostDev = identity?.dev; self.hostIno = identity?.ino; self.sensitiveAck = sensitiveAck
+            self.hostVolume = identity == nil ? nil : volume
         }
 
         /// Directory name under the share root (the VZMultipleDirectoryShare key / guest alias).
@@ -118,9 +122,16 @@ public struct AccountConfig: Codable, Equatable, Sendable {
             return FolderIdentity(dev: d, ino: i)
         }
 
+        /// Whether `found`, observed now, is the approved directory. The caller checks the path.
+        public func approves(_ found: FolderSnapshot) -> Bool {
+            guard let approved = identity, approved.ino == found.identity.ino else { return false }
+            guard let hostVolume else { return approved.dev == found.identity.dev }
+            return hostVolume == found.volume
+        }
+
         enum CodingKeys: String, CodingKey {
             case id, hostPath = "host_path", guestMount = "guest_mount", readOnly = "read_only"
-            case hostDev = "host_dev", hostIno = "host_ino", sensitiveAck = "sensitive_ack"
+            case hostDev = "host_dev", hostIno = "host_ino", hostVolume = "host_volume_uuid", sensitiveAck = "sensitive_ack"
         }
 
         public init(from decoder: Decoder) throws {
@@ -132,6 +143,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
             readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
             hostDev = try c.decodeIfPresent(UInt64.self, forKey: .hostDev)
             hostIno = try c.decodeIfPresent(UInt64.self, forKey: .hostIno)
+            hostVolume = try c.decodeIfPresent(UUID.self, forKey: .hostVolume)
             sensitiveAck = try c.decodeIfPresent(Bool.self, forKey: .sensitiveAck) ?? false
         }
 
@@ -144,6 +156,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
             try c.encode(readOnly, forKey: .readOnly)
             try c.encodeIfPresent(hostDev, forKey: .hostDev)
             try c.encodeIfPresent(hostIno, forKey: .hostIno)
+            try c.encodeIfPresent(hostVolume, forKey: .hostVolume)
             if sensitiveAck { try c.encode(true, forKey: .sensitiveAck) }
         }
     }

@@ -39,26 +39,26 @@ public enum AttachCwd {
         case .host(let path):
             guard validAbsolutePath(path) else { return .unavailable }
             if share == .skip && tty { return .home(notice: skippedNotice) }
-            let verifiedFolders = folders.filter { folder in
-                guard let verified = try? FolderPolicy.verify(folder, home: home, dataRoot: dataRoot) else { return false }
-                return verified.utf8.elementsEqual(folder.hostPath.utf8)
+            // Keep the identity verified now: the device number in the record may predate a restart.
+            let verifiedFolders = folders.compactMap { folder -> (folder: AccountConfig.SharedFolder, root: FolderSnapshot)? in
+                guard let pin = try? FolderPolicy.pin(folder, home: home, dataRoot: dataRoot),
+                      pin.path.utf8.elementsEqual(folder.hostPath.utf8) else { return nil }
+                return (folder, pin.snapshot)
             }
-            guard !hasInvalidSharedTail(path, folders: verifiedFolders) else { return .unavailable }
+            guard !hasInvalidSharedTail(path, folders: verifiedFolders.map(\.folder)) else { return .unavailable }
             guard let snap = try? FolderPolicy.inspect(path), validAbsolutePath(snap.realPath),
                   FolderPolicy.isReadableDirectory(snap),
                   FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot) == nil else { return .unavailable }
-            let candidates = verifiedFolders.compactMap { folder -> (AccountConfig.SharedFolder, [String])? in
+            let candidates = verifiedFolders.compactMap { folder, root -> (AccountConfig.SharedFolder, [String], FolderSnapshot)? in
                 guard let parts = FolderPolicy.relativeComponents(of: snap.realPath, in: folder.hostPath) else { return nil }
-                return (folder, parts)
+                return (folder, parts, root)
             }
-            if let (folder, parts) = candidates.min(by: {
+            if let (folder, parts, root) = candidates.min(by: {
                 $0.1.count == $1.1.count ? $0.0.guestMount < $1.0.guestMount : $0.1.count < $1.1.count
             }) {
-                guard validComponent(folder.shareName), parts.allSatisfy(validComponent),
-                      let identity = folder.identity else { return .unavailable }
+                guard validComponent(folder.shareName), parts.allSatisfy(validComponent) else { return .unavailable }
                 let display = ([folder.guestMount] + parts).joined(separator: "/")
-                return .mounted(name: folder.shareName, components: parts, displayPath: display,
-                                root: FolderSnapshot(realPath: folder.hostPath, identity: identity))
+                return .mounted(name: folder.shareName, components: parts, displayPath: display, root: root)
             }
             if case .allow(let identity) = share, tty {
                 return identity == snap.identity ? .share(snap) : .changed

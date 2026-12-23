@@ -1712,7 +1712,7 @@ final class AppModel: ObservableObject {
     func confirmFolder(_ snap: FolderSnapshot, alias: String, to rt: AccountRuntime) -> Bool {
         guard lifecycleAllowed(rt) else { return false }
         if !rt.config.samePath,
-           rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
+           rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.approves(snap) }) {
             showToast("已在列表中"); return false
         }
         if let w = FolderPolicy.warning(for: snap, dataRoot: store.paths.root.path) {

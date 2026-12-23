@@ -37,8 +37,21 @@ enum AccountTxn {
     enum Phase: String, Codable { case preparing, prepared, commit, rollback, cleanup }
 
     struct MediaIdentity: Codable, Equatable {
-        let device: Int32
+        var device: Int32
         let inode: UInt64
+        /// Absent in journals written by earlier releases.
+        var volume: UUID?
+
+        /// See `DesktopDiskIdentity.rebased(onto:)`.
+        func rebased(onto live: Self) -> Self {
+            var result = self
+            if let volume {
+                if volume == live.volume { result.device = live.device }
+            } else if device == live.device {
+                result.volume = live.volume
+            }
+            return result
+        }
     }
 
     struct Settlement: Codable {
@@ -58,9 +71,25 @@ enum AccountTxn {
     }
 
     struct Upgrade: Codable {
-        let original: DesktopDiskIdentity
-        let backup: DesktopDiskIdentity
-        let registration: DesktopAppRegistration?
+        var original: DesktopDiskIdentity
+        var backup: DesktopDiskIdentity
+        var registration: DesktopAppRegistration?
+        /// Holds both disks: the backup is a clone and the two are swapped by rename. Absent in journals
+        /// written by earlier releases, which settle only under the original device number.
+        let volume: UUID?
+
+        func rebased(onto live: DesktopDiskIdentity) -> Self {
+            func current(_ stored: DesktopDiskIdentity) -> DesktopDiskIdentity {
+                var stored = stored
+                stored.volume = volume
+                return stored.rebased(onto: live)
+            }
+            var result = self
+            result.original = current(original)
+            result.backup = current(backup)
+            if let registration { result.registration?.disk = current(registration.disk) }
+            return result
+        }
     }
 
     struct Journal: Codable {
