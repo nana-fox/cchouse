@@ -277,9 +277,19 @@ final class ExtensionsPerAccountTests: XCTestCase {
         model.store.pluginLibrary = nil
         model.reconcileRecoveredSidebarItems()
         XCTAssertFalse(model.sidebarVisible(service, in: first), "Unreadable is not a confirmed removal")
+        var pending = entry
+        pending.state = .removing
+        pending.pendingAccounts = [second.id]
+        var partial = PluginLibrary()
+        partial.plugins = [pending]
+        model.store.pluginLibrary = partial
+        model.setSidebarVisibility(false, for: service, in: second)
+        model.reconcileRecoveredSidebarItems()
+        XCTAssertTrue(model.sidebarVisible(service, in: first), "This environment has finished cleanup")
+        XCTAssertFalse(model.sidebarVisible(service, in: second), "The pending environment keeps its preference")
         model.store.pluginLibrary = recovered
         model.reconcileRecoveredSidebarItems()
-        XCTAssertTrue(model.sidebarVisible(service, in: first))
+        XCTAssertTrue(model.sidebarVisible(service, in: second))
         XCTAssertFalse(model.sidebarVisible(.tab(.application), in: first))
     }
 

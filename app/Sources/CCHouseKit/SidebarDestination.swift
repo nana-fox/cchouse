@@ -42,12 +42,17 @@ extension AppModel {
     /// Keep pending removals, desktop preferences and any unreadable library intact.
     func reconcileRecoveredSidebarItems() {
         guard let library = store.pluginLibrary else { return }
-        let services = Set(library.plugins.map(\.id))
         let keys = sidebarDefaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("sidebar.hidden.") }
         guard !keys.isEmpty else { return }
         for rt in runtimes {
             let prefix = preferencePrefix(rt) + "service."
-            for key in keys where key.hasPrefix(prefix) && !services.contains(String(key.dropFirst(prefix.count))) {
+            for key in keys where key.hasPrefix(prefix) {
+                let id = key.dropFirst(prefix.count)
+                if let entry = library.plugins.first(where: { $0.id == id }) {
+                    // A non-nil pending list identifies exactly which environments still need cleanup.
+                    guard entry.state == .removing, let pending = entry.pendingAccounts,
+                          !pending.contains(rt.id) else { continue }
+                }
                 sidebarDefaults.removeObject(forKey: key)
             }
         }
