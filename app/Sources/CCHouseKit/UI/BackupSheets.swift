@@ -5,6 +5,68 @@ import UniformTypeIdentifiers
 
 // MARK: - 导出备份
 
+/// Revokes one link and clears its local record. The identity is fixed when the revocation starts, so a
+/// late response or a retry can never touch a newer link or a recreated account.
+struct BackupLinkRevocation: Equatable {
+    static let recordUnreadable = "无法读取本机的链接记录，链接尚未撤销，请稍后再试。"
+    static let recordChanged = "本机的链接记录已有变化，没有撤销任何链接。"
+    static let cleanupFailed = "本机的链接记录未能清理，请点「重试清理」。"
+
+    let accountID: AccountID
+    let machineIDB64: String
+    let linkID: String
+
+    enum Outcome: Equatable {
+        /// The server confirmed the link can no longer be claimed.
+        case ended(notice: String, localCleared: Bool)
+        /// Not confirmed: the local record is left alone.
+        case failed(String)
+    }
+
+    /// `snapshot`: the settled record the user confirmed for a link from an earlier sheet. Nothing is sent
+    /// once the stored record differs from it, or the account was recreated and the record is a leftover.
+    func run(revokeToken: String, snapshot: BackupLinkRecord? = nil, client: BackupLinkClient, store: AccountStore) async -> Outcome {
+        let notice: String
+        do {
+            if let snapshot {
+                guard let isCurrent = try? store.isCurrentBackupLinkRecord(snapshot, for: accountID) else {
+                    return .failed(Self.recordUnreadable)
+                }
+                guard isCurrent else { return .failed(Self.recordChanged) }
+            } else {
+                _ = try await client.reconcilePendingActivationIfNeeded(
+                    accountID: accountID,
+                    accountMachineIDB64: machineIDB64,
+                    store: store
+                )
+            }
+            let outcome = try await client.revokeLink(linkID: linkID, revokeToken: revokeToken)
+            notice = outcome == .revoked ? "链接已撤销。" : "链接已过期或已失效。"
+        } catch let err as BackupLinkError where err == .revokeUsed {
+            notice = err.userMessage
+        } catch let err as BackupLinkError where err == .uploadInterrupted {
+            // Reconciliation refuses an unreadable record before any request is sent.
+            return .failed(Self.recordUnreadable)
+        } catch let err as BackupLinkError {
+            return .failed(err.userMessage)
+        } catch {
+            return .failed(BackupLinkError.revokeFailed(category: "unreachable").userMessage)
+        }
+        return .ended(notice: notice, localCleared: clearLocal(store: store))
+    }
+
+    /// Local only, safe to repeat. False means the record could not be read or written and is still there.
+    func clearLocal(store: AccountStore) -> Bool {
+        do {
+            try store.clearRevokedBackupLink(linkID, for: accountID, expectedMachineIDB64: machineIDB64)
+            return true
+        } catch {
+            NSLog("cchouse: revoked backup link cleanup failed")
+            return false
+        }
+    }
+}
+
 struct ExportBackupSheet: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -25,15 +87,23 @@ struct ExportBackupSheet: View {
     @State private var passphraseError: String?
     @State private var revokeError: String?
     @State private var isRevoking = false
+    /// Set while a link is dead on the server but its local record could not be cleared.
+    @State private var pendingCleanup: BackupLinkRevocation?
+    /// The unexpired link an earlier sheet left on record, as read when the form appeared.
+    @State private var previousLink: BackupLinkRecord?
+    @State private var confirmsPreviousRevoke = false
+    @State private var previousLinkNotice: String?
     @State private var phase: Phase
     @State private var activeTask: Task<Void, Never>?
 
     private let linkClient: BackupLinkClient
 
-    /// `previewPhase`: offscreen snapshots (UXSnapshotTests) start on a later page.
-    init(rt: AccountRuntime, previewPhase: Phase? = nil, linkClient: BackupLinkClient = BackupLinkClient()) {
+    /// `previewPhase` / `previewCleanup`: offscreen snapshots (UXSnapshotTests) start on a later page.
+    init(rt: AccountRuntime, previewPhase: Phase? = nil, previewCleanup: BackupLinkRevocation? = nil,
+         linkClient: BackupLinkClient = BackupLinkClient()) {
         self.rt = rt
         self._phase = State(initialValue: previewPhase ?? .form)
+        self._pendingCleanup = State(initialValue: previewCleanup)
         self.linkClient = linkClient
     }
 
@@ -72,6 +142,7 @@ struct ExportBackupSheet: View {
         normalizedPassphrase.count >= BackupContainer.minPassphraseLength
             && normalizedPassphrase == normalizedConfirm
             && refusal == nil
+            && !isRevoking
     }
 
     private var desktopPresentation: AccountDesktopApps.Presentation {
@@ -105,6 +176,10 @@ struct ExportBackupSheet: View {
             content
         } footer: {
             footer
+        }
+        .onAppear { loadPreviousLink() }
+        .onChange(of: phase == .form) { _, isForm in
+            if isForm { loadPreviousLink() }
         }
         .onDisappear {
             activeTask?.cancel()
@@ -167,6 +242,7 @@ struct ExportBackupSheet: View {
                 }
             }
             if let passphraseError { ErrorNote(text: passphraseError) }
+            previousLinkSection
 
         case .working(let progress, let isLink):
             Text(progress.label)
@@ -199,8 +275,15 @@ struct ExportBackupSheet: View {
 
         case .linkCreated(let receipt, let randomPassword, let revokeNotice, let isRevoked):
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
-                Text("备份链接已生成").bold().foregroundStyle(Palette.ink)
+                if isRevoked {
+                    // Neutral: the link may also turn out expired or already used.
+                    Image(systemName: "info.circle").font(.cc(.status)).foregroundStyle(Palette.ink3)
+                    Text(revokeNotice ?? "链接已失效。").bold().foregroundStyle(Palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
+                    Text("备份链接已生成").bold().foregroundStyle(Palette.ink)
+                }
                 Spacer()
             }
 
@@ -215,34 +298,78 @@ struct ExportBackupSheet: View {
                 }
             }
 
-            Text(revokeNotice ?? "只能使用一次，\(Self.formatExpiryDate(receipt.expiresAt))前有效。")
-                .font(.cc(.footnote))
-                .foregroundStyle(Palette.ink3)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let randomPassword {
-                CCFormField("备份密码") {
-                    nonSelectableValueBox(randomPassword, dimmed: false)
-                } trailing: {
-                    CCCopyLink(title: "复制", copiedTitle: "已复制") {
-                        BackupPassphraseClipboard.copy(randomPassword, to: .general)
-                    }
-                }
-                Text("关闭后将无法再查看密码，请先保存。")
+            if !isRevoked {
+                Text("只能使用一次，\(Self.formatExpiryDate(receipt.expiresAt))前有效。")
                     .font(.cc(.footnote))
-                    .foregroundStyle(Palette.amber)
+                    .foregroundStyle(Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let randomPassword {
+                    CCFormField("备份密码") {
+                        nonSelectableValueBox(randomPassword, dimmed: false)
+                    } trailing: {
+                        CCCopyLink(title: "复制", copiedTitle: "已复制") {
+                            BackupPassphraseClipboard.copy(randomPassword, to: .general)
+                        }
+                    }
+                    Text("关闭后将无法再查看密码，请先保存。")
+                        .font(.cc(.footnote))
+                        .foregroundStyle(Palette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("在其他设备的 cchouse 中按 ⇧⌘R，或从菜单栏选择「环境 → 从备份恢复环境…」，粘贴链接并输入密码。")
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Text("在其他设备的 cchouse 中按 ⇧⌘R，或从菜单栏选择「环境 → 从备份恢复环境…」，粘贴链接并输入密码。")
-                .font(.cc(.footnote))
-                .foregroundStyle(Palette.ink2)
-                .fixedSize(horizontal: false, vertical: true)
 
             if let revokeError {
                 ErrorNote(text: revokeError)
             }
+            if pendingCleanup != nil {
+                ErrorNote(text: BackupLinkRevocation.cleanupFailed, showCopy: false)
+            }
         }
+    }
+
+    /// Recovery for a link whose local record outlived its sheet: the user revokes it again by hand.
+    @ViewBuilder
+    private var previousLinkSection: some View {
+        if let pendingCleanup {
+            CCFormField(ExportSheetSpec.previousLinkTitle) {
+                ErrorNote(text: BackupLinkRevocation.cleanupFailed, showCopy: false)
+            } trailing: {
+                Button("重试清理") { retryLocalCleanup(pendingCleanup) }.buttonStyle(.ccLink)
+            }
+        } else if previousLink != nil {
+            CCFormField(ExportSheetSpec.previousLinkTitle) {
+                previousLinkText(confirmsPreviousRevoke
+                    ? ExportSheetSpec.previousLinkConfirmation
+                    : "本机还留有上次链接的记录，不再需要时可以撤销。")
+            } trailing: {
+                if confirmsPreviousRevoke {
+                    Button(ExportSheetSpec.previousLinkKeep) { confirmsPreviousRevoke = false }
+                        .buttonStyle(.ccLinkQuiet)
+                        .disabled(isRevoking)
+                    Button(ExportSheetSpec.previousLinkConfirm) { revokePreviousLink() }
+                        .buttonStyle(.ccLink)
+                        .disabled(isRevoking)
+                } else {
+                    Button(ExportSheetSpec.previousLinkRevoke) { confirmsPreviousRevoke = true }
+                        .buttonStyle(.ccLink)
+                }
+            }
+        }
+        if let previousLinkNotice { previousLinkText(previousLinkNotice) }
+        if let revokeError { ErrorNote(text: revokeError) }
+    }
+
+    private func previousLinkText(_ text: String) -> some View {
+        Text(text)
+            .font(.cc(.footnote))
+            .foregroundStyle(Palette.ink3)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func nonSelectableValueBox(_ text: String, dimmed: Bool) -> some View {
@@ -282,10 +409,16 @@ struct ExportBackupSheet: View {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }, primary: .init(title: spec.primaryTitle ?? "完成") { model.sheet = nil })
         case .linkCreated(let receipt, let randomPassword, _, let isRevoked):
-            return CCSheetFooter(
-                leading: .init(title: "撤销链接", disabled: isRevoked || isRevoking) {
+            let leading: CCSheetFooter.Action
+            if let pendingCleanup {
+                leading = .init(title: "重试清理") { retryLocalCleanup(pendingCleanup) }
+            } else {
+                leading = .init(title: "撤销链接", disabled: isRevoked || isRevoking) {
                     revokeCurrentLink(receipt, randomPassword: randomPassword)
-                },
+                }
+            }
+            return CCSheetFooter(
+                leading: leading,
                 primary: .init(title: spec.primaryTitle ?? "完成") { model.sheet = nil }
             )
         }
@@ -343,7 +476,10 @@ struct ExportBackupSheet: View {
         let randomPw = isRandomPassword ? secretPassphrase : nil
         let store = model.store
         let client = linkClient
+        // Any leftover is read again when the form returns; the new link's page must not inherit its state.
         revokeError = nil
+        previousLinkNotice = nil
+        pendingCleanup = nil
         phase = .working(.init(stage: .preparingVM, isLinkExport: true), isLink: true)
         let transferToken = model.beginBackupTransfer(.uploading)
         activeTask = Task { @MainActor in
@@ -384,40 +520,65 @@ struct ExportBackupSheet: View {
         isRevoking = true
         revokeError = nil
         let store = model.store
-        let accountID = rt.id
-        let machineID = rt.config.machineIdB64
+        let revocation = BackupLinkRevocation(accountID: rt.id, machineIDB64: rt.config.machineIdB64, linkID: receipt.linkID)
         let client = linkClient
         activeTask = Task { @MainActor in
             defer {
                 isRevoking = false
                 activeTask = nil
             }
-            do {
-                _ = try await client.reconcilePendingActivationIfNeeded(
-                    accountID: accountID,
-                    accountMachineIDB64: machineID,
-                    store: store
-                )
-                let outcome = try await client.revokeLink(linkID: receipt.linkID, revokeToken: receipt.revokeToken)
-                clearLocalActiveLink(accountID: accountID, machineID: machineID, linkID: receipt.linkID, store: store)
-                let notice = outcome == .revoked ? "链接已撤销。" : "链接已过期或已失效。"
+            switch await revocation.run(revokeToken: receipt.revokeToken, client: client, store: store) {
+            case .ended(let notice, let localCleared):
+                pendingCleanup = localCleared ? nil : revocation
                 phase = .linkCreated(receipt, randomPassword: randomPassword, revokeNotice: notice, isRevoked: true)
-            } catch let err as BackupLinkError where err == .revokeUsed {
-                clearLocalActiveLink(accountID: accountID, machineID: machineID, linkID: receipt.linkID, store: store)
-                phase = .linkCreated(receipt, randomPassword: randomPassword, revokeNotice: err.userMessage, isRevoked: true)
-            } catch let err as BackupLinkError {
-                revokeError = err.userMessage
-            } catch {
-                revokeError = BackupLinkError.revokeFailed(category: "unreachable").userMessage
+            case .failed(let message):
+                revokeError = message
             }
         }
     }
 
-    private func clearLocalActiveLink(accountID: AccountID, machineID: String, linkID: String, store: AccountStore) {
-        guard var rec = store.loadBackupLinkRecord(for: accountID, expectedMachineIDB64: machineID) else { return }
-        if rec.active?.linkID == linkID {
-            rec.active = nil
-            try? store.saveBackupLinkRecord(rec, for: accountID)
+    /// The server already answered; only the local record is retried.
+    private func retryLocalCleanup(_ revocation: BackupLinkRevocation) {
+        guard revocation.clearLocal(store: model.store) else { return }
+        pendingCleanup = nil
+        loadPreviousLink()
+    }
+
+    /// Local read only. An unreadable record keeps what is shown, so the user can try again.
+    private func loadPreviousLink() {
+        confirmsPreviousRevoke = false
+        switch model.store.readBackupLinkRecord(for: rt.id, expectedMachineIDB64: rt.config.machineIdB64) {
+        case .loaded(let record):
+            let isLive = record.active.map { Date() < $0.expiresAt } ?? false
+            previousLink = isLive && record.activationPending == nil ? record : nil
+        case .missing:
+            previousLink = nil
+        case .unreadable:
+            break
+        }
+    }
+
+    private func revokePreviousLink() {
+        guard activeTask == nil, !isRevoking, let snapshot = previousLink, let link = snapshot.active else { return }
+        isRevoking = true
+        revokeError = nil
+        previousLinkNotice = nil
+        let store = model.store
+        let revocation = BackupLinkRevocation(accountID: rt.id, machineIDB64: snapshot.accountMachineIDB64, linkID: link.linkID)
+        let client = linkClient
+        activeTask = Task { @MainActor in
+            defer {
+                isRevoking = false
+                activeTask = nil
+            }
+            switch await revocation.run(revokeToken: link.revokeToken, snapshot: snapshot, client: client, store: store) {
+            case .ended(let notice, let localCleared):
+                previousLinkNotice = notice
+                pendingCleanup = localCleared ? nil : revocation
+            case .failed(let message):
+                revokeError = message
+            }
+            loadPreviousLink()
         }
     }
 
