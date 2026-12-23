@@ -78,7 +78,7 @@ struct DesktopAppWorkspace: View {
                             .font(.cc(.hero, weight: .light)).foregroundStyle(Palette.ink3)
                             .accessibilityHidden(true)
                     }
-                    Text(rt.vmState == .stopped ? StoppedPage.title : row.name)
+                    Text(rt.vmState == .stopped ? StoppedPage.title : DesktopAppUX.shortName)
                         .font(.cc(.title, weight: .semibold)).foregroundStyle(Palette.ink)
                     if showsReason {
                         if !(rt.vmState == .stopped && row.spec.text == StoppedPage.title) {
@@ -109,11 +109,11 @@ struct DesktopAppWorkspace: View {
                             }
                         }
                     } else if rt.vmState == .stopped {
-                        DesktopAppOpenButton(name: row.name, spec: row.spec, primary: true, stoppedTitle: "启动并打开") {
+                        DesktopAppOpenButton(name: DesktopAppUX.shortName, spec: row.spec, primary: true, stoppedTitle: "启动并打开") {
                             model.requestDesktopOpen(rt)
                         }
                     } else {
-                        DesktopAppOpenButton(name: row.name, spec: row.spec) { model.requestDesktopOpen(rt) }
+                        DesktopAppOpenButton(name: DesktopAppUX.shortName, spec: row.spec) { model.requestDesktopOpen(rt) }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

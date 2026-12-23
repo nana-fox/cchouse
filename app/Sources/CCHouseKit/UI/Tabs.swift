@@ -134,7 +134,7 @@ struct Card<Content: View, Actions: View>: View {
             }
         }
         .frame(maxWidth: .infinity, minHeight: fillHeight ? 153 : nil, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
-        .padding(.horizontal, 22).padding(.vertical, 20)
+        .padding(.horizontal, 22).padding(.vertical, fillHeight ? 20 : 14)
         .background(
             RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                 .fill(Palette.cardSurface)

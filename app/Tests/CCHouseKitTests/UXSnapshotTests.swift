@@ -532,6 +532,8 @@ final class UXSnapshotTests: XCTestCase {
     func testOverviewExposesFolderAndExtensionActions() throws {
         let tabs = try source("UI/Tabs.swift")
         let card = try source("UI/ExtensionsCard.swift")
+        let workspace = try source("UI/DesktopAppWorkspace.swift")
+        XCTAssertTrue(workspace.contains("StoppedPage.title : DesktopAppUX.shortName"))
         XCTAssertTrue(tabs.contains("文件夹访问"))
         XCTAssertTrue(tabs.contains("移除授权"))
         XCTAssertTrue(tabs.contains("在终端打开"))

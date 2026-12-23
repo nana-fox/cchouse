@@ -54,6 +54,19 @@ final class TerminalFolderMenuTests: XCTestCase {
         }
     }
 
+    func testOverviewOpensAuthorizedDirectoryBeforeShowingTheTerminal() throws {
+        let rt = try prepare([("one", "one"), ("two", "two")])
+        rt.vmState = .running
+        defer { rt.vmState = .stopped }
+        rt.setMountedSharesForTests(["two"])
+        let folders = rt.config.sharedFolders
+        XCTAssertEqual(model.openOverviewProject(folders[0], in: rt), .refused)
+        XCTAssertEqual(model.visibleTab, .overview)
+        XCTAssertEqual(model.openOverviewProject(folders[1], in: rt), .opened)
+        XCTAssertEqual(rt.terminal.cwd, folders[1].guestMount)
+        XCTAssertEqual(model.visibleTab, .terminal)
+    }
+
     func testOverviewProjectChecksCurrentAuthorizationAndDoesNotTypeIntoBusyTerminal() throws {
         let rt = try prepare([("a doc", "doc")])
         let current = rt.config.sharedFolders[0]
