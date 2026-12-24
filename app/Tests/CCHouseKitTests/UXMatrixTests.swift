@@ -721,7 +721,8 @@ final class UXMatrixTests: XCTestCase {
             ("运行中", .init(vmState: .running)),
             ("编辑扩展", .init(vmState: .running, editingPlugin: true)),
             ("导出中", .init(vmState: .running, lifecycleRefusal: AccountTxn.Kind.exportBackup.status)),
-            ("关机中", .init(vmState: .stopping))
+            ("关机中", .init(vmState: .stopping)),
+            ("关机超时", .init(vmState: .stopping, lifecycleRefusal: "环境未能停止，请重启 cchouse", stopFailed: true))
         ]
         let rows = cases.map { condition, power in
             Row(condition: condition, title: PowerControlSpec.title(power.vmState), isOn: power.isOn,

@@ -67,5 +67,13 @@
     "toggleRefusal" : "正在关机…",
     "transition" : "正在关机…",
     "value" : "正在关机…"
+  },
+  {
+    "condition" : "关机超时",
+    "isOn" : true,
+    "restartRefusal" : "环境未能停止，请重启 cchouse",
+    "title" : "关机",
+    "toggleRefusal" : "环境未能停止，请重启 cchouse",
+    "value" : "关机未完成"
   }
 ]

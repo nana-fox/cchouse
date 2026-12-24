@@ -134,16 +134,20 @@ struct PowerControlSpec {
     var preparing = false
     /// The VM runs, but the guest has not answered yet.
     var awaitingGuest = false
+    /// The stop timed out: `lifecycleRefusal` says what to do, nothing is in progress any more.
+    var stopFailed = false
 
     static func title(_ vmState: AccountRuntime.VMState) -> String { vmState == .stopped ? "启动" : "关机" }
     var isOn: Bool { vmState != .stopped }
-    var accessibilityValue: String { transition ?? (isOn ? "已开机" : "已关机") }
+    var accessibilityValue: String {
+        transition ?? (vmState == .stopping ? "关机未完成" : isOn ? "已开机" : "已关机")
+    }
 
     /// Powering on or off. The switch shows progress and ignores clicks, the menus keep `toggleRefusal`.
     var transition: String? {
         switch vmState {
         case .starting: "正在启动…"
-        case .stopping: "正在关机…"
+        case .stopping: stopFailed ? nil : "正在关机…"
         case .running: awaitingGuest ? "正在启动…" : nil
         case .stopped: nil
         }
@@ -191,6 +195,6 @@ extension AccountRuntime {
     var powerControl: PowerControlSpec {
         .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal, editingPlugin: pluginBeingEdited != nil,
               needsBinding: NodeWizard.needsBinding(self), preparing: preparationBlocksStart(),
-              awaitingGuest: awaitingGuestStartup)
+              awaitingGuest: awaitingGuestStartup, stopFailed: stopWedged)
     }
 }
