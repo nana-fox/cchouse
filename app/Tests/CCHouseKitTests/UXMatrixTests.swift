@@ -558,6 +558,25 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    func testRestoreContentsMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let spec: RestoreContentsSpec
+        }
+        let states = [
+            ("empty", false, false, false), ("claude", true, false, false),
+            ("browser", false, true, false), ("both", true, true, false), ("skip-browser", true, true, true),
+        ]
+        let rows = states.map { id, claude, browser, skip in
+            let backup = BackupUXFixture.inspected(browser: browser, claude: claude)
+            return Row(id: id, spec: RestoreContentsSpec(backup, skipBrowser: skip))
+        }
+        try assertSheetMatrix("restore-contents", title: "恢复预览中的资料", rows: rows,
+                              headers: ["状态", "Claude Code", "浏览器", "本次恢复浏览器资料"]) {
+            [$0.id, $0.spec.claudeLabel, $0.spec.browserLabel, bit($0.spec.restoreBrowserState)]
+        }
+    }
+
     func testExportMatrix() throws {
         struct Row: Encodable {
             let id: String
@@ -2039,16 +2058,18 @@ enum BackupUXFixture {
     static let probe = AccountConfig.Probe(ip: "198.51.100.42", location: "Boston", isp: "Example",
                                            latencyMs: 148, checkedAt: .distantPast)
 
-    static func inspected(root: URL = URL(fileURLWithPath: "/tmp"), browser: Bool = true) -> AccountBackupCoordinator.InspectedBackup {
+    static func inspected(root: URL = URL(fileURLWithPath: "/tmp"), browser: Bool = true,
+                          claude: Bool? = nil, chromiumMajor: Int = 156) -> AccountBackupCoordinator.InspectedBackup {
+        let hasClaude = claude ?? browser
         let staging = root.appendingPathComponent("backup-stage-restore-example")
-        return .init(manifest: .init(source: .init(appVersion: "0.1.11", chromiumMajor: 156),
+        return .init(manifest: .init(source: .init(appVersion: "0.1.11", chromiumMajor: chromiumMajor),
                                      account: .init(suggestedID: id, displayName: "恢复示例", cpus: 2, memoryMiB: 2048,
                                                     network: .fixedNode, fixedNodeLocked: true, clipboardSync: false,
                                                     sharedFolderNames: ["notes", "workspace"]),
-                                     contents: .init(hasProxySecret: true, hasClaudeState: browser, hasBrowserState: browser)),
+                                     contents: .init(hasProxySecret: true, hasClaudeState: hasClaude, hasBrowserState: browser)),
                      createdAt: Date(timeIntervalSince1970: 1_765_000_000),
                      secret: .init(exit: "socks5://preview-user:preview-password@192.0.2.10:1080"),
-                     stagingDir: staging, claudeArchiveURL: browser ? staging.appendingPathComponent("claude-home.tgz") : nil,
+                     stagingDir: staging, claudeArchiveURL: hasClaude ? staging.appendingPathComponent("claude-home.tgz") : nil,
                      browserArchiveURL: browser ? staging.appendingPathComponent("chromium-profile.tgz") : nil)
     }
 }

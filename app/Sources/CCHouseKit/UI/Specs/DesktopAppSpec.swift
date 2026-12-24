@@ -299,13 +299,6 @@ enum DesktopAppUX {
         return "正在下载 \(min(max(pct, 0), 100))%"
     }
 
-    static func diskMismatchExportNote(includesNodeSecret: Bool) -> String {
-        if includesNodeSecret {
-            return "备份会保留登录状态和配置（含加密的网络凭据），桌面应用自己的资料不包含在备份里，其他文件请另存。"
-        }
-        return "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里，其他文件请另存。"
-    }
-
     static func exportRefusal(runningVM: Bool, installed: Bool, active: Bool, canExit: Bool, hasControl: Bool,
                               stopUnverified: Bool, diskMismatch: Bool = false, recordUnreadable: Bool = false) -> String? {
         guard runningVM else { return nil }

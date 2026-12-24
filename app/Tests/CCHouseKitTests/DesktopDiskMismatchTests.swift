@@ -480,12 +480,12 @@ final class DesktopDiskMismatchTests: XCTestCase {
         ))
 
         // Export sheet scope note explicitly states coverage for both normal and fixed-node accounts.
-        let plainExportNote = DesktopAppUX.diskMismatchExportNote(includesNodeSecret: false)
+        let plainExportNote = ExportSheetSpec.summaryNote(mode: .offline, needsBinding: false)
         XCTAssertTrue(plainExportNote.contains("登录状态"))
         XCTAssertTrue(plainExportNote.contains("配置"))
         XCTAssertTrue(plainExportNote.contains("桌面应用"))
         XCTAssertTrue(plainExportNote.contains("不包含"))
-        let fixedExportNote = DesktopAppUX.diskMismatchExportNote(includesNodeSecret: true)
+        let fixedExportNote = ExportSheetSpec.summaryNote(mode: .fixedNode, needsBinding: false)
         XCTAssertTrue(fixedExportNote.contains("含加密的网络凭据"))
         XCTAssertTrue(fixedExportNote.contains("桌面应用"))
         XCTAssertTrue(fixedExportNote.contains("不包含"))

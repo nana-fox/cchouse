@@ -1,0 +1,42 @@
+[
+  {
+    "id" : "empty",
+    "spec" : {
+      "browserLabel" : "浏览器资料 · 未包含",
+      "claudeLabel" : "Claude Code 资料 · 未包含",
+      "restoreBrowserState" : false
+    }
+  },
+  {
+    "id" : "claude",
+    "spec" : {
+      "browserLabel" : "浏览器资料 · 未包含",
+      "claudeLabel" : "Claude Code 资料 · 已包含",
+      "restoreBrowserState" : false
+    }
+  },
+  {
+    "id" : "browser",
+    "spec" : {
+      "browserLabel" : "浏览器资料 · 已包含",
+      "claudeLabel" : "Claude Code 资料 · 未包含",
+      "restoreBrowserState" : true
+    }
+  },
+  {
+    "id" : "both",
+    "spec" : {
+      "browserLabel" : "浏览器资料 · 已包含",
+      "claudeLabel" : "Claude Code 资料 · 已包含",
+      "restoreBrowserState" : true
+    }
+  },
+  {
+    "id" : "skip-browser",
+    "spec" : {
+      "browserLabel" : "浏览器资料 · 已包含，本次跳过",
+      "claudeLabel" : "Claude Code 资料 · 已包含",
+      "restoreBrowserState" : false
+    }
+  }
+]
