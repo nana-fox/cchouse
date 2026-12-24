@@ -6,11 +6,13 @@ import Foundation
 extension FolderPolicy {
     /// Check the directory that owns each differing name. A nested mount can have different
     /// case rules from its parent. Only a positive system result proves two names are distinct.
-    static func conflictsWithReadOnlyRoot(_ root: String, candidate: String,
+    static func conflictsWithReadOnlyRoot(_ root: String, candidate: String, adding: Bool = true,
                                           caseSensitivity: (String) -> Int = { pathconf($0, _PC_CASE_SENSITIVE) }) -> Bool {
         let stored = root.utf8.split(separator: 0x2F)
         let requested = candidate.utf8.split(separator: 0x2F)
-        guard !stored.isEmpty else { return false }
+        // An existing parent can be reauthorized with its original permissions. Only
+        // adding a new parent would create a second writable route into the child.
+        guard !stored.isEmpty, adding || requested.count >= stored.count else { return false }
         var alias = false
         for (expected, actual) in zip(stored, requested) where !expected.elementsEqual(actual) {
             let name = String(decoding: actual, as: UTF8.self)
@@ -147,9 +149,10 @@ extension AccountRuntime {
             throw RuntimeError("同一路径有多个共享记录，请在「文件夹访问」中处理后重新运行。")
         }
         for folder in config.sharedFolders where folder.readOnly {
-            guard FolderPolicy.conflictsWithReadOnlyRoot(folder.hostPath, candidate: snap.realPath) else { continue }
+            guard FolderPolicy.conflictsWithReadOnlyRoot(folder.hostPath, candidate: snap.realPath,
+                                                         adding: matches.isEmpty) else { continue }
             if folderIssues[folder.id] != nil || (try? FolderPolicy.verify(folder, dataRoot: paths.root.path)) == nil {
-                throw RuntimeError("当前目录与已失效的只读共享重叠，不能新增可读写共享。请先在「文件夹访问」中重新授权，或恢复原目录名称和写法后，在原共享根目录运行 cch 重新确认。")
+                throw RuntimeError("当前目录与已失效的只读共享 \(folder.shareName.debugDescription) 重叠，不能新增可读写共享。请在「文件夹访问」中重新授权，不再需要时可移除授权。也可恢复原名称和写法，在原共享根目录运行 cch 重新确认。")
             }
         }
         return matches.first

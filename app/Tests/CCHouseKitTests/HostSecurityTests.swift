@@ -287,6 +287,33 @@ final class VMShareTests: XCTestCase {
     }
 
     @MainActor
+    func testStaleReadOnlyChildDoesNotBlockReauthorizingAnExistingParent() throws {
+        let store = AccountStore(paths: CCHPaths(root: base.appendingPathComponent("runtime")))
+        try store.prepareDirectories()
+        let snap = try FolderPolicy.inspect(base.appendingPathComponent("proj").path)
+        var child = FolderPolicy.makeFolder(snap, existing: [], readOnly: true, alias: "vendor")
+        child.hostPath += "/vendor"
+        for readOnly in [true, false] {
+            let id = try XCTUnwrap(AccountID(readOnly ? "nestedro" : "nestedrw"))
+            var parent = FolderPolicy.makeFolder(snap, existing: [child], readOnly: readOnly)
+            parent.hostIno = 0
+            let cfg = AccountConfig(id: id, displayName: "Nested", macAddress: "02:11:22:33:44:55",
+                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                    sharedFolders: [parent, child], machineIdB64: "AAAA")
+            let rt = AccountRuntime(config: try store.save(cfg), store: store)
+            XCTAssertEqual(try rt.terminalFolder(for: snap), parent)
+            let renewed = try rt.shareFromTerminal(snap, approval: .allow(snap.identity, readOnly: readOnly))
+            XCTAssertEqual(renewed.readOnly, readOnly)
+            XCTAssertEqual(renewed.id, parent.id)
+            XCTAssertEqual(try store.load(id).sharedFolders, [renewed, child])
+            rt.config.sharedFolders = [child]
+            XCTAssertThrowsError(try rt.terminalFolder(for: snap)) { error in
+                XCTAssertTrue(String(describing: error).contains("移除授权"))
+            }
+        }
+    }
+
+    @MainActor
     func testTerminalKeepsValidCoverageAndWritableParentBehavior() throws {
         let paths = CCHPaths(root: base.appendingPathComponent("runtime"))
         let store = AccountStore(paths: paths)
