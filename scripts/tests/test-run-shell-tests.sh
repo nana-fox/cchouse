@@ -315,6 +315,49 @@ until [ -e "{case_dir}/pid" ]; do sleep 0.05; done
                     pass
             proc.wait()
         assert proc.returncode == {"fail-fast": 1, "TERM": 143, "INT": 130}[trigger], (output, trigger, proc.returncode)
+
+# A script that exits while its own background child still runs takes the same path: the child is stopped,
+# the runner does not wait for the child to close the output, and no output is lost.
+for output in ("closed", "inherited"):
+    case_dir = work / f"own-child-{output}"
+    case_dir.mkdir()
+    redirect = ">/dev/null 2>&1" if output == "closed" else ""
+    (case_dir / "test-own-child.sh").write_text(f"""#!/usr/bin/env bash
+(trap '' TERM; exec sleep 25) {redirect} &
+printf '%s\\n' "$!" >"{case_dir}/pid"
+sleep 0.2
+echo own-child-failed
+exit 7
+""")
+    started = time.monotonic()
+    proc = subprocess.Popen(["python3", "-I", str(runner), "--fail-fast", str(case_dir / "test-own-child.sh")],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=15)
+        assert proc.returncode == 1 and "(exit 7," in err and "\nown-child-failed\n" in out, (output, out, err)
+        stubborn = int((case_dir / "pid").read_text())
+        for _ in range(40):
+            try:
+                os.kill(stubborn, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"a failed script left its own child running (output {output})")
+    finally:
+        for pid in (int((case_dir / "pid").read_text()), proc.pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+
+# A passing script's output is replayed whole and in order, stdout and stderr interleaved as written.
+ordered = work / "test-ordered.sh"
+ordered.write_text("#!/usr/bin/env bash\nfor i in $(seq 1 3000); do echo \"out $i\"; echo \"err $i\" >&2; done\nprintf 'no newline'\n")
+passed = subprocess.run(["python3", "-I", str(runner), str(ordered)], capture_output=True, text=True)
+expected = "".join(f"out {i}\nerr {i}\n" for i in range(1, 3001)) + "no newline\nSummary: 1/1 passed"
+assert passed.returncode == 0 and f"s) ===\n{expected}" in passed.stdout, passed.stdout[-300:]
 PY
 
 echo "PASS: run-shell-tests parallel execution, M1 serialization, lane partition, and exit propagation"

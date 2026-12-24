@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -187,28 +188,31 @@ def run_script(
     if cancel_event.is_set():
         return path, 143, 0.0, ""
     started = time.monotonic()
-    proc = subprocess.Popen(
-        ["bash", path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
-    with proc_lock:
-        active_procs.add(proc)
-        should_abort = cancel_event.is_set()
-    if should_abort:
-        # Registered too late for the canceller's snapshot.
-        terminate_groups([proc])
-    try:
-        output, _ = proc.communicate()
-        if cancel_event.is_set() and _group_alive(proc):
-            # The leader may have finished just before the canceller looked.
-            terminate_groups([proc])
-    finally:
+    # A file, not a pipe: a child that outlives the script must not hold up reading its output.
+    with tempfile.TemporaryFile("a+", errors="replace") as log:
+        proc = subprocess.Popen(
+            ["bash", path],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
         with proc_lock:
-            active_procs.discard(proc)
+            active_procs.add(proc)
+            should_abort = cancel_event.is_set()
+        try:
+            if should_abort:
+                # Registered too late for the canceller's snapshot.
+                terminate_groups([proc])
+            proc.wait()
+            # Cancelled or finished on its own, the script leaves none of its group behind.
+            if _group_alive(proc):
+                terminate_groups([proc])
+        finally:
+            with proc_lock:
+                active_procs.discard(proc)
+        log.seek(0)
+        output = log.read()
     elapsed = time.monotonic() - started
     return path, proc.returncode, elapsed, output
 
