@@ -2320,6 +2320,21 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         let wide = CGSize(width: 900, height: 600)
         try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: wide)
+        // #614: a full environment names its own disk, in both appearances and in the single-column layout.
+        let spaceRuntime = try XCTUnwrap(model.selected), vm = UUID()
+        spaceRuntime.vmState = .running
+        spaceRuntime.readyVM = vm
+        spaceRuntime.guestSpace = .init(vm: vm, freeBytes: 858_993_459, low: true)
+        XCTAssertNotNil(model.spaceNote(for: spaceRuntime))
+        for dark in [false, true] {
+            for (layout, canvas) in [("wide", wide), ("narrow", CGSize(width: 720, height: 600))] {
+                try shot("overview-space-\(layout)-\(dark ? "dark" : "light")", OverviewView(rt: spaceRuntime),
+                         model: model, canvas: canvas, dark: dark)
+            }
+        }
+        spaceRuntime.guestSpace = nil
+        spaceRuntime.readyVM = nil
+        spaceRuntime.vmState = .stopped
         // Issues #161 / #169: Claude Code logged out while the account's browser holds a claude.ai session, in the
         // wide 2+1 layout so the browser card is shown at equal height beside the node card.
         let browser = ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid", browserPlan: "Max")

@@ -183,6 +183,16 @@ final class DesktopSpaceFailureTests: XCTestCase {
             ("28 0 254:1 / / rw - tmpfs none rw\n", 4096, 1_000_000, 20_000, 1_000_000, 5_120, 2),
             ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 0, 1_000_000, 20_000, 1_000_000, 5_120, 2)
         ]
+        let gib = (1 << 30) / 4096
+        let free: [(mount: String, frsize: Int, bavail: Int, expected: Int32)] = [
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, 0, 20),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, gib * 8 / 10, 27),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, gib * 2, 40),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, gib * 5, 70),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, gib * 20, 100),
+            ("28 0 254:1 / / rw - ext4 /dev/vda1 rw\n", 4096, gib * 500, 120),
+            ("28 0 254:1 / / rw - tmpfs none rw\n", 4096, gib, 2),
+        ]
         let script = AccountDesktopApps.guestSpaceCheckScript
         let wrapper = """
         import builtins, io, os, types, sys
@@ -212,6 +222,139 @@ final class DesktopSpaceFailureTests: XCTestCase {
             proc.waitUntilExit()
             XCTAssertEqual(proc.terminationStatus, item.expected, "mount=\(item.mount) frsize=\(item.frsize) bavail=\(item.bavail) favail=\(item.favail)")
         }
+        for item in free {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = ["-I", "-c", wrapper, item.mount, String(item.frsize), String(item.bavail), "0", "free", "", script]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, item.expected, "free bavail=\(item.bavail) mount=\(item.mount)")
+        }
+    }
+
+    func testOverviewDropsDisconnectedAndStaleReadings() async throws {
+        let h = try InstallHarness()
+        defer { h.close() }
+        let rt = h.rt
+        h.model.store.availableBytes = { _ in 80 << 30 }
+        h.model.refreshHostDiskSpace()
+        rt.desktopApps.guestSpaceExec = { _, _, _ in 28 }
+        await rt.refreshGuestSpace()
+        XCTAssertTrue(try XCTUnwrap(h.model.spaceNote(for: rt)).contains("0.8 GiB"))
+        rt.guest.dropConnection()
+        XCTAssertEqual(h.model.spaceNote(for: rt), "环境内还剩：暂时无法获取\nMac 还剩：80.0 GiB\n稍后会自动再试。")
+    }
+
+    func testOverviewMacReadFailureAndRecovery() async throws {
+        let h = try InstallHarness()
+        defer { h.close() }
+        h.rt.desktopApps.guestSpaceExec = { _, _, _ in 50 }
+        await h.rt.refreshGuestSpace()
+        h.model.store.availableBytes = { _ in nil }
+        h.model.refreshHostDiskSpace()
+        XCTAssertEqual(h.model.spaceNote(for: h.rt), "环境内还剩：3.0 GiB\nMac 还剩：暂时无法获取\n稍后会自动再试。")
+        h.model.store.availableBytes = { _ in 80 << 30 }
+        h.model.refreshHostDiskSpace()
+        XCTAssertNil(h.model.spaceNote(for: h.rt))
+    }
+
+    func testOverviewUsesTheVolumeThatBlockedInstallation() async throws {
+        let h = try InstallHarness()
+        defer { h.close() }
+        let model = h.model, rt = h.rt, key = ObjectIdentifier(h.rt)
+        let paths = model.store.paths
+        model.store.availableBytes = { url in
+            if url == paths.root { return 3 << 30 }
+            if url == paths.disk(rt.id) { return 4 << 30 }
+            return 80 << 30
+        }
+        model.refreshHostDiskSpace()
+        rt.desktopApps.guestSpaceExec = { _, _, _ in 100 }
+        await rt.refreshGuestSpace()
+        XCTAssertNil(model.spaceNote(for: rt))
+        model.desktopCapacity[key] = .macSpace(requiredBytes: 6 << 30, target: .cache)
+        XCTAssertTrue(try XCTUnwrap(model.spaceNote(for: rt)).contains("Mac 还剩：3.0 GiB"))
+        model.desktopCapacity[key] = .macSpace(requiredBytes: 6 << 30, target: .accountDisk)
+        XCTAssertTrue(try XCTUnwrap(model.spaceNote(for: rt)).contains("Mac 还剩：4.0 GiB"))
+        model.desktopCapacity[key] = .accountSpace(requiredBytes: 1, requiredInodes: 5120, shortfall: .inodes)
+        XCTAssertTrue(try XCTUnwrap(model.spaceNote(for: rt)).contains("小文件"))
+    }
+
+    /// #614: 概览 names the disk that is actually full, and never boots an environment to find out.
+    func testOverviewSpaceNoteFollowsTheRunningEnvironment() async throws {
+        let h = try InstallHarness()
+        defer { h.close() }
+        let rt = h.rt, model = h.model
+        let exit = OSAllocatedUnfairLock(initialState: Int32(120))
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let mac = OSAllocatedUnfairLock(initialState: UInt64(80 << 30))
+        model.store.availableBytes = { _ in mac.withLock { $0 } }
+        model.refreshHostDiskSpace()
+        rt.desktopApps.guestSpaceExec = { _, command, _ in
+            XCTAssertEqual(command.last, "free")
+            calls.withLock { $0 += 1 }
+            return exit.withLock { $0 }
+        }
+        func read(_ code: Int32) async -> String? {
+            exit.withLock { $0 = code }
+            await rt.refreshGuestSpace()
+            return model.spaceNote(for: rt)
+        }
+
+        XCTAssertNil(model.spaceNote(for: rt), "nothing shows before the first reading")
+        var note = await read(120)
+        XCTAssertNil(note, "plenty of space takes no room")
+        note = await read(40)
+        XCTAssertNil(note, "exactly 2 GiB is still enough")
+        note = await read(28)
+        XCTAssertEqual(note, "环境内还剩：0.8 GiB\nMac 还剩：80.0 GiB\n请在此环境的终端或浏览器中清理文件。")
+        note = await read(44)
+        XCTAssertTrue(try XCTUnwrap(note).contains("2.4 GiB"), "the note stays until 2.5 GiB")
+        note = await read(45)
+        XCTAssertNil(note)
+
+        // 137 is a killed command, not 11.7 GiB.
+        for code: Int32 in [2, 137] {
+            note = await read(code)
+            XCTAssertTrue(try XCTUnwrap(note).hasPrefix("环境内还剩：暂时无法获取\nMac 还剩：80.0 GiB\n"), "\(code)")
+        }
+
+        mac.withLock { $0 = 3 << 30 }
+        model.refreshHostDiskSpace()
+        note = await read(101)
+        XCTAssertEqual(note, "环境内还剩：20.5 GiB\nMac 还剩：3.0 GiB\n请清理 Mac 上的文件。")
+        note = await read(20)
+        XCTAssertEqual(note, "环境内还剩：不足 0.1 GiB\nMac 还剩：3.0 GiB\n两边都要清理，请先清理 Mac。")
+        mac.withLock { $0 = 80 << 30 }
+        model.refreshHostDiskSpace()
+
+        // A failed Claude install explains itself even above the general limit.
+        note = await read(50)
+        XCTAssertNil(note)
+        model.desktopCapacity[ObjectIdentifier(rt)] = .accountSpace(requiredBytes: 4 << 30, requiredInodes: 1, shortfall: .bytes)
+        XCTAssertTrue(try XCTUnwrap(model.spaceNote(for: rt)).hasPrefix("环境内还剩：3.0 GiB\n"))
+        model.desktopCapacity[ObjectIdentifier(rt)] = nil
+
+        // An operation owns the environment: no probe.
+        let permit = try XCTUnwrap(rt.beginOperation(.desktopApps))
+        let before = calls.withLock { $0 }
+        await rt.refreshGuestSpace()
+        rt.finishOperation(permit)
+        XCTAssertEqual(calls.withLock { $0 }, before)
+
+        // Shut down: the old reading is dropped, nothing boots, and only a full Mac still shows.
+        _ = await read(28)
+        rt.teardown(error: nil)
+        rt.onStartVMForTesting = { _, _, _ in XCTFail("unexpected boot"); return true }
+        await rt.refreshGuestSpace()
+        XCTAssertEqual(calls.withLock { $0 }, before + 1)
+        XCTAssertNil(model.spaceNote(for: rt))
+        rt.upgradeRetryLock = .skipNextOrdinaryBoot(target: "test", ordinaryBootActive: false)
+        XCTAssertEqual(model.spaceNote(for: rt), "环境内还剩：暂时无法获取\nMac 还剩：80.0 GiB\n启动此环境后，请在终端或浏览器中清理文件。")
+        rt.upgradeRetryLock = nil
+        mac.withLock { $0 = 3 << 30 }
+        model.refreshHostDiskSpace()
+        XCTAssertEqual(model.spaceNote(for: rt), "环境内还剩：暂时无法获取\nMac 还剩：3.0 GiB\n请清理 Mac 上的文件。")
     }
 
     func testMacSpaceRecoveryViaAutoRecheckAllowsRetryWithoutRestart() async throws {

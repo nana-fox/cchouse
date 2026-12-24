@@ -278,11 +278,14 @@ final class AppModel: ObservableObject {
     private var lastWorkspaceTabs = Tab.standard
     private var spaceTimer: Timer?
     private var hostSpace = HostDiskSpaceGuard()
+    @Published private var hostFreeBytes: UInt64?
     @Published private(set) var hostDiskSpaceWarning: String?
 
     @discardableResult
     func refreshHostDiskSpace() -> HostDiskSpaceGuard.Level {
-        guard let bytes = store.availableBytes(store.paths.accountsDir) else { return hostSpace.level }
+        let available = store.availableBytes(store.paths.accountsDir)
+        if hostFreeBytes != available { hostFreeBytes = available }
+        guard let bytes = available else { return hostSpace.level }
         let level = hostSpace.update(availableBytes: bytes)
         let message = level == .normal ? nil : "Mac 可用空间仅剩 \(HostDiskSpaceGuard.formatGiB(bytes))，文件可能无法保存。请释放空间。"
         if message != hostDiskSpaceWarning {
@@ -290,6 +293,33 @@ final class AppModel: ObservableObject {
             if message == nil { baseSetup.notifyResourceAvailabilityChanged() }
         }
         return level
+    }
+
+    /// An install can require more space than the general warning thresholds.
+    func spaceNote(for rt: AccountRuntime) -> String? {
+        let reading = rt.guestSpace.flatMap { rt.acceptsReadyVM($0.vm) ? $0 : nil }
+        var issue: OverviewSpec.GuestSpaceIssue?
+        if reading?.low == true {
+            issue = .space
+        } else if reading?.freeBytes == nil, reading != nil || rt.guestStartupError != nil {
+            issue = .unreadable
+        }
+        var macFree = hostFreeBytes
+        var macLow = macFree != nil && hostDiskSpaceWarning != nil
+        switch capacityWarning(for: rt) {
+        case .accountSpace(_, _, let shortfall)?:
+            issue = shortfall == .bytes ? .space : .files
+        case .macSpace(_, let target)?:
+            // Match recheckCapacity when the cache and the account disk are on different volumes.
+            macFree = store.availableBytes(target == .cache ? rt.paths.root : rt.paths.disk(rt.id))
+            macLow = true
+        case .checkFailed?, nil: break
+        }
+        // An upgrade that exited with 73 leaves the VM off and allows one ordinary boot for cleanup.
+        if rt.vmState == .stopped, case .skipNextOrdinaryBoot(_, false) = rt.upgradeRetryLock {
+            issue = .afterUpgradeFailure
+        }
+        return OverviewSpec.spaceNote(guestFree: reading?.freeBytes, issue: issue, macFree: macFree, macLow: macLow)
     }
 
     private var toastTimer: Timer?
