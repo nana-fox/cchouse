@@ -242,7 +242,7 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-checkpoint_ready=no rust_pids="" smoke_pid="" l2_pid="" l2_log="" l2_started=""
+checkpoint_ready=no rust_pids="" tests_pid="" smoke_pid="" l2_pid="" l2_log="" l2_started=""
 # Background jobs start under `set -m`, so each owns a process group that stop_jobs ends with its children.
 stop_jobs() {
   local p deadline=$((SECONDS + 10))
@@ -255,6 +255,7 @@ stop_jobs() {
 }
 # m1-gate.sh can take >22s to drain its VM/App (in a separate pgroup), detach DMG, and remove its
 # private /tmp/cch-m1-gate.* directory (with 0600 node secrets), so allow a 60s graceful shutdown window.
+# The test stage likewise needs up to 30s to reap its own test process groups.
 stop_l2_job() {
   local p="${1:-}" deadline
   [ -n "$p" ] || return 0
@@ -356,6 +357,8 @@ cleanup() {
   # shellcheck disable=SC2086
   stop_jobs $rust_pids $smoke_pid
   rust_pids="" smoke_pid=""
+  stop_l2_job "$tests_pid"
+  tests_pid=""
   stop_l2_job "$l2_pid"
   l2_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
@@ -666,8 +669,23 @@ if [ "$recovery" = no ]; then
   begin_phase tests
   swift_mode=incremental
   if [ "$tier" = heavy ] || [ "$clean" = yes ]; then swift_mode=clean; fi
+  stage_args=("--$swift_mode")
+  # Any doubt about the verified baseline prints nothing, so both release-script tests run.
+  skipped_tests="$(python3 -I "$ROOT/scripts/release-acceptance.py" skipped-tests "$commit" <<<"$classification")" ||
+    skipped_tests=""
+  if [ -n "$skipped_tests" ]; then
+    stage_args+=(--skip-release-script-tests)
+    printf 'Skipping unchanged release script tests %s\n' "$skipped_tests" | tee -a "$release_log"
+  fi
   echo "== Local release tests and privacy audit (Swift $swift_mode)"
-  bash "$ROOT/scripts/release-test-stage.sh" "--$swift_mode"
+  set -m
+  bash "$ROOT/scripts/release-test-stage.sh" "${stage_args[@]}" </dev/null &
+  tests_pid=$!
+  set +m
+  tests_rc=0
+  wait "$tests_pid" || tests_rc=$?
+  tests_pid=""
+  [ "$tests_rc" -eq 0 ] || exit "$tests_rc"
   begin_phase app-build
   echo "== Fresh App build ($version)"
   # The App version comes from the committed Info.plist on every tier.
@@ -680,7 +698,7 @@ if [ "$recovery" = no ]; then
   digest="$(sha256 "$dmg")"
   chmod a-w "$dmg"
   python3 -I "$ROOT/scripts/release-acceptance.py" tests-receipt "$artifacts/release-tests.json" \
-    "$commit" "$digest" "$tier" "$swift_mode"
+    "$commit" "$digest" "$tier" "$swift_mode" "$skipped_tests"
   tests_sha256="$(sha256 "$artifacts/release-tests.json")"
 fi
 begin_phase image-check

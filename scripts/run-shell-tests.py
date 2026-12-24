@@ -29,6 +29,7 @@ LINUX_LANE_TESTS = frozenset({
     "scripts/tests/test-release-network.sh",
     "scripts/tests/test-release-readme.sh",
     "scripts/tests/test-release-review-evidence.sh",
+    "scripts/tests/test-release-test-skip.sh",
     "scripts/tests/test-release-tier.sh",
     "scripts/tests/test-run-shell-tests.sh",
     "guest-image/tests/test-color-scheme.sh",
@@ -199,6 +200,7 @@ def run_lane(
     cancel_event: threading.Event,
     active_procs: set[subprocess.Popen[str]],
     proc_lock: threading.Lock,
+    fail_fast: bool = False,
 ) -> list[tuple[str, int, float]]:
     results: list[tuple[str, int, float]] = []
     for path in lane:
@@ -211,6 +213,9 @@ def run_lane(
             print(f"=== {status} {path} ({elapsed:.1f}s) ===", flush=True)
             if output:
                 print(output, end="" if output.endswith("\n") else "\n", flush=True)
+        if code != 0 and fail_fast and not cancel_event.is_set():
+            cancel_event.set()
+            terminate_active_procs(active_procs, proc_lock)
     return results
 
 
@@ -229,6 +234,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--list",
         action="store_true",
         help="print selected test scripts (sorted) without running them",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="drop a selected test script (repo-relative); unknown paths are an error",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop the remaining tests after the first failure",
     )
     parser.add_argument(
         "paths",
@@ -260,6 +277,13 @@ def main(argv: list[str]) -> int:
         return 2
 
     selected = filter_by_lane(paths, lane)
+    excluded = {normalize_repo_path(path) for path in args.exclude}
+    unknown = excluded - {normalize_repo_path(path) for path in selected}
+    if unknown:
+        for path in sorted(unknown):
+            print(f"excluded test script not selected: {path}", file=sys.stderr)
+        return 2
+    selected = [path for path in selected if normalize_repo_path(path) not in excluded]
     if args.list:
         for path in sorted(selected):
             print(path)
@@ -299,7 +323,7 @@ def main(argv: list[str]) -> int:
     pool = ThreadPoolExecutor(max_workers=jobs)
     try:
         futures = [
-            pool.submit(run_lane, group, print_lock, cancel_event, active_procs, proc_lock)
+            pool.submit(run_lane, group, print_lock, cancel_event, active_procs, proc_lock, args.fail_fast)
             for group in lanes
         ]
         for future in as_completed(futures):

@@ -236,6 +236,38 @@ for label, pid in (("bash", bash_pid), ("sleep", sleep_pid)):
             break
         time.sleep(0.05)
     assert dead, f"orphan {label} process {pid} survived SIGTERM"
+
+# --exclude drops discovered tests and refuses paths that would not have run.
+excluded = list_lane("all", extra=("--exclude", "scripts/tests/test-release.sh",
+                                   "--exclude", "scripts/tests/test-install-sh.sh"))
+assert excluded == [p for p in disk_all if p not in ("scripts/tests/test-release.sh", "scripts/tests/test-install-sh.sh")]
+typo = subprocess.run(["python3", "-I", str(runner), "--lane", "all", "--list", "--exclude", "scripts/tests/test-nope.sh"],
+                      cwd=root, capture_output=True, text=True)
+assert typo.returncode == 2 and "not selected" in typo.stderr, typo
+
+# --fail-fast stops the remaining tests and their descendants on the first failure.
+fast_dir = work / "fail-fast"
+fast_dir.mkdir()
+(fast_dir / "test-fails.sh").write_text("#!/usr/bin/env bash\nsleep 0.3\nexit 4\n")
+(fast_dir / "test-slow.sh").write_text(f"""#!/usr/bin/env bash
+sleep 60 &
+printf '%s\\n' "$!" > "{fast_dir}/sleep.pid"
+wait
+""")
+started = time.monotonic()
+fast = subprocess.run(["python3", "-I", str(runner), "--fail-fast", *map(str, sorted(fast_dir.glob("test-*.sh")))],
+                      capture_output=True, text=True, timeout=20, env=dict(os.environ, CCH_SHELL_TEST_JOBS="2"))
+assert fast.returncode == 1 and time.monotonic() - started < 8, fast
+assert "FAILED: " + str(fast_dir / "test-fails.sh") + " (exit 4" in fast.stderr, fast
+sleep_pid = int((fast_dir / "sleep.pid").read_text())
+for _ in range(40):
+    try:
+        os.kill(sleep_pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError(f"--fail-fast left sleep {sleep_pid} running")
 PY
 
 echo "PASS: run-shell-tests parallel execution, M1 serialization, lane partition, and exit propagation"
