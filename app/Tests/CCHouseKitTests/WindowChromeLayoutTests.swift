@@ -67,6 +67,62 @@ final class WindowChromeLayoutTests: XCTestCase {
         }
     }
 
+    /// Collapsed, the environment menu moves next to the sidebar button. Expanded, the toolbar has no second entry.
+    func testCollapsedToolbarShowsTheEnvironmentName() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("macOS 14 has no toolbar bridge") }
+        let rt = model.runtimes[0]
+        var widths: [CGFloat] = []
+        for name in ["工作", String(repeating: "客户项目甲设计与交付环境", count: 5)] {
+            rt.config.displayName = name
+            for tab in [AppModel.Tab.overview, .browser, .terminal] {
+                model.setTab(tab)
+                let label = "\(name.count) \(tab)"
+                let window = mainWindow(CGSize(width: 940, height: 600), dark: false)
+                defer { window.close() }
+                let content = try XCTUnwrap(window.contentView)
+                XCTAssertNil(environmentEntry(in: window), "\(label): expanded")
+
+                try collapseSidebar(in: content)
+                let entry = try XCTUnwrap(environmentEntry(in: window), "\(label): collapsed")
+                let frame = entry.convert(entry.bounds, to: nil)
+                let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
+                XCTAssertGreaterThan(frame.minX, zoom.convert(zoom.bounds, to: nil).maxX + 30, "\(label): right of the sidebar button")
+                XCTAssertGreaterThanOrEqual(frame.minY, window.contentLayoutRect.maxY - 0.5, "\(label): inside the title bar")
+                XCTAssertLessThan(frame.width, 260, "\(label): leaves room for the terminal toolbar")
+                widths.append(frame.width)
+
+                try collapseSidebar(in: content)
+                XCTAssertNil(environmentEntry(in: window), "\(label): expanded again")
+            }
+        }
+        XCTAssertGreaterThan(widths[3], widths[0] + 40, "a short name takes only the room it needs")
+    }
+
+    /// The pop-up is intercepted: no menu appears on screen and nothing tracks.
+    func testCollapsedToolbarEntryOpensTheEnvironmentMenu() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("macOS 14 has no toolbar bridge") }
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        var titles: [String] = []
+        let popUp: @convention(block) (NSMenu, NSMenuItem?, NSPoint, NSView?) -> Bool = { menu, _, _, _ in
+            titles = menu.items.map(\.title)
+            return false
+        }
+        let method = try XCTUnwrap(class_getInstanceMethod(NSMenu.self, #selector(NSMenu.popUp(positioning:at:in:))))
+        let original = method_setImplementation(method, imp_implementationWithBlock(popUp))
+        defer { method_setImplementation(method, original) }
+
+        let window = mainWindow(CGSize(width: 940, height: 600), dark: false)
+        defer { window.close() }
+        try collapseSidebar(in: try XCTUnwrap(window.contentView))
+        let button = try XCTUnwrap(toolbarElement("toolbar.environment", in: window))
+        XCTAssertEqual(button.accessibilityLabel?(), "环境菜单，示例环境，离线 · 已关机")
+        _ = button.accessibilityPerformPress?()
+        settle(0.3)
+        XCTAssertTrue(titles.contains("管理环境"), "\(titles)")
+    }
+
     /// The page is shorter than the window: only the rubber band of a real scroll gesture moves it.
     func testCollapsedServicePageNeverDrawsUnderTheWindowControls() throws {
         let rt = model.runtimes[0]
@@ -141,6 +197,21 @@ final class WindowChromeLayoutTests: XCTestCase {
         return window
     }
 
+    private func environmentEntry(in window: NSWindow) -> NSView? {
+        (window.toolbar?.items ?? []).compactMap(\.view).flatMap(descendants)
+            .first { $0.identifier == MoreMenu.toolbarAnchorID }
+    }
+
+    private func toolbarElement(_ identifier: String, in window: NSWindow) -> AnyObject? {
+        func find(_ node: AnyObject, _ depth: Int) -> AnyObject? {
+            if node.accessibilityIdentifier?() == identifier, node.accessibilityRole?() == .button { return node }
+            guard depth < 20 else { return nil }
+            return (node.accessibilityChildren?() ?? []).lazy.compactMap { find($0 as AnyObject, depth + 1) }.first
+        }
+        return (window.toolbar?.items ?? []).compactMap(\.view).lazy.compactMap { find($0, 0) }.first
+    }
+
+    /// Toggles: a second call expands it again.
     private func collapseSidebar(in content: NSView) throws {
         let split = try XCTUnwrap(descendants(of: content).lazy.compactMap { $0 as? NSSplitView }.first)
         try XCTUnwrap(split.delegate as? NSSplitViewController).toggleSidebar(nil)
