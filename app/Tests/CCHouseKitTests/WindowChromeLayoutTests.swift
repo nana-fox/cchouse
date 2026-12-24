@@ -1,0 +1,148 @@
+import AppKit
+import CCHCore
+import CryptoKit
+import SwiftUI
+import XCTest
+@testable import CCHouseKit
+
+/// Issue #593: the real root view and settings sheet in real windows, ordered behind everything and fully transparent.
+@MainActor
+final class WindowChromeLayoutTests: XCTestCase {
+    private var root: URL!
+    private var model: AppModel!
+
+    override func setUp() async throws {
+        _ = NSApplication.shared
+        root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchwc-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let media = Data("fixture".utf8)
+        let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+        try media.write(to: paths.baseDisk)
+        try media.write(to: paths.baseEFI)
+        try BaseManifest(version: "13.20261204.1", diskID: hash, diskSHA256: hash, diskSize: UInt64(media.count),
+                         efiSHA256: hash).encoded().write(to: paths.baseManifest)
+        var account = AccountConfig(id: AccountID("audit")!, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
+                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+        // Enough rows to scroll at 1180 × 760.
+        account.sharedFolders = (0..<12).map {
+            .init(id: "f\($0)", hostPath: root.path + "/project-\($0)", guestMount: "/home/claude/share/project-\($0)")
+        }
+        try store.save(account)
+        model = try AppModel(paths: paths, secrets: nil)
+        model.store.availableBytes = { _ in 1 << 40 }
+        model.refreshHostDiskSpace()
+    }
+
+    override func tearDown() async throws {
+        model.shutdownControl()
+        model = nil
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func testCollapsedOverviewNeverDrawsUnderTheWindowControls() throws {
+        for dark in [false, true] {
+            for size in [CGSize(width: 940, height: 600), CGSize(width: 1180, height: 760)] {
+                let label = "\(Int(size.width)) \(dark ? "dark" : "light")"
+                let window = mainWindow(size, dark: dark)
+                defer { window.close() }
+                let content = try XCTUnwrap(window.contentView)
+                let expanded = try overviewScroll(in: content)
+                XCTAssertEqual(expanded.contentInsets.top, 0, "\(label): the expanded layout still uses the full height")
+                XCTAssertEqual(expanded.convert(expanded.bounds, to: nil).maxY, content.bounds.maxY, accuracy: 0.5, label)
+
+                let split = try XCTUnwrap(descendants(of: content).lazy.compactMap { $0 as? NSSplitView }.first)
+                try XCTUnwrap(split.delegate as? NSSplitViewController).toggleSidebar(nil)
+                settle(0.8)
+                let scroll = try overviewScroll(in: content)
+                let clip = scroll.contentView
+                let bottom = try XCTUnwrap(scroll.documentView).frame.height - clip.bounds.height
+                XCTAssertGreaterThan(bottom, 100, "\(label): fixture must scroll")
+                for (position, y) in [("top", -scroll.contentInsets.top), ("middle", bottom / 2), ("bottom", bottom)] {
+                    clip.scroll(to: CGPoint(x: 0, y: y))
+                    scroll.reflectScrolledClipView(clip)
+                    settle(0.1)
+                    XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label), \(position): page content under the window controls")
+                }
+            }
+        }
+    }
+
+    func testPreferencesStayInsideTheMinimumWindow() throws {
+        let parent = hiddenWindow(CGSize(width: 940, height: 600))
+        let host = NSHostingView(rootView: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
+                                                            previewCLIStatus: .notInstalled).environmentObject(model))
+        settle(0.1)
+        host.layoutSubtreeIfNeeded()
+        let natural = host.fittingSize.height
+        XCTAssertGreaterThan(natural, 600, "fixture: taller than the minimum window")
+        let sheet = hiddenWindow(host.fittingSize)
+        sheet.contentView = host
+        parent.orderBack(nil)
+        parent.beginSheet(sheet)
+        defer { parent.endSheet(sheet); sheet.close(); parent.close() }
+        settle(0.6)
+
+        XCTAssertEqual(sheet.frame.height, 600 - SheetLayout.parentMargin, accuracy: 1)
+        XCTAssertLessThanOrEqual(host.fittingSize.height, sheet.frame.height + 0.5, "the footer is not pushed out")
+        let scroll = try XCTUnwrap(descendants(of: host).lazy.compactMap { $0 as? NSScrollView }.first)
+        XCTAssertEqual(try XCTUnwrap(scroll.documentView).frame.height - scroll.contentView.bounds.height,
+                       natural - sheet.frame.height, accuracy: 1, "exactly the hidden part scrolls")
+
+        parent.setContentSize(CGSize(width: 1180, height: 760))
+        settle(0.6)
+        XCTAssertEqual(sheet.frame.height, natural, accuracy: 1, "a taller window shows the whole sheet again")
+    }
+
+    /// The same chrome as `AppDelegate.buildWindow`.
+    private func mainWindow(_ size: CGSize, dark: Bool) -> NSWindow {
+        let window = hiddenWindow(size, style: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.toolbarStyle = .unifiedCompact
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        let hosting = NSHostingController(rootView: RootView().environmentObject(model))
+        if #available(macOS 15.0, *) { hosting.sceneBridgingOptions = [.toolbars, .title] }
+        window.contentViewController = hosting
+        window.setFrame(CGRect(origin: .zero, size: size), display: true)
+        window.orderBack(nil)
+        settle(0.5)
+        return window
+    }
+
+    private func hiddenWindow(_ size: CGSize, style: NSWindow.StyleMask = .borderless) -> NSWindow {
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        return window
+    }
+
+    private func settle(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
+    private func descendants(of view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+
+    private func overviewScroll(in content: NSView) throws -> NSScrollView {
+        try XCTUnwrap(descendants(of: content).lazy.compactMap { $0 as? NSScrollView }.first { $0.frame.width > 500 })
+    }
+
+    /// Distinct colors the page draws in the title bar strip. The window controls live outside the content view.
+    private func titleBarColors(of window: NSWindow) throws -> Set<[Int]> {
+        let content = try XCTUnwrap(window.contentView)
+        let rep = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+        content.cacheDisplay(in: content.bounds, to: rep)
+        let scale = CGFloat(rep.pixelsHigh) / content.bounds.height
+        let height = Int((content.bounds.height - window.contentLayoutRect.height) * scale)
+        XCTAssertGreaterThan(height, 20)
+        var colors: Set<[Int]> = []
+        for y in stride(from: 0, to: height, by: 2) {
+            // The scroller at the right edge is not page content.
+            for x in stride(from: 0, to: rep.pixelsWide - Int(24 * scale), by: 3) {
+                let color = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                colors.insert([color.redComponent, color.greenComponent, color.blueComponent].map { Int(($0 * 255).rounded()) })
+            }
+        }
+        return colors
+    }
+}

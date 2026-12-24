@@ -548,7 +548,7 @@ struct WorkspaceView: View {
                                 .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
                         }.id(id)
                     } else {
-                        OverviewView(rt: rt)
+                        OverviewView(rt: rt, sidebarExpanded: sidebarExpanded)
                     }
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
