@@ -921,7 +921,7 @@ final class DesktopAppCoordinator {
                     return
                 }
             } else if case .critical(let bytes) = level {
-                model.dialog = .lowDiskSpaceStart(rt, bytes, .desktop)
+                model.presentSpaceDialog(.lowDiskSpaceStart(rt, bytes, .desktop), for: rt)
                 return
             }
         }

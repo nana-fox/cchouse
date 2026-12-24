@@ -343,6 +343,32 @@ final class DesktopSpaceFailureTests: XCTestCase {
         try await harness.retryInstallAndAssertSuccess()
     }
 
+    func testLowSpaceAfterOpeningCurrentVersionDismissal() async throws {
+        let h = try InstallHarness()
+        defer { h.close() }
+        let rt = h.rt
+        rt.teardown(error: nil)
+        let directory = rt.paths.accountDir(rt.id)
+        var record = try XCTUnwrap(DesktopAppRegistration.read(in: directory))
+        record.apps = [.init(version: "1.0", digest: String(repeating: "b", count: 64))]
+        try record.write(in: directory)
+        rt.desktopApps.refreshRegistration()
+        h.model.store.availableBytes = { _ in 1 << 30 }
+        rt.onStartVMForTesting = { _, _, _ in XCTFail("unexpected boot"); return true }
+        h.model.requestDesktopOpen(rt)
+        guard case .desktopOpen(let prompt) = h.model.dialog, prompt.allowCurrent else {
+            return XCTFail("missing version choice")
+        }
+        h.model.acceptDesktopOpen(prompt, install: false)
+        h.model.dialog = nil
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        guard case .lowDiskSpaceStart(let target, _, .desktop) = h.model.dialog else {
+            return XCTFail("missing risk prompt")
+        }
+        XCTAssertTrue(rt === target)
+        XCTAssertNil(h.model.desktopActions[ObjectIdentifier(rt)])
+    }
+
     func testInsufficientHeadroomDoesNotStopCurrentVMForInstall() async throws {
         let h = try await InstallHarness.ready()
         defer { h.close() }
@@ -362,8 +388,11 @@ final class DesktopSpaceFailureTests: XCTestCase {
             defer { h.close() }
             let catalog = h.model.store.desktopCatalog
             let otherID = try XCTUnwrap(AccountID("other"))
-            let other = h.model.added(AccountConfig(id: otherID, displayName: "Other", macAddress: "02:00:00:00:00:43",
-                cpus: 2, memoryMiB: 6144, network: .offline, proxy: nil, machineIdB64: ""))
+            let config = AccountConfig(id: otherID, displayName: "Other", macAddress: "02:00:00:00:00:43",
+                cpus: 2, memoryMiB: 6144, network: .offline, proxy: nil, machineIdB64: "")
+            let other = h.model.added(try h.model.store.save(config))
+            XCTAssertNil(other.lifecycleRefusal)
+            h.model.store.availableBytes = { _ in 8 << 30 }
             h.rt.desktopApps.guestSpaceExec = { _, _, _ in 0 }
             if timeout { h.rt.desktopApps.packageTimeout = .zero }
             let install = Task { try await h.rt.desktopApps.install(h.selection) }

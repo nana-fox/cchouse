@@ -304,7 +304,7 @@ final class DiskSpaceGuardTests: XCTestCase {
         XCTAssertEqual(guardState.update(availableBytes: sixGiB), .normal)
     }
 
-    func testLowSpaceDefersBackgroundProvisioningAndCriticalBlocksCreateResetButAllowsConfirmedStart() throws {
+    func testLowSpaceDefersBackgroundProvisioningAndCriticalBlocksCreateResetButAllowsConfirmedStart() async throws {
         let root = try makeTempRoot("appmodel-space")
         defer { cleanupRoot(root) }
         let paths = CCHPaths(root: root)
@@ -349,7 +349,10 @@ final class DiskSpaceGuardTests: XCTestCase {
             XCTAssertEqual(UserErrorFormatter.message($0), HostDiskSpaceGuard.cloneRefusal)
         }
         // Reset blocked below 2 GiB (never runs reset).
+        model.dialog = .reset(rt)
         model.reset(rt)
+        model.dialog = nil
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         guard case .error(let resetMsg)? = model.dialog else {
             return XCTFail("Expected low-space error dialog for reset, got \(String(describing: model.dialog))")
         }

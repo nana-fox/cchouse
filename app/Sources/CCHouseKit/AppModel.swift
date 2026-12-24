@@ -1373,9 +1373,19 @@ final class AppModel: ObservableObject {
         startFromInterface(rt, announce: prompt.action == .power)
     }
 
+    /// SwiftUI clears the alert binding after the button action returns.
+    func presentSpaceDialog(_ next: Dialog, for rt: AccountRuntime) {
+        guard dialog != nil else { dialog = next; return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isQuitting, self.canPresentGlobalSheet, self.runtime(rt.id) === rt else { return }
+            if case .lowDiskSpaceStart = next, rt.vmState != .stopped { return }
+            self.dialog = next
+        }
+    }
+
     private func startFromInterface(_ rt: AccountRuntime, announce: Bool) {
         if rt.vmState == .stopped, case .critical(let bytes) = refreshHostDiskSpace() {
-            dialog = .lowDiskSpaceStart(rt, bytes, .environment(announce: announce))
+            presentSpaceDialog(.lowDiskSpaceStart(rt, bytes, .environment(announce: announce)), for: rt)
             return
         }
         bootFromInterface(rt, announce: announce, confirmed: false)
@@ -1697,7 +1707,7 @@ final class AppModel: ObservableObject {
 
     func reset(_ rt: AccountRuntime) {
         if case .critical = refreshHostDiskSpace() {
-            dialog = .error(HostDiskSpaceGuard.cloneRefusal)
+            presentSpaceDialog(.error(HostDiskSpaceGuard.cloneRefusal), for: rt)
             return
         }
         guard lifecycleAllowed(rt), baseAvailable, !baseBlocksAccountActions else { return }

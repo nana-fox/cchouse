@@ -871,6 +871,8 @@ final class AccountDesktopApps {
     var installInProgress: Bool {
         if installing { return true }
         guard binding != nil else { return false }
+        // A failed job with incomplete packages may still be dirty. guestd can
+        // retry it autonomously until reconciliation proves settlement or the VM stops.
         let pending = currentInspection().matchedRecord?.pending?.kind
         return pending == .install || pending == .upgrade || expectedPackage != nil
     }
