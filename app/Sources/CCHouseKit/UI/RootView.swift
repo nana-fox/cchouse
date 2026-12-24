@@ -590,8 +590,7 @@ struct WorkspaceView: View {
     }
 }
 
-// Native macOS menu buttons reduce custom labels to a centered title and image.
-// Draw the account row in the button style so the read-only status remains visible.
+// Keep the read-only status and context menu on the trigger.
 private struct WorkspaceButtonStyle: ButtonStyle {
     let rt: AccountRuntime
 
@@ -602,95 +601,40 @@ private struct WorkspaceButtonStyle: ButtonStyle {
     }
 }
 
-/// Each menu entry tracks its own runtime, including background environments.
-private struct EnvironmentSwitchItem: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var target: AccountRuntime
-
-    var body: some View {
-        Button {
-            guard model.canPresentGlobalSheet, model.runtime(target.id) === target else { return }
-            model.selectedID = target.id
-        } label: {
-            if target === model.selected {
-                Label(target.config.displayName, systemImage: "checkmark")
-            } else {
-                Text(target.config.displayName)
-            }
-            Text(model.showsDefaultControls && model.isDefault(target)
-                 ? target.workspaceSidebarStatus + " · 命令行默认" : target.workspaceSidebarStatus)
-        }
-    }
+private struct MenuAnchor: NSViewRepresentable {
+    let view: NSView
+    func makeNSView(context: Context) -> NSView { view }
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 struct MoreMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
-    var previewOpen = false
-    var previewCLIInstalled: Bool?
+    @State private var anchor = NSView()
 
     var body: some View {
-        if previewOpen {
-            menuContent
-        } else {
-            trigger
-        }
-    }
-
-    private var trigger: some View {
-        Menu {
-            if model.runtimes.count > 1 {
-                ForEach(model.runtimes) { target in
-                    EnvironmentSwitchItem(target: target)
+        Button(rt.config.displayName) {
+            Self.scheduleTracking {
+                guard anchor.window != nil, model.canPresentGlobalSheet, model.selected === rt else { return }
+                let controller = EnvironmentMenu(model: model, current: rt)
+                // NSMenu keeps its delegate and targets weak during synchronous tracking.
+                _ = withExtendedLifetime(controller) {
+                    controller.menu.popUp(positioning: nil, at: NSPoint(x: -8, y: anchor.bounds.minY), in: anchor)
                 }
-                Divider()
             }
-            Text(headerStatus ?? rt.workspaceSidebarStatus)
-            Button {
-                guard model.selected === rt else { return }
-                model.powerToggle(rt)
-            } label: {
-                Text(PowerControlSpec.title(rt.vmState))
-                if let reason = rt.powerControl.toggleRefusal, reason != headerStatus { Text(reason) }
-            }
-            .disabled(rt.powerControl.toggleRefusal != nil || !model.canPresentGlobalSheet)
-            item(.rename)
-            item(.restart)
-            item(.exportBackup)
-            Divider()
-            Button("新建环境") { model.newAccount() }.disabled(!model.canCreateAccount)
-            Button("从备份恢复") { model.restoreBackup() }.disabled(!model.canCreateAccount)
-            Menu("管理环境") {
-                item(.copyCommand)
-                item(.setDefault)
-                item(.reset)
-                item(.delete)
-            }
-        } label: {
-            Text(rt.config.displayName)
         }
-        .menuStyle(.button)
         .buttonStyle(WorkspaceButtonStyle(rt: rt))
-        .menuIndicator(.hidden)
+        .background(MenuAnchor(view: anchor))
         .disabled(!model.canPresentGlobalSheet)
         .help(rt.config.displayName + " · " + rt.workspaceSidebarStatus)
         .accessibilityLabel("环境菜单，" + rt.config.displayName + "，" + rt.workspaceSidebarStatus)
     }
 
-    @ViewBuilder private func item(_ action: MoreMenuSpec.Action) -> some View {
-        if let item = spec.item(for: action) {
-            Button(role: item.danger ? .destructive : nil) {
-                guard model.selected === rt, model.canPresentGlobalSheet,
-                      model.moreMenuSpec(for: rt).item(for: action)?.isEnabled == true else { return }
-                perform(action)
-            } label: {
-                Text(item.title.hasSuffix("…") ? String(item.title.dropLast()) : item.title)
-                if let subtitle = Self.menuSubtitle(for: item, headerStatus: headerStatus) {
-                    Text(subtitle)
-                }
-            }
-            .disabled(!isEnabled(item))
-            .help(help(for: item))
+    static func scheduleTracking(_ block: @escaping @MainActor () -> Void) {
+        // Return from AXPress first. Tracking inside a main-queue block would stall
+        // main-queue and MainActor callbacks until the menu closes.
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated(block)
         }
     }
 
@@ -701,93 +645,6 @@ struct MoreMenu: View {
     static func menuSubtitle(for item: MoreMenuSpec.Item, headerStatus: String?) -> String? {
         guard let reason = item.disabledReason, reason != headerStatus else { return nil }
         return reason
-    }
-
-    private var headerStatus: String? {
-        for entry in spec.entries {
-            if case .status(let text) = entry { return text }
-        }
-        return nil
-    }
-
-    private var spec: MoreMenuSpec {
-        model.moreMenuSpec(for: rt, cliInstalled: previewCLIInstalled)
-    }
-
-    private var menuContent: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            ForEach(Array(spec.entries.enumerated()), id: \.offset) { _, entry in
-                switch entry {
-                case .status(let text):
-                    Text(text)
-                        .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
-                        .lineLimit(2)
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                case .separator:
-                    Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
-                case .item(let item):
-                    MoreMenuRow(title: item.title, subtitle: Self.menuSubtitle(for: item, headerStatus: headerStatus), danger: item.danger) {
-                        perform(item.action)
-                    }
-                    .disabled(!isEnabled(item))
-                    .help(help(for: item))
-                }
-            }
-        }
-        .padding(5)
-        .frame(width: MoreMenuSpec.width)
-        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: Radius.inline))
-    }
-
-    private func perform(_ action: MoreMenuSpec.Action) {
-        model.performMoreMenuAction(action, for: rt)
-    }
-
-    private func isEnabled(_ item: MoreMenuSpec.Item) -> Bool {
-        switch item.action {
-        case .extensions, .preferences: model.canPresentGlobalSheet
-        case .rename: item.isEnabled && model.canPresentGlobalSheet
-        default: item.isEnabled
-        }
-    }
-
-    private func help(for item: MoreMenuSpec.Item) -> String {
-        item.action == .copyCommand ? rt.id.cliAttachCommand : (item.disabledReason ?? "")
-    }
-}
-
-private struct MoreMenuRow: View {
-    var title: String
-    var subtitle: String?
-    var danger = false
-    var action: () -> Void
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovered = false
-
-    var body: some View {
-        let lit = hovered && isEnabled
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.cc(.body))
-                    .foregroundStyle(lit ? .white : (!isEnabled ? Palette.ink3 : (danger ? Palette.red : Palette.ink)))
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.cc(.caption))
-                        .foregroundStyle(Palette.ink3)
-                        .lineLimit(2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.vertical, 6.5)
-            .background(
-                RoundedRectangle(cornerRadius: Radius.inline, style: .continuous)
-                    .fill(lit ? (danger ? Palette.red : Palette.accent) : .clear)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
     }
 }
 

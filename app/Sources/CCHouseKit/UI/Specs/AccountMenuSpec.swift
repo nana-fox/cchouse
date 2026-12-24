@@ -1,11 +1,9 @@
 import CCHCore
-import CoreGraphics
 
 /// 账号「…」菜单 (Issue #150 T3 / n): every applicable row is always listed. A row that cannot run right
 /// now is disabled and says why, so the groups never change shape and separators cannot dangle.
 struct MoreMenuSpec: Encodable, Equatable {
-    /// Fixed: the menu never jumps wider when 复制命令 appears.
-    static let width: CGFloat = 248
+    static let managementActions: [Action] = [.rename, .exportBackup, .copyCommand, .setDefault, .reset, .delete]
 
     enum Action: String, Encodable {
         case copyCommand, setDefault, rename, restart, exportBackup, extensions, preferences, reset, delete
@@ -33,6 +31,7 @@ struct MoreMenuSpec: Encodable, Equatable {
         var disabledReason: String? = nil
         var danger = false
         var isEnabled: Bool { disabledReason == nil }
+        var menuTitle: String { title.hasSuffix("…") ? String(title.dropLast()) : title }
     }
 
     enum Entry: Equatable {

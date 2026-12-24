@@ -1099,7 +1099,7 @@ final class UXSnapshotTests: XCTestCase {
     /// 1. Three button levels only: no ghost / danger / amber, no bare `.plain` text buttons.
     func testSourceLintButtonHierarchy() throws {
         // Custom-chromed rows, segments and icon buttons draw their own states.
-        let plainAllowed: Set = ["SidebarRow", "MoreMenuRow", "ToastView", "CCSegmented",
+        let plainAllowed: Set = ["SidebarRow", "ToastView", "CCSegmented",
                                  "FolderRow", "TerminalDirectoryMenu", "TerminalDirRow", "WorkspacePowerSwitch"]
         for (name, text) in try uiSources() {
             for gone in [".ccGhost", ".ccDanger", ".ccAmber", "kind: .ghost", "kind: .danger", "kind: .amber"] {
@@ -1291,12 +1291,12 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertTrue(lines[index - 1].contains("\"设置…\""), "扩展管理… sits right below 设置…")
         }
         XCTAssertTrue(appDelegate.contains("return model?.canPresentGlobalSheet == true"))
-        let root = try source("UI/RootView.swift")
+        let menu = try source("UI/EnvironmentMenu.swift")
         let accountMenu = try source("UI/Specs/AccountMenuSpec.swift")
         XCTAssertTrue(accountMenu.contains("case .extensions: presentGlobalSheet(.extensions)"))
         XCTAssertTrue(accountMenu.contains("case .preferences: presentGlobalSheet(.preferences)"))
-        XCTAssertTrue(root.contains("case .extensions, .preferences: model.canPresentGlobalSheet"))
-        XCTAssertTrue(root.contains("item.action == .copyCommand ? rt.id.cliAttachCommand"))
+        XCTAssertTrue(appDelegate.contains("if item.action == #selector(preferences) || item.action == #selector(extensions)"))
+        XCTAssertTrue(menu.contains("item.action == .copyCommand ? current.id.cliAttachCommand"))
         XCTAssertEqual(ExtensionsEntrySpec.title, "扩展管理…")
         let preferences = try source("UI/PreferencesSheet.swift")
         XCTAssertFalse(preferences.contains("扩展"), "偏好设置 stays free of extension management")
@@ -1518,9 +1518,14 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(rootView.contains(".listStyle(.sidebar)"))
         let moreMenuSection = rootView.components(separatedBy: "struct MoreMenu:").last ?? ""
         let triggerSection = moreMenuSection.components(separatedBy: "static func menuSubtitle").first ?? ""
-        XCTAssertTrue(triggerSection.contains("Menu {"), "MoreMenu trigger must use native Menu")
-        XCTAssertFalse(triggerSection.contains(".popover("), "MoreMenu trigger must not fall back to fake .popover")
-        XCTAssertTrue(triggerSection.contains("Self.menuSubtitle(for: item"), "native Menu items surface disabled reasons")
+        XCTAssertTrue(triggerSection.contains("Self.scheduleTracking {"))
+        XCTAssertTrue(triggerSection.contains("EnvironmentMenu("))
+        XCTAssertTrue(triggerSection.contains(".popUp(positioning:"))
+        XCTAssertFalse(triggerSection.contains(".popover("), "Use the native menu for mouse and keyboard tracking")
+        let nativeMenu = try source("UI/EnvironmentMenu.swift")
+        XCTAssertTrue(nativeMenu.contains("NSMenu()"))
+        XCTAssertTrue(nativeMenu.contains("MoreMenu.menuSubtitle(for: item"))
+        XCTAssertFalse(nativeMenu.contains(".popover("))
 
         let entrySheet = try source("UI/AccountEntrySheet.swift")
         let entryTrailing = entrySheet
@@ -1620,6 +1625,17 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
     }
 
+    func testNativeDefaultEnvironmentSelection() throws {
+        let preferences = try source("UI/PreferencesSheet.swift")
+        let menu = try XCTUnwrap(preferences.components(separatedBy: "CCSettingsRow(title: \"命令行默认环境\"").last?
+            .components(separatedBy: ".accessibilityLabel(").first)
+        XCTAssertTrue(menu.contains("Toggle(") && menu.contains("model.isDefault(rt)"))
+        XCTAssertFalse(menu.contains("systemImage: \"checkmark\""))
+        XCTAssertTrue(menu.contains("model.runtime(rt.id) === rt"))
+        XCTAssertTrue(menu.contains("try model.setDefaultAccount(rt)"))
+        XCTAssertTrue(menu.contains("设为默认环境失败"))
+    }
+
     func testNativeMoreMenuSubtitlesAndDisabledReasons() {
         let stoppedIdle = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: nil), operationStatus: nil,
                                               cliInstalled: false,
@@ -1672,6 +1688,167 @@ final class UXSnapshotTests: XCTestCase {
         try shot("preferences-update-reminder-dark", sheet, model: model, dark: true)
     }
 
+    func testEnvironmentMenuTrackingAllowsMainQueueAndMainActor() {
+        _ = NSApplication.shared
+        @MainActor final class Probe {
+            var entered = false
+            var queueRan = false
+            var actorRan = false
+        }
+        let probe = Probe()
+        let finished = expectation(description: "Menu tracking ended")
+        MoreMenu.scheduleTracking {
+            probe.entered = true
+            DispatchQueue.main.async { probe.queueRan = true }
+            Task { @MainActor in probe.actorRan = true }
+
+            // Exercise AppKit's nested tracking mode without opening a window or taking focus.
+            let deadline = Date(timeIntervalSinceNow: 0.5)
+            let timer = Timer(fire: deadline, interval: 0, repeats: false) { _ in }
+            RunLoop.main.add(timer, forMode: .eventTracking)
+            defer { timer.invalidate() }
+            while !(probe.queueRan && probe.actorRan), Date() < deadline {
+                RunLoop.main.run(mode: .eventTracking, before: deadline)
+            }
+            XCTAssertTrue(probe.queueRan, "Main queue stalled during menu tracking")
+            XCTAssertTrue(probe.actorRan, "MainActor stalled during menu tracking")
+            finished.fulfill()
+        }
+        XCTAssertFalse(probe.entered, "Accessibility presses must return before tracking starts")
+        wait(for: [finished], timeout: 2)
+    }
+
+    func testEnvironmentMenuIgnoresRemovedTarget() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let current = try XCTUnwrap(model.selected)
+        var other = fixtureAccount(.hostDirect)
+        other.id = AccountID("other")!
+        try model.store.save(other)
+        let target = model.added(other)
+        model.selectedID = current.id
+        let controller = EnvironmentMenu(model: model, current: current)
+        XCTAssertEqual(controller.menu.items[1].toolTip, other.displayName)
+        model.delete(target)
+        XCTAssertNil(model.runtime(target.id))
+        XCTAssertTrue(model.canPresentGlobalSheet)
+        controller.menu.performActionForItem(at: 1)
+        XCTAssertEqual(model.selectedID, current.id)
+    }
+
+    func testEnvironmentMenuIgnoresStaleStartAfterExternalStart() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+        let current = try XCTUnwrap(model.selected)
+        let original = EnvironmentMenu(model: model, current: current)
+        XCTAssertEqual(original.menu.items[0].title, "启动")
+        XCTAssertTrue(original.menu.items[0].isEnabled)
+        let instance = current.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        current.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        defer { current.teardown(error: nil) }
+        current.externalSessions = 1
+        original.menu.performActionForItem(at: 0)
+        XCTAssertNil(model.dialog)
+        XCTAssertEqual(current.vmState, .running)
+
+        // A fresh power action would now request shutdown confirmation.
+        let reopened = EnvironmentMenu(model: model, current: current)
+        reopened.menu.performActionForItem(at: 0)
+        guard case .activeTerminal(_, .shutdown, _) = model.dialog else {
+            return XCTFail("Expected a shutdown confirmation")
+        }
+    }
+
+    func testEnvironmentMenuDeleteTitleTracksHighlight() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let controller = EnvironmentMenu(model: model, current: try XCTUnwrap(model.selected))
+        let management = try XCTUnwrap(controller.menu.item(withTitle: "管理环境")?.submenu)
+        let item = try XCTUnwrap(management.item(withTitle: "删除环境"))
+        func checkTitle(_ color: NSColor) {
+            let attributes = item.attributedTitle?.attributes(at: 0, effectiveRange: nil)
+            XCTAssertEqual(attributes?[.font] as? NSFont, NSFont.menuFont(ofSize: 0))
+            XCTAssertEqual(attributes?[.foregroundColor] as? NSColor, color)
+        }
+        withExtendedLifetime(controller) {
+            checkTitle(.systemRed)
+            management.delegate?.menu?(management, willHighlight: item)
+            checkTitle(.white)
+            management.delegate?.menu?(management, willHighlight: management.items.first)
+            checkTitle(.systemRed)
+            management.delegate?.menu?(management, willHighlight: item)
+            management.delegate?.menu?(management, willHighlight: nil)
+            checkTitle(.systemRed)
+        }
+    }
+
+    func testEnvironmentMenuSwitchIsBoundToRuntimeAndPreservesPowerAndDefault() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let current = try XCTUnwrap(model.selected)
+        let single = EnvironmentMenu(model: model, current: current)
+        XCTAssertEqual(single.menu.items.map { $0.title.components(separatedBy: "（")[0] },
+                       ["启动", "重启环境", "管理环境", "", "新建环境", "从备份恢复"])
+        XCTAssertFalse(single.menu.items.contains(where: \.isSectionHeader))
+        XCTAssertEqual(single.menu.items[1].toolTip, "已关机")
+        if #available(macOS 14.4, *) {
+            XCTAssertEqual(single.menu.items[1].subtitle, "已关机")
+        } else {
+            XCTAssertEqual(single.menu.items[1].title, "重启环境（已关机）")
+        }
+
+        var other = fixtureAccount(.hostDirect)
+        other.id = AccountID("other")!
+        other.displayName = "例\t子\n" + String(repeating: "长期维护", count: 9)
+        try model.store.save(other)
+        let target = model.added(other)
+        try model.setDefaultAccount(current)
+        model.selectedID = current.id
+        let instance = current.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        current.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        defer { current.teardown(error: nil) }
+
+        let controller = EnvironmentMenu(model: model, current: current)
+        let menu = controller.menu
+        XCTAssertEqual(menu.items.filter(\.isSectionHeader).map(\.title), ["其他环境", "当前环境"])
+        XCTAssertEqual(menu.items[2].title, "当前环境")
+        let row = menu.items[1]
+        XCTAssertEqual(row.toolTip, other.displayName)
+        XCTAssertEqual(row.accessibilityLabel(), other.displayName + "，已关机")
+        let text = try XCTUnwrap(row.attributedTitle?.string)
+        XCTAssertTrue(text.contains("…\t已关机"))
+        XCTAssertEqual(text.filter { $0 == "\t" }.count, 2)
+        XCTAssertFalse(text.contains("\n"))
+        XCTAssertFalse(text.contains("命令行默认"))
+        XCTAssertLessThan(menu.size.width, 310)
+        model.sheet = .preferences
+        menu.performActionForItem(at: 1)
+        XCTAssertTrue(model.selected === current)
+        model.sheet = nil
+        menu.performActionForItem(at: 1)
+        XCTAssertTrue(model.selected === target)
+        XCTAssertEqual(current.vmState, .running)
+        XCTAssertEqual(target.vmState, .stopped)
+        XCTAssertEqual(model.defaultID, current.id)
+        XCTAssertEqual(model.store.loadState().defaultAccount, current.id)
+        let reopened = EnvironmentMenu(model: model, current: target)
+        XCTAssertEqual(reopened.menu.items[1].toolTip, current.config.displayName)
+        XCTAssertEqual(reopened.menu.items[3].title, "启动")
+        menu.performActionForItem(at: 3)
+        XCTAssertEqual(current.vmState, .running, "A stale menu cannot act on a different selection")
+        try shot("account-menu-switch", MoreMenu(rt: target).frame(width: 180), model: model)
+    }
+
+    func testEnvironmentMenuFlagsRequireAProbeAndBoundNetwork() {
+        XCTAssertEqual(EnvironmentMenu.Icon.derive(mode: .fixedNode, pending: false, location: "Berlin, DE"), .flag("🇩🇪"))
+        for location in [nil, "Berlin", "Unknown, ZZ"] {
+            XCTAssertEqual(EnvironmentMenu.Icon.derive(mode: .fixedNode, pending: false, location: location), .symbol("network"))
+        }
+        XCTAssertEqual(EnvironmentMenu.Icon.derive(mode: .fixedNode, pending: true, location: "Berlin, DE"), .symbol("network"))
+        XCTAssertEqual(EnvironmentMenu.Icon.derive(mode: .offline, pending: false, location: "Berlin, DE"), .symbol("wifi.slash"))
+        XCTAssertEqual(EnvironmentMenu.Icon.derive(mode: .hostDirect, pending: false, location: nil), .symbol("laptopcomputer"))
+    }
+
     func testRenderAccountMenuCopyCommand() throws {
         var config = fixtureAccount()
         config.id = AccountID("claude")!
@@ -1683,9 +1860,12 @@ final class UXSnapshotTests: XCTestCase {
         try model.store.save(other)
         try model.setDefaultAccount(model.added(other))
         XCTAssertFalse(model.isDefault(account))
-        let menu = MoreMenu(rt: account, previewOpen: true, previewCLIInstalled: true)
-        XCTAssertEqual(fitting(menu, model: model).width, 248)
-        try shot("account-menu-copy-command", menu, model: model)
+        model.selectedID = account.id
+        let controller = EnvironmentMenu(model: model, current: account, cliInstalled: true)
+        let management = try XCTUnwrap(controller.menu.item(withTitle: "管理环境")?.submenu)
+        XCTAssertEqual(management.items.map(\.title), ["重命名", "导出备份", "复制终端命令", "设为命令行默认环境", "重置环境", "删除环境"])
+        XCTAssertEqual(management.items[2].toolTip, account.id.cliAttachCommand)
+        try shot("account-menu-copy-command", MoreMenu(rt: account).frame(width: 180), model: model)
     }
 
     func testRenderAccountMenuRestarting() throws {
@@ -1694,7 +1874,18 @@ final class UXSnapshotTests: XCTestCase {
         let account = try XCTUnwrap(model.selected)
         let permit = try XCTUnwrap(account.beginOperation(.restart))
         defer { account.finishOperation(permit) }
-        try shot("account-menu-restarting", MoreMenu(rt: account, previewOpen: true, previewCLIInstalled: false), model: model)
+        let menu = EnvironmentMenu(model: model, current: account).menu
+        XCTAssertEqual(menu.items.first?.title, AccountTxn.Kind.restart.status)
+        XCTAssertFalse(menu.items[1].isEnabled)
+        XCTAssertFalse(menu.items[2].isEnabled)
+        let rename = try XCTUnwrap(menu.item(withTitle: "管理环境")?.submenu?.item(withTitle: "重命名"))
+        XCTAssertFalse(rename.isEnabled)
+        for item in [menu.items[1], menu.items[2], rename] {
+            XCTAssertEqual(item.toolTip, AccountTxn.Kind.restart.status)
+            if #available(macOS 14.4, *) { XCTAssertNil(item.subtitle) }
+            XCTAssertFalse(item.title.contains(AccountTxn.Kind.restart.status))
+        }
+        try shot("account-menu-restarting", MoreMenu(rt: account).frame(width: 180), model: model)
     }
 
     func testRenameAccountSheetFitsAndRenders() throws {
@@ -3162,7 +3353,7 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         let rt = try XCTUnwrap(model.selected)
         for dark in [false, true] {
-            try shot("account-menu-extensions" + (dark ? "-dark" : ""), MoreMenu(rt: rt, previewOpen: true, previewCLIInstalled: false), model: model, dark: dark)
+            try shot("account-menu-extensions" + (dark ? "-dark" : ""), MoreMenu(rt: rt).frame(width: 180), model: model, dark: dark)
         }
         // 0 extensions: the card is absent and 概览 is the same as before.
         XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt.plugins.settings, preview: nil))

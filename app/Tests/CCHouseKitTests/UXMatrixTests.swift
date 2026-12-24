@@ -415,6 +415,7 @@ final class UXMatrixTests: XCTestCase {
             let sidebar: String
             let toolbar: String
             let statusMenu: String
+            let environmentMenu: String
             let statusTitle: String
             let dot: AccountStatusSpec.Dot
             let halo: Bool
@@ -449,7 +450,7 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(summary.dot, status.dot, id)
             XCTAssertEqual(status.halo, status.dot == .online, id)
             return Row(id: id, sidebar: status.long, toolbar: status.short, statusMenu: status.long,
-                       statusTitle: summary.text, dot: status.dot, halo: status.halo)
+                       environmentMenu: status.menuText, statusTitle: summary.text, dot: status.dot, halo: status.halo)
         }
         let states = Dictionary(uniqueKeysWithValues: fixtures)
         let unprobed = try XCTUnwrap(states["online-unprobed"])
@@ -457,6 +458,13 @@ final class UXMatrixTests: XCTestCase {
         let degraded = try XCTUnwrap(states["degraded-proxy"])
         let local = try XCTUnwrap(states["online-local"])
         let disconnected = try XCTUnwrap(states["disconnected"])
+        XCTAssertFalse(rows.contains { $0.environmentMenu.contains("东京") })
+        XCTAssertEqual(proxy.menuText, "运行中")
+        XCTAssertEqual(states["running-offline"]?.menuText, "运行中")
+        XCTAssertEqual(states["stopped-proxy"]?.menuText, "已关机")
+        XCTAssertEqual(states["startup-timeout"]?.menuText, "未响应")
+        XCTAssertEqual(degraded.menuText, "连接不稳定")
+        XCTAssertEqual(disconnected.menuText, "已暂停联网")
         XCTAssertEqual(unprobed.short, "未检测")
         XCTAssertEqual(degraded.short, "东京 · 连接不稳定")
         XCTAssertEqual(degraded.dot, .degraded)
@@ -469,8 +477,8 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", disconnected)]).text, "b \(disconnected.short)")
         XCTAssertEqual(AccountStatusSpec.statusBarTitle([]).text, "0 个环境在线")
         try assertSheetMatrix("status-surfaces", title: "环境状态 · 侧栏、工具栏与状态栏", rows: rows,
-                              headers: ["状态", "侧栏", "工具栏", "状态栏菜单", "状态栏标题（单环境）", "状态点", "光晕"]) {
-            [$0.id, $0.sidebar, $0.toolbar, $0.statusMenu, $0.statusTitle, $0.dot.rawValue, bit($0.halo)]
+                              headers: ["状态", "侧栏", "工具栏", "其他环境", "状态栏菜单", "状态栏标题（单环境）", "状态点", "光晕"]) {
+            [$0.id, $0.sidebar, $0.toolbar, $0.environmentMenu, $0.statusMenu, $0.statusTitle, $0.dot.rawValue, bit($0.halo)]
         }
     }
 
@@ -697,6 +705,8 @@ final class UXMatrixTests: XCTestCase {
             let lifecycleRefusal: String?
             let cliInstalled: Bool
             let isDefault: Bool
+            let powerTitle: String
+            let powerRefusal: String?
             let spec: MoreMenuSpec
         }
         let states: [(String, AccountRuntime.VMState)] = [("stopped", .stopped), ("starting", .starting),
@@ -708,14 +718,16 @@ final class UXMatrixTests: XCTestCase {
                 for cliInstalled in [false, true] {
                     for isDefault in [false, true] {
                         // 设为默认 needs the cch command (and 2+ accounts, assumed here).
-                        let spec = MoreMenuSpec.derive(power: .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal),
+                        let power = PowerControlSpec(vmState: vmState, lifecycleRefusal: lifecycleRefusal)
+                        let spec = MoreMenuSpec.derive(power: power,
                                                        operationStatus: lifecycleRefusal, cliInstalled: cliInstalled,
                                                        showsDefaultControls: cliInstalled,
                                                        isDefault: isDefault)
                         let id = [stateName, lifecycleRefusal == nil ? "idle" : "busy", cliInstalled ? "cli" : "nocli",
                                   isDefault ? "default" : "other"].joined(separator: "-")
                         rows.append(Row(id: id, vmState: stateName, lifecycleRefusal: lifecycleRefusal,
-                                        cliInstalled: cliInstalled, isDefault: isDefault, spec: spec))
+                                        cliInstalled: cliInstalled, isDefault: isDefault,
+                                        powerTitle: PowerControlSpec.title(vmState), powerRefusal: power.toggleRefusal, spec: spec))
                     }
                 }
             }
@@ -767,22 +779,25 @@ final class UXMatrixTests: XCTestCase {
                                                  operationStatus: nil, cliInstalled: false,
                                                  showsDefaultControls: false, isDefault: false)
         XCTAssertTrue(pendingBinding.item(for: .rename)?.isEnabled == true)
-        XCTAssertEqual(MoreMenuSpec.width, 248)
+        XCTAssertEqual(MoreMenuSpec.managementActions, [.rename, .exportBackup, .copyCommand, .setDefault, .reset, .delete])
         XCTAssertEqual(MoreMenuSpec.join([[], [], []]), [])
         let one = MoreMenuSpec.Item(action: .delete, title: "删除环境…")
         XCTAssertEqual(MoreMenuSpec.join([[], [one], [], [one], []]), [.item(one), .separator, .item(one)])
 
         try assertSheetMatrix("more-menu", title: "环境菜单", rows: rows,
-                              headers: ["状态", "顶部状态", "菜单项（[ ] 为禁用及原因，— 为分割线）"]) { row in
-            let status = row.spec.entries.compactMap { if case .status(let s) = $0 { return s }; return nil }.first ?? "—"
-            let items = row.spec.entries.compactMap { entry -> String? in
-                switch entry {
-                case .status: return nil
-                case .separator: return "—"
-                case .item(let item): return item.disabledReason.map { "[\(item.title)：\($0)]" } ?? item.title
-                }
+                              headers: ["状态", "操作状态", "当前环境", "管理环境（方括号内为禁用项及原因）", "全局"]) { row in
+            func label(_ title: String, _ reason: String?) -> String {
+                reason.map { "[\(title)：\($0)]" } ?? title
             }
-            return [row.id, status, items.joined(separator: " · ")]
+            func action(_ action: MoreMenuSpec.Action) -> String? {
+                guard let item = row.spec.item(for: action) else { return nil }
+                return label(item.menuTitle, item.disabledReason)
+            }
+            let status = row.spec.entries.compactMap { if case .status(let s) = $0 { return s }; return nil }.first
+            let current = [label(row.powerTitle, row.powerRefusal), action(.restart), "管理环境"].compactMap { $0 }
+            let management = MoreMenuSpec.managementActions.compactMap(action)
+            return [row.id, status ?? "—", current.joined(separator: " · "), management.joined(separator: " · "),
+                    "新建环境 · 从备份恢复"]
         }
     }
 

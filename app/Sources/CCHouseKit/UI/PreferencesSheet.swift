@@ -41,7 +41,7 @@ struct PreferencesSheet: View {
                     CCSettingsRow(title: "命令行默认环境") {
                         Menu {
                             ForEach(model.runtimes) { rt in
-                                Button {
+                                Toggle(isOn: Binding(get: { model.isDefault(rt) }, set: { _ in
                                     guard model.runtime(rt.id) === rt else { return }
                                     do {
                                         try model.setDefaultAccount(rt)
@@ -49,9 +49,8 @@ struct PreferencesSheet: View {
                                     } catch {
                                         defaultError = UserErrorFormatter.prefixed("设为默认环境失败", error)
                                     }
-                                } label: {
-                                    if model.isDefault(rt) { Label(rt.config.displayName, systemImage: "checkmark") }
-                                    else { Text(rt.config.displayName) }
+                                })) {
+                                    Text(rt.config.displayName)
                                 }
                             }
                         } label: {
