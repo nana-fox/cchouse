@@ -34,9 +34,9 @@ struct AccountStatusSpec: Equatable {
     static func derive(vmState: AccountRuntime.VMState, phase: AccountPhase, mode: NetworkMode,
                        pendingBinding: Bool = false, probe: AccountConfig.Probe? = nil, awaitingStartup: Bool = false,
                        startupFailed: Bool = false, connecting: Bool = false, verifyingExit: Bool = false,
-                       networkDegraded: Bool = false) -> Self {
-        if vmState == .starting || awaitingStartup { return neutral("正在启动…") }
-        if vmState == .stopping { return neutral("正在关机…") }
+                       networkDegraded: Bool = false, stopFailed: Bool = false) -> Self {
+        let power = PowerControlSpec(vmState: vmState, awaitingGuest: awaitingStartup, stopFailed: stopFailed)
+        if let progress = power.progress { return neutral(progress, long: power.progressDetail) }
         if startupFailed { return neutral("未响应") }
         if verifyingExit { return neutral("正在核对出口…") }
         if connecting { return neutral("正在连接…") }
@@ -113,7 +113,7 @@ extension AccountRuntime {
                        awaitingStartup: awaitingGuestStartup, startupFailed: guestStartupError != nil,
                        connecting: networkDisplay == .connecting,
                        verifyingExit: networkDisplay == .wakeVerifying,
-                       networkDegraded: networkDegraded)
+                       networkDegraded: networkDegraded, stopFailed: stopWedged)
     }
 
     var workspaceExitFlag: String? {

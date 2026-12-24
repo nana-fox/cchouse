@@ -178,5 +178,15 @@
     "statusMenu" : "正在关机…",
     "statusTitle" : "0 个环境在线",
     "toolbar" : "正在关机…"
+  },
+  {
+    "dot" : "neutral",
+    "environmentMenu" : "关机未完成",
+    "halo" : false,
+    "id" : "stop-timeout",
+    "sidebar" : "关机未完成，请重启 cchouse",
+    "statusMenu" : "关机未完成，请重启 cchouse",
+    "statusTitle" : "0 个环境在线",
+    "toolbar" : "关机未完成"
   }
 ]

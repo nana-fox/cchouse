@@ -368,6 +368,7 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertTrue(failed)
         XCTAssertEqual(failures, ["环境尚未停止，磁盘未更改"])
         XCTAssertTrue(rt.stopWedged)
+        XCTAssertEqual(rt.workspaceToolbarStatus, "关机未完成")
 
         XCTAssertEqual(rt.operation, permit, "the failure callback no longer releases the permit")
         XCTAssertEqual(store.state(of: id), .operating(permit))
@@ -386,6 +387,8 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertFalse(rt.stopWedged)
         XCTAssertNil(rt.lifecycleRefusal)
         XCTAssertEqual(failures.count, 1, "settled once")
+        XCTAssertEqual(rt.workspaceToolbarStatus, "已关机")
+        XCTAssertEqual(rt.powerControl.accessibilityValue, "已关机")
     }
 
     func testForceStopWhileStoppingKeepsPermitUntilConfirmedStop() throws {

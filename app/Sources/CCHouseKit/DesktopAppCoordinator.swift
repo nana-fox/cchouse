@@ -553,7 +553,7 @@ final class DesktopAppCoordinator {
         } ?? false
         if rt.operation?.kind == .exportBackup { facts.operation = "正在导出备份" }
         else if rt.operation?.kind != .desktopApps { facts.operation = rt.lifecycleRefusal }
-        if rt.vmState == .stopping { facts.operation = "正在关机…" }
+        if rt.vmState == .stopping { facts.operation = rt.powerControl.progressDetail }
         else if rt.vmState == .stopped, facts.operation == nil, !NodeWizard.needsBinding(rt),
                 let refusal = rt.powerControl.startRefusal {
             facts.operation = refusal

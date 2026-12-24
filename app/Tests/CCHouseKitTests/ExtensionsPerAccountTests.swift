@@ -561,6 +561,14 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertFalse(model.sidebarExtensions(for: rt, services: model.sidebarServices(for: rt)).hasRows)
         XCTAssertFalse(model.desktopRowVisible(for: rt))
 
+        // The row gives the same power wording as the switch.
+        rt.setVMStateForTesting(.stopping)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "正在关机…")
+        rt.stopWedged = true
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "关机未完成，请重启 cchouse")
+        rt.stopWedged = false
+        rt.setVMStateForTesting(.stopped)
+
         // desktopActions present -> visible.
         model.desktopActions[ObjectIdentifier(rt)] = .init(work: .installing)
         XCTAssertTrue(model.desktopRowVisible(for: rt))

@@ -22,3 +22,4 @@
 | running-offline | 已就绪 · 离线 | 已就绪 · 离线 | 运行中 | 已就绪 · 离线 | 0 个环境在线 | neutral | 0 |
 | disconnected | 已暂停联网 | 已暂停联网 | 已暂停联网 | 已暂停联网 | 示例环境 已暂停联网 | disconnected | 0 |
 | stopping | 正在关机… | 正在关机… | 正在关机… | 正在关机… | 0 个环境在线 | neutral | 0 |
+| stop-timeout | 关机未完成，请重启 cchouse | 关机未完成 | 关机未完成 | 关机未完成，请重启 cchouse | 0 个环境在线 | neutral | 0 |
