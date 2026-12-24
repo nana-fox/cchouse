@@ -149,6 +149,22 @@ final class Stage2HostTests: XCTestCase {
         }
     }
 
+    func testSamePathNonTTYSessionKeepsPostShareNoticeWithoutConfirmation() throws {
+        // The preview runtime never mounts the folder. Use the test sources because
+        // the system temporary directory is usually outside the same-path roots.
+        let project = try FolderPolicy.inspect(URL(fileURLWithPath: #filePath).deletingLastPathComponent().path)
+        guard SamePathPolicy.validateCandidate(project.realPath, existing: []) == nil else {
+            throw XCTSkip("Checkout outside same-path roots")
+        }
+        try withModel(folders: []) { model, rt in
+            try rt.setSamePath(true)
+            rt.applyUIPreviewState(mode: .offline, claude: nil, externalSessions: 1)
+            XCTAssertTrue(model.confirmFolder(project, alias: "project", to: rt))
+            XCTAssertNil(model.dialog)
+            XCTAssertTrue(model.toast?.message.contains("重开会话") == true)
+        }
+    }
+
     func testOverviewNoTerminalSharesImmediatelyAndConnectedConfirmationRevalidates() throws {
         try withModel(folders: []) { model, rt in
             let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

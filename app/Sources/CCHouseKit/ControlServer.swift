@@ -756,9 +756,11 @@ final class ControlServer {
                     do {
                         let count = rt.config.sharedFolders.count
                         _ = try rt.shareFromTerminal(approved, approval: session.share)
-                        if rt.config.sharedFolders.count > count {
-                            if rt.hasConnectedTerminal(in: self) { shareNotice = AttachCwd.reopenNotice }
-                        } else {
+                        let added = rt.config.sharedFolders.count > count
+                        if added && rt.hasConnectedTerminal(in: self) {
+                            shareNotice = AttachCwd.reopenNotice
+                        } else if !added || live.values.contains(where: { $0.account == rt.id && $0.bridge.isLive }) {
+                            // Keep the same-path toast for pipes and SSH, excluding our own pending handshake.
                             model.notifySamePathFolderChange(rt)
                         }
                     } catch let issue as SamePathPolicy.Issue {

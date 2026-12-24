@@ -1888,7 +1888,11 @@ final class AppModel: ObservableObject {
         }
         do {
             let f = try rt.addFolder(snap, sensitiveAck: sensitiveAck, alias: alias)
-            showToast(rt.hasConnectedTerminal(in: control) ? AttachCwd.reopenNotice : "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
+            if rt.hasConnectedTerminal(in: control) {
+                showToast(AttachCwd.reopenNotice, duration: 5)
+            } else {
+                showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
+            }
             return true
         } catch {
             dialog = .error(UserErrorFormatter.prefixed("添加失败", error))
