@@ -2141,6 +2141,15 @@ final class UXSnapshotTests: XCTestCase {
         )
         for dark in [false, true] {
             let suffix = dark ? "-dark" : ""
+            runtime.externalSessionOpened()
+            let connected = ExportBackupSheet(rt: runtime)
+            XCTAssertLessThanOrEqual(fitting(connected, model: model).height, Self.sheetLimit)
+            try shot("export-connected\(suffix)", connected, model: model, dark: dark)
+            runtime.externalSessionClosed()
+            let done = ExportBackupSheet(rt: runtime, previewPhase: .done(URL(fileURLWithPath: "/tmp/example.cchbackup"),
+                                                                         randomPassword: "fixture"))
+            XCTAssertLessThanOrEqual(fitting(done, model: model).height, Self.sheetLimit)
+            try shot("export-done-random\(suffix)", done, model: model, dark: dark)
             try shot("export-uploading\(suffix)",
                      ExportBackupSheet(rt: runtime, previewPhase: .working(.init(stage: .uploading(completedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576)), isLink: true)),
                      model: model, dark: dark)

@@ -81,6 +81,52 @@ final class BackupLinkRevokeSheetTests: XCTestCase {
         root = nil
     }
 
+    func testExportWarnsOnlyWhileExternalSessionsExist() throws {
+        let host = try prepare(reopened: true)
+        let rt = try XCTUnwrap(model.selected)
+        let warning = "导出会断开此环境的外部终端和 SSH 连接，正在运行的命令可能中断。请先保存工作。"
+        func showsWarning() -> Bool { labels(.staticText, in: host).contains(warning) }
+        XCTAssertFalse(showsWarning())
+        rt.externalSessionOpened()
+        settle(host)
+        XCTAssertTrue(showsWarning())
+        XCTAssertNotNil(button("取消", in: host))
+        XCTAssertNotNil(button("保存到本机", in: host))
+        XCTAssertNotNil(button("生成备份链接", in: host))
+        rt.externalSessionClosed()
+        settle(host)
+        XCTAssertFalse(showsWarning())
+        XCTAssertNil(rt.operation)
+    }
+
+    func testLocalSuccessOnlyOffersGeneratedPasswordWithoutRevealingIt() throws {
+        _ = try prepare(reopened: true)
+        let rt = try XCTUnwrap(model.selected)
+        let file = root.appendingPathComponent("sample.cchbackup")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let form = show(ExportBackupSheet(rt: rt, passwordPasteboard: board))
+        XCTAssertTrue(try XCTUnwrap(button("生成随机密码", in: form)).press())
+        settle(form)
+        XCTAssertTrue(try XCTUnwrap(button("复制密码", in: form)).press())
+        let password = try XCTUnwrap(board.string(forType: .string))
+        board.clearContents()
+        let notice = "关闭后将无法再查看密码，请先保存。"
+        let manual = show(ExportBackupSheet(rt: rt, previewPhase: .done(file), passwordPasteboard: board))
+        XCTAssertNil(button("复制密码", in: manual))
+        XCTAssertFalse(labels(.staticText, in: manual).contains(notice))
+        let generated = show(ExportBackupSheet(rt: rt, previewPhase: .done(file, randomPassword: password),
+                                               passwordPasteboard: board))
+        XCTAssertTrue(labels(.staticText, in: generated).contains(notice))
+        XCTAssertFalse(labels(.staticText, in: generated).contains { $0.contains(password) })
+        XCTAssertNotNil(button("完成", in: generated))
+        XCTAssertNotNil(button("在访达中显示", in: generated))
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertTrue(try XCTUnwrap(button("复制密码", in: generated)).press())
+        XCTAssertTrue(board.string(forType: .string) == password)
+        XCTAssertTrue(board.types?.contains(BackupPassphraseClipboard.marker) == true)
+    }
+
     func testWriteFailureAfterRevokeOffersLocalOnlyRetry() throws {
         let host = try prepare()
         XCTAssertEqual(chflags(secretURL.path, UInt32(UF_IMMUTABLE)), 0)
@@ -215,6 +261,8 @@ final class BackupLinkRevokeSheetTests: XCTestCase {
     // MARK: rendering and accessibility (see Issue67OverviewGateTests)
 
     private func show<V: View>(_ view: V) -> NSView {
+        window?.contentView = nil
+        window?.close()
         setAssistiveClient(true)
         let host = NSHostingView(rootView: AnyView(view.environmentObject(model).environment(\.colorScheme, .light)))
         let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 720, height: 600),

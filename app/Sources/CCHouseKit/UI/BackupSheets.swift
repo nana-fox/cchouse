@@ -75,7 +75,7 @@ struct ExportBackupSheet: View {
         case form
         case working(AccountBackupCoordinator.ExportProgress, isLink: Bool = false)
         case failed(String)
-        case done(URL)
+        case done(URL, randomPassword: String? = nil)
         case linkCreated(BackupLinkReceipt, randomPassword: String?, revokeNotice: String? = nil, isRevoked: Bool = false)
     }
 
@@ -97,10 +97,12 @@ struct ExportBackupSheet: View {
     @State private var activeTask: Task<Void, Never>?
 
     private let linkClient: BackupLinkClient
+    private let passwordPasteboard: NSPasteboard?
 
     /// `previewPhase` / `previewCleanup`: offscreen snapshots (UXSnapshotTests) start on a later page.
     init(rt: AccountRuntime, previewPhase: Phase? = nil, previewCleanup: BackupLinkRevocation? = nil,
-         linkClient: BackupLinkClient = BackupLinkClient()) {
+         linkClient: BackupLinkClient = BackupLinkClient(), passwordPasteboard: NSPasteboard? = nil) {
+        self.passwordPasteboard = passwordPasteboard
         self.rt = rt
         self._phase = State(initialValue: previewPhase ?? .form)
         self._pendingCleanup = State(initialValue: previewCleanup)
@@ -116,7 +118,8 @@ struct ExportBackupSheet: View {
 
     private var spec: ExportSheetSpec {
         .derive(phase: phase, mode: rt.mode, needsBinding: NodeWizard.needsBinding(rt),
-                lifecycleRefusal: rt.lifecycleRefusal, stopping: rt.vmState == .stopping)
+                lifecycleRefusal: rt.lifecycleRefusal, stopping: rt.vmState == .stopping,
+                externalSessions: rt.externalSessions)
     }
 
     private var normalizedPassphrase: String {
@@ -193,6 +196,9 @@ struct ExportBackupSheet: View {
 
             NoteBox(tone: .neutral, text: spec.nodeNote ?? ExportSheetSpec.standardNote)
 
+            if let warning = spec.sessionWarning {
+                NoteBox(tone: .amber, text: warning)
+            }
             if let refusal {
                 NoteBox(tone: .amber, text: refusal)
             }
@@ -229,7 +235,7 @@ struct ExportBackupSheet: View {
                 if normalizedPassphrase.count >= BackupContainer.minPassphraseLength,
                    normalizedPassphrase == normalizedConfirm {
                     CCCopyLink(title: "复制密码", copiedTitle: "已复制密码") {
-                        BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
+                        BackupPassphraseClipboard.copy(normalizedPassphrase, to: passwordPasteboard ?? .general)
                     }
                     .id(passphraseCopyID)
                 }
@@ -252,7 +258,7 @@ struct ExportBackupSheet: View {
         case .failed(let message):
             ErrorNote(text: message)
 
-        case .done(let url):
+        case .done(let url, let randomPassword):
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
                 VStack(alignment: .leading, spacing: 2) {
@@ -264,6 +270,19 @@ struct ExportBackupSheet: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
+            }
+
+            if let randomPassword, let note = spec.passwordNote, let title = spec.extraTitle {
+                HStack(spacing: 8) {
+                    Text(note)
+                        .font(.cc(.footnote))
+                        .foregroundStyle(Palette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    CCCopyLink(title: title, copiedTitle: "已复制密码") {
+                        BackupPassphraseClipboard.copy(randomPassword, to: passwordPasteboard ?? .general)
+                    }
+                }
             }
 
         case .linkCreated(let receipt, let randomPassword, let revokeNotice, let isRevoked):
@@ -302,10 +321,10 @@ struct ExportBackupSheet: View {
                         nonSelectableValueBox(randomPassword, dimmed: false)
                     } trailing: {
                         CCCopyLink(title: "复制", copiedTitle: "已复制") {
-                            BackupPassphraseClipboard.copy(randomPassword, to: .general)
+                            BackupPassphraseClipboard.copy(randomPassword, to: passwordPasteboard ?? .general)
                         }
                     }
-                    Text("关闭后将无法再查看密码，请先保存。")
+                    Text(ExportSheetSpec.savePasswordNote)
                         .font(.cc(.footnote))
                         .foregroundStyle(Palette.amber)
                         .fixedSize(horizontal: false, vertical: true)
@@ -383,13 +402,14 @@ struct ExportBackupSheet: View {
         let cancel = CCSheetFooter.Action(title: "取消", cancels: true) { model.sheet = nil }
         switch phase {
         case .form:
+            let form = spec
             return CCSheetFooter(
                 secondary: cancel,
-                extra: .init(title: spec.extraTitle ?? "生成备份链接", symbol: "link", disabled: !canStartExport) {
-                    startExportLink()
+                extra: .init(title: form.extraTitle ?? "生成备份链接", symbol: "link", disabled: !canStartExport) {
+                    startExportLink(from: form)
                 },
-                primary: .init(title: spec.primaryTitle ?? "保存到本机…", disabled: !canStartExport) {
-                    chooseDestinationAndExport()
+                primary: .init(title: form.primaryTitle ?? "保存到本机…", disabled: !canStartExport) {
+                    chooseDestinationAndExport(from: form)
                 }
             )
         case .working:
@@ -397,7 +417,7 @@ struct ExportBackupSheet: View {
         case .failed:
             return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "返回") { phase = .form },
                                  secondary: cancel)
-        case .done(let url):
+        case .done(let url, _):
             return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "在访达中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }, primary: .init(title: spec.primaryTitle ?? "完成") { model.sheet = nil })
@@ -417,7 +437,7 @@ struct ExportBackupSheet: View {
         }
     }
 
-    private func chooseDestinationAndExport() {
+    private func chooseDestinationAndExport(from form: ExportSheetSpec) {
         guard canStartExport else { return }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
@@ -428,18 +448,23 @@ struct ExportBackupSheet: View {
         panel.prompt = "导出"
         PanelPresenter.present(panel, over: AppDelegate.shared?.window) { response in
             guard response == .OK, let url = panel.url else { return }
-            startExport(to: url)
+            startExport(to: url, from: form)
         }
     }
 
-    private func startExport(to url: URL) {
+    private func startExport(to url: URL, from form: ExportSheetSpec) {
         guard activeTask == nil, canStartExport else { return }
         let includeSecret = hasExportableSecret
         let secretPassphrase = normalizedPassphrase
+        let randomPw = isRandomPassword ? secretPassphrase : nil
         let store = model.store
         phase = .working(.init(stage: .preparingVM), isLink: false)
         activeTask = Task { @MainActor in
             defer { activeTask = nil }
+            guard !form.needsSessionWarning(externalSessions: rt.externalSessions) else {
+                phase = .form
+                return
+            }
             do {
                 try await AccountBackupCoordinator.exportAccount(
                     host: rt,
@@ -452,7 +477,7 @@ struct ExportBackupSheet: View {
                         phase = .working(progress, isLink: false)
                     }
                 }
-                phase = .done(url)
+                phase = .done(url, randomPassword: randomPw)
             } catch is CancellationError {
                 phase = .form
                 model.showToast("已取消导出")
@@ -462,7 +487,7 @@ struct ExportBackupSheet: View {
         }
     }
 
-    private func startExportLink() {
+    private func startExportLink(from form: ExportSheetSpec) {
         guard activeTask == nil, canStartExport else { return }
         let includeSecret = hasExportableSecret
         let secretPassphrase = normalizedPassphrase
@@ -479,6 +504,10 @@ struct ExportBackupSheet: View {
             defer {
                 model.endBackupTransfer(transferToken)
                 activeTask = nil
+            }
+            guard !form.needsSessionWarning(externalSessions: rt.externalSessions) else {
+                phase = .form
+                return
             }
             do {
                 let receipt = try await AccountBackupCoordinator.exportAccountToLink(
