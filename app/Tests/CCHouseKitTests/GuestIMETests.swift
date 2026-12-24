@@ -990,29 +990,40 @@ final class GuestDisplayViewIMETests: XCTestCase {
 
         let event = preciseScrollEvent(dy: 40)
         XCTAssertTrue(event.hasPreciseScrollingDeltas)
-        h.view.scrollWheel(with: event)
+        let expectedDY = Int(Double(event.scrollingDeltaY) * ScrollMapper.unitsPerDetent / ScrollMapper.pointsPerDetent)
 
-        XCTAssertTrue(h.guestd.scrollRequests(1, timeout: 0.1).isEmpty)
+        func checkPausedScroll() {
+            h.view.scrollWheel(with: event)
+            // Keep interactions paused until the main queue has run past the
+            // coalescing deadline, even if a busy main thread delays both blocks.
+            let tick = expectation(description: "main queue after scroll coalescing")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { tick.fulfill() }
+            wait(for: [tick], timeout: 2)
+            XCTAssertTrue(h.guestd.scrollRequests(1, timeout: 0.05).isEmpty)
+        }
+
+        checkPausedScroll()
         XCTAssertEqual(h.rt.guestScroll, .unknown, "pause error before first scroll must not degrade to fallback")
 
         // Once the operation completes, trackpad scrolling succeeds over uinput.
         h.rt.guest.setInteractionsAllowed(true)
-        h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
+        h.view.scrollWheel(with: event)
         let scrollReq = try XCTUnwrap(h.guestd.scrollRequests(1, timeout: 1).first)
         XCTAssertEqual(scrollReq["op"] as? String, "scroll")
+        XCTAssertEqual(scrollReq["dy"] as? Int, expectedDY, "paused input must not carry over")
         h.answer(scrollReq)
         XCTAssertEqual(h.rt.guestScroll, .uinput)
 
         // Another pause after uinput is established also preserves .uinput.
         h.rt.guest.setInteractionsAllowed(false)
-        h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
-        XCTAssertTrue(h.guestd.scrollRequests(1, timeout: 0.1).isEmpty)
+        checkPausedScroll()
         XCTAssertEqual(h.rt.guestScroll, .uinput, "pause error must not permanently degrade hi-res scroll to fallback")
         h.rt.guest.setInteractionsAllowed(true)
 
         // A real guestd rejection still falls back to wheel-line emulation.
-        h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
+        h.view.scrollWheel(with: event)
         let unsupported = try XCTUnwrap(h.guestd.scrollRequests(1, timeout: 1).first)
+        XCTAssertEqual(unsupported["dy"] as? Int, expectedDY, "paused input must not carry over")
         h.answer(unsupported, error: "unknown op")
         XCTAssertEqual(h.rt.guestScroll, .fallback)
     }
