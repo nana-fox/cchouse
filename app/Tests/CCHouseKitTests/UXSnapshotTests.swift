@@ -134,7 +134,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private let freshDownloading = BaseSetupView.Facts(
-        state: .working(title: "正在下载…", detail: "211 / 718 MB · 12.4 MB/s", fraction: 0.294))
+        state: .working(title: "正在下载…", detail: "已准备 211 / 1031 MB（实际下载通常更少） · 下载速度 12.4 MB/s", fraction: 0.205))
     private let freshInstalling = BaseSetupView.Facts(
         state: .working(title: "正在安装…", detail: nil, fraction: 0.6))
     private let freshPaused = BaseSetupView.Facts(downloadPaused: true, hasPartial: true)
@@ -728,6 +728,21 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertGreaterThan(size.height, 160, "\(name): icon, title and progress / form")
             XCTAssertLessThanOrEqual(size.height, Self.pageCanvas.height, "\(name): \(size.height)pt")
             XCTAssertLessThanOrEqual(size.width, Self.pageCanvas.width, "\(name): \(size.width)pt")
+        }
+        // Progress text keeps one line while downloading. A source switch beside another fast download, or during
+        // install, may wrap to a second line: it is never truncated and still fits the 940×600 minimum window.
+        func progress(_ rate: String) -> String { "已准备 1031 / 1031 MB（实际下载通常更少） · 下载速度 \(rate) MB/s" }
+        for inSheet in [false, true] {
+            func height(_ title: String, _ detail: String) -> CGFloat {
+                fitting(setupView(model, .init(state: .working(title: title, detail: detail, fraction: 0.5)), inSheet: inSheet),
+                        model: model).height
+            }
+            let short = height("正在下载…", "0 MB")
+            XCTAssertEqual(height("正在下载…", progress("123.4")), short, accuracy: 0.5, "inSheet: \(inSheet)")
+            XCTAssertEqual(height("正在切换下载源…", progress("0.0")), short, accuracy: 0.5, "inSheet: \(inSheet)")
+            let wrapped = height("正在安装…", "正在切换下载源… · \(progress("123.4"))")
+            XCTAssertGreaterThan(wrapped, short, "wraps instead of truncating")
+            XCTAssertLessThanOrEqual(wrapped, 548, "940×600 minus the 52pt toolbar")
         }
         let sheet = fitting(setupView(model, freshInstalling, inSheet: true), model: model)
         XCTAssertEqual(sheet.width, SheetLayout.standardWidth, accuracy: 0.5)
@@ -1729,8 +1744,11 @@ final class UXSnapshotTests: XCTestCase {
 
         try withRepoAppIcon {
             try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
+            try shot("setup-page-fresh-dark", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas, dark: true)
             try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
         }
+        try shot("setup-sheet-fresh", setupView(model, freshDownloading, inSheet: true), model: model)
+        try shot("setup-sheet-fresh-dark", setupView(model, freshDownloading, inSheet: true), model: model, dark: true)
         try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
         try withRepoAppIcon {
             try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)

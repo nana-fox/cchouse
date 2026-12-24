@@ -848,7 +848,7 @@ final class BaseSetup: ObservableObject {
         let bytes = samples.reduce(UInt64(0)) { $0 + $1.completedBytes }
         let rate = samples.reduce(0.0) { $0 + $1.bytesPerSecond }
         let switching = samples.contains(where: \.isSwitchingSource)
-        let detail = DownloadProgress.detail(received: Int64(clamping: bytes), total: Int64(clamping: total), bytesPerSecond: rate)
+        let detail = DownloadProgress.preparationDetail(prepared: bytes, total: total, bytesPerSecond: rate)
         if let installFraction {
             state = .working(title: "正在安装…", detail: claudeDownloading
                              ? (switching ? "正在切换下载源… · \(detail)" : detail) : nil, fraction: installFraction)
