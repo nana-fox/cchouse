@@ -431,7 +431,7 @@ else
     ps -o nice= -p $$ | tr -d ' ' >.swift-nice
     case "$CASE" in
       light-shell-test-fails|tests-term)
-        sleep 30 &
+        sleep 60 &
         echo "$!" >>"$TESTS_PID_FILE"
         wait
         ;;
@@ -511,11 +511,12 @@ fi
     shell_tests = [str(p.relative_to(source)) for folder in ("guest-image/tests", "scripts/tests")
                    for p in (source / folder).glob("test-*.sh")]
     for test in shell_tests:
-        script(test, '[ "$(umask)" = 0077 ]\n[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
+        # Any first script marks the start; waiting for one late in the queue would depend on the CPU load.
+        script(test, 'touch .shell-started\n[ "$(umask)" = 0077 ]\n[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
     with (root / "scripts/tests/test-run-shell-tests.sh").open("a") as stub:
         stub.write("python3 -I -c 'import sys; assert sys.dont_write_bytecode'\n")
-        stub.write("ps -o nice= -p $$ | tr -d ' ' >.shell-nice\ntouch .shell-started\n")
-        stub.write('case "${CASE:-}" in swift-test-fails|tests-term) sleep 30 & echo "$!" >>"$TESTS_PID_FILE"; wait ;; '
+        stub.write("ps -o nice= -p $$ | tr -d ' ' >.shell-nice\n")
+        stub.write('case "${CASE:-}" in swift-test-fails|tests-term) sleep 60 & echo "$!" >>"$TESTS_PID_FILE"; wait ;; '
                    'light-shell-test-fails) until [ -s "$TESTS_PID_FILE" ]; do sleep 0.05; done ;; esac\n')
         stub.write('if [ "${CASE:-}" = light-shell-test-fails ]; then echo "shell test failed" >&2; exit 7; fi\n')
     script("scripts/privacy-audit.sh", '''
@@ -820,8 +821,9 @@ STUB_PY
         if publish and report is not None and auto_writer:
             writer = threading.Thread(target=write_evidence, daemon=True)
             writer.start()
+        # Only a hang guard: a whole dry run took 24s under full CPU load, and the limits below must fire first.
         result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env,
-                                text=True, capture_output=True, timeout=30)
+                                text=True, capture_output=True, timeout=70)
         stop.set()
         if writer:
             writer.join()
@@ -1064,13 +1066,13 @@ STUB_PY
                 return False
         return True
 
-    # Either side failing stops the other at once; the other side here would sleep for 30 seconds.
+    # Either side failing stops the other at once; the other side here would sleep for 60 seconds.
     for case, message in (("light-shell-test-fails", "FAILED: scripts/tests/test-run-shell-tests.sh (exit 7,"),
                           ("swift-test-fails", "app test failed")):
         pid_file = root / f"{case}.pids"
         t0 = time.monotonic()
         failed_side, _, events, state = run(case, publish=True, TESTS_PID_FILE=str(pid_file))
-        assert failed_side.returncode != 0 and time.monotonic() - t0 < 15, (case, failed_side)
+        assert failed_side.returncode != 0 and time.monotonic() - t0 < 45, (case, failed_side)
         assert message in failed_side.stdout + failed_side.stderr, (case, failed_side)
         if case == "light-shell-test-fails":
             assert "shell test failed" in failed_side.stdout, failed_side
@@ -1477,8 +1479,8 @@ STUB_PY
         evidence_timeout=60,
         CCH_GATE_NODES=str(gate_nodes),
     )
-    ff_elapsed = time.monotonic() - t_ff
-    assert l2_ff.returncode != 0 and ff_elapsed < 15.0, (l2_ff, ff_elapsed)
+    ff_elapsed = time.monotonic() - t_ff  # Waiting out --evidence-timeout would take over 60s.
+    assert l2_ff.returncode != 0 and ff_elapsed < 45.0, (l2_ff, ff_elapsed)
     assert "m1-gate-l2.log" in l2_ff.stderr and "stub-l2: diagnostic failure tail" in l2_ff.stderr, l2_ff.stderr
     assert not git_mutations(l2_ff_events) and not any(l2_ff_state[k] for k in ("local", "remote", "draft", "public")), (l2_ff_events, l2_ff_state)
     assert "START l2" in (l2_ff_out / "release.log").read_text()
@@ -1579,7 +1581,7 @@ STUB_PY
     )
     to_elapsed = time.monotonic() - t_to
     assert to_res.returncode != 0 and "auto-l2 timed out" in to_res.stderr, (to_res, to_elapsed)
-    assert to_elapsed < 18.0, to_elapsed
+    assert to_elapsed < 45.0, to_elapsed  # Needing SIGKILL after the 60s grace would take over 63s.
     assert "m1-gate-l2.log" in to_res.stderr and "stub-l2: hanging intentionally" in to_res.stderr, to_res.stderr
     assert "END l2 rc=timeout" in (to_out / "release.log").read_text()
     assert not git_mutations(to_events) and not any(to_state[k] for k in ("local", "remote", "draft", "public"))
