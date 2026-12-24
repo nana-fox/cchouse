@@ -150,7 +150,7 @@ final class V014UITests: XCTestCase {
         XCTAssertTrue(sidebar.contains("if extensions.hasRows"), "No empty extension header, divider or settings button")
         XCTAssertTrue(sidebar.contains(".accessibilityAddTraits(selected ? .isSelected : [])"))
         XCTAssertTrue(sidebar.contains(".onKeyPress(keys: [.upArrow, .downArrow])"), "Retain arrow-key navigation")
-        XCTAssertTrue(sidebar.contains("SidebarItemStyle(selected: selected)"))
+        XCTAssertTrue(sidebar.contains("SidebarItemStyle(selected: selected, keyboardFocused:"))
         XCTAssertTrue(sidebar.contains("Button {"), "Native workspace buttons")
         XCTAssertTrue(sidebar.contains("presentGlobalSheet(.extensions)"))
         XCTAssertTrue(sidebar.contains("presentGlobalSheet(.preferences)"))
