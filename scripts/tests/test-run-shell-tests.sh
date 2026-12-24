@@ -316,6 +316,28 @@ until [ -e "{case_dir}/pid" ]; do sleep 0.05; done
             proc.wait()
         assert proc.returncode == {"fail-fast": 1, "TERM": 143, "INT": 130}[trigger], (output, trigger, proc.returncode)
 
+# A signal that lands while the runner is inside threading's own locking must still cancel at once.
+# The wrapper sends it at that exact point, once the long test is running and the runner's main thread wakes up.
+race_dir = work / "signal-in-lock"
+race_dir.mkdir()
+(race_dir / "test-long.sh").write_text(f"#!/usr/bin/env bash\ntouch '{race_dir}/ready'\nexec sleep 25\n")
+(race_dir / "test-short.sh").write_text(f"#!/usr/bin/env bash\nuntil [ -e '{race_dir}/ready' ]; do sleep 0.05; done\n")
+wrapper = f"""
+import os, runpy, signal, sys, threading
+original, sent = threading.Condition._acquire_restore, []
+def acquire_restore(self, state):
+    if not sent and threading.current_thread() is threading.main_thread() and os.path.exists({str(race_dir / "ready")!r}):
+        sent.append(1)
+        os.kill(os.getpid(), signal.SIGINT)
+    original(self, state)
+threading.Condition._acquire_restore = acquire_restore
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+race = subprocess.run(["python3", "-I", "-c", wrapper, str(runner), *map(str, sorted(race_dir.glob("test-*.sh")))],
+                      capture_output=True, text=True, timeout=40, env=dict(os.environ, CCH_SHELL_TEST_JOBS="2"))
+assert race.returncode == 130 and "Interrupted by signal 2" in race.stderr, race
+
 # A script that exits while its own background child still runs takes the same path: the child is stopped,
 # the runner does not wait for the child to close the output, and no output is lost.
 for output in ("closed", "inherited"):

@@ -152,15 +152,21 @@ require_check(macos_verify.dig('concurrency', 'cancel-in-progress') == false,
 macos_jobs = macos_verify.fetch('jobs')
 require_check(macos_jobs.transform_values { |job| job.values_at('name', 'runs-on') } == {
                 'native' => ['Rust, App and CLI', 'macos-15'],
-              }, 'macos-verify.yml must define a single macos-15 native job')
+                'cold-download' => ['Runtime component download', 'macos-15'],
+              }, 'macos-verify.yml must define the macos-15 native and cold-download jobs')
 macos_native = macos_jobs.fetch('native')
-require_check(macos_native['timeout-minutes'] == 60,
-              'macos-verify.yml native job must have a 60-minute timeout')
+require_check(macos_native['timeout-minutes'] == 30,
+              'macos-verify.yml native job must have a 30-minute timeout')
 macos_steps = macos_native.fetch('steps')
-cold = macos_steps.last
+# A failing App test must not keep the download from running, so it has a job of its own.
+cold_job = macos_jobs.fetch('cold-download')
+require_check(cold_job['timeout-minutes'] == 60 && %w[needs if continue-on-error].none? { |key| cold_job.key?(key) },
+              'the cold download must not depend on another job')
+require_check(cold_job.fetch('steps').none? { |step| step['uses'].to_s.include?('cache') }, 'the cold download must not use a cache')
+cold = cold_job.fetch('steps').last
 require_check(cold['timeout-minutes'] == 35 && cold.dig('env', 'CCH_COLD_DOWNLOAD') == '1' &&
               cold['run'].to_s.include?('--filter ColdDownloadTests') && !cold.key?('if') && !cold.key?('continue-on-error'),
-              'macos-verify.yml must end with the uncached download of every pinned runtime component')
+              'the cold-download job must end with the uncached download of every pinned runtime component')
 # Run the step as GitHub does (bash -e, no pipefail): it passes only when the test passes and prints its marker.
 [[0, true, true], [1, true, false], [0, false, false]].each do |status, marker, passes|
   Dir.mktmpdir do |dir|
@@ -171,7 +177,7 @@ require_check(cold['timeout-minutes'] == 35 && cold.dig('env', 'CCH_COLD_DOWNLOA
   end
 end
 macos_commands = macos_steps.map { |step| step['run'] }.compact.join("\n")
-require_check(macos_steps.all? { |step| !step.key?('uses') || step['uses'].to_s.match?(/@[0-9a-f]{40}\z/) },
+require_check((macos_steps + cold_job.fetch('steps')).all? { |step| !step.key?('uses') || step['uses'].to_s.match?(/@[0-9a-f]{40}\z/) },
               'all actions in macos-verify.yml must be pinned to 40-char commit SHAs')
 require_check(macos_steps.any? { |step| step['uses'].to_s.start_with?('Swatinem/rust-cache@') },
               'Rust cache is missing from macos-verify.yml')
