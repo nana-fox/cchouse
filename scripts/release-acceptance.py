@@ -116,11 +116,11 @@ def git(*args):
         raise ValueError(f"git {args[0]} failed") from error
 
 
-def plist_without_version(revision):
-    fields = plistlib.loads(git("show", f"{revision}:{INFO_PLIST}"))
-    for key in ("CFBundleVersion", "CFBundleShortVersionString"):
-        fields.pop(key)
-    return fields
+def info_plist_version_only(base, head):
+    # release-tier.sh owns the strict plist comparison.
+    tier = Path(__file__).resolve().with_name("release-tier.sh")
+    return subprocess.run(("bash", tier, "--info-plist-version-only", base, head),
+                          capture_output=True, timeout=60).returncode == 0
 
 
 def skipped_tests(head, tag, base):
@@ -135,9 +135,10 @@ def skipped_tests(head, tag, base):
     fields = git("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", base, head, "--")
     fields = fields.split(b"\0")[:-1]
     for metadata, path in zip(fields[::2], (path.decode() for path in fields[1::2])):
-        added_or_removed = metadata.split()[-1] in (b"A", b"D")
+        old_mode, new_mode, *_, status = metadata[1:].split()
+        added_or_removed = status in (b"A", b"D")
         if (path in SCRIPT_TEST_INPUTS or (added_or_removed and path.startswith(SCRIPT_TEST_TREES))
-                or (path == INFO_PLIST and plist_without_version(base) != plist_without_version(head))):
+                or (path == INFO_PLIST and not (old_mode == new_mode == b"100644" and info_plist_version_only(base, head)))):
             raise ValueError(f"release script test input changed: {path}")
     return {"tests": list(SCRIPT_TESTS), "baseline_tag": tag, "baseline_commit": base,
             "reason": "release script test inputs unchanged since baseline"}

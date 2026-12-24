@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as temp:
 
     def info(version="0.1.0", build="1", **extra):
         return plistlib.dumps(dict(CFBundleIdentifier="com.cchouse.app", CFBundleShortVersionString=version,
-                                   CFBundleVersion=build, **extra)).decode()
+                                   CFBundleVersion=build, LSUIElement=True, **extra)).decode()
 
     git("init", "-q", "-b", "main")
     git("config", "user.email", "fixture@example.invalid")
@@ -105,6 +105,11 @@ with tempfile.TemporaryDirectory() as temp:
         must_run(f"modified {path}", lambda path=path: write(path, "changed\n"))
     must_run("executable bit on an input", lambda: (repo / "install.sh").chmod(0o755))
     must_run("Info.plist non-version change", lambda: write(module.INFO_PLIST, info("0.1.1", "2", LSMinimumSystemVersion="15.0")))
+    plist = info("0.1.1", "2")
+    must_run("Info.plist true became 1", lambda: write(module.INFO_PLIST, plist.replace("<true/>", "<integer>1</integer>")))
+    must_run("Info.plist duplicate key", lambda: write(module.INFO_PLIST, plist.replace(
+        "<key>LSUIElement</key>", "<key>LSUIElement</key><true/><key>LSUIElement</key>")))
+    must_run("Info.plist executable bit", lambda: (repo / module.INFO_PLIST).chmod(0o755))
     must_run("unreadable Info.plist", lambda: write(module.INFO_PLIST, "not a plist\n"))
     for path in ("scripts/new-helper.sh", "app/scripts/new.sh", "app/Resources/new.json", "guest-image/tests/test-b.sh"):
         must_run(f"new {path}", lambda path=path: write(path))

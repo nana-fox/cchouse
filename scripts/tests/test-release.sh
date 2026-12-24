@@ -1133,6 +1133,33 @@ STUB_PY
         assert stage_res.returncode != 0 and f"no shell tests found in {missing_dir}" in stage_res.stderr, (missing_dir, stage_res)
         assert "ran-privacy-audit" not in stage_res.stdout, stage_res
 
+    # The script tests' temporary files live under the stage's own short directory. It is removed and the
+    # exit status kept even when nobody reads the replayed log any more.
+    (stage_root / "scripts/tests/test-fails.sh").write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$TMPDIR" >tmpdir.tmp\ntouch "$TMPDIR/left-behind"\nmv tmpdir.tmp shell-tmpdir\n'
+        'until [ -e reader-closed ]; do sleep 0.05; done\nhead -c 200000 /dev/zero | tr "\\0" x\nexit 5\n')
+    stage_home.mkdir(mode=0o700, parents=True)
+    stage_proc = subprocess.Popen(["bash", stage_root / "scripts/release-test-stage.sh", "--incremental"], stdin=subprocess.DEVNULL,
+                                  env=dict(stage_env, CASE="closed-stdout"), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for line in stage_proc.stdout:
+            if line == "built-tests cli\n":
+                break
+        stage_proc.stdout.close()
+        (stage_root / "reader-closed").touch()
+        stage_proc.stderr.read()
+        assert stage_proc.wait(timeout=60) == 1, stage_proc.returncode
+    finally:
+        if stage_proc.poll() is None:
+            stage_proc.terminate()
+            stage_proc.wait(timeout=60)
+        shutil.rmtree(stage_home.parent, ignore_errors=True)
+    shell_tmp = Path((stage_root / "shell-tmpdir").read_text().strip())
+    assert shell_tmp.parent.name.startswith("cch-release-tests.") and shell_tmp.parent.parent == Path("/tmp"), shell_tmp
+    # Unix socket paths allow 103 bytes; stay below the default macOS per-user TMPDIR.
+    assert len(str(shell_tmp)) <= 40 and not shell_tmp.parent.exists(), shell_tmp
+    print("PASS the stage keeps script-test temporary files short and removes them when its output is closed")
+
     evidence_refusals = {
         "blocked-result": "M1 L2 must be PASS",
         "failed-result": "M1 L2 must be PASS",

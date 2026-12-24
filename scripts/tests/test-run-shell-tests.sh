@@ -268,6 +268,53 @@ for _ in range(40):
     time.sleep(0.05)
 else:
     raise AssertionError(f"--fail-fast left sleep {sleep_pid} running")
+
+# A child that ignores TERM outlives its test shell. Cancelling must still kill the whole group,
+# whether the child closed the output pipe or keeps it open and would block the reader.
+for output in ("closed", "inherited"):
+    for trigger in ("fail-fast", "TERM", "INT"):
+        case_dir = work / f"stubborn-{output}-{trigger}"
+        case_dir.mkdir()
+        redirect = ">/dev/null 2>&1" if output == "closed" else ""
+        (case_dir / "test-stubborn.sh").write_text(f"""#!/usr/bin/env bash
+(trap '' TERM; exec sleep 25) {redirect} &
+printf '%s\\n' "$!" >"{case_dir}/pid.tmp"
+sleep 0.2
+mv "{case_dir}/pid.tmp" "{case_dir}/pid"
+wait
+""")
+        (case_dir / "test-trigger.sh").write_text(f"""#!/usr/bin/env bash
+until [ -e "{case_dir}/pid" ]; do sleep 0.05; done
+{'exit 7' if trigger == 'fail-fast' else 'exit 0'}
+""")
+        proc = subprocess.Popen(["python3", "-I", str(runner), "--fail-fast", *map(str, sorted(case_dir.glob("test-*.sh")))],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env=dict(os.environ, CCH_SHELL_TEST_JOBS="2"))
+        while not (case_dir / "pid").exists():
+            assert proc.poll() is None, proc.communicate()
+            time.sleep(0.05)
+        started = time.monotonic()
+        if trigger != "fail-fast":
+            proc.send_signal(getattr(signal, f"SIG{trigger}"))
+        stubborn = int((case_dir / "pid").read_text())
+        try:
+            proc.communicate(timeout=15)
+            for _ in range(40):
+                try:
+                    os.kill(stubborn, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError(f"{trigger} left a TERM-ignoring child running (output {output})")
+        finally:
+            for pid, stop in ((stubborn, os.kill), (proc.pid, os.kill)):
+                try:
+                    stop(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            proc.wait()
+        assert proc.returncode == {"fail-fast": 1, "TERM": 143, "INT": 130}[trigger], (output, trigger, proc.returncode)
 PY
 
 echo "PASS: run-shell-tests parallel execution, M1 serialization, lane partition, and exit propagation"

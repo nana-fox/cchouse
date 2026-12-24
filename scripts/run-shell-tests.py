@@ -144,23 +144,38 @@ def _signal_proc_group(proc: subprocess.Popen[str], signum: int) -> None:
         pass
 
 
-def terminate_active_procs(
-    active_procs: set[subprocess.Popen[str]],
-    proc_lock: threading.Lock,
-    grace_seconds: float = 2.0,
-) -> None:
-    with proc_lock:
-        procs = list(active_procs)
+def _group_alive(proc: subprocess.Popen[str]) -> bool:
+    # The leader can exit on SIGTERM while a child that ignores it lives on. Reap the leader, then ask the group.
+    proc.poll()
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # macOS reports EPERM while the last member is mid-exit.
+    return True
+
+
+def terminate_groups(procs: list[subprocess.Popen[str]], grace_seconds: float = 2.0) -> None:
     for proc in procs:
         _signal_proc_group(proc, signal.SIGTERM)
     deadline = time.monotonic() + grace_seconds
-    while time.monotonic() < deadline:
-        if all(proc.poll() is not None for proc in procs):
-            return
+    while True:
+        procs = [proc for proc in procs if _group_alive(proc)]
+        if not procs or time.monotonic() >= deadline:
+            break
         time.sleep(0.05)
     for proc in procs:
-        if proc.poll() is None:
-            _signal_proc_group(proc, signal.SIGKILL)
+        _signal_proc_group(proc, signal.SIGKILL)
+
+
+def terminate_active_procs(
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+) -> None:
+    with proc_lock:
+        procs = list(active_procs)
+    terminate_groups(procs)
 
 
 def run_script(
@@ -184,9 +199,13 @@ def run_script(
         active_procs.add(proc)
         should_abort = cancel_event.is_set()
     if should_abort:
-        _signal_proc_group(proc, signal.SIGTERM)
+        # Registered too late for the canceller's snapshot.
+        terminate_groups([proc])
     try:
         output, _ = proc.communicate()
+        if cancel_event.is_set() and _group_alive(proc):
+            # The leader may have finished just before the canceller looked.
+            terminate_groups([proc])
     finally:
         with proc_lock:
             active_procs.discard(proc)

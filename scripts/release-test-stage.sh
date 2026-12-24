@@ -17,7 +17,8 @@ export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
 
 cd "$ROOT"
 unset CCH_GATE_NODES CCH_GATE_DMG CCH_GATE_BASE CCH_GATE_DL_CACHE
-test_work="$(mktemp -d "${TMPDIR:-/tmp}/cch-release-tests.XXXXXX")"
+# Under /tmp, so the script tests' TMPDIR inside it keeps Unix socket paths within sockaddr_un's limit.
+test_work="$(mktemp -d /tmp/cch-release-tests.XXXXXX)"
 swift_pid="" shell_pid="" shell_log="$test_work/shell-tests.log"
 # Each side owns a process group. The shell runner reaps its per-test sessions on SIGTERM,
 # and the APFS wrapper detaches its volume, so give both time before SIGKILL.
@@ -33,10 +34,11 @@ stop_sides() {
 }
 finish() {
   local status=$?
-  trap '' INT TERM HUP
+  # Nobody may be reading the log any more; the removal and the original status must survive that.
+  trap '' INT TERM HUP PIPE
   stop_sides
-  if [ -s "$shell_log" ]; then cat "$shell_log"; fi
-  rm -rf -- "$test_work"
+  if [ -s "$shell_log" ]; then cat "$shell_log" || true; fi
+  rm -rf -- "$test_work" || true
   exit "$status"
 }
 trap finish EXIT
@@ -82,9 +84,10 @@ mkdir -p app/.build
 # Compile first, like ci-native.sh: the compiler would starve script tests that have time limits.
 (umask 022; swift build --build-tests --package-path app "${swift_options[@]}")
 swift build --build-tests --package-path cli "${swift_options[@]}"
+mkdir "$test_work/t"
 set -m
 # Script tests yield the CPU so the time-limited App and CLI tests keep their pace.
-PATH="$test_work:$PATH" CCH_HOSTILE=1 nice -n 10 python3 -I scripts/run-shell-tests.py "${shell_args[@]}" \
+TMPDIR="$test_work/t" PATH="$test_work:$PATH" CCH_HOSTILE=1 nice -n 10 python3 -I scripts/run-shell-tests.py "${shell_args[@]}" \
   </dev/null >"$shell_log" 2>&1 &
 shell_pid=$!
 (
