@@ -7,7 +7,7 @@
 ```text
 <CCHOUSE_HOME>/
 ├── layout-version               # 当前为 3。布局 1、2 及其他未知版本保持原件并拒启
-├── state.json                   # 选中账号、默认账号、窗口和全局偏好
+├── state.json                   # 选中账号、默认账号、窗口、全局偏好和侧栏隐藏项
 ├── base/
 │   ├── debian13-arm64.raw        # 黄金盘，APFS clonefile 源
 │   ├── debian13-arm64.efi        # 黄金 EFI 模板
@@ -179,6 +179,7 @@ macOS 在挂载时分配设备号，重启或重新挂载后同一卷的设备�
 ```
 - **出口时区字段兼容**：`last_probe.timezone` 为可选的 IANA 时区标识（经白名单校验，如 `"America/Los_Angeles"`、`"Asia/Tokyo"`）；旧版配置不含该字段或含非法值时均正常解码为缺省，旧版 App 亦忽略该新增字段，不升级 `layout-version`。
 - **资源基线与兼容**：`cpus` 与 `memory_mib` 保留为兼容字段（新账号默认写入 `2` / `3072`）。实际开机资源在每次启动前按用途计算（普通用途 2 核 / 3072 MiB，桌面应用用途 4 核 / 6144 MiB，不回写 `config.json`），若旧账号配置高于目标值则按 `max` 保留不降配。`state.json` 不再读写旧 `default_tier` 字段，读取旧文件时自动忽略。
+- **侧栏隐藏项**：`state.json` 的可选字段 `hidden_sidebar_items` 为字符串数组，每项为 `<账号 ID>.tab.application` 或 `<账号 ID>.service.<扩展 ID>`，只作用于当前数据目录。缺失或无法解析时全部显示，写入失败时新隐藏的项保持显示，不升级 `layout-version`。v0.1.45 和 v0.1.46 存在应用偏好域的 `sidebar.hidden.*` 只由当前构建的默认数据目录导入一次，写入 `state.json` 成功后删除旧记录；其他数据目录不读取、不改写。
 - **目录身份防替换（TOCTOU）**：每个共享目录在授权与保存时必须记录规范化后的 `host_dev` 与 `host_ino`，并在卷可提供时记录 `host_volume_uuid`（选敏感目录且用户显式确认时写入 `sensitive_ack: true`），比对规则见[跨重启的卷身份](#跨重启的卷身份)；开机与热挂载前必须重新校验目录身份与敏感路径，不匹配即拒绝挂载并要求重新授权。
 - **Mac 同路径**：`same_path` 缺省为 `false`。启用时只接受互不重叠的个人目录子文件夹及外置卷路径。宿主每次提交共享代次后重新确认同路径绑定，严格工作目录只使用已确认的绑定。见 [guest-vsock §2.3](guest-vsock.md#23-同路径挂载与图片剪贴板)。
 - **凭据底线（M1b 最佳实践定案）**：

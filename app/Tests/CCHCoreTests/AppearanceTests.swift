@@ -14,16 +14,18 @@ final class AppearanceTests: XCTestCase {
             XCTAssertEqual(s.appearance, .system)
             XCTAssertEqual(s.terminalTheme, .followAppearance)
             XCTAssertNil(s.terminalCustomColors)
+            XCTAssertNil(s.hiddenSidebarItems)
             XCTAssertTrue(s.clipboardSync)
         }
         XCTAssertEqual(try decodeState(#"{"selected_account":"work","clipboard_sync":false}"#).selectedAccount?.rawValue, "work")
     }
 
     func testUnknownOrBrokenValuesFallBackInsteadOfFailing() throws {
-        let s = try decodeState(##"{"appearance":"sepia","terminal_theme":"neon","terminal_custom_colors":{"background":"#12","foreground":7},"selected_account":"work","clipboard_sync":false}"##)
+        let s = try decodeState(##"{"appearance":"sepia","terminal_theme":"neon","terminal_custom_colors":{"background":"#12","foreground":7},"hidden_sidebar_items":[1],"selected_account":"work","clipboard_sync":false}"##)
         XCTAssertEqual(s.appearance, .system)
         XCTAssertEqual(s.terminalTheme, .followAppearance)
         XCTAssertNil(s.terminalCustomColors)
+        XCTAssertNil(s.hiddenSidebarItems)
         XCTAssertEqual(s.selectedAccount?.rawValue, "work")
         XCTAssertTrue(s.clipboardSync)
     }

@@ -310,6 +310,8 @@ public struct GlobalState: Codable, Equatable, Sendable {
     /// 偏好设置「终端配色」, and the colors 自定义 last used (kept when another theme is picked).
     public var terminalTheme: TerminalThemeID
     public var terminalCustomColors: TerminalCustomColors?
+    /// Sidebar items hidden in this data root, as `<account>.<item>`. nil until the first choice or import (#594).
+    public var hiddenSidebarItems: [String]?
 
     public init(selectedAccount: AccountID? = nil, clipboardSync: Bool = true,
                 windowFrame: String? = nil, defaultAccount: AccountID? = nil, appearance: AppearanceMode = .system,
@@ -323,6 +325,7 @@ public struct GlobalState: Codable, Equatable, Sendable {
         case selectedAccount = "selected_account"
         case clipboardSync = "clipboard_sync", windowFrame = "window_frame", defaultAccount = "default_account"
         case appearance, terminalTheme = "terminal_theme", terminalCustomColors = "terminal_custom_colors"
+        case hiddenSidebarItems = "hidden_sidebar_items"
     }
 
     public init(from decoder: Decoder) throws {
@@ -337,5 +340,6 @@ public struct GlobalState: Codable, Equatable, Sendable {
         appearance = (try? c.decodeIfPresent(AppearanceMode.self, forKey: .appearance)) ?? .system
         terminalTheme = (try? c.decodeIfPresent(TerminalThemeID.self, forKey: .terminalTheme)) ?? .followAppearance
         terminalCustomColors = try? c.decodeIfPresent(TerminalCustomColors.self, forKey: .terminalCustomColors)
+        hiddenSidebarItems = try? c.decodeIfPresent([String].self, forKey: .hiddenSidebarItems)
     }
 }
