@@ -23,9 +23,11 @@ LINKS = {Path("/usr/local/bin/cch-desktop-browser"): "cch-desktop-client",
 # as other services share the same basename.
 OPTIONAL_WHEN_MISSING = {
     ("bin", "cch-desktop-session-probe"),
+    ("bin", "cch-desktop-package"),
     ("xdg-desktop-portal-gtk.service.d", "90-cch-desktop.conf"),
 }
 LEGACY = {
+    "cch-desktop-package": ("441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",),
     "cch-portal-gtk.conf": ("21550109710f30b5042fd4d01bf79046594ae258891c564fb64b4f8612c0aabf",),
     "cch-chromium": (
         "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
@@ -74,6 +76,30 @@ SystemCallFilter=~statx:ENOSYS
 """
 
 
+# Keep the base recipe pinned. Apply the same precheck as guestd to the
+# bundled seed only, never to bytes read from an account.
+DESKTOP_PACKAGE_SHA256 = "bcb44a2c62a3ebac97b07d2f1b44e7a8501a6d261cbe722b28414b344dd63738"
+
+
+def desktop_package(seed):
+    require(hashlib.sha256(seed).hexdigest() in LEGACY["cch-desktop-package"])
+    data = seed.replace(
+        b"        if not all(exact(before, item) for item in base):",
+        b"""        if recovering and manifest:
+            verify_recovery(plan)
+
+        def base_ready(item):
+            name, version, arch = item
+            return exact(before, item) or (
+                recovering and manifest and before.get((name, arch)) == (version, "install ok triggers-pending")
+            )
+
+        if not all(base_ready(item) for item in base):""",
+    )
+    require(hashlib.sha256(data).hexdigest() == DESKTOP_PACKAGE_SHA256)
+    return data
+
+
 def managed_files(user):
     files = {}
 
@@ -86,6 +112,8 @@ def managed_files(user):
             data = GTK_PORTAL_CONF
         else:
             data = (ROOT / "files" / source).read_bytes()
+            if source == "cch-desktop-package":
+                data = desktop_package(data)
         files[path] = data, mode, uid, gid, LEGACY.get(source)
 
     for name in ("cch-chromium", "cch-x-session", "cch-ime-bridge", "cch-desktop-session-probe",
