@@ -87,6 +87,8 @@ final class RuntimeSetupTests: XCTestCase {
 
             let total = try inputs.total(system: scenario.system, claude: scenario.claude)
             let totalMB = Int((Double(total) / 1_000_000).rounded())
+            XCTAssertEqual(states.first { $0 != .idle }, .working(title: "正在下载…", detail: nil, fraction: nil),
+                           "\(scenario.name): no numbers before the existing files are checked")
             var last = (prepared: -1, fraction: -1.0)
             var details = 0
             for case .working(let title, let detail?, let fraction?) in states where title != "正在安装…" {
@@ -94,6 +96,7 @@ final class RuntimeSetupTests: XCTestCase {
                                           "\(scenario.name): \(detail)")
                 let prepared = Int(match.1) ?? 0
                 XCTAssertEqual(Int(match.2), totalMB, scenario.name)
+                XCTAssertGreaterThanOrEqual(fraction, scenario.steps[0].done - 0.001, "\(scenario.name): \(detail)")
                 XCTAssertGreaterThanOrEqual(prepared, last.prepared, scenario.name)
                 XCTAssertGreaterThanOrEqual(fraction, last.fraction, scenario.name)
                 XCTAssertLessThanOrEqual(fraction, 1, scenario.name)
@@ -101,7 +104,7 @@ final class RuntimeSetupTests: XCTestCase {
                 last = (prepared, fraction)
                 details += 1
             }
-            XCTAssertGreaterThan(details, 1, scenario.name)
+            XCTAssertGreaterThan(details, 0, scenario.name)
             XCTAssertEqual(last.fraction, 1, scenario.name)
             XCTAssertEqual(states.contains { if case .working("正在切换下载源…", _, _) = $0 { return true }; return false },
                            scenario.steps.contains(where: \.switching), scenario.name)

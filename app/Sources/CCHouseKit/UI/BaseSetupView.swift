@@ -109,7 +109,7 @@ struct BaseSetupView: View {
             switch facts.state {
             case .working(let stepTitle, let detail, let fraction):
                 if let fraction { WizardProgressBar(value: fraction) }
-                else { ProgressView().progressViewStyle(.linear) }
+                else { ProgressView().progressViewStyle(.linear).frame(height: 5) }
                 HStack(spacing: 0) {
                     Text(stepTitle)
                         .font(.cc(.body, weight: .medium))
@@ -137,7 +137,7 @@ struct BaseSetupView: View {
             case .working(let stepTitle, let detail, let fraction):
                 Text(stepTitle).font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
                 if let fraction { WizardProgressBar(value: fraction) }
-                else { ProgressView().progressViewStyle(.linear) }
+                else { ProgressView().progressViewStyle(.linear).frame(height: 5) }
                 if let detail { Text(detail).font(.cc(.footnote)).foregroundStyle(Palette.ink2).monospacedDigit() }
             case .failed(let message, let detail):
                 FailureNote(message: message, detail: detail)

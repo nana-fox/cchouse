@@ -68,6 +68,7 @@ final class BaseSetup: ObservableObject {
     private var generation = UUID()
     private var systemProgress: ComponentDownloadProgress?
     private var claudeProgress: ComponentDownloadProgress?
+    private var expectedProgressCount = 0
 
     struct Inputs: Sendable {
         let manifest: RuntimeManifest
@@ -259,6 +260,7 @@ final class BaseSetup: ObservableObject {
         generation = id
         systemProgress = nil
         claudeProgress = nil
+        expectedProgressCount = (systemNeeded ? 1 : 0) + (claudeNeeded ? 1 : 0)
         installFraction = nil
         claudeDownloading = claudeNeeded
         foregroundStage = drainingBackgroundVM ? .drainingBackground : .downloading
@@ -845,6 +847,11 @@ final class BaseSetup: ObservableObject {
 
     private func showProgress(total: UInt64) {
         let samples = [systemProgress, claudeProgress].compactMap { $0 }
+        // Each downloader first reports once its existing files are checked. Until then the sum is not real progress.
+        guard samples.count == expectedProgressCount else {
+            state = .working(title: installFraction == nil ? "正在下载…" : "正在安装…", detail: nil, fraction: installFraction)
+            return
+        }
         let bytes = samples.reduce(UInt64(0)) { $0 + $1.completedBytes }
         let rate = samples.reduce(0.0) { $0 + $1.bytesPerSecond }
         let switching = samples.contains(where: \.isSwitchingSource)

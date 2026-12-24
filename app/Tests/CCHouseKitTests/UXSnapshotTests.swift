@@ -135,6 +135,7 @@ final class UXSnapshotTests: XCTestCase {
 
     private let freshDownloading = BaseSetupView.Facts(
         state: .working(title: "正在下载…", detail: "已准备 211 / 1031 MB（实际下载通常更少） · 下载速度 12.4 MB/s", fraction: 0.205))
+    private let freshChecking = BaseSetupView.Facts(state: .working(title: "正在下载…", detail: nil, fraction: nil))
     private let freshInstalling = BaseSetupView.Facts(
         state: .working(title: "正在安装…", detail: nil, fraction: 0.6))
     private let freshPaused = BaseSetupView.Facts(downloadPaused: true, hasPartial: true)
@@ -725,12 +726,15 @@ final class UXSnapshotTests: XCTestCase {
     func testSetupPageFitsTheMainArea() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
-        for (name, facts) in [("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
+        for (name, facts) in [("checking", freshChecking), ("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
             let size = fitting(setupView(model, facts), model: model)
             XCTAssertGreaterThan(size.height, 160, "\(name): icon, title and progress / form")
             XCTAssertLessThanOrEqual(size.height, Self.pageCanvas.height, "\(name): \(size.height)pt")
             XCTAssertLessThanOrEqual(size.width, Self.pageCanvas.width, "\(name): \(size.width)pt")
         }
+        XCTAssertEqual(fitting(setupView(model, freshChecking), model: model).height,
+                       fitting(setupView(model, freshDownloading), model: model).height, accuracy: 0.5,
+                       "the card must not jump when the numbers appear")
         // Progress text keeps one line while downloading. A source switch beside another fast download, or during
         // install, may wrap to a second line: it is never truncated and still fits the 940×600 minimum window.
         func progress(_ rate: String) -> String { "已准备 1031 / 1031 MB（实际下载通常更少） · 下载速度 \(rate) MB/s" }
@@ -773,7 +777,7 @@ final class UXSnapshotTests: XCTestCase {
         let (freshModel, freshRoot) = try makeModel()
         defer { dispose(freshModel, freshRoot) }
         freshModel.onboardingSlide = .network
-        for (name, facts) in [("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
+        for (name, facts) in [("checking", freshChecking), ("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
             let size = fitting(setupView(freshModel, facts), model: freshModel)
             XCTAssertLessThanOrEqual(size.height, minDetailHeight, "\(name): \(size.height)pt exceeds 940×600 detail height")
         }
@@ -1938,10 +1942,14 @@ final class UXSnapshotTests: XCTestCase {
         try withRepoAppIcon {
             try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
             try shot("setup-page-fresh-dark", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas, dark: true)
+            try shot("setup-page-checking", setupView(model, freshChecking), model: model, canvas: Self.pageCanvas)
+            try shot("setup-page-checking-dark", setupView(model, freshChecking), model: model, canvas: Self.pageCanvas, dark: true)
             try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
         }
         try shot("setup-sheet-fresh", setupView(model, freshDownloading, inSheet: true), model: model)
         try shot("setup-sheet-fresh-dark", setupView(model, freshDownloading, inSheet: true), model: model, dark: true)
+        try shot("setup-sheet-checking", setupView(model, freshChecking, inSheet: true), model: model)
+        try shot("setup-sheet-checking-dark", setupView(model, freshChecking, inSheet: true), model: model, dark: true)
         try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
         try withRepoAppIcon {
             try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)
