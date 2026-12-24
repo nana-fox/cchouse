@@ -38,7 +38,10 @@ final class RuntimeSetupTests: XCTestCase {
         }
         let started = await worker.events
         XCTAssertEqual(Set(started), ["system", "claude"])
+        XCTAssertTrue(setup.downloading)
         setup.cancel()
+        XCTAssertEqual(setup.state, .working(title: "正在暂停…", detail: nil, fraction: nil))
+        XCTAssertTrue(setup.downloading, "the disabled button keeps its label while pausing")
         setup.start()
         await setup.waitUntilStopped()
         XCTAssertFalse(setup.isWorking)
@@ -49,6 +52,54 @@ final class RuntimeSetupTests: XCTestCase {
         XCTAssertTrue(reopened.downloadPaused)
         let events = await worker.events
         XCTAssertEqual(events.count, 2, "cancelling must drain both tasks before admitting retry")
+    }
+
+    /// Only the pure download stage reads as a pause. Installing, with or without Claude Code still downloading, stays a cancel.
+    func testStoppingDuringInstallIsNotCalledAPause() async throws {
+        for claudeDownloading in [false, true] {
+            let (store, cache, manifest, media) = try fixture()
+            let worker = RuntimeWorker(store: store, media: media, installHold: claudeDownloading ? .claudeAndInstall : .install)
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)) { XCTAssertFalse($0) }
+            var published: [Bool] = []
+            let observer = setup.objectWillChange.sink { DispatchQueue.main.async { published.append(setup.downloading) } }
+            defer { observer.cancel() }
+            setup.start()
+            XCTAssertTrue(setup.downloading)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while true {
+                let installing = await worker.events.contains("provision")
+                if installing && published.last == false || ContinuousClock.now >= deadline { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(published.last, false, "the view is told that installing began, before any install progress")
+            setup.cancel()
+            XCTAssertEqual(setup.state, .working(title: "正在取消…", detail: nil, fraction: nil))
+            XCTAssertFalse(setup.downloading)
+            await setup.waitUntilStopped()
+        }
+    }
+
+    func testOnlyADownloadFailureMentionsTheKeptPartial() async throws {
+        let cases: [(error: any Error, download: Bool)] = [
+            (ComponentDownloader.Failure.sourcesExhausted([]), true), (ProvisioningError.invalidImage, false),
+        ]
+        for (error, download) in cases {
+            let (store, cache, manifest, media) = try fixture()
+            let partial = store.paths.downloadsPartDir.appendingPathComponent(String(repeating: "a", count: 64) + ".part")
+            try FileManager.default.createDirectory(at: store.paths.downloadsPartDir, withIntermediateDirectories: true)
+            try media.write(to: partial)
+            let worker = RuntimeWorker(store: store, media: media, failure: error)
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)) { XCTAssertFalse($0) }
+            setup.start()
+            await setup.waitUntilStopped()
+            guard case .failed = setup.state else { return XCTFail("\(setup.state)") }
+            XCTAssertTrue(setup.hasPartial)
+            XCTAssertEqual(setup.downloading, download, "\(error)")
+            setup.discardResume()
+            XCTAssertFalse(setup.hasPartial, "the note follows the real partial")
+        }
     }
 
     /// Issue #584: the fixed total reserves the larger Claude Code form and counts the cache, so it must not read as download traffic.
@@ -189,12 +240,18 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
         let rate: Double
         let switching: Bool
     }
+    enum InstallHold { case install, claudeAndInstall }
+    private let installHold: InstallHold?
+    private let failure: (any Error)?
     private let waitsForBoth: Bool
     private let steps: [Step]
     var events: [String] = []
     private var preparedManifest: RuntimeManifest?
 
-    init(store: AccountStore, media: Data, suspended: Bool = false, waitsForBoth: Bool = true, steps: [Step] = []) {
+    init(store: AccountStore, media: Data, suspended: Bool = false, waitsForBoth: Bool = true, steps: [Step] = [],
+         installHold: InstallHold? = nil, failure: (any Error)? = nil) {
+        self.installHold = installHold
+        self.failure = failure
         self.waitsForBoth = waitsForBoth
         self.steps = steps
         self.store = store
@@ -233,6 +290,7 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
             try await Task.sleep(for: .milliseconds(5))
         }
         guard !waitsForBoth || events.contains("claude") else { throw RuntimeError("Claude download did not start in parallel") }
+        if let failure { throw failure }
         report(manifest.debianImage.sizeBytes + 1 + manifest.debPackages.reduce(0) { $0 + $1.sizeBytes }, to: progress)
         return .init(debianImage: store.paths.root, packagesIndex: store.paths.root, debPackages: [:])
     }
@@ -240,7 +298,7 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
     func prepareClaudeCode(_ manifest: RuntimeManifest,
         progress: @escaping @Sendable (ComponentDownloadProgress) -> Void) async throws -> PreparedClaudeComponent {
         events.append("claude")
-        if suspended { try await Task.sleep(for: .seconds(30)) }
+        if suspended || installHold == .claudeAndInstall { try await Task.sleep(for: .seconds(30)) }
         report(max(manifest.claudeCode.zstSizeBytes, manifest.claudeCode.rawSizeBytes), to: progress)
         let file = store.paths.root.appendingPathComponent("pinned-claude")
         try FileOps.writeAtomically(media, to: file, mode: 0o600)
@@ -255,6 +313,7 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
     func provision(_ components: PreparedSystemComponents, stagingDir: URL, guestBinDir: URL,
         progress: @escaping @Sendable (ProvisioningProgress) -> Void) async throws -> ProvisioningResult {
         events.append("provision")
+        if installHold != nil { try await Task.sleep(for: .seconds(30)) }
         XCTAssertEqual(guestBinDir, store.paths.guestBinDir)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: false,
                                                  attributes: [.posixPermissions: 0o700])

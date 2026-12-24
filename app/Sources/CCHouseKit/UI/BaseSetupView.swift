@@ -22,12 +22,14 @@ struct BaseSetupView: View {
         var hasPartial = false
         var cancelling = false
         var hasActiveWork = false
+        var downloading = false
     }
 
     private var facts: Facts {
         preview ?? Facts(updating: model.baseAvailable && model.baseUpdateAvailable, state: setup.state,
                          downloadPaused: setup.downloadPaused, hasPartial: setup.hasPartial,
-                         cancelling: setup.cancelling, hasActiveWork: setup.hasActiveWork)
+                         cancelling: setup.cancelling, hasActiveWork: setup.hasActiveWork,
+                         downloading: setup.downloading)
     }
 
     private var spec: SetupScreenSpec {
@@ -40,7 +42,8 @@ struct BaseSetupView: View {
         }
         return .derive(.init(surface: inSheet ? .sheet : .page, needsSetup: model.showsSetupPage,
                              updating: facts.updating, working: working, failed: failed,
-                             paused: facts.downloadPaused, hasPartial: facts.hasPartial))
+                             paused: facts.downloadPaused, hasPartial: facts.hasPartial,
+                             downloading: facts.downloading))
     }
 
     private var title: String { spec.title }
@@ -48,7 +51,7 @@ struct BaseSetupView: View {
     var body: some View {
         if inSheet {
             // Closing (× / Esc) only hides the sheet: a running download / install continues until
-            // cancelled explicitly with the 取消 button.
+            // stopped explicitly with the 暂停下载 / 取消 button.
             let footer = sheetFooter
             CCSheet(title, closeBindsEscape: !footer.bindsEscape, onClose: { model.sheet = nil }) {
                 sheetContent
@@ -98,7 +101,7 @@ struct BaseSetupView: View {
 
                 switch facts.state {
                 case .working:
-                    Button(SetupScreenSpec.cancelTitle) { setup.cancel() }
+                    Button(spec.stopTitle) { setup.cancel() }
                         .buttonStyle(.cc)
                         .disabled(facts.cancelling)
                 case .idle, .failed:
@@ -123,7 +126,7 @@ struct BaseSetupView: View {
                     }
                 }
             case .failed(let message, let detail):
-                FailureNote(message: message, detail: detail)
+                FailureNote(message: message + (spec.failureNote ?? ""), detail: detail)
             case .idle:
                 EmptyView()
             }
@@ -140,7 +143,7 @@ struct BaseSetupView: View {
                 else { ProgressView().progressViewStyle(.linear).frame(height: 5) }
                 if let detail { Text(detail).font(.cc(.footnote)).foregroundStyle(Palette.ink2).monospacedDigit() }
             case .failed(let message, let detail):
-                FailureNote(message: message, detail: detail)
+                FailureNote(message: message + (spec.failureNote ?? ""), detail: detail)
             case .idle:
                 EmptyView()
             }
@@ -150,7 +153,7 @@ struct BaseSetupView: View {
 
     private var sheetFooter: CCSheetFooter {
         if case .working = facts.state {
-            return CCSheetFooter(secondary: .init(title: SetupScreenSpec.cancelTitle, disabled: facts.cancelling) {
+            return CCSheetFooter(secondary: .init(title: spec.stopTitle, disabled: facts.cancelling) {
                 setup.cancel()
             })
         }

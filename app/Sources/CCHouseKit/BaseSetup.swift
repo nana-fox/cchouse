@@ -51,11 +51,18 @@ final class BaseSetup: ObservableObject {
     @Published private(set) var downloadPaused: Bool
     @Published private(set) var hasPartial = false
     private(set) var cancelling = false
+    private var pausing = false
+    private var downloadFailed = false
+    /// The foreground work is only downloading, so stopping it is a pause. After a failure: the download is what failed.
+    var downloading: Bool {
+        if case .failed = state { return downloadFailed }
+        return cancelling ? pausing : foregroundStage == .downloading && installFraction == nil
+    }
     private var stopped = false
     private var installFraction: Double?
     private var claudeDownloading = false
     private var work: Task<Void, Never>?
-    private var foregroundStage: ForegroundArbitrationStage = .idle
+    @Published private var foregroundStage: ForegroundArbitrationStage = .idle
     private var backgroundTask: Task<Void, Never>?
     private var backgroundTaskID: UUID?
     private var idleGraceTask: Task<Void, Never>?
@@ -224,6 +231,7 @@ final class BaseSetup: ObservableObject {
 
     func start(allowNonForwardBaseReplacement: Bool = true) {
         guard !stopped, work == nil, !claudeCache.isWorking else { return }
+        downloadFailed = false
         guard let inputs else {
             state = .failed("应用内置文件缺失，请重新安装 cchouse。", detail: nil)
             return
@@ -311,6 +319,7 @@ final class BaseSetup: ObservableObject {
                     state = .idle
                 } else {
                     let failure = Self.failure(error)
+                    downloadFailed = error is ComponentDownloader.Failure
                     state = failure
                     if case .failed(let message, let detail) = failure {
                         NSLog("cchouse: runtime preparation failed: \(message) \(detail ?? "")")
@@ -871,8 +880,9 @@ final class BaseSetup: ObservableObject {
             do { try setPaused(true) }
             catch { NSLog("cchouse: runtime download pause could not be saved") }
         }
+        pausing = downloading
         cancelling = true
-        state = .working(title: "正在取消…", detail: nil, fraction: nil)
+        state = .working(title: pausing ? "正在暂停…" : "正在取消…", detail: nil, fraction: nil)
         work.cancel()
     }
 
@@ -899,7 +909,10 @@ final class BaseSetup: ObservableObject {
             try store.ensureLayout()
             try ComponentDownloader.discardPartials(in: store.paths)
             refreshPartials()
-        } catch { state = .failed("无法清除未完成的下载，已下载完成的组件仍保留。", detail: nil) }
+        } catch {
+            downloadFailed = false
+            state = .failed("无法清除未完成的下载，已下载完成的组件仍保留。", detail: nil)
+        }
     }
 
     private func refreshPartials() {
