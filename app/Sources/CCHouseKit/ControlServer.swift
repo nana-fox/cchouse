@@ -893,7 +893,7 @@ final class ControlServer {
         case .home(let notice): return .success((nil, notice))
         case .ask(let snap):
             let shown = FolderPolicy.display(snap.realPath)
-            let message = "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「文件夹访问」里添加。"
+            let message = "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端进入该目录，运行 \(rt.id.cliAttachCommand) 确认共享（需要新版 cch），或在 cchouse 的「文件夹访问」里添加。"
             return .failure(Refusal(data: sharePrompt(snap, rt: rt, message: message)))
         case .unavailable:
             return .failure(Refusal(data: Self.cwdUnavailable))
