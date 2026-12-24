@@ -1026,6 +1026,10 @@ final class AccountSafetyTests: XCTestCase {
                     rt.config.sharedFolders = [folder]
                     let prompt = try await Self.control(request(.ask), socket: socket)
                     XCTAssertEqual(prompt.code, "folder_unshared")
+                    // `cch` words the attach_v2 question itself.
+                    if !strict {
+                        XCTAssertTrue(prompt.error?.contains("运行 \(id.cliAttachCommand) 确认共享") == true, "\(prompt)")
+                    }
                     XCTAssertEqual(prompt.shareToken, AttachShare.token(candidate.identity))
 
                     // The earlier writable prompt (or an old CLI) supplies only the identity.
@@ -1035,7 +1039,7 @@ final class AccountSafetyTests: XCTestCase {
                         let denied = try await Self.control(request(choice), socket: socket)
                         XCTAssertFalse(denied.ok)
                         XCTAssertNil(denied.shareToken)
-                        for text in ["只读", "已失效", "文件夹访问", "重新授权", "运行 cch"] {
+                        for text in ["只读", "已失效", "文件夹访问", "重新授权", "运行 \(id.cliAttachCommand) 重新确认"] {
                             XCTAssertTrue(denied.error?.contains(text) == true, "\(denied)")
                         }
                     }

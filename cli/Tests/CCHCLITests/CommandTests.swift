@@ -541,6 +541,7 @@ final class CommandTests: XCTestCase {
         XCTAssertTrue(q.contains("~/code/app") && q.contains("work") && q.hasSuffix("[Y/n] "), q)
         let ni = SharePrompt.nonInteractive(path: "~/code/app", account: "work")
         XCTAssertTrue(ni.contains("不是交互式终端") && ni.contains("「文件夹访问」"), ni)
+        XCTAssertTrue(ni.contains("运行 cch attach work 确认共享"), "bare cch only prints help: \(ni)")
     }
 
     func testAttachRequestCarriesShareAnswer() throws {

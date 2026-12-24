@@ -183,7 +183,7 @@ extension AccountRuntime {
             guard FolderPolicy.conflictsWithReadOnlyRoot(folder.hostPath, candidate: snap.realPath,
                                                          adding: matches.isEmpty) else { continue }
             if folderIssues[folder.id] != nil || (try? FolderPolicy.verify(folder, dataRoot: paths.root.path)) == nil {
-                throw RuntimeError("当前目录与已失效的只读共享 \(folder.shareName.debugDescription) 重叠，不能新增可读写共享。请在「文件夹访问」中重新授权，不再需要时可移除授权。也可恢复原名称和写法，在原共享根目录运行 cch 重新确认。")
+                throw RuntimeError("当前目录与已失效的只读共享 \(folder.shareName.debugDescription) 重叠，不能新增可读写共享。请在「文件夹访问」中重新授权，不再需要时可移除授权。也可恢复原名称和写法，在原共享根目录运行 \(id.cliAttachCommand) 重新确认。")
             }
         }
         return matches.first

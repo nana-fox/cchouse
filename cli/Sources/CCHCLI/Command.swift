@@ -306,6 +306,6 @@ public enum SharePrompt {
 
     /// No terminal to ask in (pipes, scripts, CI): nothing is shared, and the run stops.
     public static func nonInteractive(path: String, account: String) -> String {
-        "当前目录 \(path) 还没有共享给 \(account)，而这里不是交互式终端，无法确认。请在终端里直接运行 cch 确认共享，或先在 cchouse 的「文件夹访问」里添加。"
+        "当前目录 \(path) 还没有共享给 \(account)，而这里不是交互式终端，无法确认。请在终端进入该目录，运行 cch attach \(account) 确认共享，或先在 cchouse 的「文件夹访问」里添加。"
     }
 }
