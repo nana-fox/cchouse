@@ -41,7 +41,7 @@ To change folders in a connected terminal, choose **Copy Command** (复制命令
 
 After a normal shutdown or restart, the browser reopens your regular tabs the next time you start that environment. Incognito tabs stay closed. A forced shutdown can lose tabs.
 
-To install your first extension, select **Browse extensions** (浏览扩展) in Overview. You can always open **cchouse → Manage extensions** (扩展管理…) from the menu bar. All environments share the download cache on your Mac. Clicking **Install** (安装) on Claude Desktop caches the package (if needed) and hands off directly to the one-time install confirmation for that environment (memory and CPU are allocated automatically on boot based on usage; a running environment will prompt to restart once to add memory). Closing its window can leave the app running. Use **Actions → Quit** (操作 → 退出) to stop it.
+To install your first extension, select **Browse extensions** (浏览扩展) in Overview. You can always open **cchouse → Manage extensions** (扩展管理…) from the menu bar. All environments share the download cache on your Mac. Clicking **Install** (安装) on Claude Desktop caches the package (if needed) and hands off directly to the one-time install confirmation for that environment (memory and CPU are allocated automatically on boot based on usage; a running environment will prompt to restart once to add memory). Closing its window can leave the app running. Click **Quit** (退出) next to it under **Overview → Extensions** (概览 → 扩展) to stop it.
 
 Guides in Chinese · [Installation](https://cchouse.app/docs/installation) · [Quick start](https://cchouse.app/docs/quickstart) · [Project folders](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 
@@ -107,7 +107,7 @@ Guides in Chinese · [Network](https://cchouse.app/docs/network) · [Backups](ht
 
 - **Download interrupted or slow**: First-run setup supports resumable downloads—click **Resume download** (继续下载) or **Retry** (重试). See [Troubleshooting (Chinese)](https://cchouse.app/docs/troubleshooting) for mirror and network checks.
 - **Signed in via Browser, but CLI is signed out**: Browser and Claude Code sign-in states are separate. Open **Terminal** (终端) and run `claude` to sign in to the CLI.
-- **Network disconnected banner**: Dedicated-network environments pause traffic automatically on loss. Click **Retry** (重试) in the banner or **Replace** (更换) under **Overview → Network** (概览 → 网络).
+- **Network disconnected banner**: Dedicated-network environments pause traffic automatically on loss. Click **Retry** (重试) in the banner, or **Replace** (更换) to switch to another link. If the banner only shows **Restart** (重启), save your work first.
 - **`cch` not found or cannot reach the app**: Keep cchouse open, confirm **Settings → Terminal command** (设置 → 终端命令 cch) is enabled, verify your `PATH`, and copy the environment ID from the first column of `cch list`.
 - **Collecting diagnostics**: Use **Help → Export Diagnostics…** (帮助 → 导出诊断包…) to generate a redacted diagnostics bundle when filing a [GitHub Issue](https://github.com/nana-fox/cchouse/issues).
 
