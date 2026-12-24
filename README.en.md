@@ -1,14 +1,26 @@
 # cchouse
 
-[Website](https://cchouse.app) · [Documentation (Chinese)](https://cchouse.app/docs/) · [中文](README.md)
+**Use multiple Claude accounts at the same time on one Mac.** Your work and personal accounts each get their own browser, terminal and sign-in state. They stay separate, and you can switch without signing in again.
 
-**Run multiple Claude accounts on one Mac. Each isolated environment has its own browser, terminal, sign-in state and disk.**
+**[Download for Mac](https://github.com/nana-fox/cchouse/releases/latest)** · [Three steps to start](#three-steps-to-start) · [Documentation (Chinese)](https://cchouse.app/docs/) · [Website](https://cchouse.app) · [中文](README.md)
 
-Requires an **Apple Silicon Mac with macOS 14 or later**. Free and open source. No cchouse account or telemetry.
+Free and open source. No sign-up or telemetry. You need a Mac with an M-series chip, macOS 14 or later, and your own Claude accounts. The app interface is in Chinese.
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="Environment overview with sign-in status, network and shared project folders" width="900">
 </p>
+
+## Who it is for
+
+- **You have several Claude accounts**: each one lives in its own isolated environment, and they can all be online at once.
+- **You want a fixed exit for an account**: bind a dedicated network to its environment. If the connection drops, networking pauses instead of falling back to your Mac’s direct connection.
+- **You don’t want tools to see your whole Mac**: an environment can only read and write the project folders you authorize.
+
+## Three steps to start
+
+1. **Install**. Download the `.dmg`, drag cchouse into **Applications**, open it and wait for first-time setup to finish.
+2. **Create an environment**. To try it out, choose **Local Network** (本机网络), which shares your Mac’s exit. Choose **Dedicated network** (独立网络) when you need a separate exit.
+3. **Sign in to Claude**. Use **Browser** (浏览器) for the web app, or run `claude` in **Terminal** (终端) for Claude Code.
 
 ## Install or upgrade
 
@@ -24,9 +36,9 @@ Official builds check for app updates automatically once a day. You can also che
 
 To upgrade manually with a `.dmg` or by re-running `install.sh`, save your work, back up important data and quit with `⌘Q`. Wait for the app to exit before replacing it or running the installer again.
 
-## Get started
+## First use in detail
 
-The interface is in Chinese. The labels below match the controls in the app.
+The labels below match the controls in the app.
 
 1. Open cchouse and wait for system components and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试). [Troubleshooting download issues (Chinese)](https://cchouse.app/docs/troubleshooting)
 2. Click **New environment** (+ 新建环境) and enter a name. For **Dedicated network** (独立网络, the default), paste one network link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线). If you already have a backup file or backup link, press `⌘⇧R` to restore.
@@ -70,7 +82,7 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 - Environment settings stay on the Mac. By default, official builds check `https://cchouse.app/appcast.xml` once a day over the Mac’s own network (standard User-Agent only; no device or system profiling, `SUEnableSystemProfiling=NO`; never routed through any environment gateway; can be turned off anytime in **Settings**). The Mac also downloads components and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
 - New shares allow read and write access by default. Share only necessary folders. Files written by the environment, including `.git/hooks`, `.envrc` and `.vscode/tasks.json`, may run on the host when you use Git, load an environment or run IDE tasks.
 - When you share another folder while a terminal is connected to the same environment, Overview and the updated `cch` prompt you to save your files or wait for commands to finish. You may need to re-enter the project directory and reopen files in existing terminals.
-- If a shared folder is replaced at the same path, run `cch` at the shared root and confirm to keep its name and permissions. Until you reauthorize a read-only share, `cch` blocks new shares from its parent folders and subfolders. If only the Unicode representation changed, or only capitalization changed on a case-insensitive volume, reauthorize it in **Folder access**.
+- If a shared folder is replaced at the same path, run `cch attach <environment-id>` at the shared root and confirm to keep its name and permissions. Until you reauthorize a read-only share, `cch` blocks new shares from its parent folders and subfolders. If only the Unicode representation changed, or only capitalization changed on a case-insensitive volume, reauthorize it in **Folder access**.
 - **Scope boundary**: cchouse provides isolated environments and zero-direct network routing; Claude account registration, billing, and payment environment hygiene remain the user’s responsibility.
 
 ## Back up and restore

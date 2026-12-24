@@ -1,14 +1,26 @@
 # cchouse
 
-[官网 cchouse.app](https://cchouse.app) · [使用文档](https://cchouse.app/docs/) · [English](README.en.md)
+**一台 Mac，同时用多个 Claude 账号。** 工作号、个人号各有自己的浏览器、终端和登录状态，互不串号，切换不用重新登录。
 
-**在一台 Mac 上同时使用多个 Claude 账号。每个隔离环境都有独立的浏览器、终端、登录状态和磁盘。**
+**[下载 Mac 版](https://github.com/nana-fox/cchouse/releases/latest)** · [三步上手](#三步上手) · [使用文档](https://cchouse.app/docs/) · [官网](https://cchouse.app) · [English](README.en.md)
 
-支持 **Apple Silicon Mac，macOS 14 及以上**。免费开源，无需注册 cchouse 账号，无统计追踪。
+免费开源，无需注册，无统计追踪。需要 M 系列芯片的 Mac、macOS 14 及以上，以及你自己的 Claude 账号。
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="cchouse 概览中的环境、登录状态、网络和项目文件夹" width="900">
 </p>
+
+## 适合谁
+
+- **有多个 Claude 账号**：每个账号住在自己的隔离环境里，可以同时在线。
+- **想给账号固定出口**：可为每个环境绑定独立网络，断线就暂停联网，不走本机直连。
+- **不想让工具看到整台 Mac**：环境只能读写你授权的项目文件夹。
+
+## 三步上手
+
+1. **安装**。下载 `.dmg`，拖到「应用程序」后打开，等待首次准备完成。
+2. **新建环境**。想先试试就选「本机网络」，与 Mac 共用出口。需要独立出口时选「独立网络」。
+3. **登录 Claude**。网页版在「浏览器」登录，Claude Code 在「终端」运行 `claude`。
 
 ## 安装与升级
 
@@ -24,7 +36,7 @@ curl -fsSL https://cchouse.app/install.sh | bash
 
 如需手动下载 `.dmg` 或重新运行 `install.sh` 升级，请先保存工作、备份重要资料，按 `⌘Q` 等待退出，再替换 App 或重新运行脚本。[安装指南](https://cchouse.app/docs/installation)
 
-## 第一次使用
+## 第一次使用：详细步骤
 
 1. 打开 cchouse，等待系统组件和 Claude Code 准备完成。下载中断时按页面提示继续或重试。[排查下载问题](https://cchouse.app/docs/troubleshooting)
 2. 点「+ 新建环境」，填写名称。默认「独立网络」需粘贴单条网络链接，点「检测」，核对出口后点「创建」。也可选「本机网络」或「离线」。已有备份文件或备份链接可按 `⌘⇧R` 恢复。
@@ -62,7 +74,7 @@ curl -fsSL https://cchouse.app/install.sh | bash
 - 环境配置保存在本机。正式版客户端默认每天通过 Mac 本机网络向 `https://cchouse.app/appcast.xml` 自动检查一次更新（仅带常规 User-Agent，不收集设备或系统画像 `SUEnableSystemProfiling=NO`，不经过任何环境网关；可在「设置」随时关闭）。此外，Mac 会联网下载组件、生成备份链接时上传加密后的备份文件，环境内的浏览器、Claude 和其他工具会向所用服务发送请求。
 - 新添加的项目文件夹默认允许读写。请只授权需要的目录。环境写入的 `.git/hooks`、`.envrc` 和 `.vscode/tasks.json` 等文件可能在 Mac 上被执行。
 - 给已有终端连接的环境添加文件夹时，概览和新版 `cch` 会提醒你先保存文件或等命令结束。继续后，旧终端可能需要重新进入项目并重新打开文件。
-- 文件夹被移走并在原路径重建后，回到共享根目录运行 `cch` 并确认，可保留原共享名称和权限。只读共享失效后，`cch` 会阻止从其上级或子目录新增共享。如果重建时只改了名称的 Unicode 写法，或在不区分大小写的卷上只改了大小写，请在「文件夹访问」中重新授权。
+- 文件夹被移走并在原路径重建后，在共享根目录运行 `cch attach <环境ID>` 并确认，可保留原共享名称和权限。只读共享失效后，`cch` 会阻止从其上级或子目录新增共享。如果重建时只改了名称的 Unicode 写法，或在不区分大小写的卷上只改了大小写，请在「文件夹访问」中重新授权。
 - **职责边界**：cchouse 提供隔离环境与零直连网络路由；Claude 账号的注册、计费与支付环境卫生由用户自行负责。
 
 ## 备份、恢复与卸载
