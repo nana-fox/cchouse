@@ -210,7 +210,7 @@ Mac 数据卷可用空间低于 5 GiB 时，工作区提示实际余量和保存
 - **Body**：顶部对齐。禁止用 `Spacer(minLength: 0)` 撑高，禁止用 `.fixedSize(vertical:)` 锁高。超过限高时正文在 `ScrollView` 中滚动，标题与底栏不动。
 - **Footer**：可选的统一底色底栏（顶部 `0.5pt` `Palette.hairline` 分隔线，不加厚灰底色块），流程底栏用 `CCSheetFooter`，返回与次导航在左侧，「取消」与主按钮在右侧。
 - **Esc 永远有响应且只绑一处**：Esc 交给底栏的取消动作或右上 `×`。系统组件准备中，Esc 只收起弹窗，底栏「取消」会停止准备。工作中（创建、导出、解析、恢复）`×` 禁用，且禁止下拉关闭（`interactiveDismissDisabled`）。
-- **高度跟随内容双向变化**：`SheetWindowSizer` 读取内容的理想高度，保持窗口顶边 `maxY` 不动，平滑调整窗口高度（变化超过 1pt 才动），并同步 `contentMinSize` / `contentMaxSize`。限高为 `min(700pt, 屏幕可见高度 − 60pt)`，弹窗拖到其他显示器或显示器参数变化时重新计算。同一弹窗内从「独立网络」切到「本机网络」或「离线」时，窗口真实缩回，不留上下空白（`testSheetShrinksInPlace` 锁定）。实测 macOS 27.0.1（26A434）上，系统把弹窗居中显示在主窗口上，调整后由系统重新居中，顶边随之移动半个高度差，属系统行为。系统开启「减少动态效果」时窗口直接跳到新高度，不做动画。正文是否显示滚动条按窗口实际限高判断，短屏同样可滚。
+- **高度跟随内容双向变化**：`SheetWindowSizer` 读取内容的理想高度，保持窗口顶边 `maxY` 不动，平滑调整窗口高度（变化超过 1pt 才动），并同步 `contentMinSize` / `contentMaxSize`。限高为 `min(700pt, 屏幕可见高度 − 60pt, 主窗口标题栏以下高度 − 24pt)`，弹窗拖到其他显示器、显示器参数变化或主窗口缩放时重新计算，最小窗口内也完整显示标题与底栏。同一弹窗内从「独立网络」切到「本机网络」或「离线」时，窗口真实缩回，不留上下空白（`testSheetShrinksInPlace` 锁定）。实测 macOS 27.0.1（26A434）上，系统把弹窗居中显示在主窗口上，调整后由系统重新居中，顶边随之移动半个高度差，属系统行为。系统开启「减少动态效果」时窗口直接跳到新高度，不做动画。正文是否显示滚动条按窗口实际限高判断，短屏同样可滚。
 - 表单输入统一用 `CCTextField`：`.text`（比例字体，环境名称）、`.mono`（等宽，网络链接与环境 ID）、`.secure`（等宽，密码，可带行内「显示 / 隐藏」）。圆角 10，聚焦时柔和强调色描边，错误提示在下方，12pt `Palette.red`。
 - 分段控件 `CCSegmented` 在 macOS 26+ 采用同心胶囊造型，跟随深浅色自适应。
 - **设置类列表**（设置、扩展）统一用 `CCGroupBox`（`Palette.controlSurface` 底、圆角 10、`hairlineBorder`）分组，组内行用 `CCSettingsRow`（13pt medium `ink` 标题、可选 12pt `ink3` 副标题，可等宽；内边距水平 12 / 垂直 10），行间用 `CCGroupDivider`（0.5pt `Palette.hairline`，左缩进 12）。组之间间距 12，不加组标题；组内不再叠一层 `controlSurface` 灰底，需要内嵌框时用 `cardSurface`。设置分三组：「外观 / 终端配色」（自定义时追加一行取色）；Claude Code / 终端命令 `cch` / `cchouse`；磁盘占用。
@@ -287,7 +287,7 @@ Mac 数据卷可用空间低于 5 GiB 时，工作区提示实际余量和保存
    - `AppDelegate` 使用 `NSHostingController`（开启 `sceneBridgingOptions = [.toolbars, .title]`），`toolbarStyle = .unifiedCompact`、`titlebarSeparatorStyle = .none`，禁止使用无 toolbar 桥接的纯 `NSHostingView` 手画顶栏。
    - `RootView` 使用原生 `NavigationSplitView` + `.listStyle(.sidebar)`，保留系统交通灯和侧栏折叠按钮。主导航用单色图标和常规字重，选中项用中等字重、中性灰底及辅助功能选中标记。
    - 侧栏宽度 168–250pt，建议 184pt。主导航为概览、浏览器、终端。仅在有可见的已安装扩展或读取故障提示时显示扩展分组和分隔线。
-   - 侧栏展开时，浏览器和桌面应用使用整块显示区，收起时避开窗口控件。macOS 15 及以上将终端目录与选项放在窗口工具栏。
+   - 侧栏展开时，概览、浏览器和桌面应用使用整块显示区，收起时避开窗口控件，概览滚动内容不进入标题栏区域。macOS 15 及以上将终端目录与选项放在窗口工具栏。
 2. **SDK 链接对齐**：
    - `app/scripts/build-app.sh` 在签名之前以 `xcrun vtool -set-build-version` 写入当前 Xcode SDK 版本（macOS ≥ 26），并用 `otool -l` 机械校验，防止 SwiftPM 隐式写入旧 SDK（如 `14.0`）导致系统降级成兼容外观并出现接缝台阶。
 3. **深 / 浅色自适应 Token**：

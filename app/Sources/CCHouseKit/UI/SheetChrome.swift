@@ -8,6 +8,8 @@ enum SheetLayout {
     static let maxHeight: CGFloat = 700
     /// Room kept free above and below the sheet on short screens.
     static let screenMargin: CGFloat = 60
+    /// Room kept free below the sheet inside its parent window.
+    static let parentMargin: CGFloat = 24
     static let horizontalPadding: CGFloat = 22
     static let footerBackground = Palette.controlSurface
 }
@@ -105,7 +107,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     @State private var headerHeight: CGFloat = 0
     @State private var bodyHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
-    /// The tallest the window may get on this screen (reported back by `SheetWindowSizer`).
+    /// The tallest the window may get on this screen and over its parent (reported back by `SheetWindowSizer`).
     @State private var windowLimit: CGFloat = SheetLayout.maxHeight
 
     init(_ title: String, subtitle: String? = nil, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
@@ -161,7 +163,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
         .fittedSheet()
     }
 
-    /// Same clamp as the window's, so a body cut by a short screen still shows its scroll bar.
+    /// Same clamp as the window's, so a body cut by a short screen or parent still shows its scroll bar.
     private var bodyLimit: CGFloat { max(120, windowLimit - headerHeight - footerHeight) }
     private var shownBodyHeight: CGFloat? { bodyHeight > 0 ? min(bodyHeight, bodyLimit) : nil }
 
@@ -232,14 +234,14 @@ private extension View {
 }
 
 /// Keeps the hosting window exactly as tall as the sheet's content: shrinks as well as grows, holds the
-/// window's top edge (`maxY`) still, and clamps to `SheetLayout.maxHeight` and the visible screen.
+/// window's top edge (`maxY`) still, and clamps to `SheetLayout.maxHeight`, the visible screen and the parent window.
 /// Without it a presented sheet keeps its first height (`.presentationSizing(.fitted)` sizes it once).
 /// macOS 27 re-centres sheets over their parent after the resize; the requested frame is top-anchored.
 /// With 减少动态效果 on, the window jumps to its new height instead of animating.
 struct SheetWindowSizer: NSViewRepresentable {
     /// The content's ideal height; 0 until it has been measured.
     var height: CGFloat
-    /// Receives `min(SheetLayout.maxHeight, visible screen height − margin)` whenever it changes.
+    /// Receives `min(SheetLayout.maxHeight, visible screen height − margin, parent height − margin)` whenever it changes.
     var onLimit: (CGFloat) -> Void = { _ in }
 
     func makeNSView(context: Context) -> SheetSizerView { SheetSizerView() }
@@ -258,31 +260,45 @@ struct SheetWindowSizer: NSViewRepresentable {
         var onLimit: (CGFloat) -> Void = { _ in }
         private var pending = false
         private var reportedLimit: CGFloat?
-        private var screenObservers: [NSObjectProtocol] = []
+        private var observers: [NSObjectProtocol] = []
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            observeScreen()
+            observeLimits()
             scheduleApply()
         }
 
-        /// Dragged to another display, or the display itself changed: re-derive the height limit.
-        private func observeScreen() {
-            screenObservers.forEach(NotificationCenter.default.removeObserver)
-            screenObservers = []
+        /// Dragged to another display, the display itself changed, or the parent window appeared or was
+        /// resized: re-derive the height limit.
+        private func observeLimits() {
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
             guard let window else { return }
             let refresh: @Sendable (Notification) -> Void = { [weak self] _ in
                 MainActor.assumeIsolated { self?.scheduleApply() }
             }
-            screenObservers = [
+            let parentChanged: @Sendable (Notification) -> Void = { [weak self] note in
+                // `sheetParent` is set only after willBeginSheet; apply() runs on the next turn.
+                let begins = note.name == NSWindow.willBeginSheetNotification
+                let source = (note.object as AnyObject?).map(ObjectIdentifier.init)
+                MainActor.assumeIsolated {
+                    guard let self, begins || source == self.window?.sheetParent.map(ObjectIdentifier.init) else { return }
+                    self.scheduleApply()
+                }
+            }
+            observers = [
                 NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification, object: window,
                                                        queue: .main, using: refresh),
                 NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                        object: nil, queue: .main, using: refresh),
+                NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil,
+                                                       queue: .main, using: parentChanged),
+                NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: nil,
+                                                       queue: .main, using: parentChanged),
             ]
         }
 
-        deinit { screenObservers.forEach(NotificationCenter.default.removeObserver) }
+        deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
         /// Never resize the window from inside a SwiftUI update pass.
         private func scheduleApply() {
@@ -297,7 +313,9 @@ struct SheetWindowSizer: NSViewRepresentable {
         private func apply() {
             guard let window else { return }
             let screenLimit = (window.screen?.visibleFrame.height).map { $0 - SheetLayout.screenMargin } ?? .greatestFiniteMagnitude
-            let limit = min(SheetLayout.maxHeight, screenLimit)
+            // A sheet hangs below the parent's title bar.
+            let parentLimit = (window.sheetParent?.contentLayoutRect.height).map { $0 - SheetLayout.parentMargin } ?? .greatestFiniteMagnitude
+            let limit = min(SheetLayout.maxHeight, screenLimit, parentLimit)
             if reportedLimit != limit {
                 reportedLimit = limit
                 onLimit(limit)

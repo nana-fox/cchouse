@@ -12,6 +12,7 @@ struct OverviewView: View {
     var claudePreview: ClaudeCard.Preview?
     /// Snapshot tests pin the 扩展 card's rows.
     var extensionsPreview: ExtensionsCard.Preview?
+    var sidebarExpanded = true
 
     /// From this canvas width the node and Claude cards sit side by side at equal height (2+1).
     static let twoColumnMinWidth: CGFloat = 760
@@ -57,7 +58,11 @@ struct OverviewView: View {
             .padding(.horizontal, twoColumn ? 30 : 20).padding(.vertical, 31)
             .frame(maxWidth: .infinity)
         }
-        .ignoresSafeArea(.container, edges: .top)
+        .ignoresSafeArea(.container, edges: sidebarExpanded ? .top : [])
+        .overlay(alignment: .top) {
+            // The window controls sit over this page when collapsed, and a scroll view still draws under the title bar.
+            if !sidebarExpanded { Color.clear.frame(height: 0).background(Palette.canvas, ignoresSafeAreaEdges: .top) }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
