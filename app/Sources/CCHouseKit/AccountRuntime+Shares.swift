@@ -6,22 +6,26 @@ import Foundation
 extension FolderPolicy {
     /// Check the directory that owns each differing name. A nested mount can have different
     /// case rules from its parent. Only a positive system result proves two names are distinct.
-    static func conflictsWithReadOnlyRoot(_ root: String, candidate: String,
+    static func conflictsWithReadOnlyRoot(_ root: String, candidate: String, adding: Bool = true,
                                           caseSensitivity: (String) -> Int = { pathconf($0, _PC_CASE_SENSITIVE) }) -> Bool {
         let stored = root.utf8.split(separator: 0x2F)
         let requested = candidate.utf8.split(separator: 0x2F)
-        guard !stored.isEmpty, requested.count >= stored.count else { return false }
-        var changedCase = false
+        // An existing parent can be reauthorized with its original permissions. Only
+        // adding a new parent would create a second writable route into the child.
+        guard !stored.isEmpty, adding || requested.count >= stored.count else { return false }
+        var alias = false
         for (expected, actual) in zip(stored, requested) where !expected.elementsEqual(actual) {
             let name = String(decoding: actual, as: UTF8.self)
-            guard name.compare(String(decoding: expected, as: UTF8.self),
-                               options: [.literal, .caseInsensitive]) == .orderedSame else { return false }
+            let original = String(decoding: expected, as: UTF8.self)
+            alias = true
+            // Canonically equivalent Unicode spellings alias even on case-sensitive APFS.
+            if name == original { continue }
+            guard name.caseInsensitiveCompare(original) == .orderedSame else { return false }
             let parent = String(decoding: candidate.utf8[..<actual.startIndex], as: UTF8.self)
             guard caseSensitivity(parent) != 1 else { return false }
-            changedCase = true
         }
         // A byte-identical root keeps the existing terminal reauthorization flow.
-        return changedCase || requested.count > stored.count
+        return alias || requested.count != stored.count
     }
 
     enum ReauthorizeDecision: Equatable {
@@ -145,9 +149,10 @@ extension AccountRuntime {
             throw RuntimeError("同一路径有多个共享记录，请在「文件夹访问」中处理后重新运行。")
         }
         for folder in config.sharedFolders where folder.readOnly {
-            guard FolderPolicy.conflictsWithReadOnlyRoot(folder.hostPath, candidate: snap.realPath) else { continue }
+            guard FolderPolicy.conflictsWithReadOnlyRoot(folder.hostPath, candidate: snap.realPath,
+                                                         adding: matches.isEmpty) else { continue }
             if folderIssues[folder.id] != nil || (try? FolderPolicy.verify(folder, dataRoot: paths.root.path)) == nil {
-                throw RuntimeError("原只读共享已失效。请先在「文件夹访问」中重新授权，或回到原共享目录（名称大小写须一致）运行 cch 重新确认。")
+                throw RuntimeError("当前目录与已失效的只读共享 \(folder.shareName.debugDescription) 重叠，不能新增可读写共享。请在「文件夹访问」中重新授权，不再需要时可移除授权。也可恢复原名称和写法，在原共享根目录运行 cch 重新确认。")
             }
         }
         return matches.first

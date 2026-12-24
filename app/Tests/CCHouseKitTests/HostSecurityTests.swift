@@ -223,10 +223,26 @@ final class VMShareTests: XCTestCase {
                 XCTAssertEqual(conflicts, value != 1)
             }
         }
-        for path in [root, root + "-other", "/Volumes/test", "/Volumes/test/Betamax/sub"] {
+        for path in [root, root + "-other", "/Volumes/test/Betamax/sub"] {
             XCTAssertFalse(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: path))
         }
+        XCTAssertTrue(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: "/Volumes/test"))
         XCTAssertTrue(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: root + "/child") { _ in 1 })
+    }
+
+    func testReadOnlyOverlapUsesCanonicalEquivalenceWithoutFoldingDistinctCase() {
+        let root = "/Volumes/test/caf\u{e9}"
+        let alias = "/Volumes/test/cafe\u{301}"
+        for value in [-1, 0, 1] {
+            for (stored, candidate) in [(root, alias), (alias, root), (root, alias + "/sub"), (alias + "/sub", root)] {
+                XCTAssertTrue(FolderPolicy.conflictsWithReadOnlyRoot(stored, candidate: candidate) { _ in value })
+            }
+            XCTAssertEqual(FolderPolicy.conflictsWithReadOnlyRoot(root + "/sub", candidate: "/Volumes/test/CAFE\u{301}") {
+                _ in value
+            }, value != 1)
+        }
+        XCTAssertFalse(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: "/Volumes/test/cafe"))
+        XCTAssertFalse(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: alias + "-other"))
     }
 
     @MainActor
@@ -267,6 +283,33 @@ final class VMShareTests: XCTestCase {
             XCTAssertEqual(rt.config.sharedFolders, [stale])
             XCTAssertEqual(try Data(contentsOf: store.paths.configFile(cfg.id)), before)
             try fm.removeItem(at: replacement)
+        }
+    }
+
+    @MainActor
+    func testStaleReadOnlyChildDoesNotBlockReauthorizingAnExistingParent() throws {
+        let store = AccountStore(paths: CCHPaths(root: base.appendingPathComponent("runtime")))
+        try store.prepareDirectories()
+        let snap = try FolderPolicy.inspect(base.appendingPathComponent("proj").path)
+        var child = FolderPolicy.makeFolder(snap, existing: [], readOnly: true, alias: "vendor")
+        child.hostPath += "/vendor"
+        for readOnly in [true, false] {
+            let id = try XCTUnwrap(AccountID(readOnly ? "nestedro" : "nestedrw"))
+            var parent = FolderPolicy.makeFolder(snap, existing: [child], readOnly: readOnly)
+            parent.hostIno = 0
+            let cfg = AccountConfig(id: id, displayName: "Nested", macAddress: "02:11:22:33:44:55",
+                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                    sharedFolders: [parent, child], machineIdB64: "AAAA")
+            let rt = AccountRuntime(config: try store.save(cfg), store: store)
+            XCTAssertEqual(try rt.terminalFolder(for: snap), parent)
+            let renewed = try rt.shareFromTerminal(snap, approval: .allow(snap.identity, readOnly: readOnly))
+            XCTAssertEqual(renewed.readOnly, readOnly)
+            XCTAssertEqual(renewed.id, parent.id)
+            XCTAssertEqual(try store.load(id).sharedFolders, [renewed, child])
+            rt.config.sharedFolders = [child]
+            XCTAssertThrowsError(try rt.terminalFolder(for: snap)) { error in
+                XCTAssertTrue(String(describing: error).contains("移除授权"))
+            }
         }
     }
 
@@ -322,7 +365,7 @@ final class VMShareTests: XCTestCase {
             rt.config.sharedFolders = [variant]
             let probe = FolderSnapshot(realPath: base.path + "/" + asked, identity: snap.identity)
             XCTAssertFalse(variant.hostPath.utf8.elementsEqual(probe.realPath.utf8))
-            if stored == "Project", pathconf(base.path, _PC_CASE_SENSITIVE) != 1 {
+            if stored != "Project" || pathconf(base.path, _PC_CASE_SENSITIVE) != 1 {
                 XCTAssertThrowsError(try rt.terminalFolder(for: probe))
             } else {
                 XCTAssertNil(try rt.terminalFolder(for: probe))
