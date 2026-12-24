@@ -262,17 +262,18 @@ extension AccountRuntime {
                owner: OperationPermit? = nil, bootNetworkOverride: NetworkMode? = nil,
                desktopMaintenance: Bool = false,
                bootPurpose: VMBootPurpose = .standard,
+               lowSpaceConfirmed: Bool = false,
                completion: ((Result<Void, Error>) -> Void)? = nil) {
         startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
                   bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,
-                  bootPurpose: bootPurpose, skipUpgrade: false, completion: completion)
+                  bootPurpose: bootPurpose, skipUpgrade: false, lowSpaceConfirmed: lowSpaceConfirmed, completion: completion)
     }
 
     func startImpl(displayPixels: CGSize?, bootText bootLabel: String?,
                            owner: OperationPermit?, bootNetworkOverride: NetworkMode?,
                            desktopMaintenance: Bool,
                            bootPurpose: VMBootPurpose,
-                           skipUpgrade: Bool,
+                           skipUpgrade: Bool, lowSpaceConfirmed: Bool = false,
                            completion: ((Result<Void, Error>) -> Void)?) {
         dispatchPrecondition(condition: .onQueue(.main))
         if desktopMaintenance, owner?.kind != .desktopApps || owner != operation || bootNetworkOverride != .offline {
@@ -325,6 +326,12 @@ extension AccountRuntime {
             completion?(.failure(RuntimeError(AccountTxn.Kind.configurePlugin.status)))
             return
         }
+        // This is a cold boot. Running sessions and waiters above must remain usable.
+        let free = store.availableBytes(paths.disk(id)) ?? store.availableBytes(paths.accountsDir)
+        if let free, free < HostDiskSpaceGuard.criticalBytes, !lowSpaceConfirmed {
+            completion?(.failure(RuntimeError(HostDiskSpaceGuard.startRefusal)))
+            return
+        }
         if needsYieldBeforeStartVM() {
             lastError = nil
             networkError = nil
@@ -354,7 +361,7 @@ extension AccountRuntime {
                 self.startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
                                bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,
                                bootPurpose: pending.bootPurpose, skipUpgrade: pending.skipUpgrade,
-                               completion: fanout)
+                               lowSpaceConfirmed: lowSpaceConfirmed, completion: fanout)
             }
             pendingStartYield = PendingStartYield(id: yieldID, bootNetworkOverride: bootNetworkOverride,
                                                   bootPurpose: bootPurpose, skipUpgrade: skipUpgrade,
@@ -374,7 +381,7 @@ extension AccountRuntime {
                case .matched = DesktopAppRegistration.inspect(in: directory, disk: paths.disk(id), root: paths.root) {
                 lastError = "无法保存桌面应用登记，请检查磁盘空间和写入权限后重试。"
             }
-            if !skipUpgrade, ordinary,
+            if !skipUpgrade, ordinary, (free ?? .max) >= HostDiskSpaceGuard.warningEnterBytes,
                beginUpgradeIfReady(registration: inspection, displayPixels: displayPixels, bootLabel: bootLabel,
                                    bootPurpose: bootPurpose, completion: completion) { return }
             if hostMemoryPressure() == .critical {

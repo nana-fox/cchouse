@@ -105,6 +105,7 @@ public struct DesktopAppManifest: Decodable, Equatable, Sendable {
 }
 
 public struct DesktopSpaceBudget: Equatable, Sendable {
+    public static let hostHeadroomBytes: UInt64 = 2 << 30
     public static let minimumBytes: UInt64 = 1_342_177_280
     public static let minimumInodes: UInt64 = 5_120
     public let guestBytes: UInt64

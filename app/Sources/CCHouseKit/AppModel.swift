@@ -49,7 +49,10 @@ final class AppModel: ObservableObject {
         }
     }
 
+    enum LowSpaceStart { case environment(announce: Bool), desktop }
+
     enum Dialog: Identifiable {
+        case lowDiskSpaceStart(AccountRuntime, UInt64, LowSpaceStart)
         case activeTerminal(AccountRuntime, ActiveTerminalAction, vm: UUID)
         case reset(AccountRuntime)
         case delete(AccountRuntime)
@@ -64,6 +67,7 @@ final class AppModel: ObservableObject {
         var id: String {
             switch self {
             case .activeTerminal(let r, let action, let vm): return "\(action)-\(r.id)-\(vm)"
+            case .lowDiskSpaceStart(let r, _, _): return "low-space-\(r.id)"
             case .reset(let r): return "reset-\(r.id)"
             case .delete(let r): return "delete-\(r.id)"
             case .repairPluginSettings(let r, _): return "repair-plugin-settings-\(r.id)"
@@ -273,6 +277,22 @@ final class AppModel: ObservableObject {
     private(set) var gatewayRestartRequired: Set<AccountID> = []
     private var desktopCatalogSink: AnyCancellable?
     private var lastWorkspaceTabs = Tab.standard
+    private var spaceTimer: Timer?
+    private var hostSpace = HostDiskSpaceGuard()
+    @Published private(set) var hostDiskSpaceWarning: String?
+
+    @discardableResult
+    func refreshHostDiskSpace() -> HostDiskSpaceGuard.Level {
+        guard let bytes = store.availableBytes(store.paths.accountsDir) else { return hostSpace.level }
+        let level = hostSpace.update(availableBytes: bytes)
+        let message = level == .normal ? nil : "Mac 可用空间仅剩 \(HostDiskSpaceGuard.formatGiB(bytes))，文件可能无法保存。请释放空间。"
+        if message != hostDiskSpaceWarning {
+            hostDiskSpaceWarning = message
+            if message == nil { baseSetup.notifyResourceAvailabilityChanged() }
+        }
+        return level
+    }
+
     private var toastTimer: Timer?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
@@ -392,6 +412,7 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
+        spaceTimer?.invalidate()
         toastTimer?.invalidate()
         if let sleepObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
@@ -519,6 +540,10 @@ final class AppModel: ObservableObject {
     }
 
     private func startRuntimeServices(paths: CCHPaths) {
+        refreshHostDiskSpace()
+        spaceTimer = mainTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.refreshHostDiskSpace()
+        }
         plugins.startRemovalRecovery()
         let server = ControlServer(path: paths.controlSocket, model: self)
         do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
@@ -574,6 +599,7 @@ final class AppModel: ObservableObject {
 
     func handleSystemWake() {
         guard !isQuitting else { return }
+        refreshHostDiskSpace()
         netWatcher.hostDidWake()
         runtimes.forEach { $0.handleHostWake() }
     }
@@ -784,7 +810,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Removes run/control.sock on quit so the CLI sees "not running" immediately.
-    func shutdownControl() { control?.stop(); control = nil }
+    func shutdownControl() { spaceTimer?.invalidate(); control?.stop(); control = nil }
 
     var selected: AccountRuntime? { runtimes.first { $0.id == selectedID } }
     func runtime(_ id: AccountID) -> AccountRuntime? { runtimes.first { $0.id == id } }
@@ -929,7 +955,7 @@ final class AppModel: ObservableObject {
 
     /// Offline provisioning runs a 4 GB VM; wait until no account VM or account transaction is active.
     var canProvisionBaseInBackground: Bool {
-        !isQuitting
+        !isQuitting && hostDiskSpaceWarning == nil
             && runtimes.allSatisfy { $0.vmState == .stopped && $0.operation == nil && $0.pluginBeingEdited == nil }
     }
 
@@ -1015,7 +1041,7 @@ final class AppModel: ObservableObject {
                                                paused: baseSetup.downloadPaused))
         if spec.autoStart && runtimes.isEmpty {
             startRuntimePreparation(automatic: true)
-        } else if baseAvailable, RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: baseSetup.manifest) {
+        } else if baseAvailable, refreshHostDiskSpace() == .normal, RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: baseSetup.manifest) {
             baseSetup.startBackgroundIfNeeded()
         }
     }
@@ -1347,8 +1373,38 @@ final class AppModel: ObservableObject {
         startFromInterface(rt, announce: prompt.action == .power)
     }
 
+    /// SwiftUI clears the alert binding after the button action returns.
+    func presentSpaceDialog(_ next: Dialog, for rt: AccountRuntime) {
+        guard dialog != nil else { dialog = next; return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isQuitting, self.canPresentGlobalSheet, self.runtime(rt.id) === rt else { return }
+            if case .lowDiskSpaceStart = next, rt.vmState != .stopped { return }
+            self.dialog = next
+        }
+    }
+
     private func startFromInterface(_ rt: AccountRuntime, announce: Bool) {
-        rt.start { [weak self, weak rt] result in
+        if rt.vmState == .stopped, case .critical(let bytes) = refreshHostDiskSpace() {
+            presentSpaceDialog(.lowDiskSpaceStart(rt, bytes, .environment(announce: announce)), for: rt)
+            return
+        }
+        bootFromInterface(rt, announce: announce, confirmed: false)
+    }
+
+    func confirmLowDiskSpaceStart(_ rt: AccountRuntime, action: LowSpaceStart) {
+        guard !isQuitting, sheet == nil, runtime(rt.id) === rt, rt.vmState == .stopped,
+              rt.powerControl.startRefusal == nil else { return }
+        switch action {
+        case .environment(let announce):
+            bootFromInterface(rt, announce: announce, confirmed: true)
+        case .desktop:
+            guard selected === rt else { return }
+            desktopCoordinator.openDesktop(rt, replacing: nil, lowSpaceConfirmed: true)
+        }
+    }
+
+    private func bootFromInterface(_ rt: AccountRuntime, announce: Bool, confirmed: Bool) {
+        rt.start(lowSpaceConfirmed: confirmed) { [weak self, weak rt] result in
             guard let self, let rt, !isQuitting, runtime(rt.id) === rt else { return }
             switch result {
             case .success: if announce { showToast("\(rt.config.displayName) 已就绪") }
@@ -1401,6 +1457,10 @@ final class AppModel: ObservableObject {
     }
 
     private func restartConfirmed(_ rt: AccountRuntime) {
+        if case .critical = refreshHostDiskSpace() {
+            showToast(HostDiskSpaceGuard.maintenanceRefusal)
+            return
+        }
         let label = "正在重启 \(rt.config.displayName)…"
         let accepted = rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
             guard let self, !self.isQuitting, !(error is CancellationError) else { return }
@@ -1646,6 +1706,10 @@ final class AppModel: ObservableObject {
     }
 
     func reset(_ rt: AccountRuntime) {
+        if case .critical = refreshHostDiskSpace() {
+            presentSpaceDialog(.error(HostDiskSpaceGuard.cloneRefusal), for: rt)
+            return
+        }
         guard lifecycleAllowed(rt), baseAvailable, !baseBlocksAccountActions else { return }
         let hadDesktopApp = desktopPresentation(for: rt).installed != nil
         let reportFailure: (Error) -> Void = { [weak self] error in

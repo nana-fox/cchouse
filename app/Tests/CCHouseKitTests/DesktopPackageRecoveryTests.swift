@@ -312,6 +312,27 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertTrue(f.channel.isConnected)
     }
 
+    func testFailedIncompleteJobRetainsInstallUntilVMStops() async throws {
+        let f = try Fixture(pending: true)
+        defer { f.close() }
+        let rt = f.runtime
+        let pending = try XCTUnwrap(f.record().pending)
+        try await f.serve { guest in
+            try await guest.handshake()
+            let query = try await guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, pending.jobID)
+            var snapshot = guest.snapshot(incomplete: true)
+            snapshot["job"] = ["job_id": pending.jobID, "app_id": DesktopGuest.appID,
+                               "kind": "install", "state": "failed", "code": "package_failed"]
+            try await guest.reply(query, snapshot)
+        }.value
+        try await eventually { rt.operation == nil && rt.desktopAppProjection.job?.state == .failed }
+        XCTAssertEqual(try f.record().pending, pending)
+        XCTAssertTrue(rt.store.desktopCatalog.hasActiveDesktopInstall)
+        rt.teardown(error: nil)
+        XCTAssertFalse(rt.store.desktopCatalog.hasActiveDesktopInstall)
+    }
+
     func testSuccessfulHandshakeDefersPendingJobUntilPermitReleased() async throws {
         let f = try Fixture(pending: true)
         defer { f.close() }

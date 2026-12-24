@@ -21,6 +21,8 @@ final class AccountStore {
     let convenienceRunLink: () -> URL
     /// Node secrets: `$CCHOUSE_HOME/secrets/` (0600 files); memory under tests.
     let secrets: SecretStore
+    var availableBytes: (URL) -> UInt64? = HostDiskSpaceGuard.availableBytes
+    var expandCloneDisk: (Int32, off_t) -> Int32 = ftruncate
     /// Test observer for durable steps. Called after the corresponding file operation returns.
     var diskCheckpoint: (String) -> Void = { _ in }
 

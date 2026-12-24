@@ -42,6 +42,18 @@ final class DesktopAppCatalog: ObservableObject {
     private var accountConfigSinks: [ObjectIdentifier: AnyCancellable] = [:]
     private var activeCacheDigests: Set<String> = []
     private var activeCacheDiskIDs: Set<String> = []
+    // Main-actor admission spans download and installation. The existing VM-bound
+    // pending job outlives a cancelled or timed-out host task until reconciliation.
+    var hasActiveDesktopInstall: Bool { hasActiveDesktopInstall(excludingPendingFor: nil) }
+
+    func hasActiveDesktopInstall(excludingPendingFor retry: AccountRuntime?) -> Bool {
+        // Only the coordinator may let a retry reach install() to reconcile its own job.
+        // A live host task still blocks admission, even on the same runtime.
+        accounts.allObjects.contains { rt in
+            rt === retry ? rt.desktopApps.installing : rt.desktopApps.installInProgress
+        }
+    }
+
     private var removingInFlight = false
 
     init(paths: CCHPaths) {

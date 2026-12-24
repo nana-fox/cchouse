@@ -357,6 +357,7 @@ final class UXMatrixTests: XCTestCase {
             case .wakeVerifying: banner = WakeVerifyingBanner.message
             case .connecting: banner = ConnectingBanner.message
             case .disconnect: banner = DisconnectBanner.title
+            case .hostSpace(let message): banner = message
             case .browserOpened: banner = "已打开网页"
             case .baseSetup: banner = "系统组件未就绪"
             case nil: banner = "—"
@@ -626,6 +627,8 @@ final class UXMatrixTests: XCTestCase {
             Row(surface: "概览 · 运行中授权", title: DesktopAppUX.grantTitle,
                 message: DesktopAppUX.grantMessage("示例环境"), action: DesktopAppRowSpec.Remedy.scheduleDesktop.title,
                 secondaryAction: "取消"),
+            Row(surface: "启动环境 · Mac 空间不足", title: DialogsModifier.confirmationTitle("启动", "示例环境"),
+                message: DialogsModifier.lowSpaceMessage(1 << 30), action: DialogsModifier.continueStart, secondaryAction: "取消"),
             Row(surface: "重置环境", title: DialogsModifier.confirmationTitle("重置", "示例环境"), message: DialogsModifier.resetMessage,
                 action: "重置", secondaryAction: DialogsModifier.resetBackupAction),
             Row(surface: "删除环境", title: DialogsModifier.confirmationTitle("删除", "示例环境"), message: DialogsModifier.deleteMessage,

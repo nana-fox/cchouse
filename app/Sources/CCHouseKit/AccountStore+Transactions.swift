@@ -176,6 +176,7 @@ extension AccountStore {
                 markRestorePending: Bool = false,
                 restoredFolderNames: [String] = []) throws -> AccountConfig {
         try ensureLayout()
+        try requireCloneSpace()
         try verifyLocalBaseForClone()
         return try withAccountLock { try baseLock.withLock {
             try ensureLayout()
@@ -191,6 +192,7 @@ extension AccountStore {
             default:
                 proxy = nil
             }
+            try requireCloneSpace()
             let base = try requireCloneBase()
             try requireVerifiedLocalBase()
             let fm = FileManager.default
@@ -222,7 +224,7 @@ extension AccountStore {
                 try fm.createDirectory(at: dir.appendingPathComponent("logs"), withIntermediateDirectories: false,
                                        attributes: [.posixPermissions: 0o700])
                 diskCheckpoint("create.logs")
-                try cloneDisks(in: dir, operation: "create")
+                try cloneDisks(in: dir, base: base, operation: "create")
                 try DesktopAppRegistration.recordFreshClone(in: dir, root: paths.root)
                 if network == .fixedNode {
                     if let secret {
@@ -422,9 +424,28 @@ extension AccountStore {
         }
     }
 
-    private func cloneDisks(in dir: URL, operation: String) throws {
+    private func requireCloneSpace() throws {
+        if let free = availableBytes(paths.accountsDir), free < HostDiskSpaceGuard.criticalBytes {
+            throw RuntimeError(HostDiskSpaceGuard.cloneRefusal)
+        }
+    }
+
+    // diskID identifies the provisioning inputs. The local disk and EFI hashes are
+    // independently verified by requireVerifiedLocalBase before publication.
+    static func shouldExpandFreshClone(_ base: BaseManifest) -> Bool {
+        guard base.disk.sizeBytes == 12 << 30 else { return false }
+        switch (base.version, base.diskID) {
+        case ("13.20261215.1", "b888483b5cc4f9892a2f882e149191e74cc921a5b9e9d21a4929c1ce2495106f"),
+             ("13.20261221.1", "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2"):
+            return true
+        default: return false
+        }
+    }
+
+    private func cloneDisks(in dir: URL, base: BaseManifest, operation: String) throws {
         let disk = dir.appendingPathComponent("disk.raw"), efi = dir.appendingPathComponent("efi.nvram")
         try FileOps.clone(paths.baseDisk, to: disk)
+        let source = try ProvisioningMedia.fingerprint(disk)
         diskCheckpoint(operation + ".cloneDisk")
         chmod(disk.path, 0o600)
         diskCheckpoint(operation + ".diskMode")
@@ -433,6 +454,17 @@ extension AccountStore {
         diskCheckpoint(operation + ".cloneEFI")
         chmod(efi.path, 0o600)
         diskCheckpoint(operation + ".efiMode")
+        guard Self.shouldExpandFreshClone(base) else { return }
+        let fd = open(disk.path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        let clone = try ProvisioningMedia.fingerprint(fd)
+        guard clone.links == 1, clone.size == base.disk.sizeBytes,
+              clone.device == source.device, clone.inode == source.inode,
+              try clone == ProvisioningMedia.fingerprint(disk) else { throw ProvisioningError.invalidComponents }
+        guard expandCloneDisk(fd, 24 << 30) == 0, fsync(fd) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     // MARK: - Media reset and backup
@@ -445,9 +477,11 @@ extension AccountStore {
     func reset(_ id: AccountID, owner: AccountTxn.Permit? = nil,
                checkpoint: (ResetCheckpoint) throws -> Void = { _ in }) throws -> AccountConfig {
         try ensureLayout()
+        try requireCloneSpace()
         try verifyLocalBaseForClone()
         return try withAccountLock { try baseLock.withLock {
             try ensureLayout()
+            try requireCloneSpace()
             let base = try requireCloneBase()
             try requireVerifiedLocalBase()
             let original = try load(id)
@@ -457,11 +491,7 @@ extension AccountStore {
             let journal = transactionDirectory(id)
             diskCheckpoint("reset.directory")
             try backupMedia(record, disk: "old-disk.raw", efi: "old-efi.nvram", hadEFI: hadEFI)
-            try FileOps.clone(paths.baseDisk, to: journal.appendingPathComponent("disk.raw"))
-            diskCheckpoint("reset.cloneDisk")
-            try FileOps.clone(paths.baseEFI, to: journal.appendingPathComponent("efi.nvram"))
-            try requireVerifiedLocalBase()
-            diskCheckpoint("reset.cloneEFI")
+            try cloneDisks(in: journal, base: base, operation: "reset")
             try mark(.prepared, in: &record)
             diskCheckpoint("reset.prepared")
             try checkpoint(.beforeConfig)

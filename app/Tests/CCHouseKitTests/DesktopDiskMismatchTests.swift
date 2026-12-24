@@ -174,6 +174,26 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertNotEqual(try DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id))?.diskGeneration, old.diskGeneration)
     }
 
+    func testLowSpaceAfterGrantDismissalAllowsEnvironmentOnly() async throws {
+        let (model, root, rt, _, bytes) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        model.store.availableBytes = { _ in 1 << 30 }
+        rt.hostMemoryPressure = { .normal }
+        var boots = [VMBootPurpose]()
+        rt.onStartVMForTesting = { _, purpose, _ in boots.append(purpose); return true }
+        model.powerToggle(rt)
+        guard case .desktopGrant(let grant) = model.dialog else { return XCTFail("missing grant") }
+        model.acceptDesktopGrant(grant, allow: false)
+        model.dialog = nil
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        guard case .lowDiskSpaceStart(let target, _, let action) = model.dialog else { return XCTFail("missing risk prompt") }
+        XCTAssertTrue(boots.isEmpty)
+        model.confirmLowDiskSpaceStart(target, action: action)
+        model.dialog = nil
+        XCTAssertEqual(boots, [.standard])
+        XCTAssertEqual(try Data(contentsOf: rt.paths.accountDesktopAppsFile(rt.id)), bytes)
+    }
+
     func testLegacyPowerCancelEnvironmentOnlyAndConcurrentStartThenRestart() throws {
         let (model, root, rt, _, bytes) = try makeAccountFixture(legacy: true)
         defer { dispose(model, root) }

@@ -3286,6 +3286,11 @@ final class UXSnapshotTests: XCTestCase {
         try shot("banner-disconnect", DisconnectBanner(rt: disconnected).frame(width: 720), model: model)
         try shot("banner-connecting", ConnectingBanner(rt: disconnected).frame(width: 720), model: model)
         try shot("banner-connecting-dark", ConnectingBanner(rt: disconnected).frame(width: 720), model: model, dark: true)
+        for dark in [false, true] {
+            try shot(dark ? "banner-host-space-dark" : "banner-host-space",
+                     HostSpaceBanner(message: "Mac 可用空间仅剩 1.0 GiB，文件可能无法保存。请释放空间。")
+                         .frame(width: 720), model: model, dark: dark)
+        }
         try shot("banner-wake-verifying", WakeVerifyingBanner().frame(width: 720), model: model)
         let running = AccountRuntime(config: fixed, store: model.store)
         running.setVMStateForTesting(.running)

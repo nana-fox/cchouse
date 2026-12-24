@@ -578,6 +578,53 @@ final class VolumeIdentityTests: XCTestCase {
         XCTAssertEqual(inspect(store).matchedRecord?.disk, grant.current)
     }
 
+    func testResetDoesNotAuthorizeExternalReplacementOrRewriteDamagedRegistration() throws {
+        let store = try makeStore()
+        let file = store.paths.accountDesktopAppsFile(id)
+        let disk = store.paths.disk(id)
+        let old = try Data(contentsOf: file)
+        store.diskCheckpoint = { step in
+            if step == "reset.installEFI" {
+                do { try Data("other".utf8).write(to: disk, options: .atomic) }
+                catch { XCTFail("replacement failed") }
+            }
+        }
+        XCTAssertThrowsError(try store.reset(id))
+        XCTAssertTrue(store.transactionPending(id))
+        XCTAssertEqual(try Data(contentsOf: file), old)
+        XCTAssertNil(inspect(store).matchedRecord)
+        let damaged = Data("damaged".utf8)
+        try overwrite(file, with: damaged)
+        let (fresh, recovery) = relaunch(store)
+        XCTAssertEqual(recovery.resetRecovered, [id])
+        XCTAssertEqual(try Data(contentsOf: file), damaged)
+        XCTAssertEqual(inspect(fresh), .unreadable)
+    }
+
+    func testResetRegistrationWriteFailureKeepsCommitForReplay() throws {
+        let store = try makeStore()
+        let old = try XCTUnwrap(inspect(store).matchedRecord)
+        let directory = store.paths.accountDir(id)
+        defer { _ = chmod(directory.path, 0o700) }
+        store.diskCheckpoint = { step in
+            if step == "reset.installEFI" { XCTAssertEqual(chmod(directory.path, 0o500), 0) }
+        }
+        XCTAssertThrowsError(try store.reset(id))
+        XCTAssertTrue(store.transactionPending(id))
+        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        XCTAssertEqual(inspect(store), .diskMismatch(old))
+        try renumberRegistration(store.paths.accountDesktopAppsFile(id))
+        let (fresh, recovery) = relaunch(store)
+        XCTAssertEqual(recovery.resetRecovered, [id])
+        let replacement = try XCTUnwrap(inspect(fresh).matchedRecord)
+        XCTAssertEqual(replacement.accountInstance, old.accountInstance)
+        XCTAssertNotEqual(replacement.disk, old.disk)
+        XCTAssertTrue(replacement.neverAdmitted)
+        XCTAssertFalse(fresh.transactionPending(id))
+        XCTAssertTrue(relaunch(fresh).1.resetRecovered.isEmpty)
+        XCTAssertEqual(inspect(fresh), .matched(replacement))
+    }
+
     func testResetCleanupFinishesAfterDeviceRenumbering() throws {
         let store = try makeStore()
         try interruptResetCleanup(store)

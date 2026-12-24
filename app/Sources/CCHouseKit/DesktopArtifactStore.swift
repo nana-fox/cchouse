@@ -549,15 +549,19 @@ struct DesktopArtifactStore: Sendable {
         }
         if let accountDisk {
             let budget = try Self.spaceBudget(new: verified, coexisting: prepared.previous?.manifest)
+            let required = try Self.hostRequiredBytes(budget.hostGrowth, target: .accountDisk)
             var metadata = stat()
             guard lstat(accountDisk.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG
-            else { throw DesktopSpaceFailure.checkFailed(target: .host(.accountDisk, requiredBytes: budget.hostGrowth)) }
+            else { throw DesktopSpaceFailure.checkFailed(target: .host(.accountDisk, requiredBytes: required)) }
             if try PluginFiles.stat(staging.fd).st_dev == metadata.st_dev {
                 missing = try Self.sumSpace(missing, budget.hostGrowth, target: .cache)
             } else {
-                try checkHostDiskSpace(accountDisk, bytes: budget.hostGrowth, target: .accountDisk)
+                try checkHostDiskSpace(accountDisk, bytes: required, target: .accountDisk)
             }
         }
+        // Sum downloads and growth first when they share a volume. Each volume
+        // needs just one reserve even when the old and new apps coexist.
+        missing = try Self.hostRequiredBytes(missing, target: .cache)
         if let hostSpaceOverride {
             try hostSpaceOverride(.cache, missing)
         } else {
@@ -897,7 +901,8 @@ struct DesktopArtifactStore: Sendable {
             let lease = try bundle(descriptor.digest, in: apps, matching: selection)
             let previous = try previousDigest.map { try bundle($0, in: apps, matching: nil) }
             let budget = try Self.spaceBudget(new: lease.manifest, coexisting: previous?.manifest)
-            try checkHostDiskSpace(disk, bytes: budget.hostGrowth, target: .accountDisk)
+            let required = try Self.hostRequiredBytes(budget.hostGrowth, target: .accountDisk)
+            try checkHostDiskSpace(disk, bytes: required, target: .accountDisk)
             return try reserve(lease, budget)
         }
     }
@@ -972,8 +977,14 @@ struct DesktopArtifactStore: Sendable {
         do {
             return try DesktopSpaceBudget(new: new, coexisting: old)
         } catch DesktopAppError.insufficientSpace {
-            throw DesktopSpaceFailure.checkFailed(target: .host(.accountDisk, requiredBytes: DesktopSpaceBudget.minimumBytes))
+            throw DesktopSpaceFailure.checkFailed(target: .host(.accountDisk, requiredBytes: minimumHostBytes))
         }
+    }
+
+    static let minimumHostBytes = DesktopSpaceBudget.minimumBytes + DesktopSpaceBudget.hostHeadroomBytes
+
+    static func hostRequiredBytes(_ bytes: UInt64, target: DesktopSpaceFailure.HostTarget) throws -> UInt64 {
+        try sumSpace(bytes, DesktopSpaceBudget.hostHeadroomBytes, target: target)
     }
 
     private static func sumSpace(_ lhs: UInt64, _ rhs: UInt64,
