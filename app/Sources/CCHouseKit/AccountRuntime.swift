@@ -329,6 +329,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var onGuestEvent: ((AccountRuntime, GuestProtocol.Event) -> Void)?
     var onExternalSessionsRevoked: (() -> Void)?
     @Published var guestBuild: String?
+    @Published var guestSpace: GuestSpace?
     @Published var claude: ClaudeStatus?
     /// `claude_status` could not be read after retries (guestd slow / claude missing).
     @Published var claudeStatusError: String?

@@ -1251,9 +1251,13 @@ final class AccountDesktopApps {
         space = os.statvfs('/')
         if space.f_frsize <= 0:
             sys.exit(2)
+        available = space.f_frsize * space.f_bavail
+        if sys.argv[1] == 'free':
+            tenths = available * 10 // (1 << 30)
+            sys.exit(20 + tenths if tenths < 50 else 60 + min(tenths // 5, 60))
         need_bytes = int(sys.argv[1])
         need_inodes = int(sys.argv[2])
-        low_bytes = space.f_frsize * space.f_bavail < need_bytes
+        low_bytes = available < need_bytes
         low_inodes = space.f_favail < need_inodes
         if low_bytes and low_inodes:
             sys.exit(12)
@@ -1266,18 +1270,27 @@ final class AccountDesktopApps {
         sys.exit(2)
     """
 
+    private func runGuestSpaceCheck(_ arguments: [String]) async throws -> Int32 {
+        guard let runtime else { throw DesktopAppError.unavailable }
+        let command = ["/usr/bin/python3", "-I", "-c", Self.guestSpaceCheckScript] + arguments
+        if let guestSpaceExec { return try await guestSpaceExec(runtime, command, 5) }
+        return try await runtime.execGuest(command, timeout: 5)
+    }
+
+    nonisolated static let guestFreeReadingLimit: UInt64 = 30 << 30
+
+    /// GuestExec discards stdout. Reserve 20...69 for tenths below 5 GiB and 70...120 for
+    /// half-GiB steps up to 30 GiB. Round down and keep clear of command errors and signal exits.
+    func guestFreeBytes() async -> UInt64? {
+        guard let code = try? await runGuestSpaceCheck(["free"]), (20...120).contains(code) else { return nil }
+        let tenths = code < 70 ? code - 20 : (code - 60) * 5
+        return UInt64(tenths) * (1 << 30) / 10
+    }
+
     private func checkGuestSpace(bytes: UInt64, inodes: UInt64) async throws {
-        guard let runtime else {
-            throw DesktopSpaceFailure.checkFailed(target: .account(requiredBytes: bytes, requiredInodes: inodes))
-        }
-        let command = ["/usr/bin/python3", "-I", "-c", Self.guestSpaceCheckScript, String(bytes), String(inodes)]
         let code: Int32
         do {
-            if let guestSpaceExec {
-                code = try await guestSpaceExec(runtime, command, 5)
-            } else {
-                code = try await runtime.execGuest(command, timeout: 5)
-            }
+            code = try await runGuestSpaceCheck([String(bytes), String(inodes)])
         } catch is CancellationError {
             throw CancellationError()
         } catch {

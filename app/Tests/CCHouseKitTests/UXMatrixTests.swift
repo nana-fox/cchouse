@@ -1415,6 +1415,31 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    /// 概览's space note (#614): two amounts and which side to clean, only while it helps.
+    func testOverviewSpaceMatrix() throws {
+        struct Row: Encodable { let id: String; let note: String? }
+        let low: UInt64 = 858_993_459, plenty: UInt64 = 80 << 30, cap = AccountDesktopApps.guestFreeReadingLimit
+        func row(_ id: String, _ guest: UInt64?, _ guestLow: Bool, _ mac: UInt64?, _ macLow: Bool, unreadable: Bool = false) -> Row {
+            Row(id: id, note: OverviewSpec.spaceNote(guestFree: guest, guestLow: guestLow, guestUnreadable: unreadable,
+                                                     macFree: mac, macLow: macLow))
+        }
+        let rows = [
+            row("充足", cap, false, plenty, false),
+            row("环境不足", low, true, plenty, false),
+            row("Mac 不足", cap, false, 3 << 30, true),
+            row("两边都不足", low, true, 3 << 30, true),
+            row("环境读不到", nil, false, plenty, false, unreadable: true),
+            row("Mac 读不到", 20 << 30, false, nil, false),
+            row("环境不足，Mac 读不到", low, true, nil, false),
+            row("已关机，Mac 充足", nil, false, plenty, false),
+            row("已关机，Mac 不足", nil, false, 3 << 30, true),
+        ]
+        XCTAssertEqual(rows.filter { $0.note == nil }.map(\.id), ["充足", "已关机，Mac 充足"])
+        try assertSheetMatrix("overview-space", title: "概览 · 空间提示", rows: rows, headers: ["状态", "提示"]) {
+            [$0.id, $0.note?.replacingOccurrences(of: "\n", with: "<br>") ?? "不显示"]
+        }
+    }
+
     /// 概览「Claude 账号」card (docs/ux/README.md「概览 Claude 卡片」, Issues #161 / #169): Claude Code wins, a
     /// browser session (with its email and plan when guestd could verify them) shows only while running, and
     /// neither a stopped nor an offline account loses its gate.

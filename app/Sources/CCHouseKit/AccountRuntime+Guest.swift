@@ -35,6 +35,7 @@ extension AccountRuntime {
             // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.pingEpoch = UUID()
+            self.guestSpace = GuestSpace(vm: readyVM, freeBytes: nil, low: false)
             self.resetClaudeQuery()
             self.claudeStatusError = "环境连接已断开，等待重连"
             self.lastSyncedGuestTimeZone = nil
@@ -403,6 +404,29 @@ extension AccountRuntime {
                 }
             }
         }
+    }
+
+    /// One reading of the environment's own disk, valid only for the VM it came from.
+    struct GuestSpace: Equatable {
+        static let warningEnterBytes: UInt64 = 2 << 30
+        static let warningExitBytes: UInt64 = 5 << 29
+        let vm: UUID
+        let freeBytes: UInt64?
+        let low: Bool
+    }
+
+    /// Never starts the environment, and leaves it alone while it is connecting or an operation owns it.
+    func refreshGuestSpace() async {
+        guard let vm = readyVM, acceptsReadyVM(vm), guest.isConnected,
+              operation == nil, lifecycleRefusal == nil else { return }
+        let epoch = pingEpoch
+        let free = await desktopApps.guestFreeBytes()
+        guard !Task.isCancelled, acceptsReadyVM(vm), pingEpoch == epoch, guest.isConnected,
+              operation == nil, lifecycleRefusal == nil else { return }
+        let wasLow = guestSpace?.vm == vm && guestSpace?.low == true
+        let limit = wasLow ? GuestSpace.warningExitBytes : GuestSpace.warningEnterBytes
+        let reading = GuestSpace(vm: vm, freeBytes: free, low: free.map { $0 < limit } ?? false)
+        if reading != guestSpace { guestSpace = reading }
     }
 
     func retryIfCurrent(instance: UUID, epoch: UUID, ticket: UUID) {

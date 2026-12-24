@@ -27,6 +27,9 @@ struct OverviewView: View {
                 if rt.restorePending {
                     NoteBox(tone: .amber, text: Self.restorePendingNote)
                 }
+                if let note = model.spaceNote(for: rt) {
+                    NoteBox(tone: .amber, text: note)
+                }
                 if twoColumn {
                     HStack(alignment: .top, spacing: 16) {
                         NodeCard(rt: rt, compact: true)
@@ -63,6 +66,13 @@ struct OverviewView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
+        .task(id: rt.guest.isConnected ? rt.readyVM : nil) {
+            guard let vm = rt.readyVM else { return }
+            while !Task.isCancelled, rt.acceptsReadyVM(vm), rt.guest.isConnected {
+                await rt.refreshGuestSpace()
+                try? await Task.sleep(for: .seconds(rt.guestSpace?.vm == vm ? 30 : 2))
+            }
+        }
     }
 
     static let restorePendingNote = "备份恢复未完成，登录状态可能不完整。需要重新恢复时，从环境菜单删除后再恢复。"
