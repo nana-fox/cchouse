@@ -431,6 +431,38 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upgrade["pending_files"](files)
 
+    def test_only_gtk_portal_uses_statx_fallback_and_accepts_its_old_dropin(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root).resolve()
+            files, _, _ = remap_managed_state(base)
+            gtk = base / "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf"
+            stock = b"[Service]\nSlice=session.slice\n"
+            self.assertEqual([p for p, spec in files.items() if b"SystemCallFilter=" in spec[0]], [gtk])
+            data, mode, _, _, hashes = files[gtk]
+            guestd_conf = GUEST_IMAGE.parent / "rust/cch-guestd/src/linux/cch-portal-gtk.conf"
+            self.assertEqual(data, guestd_conf.read_bytes())
+            self.assertIn(b"SystemCallFilter=~statx:ENOSYS", data.splitlines())
+            self.assertEqual(hashes, (hashlib.sha256(stock).hexdigest(),))
+            gtk.parent.mkdir(parents=True)
+            with patch.object(Path, "lstat", emulated_lstat(base)):
+                pending = upgrade["pending_files"]
+                self.assertEqual(pending({gtk: files[gtk]}), [gtk])
+                gtk.write_bytes(stock)
+                gtk.chmod(mode)
+                self.assertEqual(pending({gtk: files[gtk]}), [gtk])
+                gtk.write_bytes(data)
+                self.assertEqual(pending({gtk: files[gtk]}), [])
+                for path, spec in files.items():
+                    if path != gtk and spec[0] == stock:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                        path.chmod(mode)
+                        with self.assertRaises(ValueError):
+                            pending({path: spec})
+                gtk.write_bytes(stock + b"# custom\n")
+                with self.assertRaises(ValueError):
+                    pending({gtk: files[gtk]})
+
     def test_legacy_whitelist_shape_and_exclusions(self):
         legacy = upgrade["LEGACY"]
         self.assertEqual(
@@ -438,6 +470,7 @@ class UpgradeTests(unittest.TestCase):
             {
                 "cch-chromium",
                 "cch-desktop-session-probe",
+                "cch-portal-gtk.conf",
                 "cch-guestd.service",
                 "openbox-rc.xml",
                 "openbox-autostart",

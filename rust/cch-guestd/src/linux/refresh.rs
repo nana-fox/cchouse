@@ -115,8 +115,9 @@ const CCH_SESSION_SLICE_CONF_BYTES: &[u8] =
 const OPENBOX_RC_XML_BYTES: &[u8] =
     include_bytes!("../../../../guest-image/files/openbox-rc.xml");
 
-const SESSION_SLICE_STOCK_SHA256: &[&str] =
-    &["21550109710f30b5042fd4d01bf79046594ae258891c564fb64b4f8612c0aabf"];
+const SESSION_SLICE_SHA256: &str =
+    "21550109710f30b5042fd4d01bf79046594ae258891c564fb64b4f8612c0aabf";
+const SESSION_SLICE_STOCK_SHA256: &[&str] = &[SESSION_SLICE_SHA256];
 
 /// Allowlisted stock guest files managed on boot.
 pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
@@ -174,8 +175,11 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         rel_path: "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
         ownership: Ownership::Root,
         mode: 0o644,
-        target_bytes: CCH_SESSION_SLICE_CONF_BYTES,
-        known_stock_sha256: SESSION_SLICE_STOCK_SHA256,
+        target_bytes: include_bytes!("cch-portal-gtk.conf"),
+        known_stock_sha256: &[
+            SESSION_SLICE_SHA256,
+            "ce2fbc616c9aeeb6a33b1b954e3812704128c138120a874d013df8de80386b82",
+        ],
         post_refresh: PostRefresh::SystemdUserReload,
     },
     ManagedFile {
@@ -871,7 +875,7 @@ mod tests {
         ),
         (
             "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
-            "cch-session-slice.conf",
+            "cch-portal-gtk.conf",
         ),
         (
             "etc/systemd/user/xdg-document-portal.service.d/90-cch-desktop.conf",
@@ -885,7 +889,7 @@ mod tests {
     ];
 
     #[test]
-    fn managed_manifest_matches_repo_guest_image_files_byte_for_byte() {
+    fn managed_manifest_matches_stock_sources_byte_for_byte() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -900,11 +904,17 @@ mod tests {
             assert!(seen.insert((entry.ownership as u8, entry.rel_path)));
             assert_eq!(entry.mode & !0o0777, 0);
 
-            let disk_bytes = fs::read(files_dir.join(source_name)).unwrap();
+            // The GTK override ships with guestd, independently of the base image.
+            let source = if *source_name == "cch-portal-gtk.conf" {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/linux").join(source_name)
+            } else {
+                files_dir.join(source_name)
+            };
+            let disk_bytes = fs::read(&source).unwrap();
             assert_eq!(
                 entry.target_bytes,
                 disk_bytes.as_slice(),
-                "manifest bytes diverged from guest-image/files/{source_name}"
+                "manifest bytes diverged from {}", source.display()
             );
 
             let current_hash = sha256_hex(&disk_bytes);
@@ -1408,6 +1418,31 @@ mod tests {
         for (path, ino) in before_inodes {
             assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), ino);
         }
+    }
+
+    #[test]
+    fn gtk_portal_refresh_migrates_only_the_stock_dropin() {
+        let root = TempRoot::new("gtk-portal");
+        let ids = current_ids();
+        let gtk = MANAGED_FILES
+            .iter()
+            .find(|entry| {
+                entry.rel_path == "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf"
+            })
+            .unwrap();
+        let refresh = || refresh_entry_in_root(&root.0, Path::new("home/claude"), gtk, ids).unwrap();
+        let path = root.write_file(gtk.rel_path, CCH_SESSION_SLICE_CONF_BYTES, 0o644);
+        assert_eq!(refresh(), RefreshOutcome::Refreshed);
+        let config = fs::read_to_string(&path).unwrap();
+        assert!(config.lines().any(|line| line == "Slice=session.slice"));
+        assert!(config.lines().any(|line| line == "SystemCallFilter=~statx:ENOSYS"));
+        assert_eq!(refresh(), RefreshOutcome::UpToDate);
+        fs::write(&path, b"[Service]\n# custom\n").unwrap();
+        assert_eq!(refresh(), RefreshOutcome::UserModified);
+        assert_eq!(fs::read(&path).unwrap(), b"[Service]\n# custom\n");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(refresh(), RefreshOutcome::Missing);
+        assert!(!path.exists());
     }
 
     #[test]
