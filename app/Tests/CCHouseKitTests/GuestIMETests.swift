@@ -21,20 +21,24 @@ final class GuestDisplayViewIMETests: XCTestCase {
 
         /// Next `count` `scroll` requests.
         func scrollRequests(_ count: Int, timeout: TimeInterval = 2) -> [[String: Any]] {
-            requests(count, timeout: timeout) { ($0["op"] as? String) == "scroll" }
+            // The view coalesces wheel events on the main queue. Keep it running
+            // until the request arrives, including when the runner is under load.
+            requests(count, timeout: timeout, pumpMain: true) { ($0["op"] as? String) == "scroll" }
         }
 
-        private func requests(_ count: Int, timeout: TimeInterval, matching: ([String: Any]) -> Bool) -> [[String: Any]] {
+        private func requests(_ count: Int, timeout: TimeInterval, pumpMain: Bool = false, matching: ([String: Any]) -> Bool) -> [[String: Any]] {
             var out: [[String: Any]] = []
             let deadline = Date().addingTimeInterval(timeout)
             while out.count < count, Date() < deadline {
-                out += takeLines(matching: matching)
-                if out.count >= count { break }
                 var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                if poll(&ready, 1, 50) == 1 {
+                if pumpMain { RunLoop.main.run(until: min(deadline, Date().addingTimeInterval(0.01))) }
+                if poll(&ready, 1, pumpMain ? 0 : 50) == 1 {
                     var chunk = [UInt8](repeating: 0, count: 64 * 1024)
                     let n = read(fd, &chunk, chunk.count)
-                    if n > 0 { buffer.append(contentsOf: chunk[0..<n]) }
+                    if n > 0 {
+                        buffer.append(contentsOf: chunk[0..<n])
+                        out += takeLines(matching: matching)
+                    }
                 }
             }
             return out
@@ -987,15 +991,13 @@ final class GuestDisplayViewIMETests: XCTestCase {
         let event = preciseScrollEvent(dy: 40)
         XCTAssertTrue(event.hasPreciseScrollingDeltas)
         h.view.scrollWheel(with: event)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 
-        XCTAssertEqual(h.rt.guestScroll, .unknown, "pause error before first scroll must not degrade to fallback")
         XCTAssertTrue(h.guestd.scrollRequests(1, timeout: 0.1).isEmpty)
+        XCTAssertEqual(h.rt.guestScroll, .unknown, "pause error before first scroll must not degrade to fallback")
 
         // Once the operation completes, trackpad scrolling succeeds over uinput.
         h.rt.guest.setInteractionsAllowed(true)
         h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let scrollReq = try XCTUnwrap(h.guestd.scrollRequests(1, timeout: 1).first)
         XCTAssertEqual(scrollReq["op"] as? String, "scroll")
         h.answer(scrollReq)
@@ -1004,13 +1006,12 @@ final class GuestDisplayViewIMETests: XCTestCase {
         // Another pause after uinput is established also preserves .uinput.
         h.rt.guest.setInteractionsAllowed(false)
         h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(h.guestd.scrollRequests(1, timeout: 0.1).isEmpty)
         XCTAssertEqual(h.rt.guestScroll, .uinput, "pause error must not permanently degrade hi-res scroll to fallback")
         h.rt.guest.setInteractionsAllowed(true)
 
         // A real guestd rejection still falls back to wheel-line emulation.
         h.view.scrollWheel(with: preciseScrollEvent(dy: 40))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let unsupported = try XCTUnwrap(h.guestd.scrollRequests(1, timeout: 1).first)
         h.answer(unsupported, error: "unknown op")
         XCTAssertEqual(h.rt.guestScroll, .fallback)

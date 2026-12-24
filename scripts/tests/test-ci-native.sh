@@ -73,7 +73,9 @@ elif tool == 'python3':
         if os.environ.get('TEST_CONCURRENCY_DIR'):
             cdir = Path(os.environ['TEST_CONCURRENCY_DIR'])
             (cdir / 'shell-started').write_text('1')
-            deadline = time.monotonic() + 5.0
+            # The foreground runner creates and mounts a real APFS image before
+            # entering the Swift stub. Keep both overlap markers mandatory.
+            deadline = time.monotonic() + 180.0
             while time.monotonic() < deadline and not (cdir / 'swift-test-started').exists():
                 time.sleep(0.02)
             assert (cdir / 'swift-test-started').exists(), 'macOS shell runner did not overlap with swift test'
