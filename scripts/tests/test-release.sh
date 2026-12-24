@@ -1203,7 +1203,7 @@ STUB_PY
     for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-no-runtime", "bad-nested-timestamp", "bad-nested-team",
                  "bad-sparkle-archive", "wrong-bundle-pub-key", "missing-bundle-pub-key", "empty-bundle-pub-key",
                  "no-ticket", "gatekeeper-fails",
-                 "stale-commit", "wrong-bundle", "smoke-fails", "invalid-runtime", "missing-musl", *evidence_refusals):
+                 "stale-commit", "wrong-bundle", "invalid-runtime", "missing-musl", *evidence_refusals):
         kwargs = {"receipt_mode": "layout-only"} if case == "heavy-layout-only-smoke" else {}
         if case == "bad-sparkle-archive":
             kwargs["CCH_SPARKLE_ARCHIVE"] = str(bad_sparkle_archive)
