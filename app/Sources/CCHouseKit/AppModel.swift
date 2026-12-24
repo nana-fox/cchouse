@@ -118,7 +118,6 @@ final class AppModel: ObservableObject {
         willSet { if newValue != selectedID { selected?.vmView?.invalidateShortcutRouting() } }
         didSet { if oldValue != selectedID { selectionChanged() } }
     }
-    var sidebarDefaults = UserDefaults.standard
     @Published var serviceID: String?
     @Published var tab: Tab = .overview {
         didSet {
@@ -314,7 +313,8 @@ final class AppModel: ObservableObject {
          hostActivation: PluginHostActivation? = nil, makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil,
          baseSetupInputs: BaseSetup.Inputs? = nil, updater: (any AppUpdating)? = nil,
          netWatcherDebounce: TimeInterval = 2,
-         hostCurrentPathProvider: (@Sendable () -> NetworkChangeFilter.Signature)? = nil) throws {
+         hostCurrentPathProvider: (@Sendable () -> NetworkChangeFilter.Signature)? = nil,
+         legacySidebarDefaults: UserDefaults? = nil) throws {
         self.netWatcherDebounce = netWatcherDebounce
         self.hostCurrentPathProvider = hostCurrentPathProvider
         store = AccountStore(paths: paths, secrets: secrets, hostActivation: hostActivation)
@@ -345,6 +345,7 @@ final class AppModel: ObservableObject {
         }
         runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store) }
         runtimes.forEach(wire)
+        if let defaults = legacySidebarDefaults ?? Self.legacySidebarDefaults(for: paths) { importSidebarItems(from: defaults) }
         reconcileRecoveredSidebarItems()
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self

@@ -237,10 +237,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
     /// Issue #587: real key events through the hosted sidebar. Arrows only move the focus; Return and Space enter.
     func testSidebarArrowsMoveFocusAndOnlyReturnOrSpaceEnters() async throws {
         let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
-        let suite = "sidebar-keys-" + UUID().uuidString
-        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            model.sidebarDefaults.removePersistentDomain(forName: suite)
             model.plugins.cancelRecovery()
             model.shutdownControl()
         }
@@ -291,10 +288,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
     func testSidebarFocusLeavesHiddenAndRemovedExtensions() async throws {
         let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
-        let suite = "sidebar-focus-" + UUID().uuidString
-        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            model.sidebarDefaults.removePersistentDomain(forName: suite)
             model.plugins.cancelRecovery()
             model.shutdownControl()
         }
@@ -329,14 +323,94 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertEqual(model.tab, .overview)
     }
 
+    /// Issue #594: same environment and extension IDs in two data roots.
+    func testHiddenSidebarItemsStayInTheirDataRoot() throws {
+        let accounts = [("acct1", NetworkMode.fixedNode, Self.diskA)]
+        let (first, firstPaths, _) = try makeModel(accounts: accounts)
+        let (second, secondPaths, _) = try makeModel(accounts: accounts)
+        defer { for model in [first, second] { model.plugins.cancelRecovery(); model.shutdownControl() } }
+        let item = SidebarDestination.tab(.application)
+        for (here, there) in [(first, second), (second, first)] {
+            here.setSidebarVisibility(false, for: item, in: here.runtimes[0])
+            XCTAssertFalse(here.sidebarVisible(item, in: here.runtimes[0]))
+            XCTAssertTrue(there.sidebarVisible(item, in: there.runtimes[0]))
+            there.setSidebarVisibility(false, for: item, in: there.runtimes[0])
+            here.setSidebarVisibility(true, for: item, in: here.runtimes[0])
+            XCTAssertFalse(there.sidebarVisible(item, in: there.runtimes[0]), "Showing it here must not show it there")
+            here.setSidebarVisibility(false, for: item, in: here.runtimes[0])
+            here.forgetSidebarPreferences(for: here.runtimes[0])
+            XCTAssertTrue(here.sidebarVisible(item, in: here.runtimes[0]))
+            XCTAssertFalse(there.sidebarVisible(item, in: there.runtimes[0]), "Deleting an environment only clears its own root")
+            there.setSidebarVisibility(true, for: item, in: there.runtimes[0])
+        }
+        first.setSidebarVisibility(false, for: item, in: first.runtimes[0])
+        XCTAssertEqual(AccountStore(paths: firstPaths).loadState().hiddenSidebarItems, ["acct1.tab.application"])
+        XCTAssertEqual(AccountStore(paths: secondPaths).loadState().hiddenSidebarItems ?? [], [])
+    }
+
+    func testOnlyTheDefaultDataRootImportsTheOldSidebarRecords() throws {
+        XCTAssertNotNil(AppModel.legacySidebarDefaults(for: .resolve(environment: [:])))
+        let explicit = ["CCHOUSE_HOME": CCHPaths.resolve(environment: [:]).root.path]
+        XCTAssertNotNil(AppModel.legacySidebarDefaults(for: .resolve(environment: explicit)), "The same root, named explicitly")
+        XCTAssertNil(AppModel.legacySidebarDefaults(for: .resolve(environment: ["CCHOUSE_HOME": "/tmp/cch-other"])))
+
+        let defaults = MemoryDefaults()
+        let oldKeys = ["sidebar.hidden.acct1.tab.application", "sidebar.hidden.acct2.service.keep"]
+        func writeOldRecords() { oldKeys.forEach { defaults.set(true, forKey: $0) }; defaults.set("x", forKey: "other") }
+        func remaining() -> [String] { oldKeys.filter { defaults.object(forKey: $0) != nil } }
+        writeOldRecords()
+
+        let (model, paths, store) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let item = SidebarDestination.tab(.application)
+        XCTAssertTrue(model.sidebarVisible(item, in: model.runtimes[0]))
+        XCTAssertEqual(remaining(), oldKeys, "Another data root neither reads nor changes the old records")
+
+        // state.json cannot be replaced by a file: keep the old records for the next launch.
+        try? FileManager.default.removeItem(at: paths.stateFile)
+        try FileManager.default.createDirectory(at: paths.stateFile.appendingPathComponent("busy"), withIntermediateDirectories: true)
+        model.importSidebarItems(from: defaults)
+        XCTAssertFalse(model.sidebarVisible(item, in: model.runtimes[0]))
+        XCTAssertEqual(remaining(), oldKeys)
+        let service = SidebarDestination.service("new")
+        model.setSidebarVisibility(false, for: service, in: model.runtimes[0])
+        XCTAssertTrue(model.sidebarVisible(service, in: model.runtimes[0]), "An unsaved choice leaves the item visible")
+
+        try FileManager.default.removeItem(at: paths.stateFile)
+        model.importSidebarItems(from: defaults)
+        XCTAssertEqual(store.loadState().hiddenSidebarItems, ["acct1.tab.application", "acct2.service.keep"])
+        XCTAssertEqual(remaining(), [])
+        XCTAssertEqual(defaults.string(forKey: "other"), "x")
+
+        // Later choices win over records an older version may write again.
+        model.setSidebarVisibility(true, for: item, in: model.runtimes[0])
+        writeOldRecords()
+        model.importSidebarItems(from: defaults)
+        XCTAssertTrue(model.sidebarVisible(item, in: model.runtimes[0]))
+        XCTAssertEqual(remaining(), [])
+    }
+
+    func testLaunchImportsTheOldSidebarRecordsBeforeCleaningUp() throws {
+        let defaults = MemoryDefaults()
+        defaults.set(true, forKey: "sidebar.hidden.acct1.tab.application")
+        let root = makeTempDir(prefix: "cch-ext594")
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        try store.save(AccountConfig(id: try XCTUnwrap(AccountID("acct1")), displayName: "acct1", macAddress: "02:11:22:33:44:55",
+                                     cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA"))
+        let model = try AppModel(paths: paths, secrets: store.secrets, legacySidebarDefaults: defaults)
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        XCTAssertFalse(model.sidebarVisible(.tab(.application), in: model.runtimes[0]))
+        XCTAssertEqual(store.loadState().hiddenSidebarItems, ["acct1.tab.application"])
+        XCTAssertNil(defaults.object(forKey: "sidebar.hidden.acct1.tab.application"))
+    }
+
     func testSidebarExtensionGroupTracksVisibleRowsInCurrentEnvironment() async throws {
         let (model, paths, _) = try makeModel(accounts: [
             ("acct1", .fixedNode, Self.diskA), ("acct2", .offline, Self.diskA)
         ])
-        let suite = "sidebar-group-" + UUID().uuidString
-        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            model.sidebarDefaults.removePersistentDomain(forName: suite)
             model.plugins.cancelRecovery()
             model.shutdownControl()
         }
@@ -378,12 +452,9 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertEqual(model.sidebarServices(for: first)?.map(\.id), [entry.id])
         XCTAssertFalse(model.visibleTabs.contains(.application))
         let before = first.plugins.settings
-        let suite = "sidebar-tests-" + UUID().uuidString
-        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { model.sidebarDefaults.removePersistentDomain(forName: suite) }
         let service = SidebarDestination.service(entry.id)
         model.setSidebarVisibility(false, for: service, in: first)
-        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        model.global = model.store.loadState()
         XCTAssertFalse(model.sidebarVisible(service, in: first))
         XCTAssertTrue(model.sidebarVisible(service, in: second))
         model.showService(entry.id, in: first)
@@ -511,9 +582,6 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
         XCTAssertTrue(model.presentGlobalSheet(.extensions))
         XCTAssertTrue(model.extensionsCatalog.targetAccount === rt)
-        let suite = "sidebar-delete-" + UUID().uuidString
-        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { model.sidebarDefaults.removePersistentDomain(forName: suite) }
         model.setSidebarVisibility(false, for: .tab(.application), in: rt)
         model.setSidebarVisibility(false, for: .service(Self.pluginID), in: rt)
         model.delete(rt)
@@ -1167,4 +1235,16 @@ private final class SidebarKeyWindow {
         }
         settle()
     }
+}
+
+/// A real suite leaves an empty plist in ~/Library/Preferences even after its domain is removed.
+private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+    private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
+    override func string(forKey key: String) -> String? { values[key] as? String }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func set(_ value: Bool, forKey key: String) { values[key] = value }
+    override func removeObject(forKey key: String) { values[key] = nil }
+    override func dictionaryRepresentation() -> [String: Any] { values }
 }
