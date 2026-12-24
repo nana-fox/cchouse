@@ -81,22 +81,27 @@ final class RuntimeSetupTests: XCTestCase {
     }
 
     func testOnlyADownloadFailureMentionsTheKeptPartial() async throws {
-        let cases: [(error: any Error, download: Bool)] = [
-            (ComponentDownloader.Failure.sourcesExhausted([]), true), (ProvisioningError.invalidImage, false),
+        let diskFull = CocoaError(.fileWriteOutOfSpace)
+        let cases: [(error: any Error, installing: Bool, download: Bool)] = [
+            (ComponentDownloader.Failure.sourcesExhausted([]), false, true),
+            (diskFull, false, true),
+            (diskFull, true, false),
+            (ProvisioningError.invalidImage, true, false),
+            (ProvisioningError.stopUnconfirmed, false, false),
         ]
-        for (error, download) in cases {
+        for (error, installing, download) in cases {
             let (store, cache, manifest, media) = try fixture()
             let partial = store.paths.downloadsPartDir.appendingPathComponent(String(repeating: "a", count: 64) + ".part")
             try FileManager.default.createDirectory(at: store.paths.downloadsPartDir, withIntermediateDirectories: true)
             try media.write(to: partial)
-            let worker = RuntimeWorker(store: store, media: media, failure: error)
+            let worker = RuntimeWorker(store: store, media: media, failure: error, failsInstalling: installing)
             let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
                 manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)) { XCTAssertFalse($0) }
             setup.start()
             await setup.waitUntilStopped()
             guard case .failed = setup.state else { return XCTFail("\(setup.state)") }
             XCTAssertTrue(setup.hasPartial)
-            XCTAssertEqual(setup.downloading, download, "\(error)")
+            XCTAssertEqual(setup.downloading, download, "\(error), installing: \(installing)")
             setup.discardResume()
             XCTAssertFalse(setup.hasPartial, "the note follows the real partial")
         }
@@ -243,13 +248,15 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
     enum InstallHold { case install, claudeAndInstall }
     private let installHold: InstallHold?
     private let failure: (any Error)?
+    private let failsInstalling: Bool
     private let waitsForBoth: Bool
     private let steps: [Step]
     var events: [String] = []
     private var preparedManifest: RuntimeManifest?
 
     init(store: AccountStore, media: Data, suspended: Bool = false, waitsForBoth: Bool = true, steps: [Step] = [],
-         installHold: InstallHold? = nil, failure: (any Error)? = nil) {
+         installHold: InstallHold? = nil, failure: (any Error)? = nil, failsInstalling: Bool = false) {
+        self.failsInstalling = failsInstalling
         self.installHold = installHold
         self.failure = failure
         self.waitsForBoth = waitsForBoth
@@ -290,7 +297,7 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
             try await Task.sleep(for: .milliseconds(5))
         }
         guard !waitsForBoth || events.contains("claude") else { throw RuntimeError("Claude download did not start in parallel") }
-        if let failure { throw failure }
+        if let failure, !failsInstalling { throw failure }
         report(manifest.debianImage.sizeBytes + 1 + manifest.debPackages.reduce(0) { $0 + $1.sizeBytes }, to: progress)
         return .init(debianImage: store.paths.root, packagesIndex: store.paths.root, debPackages: [:])
     }
@@ -313,6 +320,7 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
     func provision(_ components: PreparedSystemComponents, stagingDir: URL, guestBinDir: URL,
         progress: @escaping @Sendable (ProvisioningProgress) -> Void) async throws -> ProvisioningResult {
         events.append("provision")
+        if let failure, failsInstalling { throw failure }
         if installHold != nil { try await Task.sleep(for: .seconds(30)) }
         XCTAssertEqual(guestBinDir, store.paths.guestBinDir)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: false,

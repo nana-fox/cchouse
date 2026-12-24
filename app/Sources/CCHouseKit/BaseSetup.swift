@@ -319,7 +319,8 @@ final class BaseSetup: ObservableObject {
                     state = .idle
                 } else {
                     let failure = Self.failure(error)
-                    downloadFailed = error is ComponentDownloader.Failure
+                    // A full disk surfaces as a plain file error, so the stage decides, except for an earlier VM that never stopped.
+                    downloadFailed = error is ComponentDownloader.Failure || (downloading && !(error is ProvisioningError))
                     state = failure
                     if case .failed(let message, let detail) = failure {
                         NSLog("cchouse: runtime preparation failed: \(message) \(detail ?? "")")
