@@ -83,6 +83,8 @@ else:
             sys.exit(int(os.getenv("CRASH_CODE", "23")))
         if os.getenv("BAD_EXIT_AT_LAYOUT"):
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(23))
+        if os.getenv("LATE_FAILURE_AT_LAYOUT"):
+            signal.signal(signal.SIGTERM, lambda *_: (print("cchouse: runtime preparation failed: fixture failed while quitting", flush=True), sys.exit(0)))
         if os.getenv("STOP_AT_LAYOUT"):
             while True:
                 time.sleep(0.1)
@@ -95,7 +97,13 @@ else:
             staged.rename(file)
     if os.getenv("FAIL_DOWNLOAD"):
         print("2026-12-11 10:53:09.000 cchouse[1:2] cchouse: runtime preparation failed: " + os.environ["FAIL_DOWNLOAD"], flush=True)
-        sys.exit(23)
+        # The real App keeps running after a failed download and exits 0 on SIGTERM.
+        if os.getenv("CRASH_AFTER_FAILURE") == "ABRT":
+            os.execv("/bin/sh", ["sh", "-c", "kill -ABRT $$"])
+        if os.getenv("CRASH_AFTER_FAILURE"):
+            sys.exit(int(os.environ["CRASH_AFTER_FAILURE"]))
+        while True:
+            time.sleep(0.1)
     if os.getenv("FAIL_SETUP"):
         print("2026-12-11 10:53:09.000 cchouse[1:2] cchouse: runtime preparation failed: fixture source unreachable", flush=True)
         time.sleep(0.35)
@@ -175,7 +183,8 @@ expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --mode layout
 expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-old.json
 expect_fail env FAIL_SETUP=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/setup-failed.json 2>setup-failed.err
 printf '%s\n' 'runtime preparation failed: fixture source unreachable' \
-  '  second source: HTTP 404' '  snapshot source: timed out' >setup-failed.expected
+  '  second source: HTTP 404' '  snapshot source: timed out' \
+  'release-smoke: fresh App exited with status 23' >setup-failed.expected
 diff -u setup-failed.expected setup-failed.err
 expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
 # Verified components skip only the download. The empty-root launch, installation and every pin still run.
@@ -239,6 +248,7 @@ CRASH_AT_LAYOUT=0 layout_fails 1 'layout App exited with status 23'
 CRASH_AT_LAYOUT=1 layout_fails 1 'layout App exited with status 23'
 CRASH_AT_LAYOUT=1 CRASH_CODE=0 layout_fails 1 'layout did not reach its expected state'
 STOP_AT_LAYOUT=1 BAD_EXIT_AT_LAYOUT=1 layout_fails 1 'layout App exited with status 23'
+STOP_AT_LAYOUT=1 LATE_FAILURE_AT_LAYOUT=1 layout_fails 1 'runtime preparation failed: fixture failed while quitting'
 FAIL_SETUP=1 layout_fails 1 'runtime preparation failed: fixture source unreachable'
 FAIL_DOWNLOAD='准备未完成，请重试。 NSURLErrorDomain (-1200)' layout_fails 75 'NSURLErrorDomain (-1200)'
 echo 'PASS a first launch that fails after writing its layout never yields a receipt'
@@ -255,6 +265,9 @@ download_fails 1 '准备未完成，请重试。 NSURLErrorDomain (-1202)'
 download_fails 1 $'下载未完成，请稍后重试。 a.example（下载中断（-1005））\nb.example（SHA-256 校验失败）'
 download_fails 1 $'下载未完成，请稍后重试。 a.example（HTTP 503）\nb.example（HTTP 404）'
 download_fails 1 '安装未完成，请重试。 NSURLErrorDomain (-1200)'
+# An App that crashes after the same report failed for another reason and is never retried.
+CRASH_AFTER_FAILURE=23 download_fails 1 '准备未完成，请重试。 NSURLErrorDomain (-1200)'
+CRASH_AFTER_FAILURE=ABRT download_fails 1 '准备未完成，请重试。 NSURLErrorDomain (-1200)'
 [ ! -e evidence/download-failed.json ]
 echo 'PASS only explicit transient download errors are marked retryable'
 # A briefly busy volume is detached on a later try. One that stays busy, or any other error, fails without a receipt.

@@ -479,9 +479,7 @@ if [ "$mode" = --resume ]; then
         die 'saved previous appcast changed since the checkpoint'
     fi
   fi
-  if [ ! -e "$out/release-smoke.json" ] && [ ! -L "$out/release-smoke.json" ]; then
-    case "$smoke_mode" in full|layout-only) ;; *) die 'resumed candidate is missing release-smoke.json' ;; esac
-  fi
+  case "$smoke_mode" in full|layout-only) ;; *) die 'checkpoint lacks the smoke mode' ;; esac
 fi
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
 if [ "$mode" = --publish ] && [ "$tier" = heavy ]; then
@@ -900,7 +898,7 @@ fi
 if [ "$auto_l2" = yes ]; then
   wait_auto_l2
 fi
-acceptance=(--tier "$tier" --smoke-dir "$artifacts" --local-tests-sha256 "$tests_sha256")
+acceptance=(--tier "$tier" --smoke-dir "$artifacts" --smoke-mode "$smoke_mode" --local-tests-sha256 "$tests_sha256")
 if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi
 if [ "$components_unchanged" = yes ]; then acceptance+=(--components-unchanged); fi
 if [ "$publish" = yes ]; then

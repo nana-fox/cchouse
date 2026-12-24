@@ -184,7 +184,7 @@ def verify_local_tests(directory, commit, digest, tier, expected_sha256):
     return receipt
 
 
-def verify_smoke_evidence(directory, commit, digest, pin, tier, components_unchanged):
+def verify_smoke_evidence(directory, commit, digest, pin, tier, smoke_mode, components_unchanged):
     path = regular_file(directory / "release-smoke.json")
     if path.stat().st_mode & 0o777 != 0o600:
         raise ValueError("release smoke result must have mode 0600")
@@ -193,6 +193,8 @@ def verify_smoke_evidence(directory, commit, digest, pin, tier, components_uncha
     mode = receipt.get("mode") if isinstance(receipt, dict) else None
     if mode not in SMOKE_MODES[tier]:
         raise ValueError(f"{tier} release requires a {' or '.join(SMOKE_MODES[tier])} smoke, not {mode!r}")
+    if mode != smoke_mode:
+        raise ValueError(f"this release requires a {smoke_mode} smoke, not {mode!r}")
     expected = smoke_result(commit, digest, pin, mode, receipt.get("components"))
     if receipt.get("components") == "cache" and not components_unchanged:
         raise ValueError("release smoke used cached components although the runtime manifest changed")
@@ -263,6 +265,7 @@ def main():
     parser.add_argument("--tier", choices=("heavy", "light"), default="heavy")
     parser.add_argument("--tier-reason")
     parser.add_argument("--smoke-dir", type=Path)
+    parser.add_argument("--smoke-mode", choices=("layout-only", "full"))
     parser.add_argument("--local-tests-sha256")
     parser.add_argument("--components-unchanged", action="store_true")
     parser.add_argument("--wait-timeout", type=int, default=0)
@@ -282,7 +285,8 @@ def main():
     if args.smoke_dir:
         verify_private_directory(args.smoke_dir)
         local_tests = verify_local_tests(args.smoke_dir, args.commit, args.digest, args.tier, args.local_tests_sha256)
-        smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin, args.tier, args.components_unchanged)
+        smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin, args.tier, args.smoke_mode,
+                                      args.components_unchanged)
         result.update(smoke["scenarios"])
     elif not standalone_l2:
         parser.error("release requires final-DMG smoke evidence")

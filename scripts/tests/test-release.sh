@@ -1509,6 +1509,13 @@ STUB_PY
 
     # The smoke mode chosen for the build is the one a resume runs.
     stopped("light-smoke-fails", 1, extra_flags=("--with-smoke",))
+    planted = root / "light-smoke-fails/output/release-smoke.json"
+    planted.write_text(json.dumps(dict(dmg_sha256=digest, app_commit=commit, runtime=dict(disk_id=runtime["disk_id"],
+        version=runtime["manifest_version"], guestd_commit=commit), kind="packaged-runtime-smoke", mode="layout-only",
+        scenarios=dict(layout_2_refusal="pass"))))
+    planted.chmod(0o600)
+    refused(resume("light-smoke-fails", "resumed", smoke_mode="full"), "this release requires a full smoke, not 'layout-only'", 0)
+    planted.unlink()
     published(resume("light-smoke-fails", "resumed", smoke_mode="full"), 1)
 
     result, output, _, state = run("detach-busy-once", publish=True, SKIP_SLEEP="1")

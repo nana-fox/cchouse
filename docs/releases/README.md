@@ -21,7 +21,7 @@
 | light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 增量，加 `--clean` 全量清理 | 在打包、公证和实启之外，还需串行跑完本地测试，耗时视机器与缓存而定 |
 | heavy | `full`：空目录首启并完整装盘，校验系统盘与 Claude Code 摘要，再验布局 2 拒启；组件来源见下文 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于全量构建、本地测试、组件下载与 L2 用时 |
 
-验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`。
+验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`，且必须与本次构建要求的模式一致。
 
 `full` 实启的组件来源记在回执的 `components` 与 `release.log` 中：
 
@@ -90,7 +90,7 @@ CCH_GATE_NODES="$NODES" scripts/release.sh "$VERSION" --publish --wait-for-m1 \
   | --- | --- | --- |
   | 装订与校验公证票据 | `stapler` 返回 68（票据服务异常）或单次超时；刚公证完、装订时票据尚查不到 | 6 次，约 10 分钟 |
   | 卸载候选镜像 | `hdiutil` 返回 16（卷正忙） | 10 次，共等待 45 秒 |
-  | 最终 DMG 实启 | App 报告的下载错误全部是网络中断、超时、TLS 连接失败，或 HTTP 408、429、5xx | 3 次，每次都从空目录完整重跑；开始 15 分钟后不再重试 |
+  | 最终 DMG 实启 | App 报告的下载错误全部是网络中断、超时、TLS 连接失败，或 HTTP 408、429、5xx，且 App 随后以 0 正常退出 | 3 次，每次都从空目录完整重跑；15 分钟后不再安排新的重试 |
 
 - 实启因其他原因失败时，先查 `release-smoke.log` 与 `release.log` 中各次的退出码，确认原因后再续发，不要靠反复续发碰运气。
 - 卸载一直失败时，先用 `hdiutil detach` 手动卸下日志中的卷，再续发。

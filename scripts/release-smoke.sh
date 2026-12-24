@@ -174,6 +174,14 @@ def transient_download(failure):
         for line in sources.splitlines() or [""])
 
 
+def exit_on_failure(log):
+    failure = runtime_failure(log)
+    if failure is not None:
+        print(failure, file=sys.stderr, flush=True)
+        # release.sh may start over from an empty root on 75 (EX_TEMPFAIL).
+        sys.exit(75 if transient_download(failure) else 1)
+
+
 def await_launch(home, name, check, timeout, settle=0):
     """Wait for check, then for the App to keep running settle seconds more, and stop it."""
     global active_process, in_drain
@@ -183,7 +191,6 @@ def await_launch(home, name, check, timeout, settle=0):
         env.pop("CCH_LAUNCHED_BY_CLI", None)
         process = subprocess.Popen([binary], env=env, stdout=stream, stderr=stream, start_new_session=True)
         active_process = process
-        failure = None
         try:
             deadline = time.monotonic() + timeout
             reached = False
@@ -193,11 +200,7 @@ def await_launch(home, name, check, timeout, settle=0):
                 if reached and time.monotonic() >= deadline:
                     break
                 if name != "old":
-                    failure = runtime_failure(log)
-                    if failure is not None:
-                        print(failure, file=sys.stderr, flush=True)
-                        # release.sh may start over from an empty root on 75 (EX_TEMPFAIL).
-                        sys.exit(75 if transient_download(failure) else 1)
+                    exit_on_failure(log)
                 if process.poll() is not None or time.monotonic() >= deadline:
                     sys.exit(f"release-smoke: {name} did not reach its expected state")
                 time.sleep(0.25)
@@ -241,8 +244,11 @@ def await_launch(home, name, check, timeout, settle=0):
                 in_drain = False
             if cancelled:
                 sys.exit(cancel_code)
-            if name != "old" and failure is None and status != 0:
+            # This replaces a pending 75: an App that crashed after a download error is not retried.
+            if name != "old" and status != 0:
                 sys.exit(f"release-smoke: {name} App exited with status {status}")
+    if name == "layout":
+        exit_on_failure(log)
 
 def digest(path):
     checksum = hashlib.sha256()
