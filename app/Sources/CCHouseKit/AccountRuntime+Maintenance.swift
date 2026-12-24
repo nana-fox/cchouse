@@ -313,5 +313,8 @@ extension AccountRuntime {
             refreshRestoreMarkers()
         }
         if let error = result.1 { throw error }
+        // A rollback can also return a config. Only a committed reset retires the old disk's grant.
+        deferredDesktopGrant = nil
+        desktopGrantFailed = false
     }
 }

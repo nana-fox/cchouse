@@ -513,6 +513,71 @@ final class VolumeIdentityTests: XCTestCase {
         XCTAssertTrue(store.transactionPending(id))
     }
 
+    @MainActor
+    private func scheduleGrantBeforeReset(_ store: AccountStore) throws -> (AccountRuntime, AccountTxn.Permit) {
+        let file = store.paths.accountDesktopAppsFile(id)
+        try renumberRegistration(file)
+        XCTAssertEqual(removexattr(file.path, attribute, 0), 0)
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.vmState = .running
+        try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+        let owner = try XCTUnwrap(rt.beginOperation(.reset))
+        rt.teardown(error: nil)
+        XCTAssertNotNil(rt.deferredDesktopGrant)
+        return (rt, owner)
+    }
+
+    @MainActor
+    func testResetDiscardsScheduledGrantBeforeRestartAndNextStop() async throws {
+        let store = try makeStore()
+        let (rt, owner) = try scheduleGrantBeforeReset(store)
+        try await rt.resetDisks(owner: owner)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        let fresh = try XCTUnwrap(inspect(store).matchedRecord)
+        XCTAssertTrue(fresh.neverAdmitted)
+        rt.vmState = .running
+        rt.finishOperation(owner)
+        rt.teardown(error: nil)
+        XCTAssertFalse(rt.desktopGrantFailed)
+        XCTAssertNil(rt.workspaceBannerError)
+        XCTAssertEqual(inspect(store), .matched(fresh))
+    }
+
+    @MainActor
+    func testResetClearsPreviousGrantFailure() async throws {
+        let store = try makeStore()
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.desktopGrantFailed = true
+        let owner = try XCTUnwrap(rt.beginOperation(.reset))
+        defer { rt.finishOperation(owner) }
+        try await rt.resetDisks(owner: owner)
+        XCTAssertFalse(rt.desktopGrantFailed)
+    }
+
+    @MainActor
+    func testResetRollbackKeepsScheduledGrantForOriginalDisk() async throws {
+        let store = try makeStore()
+        let (rt, owner) = try scheduleGrantBeforeReset(store)
+        let grant = try XCTUnwrap(rt.deferredDesktopGrant)
+        let efi = store.paths.baseEFI
+        store.diskCheckpoint = { point in
+            if point == "reset.cloneDisk" { try? FileManager.default.removeItem(at: efi) }
+        }
+        do {
+            try await rt.resetDisks(owner: owner)
+            XCTFail("reset unexpectedly succeeded")
+        } catch {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: efi.path))
+            XCTAssertFalse(store.transactionPending(id))
+        }
+        XCTAssertEqual(rt.deferredDesktopGrant, grant)
+        XCTAssertEqual(inspect(store), .diskMismatch(grant.previous))
+        rt.finishOperation(owner)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        XCTAssertFalse(rt.desktopGrantFailed)
+        XCTAssertEqual(inspect(store).matchedRecord?.disk, grant.current)
+    }
+
     func testResetCleanupFinishesAfterDeviceRenumbering() throws {
         let store = try makeStore()
         try interruptResetCleanup(store)
