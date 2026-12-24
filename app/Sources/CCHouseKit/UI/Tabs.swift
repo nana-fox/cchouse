@@ -1707,6 +1707,7 @@ struct TerminalDirectoryMenu: View {
     let chrome: TerminalChrome
     @State private var open = false
     @State private var copyCommand: String?
+    @State private var folderRefresh = 0
 
     private var currentPath: String { terminal.cwd ?? "~" }
     private var displayLabel: String {
@@ -1748,7 +1749,17 @@ struct TerminalDirectoryMenu: View {
             .environment(\.colorScheme, chrome.colorScheme)
             .presentationBackground(chrome.toolbar)
         }
-        .onChange(of: open) { _, isOpen in if !isOpen { copyCommand = nil } }
+        .onChange(of: open) { _, isOpen in
+            if isOpen { folderRefresh += 1 } else { copyCommand = nil }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            folderRefresh += 1
+        }
+        .task(id: folderRefresh) {
+            // The original directory may have returned while the overview was off screen.
+            guard !rt.changedFolderIDs.isEmpty else { return }
+            await rt.refreshFolderIdentities { model.selected === rt }
+        }
     }
 
     /// A live or connecting terminal is never typed into (#549): the menu turns into the copy pane.

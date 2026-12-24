@@ -1330,6 +1330,9 @@ final class UXMatrixTests: XCTestCase {
         await record("原位置为空")
         try fm.createDirectory(at: project, withIntermediateDirectories: false)
         await record("原位置同名重建")
+        try fm.removeItem(at: project)
+        try fm.moveItem(at: root.appendingPathComponent("old"), to: project)
+        await record("原文件夹移回")
         try assertSheetMatrix("overview-folders", title: "概览 · 文件夹访问", rows: rows,
                               headers: ["回到概览时", "状态", "行内授权按钮"]) { [$0.state, $0.badge, $0.action] }
     }
