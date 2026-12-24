@@ -75,11 +75,13 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 
 ## Back up and restore
 
-Click the environment name and choose **Manage environment → Export backup** (管理环境 → 导出备份) to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes environment settings, available browser and Claude Code sign-in state, and bound network connection details.
+Click the environment name and choose **Manage environment → Export backup** (管理环境 → 导出备份) to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes environment settings, available Claude Code and browser data, and bound network connection details.
 
 **The backup excludes** desktop app installation records, data and logins, as well as service extension data and other files inside the environment. Save work files separately. Mac project folders stay on the Mac.
 
-Press `⌘⇧R` to restore, paste a backup link or select a backup file, and enter the password. Reauthorize project folders and sign in again if prompted. Local Network environments restore offline by default. Rebind an unavailable network. Verify the result before deleting the original.
+Press `⌘⇧R` to restore, paste a backup link or select a backup file, and enter the password. The preview lists Claude Code and browser data separately. **Included** may mean just settings or bookmarks. You may need to sign in again. Selecting **Skip browser data** (跳过浏览器资料) leaves it out of this restore.
+
+Reauthorize project folders. Local Network environments restore offline by default. Rebind an unavailable network. Verify the result before deleting the original.
 
 ## Uninstall safely
 

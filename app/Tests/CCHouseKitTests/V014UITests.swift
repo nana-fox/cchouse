@@ -28,14 +28,21 @@ final class V014UITests: XCTestCase {
         }
         let standard = ExportSheetSpec.summaryNote(mode: .offline, needsBinding: false)
         let withNode = ExportSheetSpec.summaryNote(mode: .fixedNode, needsBinding: false)
-        XCTAssertEqual(standard, "仅备份环境配置和已有登录状态，其他文件请另存。")
-        XCTAssertEqual(withNode, "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。")
+        XCTAssertEqual(standard, "备份保留环境配置、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
+        XCTAssertEqual(withNode, "备份保留环境配置（含加密的网络凭据）、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
         XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, nil)
         XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .fixedNode, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, withNode)
         XCTAssertEqual(ExportBackupSheet.exportNote, standard)
         XCTAssertTrue(DialogsModifier.resetMessage.contains("保留网络配置和项目文件夹授权"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("永久删除"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("Mac 上已授权的项目文件夹"))
+    }
+
+    func testBackupPreviewDoesNotClaimSignIn() throws {
+        let sheet = try source("UI/BackupSheets.swift")
+        for label in ["Claude 登录", "浏览器登录"] {
+            XCTAssertFalse(sheet.contains(label), label)
+        }
     }
 
     func testActionableTerminology() {

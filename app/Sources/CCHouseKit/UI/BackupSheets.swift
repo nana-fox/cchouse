@@ -149,13 +149,6 @@ struct ExportBackupSheet: View {
         model.desktopPresentation(for: rt)
     }
 
-    private var exportSummaryNote: String {
-        if desktopPresentation.diskMismatch {
-            return DesktopAppUX.diskMismatchExportNote(includesNodeSecret: hasExportableSecret)
-        }
-        return spec.nodeNote ?? ExportSheetSpec.standardNote
-    }
-
     private var refusal: String? {
         let application = desktopPresentation
         return spec.refusal ?? DesktopAppUX.exportRefusal(
@@ -198,7 +191,7 @@ struct ExportBackupSheet: View {
                 .font(.cc(.footnote, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
-            NoteBox(tone: .neutral, text: exportSummaryNote)
+            NoteBox(tone: .neutral, text: spec.nodeNote ?? ExportSheetSpec.standardNote)
 
             if let refusal {
                 NoteBox(tone: .amber, text: refusal)
@@ -690,12 +683,13 @@ struct RestoreBackupSheet {
             CCTextField(text: $flow.displayName, placeholder: "环境名称", error: flow.nameError)
         }
 
+        let contents = flow.contents(for: inspected)
         HStack(spacing: 6) {
-            badge("Claude 登录", included: m.contents.hasClaudeState)
-            badge("浏览器登录", included: m.contents.hasBrowserState)
-            if inspected.restoresFixedNode, !inspected.hasProxySecret {
-                badge("需重绑网络", included: false)
-            }
+            badge(contents.claudeLabel)
+            badge(contents.browserLabel)
+        }
+        if inspected.restoresFixedNode, !inspected.hasProxySecret {
+            badge("需重绑网络")
         }
 
         if inspected.hasProxySecret {
@@ -722,11 +716,11 @@ struct RestoreBackupSheet {
            m.contents.hasBrowserState,
            dstMajor < srcMajor {
             let downgradeText = m.contents.hasClaudeState
-                ? "当前浏览器版本（Chromium \(dstMajor)）低于备份来源（\(srcMajor)），无法恢复浏览器数据；可改选仅恢复 Claude 登录。"
+                ? "当前浏览器版本（Chromium \(dstMajor)）低于备份来源（\(srcMajor)），需跳过浏览器资料才能恢复。"
                 : "当前浏览器版本（Chromium \(dstMajor)）低于备份来源（\(srcMajor)），请在浏览器版本不低于来源的 cchouse 上恢复。"
-            NoteBox(tone: .red, text: downgradeText)
+            NoteBox(tone: flow.claudeOnlyOverride ? .amber : .red, text: downgradeText)
             if m.contents.hasClaudeState {
-                Toggle("仅恢复 Claude 登录与配置（跳过浏览器）", isOn: $flow.claudeOnlyOverride)
+                Toggle("跳过浏览器资料", isOn: $flow.claudeOnlyOverride)
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
             }
@@ -741,12 +735,12 @@ struct RestoreBackupSheet {
     }
 
     @ViewBuilder
-    private func badge(_ title: String, included: Bool) -> some View {
+    private func badge(_ title: String) -> some View {
         Text(title)
             .font(.cc(.caption, weight: .medium))
-            .foregroundStyle(included ? Palette.greenText : Palette.ink3)
+            .foregroundStyle(Palette.ink2)
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Capsule().fill(included ? Palette.green.opacity(0.12) : Palette.pillSurface))
+            .background(Capsule().fill(Palette.pillSurface))
     }
 
     var footer: CCSheetFooter {
@@ -1041,6 +1035,10 @@ final class RestoreFlow: ObservableObject {
         return AccountBackupCoordinator.duplicateExitIP(probe.ip, in: model.runtimes)?.config.displayName
     }
 
+    func contents(for inspected: InspectedBackup) -> RestoreContentsSpec {
+        RestoreContentsSpec(inspected, skipBrowser: claudeOnlyOverride)
+    }
+
     func canRestore(_ inspected: InspectedBackup) -> Bool {
         guard !trimmedName.isEmpty, nameError == nil, model.canCreateAccount else { return false }
         if inspected.hasProxySecret, case .checking = probeState, !skipBackupNode { return false }
@@ -1233,7 +1231,7 @@ final class RestoreFlow: ObservableObject {
         guard activeTask == nil, canRestore(inspected), let id = accountID else { return }
         let opts = AccountBackupCoordinator.RestoreOptions(
             displayName: trimmedName, targetID: id, allowHostDirect: allowHostDirect,
-            restoreBrowserState: inspected.browserArchiveURL != nil && !claudeOnlyOverride
+            restoreBrowserState: contents(for: inspected).restoreBrowserState
         )
         let skipNode = skipBackupNode
         let probe = probeState.probe

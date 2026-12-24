@@ -49,10 +49,28 @@ struct RestoreSheetSpec: Encodable {
     }
 }
 
+/// Settings or bookmarks alone can produce an archive. Its presence says nothing about sign-in.
+struct RestoreContentsSpec: Encodable {
+    let claudeLabel: String
+    let browserLabel: String
+    let restoreBrowserState: Bool
+
+    init(_ backup: AccountBackupCoordinator.InspectedBackup, skipBrowser: Bool) {
+        claudeLabel = backup.claudeArchiveURL == nil ? "Claude Code 资料 · 未包含" : "Claude Code 资料 · 已包含"
+        restoreBrowserState = backup.browserArchiveURL != nil && !skipBrowser
+        if backup.browserArchiveURL == nil {
+            browserLabel = "浏览器资料 · 未包含"
+        } else {
+            browserLabel = restoreBrowserState ? "浏览器资料 · 已包含" : "浏览器资料 · 已包含，本次跳过"
+        }
+    }
+}
+
 struct ExportSheetSpec: Encodable {
     /// Combined standing note on the export form (docs/ux/README.md §8).
-    static let standardNote = "仅备份环境配置和已有登录状态，其他文件请另存。"
-    static let nodeSecretNote = "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。"
+    private static let scope = "、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。"
+    static let standardNote = "备份保留环境配置" + scope
+    static let nodeSecretNote = "备份保留环境配置（含加密的网络凭据）" + scope
     static let uploadingNote = "上传的是加密后的文件，没有密码无法打开。"
     static let previousLinkTitle = "上次的备份链接"
     static let previousLinkRevoke = "撤销上次链接"

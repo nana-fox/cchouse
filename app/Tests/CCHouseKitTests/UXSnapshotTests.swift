@@ -2038,6 +2038,33 @@ final class UXSnapshotTests: XCTestCase {
         try shot("welcome-disabled", WelcomeView(), model: updatingWelcome, canvas: Self.pageCanvas)
     }
 
+    func testRestorePreviewSkipBrowser() throws {
+        let (model, root) = try makeModel(readyBase: true, runtimeUpdate: true)
+        defer { dispose(model, root) }
+        let newer = try XCTUnwrap(model.localChromiumMajor) + 1
+        for hasClaude in [false, true] {
+            let backup = BackupUXFixture.inspected(root: root, claude: hasClaude, chromiumMajor: newer)
+            let flow = RestoreFlow(model: model, phase: .preview(backup), probeState: .passed(BackupUXFixture.probe))
+            flow.displayName = backup.manifest.account.displayName
+            XCTAssertFalse(flow.canRestore(backup))
+            XCTAssertEqual(flow.contents(for: backup).browserLabel, "浏览器资料 · 已包含")
+            if hasClaude {
+                flow.claudeOnlyOverride = true
+                XCTAssertTrue(flow.canRestore(backup))
+                XCTAssertFalse(flow.contents(for: backup).restoreBrowserState)
+                XCTAssertEqual(flow.contents(for: backup).browserLabel, "浏览器资料 · 已包含，本次跳过")
+            }
+            let view = AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                                         restoreFlow: flow, mode: .restore)
+            for dark in [false, true] {
+                try shot("restore-newer-\(hasClaude)-\(dark)", view, model: model, dark: dark)
+            }
+            flow.claudeOnlyOverride = false
+            XCTAssertTrue(flow.contents(for: backup).restoreBrowserState)
+            XCTAssertFalse(flow.canRestore(backup))
+        }
+    }
+
     func testRenderBackupShots() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",

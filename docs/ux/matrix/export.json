@@ -7,7 +7,7 @@
       "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
+      "nodeNote" : "备份保留环境配置（含加密的网络凭据）、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。",
       "primaryTitle" : "保存到本机…"
     }
   },
@@ -19,7 +19,7 @@
       "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
+      "nodeNote" : "备份保留环境配置（含加密的网络凭据）、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。",
       "primaryTitle" : "保存到本机…",
       "refusal" : "正在重置"
     }
@@ -32,7 +32,7 @@
       "extraTitle" : "生成备份链接",
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "仅备份环境配置和已有登录状态（含加密的网络凭据），其他文件请另存。",
+      "nodeNote" : "备份保留环境配置（含加密的网络凭据）、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。",
       "primaryTitle" : "保存到本机…",
       "refusal" : "环境正在关机，请稍候。"
     }
