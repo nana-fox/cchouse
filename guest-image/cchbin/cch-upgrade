@@ -19,10 +19,14 @@ DIRECTORIES = tuple(map(Path, ("/mnt/cchapps", "/mnt/cchappmeta", "/etc/xdg/auto
 LINKS = {Path("/usr/local/bin/cch-desktop-browser"): "cch-desktop-client",
          DIRECTORIES[-1] / "xdg-open": "/usr/local/bin/cch-desktop-client"}
 # Only these shipped defaults may be replaced. All other entries are add-only.
-# Entries in OPTIONAL_WHEN_MISSING were introduced in v0.1.21+ so they are absent on
-# v0.1.9-v0.1.20 rootfs but present with earlier stock hashes on v0.1.21-v0.1.24 rootfs.
-OPTIONAL_WHEN_MISSING = frozenset({"cch-desktop-session-probe"})
+# Older images predate these desktop files. Match the GTK drop-in by its unit
+# as other services share the same basename.
+OPTIONAL_WHEN_MISSING = {
+    ("bin", "cch-desktop-session-probe"),
+    ("xdg-desktop-portal-gtk.service.d", "90-cch-desktop.conf"),
+}
 LEGACY = {
+    "cch-portal-gtk.conf": ("21550109710f30b5042fd4d01bf79046594ae258891c564fb64b4f8612c0aabf",),
     "cch-chromium": (
         "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
         "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
@@ -79,7 +83,8 @@ def managed_files(user):
         add(f"/etc/systemd/system/{unit}.service.d/90-cch-normal.conf", "cch-normal-boot.conf")
     for unit in ("gnome-keyring-daemon", "xdg-desktop-portal", "xdg-desktop-portal-gtk",
                  "xdg-document-portal", "xdg-permission-store"):
-        add(f"/etc/systemd/user/{unit}.service.d/90-cch-desktop.conf", "cch-session-slice.conf")
+        source = "cch-portal-gtk.conf" if unit == "xdg-desktop-portal-gtk" else "cch-session-slice.conf"
+        add(f"/etc/systemd/user/{unit}.service.d/90-cch-desktop.conf", source)
     add("/etc/systemd/user/app.slice.d/90-cch-desktop.conf", "cch-desktop-memory.conf")
     add("/etc/systemd/logind.conf.d/zz-cch-desktop.conf", "cch-logind.conf")
     add("/usr/local/share/applications/cch-desktop.desktop", "cch-desktop.desktop")
@@ -101,7 +106,7 @@ def pending_files(files):
         try:
             info = path.lstat()
         except FileNotFoundError:
-            require(legacy is None or path.name in OPTIONAL_WHEN_MISSING)
+            require(legacy is None or (path.parent.name, path.name) in OPTIONAL_WHEN_MISSING)
             pending.append(path)
             continue
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024)

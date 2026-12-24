@@ -11,6 +11,16 @@ provision = (files / "cch-provision.sh").read_text().splitlines()
 
 
 class Seed(unittest.TestCase):
+    def test_only_gtk_portal_gets_the_chooser_dropin(self):
+        commands = [shlex.split(line) for line in provision
+                    if line.startswith("install ") and '"$F/cch-portal-gtk.conf"' in line]
+        self.assertEqual([cmd[-1] for cmd in commands], [
+            "/etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf"
+        ])
+        self.assertFalse(any(line.startswith("for unit in ") and
+                             "xdg-desktop-portal-gtk" in line for line in provision))
+        self.assertNotIn("SystemCallFilter", (files / "cch-session-slice.conf").read_text())
+
     def test_logind_override_after_debian_unattended_upgrades(self):
         drops = [
             shlex.split(line)[-1]
