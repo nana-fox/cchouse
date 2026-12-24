@@ -335,9 +335,11 @@ push_tag() {
 }
 # Re-read the same draft after every backoff. GitHub cannot atomically check these reads and PATCH.
 promote_draft() {
-  local attempt rc row id remote_notes
+  local attempt rc row id remote_notes before after
   for attempt in 1 2 3; do
     begin_phase draft-verify || return 1
+    # Only github_read appends to the private log during these checks, before each backoff.
+    before="$(wc -c <"$release_log")" || return 1
     row="$(release_rows)" || die 'unable to locate release draft'
     if [ "$attempt" -eq 1 ]; then id="${row%%$'\t'*}"; fi
     [[ "$id" =~ ^[0-9]+$ && "$row" = "$id"$'\ttrue\ttrue' ]] || die 'unable to identify owned release draft'
@@ -348,6 +350,12 @@ promote_draft() {
       die 'unable to read back draft release notes'
     [ "$remote_notes" = "$(cat "$draft_notes")" ] || die 'draft release notes changed on readback'
     verify_latest_version
+    after="$(wc -c <"$release_log")" || return 1
+    if [ "$before" != "$after" ]; then
+      # A later read retried, so earlier results are stale. Use the same three-attempt budget.
+      [ "$attempt" -lt 3 ] || die 'unable to verify the draft without a network retry'
+      continue
+    fi
     begin_phase promotion || return 1
     rc=0
     github_write gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent || rc=$?

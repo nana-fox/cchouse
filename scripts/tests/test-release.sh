@@ -177,6 +177,10 @@ elif tool == "gh":
                 owned = during_wait != "promotion-wait-marker"
                 print(f'42\t{str(state["draft"]).lower()}\t{str(owned).lower()}')
         elif args[3] == "repos/nana-fox/cchouse/releases/latest":
+            if case == "promotion-wait-read" and state.get("fault --method PATCH") and not state.get("lost_latest"):
+                save(lost_latest=True)
+                print("unexpected EOF", file=sys.stderr)
+                sys.exit(1)
             promoted_tag = (case == "newer-latest" or (case == "latest-moved-before-promotion" and state["draft"])
                             or (case == "latest-moved-after-lost-promotion" and state.get("fault --method PATCH")))
             print(tag if case == "equal-latest" else
@@ -194,7 +198,7 @@ elif tool == "gh":
             save(draft=False)
         elif args[3:5] == ["repos/nana-fox/cchouse/releases/42/assets", "--jq"]:
             for path in (state_path.parent / "uploaded").iterdir():
-                if during_wait == "promotion-wait-asset" and path.name == "SHA256SUMS":
+                if during_wait in ("promotion-wait-asset", "promotion-wait-read") and path.name == "SHA256SUMS":
                     continue
                 if args[-1] == ".[].name":
                     print(path.name)
@@ -641,7 +645,10 @@ echo "PASS packaged runtime smoke"
 ''')
     # Whole-second retry delays pass at once in the cases that ask for it; polling intervals stay real.
     script("tools/sleep", r'''
-if [[ "${CASE:-}" == promotion-wait-* && "$1" = 5 ]]; then touch "$STATE.wait"; fi
+if [[ "${CASE:-}" == promotion-wait-* && "$1" = 5 ]]; then
+    # The read case changes the remote only during the second wait, inside the Latest check.
+    if [[ "$CASE" != promotion-wait-read ]] || grep -q lost_latest "$STATE"; then touch "$STATE.wait"; fi
+fi
 case "${SKIP_SLEEP:-}:$1" in 1:[0-9]|1:[0-9][0-9]) exit 0 ;; esac
 exec /bin/sleep "$@"
 ''')
@@ -1735,6 +1742,7 @@ STUB_PY
     assert count(events, "--method PATCH") == 1 and rolled_back(state), (events, state)
     for change, message in (
         ("asset", "draft assets must be exactly"),
+        ("read", "draft assets must be exactly"),
         ("tag", "remote tag changed before promotion"),
         ("notes", "draft release notes changed on readback"),
         ("marker", "unable to identify owned release draft"),
