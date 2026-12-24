@@ -298,15 +298,28 @@ final class AppModel: ObservableObject {
     /// An install can require more space than the general warning thresholds.
     func spaceNote(for rt: AccountRuntime) -> String? {
         let reading = rt.guestSpace.flatMap { rt.acceptsReadyVM($0.vm) ? $0 : nil }
-        var guestLow = reading?.low == true, macLow = hostFreeBytes != nil && hostDiskSpaceWarning != nil
+        var issue: OverviewSpec.GuestSpaceIssue?
+        if reading?.low == true {
+            issue = .space
+        } else if reading?.freeBytes == nil, reading != nil || rt.guestStartupError != nil {
+            issue = .unreadable
+        }
+        var macFree = hostFreeBytes
+        var macLow = macFree != nil && hostDiskSpaceWarning != nil
         switch capacityWarning(for: rt) {
-        case .accountSpace?: guestLow = true
-        case .macSpace?: macLow = true
+        case .accountSpace(_, _, let shortfall)?:
+            issue = shortfall == .bytes ? .space : .files
+        case .macSpace(_, let target)?:
+            // Match recheckCapacity when the cache and the account disk are on different volumes.
+            macFree = store.availableBytes(target == .cache ? rt.paths.root : rt.paths.disk(rt.id))
+            macLow = true
         case .checkFailed?, nil: break
         }
-        return OverviewSpec.spaceNote(guestFree: reading?.freeBytes, guestLow: guestLow,
-                                      guestUnreadable: (reading != nil || rt.guestStartupError != nil) && reading?.freeBytes == nil,
-                                      macFree: hostFreeBytes, macLow: macLow)
+        // An upgrade that exited with 73 leaves the VM off and allows one ordinary boot for cleanup.
+        if rt.vmState == .stopped, case .skipNextOrdinaryBoot(_, false) = rt.upgradeRetryLock {
+            issue = .afterUpgradeFailure
+        }
+        return OverviewSpec.spaceNote(guestFree: reading?.freeBytes, issue: issue, macFree: macFree, macLow: macLow)
     }
 
     private var toastTimer: Timer?

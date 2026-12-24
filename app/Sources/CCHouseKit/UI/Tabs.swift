@@ -70,7 +70,8 @@ struct OverviewView: View {
             guard let vm = rt.readyVM else { return }
             while !Task.isCancelled, rt.acceptsReadyVM(vm), rt.guest.isConnected {
                 await rt.refreshGuestSpace()
-                try? await Task.sleep(for: .seconds(rt.guestSpace?.vm == vm ? 30 : 2))
+                let hasReading = rt.guestSpace?.vm == vm && rt.guestSpace?.freeBytes != nil
+                try? await Task.sleep(for: .seconds(hasReading ? 30 : 5))
             }
         }
     }

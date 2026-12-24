@@ -258,6 +258,28 @@ final class DesktopSpaceFailureTests: XCTestCase {
         XCTAssertNil(h.model.spaceNote(for: h.rt))
     }
 
+    func testOverviewUsesTheVolumeThatBlockedInstallation() async throws {
+        let h = try InstallHarness()
+        defer { h.close() }
+        let model = h.model, rt = h.rt, key = ObjectIdentifier(h.rt)
+        let paths = model.store.paths
+        model.store.availableBytes = { url in
+            if url == paths.root { return 3 << 30 }
+            if url == paths.disk(rt.id) { return 4 << 30 }
+            return 80 << 30
+        }
+        model.refreshHostDiskSpace()
+        rt.desktopApps.guestSpaceExec = { _, _, _ in 100 }
+        await rt.refreshGuestSpace()
+        XCTAssertNil(model.spaceNote(for: rt))
+        model.desktopCapacity[key] = .macSpace(requiredBytes: 6 << 30, target: .cache)
+        XCTAssertTrue(try XCTUnwrap(model.spaceNote(for: rt)).contains("Mac 还剩：3.0 GiB"))
+        model.desktopCapacity[key] = .macSpace(requiredBytes: 6 << 30, target: .accountDisk)
+        XCTAssertTrue(try XCTUnwrap(model.spaceNote(for: rt)).contains("Mac 还剩：4.0 GiB"))
+        model.desktopCapacity[key] = .accountSpace(requiredBytes: 1, requiredInodes: 5120, shortfall: .inodes)
+        XCTAssertTrue(try XCTUnwrap(model.spaceNote(for: rt)).contains("小文件"))
+    }
+
     /// #614: 概览 names the disk that is actually full, and never boots an environment to find out.
     func testOverviewSpaceNoteFollowsTheRunningEnvironment() async throws {
         let h = try InstallHarness()
@@ -327,6 +349,9 @@ final class DesktopSpaceFailureTests: XCTestCase {
         await rt.refreshGuestSpace()
         XCTAssertEqual(calls.withLock { $0 }, before + 1)
         XCTAssertNil(model.spaceNote(for: rt))
+        rt.upgradeRetryLock = .skipNextOrdinaryBoot(target: "test", ordinaryBootActive: false)
+        XCTAssertEqual(model.spaceNote(for: rt), "环境内还剩：暂时无法获取\nMac 还剩：80.0 GiB\n启动此环境后，请在终端或浏览器中清理文件。")
+        rt.upgradeRetryLock = nil
         mac.withLock { $0 = 3 << 30 }
         model.refreshHostDiskSpace()
         XCTAssertEqual(model.spaceNote(for: rt), "环境内还剩：暂时无法获取\nMac 还剩：3.0 GiB\n请清理 Mac 上的文件。")

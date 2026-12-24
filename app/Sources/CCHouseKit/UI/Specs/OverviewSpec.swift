@@ -68,21 +68,23 @@ extension OverviewSpec {
 }
 
 extension OverviewSpec {
-    /// Which disk to clean, shown only while a side is short or the running environment could not be read.
-    static func spaceNote(guestFree: UInt64?, guestLow: Bool, guestUnreadable: Bool,
-                          macFree: UInt64?, macLow: Bool) -> String? {
-        guard guestLow || macLow || guestUnreadable || (guestFree != nil && macFree == nil) else { return nil }
+    enum GuestSpaceIssue { case space, files, afterUpgradeFailure, unreadable }
+
+    static func spaceNote(guestFree: UInt64?, issue: GuestSpaceIssue?, macFree: UInt64?, macLow: Bool) -> String? {
+        guard issue != nil || macLow || (guestFree != nil && macFree == nil) else { return nil }
         let unknown = "暂时无法获取"
         let guest = guestFree.map {
             if $0 == 0 { return "不足 0.1 GiB" }
             if $0 >= AccountDesktopApps.guestFreeReadingLimit { return "30 GiB 以上" }
             return HostDiskSpaceGuard.formatGiB($0)
         } ?? unknown
-        let advice = switch (guestLow, macLow) {
-        case (true, true): "两边都要清理，请先清理 Mac。"
-        case (true, false): "请在此环境的终端或浏览器中清理文件。"
-        case (false, true): "请清理 Mac 上的文件。"
-        case (false, false): "稍后会自动再试。"
+        let advice = switch (issue, macLow) {
+        case (nil, true), (.unreadable, true): "请清理 Mac 上的文件。"
+        case (_, true): "两边都要清理，请先清理 Mac。"
+        case (.files, false): "环境内可用文件数不足，请在此环境的终端中清理不需要的小文件。"
+        case (.space, false): "请在此环境的终端或浏览器中清理文件。"
+        case (.afterUpgradeFailure, false): "启动此环境后，请在终端或浏览器中清理文件。"
+        case (nil, false), (.unreadable, false): "稍后会自动再试。"
         }
         return "环境内还剩：\(guest)\nMac 还剩：\(macFree.map(HostDiskSpaceGuard.formatGiB) ?? unknown)\n\(advice)"
     }
