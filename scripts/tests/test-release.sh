@@ -33,6 +33,8 @@ from pathlib import Path
 tool, *args = [Path(sys.argv[0]).name, *sys.argv[1:]]
 state_path = Path(os.environ["STATE"])
 case = os.environ["CASE"]
+# Expose the changed remote only once the promotion retry has actually waited.
+during_wait = case if Path(str(state_path) + ".wait").exists() else ""
 state = json.loads(state_path.read_text())
 commit, oid = "1" * 40, "2" * 40
 tag = os.environ["TEST_TAG"]
@@ -120,7 +122,7 @@ if tool == "git":
         if state["remote"]:
             wrong = case.startswith("wrong-tag-after-push") and not state.get("read_pushed_tag")
             save(read_pushed_tag=True)
-            print(f"{'4' * 40 if wrong else oid}\t{ref}")
+            print(f"{'4' * 40 if wrong or during_wait == 'promotion-wait-tag' else oid}\t{ref}")
         else:
             sys.exit(128 if case == "unavailable" else 2)
     elif args[:4] == ["tag", "-a", tag, commit]:
@@ -172,8 +174,13 @@ elif tool == "gh":
                 save(checked_release_rows=True)
             if state["draft"] or state["public"]:
                 assert state["notes"].strip().splitlines()[-1].strip("<!--> ") in args[-1]
-                print(f'42\t{str(state["draft"]).lower()}\ttrue')
+                owned = during_wait != "promotion-wait-marker"
+                print(f'42\t{str(state["draft"]).lower()}\t{str(owned).lower()}')
         elif args[3] == "repos/nana-fox/cchouse/releases/latest":
+            if case == "promotion-wait-read" and state.get("fault --method PATCH") and not state.get("lost_latest"):
+                save(lost_latest=True)
+                print("unexpected EOF", file=sys.stderr)
+                sys.exit(1)
             promoted_tag = (case == "newer-latest" or (case == "latest-moved-before-promotion" and state["draft"])
                             or (case == "latest-moved-after-lost-promotion" and state.get("fault --method PATCH")))
             print(tag if case == "equal-latest" else
@@ -182,7 +189,7 @@ elif tool == "gh":
             body = state["notes"]
             if case == "latest-during-notes":
                 save(latest_during_notes=True)
-            print(body.replace("Release fixture", "Altered fixture") if case == "notes-readback" else body)
+            print(body.replace("Release fixture", "Altered fixture") if case == "notes-readback" or during_wait == "promotion-wait-notes" else body)
         elif args[3:6] == ["--method", "DELETE", "repos/nana-fox/cchouse/releases/42"]:
             assert state["draft"] and not state["public"]
             if case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume"):
@@ -191,6 +198,8 @@ elif tool == "gh":
             save(draft=False)
         elif args[3:5] == ["repos/nana-fox/cchouse/releases/42/assets", "--jq"]:
             for path in (state_path.parent / "uploaded").iterdir():
+                if during_wait in ("promotion-wait-asset", "promotion-wait-read") and path.name == "SHA256SUMS":
+                    continue
                 if args[-1] == ".[].name":
                     print(path.name)
                 else:
@@ -635,7 +644,14 @@ fi
 echo "PASS packaged runtime smoke"
 ''')
     # Whole-second retry delays pass at once in the cases that ask for it; polling intervals stay real.
-    script("tools/sleep", 'case "${SKIP_SLEEP:-}:$1" in 1:[0-9]|1:[0-9][0-9]) exit 0 ;; esac\nexec /bin/sleep "$@"')
+    script("tools/sleep", r'''
+if [[ "${CASE:-}" == promotion-wait-* && "$1" = 5 ]]; then
+    # The read case changes the remote only during the second wait, inside the Latest check.
+    if [[ "$CASE" != promotion-wait-read ]] || grep -q lost_latest "$STATE"; then touch "$STATE.wait"; fi
+fi
+case "${SKIP_SLEEP:-}:$1" in 1:[0-9]|1:[0-9][0-9]) exit 0 ;; esac
+exec /bin/sleep "$@"
+''')
     l2_stub_cfg = root / "scripts/m1-gate-stub-config.json"
     script("scripts/m1-gate.sh", r'''
 exec python3 -I - "$(cd "$(dirname "$0")" && pwd)/m1-gate-stub-config.json" "$@" <<'STUB_PY'
@@ -1724,6 +1740,23 @@ STUB_PY
     result, events, state, _ = outage("latest-moved-after-lost-promotion", ["--method PATCH", 1, eof, 1, "before"])
     assert result.returncode != 0 and "strictly newer than current Latest" in result.stderr, result
     assert count(events, "--method PATCH") == 1 and rolled_back(state), (events, state)
+    for change, message in (
+        ("asset", "draft assets must be exactly"),
+        ("read", "draft assets must be exactly"),
+        ("tag", "remote tag changed before promotion"),
+        ("notes", "draft release notes changed on readback"),
+        ("marker", "unable to identify owned release draft"),
+    ):
+        case = "promotion-wait-" + change
+        result, events, state, log = outage(case, ["--method PATCH", 1, eof, 1, "before"])
+        assert "promotion did not reach GitHub" in log and (root / case / "state.json.wait").exists()
+        assert count(events, "--method PATCH") == 1 and not state["public"], (case, events, state)
+        assert result.returncode != 0 and message in result.stderr, (case, result)
+        if change in ("tag", "marker"):
+            assert state["draft"] and state["remote"] and count(events, "--method DELETE") == 0, state
+        else:
+            assert rolled_back(state), state
+    print("PASS asset, tag, notes and ownership changes during promotion backoff prevent a second PATCH")
     result, events, state, _ = outage("outage-promotion-lasts", ["--method PATCH", 99, eof, 1, "before"])
     assert result.returncode != 0 and count(events, "--method PATCH") == 3 and rolled_back(state), (result, events)
 

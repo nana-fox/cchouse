@@ -333,11 +333,30 @@ push_tag() {
     sleep "$((attempt * 5))"
   done
 }
-# Publishing the same draft again changes nothing, but Latest may have moved while the network was down.
+# Re-read the same draft after every backoff. GitHub cannot atomically check these reads and PATCH.
 promote_draft() {
-  local attempt rc row
+  local attempt rc row id remote_notes before after
   for attempt in 1 2 3; do
+    begin_phase draft-verify || return 1
+    # Only github_read appends to the private log during these checks, before each backoff.
+    before="$(wc -c <"$release_log")" || return 1
+    row="$(release_rows)" || die 'unable to locate release draft'
+    if [ "$attempt" -eq 1 ]; then id="${row%%$'\t'*}"; fi
+    [[ "$id" =~ ^[0-9]+$ && "$row" = "$id"$'\ttrue\ttrue' ]] || die 'unable to identify owned release draft'
+    # GitHub computes each asset's SHA-256 on upload; the set must be exactly the verified DMG and checksums.
+    verify_published_assets "$id" || die 'draft assets must be exactly the verified DMG and SHA256SUMS digests'
+    [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote tag changed before promotion'
+    remote_notes="$(github_read gh api --hostname github.com "repos/$repo/releases/$id" --jq .body)" ||
+      die 'unable to read back draft release notes'
+    [ "$remote_notes" = "$(cat "$draft_notes")" ] || die 'draft release notes changed on readback'
     verify_latest_version
+    after="$(wc -c <"$release_log")" || return 1
+    if [ "$before" != "$after" ]; then
+      # A later read retried, so earlier results are stale. Use the same three-attempt budget.
+      [ "$attempt" -lt 3 ] || die 'unable to verify the draft without a network retry'
+      continue
+    fi
+    begin_phase promotion || return 1
     rc=0
     github_write gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent || rc=$?
     [ "$rc" -ne 0 ] || return 0
@@ -994,17 +1013,6 @@ if [ "$publish" = yes ]; then
   # checks below accept only a complete draft; anything less rolls back and leaves the candidate to --resume.
   github_write gh release create "$tag" --verify-tag --draft "${prerelease[@]+"${prerelease[@]}"}" --title "cchouse $tag" \
     --notes-file "$draft_notes" "${paths[@]}" --repo "github.com/$repo" || [ "$?" -eq 75 ] || die 'unable to upload the release draft'
-  row="$(release_rows)" || die 'unable to locate release draft'
-  IFS=$'\t' read -r id draft owned <<<"$row"
-  [[ "$row" != *$'\n'* && "$id" =~ ^[0-9]+$ && "$draft" = true && "$owned" = true ]] || die 'unable to identify owned release draft'
-  begin_phase draft-verify
-  # GitHub computes each asset's SHA-256 on upload; the set must be exactly the verified DMG and checksums.
-  verify_published_assets "$id" || die 'draft assets must be exactly the verified DMG and SHA256SUMS digests'
-  [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote tag changed before promotion'
-  remote_notes="$(github_read gh api --hostname github.com "repos/$repo/releases/$id" --jq .body)" ||
-    die 'unable to read back draft release notes'
-  [ "$remote_notes" = "$(cat "$draft_notes")" ] || die 'draft release notes changed on readback'
-  begin_phase promotion
   promote_draft || die 'unable to publish verified draft'
   promoted=yes
   echo "published verified DMG $out/$name ($commit)"
