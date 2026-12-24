@@ -146,8 +146,11 @@ private struct WorkspaceSidebar: View {
         let installed = services
         let extensions = model.sidebarExtensions(for: rt, services: installed, lastKnown: knownServices)
         VStack(spacing: 0) {
-            MoreMenu(rt: rt)
-                .padding(.leading, 18).padding(.trailing, 14).padding(.vertical, 10)
+            HStack(spacing: 8) {
+                MoreMenu(rt: rt)
+                WorkspacePowerSwitch(rt: rt)
+            }
+            .padding(.leading, 18).padding(.trailing, 14).padding(.vertical, 10)
             List {
                 destination(.overview, "square.grid.2x2")
                 destination(.browser, "safari")
@@ -495,11 +498,18 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder private var environmentEntry: some View {
-        if let titleBarChrome {
-            MoreMenu(rt: rt, inToolbar: true).terminalToolbarControl(titleBarChrome)
-        } else {
-            MoreMenu(rt: rt, inToolbar: true)
+        let entry = HStack(spacing: 8) {
+            if #available(macOS 26, *) {
+                // Its own capsule: the shared one would merge it with the terminal's directory menu.
+                MoreMenu(rt: rt, inToolbar: true).buttonStyle(.glass).buttonBorderShape(.capsule)
+            } else {
+                MoreMenu(rt: rt, inToolbar: true)
+            }
+            WorkspacePowerSwitch(rt: rt)
         }
+        // Otherwise the toolbar item reads the menu's label for the switch too.
+        .accessibilityElement(children: .contain)
+        if let titleBarChrome { entry.terminalToolbarControl(titleBarChrome) } else { entry }
     }
 
     var body: some View {
@@ -573,7 +583,7 @@ struct WorkspaceView: View {
                         OverviewView(rt: rt, sidebarExpanded: sidebarExpanded)
                     }
                 case .browser: BrowserView(rt: rt)
-                case .terminal: TerminalTabView(rt: rt)
+                case .terminal: TerminalTabView(rt: rt, sidebarExpanded: sidebarExpanded)
                 case .application: DesktopAppWorkspace(rt: rt)
                 }
                 if let text = rt.workspaceBootOverlay(for: visibleTab) {
@@ -593,8 +603,7 @@ struct WorkspaceView: View {
         .toolbar {
             if !sidebarExpanded {
                 if #available(macOS 26, *) {
-                    // Its own capsule: the shared one would merge it with the terminal's directory menu.
-                    ToolbarItem(placement: .navigation) { environmentEntry.buttonStyle(.glass).buttonBorderShape(.capsule) }
+                    ToolbarItem(placement: .navigation) { environmentEntry }
                         .sharedBackgroundVisibility(.hidden)
                 } else {
                     ToolbarItem(placement: .navigation) { environmentEntry }
@@ -629,6 +638,39 @@ private struct WorkspaceButtonStyle: ButtonStyle {
         SidebarRow(rt: rt)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
+
+/// Powers the selected environment on or off. Only a confirmed VM state moves the switch.
+struct WorkspacePowerSwitch: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    var body: some View {
+        let power = rt.powerControl
+        let hint = power.transition ?? power.toggleRefusal ?? PowerControlSpec.title(rt.vmState)
+        Button { model.powerSwitch(rt) } label: {
+            Toggle("环境开关", isOn: .constant(power.isOn))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Palette.green)
+                .labelsHidden()
+                .lightSwitchOutline(isOn: power.isOn)
+                .allowsHitTesting(false)
+                // A refused click still answers with the reason, so the switch only looks unavailable.
+                .opacity(power.transition != nil ? 0 : (power.toggleRefusal == nil ? 1 : 0.5))
+                .overlay { if power.transition != nil { ProgressView().controlSize(.small) } }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation {
+            Toggle("环境开关，" + rt.config.displayName, isOn: Binding(get: { power.isOn }, set: { _ in model.powerSwitch(rt) }))
+                .accessibilityValue(power.accessibilityValue)
+                .accessibilityHint(hint)
+                .accessibilityIdentifier("environment.power")
+        }
+        .disabled(power.transition != nil || !model.canPresentGlobalSheet)
+        .help(hint)
     }
 }
 
@@ -670,7 +712,7 @@ struct MoreMenu: View {
             Text(rt.config.displayName)
                 .font(.cc(.footnote, weight: .medium))
                 .lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: 180, alignment: .leading)
+                .frame(maxWidth: 140, alignment: .leading)
             Image(systemName: "chevron.down").font(.cc(.inline, weight: .medium)).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 5)

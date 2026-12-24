@@ -27,6 +27,14 @@
     "isOn" : true,
     "restartRefusal" : "正在启动…",
     "title" : "关机",
+    "transition" : "正在启动…",
+    "value" : "正在启动…"
+  },
+  {
+    "condition" : "等待环境应答",
+    "isOn" : true,
+    "title" : "关机",
+    "transition" : "正在启动…",
     "value" : "正在启动…"
   },
   {
@@ -57,6 +65,7 @@
     "restartRefusal" : "正在关机…",
     "title" : "关机",
     "toggleRefusal" : "正在关机…",
+    "transition" : "正在关机…",
     "value" : "正在关机…"
   }
 ]

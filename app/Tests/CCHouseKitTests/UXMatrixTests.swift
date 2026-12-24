@@ -708,6 +708,7 @@ final class UXMatrixTests: XCTestCase {
             let title: String
             let isOn: Bool
             let value: String
+            let transition: String?
             let toggleRefusal: String?
             let restartRefusal: String?
         }
@@ -716,6 +717,7 @@ final class UXMatrixTests: XCTestCase {
             ("待绑定代理", .init(vmState: .stopped, needsBinding: true)),
             ("准备系统组件", .init(vmState: .stopped, preparing: true)),
             ("启动中", .init(vmState: .starting)),
+            ("等待环境应答", .init(vmState: .running, awaitingGuest: true)),
             ("运行中", .init(vmState: .running)),
             ("编辑扩展", .init(vmState: .running, editingPlugin: true)),
             ("导出中", .init(vmState: .running, lifecycleRefusal: AccountTxn.Kind.exportBackup.status)),
@@ -723,11 +725,11 @@ final class UXMatrixTests: XCTestCase {
         ]
         let rows = cases.map { condition, power in
             Row(condition: condition, title: PowerControlSpec.title(power.vmState), isOn: power.isOn,
-                value: power.accessibilityValue, toggleRefusal: power.toggleRefusal, restartRefusal: power.restartRefusal)
+                value: power.accessibilityValue, transition: power.transition, toggleRefusal: power.toggleRefusal, restartRefusal: power.restartRefusal)
         }
         try assertSheetMatrix("power-control", title: "环境电源", rows: rows,
-                              headers: ["条件", "动作", "开关", "辅助功能值", "电源禁用原因", "重启禁用原因"]) { row in
-            [row.condition, row.title, row.isOn ? "开" : "关", row.value, row.toggleRefusal ?? "—", row.restartRefusal ?? "—"]
+                              headers: ["条件", "动作", "开关", "辅助功能值", "开关过程状态", "电源禁用原因", "重启禁用原因"]) { row in
+            [row.condition, row.title, row.isOn ? "开" : "关", row.value, row.transition ?? "—", row.toggleRefusal ?? "—", row.restartRefusal ?? "—"]
         }
     }
 
