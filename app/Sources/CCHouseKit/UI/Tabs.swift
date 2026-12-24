@@ -24,7 +24,7 @@ struct OverviewView: View {
                 if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseBlocksAccountActions {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
-                if rt.restorePending {
+                if rt.showsRestorePendingNote {
                     NoteBox(tone: .amber, text: Self.restorePendingNote)
                 }
                 if let note = model.spaceNote(for: rt) {
