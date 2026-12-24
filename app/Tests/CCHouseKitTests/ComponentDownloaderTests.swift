@@ -415,7 +415,8 @@ final class ComponentDownloaderTests: XCTestCase {
             let unconfirmed = try XCTUnwrap(progress.firstIndex { !$0.isResumeProgressConfirmed })
             XCTAssertEqual(unconfirmed, 0)
             XCTAssertTrue(progress.dropFirst(unconfirmed + 1).contains { $0.isResumeProgressConfirmed })
-            assertProgress(progress, total: UInt64(payload.count + fixture.index.count + packageBody.count))
+            assertProgress(progress, total: UInt64(payload.count + fixture.index.count + packageBody.count),
+                           cached: UInt64(offset))
         }
     }
 

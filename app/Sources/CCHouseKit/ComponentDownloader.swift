@@ -188,9 +188,8 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
             if !allowDownload, files.contains(nil) { return [] }
             let tracker = PreparationProgress(total: total, budgets: sizes,
                                               cached: files.map { $0 != nil },
-                                              pendingResume: components.enumerated().map { index, component in
-                                                  files[index] == nil && hasPartial(component.artifact)
-                                              }, callback: progress)
+                                              partial: components.map { partialBytes($0.artifact) },
+                                              callback: progress)
             return try await tracker.run { [files] in
                 try await withThrowingTaskGroup(of: (Int, URL).self, returning: [URL].self) { group in
                     var results = files
@@ -221,7 +220,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
             let rawFile = compressedFile == nil ? try await cached(raw) : nil
             let cached = compressedFile ?? rawFile
             let tracker = PreparationProgress(total: budget, budgets: [budget],
-                                              cached: [cached != nil], pendingResume: [cached == nil && hasPartial(compressed)],
+                                              cached: [cached != nil], partial: [partialBytes(compressed)],
                                               callback: progress)
             return try await tracker.run {
                 if let compressedFile { return .zst(compressedFile) }
@@ -295,8 +294,8 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         paths.downloadsPartDir.appendingPathComponent(artifact.hash + ".part")
     }
 
-    private func hasPartial(_ artifact: Artifact) -> Bool {
-        artifact.canResume && ((try? ComponentFiles.size(of: partialFile(artifact))) ?? 0) > 0
+    private func partialBytes(_ artifact: Artifact) -> UInt64 {
+        artifact.canResume ? (try? ComponentFiles.size(of: partialFile(artifact))) ?? 0 : 0
     }
 
     private func cachePermit(_ artifact: Artifact) -> DownloadCoordination.Permit {
@@ -690,12 +689,14 @@ private final class PreparationProgress: @unchecked Sendable {
     private var sampleTime = ProcessInfo.processInfo.systemUptime
     private var rate: Double = 0
 
-    init(total: UInt64, budgets: [UInt64], cached: [Bool], pendingResume: [Bool],
+    init(total: UInt64, budgets: [UInt64], cached: [Bool], partial: [UInt64],
          callback: @escaping @Sendable (ComponentDownloadProgress) -> Void) {
         self.total = total
         self.callback = callback
         entries = budgets.indices.map { index in
-            Entry(reported: cached[index] ? budgets[index] : 0, budget: budgets[index], confirmed: !pendingResume[index])
+            // Only a verified file reaches its full budget.
+            Entry(reported: cached[index] ? budgets[index] : min(partial[index], budgets[index] - 1),
+                  budget: budgets[index], confirmed: cached[index] || partial[index] == 0)
         }
         completed = entries.reduce(0) { $0 + $1.reported }
     }
