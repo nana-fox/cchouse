@@ -69,12 +69,13 @@ extension AccountRuntime {
     /// Verify or fetch the delta before opening a journal or giving maintenance access to the disk.
     /// Pre-boot failures remain retryable; guest disk shortages allow one ordinary
     /// boot before retrying; deterministic skips or crashes lock for this app run.
-    func beginUpgradeIfReady(displayPixels: CGSize?, bootLabel: String?,
-                                     bootPurpose: VMBootPurpose,
-                                     completion: ((Result<Void, Error>) -> Void)?) -> Bool {
+    func beginUpgradeIfReady(registration: DesktopAppRegistration.Inspection,
+                             displayPixels: CGSize?, bootLabel: String?,
+                             bootPurpose: VMBootPurpose,
+                             completion: ((Result<Void, Error>) -> Void)?) -> Bool {
         guard let manifest = upgradeManifest(), !isUpgradeLocked(for: manifest.diskID),
               config.needsSystemUpgrade(to: manifest.diskID), !restorePending,
-              (try? DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root)?.pending == nil) == true else { return false }
+              registration.permitsDevice, registration.matchedRecord?.pending == nil else { return false }
         let upgrade = AccountUpgrade(manifest: manifest, paths: paths, id: id)
         guard upgrade.supported, let owner = beginOperation(.desktopApps) else { return false }
         if upgradeRetryLock != nil {

@@ -94,6 +94,38 @@ final class ControlShareUpgradeTests: XCTestCase {
         }.value
     }
 
+    func testConcurrentCLIStartsCannotAcceptAnOpenDesktopPrompt() async throws {
+        let (model, rt, socket) = try makeModel(network: .hostDirect)
+        defer { model.shutdownControl() }
+        try Data(count: 4096).write(to: rt.paths.disk(id))
+        let file = rt.paths.accountDesktopAppsFile(id)
+        var old = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: rt.paths.disk(id)), neverAdmitted: false)
+        old.apps = [.init(version: "1.0", digest: String(repeating: "a", count: 64))]
+        try old.writeRenumberedLegacy(to: file)
+        let original = try Data(contentsOf: file)
+        var purposes = [VMBootPurpose]()
+        rt.hostMemoryPressure = { .normal }
+        rt.onStartVMForTesting = { _, purpose, completion in
+            purposes.append(purpose)
+            completion?(.failure(RuntimeError("启动替身")))
+            return true
+        }
+        model.powerToggle(rt)
+        guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing confirmation") }
+        let session = AttachV2(cols: 80, rows: 24, tty: true, stdin: nil, cwd: .guestHome, exec: [])
+        let account = id
+        async let start = Self.sendControl(.start(account), socket: socket)
+        async let attach = Self.sendControl(.attachV2(account, session), socket: socket)
+        let responses = try await [start, attach]
+        XCTAssertEqual(responses.map(\.error), ["启动替身", "启动替身"])
+        XCTAssertEqual(purposes, [.standard, .standard])
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertEqual(model.dialog?.id, prompt.id.uuidString)
+        model.dialog = nil
+        model.acceptDesktopGrant(prompt, allow: true)
+        XCTAssertEqual(purposes.last, .desktopApp)
+    }
+
     // MARK: - M-04: ControlServer.withRunningVM error propagation & start/stop refusals
 
     /// M-04: `.attach`, `.attachV2`, and `.sshProxy` must enforce `rt.powerControl.startRefusal` when stopped.

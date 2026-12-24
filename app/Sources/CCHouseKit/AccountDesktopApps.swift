@@ -76,6 +76,7 @@ final class AccountDesktopApps {
     private var knownActiveVersion: String?
     private var knownInstance: String?
     private var focusRequest: (id: String, current: @Sendable () -> Bool)?
+    private var cachedGrant: DesktopAppRegistration.Grant?
     private var cachedInspection: DesktopAppRegistration.Inspection?
     #if DEBUG
     var registrationInspectorForTesting: ((URL, URL, URL?) -> DesktopAppRegistration.Inspection)?
@@ -92,6 +93,7 @@ final class AccountDesktopApps {
         var installed: DesktopAppRegistration.Installed?
         var pending: DesktopGuest.Kind?
         var diskMismatch = false
+        var grant: DesktopAppRegistration.Grant?
         var recordUnreadable = false
         var knownActiveVersion: String?
         var canExit = false
@@ -128,6 +130,7 @@ final class AccountDesktopApps {
             if state?.entry?.install != .absent { result.installed = record.apps.first }
         case .diskMismatch:
             result.diskMismatch = true
+            if runtime?.restorePending == false { result.grant = cachedGrant }
         case .unreadable:
             result.recordUnreadable = true
         }
@@ -140,7 +143,12 @@ final class AccountDesktopApps {
             return override(directory, disk, root)
         }
         #endif
-        return DesktopAppRegistration.inspect(in: directory, disk: disk, root: root)
+        let inspected = DesktopAppRegistration.inspect(in: directory, disk: disk, root: root)
+        cachedGrant = nil
+        if case .diskMismatch = inspected, let current = try? DesktopDiskIdentity(disk: disk) {
+            cachedGrant = .init(inspected, current: current)
+        }
+        return inspected
     }
 
     private func currentInspection() -> DesktopAppRegistration.Inspection {
@@ -159,11 +167,12 @@ final class AccountDesktopApps {
             return
         }
         let previous = cachedInspection
+        let oldGrant = cachedGrant
         let fresh = inspectRegistration(in: runtime.paths.accountDir(runtime.id),
                                         disk: runtime.paths.disk(runtime.id),
                                         root: runtime.paths.root)
         cachedInspection = fresh
-        if notify, previous != fresh {
+        if notify, previous != fresh || oldGrant != cachedGrant {
             runtime.objectWillChange.send()
         }
     }
@@ -604,7 +613,7 @@ final class AccountDesktopApps {
         let catalogAvailable = catalog?.library.map { $0.entries.first?.state != .removing } == true && revocations != nil
         let hardwareReady = deviceAdmission == .available
         let publicLaunch: Bool
-        if hardwareReady, catalogAvailable, runtime.operation == launchOwner, backupLeaseID == nil,
+        if hasControl, hardwareReady, catalogAvailable, runtime.operation == launchOwner, backupLeaseID == nil,
            packageLease == nil, let record = try? registration(), record.pending == nil, !record.neverAdmitted,
            let installed = record.apps.first, state?.entry?.install == .installed,
            state?.entry?.version == installed.version, state?.entry?.manifest == installed.digest,
@@ -613,6 +622,7 @@ final class AccountDesktopApps {
         } else {
             publicLaunch = false
         }
+        if launchOwner != nil, !publicLaunch { throw DesktopGuest.Code.notAllowed }
         let install = installOwner != nil && runtime.operation == installOwner && canUseNetwork &&
             hardwareReady && backupLeaseID == nil && !packageRevoked && catalogAvailable
         guard policy < DesktopAppRules.maxInteger else { throw DesktopGuest.Code.staleGeneration }
@@ -663,7 +673,8 @@ final class AccountDesktopApps {
         guard record.pending == nil, record.apps.first?.version == observed.state.entry?.version,
               record.apps.first?.digest == observed.state.entry?.manifest else { throw DesktopAppError.corruptState }
         try await syncPolicy(launchOwner: permit)
-        guard let policy = acknowledgedPolicy, runtime.operation == permit,
+        guard hasControl, let policy = acknowledgedPolicy, runtime.operation == permit,
+              try registration() == record,
               canUseNetwork, catalog.library?.entries.first?.state != .removing,
               catalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: record.apps[0].version) }) == false
         else { throw DesktopGuest.Code.notAllowed }
@@ -800,7 +811,8 @@ final class AccountDesktopApps {
             guard result.state == .clear else { throw DesktopAppError.stopUnverified }
         } else {
             // Without desktop control and without the app share, this boot cannot run a managed app.
-            guard binding.share == nil else { throw DesktopAppError.stopUnverified }
+            guard binding.share == nil, (try? registration(allowHistorical: true)) != nil
+            else { throw DesktopAppError.stopUnverified }
             backup = Freeze(permit: permit, vm: binding.vm, connection: epoch, boot: peer.boot,
                             context: nil, lease: nil, clear: true)
             backupLeaseID = token
@@ -814,11 +826,11 @@ final class AccountDesktopApps {
         guard let backup, let runtime, backup.permit == permit, runtime.operation == permit,
               runtime.guest.isConnected, runtime.readyVM == backup.vm, binding?.vm == backup.vm,
               connection == backup.connection, peer?.boot == backup.boot, context == backup.context else { return false }
-        guard backup.clear else { return false }
+        guard backup.clear, (try? registration(allowHistorical: true)) != nil else { return false }
         guard backup.lease != nil else {
             return binding?.share == nil && peer?.capabilities.contains(DesktopGuest.controlCapability) == false
         }
-        return (try? registration(allowHistorical: true)) != nil
+        return true
     }
 
     func revalidateBackup(_ permit: AccountTxn.Permit) async throws {

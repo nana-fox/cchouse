@@ -1,6 +1,20 @@
 import CCHCore
 import SwiftUI
 
+struct DesktopGrantPrompt {
+    enum Action { case power, workspace, overview }
+    let id = UUID()
+    let runtime: AccountRuntime
+    let grant: DesktopAppRegistration.Grant
+    let action: Action
+    let running: Bool
+
+    var confirm: String {
+        if action != .overview { return DesktopAppUX.grantAndStart }
+        return (running ? DesktopAppRowSpec.Remedy.scheduleDesktop : .grantDesktop).title
+    }
+}
+
 struct DesktopOpenPrompt {
     let runtime: AccountRuntime
     let name: String
@@ -13,22 +27,25 @@ struct DesktopOpenPrompt {
     var needsRestartForOther: Bool = false
     var clearsUpgradeSkip: Bool = false
     var sourceVM: UUID? = nil
+    var grant: DesktopAppRegistration.Grant? = nil
 
     var needsRestart: Bool {
         needsRestartForMemory || needsRestartForOther || (needsSystemUpgrade && sourceVM != nil)
     }
 
     @MainActor var message: String {
+        let permission = grant == nil ? DesktopAppUX.permissionNote :
+            DesktopAppUX.grantMessage(runtime.config.displayName)
         if kind == .chooseUpdate, let currentVersion {
             return Self.updateMessage(account: runtime.config.displayName, current: currentVersion, target: selection.app.version)
         }
         if needsRestart {
-            return DesktopAppUX.restartNote(account: runtime.config.displayName) + "\n\n" + DesktopAppUX.permissionNote
+            return DesktopAppUX.restartNote(account: runtime.config.displayName) + "\n\n" + permission
         }
         if needsSystemUpgrade {
-            return DesktopAppUX.stoppedUpgradeNote + "\n\n" + DesktopAppUX.permissionNote
+            return DesktopAppUX.stoppedUpgradeNote + "\n\n" + permission
         }
-        return DesktopAppUX.permissionNote
+        return permission
     }
 
     static func updateMessage(account: String, current: String, target: String) -> String {
@@ -36,7 +53,8 @@ struct DesktopOpenPrompt {
     }
 
     var title: String {
-        kind == .firstInstall ? "安装「\(name)」？" : "更新「\(name)」？"
+        if grant != nil { return "允许此环境使用并安装「\(name)」？" }
+        return kind == .firstInstall ? "安装「\(name)」？" : "更新「\(name)」？"
     }
 }
 

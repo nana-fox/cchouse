@@ -280,6 +280,49 @@ final class VMResourcePlanTests: XCTestCase {
 
     // MARK: 5. Full AppModel desktop on-demand flows (stopped & running)
 
+    func testLegacyEmptyRegistrationOnlyGrantsOnExplicitInstallation() async throws {
+        for running in [false, true] {
+            let fixture = try makeDesktopAppModelFixture(cpus: 2, memoryMiB: 3072)
+            defer { fixture.dispose() }
+            let model = fixture.model, rt = fixture.runtime
+            let file = rt.paths.accountDesktopAppsFile(rt.id)
+            let old = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: rt.paths.disk(rt.id)), neverAdmitted: true)
+            try old.writeRenumberedLegacy(to: file)
+            rt.desktopApps.refreshRegistration()
+            let before = try Data(contentsOf: file)
+            var purposes = [VMBootPurpose]()
+            rt.hostMemoryPressure = { .normal }
+            rt.onStartVMForTesting = { _, purpose, completion in
+                purposes.append(purpose)
+                completion?(.failure(CancellationError()))
+                return true
+            }
+            model.powerToggle(rt)
+            XCTAssertNil(model.dialog)
+            XCTAssertEqual(purposes, [.standard])
+            if running {
+                rt.vmState = .running
+                rt.readyVM = UUID()
+                rt.bootedMode = .hostDirect
+                rt.onStopForTesting = { $0() }
+            }
+            model.requestDesktopOpen(rt)
+            guard case .desktopOpen(let prompt) = model.dialog else { return XCTFail("missing installation confirmation") }
+            XCTAssertNotNil(prompt.grant)
+            XCTAssertEqual(prompt.needsRestart, running)
+            XCTAssertTrue(prompt.message.contains(rt.config.displayName))
+            model.dialog = nil
+            XCTAssertEqual(try Data(contentsOf: file), before)
+            model.acceptDesktopOpen(prompt, install: true)
+            for _ in 0..<100 where purposes.count == 1 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(purposes, [.standard, .desktopApp])
+            let record = try XCTUnwrap(DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id)))
+            XCTAssertFalse(record.neverAdmitted)
+            XCTAssertNotEqual(record.diskGeneration, old.diskGeneration)
+            XCTAssertTrue(record.apps.isEmpty)
+        }
+    }
+
     func testStoppedLightAccountFirstInstallBootsDirectlyWithDesktopResources() async throws {
         let fixture = try makeDesktopAppModelFixture(cpus: 2, memoryMiB: 3072)
         defer { fixture.dispose() }

@@ -57,6 +57,7 @@ final class AppModel: ObservableObject {
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
         case error(String)
         case recoveryError(String)
+        case desktopGrant(DesktopGrantPrompt)
         case desktopOpen(DesktopOpenPrompt)
         case flagExitIP(FlagExitIPPrompt)
 
@@ -69,6 +70,7 @@ final class AppModel: ObservableObject {
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
             case .error(let m): return "error-\(m)"
             case .recoveryError: return "recovery-error"
+            case .desktopGrant(let prompt): return prompt.id.uuidString
             case .desktopOpen: return "desktop-open"
             case .flagExitIP(let p): return "flag-exit-\(p.ip)-\(p.reason.rawValue)"
             }
@@ -317,6 +319,10 @@ final class AppModel: ObservableObject {
         claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
         baseInfo = store.baseInfo
         let loaded = store.loadAllReporting()
+        // Recover first. No control socket or runtime may start an account during this pass.
+        for config in loaded.configs {
+            _ = store.prepareDesktopRegistration(config.id)
+        }
         runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store) }
         runtimes.forEach(wire)
         reconcileRecoveredSidebarItems()
@@ -1209,12 +1215,8 @@ final class AppModel: ObservableObject {
         // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
         if t == .browser || t == .terminal {
             if rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) {
-                rt.start { [weak self, weak rt] result in
-                    guard let self, let rt, !isQuitting, runtime(rt.id) === rt else { return }
-                    if case .failure(let error) = result,
-                       rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {
-                        showToast(UserErrorFormatter.message(error))
-                    }
+                if !byUser || !requestDesktopGrant(rt, action: .workspace) {
+                    startFromInterface(rt, announce: false)
                 }
             }
         }
@@ -1316,10 +1318,40 @@ final class AppModel: ObservableObject {
         guard canPresentGlobalSheet, runtime(rt.id) === rt else { return }
         if rt.vmState != .stopped { requestPowerAction(.shutdown, for: rt); return }
         if let reason = rt.powerControl.startRefusal { showToast(reason); return }
+        if !requestDesktopGrant(rt, action: .power) { startFromInterface(rt, announce: true) }
+    }
+
+    @discardableResult
+    func requestDesktopGrant(_ rt: AccountRuntime, action: DesktopGrantPrompt.Action) -> Bool {
+        guard !isQuitting, runtime(rt.id) === rt, canPresentGlobalSheet else { return false }
+        rt.desktopApps.refreshRegistration()
+        guard let grant = rt.desktopApps.presentation.grant, rt.lifecycleRefusal == nil,
+              action == .overview || !grant.previous.apps.isEmpty else { return false }
+        dialog = .desktopGrant(.init(runtime: rt, grant: grant, action: action, running: rt.vmState != .stopped))
+        return true
+    }
+
+    func acceptDesktopGrant(_ prompt: DesktopGrantPrompt, allow: Bool) {
+        let rt = prompt.runtime
+        guard !isQuitting, runtime(rt.id) === rt, sheet == nil else { return }
+        if allow {
+            do { try rt.authorizeDesktop(prompt.grant) }
+            catch { showToast(DesktopAppUX.grantFailure); return }
+            if rt.deferredDesktopGrant != nil {
+                showToast("已安排，下次关机后启用")
+                return
+            }
+        }
+        guard prompt.action != .overview, rt.vmState == .stopped else { return }
+        if let reason = rt.powerControl.startRefusal { showToast(reason); return }
+        startFromInterface(rt, announce: prompt.action == .power)
+    }
+
+    private func startFromInterface(_ rt: AccountRuntime, announce: Bool) {
         rt.start { [weak self, weak rt] result in
             guard let self, let rt, !isQuitting, runtime(rt.id) === rt else { return }
             switch result {
-            case .success: showToast("\(rt.config.displayName) 已就绪")
+            case .success: if announce { showToast("\(rt.config.displayName) 已就绪") }
             case .failure(let error):
                 // Startup errors and guest timeouts already have a persistent workspace banner.
                 if rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {

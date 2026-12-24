@@ -7,6 +7,7 @@ import Foundation
 extension AccountRuntime {
     func closeAdmission() {
         admissionClosed = true
+        deferredDesktopGrant = nil
         exitOwnerSnapshot = stopClaimOwner
         // account-txn: quit revokes every write permit now, including one held for an unconfirmed stop.
         permitReleaseAwaitsStop = false
@@ -102,6 +103,31 @@ extension AccountRuntime {
         desktopApps.operationFinished()
     }
 
+    /// An alert can outlive a concurrent CLI start. Never change the binding of a live VM.
+    func authorizeDesktop(_ grant: DesktopAppRegistration.Grant) throws {
+        desktopApps.refreshRegistration()
+        guard !admissionClosed, lifecycleRefusal == nil, pluginEdit == nil,
+              grant == desktopApps.presentation.grant else { throw DesktopAppError.busy }
+        if vmState == .running || vmState == .starting {
+            deferredDesktopGrant = grant
+            return
+        }
+        guard vmState == .stopped, let permit = beginOperation(.desktopApps) else { throw DesktopAppError.busy }
+        defer {
+            desktopApps.refreshRegistration()
+            finishOperation(permit)
+        }
+        try requireStopped(permit)
+        try store.authorizeDesktop(grant, owner: permit)
+    }
+
+    func applyDeferredDesktopGrant() {
+        guard vmState == .stopped, let grant = deferredDesktopGrant else { return }
+        deferredDesktopGrant = nil
+        do { try authorizeDesktop(grant) }
+        catch { lastError = DesktopAppUX.grantFailure }
+    }
+
     func requireStopped(_ permit: OperationPermit) throws {
         guard !stopWedged, operation == permit, vm == nil, vmState == .stopped,
               !MediaOccupancy.shared.occupies(paths.accountDir(id)) else {
@@ -135,7 +161,10 @@ extension AccountRuntime {
             self.registerOperationCancel(nil)
             do {
                 try self.requireStopped(permit)
-                if kind == .restart { self.finishOperation(permit) }
+                if kind == .restart {
+                    self.finishOperation(permit)
+                    self.applyDeferredDesktopGrant()
+                }
                 try perform(permit)
             } catch {
                 self.finishOperation(permit)

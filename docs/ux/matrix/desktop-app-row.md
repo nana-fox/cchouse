@@ -14,6 +14,10 @@
 | upgrading | 1 | 正在更新… | — | progress | hidden | 0 |
 | install-failed | 1 | 安装失败 | — | firstInstall | hidden | 1 |
 | upgrade-failed | 1 | 更新失败 | — | chooseUpdate | hidden | 1 |
+| desktop-grant-stopped | 1 | 需要重新允许 Claude Desktop | 允许使用 | disabled | hidden | 0 |
+| desktop-grant-running | 1 | 需要重新允许 Claude Desktop | 下次关机后启用 | disabled | hidden | 0 |
+| desktop-grant-scheduled | 1 | 已安排，下次关机后启用 | — | disabled | hidden | 0 |
+| desktop-install-conflict | 1 | 无法核对已安装的版本 | 扩展管理… | disabled | hidden | 1 |
 | disk-mismatch-running | 1 | 环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。 | 关机 | disabled | hidden | 1 |
 | disk-mismatch-stopped | 1 | 环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。 | 导出备份… | disabled | hidden | 1 |
 | disk-mismatch-exporting | 1 | 正在导出备份 | — | disabled | hidden | 0 |

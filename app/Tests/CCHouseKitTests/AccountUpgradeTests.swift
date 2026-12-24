@@ -216,6 +216,28 @@ final class AccountUpgradeTests: XCTestCase {
     }
 
     @MainActor
+    func testMismatchedRegistrationSkipsUpgradeWithoutLockingOrFailingBoot() async throws {
+        let store = try fixture(), rt = try runtime(store)
+        try Data("replacement".utf8).write(to: store.paths.disk(id), options: .atomic)
+        let done = expectation(description: "ordinary boot")
+        var prepared = false
+        rt.prepareUpgradePackages = { _ in prepared = true; return true }
+        rt.onStartVMForTesting = { _, purpose, completion in
+            XCTAssertEqual(purpose, .standard)
+            completion?(.success(()))
+            return true
+        }
+        rt.start { result in
+            if case .failure = result { XCTFail("Desktop mismatch must not prevent boot") }
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertFalse(prepared)
+        XCTAssertNil(rt.upgradeRetryLock)
+        XCTAssertFalse(store.transactionPending(id))
+    }
+
+    @MainActor
     func testExit78RestoresAndJoinsStartsForOneOrdinaryBoot() async throws {
         // A pending binding stops ordinary startup after its upgrade gate, before a live VM.
         let store = try fixture(pendingBinding: true), rt = try runtime(store)

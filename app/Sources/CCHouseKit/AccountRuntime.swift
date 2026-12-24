@@ -90,6 +90,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     lazy var terminal = TerminalSession(runtime: self)
     lazy var plugins = AccountPlugins(runtime: self, gate: netGate)
     lazy var desktopApps = AccountDesktopApps(runtime: self)
+    @Published var deferredDesktopGrant: DesktopAppRegistration.Grant?
 
     // MARK: published state
 

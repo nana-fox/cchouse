@@ -478,7 +478,7 @@ final class DesktopAppCoordinator {
         return presentation.installed != nil
             || presentation.knownActiveVersion != nil
             || presentation.pending != nil
-            || diskMismatch
+            || (diskMismatch && presentation.grant?.previous.apps.isEmpty != true)
             || recordUnreadable
             || model.desktopActions[key] != nil
             || model.desktopCapacity[key] != nil
@@ -538,7 +538,14 @@ final class DesktopAppCoordinator {
             }
         }
         facts.libraryUnreadable = catalog.library == nil || catalog.revocations == nil
-        facts.diskMismatch = diskMismatch
+        let firstGrant = presentation.grant?.previous.apps.isEmpty == true
+        facts.diskMismatch = diskMismatch && !firstGrant
+        facts.canGrant = presentation.grant != nil
+        facts.grantScheduled = rt.deferredDesktopGrant != nil
+        if let entry, presentation.pending == nil, !diskMismatch {
+            facts.installationConflict = entry.install == .incomplete || (entry.install == .installed &&
+                (entry.version != installed?.version || entry.manifest != installed?.digest))
+        }
         facts.recordUnreadable = recordUnreadable
         facts.revoked = version.map { version in
             catalog.lastVerifiedRevocations.contains { $0.matches(id: DesktopGuest.appID, version: version) }
@@ -622,7 +629,7 @@ final class DesktopAppCoordinator {
             (projection.admission == .memoryRequired || rt.needsRestartForDesktopResources)
         let needsRestartForMode = rt.vmState == .running && rt.bootedMode == .offline && rt.mode != .offline
         let oneClickRestartableFirstInstall = installed == nil && !active && !isLegacyEnvironment && selection != nil &&
-            (vmNeedsMemoryUpgrade || projection.admission == .restartRequired || needsRestartForMode)
+            (firstGrant || vmNeedsMemoryUpgrade || projection.admission == .restartRequired || needsRestartForMode)
         facts.restartRequired = projection.admission == .restartRequired &&
             !oneClickUpgradeInstall && !oneClickRestartableFirstInstall && !(installed == nil && isLegacyEnvironment)
         if vmNeedsMemoryUpgrade, installed != nil {
@@ -694,14 +701,16 @@ final class DesktopAppCoordinator {
             let name = desktopRow(for: rt)?.name ?? DesktopAppUX.name
             let needsRestartForMemory = rt.needsRestartForDesktopResources
             let needsRestartForOther = rt.vmState == .running &&
-                (rt.desktopAppProjection.admission == .restartRequired || (rt.bootedMode == .offline && rt.mode != .offline))
+                (rt.desktopApps.presentation.grant != nil || rt.desktopAppProjection.admission == .restartRequired ||
+                 (rt.bootedMode == .offline && rt.mode != .offline))
             model.dialog = .desktopOpen(.init(runtime: rt, name: name, selection: selection,
                                         kind: .firstInstall, currentVersion: nil, allowCurrent: false,
                                         needsRestartForMemory: needsRestartForMemory,
                                         needsSystemUpgrade: true,
                                         needsRestartForOther: needsRestartForOther,
                                         clearsUpgradeSkip: true,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
+                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil,
+                                        grant: rt.desktopApps.presentation.grant))
             return
         }
         rt.clearUpgradeSkipForRetry()
@@ -766,13 +775,15 @@ final class DesktopAppCoordinator {
             } ?? false
             let needsRestartForMemory = rt.needsRestartForDesktopResources
             let needsRestartForOther = rt.vmState == .running &&
-                (rt.desktopAppProjection.admission == .restartRequired || (rt.bootedMode == .offline && rt.mode != .offline))
+                (rt.desktopApps.presentation.grant != nil || rt.desktopAppProjection.admission == .restartRequired ||
+                 (rt.bootedMode == .offline && rt.mode != .offline))
             model.dialog = .desktopOpen(.init(runtime: rt, name: target.name, selection: target.selection,
                                         kind: .firstInstall, currentVersion: version, allowCurrent: allowCurrent,
                                         needsRestartForMemory: needsRestartForMemory,
                                         needsSystemUpgrade: target.needsSystemUpgrade,
                                         needsRestartForOther: needsRestartForOther,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
+                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil,
+                                        grant: rt.desktopApps.presentation.grant))
         case .chooseUpdate:
             guard let selection = desktopSelection(for: rt) else { return }
             let version = desktopPresentation(for: rt).installed?.version
@@ -795,7 +806,7 @@ final class DesktopAppCoordinator {
         guard model.selected === rt, model.sheet == nil, !model.isQuitting,
               rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
               desktopPresentation(for: rt).installed?.version == prompt.currentVersion,
-              rowMatches else { return }
+              prompt.grant == rt.desktopApps.presentation.grant, rowMatches else { return }
         if install {
             if prompt.needsSystemUpgrade {
                 let upgradeEligible = prompt.clearsUpgradeSkip ? rt.isUpgradeEligibleIgnoringSkip : rt.canAutoUpgradeSystem
@@ -817,7 +828,7 @@ final class DesktopAppCoordinator {
                 rt.clearUpgradeSkipForRetry()
             }
             openDesktop(rt, replacing: prompt.selection, restartForDesktop: prompt.needsRestart,
-                        expectSystemUpgrade: prompt.needsSystemUpgrade)
+                        expectSystemUpgrade: prompt.needsSystemUpgrade, grant: prompt.grant)
         } else {
             guard let version = desktopPresentation(for: rt).installed?.version,
                   model.store.desktopCatalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: version) }) == false
@@ -887,6 +898,7 @@ final class DesktopAppCoordinator {
     func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?,
                      restartForDesktop: Bool = false,
                      expectSystemUpgrade: Bool = false,
+                     grant: DesktopAppRegistration.Grant? = nil,
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
@@ -918,6 +930,7 @@ final class DesktopAppCoordinator {
             guard model.runtime(rt.id) === rt, model.desktopActions[key]?.id == action.id else { return }
             var packageFailure: DesktopAppRowSpec.Failure? = willInstall ? (wasInstalled ? .upgrade : .install) : nil
             do {
+                if grant != nil, !restartForDesktop, rt.vmState != .stopped { throw DesktopAppError.busy }
                 if restartForDesktop {
                     guard rt.vmState == .running, let originalVM = rt.readyVM else {
                         throw DesktopGuest.Code.notAllowed
@@ -944,6 +957,7 @@ final class DesktopAppCoordinator {
                                 finish(.failure(DesktopAppError.corruptState))
                                 return
                             }
+                            if let grant { try rt.authorizeDesktop(grant) }
                             rt.start(bootText: label, bootPurpose: .desktopApp) { result in
                                 finish(result)
                             }
@@ -962,6 +976,7 @@ final class DesktopAppCoordinator {
                           let restartedVM = rt.readyVM, restartedVM != originalVM
                     else { throw DesktopGuest.Code.notAllowed }
                 } else if rt.vmState == .stopped {
+                    if let grant { try rt.authorizeDesktop(grant) }
                     let bootLabel = expectSystemUpgrade ? "正在更新系统组件…" : nil
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                         rt.start(bootText: bootLabel, bootPurpose: .desktopApp) { continuation.resume(with: $0) }
@@ -1106,6 +1121,8 @@ final class DesktopAppCoordinator {
         case .start: model.powerToggle(rt)
         case .restart: model.restart(rt)
         case .shutdown: model.shutdown(rt)
+        case .grantDesktop, .scheduleDesktop:
+            if !model.requestDesktopGrant(rt, action: .overview) { model.showToast("环境状态已变化，请重试") }
         case .exportBackup: model.presentGlobalSheet(.exportBackup(rt))
         case .reload: model.store.desktopCatalog.reload()
         case .retryBase: model.retryBackgroundBaseUpdate()

@@ -159,6 +159,33 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
         case matched(DesktopAppRegistration)
         case diskMismatch(DesktopAppRegistration)
         case unreadable
+
+        var permitsDevice: Bool {
+            switch self {
+            case .absent, .matched: true
+            case .diskMismatch, .unreadable: false
+            }
+        }
+
+        var matchedRecord: DesktopAppRegistration? {
+            if case .matched(let record) = self { return record }
+            return nil
+        }
+    }
+
+    /// A possible NEW grant for this disk. Matching file numbers across volumes do not prove continuity.
+    struct Grant: Equatable {
+        let previous: DesktopAppRegistration
+        let current: DesktopDiskIdentity
+
+        init?(_ inspection: Inspection, current: DesktopDiskIdentity) {
+            guard case .diskMismatch(let old) = inspection, old.pending == nil,
+                  old.disk.volume == nil, current.volume != nil, old.disk.device != current.device,
+                  old.disk.inode == current.inode, old.disk.birthSeconds == current.birthSeconds,
+                  old.disk.birthNanoseconds == current.birthNanoseconds else { return nil }
+            self.previous = old
+            self.current = current
+        }
     }
 
     /// Kept on the registration file itself: it is replaced atomically with the contents, and a release
@@ -194,10 +221,18 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
     }
 
     /// Adds the volume UUID to a registration written without one, only while it still matches the disk.
-    static func recordVolume(in directory: URL, root: URL? = nil) throws {
-        guard let (record, hasVolume) = try load(in: directory, root: root), !hasVolume, record.disk.volume != nil,
-              try record.disk == DesktopDiskIdentity(disk: directory.appendingPathComponent("disk.raw")) else { return }
-        try record.write(in: directory, root: root)
+    @discardableResult
+    static func recordVolume(in directory: URL, root: URL? = nil) throws -> Inspection {
+        guard let (record, hasVolume) = try load(in: directory, root: root) else { return .absent }
+        let disk = directory.appendingPathComponent("disk.raw")
+        guard try record.disk == DesktopDiskIdentity(disk: disk) else { return .diskMismatch(record) }
+        if !hasVolume, record.disk.volume != nil {
+            try record.write(in: directory, root: root) {
+                guard let prior = try load(in: directory, root: root), !prior.hasVolume, prior.record == record,
+                      try DesktopDiskIdentity(disk: disk) == record.disk else { throw DesktopAppError.corruptState }
+            }
+        }
+        return .matched(record)
     }
 
     /// Read-only inspection distinguishing a valid registration whose disk identity no longer matches
@@ -212,14 +247,14 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
         }
     }
 
-    func write(in directory: URL, root: URL? = nil) throws {
+    func write(in directory: URL, root: URL? = nil, beforeRename: () throws -> Void = {}) throws {
         let fd = try Self.openDirectory(directory, root: root)
-        try fd.writePrivate(JSONEncoder().encode(self), to: CCHPaths.accountDesktopAppsName) { file in
+        try fd.writePrivate(JSONEncoder().encode(self), to: CCHPaths.accountDesktopAppsName, beforeRename: beforeRename) { file in
             guard let volume = disk.volume else { return }
             let bytes = Array(volume.uuidString.utf8)
-            // Without attribute support, later reads require the exact device number.
-            guard fsetxattr(file, Self.volumeAttribute, bytes, bytes.count, 0, 0) == 0 || errno == ENOTSUP
+            guard fsetxattr(file, Self.volumeAttribute, bytes, bytes.count, 0, 0) == 0
             else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard try Self.recordedVolume(file) == volume else { throw DesktopAppError.corruptState }
         }
     }
 
