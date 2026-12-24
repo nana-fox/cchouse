@@ -145,7 +145,7 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         rt.folderIssues[original.id] = "changed"
         let revision = rt.shareFence.revision
         let snap = try FolderPolicy.inspectInPlace(rawPath: original.hostPath)
-        let decision = FolderRow.planReauthorization(existing: original, picked: snap, in: rt.config.sharedFolders,
+        let decision = FolderPolicy.planReauthorization(existing: original, picked: snap, in: rt.config.sharedFolders,
                                                       shareRoot: cfg.shareRoot, samePath: false, dataRoot: paths.root.path)
         guard case .replace(let replacement, let updated) = decision else { return XCTFail("Expected replacement") }
         XCTAssertEqual(updated.id, original.id)

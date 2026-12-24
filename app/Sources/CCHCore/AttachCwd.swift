@@ -57,10 +57,14 @@ public enum AttachCwd {
                 $0.1.count == $1.1.count ? $0.0.guestMount < $1.0.guestMount : $0.1.count < $1.1.count
             }) {
                 guard validComponent(folder.shareName), parts.allSatisfy(validComponent) else { return .unavailable }
+                // A concurrent mount must not bypass the identity or read-only limit of the retry.
+                if case .allow(let identity, let readOnly) = share {
+                    guard identity == snap.identity, !readOnly || (folder.readOnly && parts.isEmpty) else { return .changed }
+                }
                 let display = ([folder.guestMount] + parts).joined(separator: "/")
                 return .mounted(name: folder.shareName, components: parts, displayPath: display, root: root)
             }
-            if case .allow(let identity) = share, tty {
+            if case .allow(let identity, _) = share, tty {
                 return identity == snap.identity ? .share(snap) : .changed
             }
             return .ask(snap)
@@ -104,6 +108,7 @@ public enum AttachCwd {
         case unavailable
     }
 
+    public static let approvalChanged = "目录或共享权限已变化，请重新运行。"
     public static let skippedNotice = "当前目录未共享，已在环境的家目录（~）运行。之后可在 cchouse 的「文件夹访问」里添加。"
 
     /// - Parameters:
@@ -133,6 +138,11 @@ public enum AttachCwd {
                 return (canonical, f.guestMount)
             }
             if let g = FolderPolicy.guestPath(forResolvedHost: snap.realPath, folders: verified) {
+                if case .allow(let identity, let readOnly) = share {
+                    guard identity == snap.identity, !readOnly || folders.contains(where: {
+                        $0.readOnly && $0.guestMount == g && $0.hostPath.utf8.elementsEqual(snap.realPath.utf8) && $0.approves(snap)
+                    }) else { return .refuse(approvalChanged) }
+                }
                 return containsReservedShare(g) ? .unavailable : .guest(g)
             }
         }
@@ -147,7 +157,7 @@ public enum AttachCwd {
         switch share {
         case .ask: return .ask(snap)
         case .skip: return .home(notice: skippedNotice)
-        case .allow(let identity):
+        case .allow(let identity, _):
             guard identity == snap.identity else {
                 return .refuse("「\(FolderPolicy.display(snap.realPath, home: home))」在确认后被替换或改为指向别处，已拒绝共享，请重新运行。")
             }

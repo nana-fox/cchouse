@@ -960,53 +960,6 @@ struct FolderRow: View {
         }
     }
 
-    enum ReauthorizeDecision: Equatable {
-        case replace([AccountConfig.SharedFolder], updated: AccountConfig.SharedFolder)
-        case alreadyInList
-        case folderRemoved
-        case needsSensitiveConfirmation(FolderPolicy.Warning)
-        case blocked(String)
-    }
-
-    static func planReauthorization(
-        existing folder: AccountConfig.SharedFolder,
-        picked snap: FolderSnapshot,
-        in folders: [AccountConfig.SharedFolder],
-        shareRoot: String,
-        samePath: Bool,
-        dataRoot: String,
-        home: String = NSHomeDirectory(),
-        confirmedWarning: FolderPolicy.Warning? = nil
-    ) -> ReauthorizeDecision {
-        guard folders.contains(where: { $0 == folder && $0.hostPath.utf8.elementsEqual(folder.hostPath.utf8) })
-        else { return .folderRemoved }
-        let others = folders.filter { $0.id != folder.id }
-        if others.contains(where: { FolderPolicy.normalize($0.hostPath) == snap.realPath }) {
-            return .alreadyInList
-        }
-        if samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: others) {
-            return .blocked(issue.description)
-        }
-        let sameOriginalPath = snap.realPath.utf8.elementsEqual(folder.hostPath.utf8)
-            && snap.realPath.utf8.elementsEqual(FolderPolicy.normalize(folder.hostPath).utf8)
-        let preservedSensitiveAck: Bool
-        if let warning = FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot) {
-            if warning.isBlocking { return .blocked(warning.message) }
-            guard (sameOriginalPath && folder.sensitiveAck) || confirmedWarning == warning else {
-                return .needsSensitiveConfirmation(warning)
-            }
-            preservedSensitiveAck = true
-        } else {
-            preservedSensitiveAck = false
-        }
-        var updated = FolderPolicy.makeFolder(snap, existing: others, readOnly: folder.readOnly,
-                                             sensitiveAck: preservedSensitiveAck,
-                                             alias: folder.shareName, root: shareRoot)
-        updated.id = folder.id
-        let replaced = folders.map { $0.id == folder.id ? updated : $0 }
-        return .replace(replaced, updated: updated)
-    }
-
     private var canReauthorize: Bool {
         model.canPresentGlobalSheet && rt.overview.isEnabled(.addFolder) && model.runtime(rt.id) === rt
     }
@@ -1045,7 +998,7 @@ struct FolderRow: View {
     private func applyReauthorization(_ snap: FolderSnapshot, inPlace: Bool = false,
                                       confirmedWarning: FolderPolicy.Warning? = nil) {
         guard canReauthorize else { return }
-        switch Self.planReauthorization(existing: folder, picked: snap, in: rt.config.sharedFolders,
+        switch FolderPolicy.planReauthorization(existing: folder, picked: snap, in: rt.config.sharedFolders,
                                         shareRoot: rt.config.shareRoot, samePath: rt.config.samePath,
                                         dataRoot: rt.paths.root.path, confirmedWarning: confirmedWarning) {
         case .folderRemoved:

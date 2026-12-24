@@ -157,17 +157,93 @@ final class VMShareTests: XCTestCase {
     }
 
     @MainActor
-    func testShareAfterStaleSamePathEntryReturnsNewlyMountedGuestMount() throws {
+    func testTerminalRefreshPreservesOtherSharesAndRefusesAnotherSwap() throws {
+        let paths = CCHPaths(root: base.appendingPathComponent("runtime"))
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let fm = FileManager.default
+        // SamePathPolicy accepts only project directories under Users or Volumes.
+        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent("cch-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: root) }
+        let project = root.appendingPathComponent("project")
+        let other = root.appendingPathComponent("other")
+        for dir in [project, other] { try fm.createDirectory(at: dir, withIntermediateDirectories: false) }
+        let sibling = FolderPolicy.makeFolder(try FolderPolicy.inspect(other.path), existing: [],
+                                              readOnly: true, sensitiveAck: true, alias: "stable")
+        let original = try FolderPolicy.inspect(project.path)
+        try fm.moveItem(at: project, to: root.appendingPathComponent("old"))
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        let snap = try FolderPolicy.inspect(project.path)
+        for samePath in [false, true] {
+            for readOnly in [false, true] {
+                var stale = FolderPolicy.makeFolder(original, existing: [sibling], readOnly: readOnly, alias: "beta")
+                if !readOnly { stale.guestMount = FolderPolicy.guestShareRoot + "/legacy alias" }
+                let id = try XCTUnwrap(AccountID("test-\(samePath)-\(readOnly)"))
+                let config = AccountConfig(id: id, displayName: id.rawValue, macAddress: "02:11:22:33:44:55",
+                                           cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                           sharedFolders: [sibling, stale],
+                                           samePath: samePath, machineIdB64: "AAAA")
+                let rt = AccountRuntime(config: try store.save(config), store: store)
+                rt.folderIssues[stale.id] = "changed"
+                let approval = AttachShare.allow(snap.identity, readOnly: readOnly)
+                let intent = AttachCwd.strict(.host(project.path), share: approval, tty: true,
+                                              folders: [sibling, stale], dataRoot: paths.root.path)
+                guard case .share(let approved) = intent else { return XCTFail("Expected strict approval") }
+                let moved = root.appendingPathComponent("moved")
+                try fm.moveItem(at: project, to: moved)
+                try fm.createDirectory(at: project, withIntermediateDirectories: false)
+                let before = try Data(contentsOf: paths.configFile(id))
+                XCTAssertThrowsError(try rt.shareFromTerminal(approved, approval: approval))
+                XCTAssertEqual(try Data(contentsOf: paths.configFile(id)), before)
+                try fm.removeItem(at: project)
+                try fm.moveItem(at: moved, to: project)
+
+                let updated = try rt.shareFromTerminal(approved, approval: approval)
+                var expected = stale
+                expected.hostDev = snap.identity.dev
+                expected.hostIno = snap.identity.ino
+                expected.hostVolume = snap.volume
+                XCTAssertEqual(updated, expected)
+                XCTAssertNil(rt.folderIssues[stale.id])
+                XCTAssertEqual(try store.load(id).sharedFolders, [sibling, expected])
+                XCTAssertEqual(rt.config.sharedFolders, [sibling, expected])
+            }
+        }
+    }
+
+    @MainActor
+    func testTerminalRecordMatchingUsesStoredBytes() throws {
+        let store = AccountStore(paths: CCHPaths(root: base.appendingPathComponent("runtime")))
+        try store.prepareDirectories()
+        let snap = try FolderPolicy.inspect(base.appendingPathComponent("proj").path)
+        let cfg = AccountConfig(id: try XCTUnwrap(AccountID("spelling")), displayName: "Spelling",
+                                macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
+                                network: .offline, proxy: nil, machineIdB64: "AAAA")
+        let rt = AccountRuntime(config: cfg, store: store)
+        // Construct raw strings directly. URL.path can decompose the stored spelling on macOS.
+        for (stored, asked) in [("Project", "project"), ("caf\u{e9}", "cafe\u{301}")] {
+            var variant = FolderPolicy.makeFolder(snap, existing: [], readOnly: true)
+            variant.hostPath = base.path + "/" + stored
+            rt.config.sharedFolders = [variant]
+            let probe = FolderSnapshot(realPath: base.path + "/" + asked, identity: snap.identity)
+            XCTAssertFalse(variant.hostPath.utf8.elementsEqual(probe.realPath.utf8))
+            XCTAssertNil(try rt.terminalFolder(for: probe))
+        }
+    }
+
+    @MainActor
+    func testTerminalReauthorizesStaleReadOnlyShare() throws {
         let dataRoot = base.appendingPathComponent("cchouse-data", isDirectory: true)
         let paths = CCHPaths(root: dataRoot)
         let store = AccountStore(paths: paths, secrets: FileSecretStore(root: dataRoot))
         try store.prepareDirectories()
         let project = base.appendingPathComponent("proj", isDirectory: true)
         let originalSnap = try FolderPolicy.inspect(project.path)
-        let stale = FolderPolicy.makeFolder(originalSnap, existing: [], alias: "proj")
+        let stale = FolderPolicy.makeFolder(originalSnap, existing: [], readOnly: true, alias: "proj")
 
         // Replace directory on disk so the existing share entry's identity becomes stale.
-        try FileManager.default.removeItem(at: project)
+        try FileManager.default.moveItem(at: project, to: base.appendingPathComponent("old"))
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
         let freshSnap = try FolderPolicy.inspect(project.path)
         XCTAssertNotEqual(freshSnap.identity, originalSnap.identity)
@@ -186,16 +262,22 @@ final class VMShareTests: XCTestCase {
         let server = ControlServer(path: paths.controlSocket, model: model)
 
         // CLI first asks: stale entry is rejected by verify, so user is prompted to share.
-        guard case .failure = server.resolveCwd(project.path, share: .ask, rt: rt, model: model) else {
+        guard case .failure(let prompt) = server.resolveCwd(project.path, share: .ask, rt: rt, model: model) else {
             return XCTFail("stale share must not match without re-confirmation")
         }
 
-        // User confirms sharing in CLI (.allow): addFolder creates proj-2; VMFactory mounts only proj-2.
+        XCTAssertEqual(ControlResponse.parse(prompt.data)?.shareReadOnly, true)
+        XCTAssertNil(try server.resolveCwd(project.path, share: .skip, rt: rt, model: model).get().0)
+        XCTAssertEqual(try store.load(id).sharedFolders, [stale])
+        XCTAssertTrue(VMFactory.share(for: rt.config.sharedFolders, dataRoot: paths.root.path).share.directories.isEmpty)
+        // Old CLI confirms with just the identity token.
         let resolved = try server.resolveCwd(project.path, share: .allow(freshSnap.identity), rt: rt, model: model).get()
         let vmShare = VMFactory.share(for: rt.config.sharedFolders, dataRoot: paths.root.path)
-        XCTAssertEqual(Array(vmShare.share.directories.keys), ["proj-2"])
-        XCTAssertEqual(vmShare.rejected.map(\.folder.id), [stale.id])
-        XCTAssertEqual(resolved.0, "/home/claude/share/proj-2")
+        XCTAssertEqual(Array(vmShare.share.directories.keys), ["proj"])
+        XCTAssertTrue(vmShare.rejected.isEmpty)
+        XCTAssertEqual(rt.config.sharedFolders.map(\.id), [stale.id])
+        XCTAssertEqual(vmShare.share.directories["proj"]?.isReadOnly, true)
+        XCTAssertEqual(resolved.0, "/home/claude/share/proj")
         XCTAssertNil(resolved.1)
     }
 }

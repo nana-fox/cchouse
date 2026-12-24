@@ -286,12 +286,13 @@ public enum AttachHint {
 
 /// 「共享当前目录？[Y/n]」, asked by `cch` itself in the user's terminal (no app window, no timeout).
 public enum SharePrompt {
-    public static func reply(_ line: String?, identity: FolderIdentity) -> AttachShare {
-        accepts(line) ? .allow(identity) : .skip
+    public static func reply(_ line: String?, identity: FolderIdentity, readOnly: Bool = false) -> AttachShare {
+        accepts(line) ? .allow(identity, readOnly: readOnly) : .skip
     }
 
-    public static func question(path: String, account: String) -> String {
-        "当前目录 \(path) 还没有共享给 \(account)。共享后环境可以读写这个文件夹（之后不再询问）。\n共享并在这里运行？[Y/n] "
+    public static func question(path: String, account: String, readOnly: Bool = false) -> String {
+        let access = readOnly ? "只能读取，不能修改" : "可以读写"
+        return "当前目录 \(path) 还没有共享给 \(account)。共享后环境\(access)这个文件夹（之后不再询问）。\n共享并在这里运行？[Y/n] "
     }
 
     /// Enter / y / yes / 是 / 好 → share; anything else (n, EOF, Ctrl-D) → don't.

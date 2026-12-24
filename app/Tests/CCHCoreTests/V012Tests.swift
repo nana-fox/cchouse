@@ -56,6 +56,26 @@ final class AttachShareProtocolTests: XCTestCase {
         }
     }
 
+    func testReadOnlyLimitIsOptionalAndOnlyValidOnApproval() throws {
+        for readOnly in [false, true] {
+            let share = AttachShare.allow(.init(dev: 7, ino: 99), readOnly: readOnly)
+            let session = AttachV2(cols: 80, rows: 24, tty: true, stdin: nil, cwd: .host("/repo"), exec: [], share: share)
+            for request in [ControlRequest.attach(id, cols: 80, rows: 24, cwd: "/repo", exec: [], share: share),
+                            .attachV2(id, session)] {
+                var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: request.line()) as? [String: Any])
+                XCTAssertEqual(fields["share_token"] as? String, "7:99")
+                XCTAssertEqual(fields["share_read_only"] as? Bool, readOnly ? true : nil)
+                XCTAssertEqual(try ControlRequest.parse(request.line()).get(), request)
+                fields["share_read_only"] = 1
+                XCTAssertThrowsError(try ControlRequest.parse(JSONSerialization.data(withJSONObject: fields)).get())
+                fields["share_read_only"] = true
+                fields["share"] = "skip"
+                fields["share_token"] = nil
+                XCTAssertThrowsError(try ControlRequest.parse(JSONSerialization.data(withJSONObject: fields)).get())
+            }
+        }
+    }
+
     func testMalformedShareIsRejected() {
         let base = #"{"cmd":"attach","account":"cc01","cols":80,"rows":24,"cwd":"/x","exec":[]"#
         XCTAssertNoThrow(try ControlRequest.parse(Data((base + "}").utf8)).get()) // old cch: ask

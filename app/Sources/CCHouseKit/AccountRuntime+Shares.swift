@@ -2,6 +2,58 @@ import CCHCore
 import Foundation
 @preconcurrency import Virtualization
 
+extension FolderPolicy {
+    enum ReauthorizeDecision: Equatable {
+        case replace([AccountConfig.SharedFolder], updated: AccountConfig.SharedFolder)
+        case alreadyInList
+        case folderRemoved
+        case needsSensitiveConfirmation(FolderPolicy.Warning)
+        case blocked(String)
+    }
+
+    static func planReauthorization(
+        existing folder: AccountConfig.SharedFolder,
+        picked snap: FolderSnapshot,
+        in folders: [AccountConfig.SharedFolder],
+        shareRoot: String,
+        samePath: Bool,
+        dataRoot: String,
+        home: String = NSHomeDirectory(),
+        confirmedWarning: FolderPolicy.Warning? = nil,
+        preserveMount: Bool = false
+    ) -> ReauthorizeDecision {
+        guard folders.contains(where: { $0 == folder && $0.hostPath.utf8.elementsEqual(folder.hostPath.utf8) })
+        else { return .folderRemoved }
+        let others = folders.filter { $0.id != folder.id }
+        if others.contains(where: { FolderPolicy.normalize($0.hostPath) == snap.realPath }) {
+            return .alreadyInList
+        }
+        if samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: others) {
+            return .blocked(issue.description)
+        }
+        let sameOriginalPath = snap.realPath.utf8.elementsEqual(folder.hostPath.utf8)
+            && snap.realPath.utf8.elementsEqual(FolderPolicy.normalize(folder.hostPath).utf8)
+        let preservedSensitiveAck: Bool
+        if let warning = FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot) {
+            if warning.isBlocking { return .blocked(warning.message) }
+            guard (sameOriginalPath && folder.sensitiveAck) || confirmedWarning == warning else {
+                return .needsSensitiveConfirmation(warning)
+            }
+            preservedSensitiveAck = true
+        } else {
+            preservedSensitiveAck = false
+        }
+        var updated = FolderPolicy.makeFolder(snap, existing: others, readOnly: folder.readOnly,
+                                             sensitiveAck: preservedSensitiveAck,
+                                             alias: folder.shareName, root: shareRoot)
+        // A terminal retry never renames even a legacy alias that new folders could not use.
+        if preserveMount { updated.guestMount = folder.guestMount }
+        updated.id = folder.id
+        let replaced = folders.map { $0.id == folder.id ? updated : $0 }
+        return .replace(replaced, updated: updated)
+    }
+}
+
 // Shared folder engine: folder policy, same-path binds, the backup transfer share and the snapshot
 // `ShareFenceCoordinator` commits between its begin acknowledgement and commit.
 
@@ -62,6 +114,41 @@ extension AccountRuntime {
         if let mountedShares, !mountedShares.contains(folder.shareName) { return .notMounted }
         if config.samePath, !isSamePathMounted(folder.shareName) { return .samePathPending(samePathError(for: folder.shareName)) }
         return nil
+    }
+
+    // AttachCwd only considers usable mounts. For a new approval, consult the full configuration,
+    // including records rejected at boot. Never normalize a stored path into a different approval.
+    func terminalFolder(for snap: FolderSnapshot) throws -> AccountConfig.SharedFolder? {
+        let matches = config.sharedFolders.filter { $0.hostPath.utf8.elementsEqual(snap.realPath.utf8) }
+        guard matches.count <= 1 else {
+            throw RuntimeError("同一路径有多个共享记录，请在「文件夹访问」中处理后重新运行。")
+        }
+        return matches.first
+    }
+
+    func approvedTerminalFolder(for snap: FolderSnapshot, approval: AttachShare) throws -> AccountConfig.SharedFolder? {
+        let existing = try terminalFolder(for: snap)
+        guard case .allow(let identity, let readOnly) = approval, identity == snap.identity,
+              !readOnly || existing?.readOnly == true else {
+            throw RuntimeError(AttachCwd.approvalChanged)
+        }
+        return existing
+    }
+
+    func shareFromTerminal(_ snap: FolderSnapshot, approval: AttachShare) throws -> AccountConfig.SharedFolder {
+        guard let existing = try approvedTerminalFolder(for: snap, approval: approval) else { return try addFolder(snap) }
+        let fresh = try FolderPolicy.revalidate(snap, dataRoot: paths.root.path)
+        guard fresh.realPath.utf8.elementsEqual(snap.realPath.utf8) else { throw FolderCheckError.changed(snap.realPath) }
+        switch FolderPolicy.planReauthorization(existing: existing, picked: fresh, in: config.sharedFolders,
+                                                shareRoot: config.shareRoot, samePath: config.samePath,
+                                                dataRoot: paths.root.path, preserveMount: true) {
+        case .replace(let folders, let updated):
+            try setFolders(folders, reauthorizing: existing.id)
+            return updated
+        case .blocked(let reason): throw RuntimeError(reason)
+        case .folderRemoved, .alreadyInList, .needsSensitiveConfirmation:
+            throw RuntimeError("无法重新授权，请在「文件夹访问」中处理后重新运行。")
+        }
     }
 
     /// Adds the directory the user approved (`snap`, captured when the prompt was shown). It is
