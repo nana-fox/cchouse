@@ -17,19 +17,19 @@
 | fixedNode-stopped-unknown | fixedNode | stopped | — | 0 | — | 已关机 | — | 1 |
 | fixedNode-stopped-token | fixedNode | stopped | 1 | 0 | — | 已关机 | — | 1 |
 | fixedNode-stopped-cache | fixedNode | stopped | 1 | 0 | — | 已关机 | — | 1 |
-| fixedNode-starting-nil | fixedNode | starting | — | — | — | 已关机 | — | 0 |
-| fixedNode-starting-cc | fixedNode | starting | 1 | 0 | — | 已关机 | — | 0 |
-| fixedNode-starting-cc+browser | fixedNode | starting | 1 | 0 | — | 已关机 | — | 0 |
-| fixedNode-starting-browser | fixedNode | starting | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-starting-browser-email-max | fixedNode | starting | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-starting-browser-email-free | fixedNode | starting | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-starting-browser-email | fixedNode | starting | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-starting-browser-plan | fixedNode | starting | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-starting-browser-off | fixedNode | starting | 0 | 0 | — | 已关机 | — | 0 |
-| fixedNode-starting-none | fixedNode | starting | 0 | 0 | — | 已关机 | — | 0 |
-| fixedNode-starting-unknown | fixedNode | starting | — | 0 | — | 已关机 | — | 0 |
-| fixedNode-starting-token | fixedNode | starting | 1 | 0 | — | 已关机 | — | 0 |
-| fixedNode-starting-cache | fixedNode | starting | 1 | 0 | — | 已关机 | — | 0 |
+| fixedNode-starting-nil | fixedNode | starting | — | — | — | 正在启动… | — | 0 |
+| fixedNode-starting-cc | fixedNode | starting | 1 | 0 | — | 正在启动… | — | 0 |
+| fixedNode-starting-cc+browser | fixedNode | starting | 1 | 0 | — | 正在启动… | — | 0 |
+| fixedNode-starting-browser | fixedNode | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| fixedNode-starting-browser-email-max | fixedNode | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| fixedNode-starting-browser-email-free | fixedNode | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| fixedNode-starting-browser-email | fixedNode | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| fixedNode-starting-browser-plan | fixedNode | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| fixedNode-starting-browser-off | fixedNode | starting | 0 | 0 | — | 正在启动… | — | 0 |
+| fixedNode-starting-none | fixedNode | starting | 0 | 0 | — | 正在启动… | — | 0 |
+| fixedNode-starting-unknown | fixedNode | starting | — | 0 | — | 正在启动… | — | 0 |
+| fixedNode-starting-token | fixedNode | starting | 1 | 0 | — | 正在启动… | — | 0 |
+| fixedNode-starting-cache | fixedNode | starting | 1 | 0 | — | 正在启动… | — | 0 |
 | fixedNode-running-nil | fixedNode | running | — | — | — | 正在读取… | — | 0 |
 | fixedNode-running-cc | fixedNode | running | 1 | 0 | — | Claude Code 账号 | — | 0 |
 | fixedNode-running-cc+browser | fixedNode | running | 1 | 0 | — | Claude Code 账号 | — | 0 |
@@ -43,19 +43,19 @@
 | fixedNode-running-unknown | fixedNode | running | — | 0 | — | 无法确认登录状态，可在终端查看 | — | 0 |
 | fixedNode-running-token | fixedNode | running | 1 | 0 | — | Claude Code 账号 · 当前登录方式未提供邮箱或套餐 | — | 0 |
 | fixedNode-running-cache | fixedNode | running | 1 | 0 | — | Claude Code 账号 · 查看缓存用量 | — | 0 |
-| fixedNode-stopping-nil | fixedNode | stopping | — | — | — | 已关机 | — | 0 |
-| fixedNode-stopping-cc | fixedNode | stopping | 1 | 0 | — | 已关机 | — | 0 |
-| fixedNode-stopping-cc+browser | fixedNode | stopping | 1 | 0 | — | 已关机 | — | 0 |
-| fixedNode-stopping-browser | fixedNode | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-stopping-browser-email-max | fixedNode | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-stopping-browser-email-free | fixedNode | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-stopping-browser-email | fixedNode | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-stopping-browser-plan | fixedNode | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| fixedNode-stopping-browser-off | fixedNode | stopping | 0 | 0 | — | 已关机 | — | 0 |
-| fixedNode-stopping-none | fixedNode | stopping | 0 | 0 | — | 已关机 | — | 0 |
-| fixedNode-stopping-unknown | fixedNode | stopping | — | 0 | — | 已关机 | — | 0 |
-| fixedNode-stopping-token | fixedNode | stopping | 1 | 0 | — | 已关机 | — | 0 |
-| fixedNode-stopping-cache | fixedNode | stopping | 1 | 0 | — | 已关机 | — | 0 |
+| fixedNode-stopping-nil | fixedNode | stopping | — | — | — | 正在关机… | — | 0 |
+| fixedNode-stopping-cc | fixedNode | stopping | 1 | 0 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-cc+browser | fixedNode | stopping | 1 | 0 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-browser | fixedNode | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-browser-email-max | fixedNode | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-browser-email-free | fixedNode | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-browser-email | fixedNode | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-browser-plan | fixedNode | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-browser-off | fixedNode | stopping | 0 | 0 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-none | fixedNode | stopping | 0 | 0 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-unknown | fixedNode | stopping | — | 0 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-token | fixedNode | stopping | 1 | 0 | — | 正在关机… | — | 0 |
+| fixedNode-stopping-cache | fixedNode | stopping | 1 | 0 | — | 正在关机… | — | 0 |
 | hostDirect-stopped-nil | hostDirect | stopped | — | — | — | 已关机 | — | 1 |
 | hostDirect-stopped-cc | hostDirect | stopped | 1 | 0 | — | 已关机 | — | 1 |
 | hostDirect-stopped-cc+browser | hostDirect | stopped | 1 | 0 | — | 已关机 | — | 1 |
@@ -69,19 +69,19 @@
 | hostDirect-stopped-unknown | hostDirect | stopped | — | 0 | — | 已关机 | — | 1 |
 | hostDirect-stopped-token | hostDirect | stopped | 1 | 0 | — | 已关机 | — | 1 |
 | hostDirect-stopped-cache | hostDirect | stopped | 1 | 0 | — | 已关机 | — | 1 |
-| hostDirect-starting-nil | hostDirect | starting | — | — | — | 已关机 | — | 0 |
-| hostDirect-starting-cc | hostDirect | starting | 1 | 0 | — | 已关机 | — | 0 |
-| hostDirect-starting-cc+browser | hostDirect | starting | 1 | 0 | — | 已关机 | — | 0 |
-| hostDirect-starting-browser | hostDirect | starting | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-starting-browser-email-max | hostDirect | starting | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-starting-browser-email-free | hostDirect | starting | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-starting-browser-email | hostDirect | starting | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-starting-browser-plan | hostDirect | starting | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-starting-browser-off | hostDirect | starting | 0 | 0 | — | 已关机 | — | 0 |
-| hostDirect-starting-none | hostDirect | starting | 0 | 0 | — | 已关机 | — | 0 |
-| hostDirect-starting-unknown | hostDirect | starting | — | 0 | — | 已关机 | — | 0 |
-| hostDirect-starting-token | hostDirect | starting | 1 | 0 | — | 已关机 | — | 0 |
-| hostDirect-starting-cache | hostDirect | starting | 1 | 0 | — | 已关机 | — | 0 |
+| hostDirect-starting-nil | hostDirect | starting | — | — | — | 正在启动… | — | 0 |
+| hostDirect-starting-cc | hostDirect | starting | 1 | 0 | — | 正在启动… | — | 0 |
+| hostDirect-starting-cc+browser | hostDirect | starting | 1 | 0 | — | 正在启动… | — | 0 |
+| hostDirect-starting-browser | hostDirect | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| hostDirect-starting-browser-email-max | hostDirect | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| hostDirect-starting-browser-email-free | hostDirect | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| hostDirect-starting-browser-email | hostDirect | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| hostDirect-starting-browser-plan | hostDirect | starting | 0 | 1 | — | 正在启动… | — | 0 |
+| hostDirect-starting-browser-off | hostDirect | starting | 0 | 0 | — | 正在启动… | — | 0 |
+| hostDirect-starting-none | hostDirect | starting | 0 | 0 | — | 正在启动… | — | 0 |
+| hostDirect-starting-unknown | hostDirect | starting | — | 0 | — | 正在启动… | — | 0 |
+| hostDirect-starting-token | hostDirect | starting | 1 | 0 | — | 正在启动… | — | 0 |
+| hostDirect-starting-cache | hostDirect | starting | 1 | 0 | — | 正在启动… | — | 0 |
 | hostDirect-running-nil | hostDirect | running | — | — | — | 正在读取… | — | 0 |
 | hostDirect-running-cc | hostDirect | running | 1 | 0 | — | Claude Code 账号 | — | 0 |
 | hostDirect-running-cc+browser | hostDirect | running | 1 | 0 | — | Claude Code 账号 | — | 0 |
@@ -95,19 +95,19 @@
 | hostDirect-running-unknown | hostDirect | running | — | 0 | — | 无法确认登录状态，可在终端查看 | — | 0 |
 | hostDirect-running-token | hostDirect | running | 1 | 0 | — | Claude Code 账号 · 当前登录方式未提供邮箱或套餐 | — | 0 |
 | hostDirect-running-cache | hostDirect | running | 1 | 0 | — | Claude Code 账号 · 查看缓存用量 | — | 0 |
-| hostDirect-stopping-nil | hostDirect | stopping | — | — | — | 已关机 | — | 0 |
-| hostDirect-stopping-cc | hostDirect | stopping | 1 | 0 | — | 已关机 | — | 0 |
-| hostDirect-stopping-cc+browser | hostDirect | stopping | 1 | 0 | — | 已关机 | — | 0 |
-| hostDirect-stopping-browser | hostDirect | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-stopping-browser-email-max | hostDirect | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-stopping-browser-email-free | hostDirect | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-stopping-browser-email | hostDirect | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-stopping-browser-plan | hostDirect | stopping | 0 | 1 | — | 已关机 | — | 0 |
-| hostDirect-stopping-browser-off | hostDirect | stopping | 0 | 0 | — | 已关机 | — | 0 |
-| hostDirect-stopping-none | hostDirect | stopping | 0 | 0 | — | 已关机 | — | 0 |
-| hostDirect-stopping-unknown | hostDirect | stopping | — | 0 | — | 已关机 | — | 0 |
-| hostDirect-stopping-token | hostDirect | stopping | 1 | 0 | — | 已关机 | — | 0 |
-| hostDirect-stopping-cache | hostDirect | stopping | 1 | 0 | — | 已关机 | — | 0 |
+| hostDirect-stopping-nil | hostDirect | stopping | — | — | — | 正在关机… | — | 0 |
+| hostDirect-stopping-cc | hostDirect | stopping | 1 | 0 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-cc+browser | hostDirect | stopping | 1 | 0 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-browser | hostDirect | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-browser-email-max | hostDirect | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-browser-email-free | hostDirect | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-browser-email | hostDirect | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-browser-plan | hostDirect | stopping | 0 | 1 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-browser-off | hostDirect | stopping | 0 | 0 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-none | hostDirect | stopping | 0 | 0 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-unknown | hostDirect | stopping | — | 0 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-token | hostDirect | stopping | 1 | 0 | — | 正在关机… | — | 0 |
+| hostDirect-stopping-cache | hostDirect | stopping | 1 | 0 | — | 正在关机… | — | 0 |
 | offline-stopped-nil | offline | stopped | — | — | — | 绑定网络后可登录 | — | 0 |
 | offline-stopped-cc | offline | stopped | 1 | 0 | — | 绑定网络后可登录 | — | 0 |
 | offline-stopped-cc+browser | offline | stopped | 1 | 0 | — | 绑定网络后可登录 | — | 0 |
@@ -212,3 +212,11 @@
 | pendingFixedNode-stopping-unknown | pendingFixedNode | stopping | — | 0 | — | 绑定网络后可登录 | — | 0 |
 | pendingFixedNode-stopping-token | pendingFixedNode | stopping | 1 | 0 | — | 绑定网络后可登录 | — | 0 |
 | pendingFixedNode-stopping-cache | pendingFixedNode | stopping | 1 | 0 | — | 绑定网络后可登录 | — | 0 |
+| fixedNode-waiting-for-guest-nil | fixedNode | waiting-for-guest | — | — | — | 正在启动… | — | 0 |
+| fixedNode-stop-timeout-nil | fixedNode | stop-timeout | — | — | — | 关机未完成，请重启 cchouse | — | 0 |
+| hostDirect-waiting-for-guest-nil | hostDirect | waiting-for-guest | — | — | — | 正在启动… | — | 0 |
+| hostDirect-stop-timeout-nil | hostDirect | stop-timeout | — | — | — | 关机未完成，请重启 cchouse | — | 0 |
+| offline-waiting-for-guest-nil | offline | waiting-for-guest | — | — | — | 绑定网络后可登录 | — | 0 |
+| offline-stop-timeout-nil | offline | stop-timeout | — | — | — | 绑定网络后可登录 | — | 0 |
+| pendingFixedNode-waiting-for-guest-nil | pendingFixedNode | waiting-for-guest | — | — | — | 绑定网络后可登录 | — | 0 |
+| pendingFixedNode-stop-timeout-nil | pendingFixedNode | stop-timeout | — | — | — | 绑定网络后可登录 | — | 0 |

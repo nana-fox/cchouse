@@ -65,7 +65,8 @@ struct MoreMenuSpec: Encodable, Equatable {
         let destructive = [Item(action: .reset, title: Action.reset.title, disabledReason: resetReason),
                            Item(action: .delete, title: Action.delete.title, disabledReason: lifecycleRefusal, danger: true)]
 
-        var entries: [Entry] = (operationStatus ?? lifecycleRefusal).map { [.status($0)] } ?? []
+        let status = power.stopFailed ? lifecycleRefusal : operationStatus ?? lifecycleRefusal
+        var entries: [Entry] = status.map { [.status($0)] } ?? []
         entries += join([account, global, destructive])
         return Self(entries: entries)
     }
@@ -137,11 +138,16 @@ struct PowerControlSpec {
     /// The stop timed out: `lifecycleRefusal` says what to do, nothing is in progress any more.
     var stopFailed = false
 
+    static let stopFailedRefusal = "环境未能停止，请重启 cchouse"
     static func title(_ vmState: AccountRuntime.VMState) -> String { vmState == .stopped ? "启动" : "关机" }
     var isOn: Bool { vmState != .stopped }
     var accessibilityValue: String {
-        transition ?? (vmState == .stopping ? "关机未完成" : isOn ? "已开机" : "已关机")
+        progress ?? (isOn ? "已开机" : "已关机")
     }
+    /// The unsettled power state shared by the switch, the environment name and the overview.
+    var progress: String? { transition ?? (vmState == .stopping ? "关机未完成" : nil) }
+    /// `progress`, plus what to do about a stop that timed out.
+    var progressDetail: String? { transition ?? progress.map { $0 + "，请重启 cchouse" } }
 
     /// Powering on or off. The switch shows progress and ignores clicks, the menus keep `toggleRefusal`.
     var transition: String? {

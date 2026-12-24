@@ -424,7 +424,12 @@ struct SidebarRow: View {
 
 extension AccountRuntime {
     func workspaceBootOverlay(for tab: AppModel.Tab) -> String? {
-        if tab != .overview, let bootText { return bootText }
+        // A timed-out stop is no longer in progress, even while its operation keeps the permit.
+        if stopWedged { return nil }
+        if tab != .overview, let bootText {
+            // Shutting down mid-boot. A restart or network switch keeps its own label.
+            return vmState == .stopping && (operation == nil || upgradeTask != nil) ? powerControl.progress : bootText
+        }
         return isResetting ? "正在重置…" : nil
     }
 }
@@ -542,7 +547,7 @@ struct WorkspaceView: View {
                 case .error(let err)?:
                     errorBanner(err) {
                         Button("好") {
-                            if rt.lastError != nil { rt.lastError = nil }
+                            if rt.lastError == err { rt.lastError = nil }
                             else { rt.desktopGrantFailed = false }
                         }.buttonStyle(.cc)
                     }

@@ -368,6 +368,15 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertTrue(failed)
         XCTAssertEqual(failures, ["环境尚未停止，磁盘未更改"])
         XCTAssertTrue(rt.stopWedged)
+        XCTAssertEqual(rt.workspaceToolbarStatus, "关机未完成")
+        // The held permit protects the disk. It must not read as a reset still in progress.
+        XCTAssertTrue(rt.isResetting)
+        XCTAssertNil(rt.workspaceBootOverlay(for: .overview))
+        XCTAssertNil(rt.workspaceBootOverlay(for: .browser))
+        let menu = MoreMenuSpec.derive(power: rt.powerControl, operationStatus: rt.operationStatus,
+                                       cliInstalled: false, showsDefaultControls: false, isDefault: false)
+        XCTAssertEqual(menu.entries.first, .status("环境未能停止，请重启 cchouse"))
+        XCTAssertEqual(WorkspaceBanner.pick(for: rt), .error("环境未能停止，请重启 cchouse"))
 
         XCTAssertEqual(rt.operation, permit, "the failure callback no longer releases the permit")
         XCTAssertEqual(store.state(of: id), .operating(permit))
@@ -386,6 +395,11 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertFalse(rt.stopWedged)
         XCTAssertNil(rt.lifecycleRefusal)
         XCTAssertEqual(failures.count, 1, "settled once")
+        XCTAssertEqual(rt.workspaceToolbarStatus, "已关机")
+        XCTAssertEqual(rt.powerControl.accessibilityValue, "已关机")
+        XCTAssertNil(WorkspaceBanner.pick(for: rt), "a confirmed stop needs no restart")
+        rt.lastError = "其他错误"
+        XCTAssertEqual(WorkspaceBanner.pick(for: rt), .error("其他错误"))
     }
 
     func testForceStopWhileStoppingKeepsPermitUntilConfirmedStop() throws {

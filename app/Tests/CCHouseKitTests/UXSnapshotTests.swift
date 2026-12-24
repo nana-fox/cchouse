@@ -1939,6 +1939,33 @@ final class UXSnapshotTests: XCTestCase {
         try shot("workspace-startup-unconfirmed", RootView(), model: model, canvas: CGSize(width: 940, height: 600))
     }
 
+    /// The environment name, switch and Claude card agree through start, stop and a stop that timed out.
+    func testRenderPowerTransitions() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        defer { rt.teardown(error: nil) }
+        model.tab = .overview
+        let states: [(name: String, vmState: AccountRuntime.VMState, failed: Bool, text: String)] = [
+            ("starting", .starting, false, "正在启动…"), ("stopping", .stopping, false, "正在关机…"),
+            ("stop-timeout", .stopping, true, "关机未完成，请重启 cchouse"),
+        ]
+        for state in states {
+            rt.vmState = state.vmState
+            rt.stopWedged = state.failed
+            XCTAssertEqual(rt.workspaceSidebarStatus, state.text)
+            XCTAssertEqual(rt.claudeCard().text, state.text)
+            XCTAssertEqual(rt.workspaceToolbarStatus, rt.powerControl.accessibilityValue)
+            for dark in [false, true] {
+                let suffix = dark ? "-dark" : ""
+                try shot("power-\(state.name)\(suffix)", RootView(), model: model, canvas: CGSize(width: 1180, height: 700), dark: dark)
+                try shot("power-\(state.name)-minimum\(suffix)", RootView(), model: model, canvas: CGSize(width: 940, height: 600), dark: dark)
+            }
+        }
+        rt.stopWedged = false
+        rt.vmState = .stopped
+    }
+
     func testRenderShots() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }

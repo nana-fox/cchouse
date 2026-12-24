@@ -444,7 +444,8 @@ final class UXMatrixTests: XCTestCase {
             ("online-local", .derive(vmState: .running, phase: .online, mode: .hostDirect)),
             ("running-offline", .derive(vmState: .running, phase: .offline, mode: .offline)),
             ("disconnected", .derive(vmState: .running, phase: .pausedDisconnected, mode: .fixedNode, probe: probe)),
-            ("stopping", .derive(vmState: .stopping, phase: .stopped, mode: .fixedNode))
+            ("stopping", .derive(vmState: .stopping, phase: .stopped, mode: .fixedNode)),
+            ("stop-timeout", .derive(vmState: .stopping, phase: .stopped, mode: .fixedNode, stopFailed: true))
         ]
         let rows = fixtures.map { id, status in
             let summary = AccountStatusSpec.statusBarTitle([("示例环境", status)])
@@ -1499,6 +1500,10 @@ final class UXMatrixTests: XCTestCase {
         let states: [(String, AccountRuntime.VMState)] = [
             ("stopped", .stopped), ("starting", .starting), ("running", .running), ("stopping", .stopping),
         ]
+        let transitions: [(String, PowerControlSpec)] = [
+            ("starting", .init(vmState: .starting)), ("waiting-for-guest", .init(vmState: .running, awaitingGuest: true)),
+            ("stopping", .init(vmState: .stopping)), ("stop-timeout", .init(vmState: .stopping, stopFailed: true)),
+        ]
         var rows: [Row] = []
         for (gate, mode, needsBinding) in gates {
             for (state, vmState) in states {
@@ -1531,6 +1536,22 @@ final class UXMatrixTests: XCTestCase {
                         XCTAssertNil(spec.header)
                         XCTAssertNil(spec.badge)
                         XCTAssertFalse(spec.text.contains(alice))
+                    }
+                }
+            }
+        }
+        // While the power changes no cached login shows, and the card says what the switch says.
+        for (gate, mode, needsBinding) in gates {
+            for (state, power) in transitions {
+                for (name, status) in statuses {
+                    let spec = ClaudeCardSpec.derive(status: status, vmState: power.vmState, mode: mode, needsBinding: needsBinding,
+                                                     loadError: "读取失败", awaitingGuest: power.awaitingGuest, stopFailed: power.stopFailed)
+                    let text = mode == .offline || needsBinding ? ClaudeCardSpec.offlineHint
+                        : power.stopFailed ? "关机未完成，请重启 cchouse" : power.accessibilityValue
+                    XCTAssertEqual(spec, .init(body: .note(text), login: false), "\(gate)-\(state)-\(name)")
+                    if name == "nil", power.awaitingGuest || power.stopFailed {
+                        rows.append(Row(id: "\(gate)-\(state)-nil", gate: gate, vmState: state, loggedIn: "—", browserLoggedIn: "—",
+                                        header: "—", text: spec.text, badge: "—", login: spec.login))
                     }
                 }
             }

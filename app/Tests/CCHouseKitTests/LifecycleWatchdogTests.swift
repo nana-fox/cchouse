@@ -467,6 +467,10 @@ final class LifecycleWatchdogTests: XCTestCase {
         XCTAssertNil(rt.powerControl.transition, "the power switch must not keep spinning")
         XCTAssertEqual(rt.powerControl.accessibilityValue, "关机未完成")
         XCTAssertEqual(rt.powerControl.toggleRefusal, "环境未能停止，请重启 cchouse")
+        rt.lastError = nil // The banner can be closed; these must not.
+        XCTAssertEqual(rt.workspaceToolbarStatus, "关机未完成")
+        XCTAssertEqual(rt.accountStatus.menuText, "关机未完成")
+        XCTAssertEqual(rt.workspaceSidebarStatus, "关机未完成，请重启 cchouse")
         XCTAssertEqual(rt.vmState, .stopping, "wedged VM outside quit must NOT be marked .stopped")
         XCTAssertEqual(rt.lifecycleRefusal, "环境未能停止，请重启 cchouse")
         XCTAssertNil(rt.beginOperation(.reset), "reset must be refused while VM is wedged")

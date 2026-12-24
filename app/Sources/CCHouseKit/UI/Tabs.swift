@@ -190,8 +190,7 @@ struct ClaudeCard: View {
 
     var body: some View {
         let s = preview?.status ?? rt.claude
-        let spec = ClaudeCardSpec.derive(status: s, vmState: preview?.vmState ?? rt.vmState, mode: rt.mode,
-                                         needsBinding: NodeWizard.needsBinding(rt), loadError: rt.claudeStatusError)
+        let spec = rt.claudeCard(preview)
         Card(label: spec.label, fillHeight: compact, shortSummary: rt.mode != .fixedNode) {
             if let header = spec.header {
                 Text(header).font(.cc(.caption)).foregroundStyle(Palette.ink3).lineLimit(1)

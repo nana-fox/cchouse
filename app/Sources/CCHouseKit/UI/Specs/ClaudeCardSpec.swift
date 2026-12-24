@@ -5,7 +5,7 @@ import CCHCore
 /// whose cached status survives until the next boot.
 struct ClaudeCardSpec: Equatable {
     enum Body: Equatable {
-        /// One 13.5pt `ink2` line: offline hint, 已关机, 未登录, 正在读取… or the read error.
+        /// One 13.5pt `ink2` line: offline hint, power progress, 已关机, 未登录, 正在读取… or the read error.
         case note(String)
         /// Claude Code account: only the fields the CLI actually returned.
         case account
@@ -39,10 +39,13 @@ struct ClaudeCardSpec: Equatable {
     var browserPlan: String? = nil
 
     static func derive(status: ClaudeStatus?, vmState: AccountRuntime.VMState, mode: NetworkMode,
-                       needsBinding: Bool, loadError: String?) -> Self {
+                       needsBinding: Bool, loadError: String?, awaitingGuest: Bool = false,
+                       stopFailed: Bool = false) -> Self {
         if mode == .offline || needsBinding { return .init(body: .note(offlineHint), login: false) }
+        let power = PowerControlSpec(vmState: vmState, awaitingGuest: awaitingGuest, stopFailed: stopFailed)
+        if let progress = power.progressDetail { return .init(body: .note(progress), login: false) }
         switch vmState {
-        case .stopped:
+        case .stopped, .starting, .stopping: // only .stopped gets here
             return .init(body: .note(stopped), login: true, loginActionTitle: startAndLoginTitle)
         case .running:
             guard let status else { return .init(body: .note(loadError ?? loading), login: false) }
@@ -56,8 +59,6 @@ struct ClaudeCardSpec: Equatable {
                              browserEmail: status.browserEmail, browserPlan: status.browserPlan)
             }
             return .init(body: .note(loggedOut), login: true, loginActionTitle: loginTitle)
-        case .starting, .stopping:
-            return .init(body: .note(stopped), login: false)
         }
     }
 
@@ -83,5 +84,13 @@ struct ClaudeCardSpec: Equatable {
     /// The browser session's plan capsule; `Free` is shown like any other plan, an unknown plan never is.
     var badge: String? {
         body == .browserSession ? browserPlan : nil
+    }
+}
+
+extension AccountRuntime {
+    func claudeCard(_ preview: ClaudeCard.Preview? = nil) -> ClaudeCardSpec {
+        .derive(status: preview?.status ?? claude, vmState: preview?.vmState ?? vmState, mode: mode,
+                needsBinding: NodeWizard.needsBinding(self), loadError: claudeStatusError,
+                awaitingGuest: awaitingGuestStartup, stopFailed: stopWedged)
     }
 }

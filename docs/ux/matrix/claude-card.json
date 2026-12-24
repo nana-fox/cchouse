@@ -150,7 +150,7 @@
     "id" : "fixedNode-starting-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -161,7 +161,7 @@
     "id" : "fixedNode-starting-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -172,7 +172,7 @@
     "id" : "fixedNode-starting-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -183,7 +183,7 @@
     "id" : "fixedNode-starting-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -194,7 +194,7 @@
     "id" : "fixedNode-starting-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -205,7 +205,7 @@
     "id" : "fixedNode-starting-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -216,7 +216,7 @@
     "id" : "fixedNode-starting-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -227,7 +227,7 @@
     "id" : "fixedNode-starting-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -238,7 +238,7 @@
     "id" : "fixedNode-starting-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -249,7 +249,7 @@
     "id" : "fixedNode-starting-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -260,7 +260,7 @@
     "id" : "fixedNode-starting-unknown",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -271,7 +271,7 @@
     "id" : "fixedNode-starting-token",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -282,7 +282,7 @@
     "id" : "fixedNode-starting-cache",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -436,7 +436,7 @@
     "id" : "fixedNode-stopping-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -447,7 +447,7 @@
     "id" : "fixedNode-stopping-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -458,7 +458,7 @@
     "id" : "fixedNode-stopping-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -469,7 +469,7 @@
     "id" : "fixedNode-stopping-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -480,7 +480,7 @@
     "id" : "fixedNode-stopping-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -491,7 +491,7 @@
     "id" : "fixedNode-stopping-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -502,7 +502,7 @@
     "id" : "fixedNode-stopping-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -513,7 +513,7 @@
     "id" : "fixedNode-stopping-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -524,7 +524,7 @@
     "id" : "fixedNode-stopping-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -535,7 +535,7 @@
     "id" : "fixedNode-stopping-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -546,7 +546,7 @@
     "id" : "fixedNode-stopping-unknown",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -557,7 +557,7 @@
     "id" : "fixedNode-stopping-token",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -568,7 +568,7 @@
     "id" : "fixedNode-stopping-cache",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -722,7 +722,7 @@
     "id" : "hostDirect-starting-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -733,7 +733,7 @@
     "id" : "hostDirect-starting-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -744,7 +744,7 @@
     "id" : "hostDirect-starting-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -755,7 +755,7 @@
     "id" : "hostDirect-starting-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -766,7 +766,7 @@
     "id" : "hostDirect-starting-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -777,7 +777,7 @@
     "id" : "hostDirect-starting-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -788,7 +788,7 @@
     "id" : "hostDirect-starting-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -799,7 +799,7 @@
     "id" : "hostDirect-starting-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -810,7 +810,7 @@
     "id" : "hostDirect-starting-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -821,7 +821,7 @@
     "id" : "hostDirect-starting-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -832,7 +832,7 @@
     "id" : "hostDirect-starting-unknown",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -843,7 +843,7 @@
     "id" : "hostDirect-starting-token",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -854,7 +854,7 @@
     "id" : "hostDirect-starting-cache",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在启动…",
     "vmState" : "starting"
   },
   {
@@ -1008,7 +1008,7 @@
     "id" : "hostDirect-stopping-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1019,7 +1019,7 @@
     "id" : "hostDirect-stopping-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1030,7 +1030,7 @@
     "id" : "hostDirect-stopping-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1041,7 +1041,7 @@
     "id" : "hostDirect-stopping-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1052,7 +1052,7 @@
     "id" : "hostDirect-stopping-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1063,7 +1063,7 @@
     "id" : "hostDirect-stopping-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1074,7 +1074,7 @@
     "id" : "hostDirect-stopping-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1085,7 +1085,7 @@
     "id" : "hostDirect-stopping-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1096,7 +1096,7 @@
     "id" : "hostDirect-stopping-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1107,7 +1107,7 @@
     "id" : "hostDirect-stopping-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1118,7 +1118,7 @@
     "id" : "hostDirect-stopping-unknown",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1129,7 +1129,7 @@
     "id" : "hostDirect-stopping-token",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -1140,7 +1140,7 @@
     "id" : "hostDirect-stopping-cache",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "已关机",
+    "text" : "正在关机…",
     "vmState" : "stopping"
   },
   {
@@ -2286,5 +2286,93 @@
     "login" : false,
     "text" : "绑定网络后可登录",
     "vmState" : "stopping"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-waiting-for-guest-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "正在启动…",
+    "vmState" : "waiting-for-guest"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "fixedNode",
+    "header" : "—",
+    "id" : "fixedNode-stop-timeout-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "关机未完成，请重启 cchouse",
+    "vmState" : "stop-timeout"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-waiting-for-guest-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "正在启动…",
+    "vmState" : "waiting-for-guest"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "hostDirect",
+    "header" : "—",
+    "id" : "hostDirect-stop-timeout-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "关机未完成，请重启 cchouse",
+    "vmState" : "stop-timeout"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-waiting-for-guest-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "waiting-for-guest"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "offline",
+    "header" : "—",
+    "id" : "offline-stop-timeout-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stop-timeout"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-waiting-for-guest-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "waiting-for-guest"
+  },
+  {
+    "badge" : "—",
+    "browserLoggedIn" : "—",
+    "gate" : "pendingFixedNode",
+    "header" : "—",
+    "id" : "pendingFixedNode-stop-timeout-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定网络后可登录",
+    "vmState" : "stop-timeout"
   }
 ]
