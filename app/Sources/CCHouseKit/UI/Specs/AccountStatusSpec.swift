@@ -29,6 +29,7 @@ struct AccountStatusSpec: Equatable {
     let halo: Bool
     let short: String
     let long: String
+    let menuText: String
 
     static func derive(vmState: AccountRuntime.VMState, phase: AccountPhase, mode: NetworkMode,
                        pendingBinding: Bool = false, probe: AccountConfig.Probe? = nil, awaitingStartup: Bool = false,
@@ -43,21 +44,22 @@ struct AccountStatusSpec: Equatable {
         let network = networkLabel(mode: mode, pendingBinding: pendingBinding, probe: probe)
         switch phase {
         case .stopped:
-            return neutral(AccountPhase.stopped.label, long: "\(network) · \(AccountPhase.stopped.label)")
+            return neutral(AccountPhase.stopped.label, long: "\(network) · \(AccountPhase.stopped.label)",
+                           menu: pendingBinding ? network : AccountPhase.stopped.label)
         case .offline:
-            return neutral("已就绪 · \(AccountPhase.offline.label)")
+            return neutral("已就绪 · \(AccountPhase.offline.label)", menu: "运行中")
         case .pausedDisconnected:
             let text = AccountPhase.pausedDisconnected.label
-            return .init(dot: .disconnected, halo: false, short: text, long: text)
+            return .init(dot: .disconnected, halo: false, short: text, long: text, menuText: text)
         case .online:
             guard mode != .fixedNode || (!pendingBinding && probe != nil) else {
-                return neutral(network)
+                return neutral(network, menu: pendingBinding ? network : "运行中")
             }
             if mode == .fixedNode, networkDegraded {
                 let text = "\(network) · 连接不稳定"
-                return .init(dot: .degraded, halo: false, short: text, long: text)
+                return .init(dot: .degraded, halo: false, short: text, long: text, menuText: "连接不稳定")
             }
-            return .init(dot: .online, halo: true, short: network, long: network)
+            return .init(dot: .online, halo: true, short: network, long: network, menuText: "运行中")
         }
     }
 
@@ -95,8 +97,8 @@ struct AccountStatusSpec: Equatable {
         return city.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    private static func neutral(_ short: String, long: String? = nil) -> Self {
-        .init(dot: .neutral, halo: false, short: short, long: long ?? short)
+    private static func neutral(_ short: String, long: String? = nil, menu: String? = nil) -> Self {
+        .init(dot: .neutral, halo: false, short: short, long: long ?? short, menuText: menu ?? short)
     }
 }
 

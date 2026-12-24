@@ -73,7 +73,7 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 
 ## Back up and restore
 
-Choose **Export backup** (导出备份…) from the environment menu to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes environment settings, available browser and Claude Code sign-in state, and bound network connection details.
+Click the environment name and choose **Manage environment → Export backup** (管理环境 → 导出备份) to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes environment settings, available browser and Claude Code sign-in state, and bound network connection details.
 
 **The backup excludes** desktop app installation records, data and logins, as well as service extension data and other files inside the environment. Save work files separately. Mac project folders stay on the Mac.
 

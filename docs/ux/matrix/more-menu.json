@@ -3,6 +3,7 @@
     "cliInstalled" : false,
     "id" : "stopped-idle-nocli-other",
     "isDefault" : false,
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -51,6 +52,7 @@
     "cliInstalled" : false,
     "id" : "stopped-idle-nocli-default",
     "isDefault" : true,
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -99,6 +101,7 @@
     "cliInstalled" : true,
     "id" : "stopped-idle-cli-other",
     "isDefault" : false,
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -157,6 +160,7 @@
     "cliInstalled" : true,
     "id" : "stopped-idle-cli-default",
     "isDefault" : true,
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -211,6 +215,8 @@
     "id" : "stopped-busy-nocli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -267,6 +273,8 @@
     "id" : "stopped-busy-nocli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -323,6 +331,8 @@
     "id" : "stopped-busy-cli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -389,6 +399,8 @@
     "id" : "stopped-busy-cli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "启动",
     "spec" : {
       "entries" : [
         {
@@ -449,6 +461,7 @@
     "cliInstalled" : false,
     "id" : "starting-idle-nocli-other",
     "isDefault" : false,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -497,6 +510,7 @@
     "cliInstalled" : false,
     "id" : "starting-idle-nocli-default",
     "isDefault" : true,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -545,6 +559,7 @@
     "cliInstalled" : true,
     "id" : "starting-idle-cli-other",
     "isDefault" : false,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -603,6 +618,7 @@
     "cliInstalled" : true,
     "id" : "starting-idle-cli-default",
     "isDefault" : true,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -657,6 +673,8 @@
     "id" : "starting-busy-nocli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -713,6 +731,8 @@
     "id" : "starting-busy-nocli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -769,6 +789,8 @@
     "id" : "starting-busy-cli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -835,6 +857,8 @@
     "id" : "starting-busy-cli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -895,6 +919,7 @@
     "cliInstalled" : false,
     "id" : "running-idle-nocli-other",
     "isDefault" : false,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -942,6 +967,7 @@
     "cliInstalled" : false,
     "id" : "running-idle-nocli-default",
     "isDefault" : true,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -989,6 +1015,7 @@
     "cliInstalled" : true,
     "id" : "running-idle-cli-other",
     "isDefault" : false,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1046,6 +1073,7 @@
     "cliInstalled" : true,
     "id" : "running-idle-cli-default",
     "isDefault" : true,
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1099,6 +1127,8 @@
     "id" : "running-busy-nocli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1155,6 +1185,8 @@
     "id" : "running-busy-nocli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1211,6 +1243,8 @@
     "id" : "running-busy-cli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1277,6 +1311,8 @@
     "id" : "running-busy-cli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1337,6 +1373,8 @@
     "cliInstalled" : false,
     "id" : "stopping-idle-nocli-other",
     "isDefault" : false,
+    "powerRefusal" : "正在关机…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1386,6 +1424,8 @@
     "cliInstalled" : false,
     "id" : "stopping-idle-nocli-default",
     "isDefault" : true,
+    "powerRefusal" : "正在关机…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1435,6 +1475,8 @@
     "cliInstalled" : true,
     "id" : "stopping-idle-cli-other",
     "isDefault" : false,
+    "powerRefusal" : "正在关机…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1494,6 +1536,8 @@
     "cliInstalled" : true,
     "id" : "stopping-idle-cli-default",
     "isDefault" : true,
+    "powerRefusal" : "正在关机…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1549,6 +1593,8 @@
     "id" : "stopping-busy-nocli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1605,6 +1651,8 @@
     "id" : "stopping-busy-nocli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1661,6 +1709,8 @@
     "id" : "stopping-busy-cli-other",
     "isDefault" : false,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
@@ -1727,6 +1777,8 @@
     "id" : "stopping-busy-cli-default",
     "isDefault" : true,
     "lifecycleRefusal" : "正在重启环境…",
+    "powerRefusal" : "正在重启环境…",
+    "powerTitle" : "关机",
     "spec" : {
       "entries" : [
         {
