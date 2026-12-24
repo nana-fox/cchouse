@@ -614,8 +614,7 @@ struct MoreMenu: View {
 
     var body: some View {
         Button(rt.config.displayName) {
-            // Let accessibility presses return before AppKit enters its menu tracking loop.
-            DispatchQueue.main.async {
+            Self.scheduleTracking {
                 guard anchor.window != nil, model.canPresentGlobalSheet, model.selected === rt else { return }
                 let controller = EnvironmentMenu(model: model, current: rt)
                 // NSMenu keeps its delegate and targets weak during synchronous tracking.
@@ -629,6 +628,14 @@ struct MoreMenu: View {
         .disabled(!model.canPresentGlobalSheet)
         .help(rt.config.displayName + " · " + rt.workspaceSidebarStatus)
         .accessibilityLabel("环境菜单，" + rt.config.displayName + "，" + rt.workspaceSidebarStatus)
+    }
+
+    static func scheduleTracking(_ block: @escaping @MainActor () -> Void) {
+        // Return from AXPress first. Tracking inside a main-queue block would stall
+        // main-queue and MainActor callbacks until the menu closes.
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated(block)
+        }
     }
 
     static func menuSubtitle(for item: MoreMenuSpec.Item) -> String? {

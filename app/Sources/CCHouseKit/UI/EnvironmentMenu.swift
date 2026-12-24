@@ -59,6 +59,7 @@ final class EnvironmentMenu: NSObject, NSMenuDelegate {
 
         let management = NSMenu(title: "管理环境")
         management.autoenablesItems = false
+        management.delegate = self
         for action in [.restart] + MoreMenuSpec.managementActions {
             guard let item = spec.item(for: action) else { continue }
             let entry = add(item.menuTitle, .action(action), to: action == .restart ? menu : management)
@@ -66,7 +67,8 @@ final class EnvironmentMenu: NSObject, NSMenuDelegate {
             entry.toolTip = item.action == .copyCommand ? current.id.cliAttachCommand : item.disabledReason
             setReason(MoreMenu.menuSubtitle(for: item, headerStatus: header), on: entry)
             if item.danger && item.isEnabled {
-                entry.attributedTitle = NSAttributedString(string: item.menuTitle, attributes: [.foregroundColor: NSColor.systemRed])
+                destructiveItem = entry
+                setDestructiveTitle(entry, highlighted: false)
             }
         }
         menu.addItem(withTitle: management.title, action: nil, keyEquivalent: "").submenu = management
@@ -107,8 +109,20 @@ final class EnvironmentMenu: NSObject, NSMenuDelegate {
     }
 
     private weak var highlightedRow: NSMenuItem?
+    private weak var destructiveItem: NSMenuItem?
+
+    private func setDestructiveTitle(_ item: NSMenuItem, highlighted: Bool) {
+        item.attributedTitle = NSAttributedString(string: item.title, attributes: [
+            .font: NSFont.menuFont(ofSize: 0),
+            .foregroundColor: highlighted ? NSColor.white : NSColor.systemRed
+        ])
+    }
 
     func menu(_ menu: NSMenu, willHighlight highlighted: NSMenuItem?) {
+        if let destructiveItem, menu === destructiveItem.menu {
+            setDestructiveTitle(destructiveItem, highlighted: highlighted === destructiveItem)
+            return
+        }
         if let old = highlightedRow, case .select(_, let row) = old.representedObject as? Command {
             old.attributedTitle = row.title(highlighted: false)
         }

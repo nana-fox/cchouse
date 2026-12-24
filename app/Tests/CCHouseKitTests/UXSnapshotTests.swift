@@ -1518,6 +1518,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(rootView.contains(".listStyle(.sidebar)"))
         let moreMenuSection = rootView.components(separatedBy: "struct MoreMenu:").last ?? ""
         let triggerSection = moreMenuSection.components(separatedBy: "static func menuSubtitle").first ?? ""
+        XCTAssertTrue(triggerSection.contains("Self.scheduleTracking {"))
         XCTAssertTrue(triggerSection.contains("EnvironmentMenu("))
         XCTAssertTrue(triggerSection.contains(".popUp(positioning:"))
         XCTAssertFalse(triggerSection.contains(".popover("), "Use the native menu for mouse and keyboard tracking")
@@ -1687,6 +1688,100 @@ final class UXSnapshotTests: XCTestCase {
         try shot("preferences-update-reminder-dark", sheet, model: model, dark: true)
     }
 
+    func testEnvironmentMenuTrackingAllowsMainQueueAndMainActor() {
+        _ = NSApplication.shared
+        @MainActor final class Probe {
+            var entered = false
+            var queueRan = false
+            var actorRan = false
+        }
+        let probe = Probe()
+        let finished = expectation(description: "Menu tracking ended")
+        MoreMenu.scheduleTracking {
+            probe.entered = true
+            DispatchQueue.main.async { probe.queueRan = true }
+            Task { @MainActor in probe.actorRan = true }
+
+            // Exercise AppKit's nested tracking mode without opening a window or taking focus.
+            let deadline = Date(timeIntervalSinceNow: 0.5)
+            let timer = Timer(fire: deadline, interval: 0, repeats: false) { _ in }
+            RunLoop.main.add(timer, forMode: .eventTracking)
+            defer { timer.invalidate() }
+            while !(probe.queueRan && probe.actorRan), Date() < deadline {
+                RunLoop.main.run(mode: .eventTracking, before: deadline)
+            }
+            XCTAssertTrue(probe.queueRan, "Main queue stalled during menu tracking")
+            XCTAssertTrue(probe.actorRan, "MainActor stalled during menu tracking")
+            finished.fulfill()
+        }
+        XCTAssertFalse(probe.entered, "Accessibility presses must return before tracking starts")
+        wait(for: [finished], timeout: 2)
+    }
+
+    func testEnvironmentMenuIgnoresRemovedTarget() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let current = try XCTUnwrap(model.selected)
+        var other = fixtureAccount(.hostDirect)
+        other.id = AccountID("other")!
+        try model.store.save(other)
+        let target = model.added(other)
+        model.selectedID = current.id
+        let controller = EnvironmentMenu(model: model, current: current)
+        XCTAssertEqual(controller.menu.items[1].toolTip, other.displayName)
+        model.delete(target)
+        XCTAssertNil(model.runtime(target.id))
+        XCTAssertTrue(model.canPresentGlobalSheet)
+        controller.menu.performActionForItem(at: 1)
+        XCTAssertEqual(model.selectedID, current.id)
+    }
+
+    func testEnvironmentMenuIgnoresStaleStartAfterExternalStart() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+        let current = try XCTUnwrap(model.selected)
+        let original = EnvironmentMenu(model: model, current: current)
+        XCTAssertEqual(original.menu.items[0].title, "启动")
+        XCTAssertTrue(original.menu.items[0].isEnabled)
+        let instance = current.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        current.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        defer { current.teardown(error: nil) }
+        current.externalSessions = 1
+        original.menu.performActionForItem(at: 0)
+        XCTAssertNil(model.dialog)
+        XCTAssertEqual(current.vmState, .running)
+
+        // A fresh power action would now request shutdown confirmation.
+        let reopened = EnvironmentMenu(model: model, current: current)
+        reopened.menu.performActionForItem(at: 0)
+        guard case .activeTerminal(_, .shutdown, _) = model.dialog else {
+            return XCTFail("Expected a shutdown confirmation")
+        }
+    }
+
+    func testEnvironmentMenuDeleteTitleTracksHighlight() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let controller = EnvironmentMenu(model: model, current: try XCTUnwrap(model.selected))
+        let management = try XCTUnwrap(controller.menu.item(withTitle: "管理环境")?.submenu)
+        let item = try XCTUnwrap(management.item(withTitle: "删除环境"))
+        func checkTitle(_ color: NSColor) {
+            let attributes = item.attributedTitle?.attributes(at: 0, effectiveRange: nil)
+            XCTAssertEqual(attributes?[.font] as? NSFont, NSFont.menuFont(ofSize: 0))
+            XCTAssertEqual(attributes?[.foregroundColor] as? NSColor, color)
+        }
+        withExtendedLifetime(controller) {
+            checkTitle(.systemRed)
+            management.delegate?.menu?(management, willHighlight: item)
+            checkTitle(.white)
+            management.delegate?.menu?(management, willHighlight: management.items.first)
+            checkTitle(.systemRed)
+            management.delegate?.menu?(management, willHighlight: item)
+            management.delegate?.menu?(management, willHighlight: nil)
+            checkTitle(.systemRed)
+        }
+    }
+
     func testEnvironmentMenuSwitchIsBoundToRuntimeAndPreservesPowerAndDefault() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
         defer { dispose(model, root) }
@@ -1696,6 +1791,11 @@ final class UXSnapshotTests: XCTestCase {
                        ["启动", "重启环境", "管理环境", "", "新建环境", "从备份恢复"])
         XCTAssertFalse(single.menu.items.contains(where: \.isSectionHeader))
         XCTAssertEqual(single.menu.items[1].toolTip, "已关机")
+        if #available(macOS 14.4, *) {
+            XCTAssertEqual(single.menu.items[1].subtitle, "已关机")
+        } else {
+            XCTAssertEqual(single.menu.items[1].title, "重启环境（已关机）")
+        }
 
         var other = fixtureAccount(.hostDirect)
         other.id = AccountID("other")!
@@ -1780,7 +1880,11 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(menu.items[2].isEnabled)
         let rename = try XCTUnwrap(menu.item(withTitle: "管理环境")?.submenu?.item(withTitle: "重命名"))
         XCTAssertFalse(rename.isEnabled)
-        XCTAssertEqual(rename.toolTip, AccountTxn.Kind.restart.status)
+        for item in [menu.items[1], menu.items[2], rename] {
+            XCTAssertEqual(item.toolTip, AccountTxn.Kind.restart.status)
+            if #available(macOS 14.4, *) { XCTAssertNil(item.subtitle) }
+            XCTAssertFalse(item.title.contains(AccountTxn.Kind.restart.status))
+        }
         try shot("account-menu-restarting", MoreMenu(rt: account).frame(width: 180), model: model)
     }
 
