@@ -72,6 +72,7 @@ struct ExportSheetSpec: Encodable {
     static let standardNote = "备份保留环境配置" + scope
     static let nodeSecretNote = "备份保留环境配置（含加密的网络凭据）" + scope
     static let uploadingNote = "上传的是加密后的文件，没有密码无法打开。"
+    static let savePasswordNote = "关闭后将无法再查看密码，请先保存。"
     static let previousLinkTitle = "上次的备份链接"
     static let previousLinkRevoke = "撤销上次链接"
     static let previousLinkConfirmation = "撤销后，上次的链接不能再用来恢复备份。"
@@ -84,6 +85,13 @@ struct ExportSheetSpec: Encodable {
     var isWorking = false
     var refusal: String? = nil
     var nodeNote: String? = nil
+    var passwordNote: String? = nil
+    var sessionWarning: String? = nil
+
+    // A connection can arrive while the save panel covers the original form.
+    func needsSessionWarning(externalSessions: Int) -> Bool {
+        externalSessions > 0 && sessionWarning == nil
+    }
 
     /// Only a bound fixed node has connection details to export; pending binding, host-direct and offline do not.
     static func includesNodeSecret(mode: NetworkMode, needsBinding: Bool) -> Bool {
@@ -95,16 +103,20 @@ struct ExportSheetSpec: Encodable {
     }
 
     static func derive(phase: ExportBackupSheet.Phase, mode: NetworkMode, needsBinding: Bool,
-                       lifecycleRefusal: String?, stopping: Bool) -> Self {
+                       lifecycleRefusal: String?, stopping: Bool, externalSessions: Int = 0) -> Self {
         switch phase {
         case .form:
             // Main action remains "保存到本机…" so pressing Return never uploads.
             return .init(primaryTitle: "保存到本机…", extraTitle: "生成备份链接", hasCancel: true,
                          refusal: lifecycleRefusal ?? (stopping ? "环境正在关机，请稍候。" : nil),
-                         nodeNote: includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : nil)
+                         nodeNote: includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : nil,
+                         sessionWarning: externalSessions > 0
+                             ? "导出会断开此环境的外部终端和 SSH 连接，正在运行的命令可能中断。请先保存工作。" : nil)
         case .working: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
         case .failed: return .init(primaryTitle: nil, secondaryTitle: "返回", hasCancel: true)
-        case .done: return .init(primaryTitle: "完成", secondaryTitle: "在访达中显示")
+        case .done(_, let password):
+            return .init(primaryTitle: "完成", extraTitle: password == nil ? nil : "复制密码",
+                         secondaryTitle: "在访达中显示", passwordNote: password == nil ? nil : savePasswordNote)
         case .linkCreated(_, _, _, let isRevoked):
             return .init(primaryTitle: "完成", secondaryTitle: isRevoked ? nil : "撤销链接")
         }

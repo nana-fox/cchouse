@@ -12,6 +12,19 @@
     }
   },
   {
+    "id" : "fixedNode-form-connected",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "extraTitle" : "生成备份链接",
+      "hasCancel" : true,
+      "isWorking" : false,
+      "nodeNote" : "备份保留环境配置（含加密的网络凭据）、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。",
+      "primaryTitle" : "保存到本机…",
+      "sessionWarning" : "导出会断开此环境的外部终端和 SSH 连接，正在运行的命令可能中断。请先保存工作。"
+    }
+  },
+  {
     "id" : "fixedNode-busy",
     "mode" : "fixed_node",
     "needsBinding" : false,
@@ -77,6 +90,19 @@
     }
   },
   {
+    "id" : "fixedNode-done-random",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "extraTitle" : "复制密码",
+      "hasCancel" : false,
+      "isWorking" : false,
+      "passwordNote" : "关闭后将无法再查看密码，请先保存。",
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
     "id" : "fixedNode-link-created",
     "mode" : "fixed_node",
     "needsBinding" : false,
@@ -106,6 +132,18 @@
       "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "保存到本机…"
+    }
+  },
+  {
+    "id" : "pendingFixedNode-form-connected",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
+    "spec" : {
+      "extraTitle" : "生成备份链接",
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "保存到本机…",
+      "sessionWarning" : "导出会断开此环境的外部终端和 SSH 连接，正在运行的命令可能中断。请先保存工作。"
     }
   },
   {
@@ -172,6 +210,19 @@
     }
   },
   {
+    "id" : "pendingFixedNode-done-random",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
+    "spec" : {
+      "extraTitle" : "复制密码",
+      "hasCancel" : false,
+      "isWorking" : false,
+      "passwordNote" : "关闭后将无法再查看密码，请先保存。",
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
     "id" : "pendingFixedNode-link-created",
     "mode" : "fixed_node",
     "needsBinding" : true,
@@ -201,6 +252,18 @@
       "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "保存到本机…"
+    }
+  },
+  {
+    "id" : "hostDirect-form-connected",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "extraTitle" : "生成备份链接",
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "保存到本机…",
+      "sessionWarning" : "导出会断开此环境的外部终端和 SSH 连接，正在运行的命令可能中断。请先保存工作。"
     }
   },
   {
@@ -267,6 +330,19 @@
     }
   },
   {
+    "id" : "hostDirect-done-random",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "extraTitle" : "复制密码",
+      "hasCancel" : false,
+      "isWorking" : false,
+      "passwordNote" : "关闭后将无法再查看密码，请先保存。",
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
     "id" : "hostDirect-link-created",
     "mode" : "host_direct",
     "needsBinding" : false,
@@ -296,6 +372,18 @@
       "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "保存到本机…"
+    }
+  },
+  {
+    "id" : "offline-form-connected",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "extraTitle" : "生成备份链接",
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "保存到本机…",
+      "sessionWarning" : "导出会断开此环境的外部终端和 SSH 连接，正在运行的命令可能中断。请先保存工作。"
     }
   },
   {
@@ -357,6 +445,19 @@
     "spec" : {
       "hasCancel" : false,
       "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
+    "id" : "offline-done-random",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "extraTitle" : "复制密码",
+      "hasCancel" : false,
+      "isWorking" : false,
+      "passwordNote" : "关闭后将无法再查看密码，请先保存。",
       "primaryTitle" : "完成",
       "secondaryTitle" : "在访达中显示"
     }

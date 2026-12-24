@@ -594,13 +594,15 @@ final class UXMatrixTests: XCTestCase {
             expiresAt: Date(timeIntervalSince1970: 1_797_676_200)
         )
         var states: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
-            ("form", .form, nil, false), ("busy", .form, "正在重置", false), ("stopping", .form, nil, true),
+            ("form", .form, nil, false), ("form-connected", .form, nil, false),
+            ("busy", .form, "正在重置", false), ("stopping", .form, nil, true),
             ("working", .working(.init(stage: .preparingVM)), nil, false),
             ("uploading-link", .working(.init(stage: .uploading(completedBytes: uploadedBytes, totalBytes: totalBytes)), isLink: true), nil, false),
         ]
         let terminalStates: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
             ("failed", .failed("导出失败"), nil, false),
             ("done", .done(URL(fileURLWithPath: "/tmp/example.cchbackup")), nil, false),
+            ("done-random", .done(URL(fileURLWithPath: "/tmp/example.cchbackup"), randomPassword: "fixture"), nil, false),
             ("link-created", .linkCreated(sampleReceipt, randomPassword: nil), nil, false),
             ("link-revoked", .linkCreated(sampleReceipt, randomPassword: nil, revokeNotice: "链接已撤销。", isRevoked: true), nil, false),
         ]
@@ -613,7 +615,15 @@ final class UXMatrixTests: XCTestCase {
         for (net, mode, needsBinding) in networks {
             for (name, phase, refusal, stopping) in states {
                 let spec = ExportSheetSpec.derive(phase: phase, mode: mode, needsBinding: needsBinding,
-                                                  lifecycleRefusal: refusal, stopping: stopping)
+                                                  lifecycleRefusal: refusal, stopping: stopping,
+                                                  externalSessions: name == "form-connected" ? 1 : 0)
+                XCTAssertEqual(spec.passwordNote != nil, name == "done-random")
+                XCTAssertEqual(spec.extraTitle == "复制密码", name == "done-random")
+                XCTAssertEqual(spec.sessionWarning != nil, name == "form-connected")
+                if case .form = phase {
+                    XCTAssertFalse(spec.needsSessionWarning(externalSessions: 0))
+                    XCTAssertEqual(spec.needsSessionWarning(externalSessions: 1), name != "form-connected")
+                }
                 // Issue #176: only a bound fixed node carries connection details into the backup, and only the form says so.
                 let carriesNode = mode == .fixedNode && !needsBinding
                 XCTAssertEqual(ExportSheetSpec.includesNodeSecret(mode: mode, needsBinding: needsBinding), carriesNode, net)
@@ -626,9 +636,9 @@ final class UXMatrixTests: XCTestCase {
             }
         }
         try assertSheetMatrix("export", title: "导出备份", rows: rows,
-                              headers: ["状态", "主动作", "附加动作", "次动作", "取消", "禁用原因", "备份内容提示"]) {
+                              headers: ["状态", "主动作", "附加动作", "次动作", "取消", "禁用原因", "备份内容提示", "外部连接提醒", "密码提示"]) {
             [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.extraTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.spec.refusal ?? "—",
-             $0.spec.nodeNote ?? "—"]
+             $0.spec.nodeNote ?? "—", $0.spec.sessionWarning ?? "—", $0.spec.passwordNote ?? "—"]
         }
     }
 
