@@ -38,6 +38,17 @@ final class Issue67OverviewGateTests: XCTestCase {
         if let root { try? FileManager.default.removeItem(at: root) }
     }
 
+    func testEmptyOverviewOpensExtensionsWithoutASidebarGroup() throws {
+        try prepareModel(mode: .offline)
+        let rt = try XCTUnwrap(model.selected)
+        XCTAssertFalse(model.sidebarExtensions(for: rt, services: model.sidebarServices(for: rt)).hasRows)
+        let host = show(WorkspaceView(rt: rt))
+        let browse = try button("浏览扩展", in: host)
+        XCTAssertTrue(browse.isEnabled)
+        XCTAssertTrue(browse.press())
+        guard case .extensions? = model.sheet else { return XCTFail("Expected extension management") }
+    }
+
     func testResetPermitDisablesOverviewWritesAndKeepsReadsUntilItFinishes() throws {
         try prepareModel(mode: .offline)
         let rt = try XCTUnwrap(model.selected)

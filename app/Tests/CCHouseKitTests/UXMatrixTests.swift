@@ -737,7 +737,7 @@ final class UXMatrixTests: XCTestCase {
                 if case .item(let item) = entry { return item.title }
                 return "—"
             }, (copy.isEmpty ? [] : ["复制终端命令"]) + (setDefault.isEmpty ? [] : ["设为命令行默认环境"])
-                            + ["重命名…", "重启环境", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置环境…", "删除环境…"], row.id)
+                            + ["重命名…", "重启环境", "导出备份…", "—", "扩展管理…", "设置…", "—", "重置环境…", "删除环境…"], row.id)
             for item in spec.items where [.extensions, .preferences].contains(item.action) {
                 XCTAssertTrue(item.isEnabled, "\(row.id): \(item.title) does not depend on the account")
             }

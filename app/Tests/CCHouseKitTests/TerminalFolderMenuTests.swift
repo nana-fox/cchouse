@@ -1,6 +1,7 @@
 import AppKit
 import CCHCore
 import Darwin
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
@@ -35,6 +36,53 @@ final class TerminalFolderMenuTests: XCTestCase {
         try store.save(config)
         model = try AppModel(paths: paths)
         return try XCTUnwrap(model.selected)
+    }
+
+    func testStatusTextStaysVisibleWhenTerminalAndAppUseOppositeThemes() throws {
+        let rt = try prepare([])
+        for palette in [TerminalPalette.dark, .light] {
+            let chrome = TerminalChrome(palette: palette)
+            let status = TerminalToolbarStatus(terminal: rt.terminal, externalSessions: 1, chrome: chrome)
+                .padding(4)
+                .background(chrome.canvas)
+                .environment(\.colorScheme, palette.isDark ? .light : .dark)
+            let renderer = ImageRenderer(content: status)
+            renderer.scale = 2
+            let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            func brightness(_ x: Int, _ y: Int) throws -> CGFloat {
+                let color = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                return color.greenComponent
+            }
+            let background = try brightness(0, 0)
+            var inkPixels = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    let delta = try brightness(x, y) - background
+                    if (palette.isDark ? delta : -delta) > 0.30 { inkPixels += 1 }
+                }
+            }
+            XCTAssertGreaterThan(inkPixels, 40, "External session label should contrast with the terminal canvas")
+        }
+    }
+
+    func testToolbarKeepsLongDirectoryBoundedAndOptionsReachable() throws {
+        let rt = try prepare([])
+        let chrome = TerminalChrome(palette: .light)
+        func measure(_ path: String) -> CGSize {
+            rt.terminal.cwd = path
+            let view = TerminalDirectoryMenu(rt: rt, terminal: rt.terminal, chrome: chrome)
+                .environmentObject(model!)
+            return NSHostingView(rootView: view).fittingSize
+        }
+        let home = measure("~")
+        XCTAssertGreaterThan(home.width, 36)
+        XCTAssertLessThan(home.width, 120)
+        for segment in ["项目资料", "project-directory"] {
+            let long = measure("/home/claude/" + String(repeating: segment + "/", count: 24) + "src")
+            XCTAssertGreaterThan(long.width, home.width)
+            XCTAssertLessThanOrEqual(long.width, 300, "Keep room for status and options at minimum width")
+            XCTAssertEqual(long.height, home.height, accuracy: 1, "Never wrap the directory in the toolbar")
+        }
     }
 
     /// #236: same-length Chinese names, names with spaces and duplicate names all stay distinguishable,

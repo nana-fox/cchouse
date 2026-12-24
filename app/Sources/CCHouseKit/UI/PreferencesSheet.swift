@@ -20,7 +20,7 @@ struct PreferencesSheet: View {
     @State private var defaultError: String?
 
     var body: some View {
-        CCSheet("偏好设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
+        CCSheet("设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
             CCGroupBox { AppearancePreferenceRows() }
             if model.baseNeedsSetup { CCGroupBox { baseSetupRow } }
 
@@ -73,7 +73,7 @@ struct PreferencesSheet: View {
             if !relayPresets.isEmpty {
                 CCGroupBox { relayPresetsSection }
             }
-            CCGroupBox { usageRow }
+            usageRow
         } footer: {
             Spacer()
             Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
@@ -86,6 +86,8 @@ struct PreferencesSheet: View {
 
     private func sectionTitle(_ title: String) -> some View {
         Text(title).font(.cc(.body, weight: .semibold))
+            .foregroundStyle(Palette.ink)
+            .padding(.leading, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityAddTraits(.isHeader)
     }
@@ -116,7 +118,7 @@ struct PreferencesSheet: View {
             : "当前版本 \(current) · 手动检查"
     }
 
-    /// 偏好设置 → Claude Code, the line under the title.
+    /// 设置 → Claude Code, the line under the title.
     static func claudeSubtitle(_ state: ClaudeCache.State, installed: String?) -> String {
         switch state {
         case .working(let title, let detail, _): return detail.map { "\(title) · \($0)" } ?? title
@@ -200,30 +202,32 @@ struct PreferencesSheet: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
-            VStack(alignment: .leading, spacing: 6) {
+            CCGroupDivider()
+            CCSettingsRow(title: Self.autoCheckTitle) {
                 Toggle(Self.autoCheckTitle, isOn: autoCheckBinding)
-                    .toggleStyle(.checkbox)
-                    .font(.cc(.footnote))
-                    .foregroundStyle(state.controlsEnabled ? Palette.ink2 : Palette.ink3)
+                    .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                    .accessibilityLabel(Self.autoCheckTitle)
                     .disabled(!state.controlsEnabled)
+            }
+            CCGroupDivider()
+            CCSettingsRow(title: Self.autoDownloadTitle) {
                 Toggle(Self.autoDownloadTitle, isOn: autoDownloadBinding)
-                    .toggleStyle(.checkbox)
-                    .font(.cc(.footnote))
-                    .foregroundStyle(state.autoDownloadEnabled ? Palette.ink2 : Palette.ink3)
+                    .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                    .accessibilityLabel(Self.autoDownloadTitle)
                     .disabled(!state.autoDownloadEnabled)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
         }
     }
 
     private var usageRow: some View {
-        CCSettingsRow(title: "磁盘占用") {
-            Text(Self.diskUsageText(usage))
-                .font(.cc(.footnote))
-                .monospacedDigit()
-                .foregroundStyle(Palette.ink2)
+        HStack {
+            Text("磁盘占用")
+            Spacer()
+            Text(Self.diskUsageText(usage)).monospacedDigit()
         }
+        .font(.cc(.footnote))
+        .foregroundStyle(Palette.ink2)
+        .padding(.horizontal, 2)
     }
 
     @ViewBuilder private var relayPresetsSection: some View {
@@ -384,7 +388,7 @@ struct PreferencesSheet: View {
     static func displayPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
 }
 
-/// 偏好设置「外观」 (#288): the App's light/dark (also pushed to every VM's browser) and the built-in
+/// 设置「外观」 (#288): the App's light/dark (also pushed to every VM's browser) and the built-in
 /// terminal's colors.
 struct AppearancePreferenceRows: View {
     @EnvironmentObject var model: AppModel
@@ -412,7 +416,7 @@ private struct TerminalPreferenceRows: View {
     @ObservedObject private var font = TerminalFontPreference.shared
 
     var body: some View {
-        CCSettingsRow(title: "终端配色") {
+        CCSettingsRow(title: "配色") {
             Picker("终端配色", selection: Binding(get: { model.global.terminalTheme }, set: { model.setTerminalTheme($0) })) {
                 ForEach(TerminalThemeID.allCases, id: \.self) { Text($0.label).tag($0) }
             }

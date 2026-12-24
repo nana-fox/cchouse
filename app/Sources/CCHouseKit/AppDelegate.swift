@@ -508,7 +508,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = "cchouse"
-        w.toolbarStyle = .unified
+        w.toolbarStyle = .unifiedCompact
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
         w.titlebarSeparatorStyle = .none
@@ -603,7 +603,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         app.addItem(withTitle: "关于 cchouse", action: #selector(about), keyEquivalent: "").target = self
         app.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: ",").target = self
+        app.addItem(withTitle: "设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         app.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏 cchouse", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -827,7 +827,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         button.attributedTitle = s
     }
 
-    /// Accounts (select → 浏览器), 打开 cchouse, 偏好设置…, 扩展管理…, 退出. Never offers a direct-network bypass.
+    /// Accounts (select → 浏览器), 打开 cchouse, 设置…, 扩展管理…, 退出. Never offers a direct-network bypass.
     public func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === workspaceMenu { updateWorkspaceMenu(); return }
         menu.removeAllItems()
@@ -850,7 +850,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "打开 cchouse", action: #selector(showMain), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "设置…", action: #selector(preferences), keyEquivalent: "").target = self
         menu.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")

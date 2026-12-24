@@ -99,51 +99,25 @@ struct ExtensionsCard: View {
 
     var body: some View {
         let account = preview == nil && content == .rows ? rt.id : nil
-        Card(label: ExtensionsCardSpec.title) {
-            if let id = serviceID, !model.sidebarVisible(.service(id), in: rt) {
-                Button("在侧栏显示") { model.setSidebarVisibility(true, for: .service(id), in: rt) }
-                    .buttonStyle(.ccLink)
-            }
-            Button { _ = model.presentGlobalSheet(.extensions) } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.cc(.emphasis)).frame(width: 26, height: 26)
-            }
-            .buttonStyle(.ccLinkQuiet)
-            .disabled(!model.canOpenExtensions)
-            .accessibilityLabel(ExtensionsEntrySpec.title)
-            .help(ExtensionsCardSpec.manageTitle)
-        } content: {
-            VStack(spacing: 0) {
-                if let application {
-                    DesktopExtensionRow(rt: rt, name: DesktopAppUX.shortName, spec: application.spec)
-                    if content == .unreadable || (content == .rows && !rows.isEmpty) {
+        Group {
+            if let id = serviceID {
+                VStack(alignment: .leading, spacing: 12) {
+                    entries
+                    if !model.sidebarVisible(.service(id), in: rt) || content == .unreadable {
                         Divider()
+                        HStack {
+                            Spacer()
+                            management
+                        }
                     }
                 }
-                switch content {
-                case .unreadable:
-                    HStack {
-                        Text(ExtensionsCardSpec.libraryUnreadable)
-                            .font(.cc(.footnote)).foregroundStyle(Palette.red)
-                        Spacer()
-                        Button("重试") { _ = try? model.plugins.list() }.buttonStyle(.ccLink)
-                    }
-                case .rows:
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        if index > 0 {
-                            Rectangle().fill(Palette.hairline).frame(height: 0.5)
-                        }
-                        ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec,
-                                     activation: activation ?? .unknown, refresh: reads.refresh,
-                                     specAllowsOpening: serviceID == nil && preview == nil &&
-                                         rt.lifecycleRefusal == nil && rt.plugins.settings != .unreadable &&
-                                         row.entry?.state == .installed)
-                    }
-                case .hidden:
-                    EmptyView()
+            } else {
+                Card(label: ExtensionsCardSpec.title) {
+                    management
+                } content: {
+                    entries
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .task(id: account) {
             guard !Task.isCancelled else { return }
@@ -165,6 +139,56 @@ struct ExtensionsCard: View {
         guard first.ownership == .unknown else { return first }
         try await Task.sleep(for: .milliseconds(200))
         return await read()
+    }
+
+    @ViewBuilder private var management: some View {
+        if let id = serviceID, !model.sidebarVisible(.service(id), in: rt) {
+            Button("在侧栏显示") { model.setSidebarVisibility(true, for: .service(id), in: rt) }
+                .buttonStyle(.ccLink)
+        }
+        Button { _ = model.presentGlobalSheet(.extensions) } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.cc(.emphasis)).frame(width: 26, height: 26)
+        }
+        .buttonStyle(.ccLinkQuiet)
+        .disabled(!model.canOpenExtensions)
+        .accessibilityLabel(ExtensionsEntrySpec.title)
+        .help(ExtensionsCardSpec.manageTitle)
+    }
+
+    private var entries: some View {
+        VStack(spacing: 0) {
+            if let application {
+                DesktopExtensionRow(rt: rt, name: DesktopAppUX.shortName, spec: application.spec)
+                if content == .unreadable || (content == .rows && !rows.isEmpty) {
+                    Divider()
+                }
+            }
+            switch content {
+            case .unreadable:
+                HStack {
+                    Text(ExtensionsCardSpec.libraryUnreadable)
+                        .font(.cc(.footnote)).foregroundStyle(Palette.red)
+                    Spacer()
+                    Button("重试") { _ = try? model.plugins.list() }.buttonStyle(.ccLink)
+                }
+            case .rows:
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    if index > 0 {
+                        Rectangle().fill(Palette.hairline).frame(height: 0.5)
+                    }
+                    ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec,
+                                 activation: activation ?? .unknown, refresh: reads.refresh,
+                                 detail: serviceID != nil,
+                                 specAllowsOpening: serviceID == nil && preview == nil &&
+                                     rt.lifecycleRefusal == nil && rt.plugins.settings != .unreadable &&
+                                     row.entry?.state == .installed)
+                }
+            case .hidden:
+                EmptyView()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var content: ExtensionsCardSpec.Content {
@@ -387,7 +411,9 @@ private struct ExtensionRow: View {
     let spec: PluginRowSpec
     let activation: HostActivationSnapshot
     let refresh: () -> Void
+    let detail: Bool
     let specAllowsOpening: Bool
+    private var iconSize: CGFloat { detail ? 52 : ExtensionRowMetrics.iconSlot }
     @State private var feedback: String?
     @State private var feedbackReset: Task<Void, Never>?
     @State private var manualConfiguration: ExtensionsCard.ManualConfiguration?
@@ -395,18 +421,20 @@ private struct ExtensionRow: View {
 
     var body: some View {
         let statusText = feedback ?? spec.text
+        let status = detail && feedback == nil && !spec.red && !statusText.isEmpty
+            ? statusText + " · " + rt.config.displayName : statusText
         VStack(alignment: .leading, spacing: ExtensionRowMetrics.detailSpacing) {
             HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
-                PluginIconView(name: name, artifact: entry, paths: rt.paths, size: ExtensionRowMetrics.iconSlot,
+                PluginIconView(name: name, artifact: entry, paths: rt.paths, size: iconSize,
                                indexIcon: entry.flatMap { .init(category: .plugin, ref: model.plugins.indexIcon(for: $0.id)) })
                 VStack(alignment: .leading, spacing: ExtensionRowMetrics.titleSpacing) {
                     Text(name)
-                        .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
+                        .font(detail ? .title2.weight(.semibold) : .cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
                     if !statusText.isEmpty {
                         HStack(spacing: 5) {
                             if statusText == "运行中" { StatusDot(color: Palette.green, size: 6) }
-                            Text(statusText)
+                            Text(status)
                                 .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -444,7 +472,7 @@ private struct ExtensionRow: View {
             }
             if let checkbox = spec.hostCheckbox {
                 hostAction(checkbox)
-                    .padding(.leading, ExtensionRowMetrics.textLeading)
+                    .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
             }
         }
         .padding(.vertical, ExtensionRowMetrics.verticalPadding)

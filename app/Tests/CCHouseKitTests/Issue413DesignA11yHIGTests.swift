@@ -251,7 +251,7 @@ final class Issue413DesignA11yHIGTests: XCTestCase {
         XCTAssertTrue(detail.contains(".toolbar"), "WelcomeView and BaseSetupView pages must expose a toolbar menu")
         XCTAssertTrue(root.contains("struct EmptyStateMoreMenu: View"), "Empty-state toolbar must provide a trailing utility menu")
         let menu = try XCTUnwrap(root.components(separatedBy: "struct EmptyStateMoreMenu: View").last)
-        for required in ["偏好设置…", "ExtensionsEntrySpec.title", "使用说明", "导出诊断包…", "model.canPresentGlobalSheet"] {
+        for required in ["设置…", "ExtensionsEntrySpec.title", "使用说明", "导出诊断包…", "model.canPresentGlobalSheet"] {
             XCTAssertTrue(menu.contains(required), "EmptyStateMoreMenu missing \(required)")
         }
     }

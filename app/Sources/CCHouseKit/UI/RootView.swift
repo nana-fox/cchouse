@@ -54,7 +54,7 @@ struct RootView: View {
     @ViewBuilder
     private var detailContent: some View {
         if let rt = model.selected {
-            WorkspaceView(rt: rt).id(rt.id)
+            WorkspaceView(rt: rt, sidebarExpanded: columnVisibility == .all).id(rt.id)
         } else if model.showsSetupPage {
             BaseSetupView(setup: model.baseSetup)
                 .navigationTitle("cchouse")
@@ -89,15 +89,16 @@ struct SidebarView: View {
             Button { model.presentGlobalSheet(.preferences) } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "gearshape").font(.cc(.status)).frame(width: 18)
-                    Text("设置").font(.cc(.emphasis, weight: .medium))
+                    Text("设置").font(.cc(.workspaceName))
                 }
-                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-                    .contentShape(Rectangle())
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(CCLinkButtonStyle(tint: Palette.ink))
+            .buttonStyle(SidebarItemStyle(selected: false))
             .disabled(!model.canPresentGlobalSheet)
             .accessibilityIdentifier("sidebar.settings")
-            .padding(.horizontal, 18).padding(.bottom, 16)
+            .padding(.horizontal, 8).padding(.bottom, 21)
         }
         .padding(.leading, 4)
         .padding(.trailing, 2)
@@ -118,101 +119,167 @@ private struct WorkspaceSidebar: View {
 
     @State private var knownServices: [PluginLibrary.Entry] = []
     private var services: [PluginLibrary.Entry]? { model.sidebarServices(for: rt) }
-    private var desktop: SidebarDestination { .tab(.application) }
+    @FocusState private var focused: SidebarDestination?
 
-    private var selection: Binding<SidebarDestination?> {
-        Binding(get: {
-            if let id = model.serviceID { return .service(id) }
-            return .tab(model.visibleTab)
-        }, set: { target in
-            guard let target, model.selected === rt, model.canPresentGlobalSheet else { return }
-            switch target {
-            case .tab(let tab):
-                guard model.canSelectWorkspaceTab(tab) else { return }
-                model.setTab(tab)
-                if tab == .application, rt.desktopAppProjection.installed?.hasWindow != true,
-                   model.desktopRow(for: rt)?.spec.open == .current {
-                    model.requestDesktopOpen(rt)
-                }
-            case .service(let id): model.showService(id, in: rt)
+    private var current: SidebarDestination {
+        if let id = model.serviceID { return .service(id) }
+        return .tab(model.visibleTab)
+    }
+
+    private func select(_ target: SidebarDestination) {
+        guard model.selected === rt, model.canPresentGlobalSheet else { return }
+        switch target {
+        case .tab(let tab):
+            guard model.canSelectWorkspaceTab(tab) else { return }
+            model.setTab(tab)
+            if tab == .application, rt.desktopAppProjection.installed?.hasWindow != true,
+               model.desktopRow(for: rt)?.spec.open == .current {
+                model.requestDesktopOpen(rt)
             }
-        })
+        case .service(let id): model.showService(id, in: rt)
+        }
     }
 
     var body: some View {
+        let installed = services
+        let extensions = model.sidebarExtensions(for: rt, services: installed, lastKnown: knownServices)
         VStack(spacing: 0) {
             MoreMenu(rt: rt)
-                .padding(.horizontal, 18).padding(.bottom, 8)
-            List(selection: selection) {
+                .padding(.leading, 18).padding(.trailing, 14).padding(.vertical, 10)
+            List {
                 destination(.overview, "square.grid.2x2")
                 destination(.browser, "safari")
                 destination(.terminal, "terminal")
-                Section {
-                    if model.visibleTabs.contains(.application), model.sidebarVisible(desktop, in: rt) {
-                        extensionRow(DesktopAppUX.shortName, item: desktop, entry: nil)
-                            .disabled(!model.canSelectWorkspaceTab(.application))
-                    }
-                    ForEach(services ?? knownServices, id: \.id) { entry in
-                        let item = SidebarDestination.service(entry.id)
-                        if model.sidebarVisible(item, in: rt) {
-                            extensionRow(entry.name, item: item, entry: entry)
-                                .disabled(services == nil || rt.lifecycleRefusal != nil)
+                if extensions.hasRows {
+                    Section {
+                        if extensions.desktop {
+                            extensionRow(DesktopAppUX.shortName, item: .tab(.application), entry: nil)
+                                .disabled(!model.canSelectWorkspaceTab(.application))
                         }
-                    }
-                    if services == nil || model.desktopPresentation(for: rt).recordUnreadable {
-                        Button("检查扩展") { model.presentGlobalSheet(.extensions) }
-                            .buttonStyle(.ccLinkQuiet).disabled(!model.canOpenExtensions)
-                    }
-                } header: {
-                    VStack(spacing: 9) {
-                        Divider().padding(.top, 5)
-                        HStack {
-                            Text("扩展").font(.cc(.footnote, weight: .semibold))
-                            Spacer()
-                            Button { model.presentGlobalSheet(.extensions) } label: {
-                                Image(systemName: "slider.horizontal.3").frame(width: 22, height: 22)
+                        ForEach(extensions.services, id: \.id) { entry in
+                            extensionRow(entry.name, item: .service(entry.id), entry: entry)
+                                .disabled(installed == nil || rt.lifecycleRefusal != nil)
+                        }
+                        if extensions.needsCheck {
+                            Button("检查扩展") { model.presentGlobalSheet(.extensions) }
+                                .buttonStyle(.ccLinkQuiet).disabled(!model.canOpenExtensions)
+                        }
+                    } header: {
+                        VStack(spacing: 9) {
+                            Divider()
+                            HStack {
+                                Text("扩展").font(.cc(.footnote, weight: .semibold))
+                                    .foregroundStyle(Palette.ink2)
+                                Spacer()
+                                Button { model.presentGlobalSheet(.extensions) } label: {
+                                    Image(systemName: "slider.horizontal.3")
+                                        .font(.cc(.status)).frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("管理扩展")
+                                .help("管理扩展")
+                                .disabled(!model.canOpenExtensions)
                             }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("管理扩展")
-                            .help("管理扩展")
-                            .disabled(!model.canOpenExtensions)
                         }
+                        .padding(.leading, 4).padding(.trailing, 10).padding(.bottom, 4)
                     }
                 }
             }
             .listStyle(.sidebar)
+            .contentMargins(.horizontal, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
-            .environment(\.defaultMinListRowHeight, 32)
-            .font(.cc(.emphasis, weight: .medium))
+            .environment(\.defaultMinListRowHeight, 34)
         }
-        .onChange(of: services, initial: true) { _, current in
+        .onChange(of: installed, initial: true) { _, current in
             guard let current else { return }
             knownServices = current
         }
     }
 
+    private func move(from item: SidebarDestination, forward: Bool) {
+        let installed = services
+        let extensions = model.sidebarExtensions(for: rt, services: installed, lastKnown: knownServices)
+        var items = AppModel.Tab.standard.filter { model.canSelectWorkspaceTab($0) }.map(SidebarDestination.tab)
+        if extensions.desktop && model.canSelectWorkspaceTab(.application) { items.append(.tab(.application)) }
+        if installed != nil && rt.lifecycleRefusal == nil {
+            items += extensions.services.map { .service($0.id) }
+        }
+        guard let next = SidebarDestination.adjacent(to: item, in: items,
+                                                   forward: forward) else { return }
+        focused = next
+        select(next)
+    }
+
+    private func row<Icon: View>(_ item: SidebarDestination, _ title: String, @ViewBuilder icon: () -> Icon) -> some View {
+        let selected = current == item
+        return Button {
+            focused = item
+            select(item)
+        } label: {
+            HStack(spacing: 10) {
+                icon().frame(width: 18).accessibilityHidden(true)
+                Text(title).font(.cc(.workspaceName, weight: selected ? .medium : .regular))
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SidebarItemStyle(selected: selected))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        // Arrow navigation must work even when macOS skips buttons in the Tab order.
+        .focusable(interactions: .edit)
+        .focused($focused, equals: item)
+        .onKeyPress(keys: [.upArrow, .downArrow]) { key in
+            guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
+            move(from: item, forward: key.key == .downArrow)
+            return .handled
+        }
+        .listRowInsets(EdgeInsets(top: 1, leading: -8, bottom: 1, trailing: -8))
+    }
+
     private func extensionRow(_ name: String, item: SidebarDestination, entry: PluginLibrary.Entry?) -> some View {
         let icon = entry.flatMap { model.plugins.indexIcon(for: $0.id) }
         let desktopIcon = model.store.desktopCatalog.index?.apps.first { $0.id == DesktopAppRules.appID }?.icon
-        return Label {
-            Text(name).lineLimit(1).truncationMode(.tail)
-        } icon: {
+        return row(item, name) {
             PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20,
                            fallback: entry == nil ? .desktopApp : nil,
                            indexIcon: .init(category: entry == nil ? .app : .plugin,
                                             ref: entry == nil ? desktopIcon : icon))
         }
-        .tag(item).help(name)
+        .help(name)
         .contextMenu {
             Button("从侧栏隐藏") { model.setSidebarVisibility(false, for: item, in: rt) }
             Button("管理扩展") { model.presentGlobalSheet(.extensions) }.disabled(!model.canOpenExtensions)
         }
     }
     private func destination(_ tab: AppModel.Tab, _ icon: String) -> some View {
-        Label(tab.title, systemImage: icon)
-            .tag(SidebarDestination.tab(tab))
-            .disabled(!model.canSelectWorkspaceTab(tab))
-            .accessibilityIdentifier("sidebar." + tab.rawValue)
+        row(.tab(tab), tab.title) {
+            Image(systemName: icon).font(.cc(.status, weight: current == .tab(tab) ? .medium : .regular))
+        }
+        .disabled(!model.canSelectWorkspaceTab(tab))
+        .accessibilityIdentifier("sidebar." + tab.rawValue)
+    }
+}
+
+private struct SidebarItemStyle: ButtonStyle {
+    let selected: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let active = contrast == .increased ? 0.22 : (scheme == .dark ? 0.135 : 0.085)
+        let highlight = selected ? active : (hovered && enabled ? 0.055 : 0)
+        configuration.label
+            .foregroundStyle(enabled ? Palette.ink : Palette.controlDisabledInk)
+            .background(Palette.ink.opacity(configuration.isPressed ? active : highlight),
+                        in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            .onHover { hovered = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
     }
 }
 
@@ -227,11 +294,14 @@ struct SidebarRow: View {
                 .font(.cc(.workspaceName, weight: .semibold)).lineLimit(1)
             Image(systemName: "chevron.down").font(.cc(.inline, weight: .medium)).foregroundStyle(.secondary)
             Spacer(minLength: 0)
-            if let flag = rt.workspaceExitFlag {
-                Text(flag)
-            } else {
-                StatusDot(color: rt.workspaceStatusDot, size: 7, halo: false)
+            Group {
+                if let flag = rt.workspaceExitFlag {
+                    Text(flag)
+                } else {
+                    StatusDot(color: rt.workspaceStatusDot, size: 7, halo: false)
+                }
             }
+            .frame(width: 18)
         }
         .frame(height: 30)
         .accessibilityElement(children: .ignore)
@@ -368,8 +438,16 @@ enum WorkspaceBanner: Equatable {
 
 /// One banner and one workspace for the selected environment.
 struct WorkspaceView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+
+    var sidebarExpanded = true
+
+    // Keep the traffic lights clear when collapsed. Banners above the guest retain their own space.
+    private var fullHeightGuest: Bool {
+        sidebarExpanded && GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: model.visibleTab)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -426,7 +504,7 @@ struct WorkspaceView: View {
                     if let id = model.serviceID {
                         ScrollView {
                             ExtensionsCard(rt: rt, serviceID: id)
-                                .frame(maxWidth: 700).padding(32).frame(maxWidth: .infinity)
+                                .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
                         }.id(id)
                     } else {
                         OverviewView(rt: rt)
@@ -440,6 +518,14 @@ struct WorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(.container, edges: fullHeightGuest ? .top : [])
+        }
+        .background {
+            // Keep the transparent title bar on the terminal palette even when a banner pushes the surface down.
+            if model.visibleTab == .terminal, rt.vmState != .stopped {
+                model.terminalPalette(appearanceIsDark: colorScheme == .dark).background.color
+                    .ignoresSafeArea(.container, edges: .top)
+            }
         }
         .navigationTitle(rt.config.displayName)
         .toolbarBackground(.hidden, for: .windowToolbar)
@@ -936,7 +1022,7 @@ struct EmptyStateMoreMenu: View {
 
     var body: some View {
         Menu {
-            Button("偏好设置…") { model.presentGlobalSheet(.preferences) }
+            Button("设置…") { model.presentGlobalSheet(.preferences) }
                 .disabled(!model.canPresentGlobalSheet)
             Button(ExtensionsEntrySpec.title) { model.presentGlobalSheet(.extensions) }
                 .disabled(!model.canPresentGlobalSheet)

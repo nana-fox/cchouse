@@ -40,9 +40,20 @@ struct OverviewView: View {
                 let application = model.desktopRowVisible(for: rt) ? model.desktopRow(for: rt) : nil
                 if application != nil || ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt.plugins.settings, preview: extensionsPreview) {
                     ExtensionsCard(rt: rt, preview: extensionsPreview, application: application)
+                } else {
+                    Button {
+                        model.presentGlobalSheet(.extensions)
+                    } label: {
+                        Label("浏览扩展", systemImage: "puzzlepiece.extension")
+                    }
+                    .buttonStyle(.ccLink)
+                    .disabled(!model.canOpenExtensions)
+                    .accessibilityIdentifier("overview.browseExtensions")
+                    .padding(.horizontal, 17)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .frame(maxWidth: twoColumn ? 868 : 700)
+            .frame(maxWidth: twoColumn ? 1036 : 700)
             .padding(.horizontal, twoColumn ? 30 : 20).padding(.vertical, 31)
             .frame(maxWidth: .infinity)
         }
@@ -114,6 +125,7 @@ struct ClaudeCodeBanner: View {
 struct Card<Content: View, Actions: View>: View {
     var label: String
     var fillHeight: Bool = false
+    var shortSummary: Bool = false
     @ViewBuilder var actions: Actions
     @ViewBuilder var content: Content
 
@@ -133,7 +145,7 @@ struct Card<Content: View, Actions: View>: View {
                 Spacer(minLength: 0).layoutPriority(-1)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: fillHeight ? 153 : nil, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: fillHeight ? (shortSummary ? 96 : 153) : nil, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
         .padding(.horizontal, 22).padding(.vertical, fillHeight ? 20 : 14)
         .background(
             RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
@@ -160,7 +172,7 @@ struct ClaudeCard: View {
         let s = preview?.status ?? rt.claude
         let spec = ClaudeCardSpec.derive(status: s, vmState: preview?.vmState ?? rt.vmState, mode: rt.mode,
                                          needsBinding: NodeWizard.needsBinding(rt), loadError: rt.claudeStatusError)
-        Card(label: spec.label, fillHeight: compact) {
+        Card(label: spec.label, fillHeight: compact, shortSummary: rt.mode != .fixedNode) {
             if let header = spec.header {
                 Text(header).font(.cc(.caption)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
@@ -405,7 +417,7 @@ struct NodeCard: View {
         let state = Text(title)
             .font(.cc(.display, weight: .semibold)).tracking(-0.27)
             .foregroundStyle(color)
-        return Card(label: "网络", fillHeight: compact) {
+        return Card(label: "网络", fillHeight: compact, shortSummary: true) {
             if !compact { networkButton }
         } content: {
             if compact {
@@ -536,7 +548,7 @@ struct NodeCard: View {
                             .font(.cc(display.usesStatusStyle ? .display : .numeral(.l),
                                       weight: .semibold))
                             .monospacedDigit()
-                            .tracking(display.usesStatusStyle ? -0.27 : -0.7)
+                            .tracking(display.usesStatusStyle ? -0.27 : 0)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                             .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
@@ -556,12 +568,12 @@ struct NodeCard: View {
                         Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.bottom, 12)
                         HStack(alignment: .center) {
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                Text("延迟").font(.cc(.caption)).foregroundStyle(Palette.ink3)
+                                Text("延迟").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                                 Text("\(probe.latencyMs)")
-                                    .font(.cc(.numeral(.s), weight: .medium, design: .monospaced))
+                                    .font(.cc(.numeral(.s), weight: .medium))
                                     .monospacedDigit()
                                     .foregroundStyle(latencyColor)
-                                Text("ms").font(.cc(.caption)).foregroundStyle(Palette.ink2)
+                                Text("ms").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                             }
                             Spacer(minLength: 8)
                             if rt.isTwoHop {
@@ -584,7 +596,7 @@ struct NodeCard: View {
                                           weight: display.usesStatusStyle ? .semibold : .medium,
                                           design: display.usesStatusStyle ? .default : .monospaced))
                                 .monospacedDigit()
-                                .tracking(display.usesStatusStyle ? -0.27 : -0.8)
+                                .tracking(display.usesStatusStyle ? -0.27 : 0)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
                                 .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
@@ -600,7 +612,7 @@ struct NodeCard: View {
                             VStack(alignment: .trailing, spacing: 8) {
                                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                                     Text("\(probe.latencyMs)")
-                                        .font(.cc(.numeral(.m), weight: .medium, design: .monospaced))
+                                        .font(.cc(.numeral(.m), weight: .medium))
                                         .monospacedDigit()
                                         .foregroundStyle(latencyColor)
                                     Text("ms")
@@ -631,26 +643,21 @@ private struct RouteHopsIndicator: View {
     private var stops: [String] { twoHop ? ["本机", "中转", "出口"] : ["本机", "出口"] }
 
     var body: some View {
-        VStack(alignment: .center, spacing: 4) {
-            HStack(spacing: 0) {
-                ForEach(Array(stops.enumerated()), id: \.offset) { idx, _ in
+        HStack(spacing: 10) {
+            ForEach(Array(stops.enumerated()), id: \.offset) { idx, label in
+                VStack(spacing: 3) {
                     Circle()
                         .fill(active ? (idx == stops.count - 1 ? Palette.green : Palette.ink2) : Palette.grayDot)
-                        .frame(width: 5, height: 5)
-                    if idx < stops.count - 1 {
-                        Rectangle()
-                            .fill(Palette.hairline2)
-                            .frame(width: 22, height: 1)
-                    }
+                        .frame(width: 6, height: 6)
+                    Text(label).font(.cc(.caption)).foregroundStyle(Palette.ink2)
                 }
             }
-            HStack(spacing: twoHop ? 9 : 14) {
-                ForEach(stops, id: \.self) { label in
-                    Text(label)
-                        .font(.cc(.micro))
-                        .foregroundStyle(Palette.ink3)
-                }
-            }
+        }
+        .fixedSize()
+        .background(alignment: .top) {
+            Rectangle().fill(Palette.hairline2)
+                .frame(height: 1).padding(.top, 2.5)
+                .padding(.horizontal, CCType.caption.size)
         }
     }
 }
@@ -763,8 +770,8 @@ struct FoldersCard: View {
                     ? "暂无文件夹"
                     : "暂无文件夹（原备份含：\(rt.restoredFolderNames.joined(separator: "、"))）"
                 Text(text)
-                    .font(.cc(.footnote))
-                    .foregroundStyle(Palette.ink3)
+                    .font(.cc(.body))
+                    .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 2)
             } else {
@@ -1485,6 +1492,13 @@ struct TerminalTabView: View {
     @ObservedObject private var fontPref = TerminalFontPreference.shared
     @Environment(\.colorScheme) private var colorScheme
 
+    @ObservedObject private var session: TerminalSession
+
+    init(rt: AccountRuntime) {
+        self.rt = rt
+        self.session = rt.terminal
+    }
+
     /// 偏好设置「终端配色」 resolved against the window's appearance; recomputed when either changes.
     private var chrome: TerminalChrome {
         TerminalChrome(palette: model.terminalPalette(appearanceIsDark: colorScheme == .dark))
@@ -1511,43 +1525,88 @@ struct TerminalTabView: View {
         .background(chrome.canvas)
     }
 
+    private var options: some View {
+        Menu {
+            Button("终端设置") { model.presentGlobalSheet(.preferences) }
+            if model.cliInstalled {
+                Button("复制终端命令") { model.performMoreMenuAction(.copyCommand, for: rt) }
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+        }
+        .menuIndicator(.hidden)
+        .accessibilityIdentifier("terminal.options")
+        .accessibilityLabel("终端选项").help("终端选项")
+        .disabled(!model.canPresentGlobalSheet)
+    }
+
+    private var status: some View {
+        TerminalToolbarStatus(terminal: session, externalSessions: rt.externalSessions, chrome: chrome)
+            .fixedSize()
+    }
+
     private var terminal: some View {
         let chrome = chrome
-        return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                TerminalDirectoryMenu(rt: rt, terminal: rt.terminal, chrome: chrome)
-                Spacer()
-                TerminalToolbarStatus(terminal: rt.terminal, externalSessions: rt.externalSessions, chrome: chrome)
-                Menu {
-                    Button("终端设置") { model.presentGlobalSheet(.preferences) }
-                    if model.cliInstalled {
-                        Button("复制终端命令") { model.performMoreMenuAction(.copyCommand, for: rt) }
+        let surface = TerminalRepresentable(session: rt.terminal, palette: chrome.palette, fontSize: fontPref.size)
+            .padding(.horizontal, 18).padding(.vertical, 17)
+            .background(chrome.canvas)
+            .background(TerminalZoomKeyMonitor(
+                enabled: { [weak model] in model?.sheet == nil && model?.dialog == nil },
+                onZoomIn: { fontPref.zoomIn() },
+                onZoomOut: { fontPref.zoomOut() },
+                onReset: { fontPref.reset() }
+            ))
+        return Group {
+            if #available(macOS 15, *) {
+                surface.toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        TerminalDirectoryMenu(rt: rt, terminal: session, chrome: chrome)
+                            .terminalToolbarControl(chrome)
                     }
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
+                    // Keep the center slot stable while the shell connects or changes directory.
+                    // Removing it would reflow the navigation item and shift the folder icon.
+                    if #available(macOS 26, *) {
+                        ToolbarItem(placement: .status) {
+                            status.frame(minWidth: 1, minHeight: 1)
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    } else if session.connecting || session.ended != nil || rt.externalSessions > 0 {
+                        ToolbarItem(placement: .status) { status }
+                    }
+                    ToolbarItem(placement: .primaryAction) { options.terminalToolbarControl(chrome) }
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel("终端选项").help("终端选项")
-                .disabled(!model.canPresentGlobalSheet)
+            } else {
+                // macOS 14 has no NSHostingController scene toolbar bridge.
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        TerminalDirectoryMenu(rt: rt, terminal: rt.terminal, chrome: chrome)
+                        Spacer()
+                        TerminalToolbarStatus(terminal: rt.terminal, externalSessions: rt.externalSessions, chrome: chrome)
+                        options.menuStyle(.borderlessButton).fixedSize()
+                    }
+                    .padding(.horizontal, 18)
+                    .frame(height: 38)
+                    .background(chrome.toolbar)
+                    .overlay(alignment: .bottom) { Rectangle().fill(chrome.overlay.opacity(0.07)).frame(height: 0.5) }
+                    .environment(\.colorScheme, chrome.colorScheme)
+                    surface
+                }
             }
-            .padding(.horizontal, 18)
-            .frame(height: 38)
-            .background(chrome.toolbar)
-            .overlay(alignment: .bottom) { Rectangle().fill(chrome.overlay.opacity(0.07)).frame(height: 0.5) }
-            .environment(\.colorScheme, chrome.colorScheme)
-            TerminalRepresentable(session: rt.terminal, palette: chrome.palette, fontSize: fontPref.size)
-                .padding(.horizontal, 18).padding(.vertical, 14)
-                .background(chrome.canvas)
-                .background(TerminalZoomKeyMonitor(
-                    enabled: { [weak model] in model?.sheet == nil && model?.dialog == nil },
-                    onZoomIn: { fontPref.zoomIn() },
-                    onZoomOut: { fontPref.zoomOut() },
-                    onReset: { fontPref.reset() }
-                ))
         }
         .onAppear { rt.terminal.openIfNeeded() }
         .onChange(of: rt.vmState) { _, s in
             if s == .running { rt.terminal.openIfNeeded() }
+        }
+    }
+}
+
+private extension View {
+    // Glass provides its own contrast. Earlier toolbars sit directly on the terminal canvas.
+    @ViewBuilder func terminalToolbarControl(_ chrome: TerminalChrome) -> some View {
+        if #available(macOS 26, *) {
+            self
+        } else {
+            self.foregroundStyle(chrome.ink).environment(\.colorScheme, chrome.colorScheme)
         }
     }
 }
@@ -1557,6 +1616,7 @@ struct TerminalToolbarStatus: View {
     let externalSessions: Int
     let chrome: TerminalChrome
 
+    // The status is drawn directly over the terminal, which can use the opposite App appearance.
     var body: some View {
         HStack(spacing: 10) {
             if !terminal.isLive, !terminal.connecting,
@@ -1566,6 +1626,7 @@ struct TerminalToolbarStatus: View {
                     .foregroundStyle(chrome.ink2)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .frame(maxWidth: 150)
                     .help(status)
                 Button("新开终端") { terminal.openNewShell() }
                     .buttonStyle(.cc)
@@ -1586,6 +1647,7 @@ struct TerminalToolbarStatus: View {
                     .foregroundStyle(chrome.ink2)
             }
         }
+        .environment(\.colorScheme, chrome.colorScheme)
     }
 }
 
@@ -1658,15 +1720,14 @@ private struct TerminalZoomKeyMonitor: NSViewRepresentable {
     }
 }
 
-/// Ghost capsule dropdown replacing the stock blue macOS NSPopUpButton.
-/// Uses a plain Button + Popover so SwiftUI never flattens the capsule fill, stroke, or chevron.
-private struct TerminalDirectoryMenu: View {
+/// Let the window toolbar draw the button exactly once. Bound only the text so
+/// the folder and disclosure symbols stay visible for long guest paths.
+struct TerminalDirectoryMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
     @ObservedObject var terminal: TerminalSession
     let chrome: TerminalChrome
     @State private var open = false
-    @State private var hovered = false
     @State private var copyCommand: String?
 
     private var currentPath: String { terminal.cwd ?? "~" }
@@ -1679,30 +1740,22 @@ private struct TerminalDirectoryMenu: View {
         Button { open.toggle() } label: {
             HStack(spacing: 6) {
                 Image(systemName: "folder")
-                    .font(.cc(.control, weight: .medium))
-                    .foregroundStyle(chrome.overlay.opacity(0.60))
                 Text(displayLabel)
                     .font(.cc(.footnote, design: .monospaced))
-                    .foregroundStyle(chrome.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .help(displayLabel)
+                    .frame(maxWidth: 196)
                 Image(systemName: "chevron.down")
-                    .font(.cc(.inline, weight: .semibold))
-                    .foregroundStyle(chrome.overlay.opacity(0.55))
+                    .font(.cc(.inline, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(chrome.overlay.opacity(hovered || open ? 0.12 : 0.07))
-            )
-            .hairlineBorder(Capsule(), chrome.overlay.opacity(hovered || open ? 0.22 : 0.12), width: 0.75)
-            .contentShape(Capsule())
+            .padding(.horizontal, 5)
+            .fixedSize()
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovered)
+        .help(displayLabel)
+        .accessibilityLabel("终端目录")
+        .accessibilityValue(displayLabel)
+        .accessibilityIdentifier("terminal.directory")
         .popover(isPresented: $open, arrowEdge: .bottom) {
             Group {
                 if let command = copyCommand {
