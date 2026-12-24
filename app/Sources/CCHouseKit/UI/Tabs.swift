@@ -1604,18 +1604,14 @@ struct TerminalToolbarStatus: View {
     let externalSessions: Int
     let chrome: TerminalChrome
 
-    private var ink: SwiftUI.Color {
-        if #available(macOS 15, *) { return .secondary }
-        return chrome.ink2
-    }
-
+    // The status is drawn directly over the terminal, which can use the opposite App appearance.
     var body: some View {
         HStack(spacing: 10) {
             if !terminal.isLive, !terminal.connecting,
                let status = TerminalSession.endedStatus(terminal.ended, launch: terminal.launch) {
                 Text(status)
                     .font(.cc(.caption))
-                    .foregroundStyle(ink)
+                    .foregroundStyle(chrome.ink2)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: 150)
@@ -1630,15 +1626,16 @@ struct TerminalToolbarStatus: View {
                     ProgressView().controlSize(.mini)
                     Text("正在连接终端…")
                         .font(.cc(.caption))
-                        .foregroundStyle(ink)
+                        .foregroundStyle(chrome.ink2)
                 }
             }
             if externalSessions > 0 {
                 Text("+\(externalSessions) 外部会话")
                     .font(.cc(.caption))
-                    .foregroundStyle(ink)
+                    .foregroundStyle(chrome.ink2)
             }
         }
+        .environment(\.colorScheme, chrome.colorScheme)
     }
 }
 

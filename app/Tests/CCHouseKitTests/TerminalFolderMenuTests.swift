@@ -38,6 +38,33 @@ final class TerminalFolderMenuTests: XCTestCase {
         return try XCTUnwrap(model.selected)
     }
 
+    func testStatusTextStaysVisibleWhenTerminalAndAppUseOppositeThemes() throws {
+        let rt = try prepare([])
+        for palette in [TerminalPalette.dark, .light] {
+            let chrome = TerminalChrome(palette: palette)
+            let status = TerminalToolbarStatus(terminal: rt.terminal, externalSessions: 1, chrome: chrome)
+                .padding(4)
+                .background(chrome.canvas)
+                .environment(\.colorScheme, palette.isDark ? .light : .dark)
+            let renderer = ImageRenderer(content: status)
+            renderer.scale = 2
+            let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            func brightness(_ x: Int, _ y: Int) throws -> CGFloat {
+                let color = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                return color.greenComponent
+            }
+            let background = try brightness(0, 0)
+            var inkPixels = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    let delta = try brightness(x, y) - background
+                    if (palette.isDark ? delta : -delta) > 0.30 { inkPixels += 1 }
+                }
+            }
+            XCTAssertGreaterThan(inkPixels, 40, "External session label should contrast with the terminal canvas")
+        }
+    }
+
     func testToolbarKeepsLongDirectoryBoundedAndOptionsReachable() throws {
         let rt = try prepare([])
         let chrome = TerminalChrome(palette: .light)
