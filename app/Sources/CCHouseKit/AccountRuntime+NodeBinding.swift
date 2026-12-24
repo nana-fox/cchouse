@@ -125,6 +125,7 @@ extension AccountRuntime {
         do {
             try requireStopped(permit)
             try persistNodeBinding(secret: secret, node: node, probe: probe, owner: permit)
+            applyDeferredDesktopGrant(afterBinding: permit)
             startBoundVM { [weak self] result in
                 guard let self, self.operation == permit else { return }
                 self.finishOperation(permit)

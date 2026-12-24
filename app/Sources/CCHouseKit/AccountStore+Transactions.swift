@@ -703,12 +703,56 @@ extension AccountConfig {
 }
 
 extension AccountStore {
+    /// Called with no live account VM, after recovery and again before ordinary boot.
+    func prepareDesktopRegistration(_ id: AccountID) -> DesktopAppRegistration.Inspection {
+        withAccountLock {
+            do {
+                try requireOwner(id, nil)
+                try requireMediaAvailable(id)
+                guard !transactionPending(id), !legacyPending(id) else { return .unreadable }
+                try ensureLayout()
+                return try DesktopAppRegistration.recordVolume(in: paths.accountDir(id), root: paths.root)
+            } catch {
+                NSLog("cchouse: desktop registration check failed")
+                return .unreadable
+            }
+        }
+    }
+
+    func authorizeDesktop(_ grant: DesktopAppRegistration.Grant, owner: AccountTxn.Permit) throws {
+        try withAccountLock {
+            let id = owner.account, directory = paths.accountDir(id)
+            func validate() throws {
+                try requireOwner(id, owner, kind: .desktopApps)
+                try requireMediaAvailable(id)
+                try ensureLayout()
+                guard !transactionPending(id), !legacyPending(id), !isRestorePending(id),
+                      try DesktopAppRegistration.read(in: directory, root: paths.root) == grant.previous,
+                      try DesktopDiskIdentity(disk: paths.disk(id)) == grant.current
+                else { throw DesktopAppError.corruptState }
+            }
+            try validate()
+            var fresh = DesktopAppRegistration(disk: grant.current, neverAdmitted: false,
+                                               accountInstance: grant.previous.accountInstance)
+            // Size the next boot and protect cached artifacts. Launch still requires guest agreement.
+            fresh.apps = grant.previous.apps
+            try fresh.write(in: directory, root: paths.root) {
+                self.diskCheckpoint("desktop.beforeRename")
+                try validate()
+            }
+            diskCheckpoint("desktop.committed")
+            guard DesktopAppRegistration.inspect(in: directory, disk: paths.disk(id), root: paths.root) == .matched(fresh)
+            else { throw DesktopAppError.corruptState }
+        }
+    }
+
     /// The same exclusive permit covers the backup, maintenance boot and settlement.
     /// Nothing may boot the writable disk until the prepared journal is durable.
     @discardableResult
     func beginUpgrade(_ permit: AccountTxn.Permit, target: String) throws -> URL {
         try withAccountLock {
             let id = permit.account
+            try requireOwner(id, permit, kind: .desktopApps)
             let before = try load(id)
             guard before.needsSystemUpgrade(to: target), !isRestorePending(id),
                   !before.machineIdB64.isEmpty else { throw StoreError.staleConfig(id) }

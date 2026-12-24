@@ -153,13 +153,56 @@ final class AccountCrashTests: XCTestCase {
         return try body(copy)
     }
 
+    func testDesktopGrantSurvivesProcessDeathAtAtomicReplace() throws {
+        for point in ["desktop.beforeRename", "desktop.committed"] {
+            try withRoot { root in
+                let store = makeStore(root)
+                try store.prepareDirectories()
+                try installMedia(store, version: "13.20261001.1200")
+                try create(store, mode: .offline)
+                let file = store.paths.accountDesktopAppsFile(id)
+                var old = try XCTUnwrap(DesktopAppRegistration.read(in: store.paths.accountDir(id)))
+                old.neverAdmitted = false
+                old.apps = [.init(version: "1.0", digest: String(repeating: "a", count: 64))]
+                try old.writeRenumberedLegacy(to: file)
+                let bytes = try Data(contentsOf: file)
+                try assertKill(child(root, mode: "grant", point: point), point)
+                let fresh = makeStore(root)
+                _ = fresh.recoverInterruptedTransactions()
+                let inspection = fresh.prepareDesktopRegistration(id)
+                if point == "desktop.beforeRename" {
+                    guard case .diskMismatch = inspection else { return XCTFail("unexpected grant") }
+                    XCTAssertEqual(try Data(contentsOf: file), bytes)
+                } else {
+                    guard case .matched(let record) = inspection else { return XCTFail("lost committed grant") }
+                    XCTAssertNotEqual(record.diskGeneration, old.diskGeneration)
+                    XCTAssertEqual(record.accountInstance, old.accountInstance)
+                    XCTAssertEqual(record.apps, old.apps)
+                    XCTAssertEqual(record.disk, old.disk)
+                    XCTAssertFalse(record.neverAdmitted)
+                    XCTAssertEqual(getxattr(file.path, "com.cchouse.disk-volume-uuid", nil, 0, 0, 0), 36)
+                    XCTAssertEqual(fresh.prepareDesktopRegistration(id), inspection)
+                }
+            }
+        }
+    }
+
     /// The normal test runner calls this without worker arguments.
     func testCrashWorker() throws {
         let env = ProcessInfo.processInfo.environment
         guard let mode = env["CCH_CRASH_WORKER"] else { return }
         let root = URL(fileURLWithPath: try XCTUnwrap(env["CCHOUSE_HOME"]), isDirectory: true)
-        let operation = try XCTUnwrap(env["CCH_CRASH_OPERATION"].flatMap(Operation.init(rawValue:)))
         let store = makeStore(root)
+        if mode == "grant" {
+            let point = try XCTUnwrap(env["CCH_CRASH_POINT"])
+            let live = try DesktopDiskIdentity(disk: store.paths.disk(id))
+            let grant = try XCTUnwrap(DesktopAppRegistration.Grant(store.prepareDesktopRegistration(id), current: live))
+            let owner = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+            store.diskCheckpoint = { if $0 == point { kill(getpid(), SIGKILL) } }
+            try store.authorizeDesktop(grant, owner: owner)
+            return XCTFail("checkpoint was not reached")
+        }
+        let operation = try XCTUnwrap(env["CCH_CRASH_OPERATION"].flatMap(Operation.init(rawValue:)))
         let killAt = env["CCH_CRASH_STEP"].flatMap(Int.init)
         var steps: [String] = []
         store.diskCheckpoint = { point in
@@ -205,14 +248,14 @@ final class AccountCrashTests: XCTestCase {
         try steps.joined(separator: "\n").write(to: root.appendingPathComponent("checkpoints"), atomically: true, encoding: .utf8)
     }
 
-    private func child(_ root: URL, _ operation: Operation, mode: String, step: Int? = nil, point: String? = nil) throws -> Process {
+    private func child(_ root: URL, _ operation: Operation? = nil, mode: String, step: Int? = nil, point: String? = nil) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         process.arguments = ["xctest", "-XCTest", "CCHouseKitTests.AccountCrashTests/testCrashWorker", Bundle(for: Self.self).bundleURL.path]
         var env = ProcessInfo.processInfo.environment
         env["CCHOUSE_HOME"] = root.path
         env["CCH_CRASH_WORKER"] = mode
-        env["CCH_CRASH_OPERATION"] = operation.rawValue
+        env["CCH_CRASH_OPERATION"] = operation?.rawValue
         env["CCH_CRASH_STEP"] = step.map(String.init)
         env["CCH_CRASH_POINT"] = point
         process.environment = env

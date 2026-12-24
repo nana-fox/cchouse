@@ -350,34 +350,11 @@ private struct DesktopExtensionRow: View {
         if remedy == .bind {
             BindNetworkButton(rt: rt)
         } else {
-            let button = Button(remedy.title) { performRemedy(remedy) }
+            let button = Button(remedy.title) { model.performDesktopRemedy(remedy, for: rt) }
             if quiet {
                 button.buttonStyle(.ccLinkQuiet)
             } else {
                 button.buttonStyle(.cc)
-            }
-        }
-    }
-
-    private func performRemedy(_ remedy: DesktopAppRowSpec.Remedy) {
-        switch remedy {
-        case .bind: model.presentGlobalSheet(.replaceNode(rt))
-        case .start: model.powerToggle(rt)
-        case .restart: model.restart(rt)
-        case .shutdown: model.shutdown(rt)
-        case .exportBackup: model.presentGlobalSheet(.exportBackup(rt))
-        case .reload: model.store.desktopCatalog.reload()
-        case .retryBase: model.retryBackgroundBaseUpdate()
-        case .recheckCatalog: model.recheckDesktopCatalog(for: rt)
-        case .retryUpgrade: model.retryAccountUpgrade(for: rt)
-        case .openBrowser: model.setTab(.browser)
-        case .revealUpgradeLog: model.revealUpgradeLog(for: rt)
-        case .catalog: model.presentGlobalSheet(.extensions)
-        case .checkUpdate:
-            if model.updater.availability.isAvailable {
-                model.checkForAppUpdates()
-            } else if model.presentGlobalSheet(.preferences) {
-                model.checkForAppUpdates()
             }
         }
     }

@@ -90,6 +90,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     lazy var terminal = TerminalSession(runtime: self)
     lazy var plugins = AccountPlugins(runtime: self, gate: netGate)
     lazy var desktopApps = AccountDesktopApps(runtime: self)
+    @Published var deferredDesktopGrant: DesktopAppRegistration.Grant?
+    @Published var desktopGrantFailed = false
 
     // MARK: published state
 
@@ -544,7 +546,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             || (showsConnecting && bootText != nil)
     }
     /// General (non-network) error eligible for the workspace banner.
-    var workspaceBannerError: String? { defersGeneralErrorBanner ? nil : lastError }
+    var workspaceBannerError: String? {
+        if defersGeneralErrorBanner { return nil }
+        return lastError ?? (desktopGrantFailed ? DesktopAppUX.grantFailure : nil)
+    }
     var awaitingGuestStartup: Bool { vmState == .starting || (vmState == .running && guestStartup == .waiting) }
     var guestStartupError: String? { guestStartupTimeout?.description }
     var guestStartupTimeout: GuestStartupTimeout? {

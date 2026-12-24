@@ -248,6 +248,7 @@ extension AccountRuntime {
         if vm == nil && vmState == .starting {
             vmState = .stopped
             bootText = nil
+            applyDeferredDesktopGrant()
         }
         pending.waiters.forEach { $0(.failure(error)) }
     }
@@ -337,6 +338,7 @@ extension AccountRuntime {
                 self.pendingStartYield = nil
                 self.vmState = .stopped
                 self.bootText = nil
+                self.applyDeferredDesktopGrant()
                 let waiters = pending.waiters
                 let fanout: (Result<Void, Error>) -> Void = { result in
                     waiters.forEach { $0(result) }
@@ -363,17 +365,26 @@ extension AccountRuntime {
         networkError = nil
         do {
             config = try store.load(id)
-            if !skipUpgrade, owner == nil, bootNetworkOverride == nil, !desktopMaintenance,
-               beginUpgradeIfReady(displayPixels: displayPixels, bootLabel: bootLabel, bootPurpose: bootPurpose, completion: completion) { return }
+            let directory = paths.accountDir(id)
+            let ordinary = owner == nil && bootNetworkOverride == nil && !desktopMaintenance
+            if ordinary { applyDeferredDesktopGrant() }
+            let inspection = ordinary ? store.prepareDesktopRegistration(id)
+                : DesktopAppRegistration.inspect(in: directory, disk: paths.disk(id), root: paths.root)
+            if ordinary, inspection == .unreadable,
+               case .matched = DesktopAppRegistration.inspect(in: directory, disk: paths.disk(id), root: paths.root) {
+                lastError = "无法保存桌面应用登记，请检查磁盘空间和写入权限后重试。"
+            }
+            if !skipUpgrade, ordinary,
+               beginUpgradeIfReady(registration: inspection, displayPixels: displayPixels, bootLabel: bootLabel,
+                                   bootPurpose: bootPurpose, completion: completion) { return }
             if hostMemoryPressure() == .critical {
                 throw VMResourceError.criticalMemoryPressure
             }
-            if owner == nil, bootNetworkOverride == nil, !desktopMaintenance { recordVolumes() }
-            let directory = paths.accountDir(id)
+            if ordinary { recordFolderVolumes() }
             let media = try? DesktopDiskIdentity(disk: paths.disk(id))
-            var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)
+            var registration = inspection.matchedRecord
             let effectivePurpose = VMResourcePlan.effectivePurpose(
-                requested: bootPurpose,
+                requested: inspection.permitsDevice ? bootPurpose : .standard,
                 desktopMaintenance: desktopMaintenance,
                 bootNetworkOverride: bootNetworkOverride,
                 registration: registration,
@@ -406,7 +417,8 @@ extension AccountRuntime {
             let instance = UUID()
             let gw: Gateway? = mode == .hostDirect || desktopMaintenance ? nil : try makeGateway(for: instance)
             var desktopPermit: OperationPermit?
-            if !desktopMaintenance, bootNetworkOverride == nil, config.desktopDiskID.map(PluginRules.validDigest) == true,
+            if inspection.permitsDevice, !desktopMaintenance, bootNetworkOverride == nil,
+               config.desktopDiskID.map(PluginRules.validDigest) == true,
                VMFactory.attachesDesktop(config: config, mode: mode), let media,
                (try? DesktopArtifactStore.prepareShare(in: paths)) != nil {
                 desktopPermit = owner ?? store.reserve(.desktopApps, for: id)
@@ -425,7 +437,7 @@ extension AccountRuntime {
                                                  displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: guestBinDir,
-                                                 desktopDeviceAuthorized: desktopPermit != nil && matchedRegistration?.neverAdmitted == false,
+                                                 authorizedDesktopDisk: desktopPermit != nil && matchedRegistration?.neverAdmitted == false ? media : nil,
                                                  desktopMaintenance: desktopMaintenance,
                                                  colorScheme: colorScheme,
                                                  resourcePlan: resourcePlan))
@@ -875,6 +887,8 @@ extension AccountRuntime {
         }
         // A confirmed stop releases its disk claim; a quit teardown of an unstopped VM keeps it.
         MediaOccupancy.shared.refresh()
+        // A stop owned by another operation defers this until its permit is released.
+        applyDeferredDesktopGrant()
         // Last: a waiter may start the next VM (restart).
         let stopped = stopWaiters
         stopWaiters.removeAll()

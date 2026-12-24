@@ -31,6 +31,10 @@ struct DesktopAppRowSpec: Equatable, Codable {
         var failure: Failure?
         var libraryUnreadable = false
         var diskMismatch = false
+        var canGrant = false
+        var grantScheduled = false
+        var installationIncomplete = false
+        var installationConflict = false
         var recordUnreadable = false
         var revoked = false
         var operation: String?
@@ -53,6 +57,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         case start
         case restart
         case shutdown
+        case grantDesktop, scheduleDesktop
         case exportBackup
         case checkUpdate
         case reload
@@ -61,7 +66,6 @@ struct DesktopAppRowSpec: Equatable, Codable {
         case retryUpgrade
         case openBrowser
         case revealUpgradeLog
-        case catalog
 
         var title: String {
             switch self {
@@ -69,13 +73,14 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case .start: "启动"
             case .restart: "重启"
             case .shutdown: "关机"
+            case .grantDesktop: "允许使用"
+            case .scheduleDesktop: "下次关机后启用"
             case .exportBackup: "导出备份…"
             case .checkUpdate: "检查更新"
             case .reload, .retryBase, .retryUpgrade: "重试"
             case .recheckCatalog: "重新检查"
             case .openBrowser: "使用浏览器"
             case .revealUpgradeLog: "查看日志"
-            case .catalog: "扩展管理…"
             }
         }
 
@@ -92,13 +97,14 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case "启动": self = .start
             case "重启": self = .restart
             case "关机": self = .shutdown
+            case "允许使用": self = .grantDesktop
+            case "下次关机后启用": self = .scheduleDesktop
             case "导出备份…": self = .exportBackup
             case "检查更新": self = .checkUpdate
             case "重试": self = .reload
             case "重新检查": self = .recheckCatalog
             case "使用浏览器": self = .openBrowser
             case "查看日志": self = .revealUpgradeLog
-            case "扩展管理…": self = .catalog
             default:
                 throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown Remedy: \(value)")
             }
@@ -130,11 +136,21 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.work == .installing { return row(f.progressText ?? "正在安装…", .progress) }
         if f.work == .upgrading { return row(f.progressText ?? "正在更新…", .progress) }
         if f.diskMismatch, f.operation == nil {
+            if f.canGrant {
+                if f.grantScheduled { return row("已安排，下次关机后启用") }
+                return row("需要重新允许 Claude Desktop", remedy: f.stopped ? .grantDesktop : .scheduleDesktop)
+            }
             return row(DesktopAppUX.diskMismatch, red: true, note: DesktopAppUX.diskMismatchScope,
                        remedy: f.stopped ? .exportBackup : .shutdown)
         }
         if f.libraryUnreadable { return row("无法读取已安装的应用", red: true, remedy: .reload) }
         if f.recordUnreadable { return row("应用状态无法读取", red: true) }
+        if f.installationIncomplete {
+            return row("应用安装未完成，暂不可用", note: "请稍后再试。")
+        }
+        if f.installationConflict {
+            return row("无法核对已安装的版本", red: true, note: "请保留当前环境并联系支持。")
+        }
         if f.revoked {
             return row("此版本已停用", f.update && !f.knownActive && f.operation == nil &&
                        !f.restartRequired && !f.memoryRequired && f.network == nil &&
@@ -248,6 +264,13 @@ enum DesktopAppUX {
     static let upgradeSkippedModified = "环境内系统文件被改过，已跳过自动更新"
     static let upgradeSkippedFailed = "自动更新未完成，暂无法安装"
     static let unsupported = "暂无兼容版本"
+    static let grantFailure = "未能启用 Claude Desktop，请在概览中重试。"
+    static let grantAndStart = "允许并启动"
+    static let environmentOnly = "仅启动环境"
+    static let grantTitle = "允许此环境使用 Claude Desktop？"
+    static func grantMessage(_ account: String) -> String {
+        "无法核对「\(account)」以前的应用记录。允许后，Claude Desktop 可在当前环境中使用。现有资料会保留，打开前会重新检查应用。" + permissionNote
+    }
     static let diskMismatch = "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。"
     static let diskMismatchScope = "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里。"
     static let diskMismatchOnlineExportRefusal = "环境磁盘与桌面应用登记不一致，请先将此环境关机再导出备份。"

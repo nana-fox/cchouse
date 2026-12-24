@@ -883,6 +883,55 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertEqual(ready, 0, "The timed-out desktop frame must never reach the guest")
     }
 
+    func testScheduledGrantCannotSupplyOnlineBackupProofWithoutDesktopControl() async throws {
+        let f = try Fixture(installed: true)
+        defer { f.close() }
+        let rt = f.runtime
+        try f.record().writeRenumberedLegacy(to: rt.paths.accountDesktopAppsFile(rt.id))
+        rt.desktopApps.refreshRegistration()
+        try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+        f.ping(capabilities: [], build: AccountDesktopApps.knownLegacyGuestBuilds.first)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        defer { rt.finishOperation(permit) }
+        do {
+            try await rt.desktopApps.freezeForBackup(permit)
+            XCTFail("A scheduled grant cannot establish disk identity")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .stopUnverified) }
+        XCTAssertFalse(rt.desktopApps.backupProofStillBound(permit))
+    }
+
+    func testDesktopPolicyNeedsMatchingInstalledVersionAndManifest() async throws {
+        for scenario in ["match", "version", "manifest", "absent", "incomplete"] {
+            let f = try Fixture(installed: true, withModel: true)
+            defer { f.close() }
+            let rt = f.runtime, guest = f.guest
+            let original = try f.record()
+            f.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+            let hello = try await guest.request("desktop_hello")
+            try await guest.reply(hello, ["events": []])
+            let status = try await guest.request("desktop_status")
+            var reply = guest.snapshot(installed: scenario != "absent", incomplete: scenario == "incomplete")
+            for key in ["device", "session", "resource"] { reply[key] = "ready" }
+            var entries = try XCTUnwrap(reply["entries"] as? [[String: Any]])
+            if scenario == "version" { entries[0]["app_version"] = "2.0" }
+            if scenario == "manifest" { entries[0]["manifest_sha256"] = String(repeating: "b", count: 64) }
+            reply["entries"] = entries
+            try await guest.reply(status, reply)
+            let policy = try await guest.request("desktop_policy")
+            XCTAssertEqual(policy["allow_launch"]?.bool, scenario == "match", scenario)
+            XCTAssertEqual(policy["allow_install"]?.bool, false)
+            XCTAssertEqual(try f.record(), original)
+            if scenario == "absent" { XCTAssertNil(rt.desktopApps.presentation.installed) }
+            if ["version", "manifest", "incomplete"].contains(scenario) {
+                let row = try XCTUnwrap(f.model?.desktopRow(for: rt)?.spec)
+                XCTAssertEqual(row.open, .disabled)
+                XCTAssertNil(row.remedy)
+                XCTAssertFalse(row.note?.contains("移除应用后") == true)
+                XCTAssertEqual(row.text, scenario == "incomplete" ? "应用安装未完成，暂不可用" : "无法核对已安装的版本")
+            }
+        }
+    }
+
     func testOnlineExportWithoutDesktopControlOrShareSkipsFreezeForHistoricalAccount() async throws {
         let fixture = try Fixture(registration: false)
         defer { fixture.close() }

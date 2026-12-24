@@ -148,6 +148,7 @@ struct VMResourcePlan: Equatable, Sendable {
         if desktopMaintenance || bootNetworkOverride != nil {
             return .standard
         }
+        if let registration, registration.disk != disk { return .standard }
         if requested == .desktopApp {
             return .desktopApp
         }

@@ -6,11 +6,23 @@ import Virtualization
 import XCTest
 @testable import CCHouseKit
 
+extension DesktopAppRegistration {
+    /// Encode exactly the released JSON, with a different mount number and no extended attributes.
+    func writeRenumberedLegacy(to file: URL) throws {
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any])
+        var identity = try XCTUnwrap(fields["disk_file_identity"] as? [String: Any])
+        identity["device"] = disk.device &+ 1
+        fields["disk_file_identity"] = identity
+        try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: fields), to: file, mode: 0o600)
+    }
+}
+
 @MainActor
 final class DesktopDiskMismatchTests: XCTestCase {
     private func makeAccountFixture(
         network: NetworkMode = .hostDirect,
         installed: Bool = true,
+        legacy: Bool? = nil,
         writeLedger: Bool = true
     ) throws -> (model: AppModel, root: URL, rt: AccountRuntime, originalRecord: DesktopAppRegistration, originalBytes: Data) {
         _ = NSApplication.shared
@@ -70,14 +82,15 @@ final class DesktopDiskMismatchTests: XCTestCase {
             try reg.write(in: directory, root: root)
         }
         let regURL = directory.appendingPathComponent(CCHPaths.accountDesktopAppsName)
+        if let renumber = legacy {
+            if renumber { try reg.writeRenumberedLegacy(to: regURL) }
+            else { XCTAssertEqual(removexattr(regURL.path, "com.cchouse.disk-volume-uuid", 0), 0) }
+        } else {
+            // Atomic replacement while preserving the original registration.
+            try Data(count: 8192).write(to: diskURL, options: .atomic)
+            XCTAssertNotEqual(try DesktopDiskIdentity(disk: diskURL), originalDisk)
+        }
         let originalBytes = try Data(contentsOf: regURL)
-
-        // Simulate Time Machine restore, migration to a new Mac, or copying the data directory:
-        // atomic replacement gives disk.raw a new inode / birth identity while preserving desktop-apps.json.
-        try Data(count: 8192).write(to: diskURL, options: .atomic)
-        let replacedDisk = try DesktopDiskIdentity(disk: diskURL)
-        XCTAssertNotEqual(replacedDisk, originalDisk)
-
         let model = try AppModel(paths: paths, secrets: store.secrets)
         let rt = try XCTUnwrap(model.runtime(id))
         model.selectedID = id
@@ -87,6 +100,288 @@ final class DesktopDiskMismatchTests: XCTestCase {
     private func dispose(_ model: AppModel, _ root: URL) {
         model.shutdownControl()
         try? FileManager.default.removeItem(at: root)
+    }
+
+    func testLegacyStartupBackfillsBeforeAnyBoot() throws {
+        let (model, root, rt, record, _) = try makeAccountFixture(legacy: false)
+        defer { dispose(model, root) }
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertEqual(getxattr(rt.paths.accountDesktopAppsFile(rt.id).path, "com.cchouse.disk-volume-uuid", nil, 0, 0, 0), 36)
+        XCTAssertEqual(try DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id)), record)
+    }
+
+    func testLegacyStoppedAuthorizationRetainsDesktopResources() throws {
+        let (model, root, rt, old, bytes) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        let file = rt.paths.accountDesktopAppsFile(rt.id)
+        let artifacts = model.store.desktopCatalog.artifacts
+        _ = try DesktopArtifactStore.prepareShare(in: rt.paths)
+        let cached = rt.paths.appSHA256Dir.appendingPathComponent(old.apps[0].digest)
+        try FileManager.default.createDirectory(at: cached, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        try artifacts.sweepOrphans()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cached.path))
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        let remedy = try XCTUnwrap(model.desktopRow(for: rt)?.spec.remedy)
+        XCTAssertEqual(remedy.title, "允许使用")
+        model.performDesktopRemedy(remedy, for: rt)
+        guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing confirmation") }
+        model.dialog = nil
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        model.acceptDesktopGrant(prompt, allow: true)
+        let fresh = try XCTUnwrap(DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id)))
+        XCTAssertEqual(fresh.accountInstance, old.accountInstance)
+        XCTAssertNotEqual(fresh.diskGeneration, old.diskGeneration)
+        XCTAssertEqual(fresh.apps, old.apps)
+        XCTAssertFalse(fresh.neverAdmitted)
+        XCTAssertNil(fresh.pending)
+        XCTAssertEqual(fresh.disk, old.disk)
+        XCTAssertEqual(getxattr(file.path, "com.cchouse.disk-volume-uuid", nil, 0, 0, 0), 36)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertNil(rt.operation)
+        XCTAssertThrowsError(try rt.authorizeDesktop(prompt.grant))
+        XCTAssertEqual(model.store.prepareDesktopRegistration(rt.id), .matched(fresh))
+        try artifacts.sweepOrphans()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cached.path))
+        var plans = [VMResourcePlan]()
+        rt.hostMemoryPressure = { .normal }
+        rt.onStartVMForTesting = { plan, _, _ in plans.append(plan); return true }
+        model.powerToggle(rt)
+        XCTAssertNil(model.dialog)
+        XCTAssertEqual(plans, [.init(cpus: 4, memoryMiB: 6144)])
+    }
+
+    func testLegacyRunningAuthorizationWaitsForStop() throws {
+        let (model, root, rt, old, bytes) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        let file = rt.paths.accountDesktopAppsFile(rt.id)
+        rt.vmState = .running
+        let remedy = try XCTUnwrap(model.desktopRow(for: rt)?.spec.remedy)
+        XCTAssertEqual(remedy.title, "下次关机后启用")
+        model.performDesktopRemedy(remedy, for: rt)
+        guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing confirmation") }
+        model.dialog = nil
+        model.acceptDesktopGrant(prompt, allow: true)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "已安排，下次关机后启用")
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertTrue(rt.desktopApps.presentation.diskMismatch)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        XCTAssertFalse(rt.desktopApps.backupProofStillBound(permit))
+        rt.finishOperation(permit)
+        rt.teardown(error: nil)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        XCTAssertEqual(rt.desktopApps.presentation.installed, old.apps.first)
+        XCTAssertNotEqual(try DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id))?.diskGeneration, old.diskGeneration)
+    }
+
+    func testLegacyPowerCancelEnvironmentOnlyAndConcurrentStartThenRestart() throws {
+        let (model, root, rt, _, bytes) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        let file = rt.paths.accountDesktopAppsFile(rt.id)
+        var purposes = [VMBootPurpose]()
+        rt.hostMemoryPressure = { .normal }
+        rt.onStartVMForTesting = { _, purpose, _ in purposes.append(purpose); return true }
+        model.setTab(.browser)
+        guard case .desktopGrant = model.dialog else { return XCTFail("missing workspace confirmation") }
+        model.dialog = nil
+        XCTAssertTrue(purposes.isEmpty)
+        model.powerToggle(rt)
+        guard case .desktopGrant(let first) = model.dialog else { return XCTFail("missing power confirmation") }
+        model.dialog = nil
+        model.acceptDesktopGrant(first, allow: false)
+        XCTAssertEqual(purposes, [.standard])
+        model.powerToggle(rt)
+        guard case .desktopGrant(let second) = model.dialog else { return XCTFail("missing power confirmation") }
+        // Noninteractive start while the alert is open.
+        rt.start(bootPurpose: .desktopApp)
+        XCTAssertEqual(purposes, [.standard, .standard])
+        rt.vmState = .starting
+        model.dialog = nil
+        model.acceptDesktopGrant(second, allow: true)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        rt.vmState = .running
+        rt.onStopForTesting = { $0() }
+        XCTAssertTrue(rt.runStoppedOperation(.restart, onFailure: { _ in XCTFail() }) { _ in rt.start() })
+        XCTAssertEqual(purposes, [.standard, .standard, .desktopApp])
+        XCTAssertNil(rt.deferredDesktopGrant)
+    }
+
+    func testDeferredGrantAtFixedNodeRestartKeepsBindingExclusive() throws {
+        let (model, root, rt, old, _) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        rt.vmState = .running
+        rt.bootedMode = .hostDirect
+        try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+        let owner = try XCTUnwrap(rt.beginOperation(.bind))
+        rt.teardown(error: nil)
+        XCTAssertNotNil(rt.deferredDesktopGrant)
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        var started = false
+        rt.hostMemoryPressure = { .normal }
+        rt.onStartVMForTesting = { _, purpose, done in
+            started = true
+            XCTAssertEqual(purpose, .desktopApp)
+            XCTAssertEqual(rt.operation, owner)
+            XCTAssertNil(model.store.reserve(.reset, for: rt.id))
+            XCTAssertFalse(model.store.transactionPending(rt.id))
+            XCTAssertEqual(rt.desktopApps.presentation.installed, old.apps.first)
+            done?(.success(()))
+            return true
+        }
+        rt.finishFixedNodeBinding(secret: secret, node: try NodeURI.parse(secret.exit).get(), probe: nil,
+                                  permit: owner, restarted: nil) { done in
+            rt.start(owner: owner, completion: done)
+        }
+        XCTAssertTrue(started)
+        XCTAssertNil(rt.operation)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        XCTAssertEqual(try model.store.load(rt.id).network, .fixedNode)
+        XCTAssertTrue(model.store.isFixedNodeLocked(rt.id))
+    }
+
+    func testDeferredGrantBindingRejectsStalePermitPendingJournalAndQuit() throws {
+        let (model, root, rt, _, bytes) = try makeAccountFixture(network: .fixedNode, legacy: true)
+        defer { dispose(model, root) }
+        let store = model.store, id = rt.id
+        let grant = try XCTUnwrap(rt.desktopApps.presentation.grant)
+        let stale = try XCTUnwrap(store.reserve(.bind, for: id))
+        store.release(stale)
+        let binding = try XCTUnwrap(store.reserve(.bind, for: id))
+        XCTAssertThrowsError(try store.authorizeDesktopAfterBinding(grant, binding: stale))
+        let txn = store.transactionDirectory(id)
+        try FileManager.default.createDirectory(at: txn, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        XCTAssertThrowsError(try store.authorizeDesktopAfterBinding(grant, binding: binding))
+        try FileManager.default.removeItem(at: txn)
+        XCTAssertEqual(store.state(of: id), .operating(binding))
+        store.diskCheckpoint = { [weak store] point in
+            guard point == "desktop.beforeRename", let store else { return }
+            guard case .operating(let permit) = store.state(of: id) else { return XCTFail("lost exclusion") }
+            XCTAssertEqual(permit.kind, .desktopApps)
+            XCTAssertNil(store.reserve(.reset, for: id))
+            store.closeAccountWrites()
+        }
+        XCTAssertThrowsError(try store.authorizeDesktopAfterBinding(grant, binding: binding))
+        XCTAssertFalse(store.accountWritesOpen)
+        XCTAssertFalse(store.withAccountLock { store.leases.hasOwner(id) })
+        XCTAssertEqual(try Data(contentsOf: rt.paths.accountDesktopAppsFile(id)), bytes)
+    }
+
+    func testDeferredGrantRestartFailureRemainsVisibleAndDoesNotBlockBoot() throws {
+        let (model, root, rt, _, bytes) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        rt.vmState = .running
+        try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+        try Data("replacement".utf8).write(to: rt.paths.disk(rt.id), options: .atomic)
+        rt.onStopForTesting = { $0() }
+        rt.hostMemoryPressure = { .normal }
+        var boot: VMBootPurpose?
+        rt.onStartVMForTesting = { _, purpose, _ in boot = purpose; return true }
+        XCTAssertTrue(rt.runStoppedOperation(.restart, onFailure: { _ in XCTFail() }) { _ in rt.start() })
+        XCTAssertEqual(boot, .standard)
+        XCTAssertEqual(rt.workspaceBannerError, DesktopAppUX.grantFailure)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        XCTAssertEqual(try Data(contentsOf: rt.paths.accountDesktopAppsFile(rt.id)), bytes)
+    }
+
+    func testDeferredGrantDuringStartYieldCompletesOnSuccessFailureOrCancellation() async throws {
+        for outcome in ["success", "failure", "cancel"] {
+            let (model, root, rt, old, _) = try makeAccountFixture(legacy: true)
+            defer { dispose(model, root) }
+            var yielding = true
+            rt.needsYieldBeforeStartVM = { yielding }
+            rt.yieldBeforeStartVM = { yielding = false; return outcome == "success" }
+            var boots = [VMBootPurpose]()
+            rt.hostMemoryPressure = { .normal }
+            rt.onStartVMForTesting = { _, purpose, completion in
+                boots.append(purpose)
+                completion?(.success(()))
+                return true
+            }
+            let done = expectation(description: outcome)
+            rt.start { _ in done.fulfill() }
+            XCTAssertEqual(rt.vmState, .starting)
+            try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+            if outcome == "cancel" { XCTAssertTrue(rt.stop()) }
+            await fulfillment(of: [done], timeout: 5)
+            XCTAssertNil(rt.deferredDesktopGrant, outcome)
+            XCTAssertEqual(rt.desktopApps.presentation.installed, old.apps.first, outcome)
+            XCTAssertEqual(boots, outcome == "success" ? [.desktopApp] : [], outcome)
+            XCTAssertNil(rt.operation)
+        }
+    }
+
+    func testDeferredGrantExplicitStoppedConfirmationConsumesOldIntent() throws {
+        let (model, root, rt, _, _) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        rt.vmState = .starting
+        try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+        rt.vmState = .stopped
+        rt.hostMemoryPressure = { .normal }
+        var boot: VMBootPurpose?
+        rt.onStartVMForTesting = { _, purpose, _ in boot = purpose; return true }
+        model.powerToggle(rt)
+        guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing prompt") }
+        model.dialog = nil
+        model.acceptDesktopGrant(prompt, allow: true)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        XCTAssertEqual(boot, .desktopApp)
+        rt.teardown(error: nil)
+        XCTAssertNil(rt.lastError)
+    }
+
+    func testLegacyDeferredGrantRejectsChangedGenerationPendingJobAndQuit() throws {
+        for change in ["generation", "pending", "quit", "replacement", "attribute"] {
+            let (model, root, rt, old, _) = try makeAccountFixture(legacy: true)
+            defer { dispose(model, root) }
+            let file = rt.paths.accountDesktopAppsFile(rt.id)
+            let grant = try XCTUnwrap(rt.desktopApps.presentation.grant)
+            rt.vmState = .running
+            try rt.authorizeDesktop(grant)
+            switch change {
+            case "generation":
+                try DesktopAppRegistration(disk: old.disk, neverAdmitted: false, accountInstance: old.accountInstance)
+                    .writeRenumberedLegacy(to: file)
+            case "pending":
+                var pending = old
+                pending.pending = .init(jobID: DesktopGuest.newID(), kind: .upgrade)
+                try pending.writeRenumberedLegacy(to: file)
+            case "replacement": try Data("changed".utf8).write(to: rt.paths.disk(rt.id), options: .atomic)
+            case "attribute": XCTAssertEqual(setxattr(file.path, "com.cchouse.disk-volume-uuid", "bad", 3, 0, 0), 0)
+            default: rt.closeAdmission()
+            }
+            let before = try Data(contentsOf: file)
+            rt.teardown(error: nil)
+            XCTAssertNil(rt.deferredDesktopGrant)
+            XCTAssertEqual(try Data(contentsOf: file), before, change)
+            if change == "pending" || change == "replacement" || change == "attribute" {
+                XCTAssertNil(rt.desktopApps.presentation.grant)
+            }
+        }
+    }
+
+    func testLegacyGrantRejectsBusyAccountAndRechecksImmediatelyBeforeRename() throws {
+        let (model, root, rt, _, bytes) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        let grant = try XCTUnwrap(rt.desktopApps.presentation.grant)
+        let owner = try XCTUnwrap(model.store.reserve(.reset, for: rt.id))
+        XCTAssertThrowsError(try rt.authorizeDesktop(grant))
+        model.store.release(owner)
+        let txn = model.store.transactionDirectory(rt.id)
+        model.store.diskCheckpoint = { step in
+            if step == "desktop.beforeRename" {
+                try? FileManager.default.createDirectory(at: txn, withIntermediateDirectories: true,
+                                                         attributes: [.posixPermissions: 0o700])
+            }
+        }
+        XCTAssertThrowsError(try rt.authorizeDesktop(grant))
+        XCTAssertTrue(model.store.transactionPending(rt.id))
+        XCTAssertEqual(try Data(contentsOf: rt.paths.accountDesktopAppsFile(rt.id)), bytes)
+        XCTAssertNil(rt.operation)
+        try FileManager.default.removeItem(at: txn)
+        model.store.diskCheckpoint = { _ in }
+        try rt.authorizeDesktop(grant)
+        XCTAssertFalse(rt.desktopApps.presentation.diskMismatch)
     }
 
     func testDiskMismatchInspectionDistinguishesMismatchFromCorruptionAndPreservesSecurityInvariants() throws {
@@ -231,7 +526,7 @@ final class DesktopDiskMismatchTests: XCTestCase {
             gatewayFD: socks[1],
             displayPixels: CGSize(width: 1280, height: 800),
             consoleLog: root.appendingPathComponent("console.log"),
-            desktopDeviceAuthorized: false
+            authorizedDesktopDisk: nil
         ))
         let tags = built.config.directorySharingDevices
             .compactMap { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag }

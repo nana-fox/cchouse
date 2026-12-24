@@ -12,6 +12,27 @@
     "title" : "重启「示例环境」？"
   },
   {
+    "action" : "允许并启动",
+    "message" : "无法核对「示例环境」以前的应用记录。允许后，Claude Desktop 可在当前环境中使用。现有资料会保留，打开前会重新检查应用。应用可访问此环境中的浏览器、Claude Code 数据及已授权的项目文件夹。",
+    "secondaryAction" : "仅启动环境",
+    "surface" : "启动环境 · 旧应用登记",
+    "title" : "允许此环境使用 Claude Desktop？"
+  },
+  {
+    "action" : "允许使用",
+    "message" : "无法核对「示例环境」以前的应用记录。允许后，Claude Desktop 可在当前环境中使用。现有资料会保留，打开前会重新检查应用。应用可访问此环境中的浏览器、Claude Code 数据及已授权的项目文件夹。",
+    "secondaryAction" : "取消",
+    "surface" : "概览 · 关机时授权",
+    "title" : "允许此环境使用 Claude Desktop？"
+  },
+  {
+    "action" : "下次关机后启用",
+    "message" : "无法核对「示例环境」以前的应用记录。允许后，Claude Desktop 可在当前环境中使用。现有资料会保留，打开前会重新检查应用。应用可访问此环境中的浏览器、Claude Code 数据及已授权的项目文件夹。",
+    "secondaryAction" : "取消",
+    "surface" : "概览 · 运行中授权",
+    "title" : "允许此环境使用 Claude Desktop？"
+  },
+  {
     "action" : "重置",
     "message" : "将清空环境内文件和登录状态，保留网络配置和项目文件夹授权。加密备份不含桌面应用资料、服务扩展数据和环境内的其他文件，请先另存。",
     "secondaryAction" : "先导出备份…",

@@ -10,10 +10,15 @@ final class VMFactoryMediaTests: XCTestCase {
             let id = input.config.id
             try Data(count: 4096).write(to: input.paths.disk(id))
             _ = try VZEFIVariableStore(creatingVariableStoreAt: input.paths.efi(id))
-            input.desktopDeviceAuthorized = true
+            input.authorizedDesktopDisk = try DesktopDiskIdentity(disk: input.paths.disk(input.config.id))
             XCTAssertNil(try VMFactory.buildConfiguration(input).desktopShareRoot)
             let diskID = String(repeating: "a", count: 64)
             input.config.baseDiskID = diskID
+            let other = input.paths.accountDir(id).appendingPathComponent("other.raw")
+            try Data(count: 4096).write(to: other)
+            var stale = input
+            stale.authorizedDesktopDisk = try DesktopDiskIdentity(disk: other)
+            XCTAssertNil(try VMFactory.buildConfiguration(stale).desktopShareRoot)
             let direct = try VMFactory.buildConfiguration(input)
             let devices = direct.config.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }
             let artifact = try XCTUnwrap(devices.first { $0.tag == VMFactory.desktopTag }?.share as? VZSingleDirectoryShare)
@@ -56,7 +61,7 @@ final class VMFactoryMediaTests: XCTestCase {
             try Data(count: 4096).write(to: input.paths.disk(input.config.id))
             _ = try VZEFIVariableStore(creatingVariableStoreAt: input.paths.efi(input.config.id))
             input.config.baseDiskID = String(repeating: "a", count: 64)
-            input.desktopDeviceAuthorized = true
+            input.authorizedDesktopDisk = try DesktopDiskIdentity(disk: input.paths.disk(input.config.id))
             try FileManager.default.createSymbolicLink(at: input.paths.appsDir, withDestinationURL: input.paths.accountsDir)
             let built = try VMFactory.buildConfiguration(input)
             XCTAssertNil(built.desktopShareRoot)

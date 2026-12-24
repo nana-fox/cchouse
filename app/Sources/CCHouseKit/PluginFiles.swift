@@ -172,7 +172,8 @@ final class PluginDirectory {
 
     /// `prepare` can attach metadata that becomes visible together with the new contents. If it throws,
     /// the existing file stays and the temporary one is removed.
-    func writePrivate(_ data: Data, to name: String, prepare: (Int32) throws -> Void = { _ in }) throws {
+    func writePrivate(_ data: Data, to name: String, beforeRename: () throws -> Void = {},
+                      prepare: (Int32) throws -> Void = { _ in }) throws {
         let temporary = ".\(UUID().uuidString).tmp"
         defer { unlinkat(fd, temporary, 0) }
         let file = try createFile(temporary)
@@ -180,6 +181,7 @@ final class PluginDirectory {
         try prepare(file.fileDescriptor)
         try file.synchronize()
         try file.close()
+        try beforeRename()
         guard renameat(fd, temporary, fd, name) == 0, fsync(fd) == 0 else {
             throw PluginStoreError.storeUnavailable
         }

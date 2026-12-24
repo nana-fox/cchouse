@@ -269,6 +269,18 @@ final class VolumeIdentityTests: XCTestCase {
     }
 
     @MainActor
+    func testDeniedBackfillStillBootsWithoutDesktopAndReportsFailure() async throws {
+        let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
+        XCTAssertEqual(removexattr(file.path, attribute, 0), 0)
+        let before = try Data(contentsOf: file)
+        try denyEveryone("writeextattr,file_inherit,only_inherit", on: store.paths.accountDir(id))
+        let rt = try await startUpToVM(store)
+        XCTAssertTrue(rt.lastError?.contains("无法保存桌面应用登记") == true)
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        XCTAssertNil(attributeValue(file))
+    }
+
+    @MainActor
     func testStartKeepsDamagedVolumeEvidence() async throws {
         let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
         setAttribute(file, "malformed")
@@ -281,6 +293,112 @@ final class VolumeIdentityTests: XCTestCase {
 
     private func assertMismatch(_ store: AccountStore, line: UInt = #line) {
         guard case .diskMismatch = inspect(store) else { return XCTFail("\(inspect(store))", line: line) }
+    }
+
+    func testOnlyMissingHistoricalVolumeWithLiveUUIDAllowsANewGrant() throws {
+        let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
+        let live = try DesktopDiskIdentity(disk: store.paths.disk(id))
+        func candidate() -> DesktopAppRegistration.Grant? { .init(inspect(store), current: live) }
+        try renumberRegistration(file)
+        setAttribute(file, otherVolume)
+        XCTAssertNil(candidate())
+        setAttribute(file, "bad")
+        XCTAssertNil(candidate())
+        XCTAssertEqual(removexattr(file.path, attribute, 0), 0)
+        let legacy = try Data(contentsOf: file)
+        let grant = try XCTUnwrap(candidate())
+        var missing = live
+        missing.volume = nil
+        XCTAssertNil(DesktopAppRegistration.Grant(inspect(store), current: missing))
+        for key in ["inode", "birthtime_sec", "birthtime_nsec"] {
+            try overwrite(file, with: legacy)
+            try edit(file) { fields in
+                var disk = try XCTUnwrap(fields["disk_file_identity"] as? [String: Any])
+                disk[key] = (try XCTUnwrap(disk[key] as? Int) + 1) % 1_000_000_000
+                fields["disk_file_identity"] = disk
+            }
+            XCTAssertNil(candidate(), key)
+        }
+        try overwrite(file, with: legacy)
+        XCTAssertEqual(store.prepareDesktopRegistration(id), .diskMismatch(grant.previous))
+        XCTAssertEqual(try Data(contentsOf: file), legacy)
+        XCTAssertNil(attributeValue(file))
+    }
+
+    func testGrantAttributeAndRenameFailuresLeaveOriginalIntact() throws {
+        let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
+        let directory = store.paths.accountDir(id)
+        try renumberRegistration(file)
+        XCTAssertEqual(removexattr(file.path, attribute, 0), 0)
+        let grant = try XCTUnwrap(DesktopAppRegistration.Grant(inspect(store), current: DesktopDiskIdentity(disk: store.paths.disk(id))))
+        let original = try Data(contentsOf: file)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        let owner = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+        defer { store.release(owner) }
+        var reachedRename = false
+        store.diskCheckpoint = { if $0 == "desktop.beforeRename" { reachedRename = true } }
+        func assertUnchanged() throws {
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertNil(attributeValue(file))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), names)
+            XCTAssertEqual(inspect(store), .diskMismatch(grant.previous))
+        }
+        // An immutable destination refuses renameat after the private file is synced.
+        XCTAssertEqual(chflags(file.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(file.path, 0) }
+        XCTAssertThrowsError(try store.authorizeDesktop(grant, owner: owner))
+        XCTAssertTrue(reachedRename)
+        try assertUnchanged()
+        XCTAssertEqual(chflags(file.path, 0), 0)
+        reachedRename = false
+        try denyEveryone("writeextattr,file_inherit,only_inherit", on: directory)
+        XCTAssertThrowsError(try store.authorizeDesktop(grant, owner: owner)) { XCTAssertTrue($0 is POSIXError) }
+        XCTAssertFalse(reachedRename)
+        try assertUnchanged()
+    }
+
+    func testFailedGrantStagingLeavesOriginalAndRetryCreatesOneGeneration() throws {
+        let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
+        let directory = store.paths.accountDir(id)
+        let live = try DesktopDiskIdentity(disk: store.paths.disk(id))
+        XCTAssertEqual(removexattr(file.path, attribute, 0), 0)
+        try renumberRegistration(file)
+        let grant = try XCTUnwrap(DesktopAppRegistration.Grant(inspect(store), current: live))
+        let bytes = try Data(contentsOf: file)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        let fresh = DesktopAppRegistration(disk: live, neverAdmitted: false)
+        XCTAssertThrowsError(try fresh.write(in: directory, root: store.paths.root) { throw POSIXError(.ENOSPC) })
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertNil(attributeValue(file))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), names)
+        let permit = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+        try store.authorizeDesktop(grant, owner: permit)
+        store.release(permit)
+        let committed = try Data(contentsOf: file)
+        let (next, _) = relaunch(store)
+        guard case .matched(let after) = next.prepareDesktopRegistration(id) else { return XCTFail() }
+        XCTAssertEqual(after.disk, live)
+        XCTAssertFalse(after.neverAdmitted)
+        XCTAssertEqual(try Data(contentsOf: file), committed)
+        XCTAssertNotEqual(after.diskGeneration, grant.previous.diskGeneration)
+    }
+
+    func testStartupScanSkipsOwnedOrDamagedRegistrationAndBackfillsOtherAccounts() throws {
+        let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
+        let other = try XCTUnwrap(AccountID("second"))
+        _ = try store.create(id: other, displayName: "另一个", network: .offline, node: nil, secret: nil, probe: nil)
+        let healthy = store.paths.accountDesktopAppsFile(other)
+        XCTAssertEqual(removexattr(healthy.path, attribute, 0), 0)
+        let permit = try XCTUnwrap(store.reserve(.reset, for: other))
+        XCTAssertEqual(store.prepareDesktopRegistration(other), .unreadable)
+        XCTAssertNil(attributeValue(healthy))
+        store.release(permit)
+        setAttribute(file, "broken")
+        for config in store.loadAll() { _ = store.prepareDesktopRegistration(config.id) }
+        XCTAssertEqual(attributeValue(file), "broken")
+        XCTAssertNotNil(attributeValue(healthy))
+        try renumberRegistration(healthy)
+        guard case .matched = store.prepareDesktopRegistration(other) else { return XCTFail() }
     }
 
     func testRegistrationForAnotherVolumeIsRefusedEvenWithEqualNumbers() throws {
@@ -393,6 +511,71 @@ final class VolumeIdentityTests: XCTestCase {
         }
         XCTAssertThrowsError(try store.reset(id))
         XCTAssertTrue(store.transactionPending(id))
+    }
+
+    @MainActor
+    private func scheduleGrantBeforeReset(_ store: AccountStore) throws -> (AccountRuntime, AccountTxn.Permit) {
+        let file = store.paths.accountDesktopAppsFile(id)
+        try renumberRegistration(file)
+        XCTAssertEqual(removexattr(file.path, attribute, 0), 0)
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.vmState = .running
+        try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+        let owner = try XCTUnwrap(rt.beginOperation(.reset))
+        rt.teardown(error: nil)
+        XCTAssertNotNil(rt.deferredDesktopGrant)
+        return (rt, owner)
+    }
+
+    @MainActor
+    func testResetDiscardsScheduledGrantBeforeRestartAndNextStop() async throws {
+        let store = try makeStore()
+        let (rt, owner) = try scheduleGrantBeforeReset(store)
+        try await rt.resetDisks(owner: owner)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        let fresh = try XCTUnwrap(inspect(store).matchedRecord)
+        XCTAssertTrue(fresh.neverAdmitted)
+        rt.vmState = .running
+        rt.finishOperation(owner)
+        rt.teardown(error: nil)
+        XCTAssertFalse(rt.desktopGrantFailed)
+        XCTAssertNil(rt.workspaceBannerError)
+        XCTAssertEqual(inspect(store), .matched(fresh))
+    }
+
+    @MainActor
+    func testResetClearsPreviousGrantFailure() async throws {
+        let store = try makeStore()
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.desktopGrantFailed = true
+        let owner = try XCTUnwrap(rt.beginOperation(.reset))
+        defer { rt.finishOperation(owner) }
+        try await rt.resetDisks(owner: owner)
+        XCTAssertFalse(rt.desktopGrantFailed)
+    }
+
+    @MainActor
+    func testResetRollbackKeepsScheduledGrantForOriginalDisk() async throws {
+        let store = try makeStore()
+        let (rt, owner) = try scheduleGrantBeforeReset(store)
+        let grant = try XCTUnwrap(rt.deferredDesktopGrant)
+        let efi = store.paths.baseEFI
+        store.diskCheckpoint = { point in
+            if point == "reset.cloneDisk" { try? FileManager.default.removeItem(at: efi) }
+        }
+        do {
+            try await rt.resetDisks(owner: owner)
+            XCTFail("reset unexpectedly succeeded")
+        } catch {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: efi.path))
+            XCTAssertFalse(store.transactionPending(id))
+        }
+        XCTAssertEqual(rt.deferredDesktopGrant, grant)
+        XCTAssertEqual(inspect(store), .diskMismatch(grant.previous))
+        rt.finishOperation(owner)
+        XCTAssertNil(rt.deferredDesktopGrant)
+        XCTAssertFalse(rt.desktopGrantFailed)
+        XCTAssertEqual(inspect(store).matchedRecord?.disk, grant.current)
     }
 
     func testResetCleanupFinishesAfterDeviceRenumbering() throws {

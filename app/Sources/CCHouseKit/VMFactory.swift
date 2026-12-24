@@ -29,7 +29,7 @@ enum VMFactory {
         var displayPixels: CGSize
         var consoleLog: URL
         var guestBinDir: URL? = nil
-        var desktopDeviceAuthorized = false
+        var authorizedDesktopDisk: DesktopDiskIdentity? = nil
         var desktopMaintenance = false
         var upgrade: AccountUpgrade.Boot? = nil
         var colorScheme = GuestColorScheme.light
@@ -229,7 +229,7 @@ enum VMFactory {
         }
         var desktopShare: DesktopArtifactStore.ShareRoot?
         var desktopMetadata: DesktopAppMetadataShare?
-        if i.desktopDeviceAuthorized, !i.desktopMaintenance, desktopDisk != nil,
+        if let desktopDisk, desktopDisk == i.authorizedDesktopDisk, !i.desktopMaintenance,
            attachesDesktop(config: i.config, mode: i.network),
            let diskID = i.config.desktopDiskID,
            let root = try? DesktopArtifactStore.prepareShare(in: i.paths),

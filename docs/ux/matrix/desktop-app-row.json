@@ -102,6 +102,60 @@
     }
   },
   {
+    "id" : "desktop-grant-stopped",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "允许使用",
+      "text" : "需要重新允许 Claude Desktop"
+    }
+  },
+  {
+    "id" : "desktop-grant-running",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "下次关机后启用",
+      "text" : "需要重新允许 Claude Desktop"
+    }
+  },
+  {
+    "id" : "desktop-grant-scheduled",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "已安排，下次关机后启用"
+    }
+  },
+  {
+    "id" : "desktop-install-incomplete",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "请稍后再试。",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "应用安装未完成，暂不可用"
+    }
+  },
+  {
+    "id" : "desktop-install-conflict",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "请保留当前环境并联系支持。",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "无法核对已安装的版本"
+    }
+  },
+  {
     "id" : "disk-mismatch-running",
     "overviewVisible" : true,
     "spec" : {

@@ -49,6 +49,13 @@ struct DialogsModifier: ViewModifier {
             case .recoveryError:
                 Button(Self.revealAction) { model.revealRecoveryAccounts() }
                 Button("好", role: .cancel) {}
+            case .desktopGrant(let prompt):
+                Button("取消", role: .cancel) {}
+                if prompt.action != .overview {
+                    Button(DesktopAppUX.environmentOnly) { model.acceptDesktopGrant(prompt, allow: false) }
+                        .keyboardShortcut(.defaultAction)
+                }
+                Button(prompt.confirm) { model.acceptDesktopGrant(prompt, allow: true) }
             case .desktopOpen(let prompt):
                 Button("取消", role: .cancel) {}
                 if prompt.kind == .chooseUpdate {
@@ -74,6 +81,8 @@ struct DialogsModifier: ViewModifier {
             case .repairPluginSettings: Text(Self.repairPluginSettingsMessage)
             case .folderWarning(_, _, let w, _): Text(w.message)
             case .error(let m), .recoveryError(let m): Text(m)
+            case .desktopGrant(let prompt):
+                Text(DesktopAppUX.grantMessage(prompt.runtime.config.displayName))
             case .desktopOpen(let prompt):
                 Text(prompt.message)
             case .flagExitIP(let prompt):
@@ -107,6 +116,7 @@ struct DialogsModifier: ViewModifier {
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return Self.errorTitle
         case .recoveryError?: return Self.recoveryTitle
+        case .desktopGrant?: return DesktopAppUX.grantTitle
         case .desktopOpen(let prompt)?: return prompt.title
         case .flagExitIP(let prompt)?: return prompt.title
         case nil: return ""

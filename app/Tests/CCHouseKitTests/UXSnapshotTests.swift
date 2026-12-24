@@ -2497,6 +2497,19 @@ final class UXSnapshotTests: XCTestCase {
                      ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, row))
                         .padding(12).frame(width: 473).fixedSize(horizontal: false, vertical: true),
                      model: model, dark: dark)
+            let grants: [DesktopAppRowSpec.Facts] = [
+                .init(diskMismatch: true, canGrant: true, stopped: true),
+                .init(diskMismatch: true, canGrant: true),
+                .init(diskMismatch: true, canGrant: true, grantScheduled: true),
+                .init(installed: true, installationIncomplete: true),
+                .init(installed: true, installationConflict: true)
+            ]
+            for (index, facts) in grants.enumerated() {
+                try shot("desktop-grant-\(index)" + suffix,
+                         ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, .derive(facts)))
+                            .padding(12).frame(width: 473).fixedSize(horizontal: false, vertical: true),
+                         model: model, dark: dark)
+            }
             let mismatch = DesktopAppRowSpec.derive(.init(diskMismatch: true, stopped: dark))
             try shot("desktop-disk-mismatch" + suffix,
                      ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, mismatch))
