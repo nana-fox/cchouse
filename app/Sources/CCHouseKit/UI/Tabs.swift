@@ -1480,11 +1480,13 @@ struct TerminalTabView: View {
     @ObservedObject var rt: AccountRuntime
     @ObservedObject private var fontPref = TerminalFontPreference.shared
     @Environment(\.colorScheme) private var colorScheme
+    private let sidebarExpanded: Bool
 
     @ObservedObject private var session: TerminalSession
 
-    init(rt: AccountRuntime) {
+    init(rt: AccountRuntime, sidebarExpanded: Bool = true) {
         self.rt = rt
+        self.sidebarExpanded = sidebarExpanded
         self.session = rt.terminal
     }
 
@@ -1530,7 +1532,8 @@ struct TerminalTabView: View {
     }
 
     private var status: some View {
-        TerminalToolbarStatus(terminal: session, externalSessions: rt.externalSessions, chrome: chrome)
+        TerminalToolbarStatus(terminal: session, externalSessions: rt.externalSessions, chrome: chrome,
+                              compact: !sidebarExpanded)
             .fixedSize()
     }
 
@@ -1549,7 +1552,7 @@ struct TerminalTabView: View {
             if #available(macOS 15, *) {
                 surface.toolbar {
                     ToolbarItem(placement: .navigation) {
-                        TerminalDirectoryMenu(rt: rt, terminal: session, chrome: chrome)
+                        TerminalDirectoryMenu(rt: rt, terminal: session, chrome: chrome, compact: !sidebarExpanded)
                             .terminalToolbarControl(chrome)
                     }
                     // Keep the center slot stable while the shell connects or changes directory.
@@ -1604,6 +1607,8 @@ struct TerminalToolbarStatus: View {
     @ObservedObject var terminal: TerminalSession
     let externalSessions: Int
     let chrome: TerminalChrome
+    /// As in `TerminalDirectoryMenu`.
+    var compact = false
 
     // The status is drawn directly over the terminal, which can use the opposite App appearance.
     var body: some View {
@@ -1615,7 +1620,7 @@ struct TerminalToolbarStatus: View {
                     .foregroundStyle(chrome.ink2)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: 150)
+                    .frame(maxWidth: compact ? 90 : 150)
                     .help(status)
                 Button("新开终端") { terminal.openNewShell() }
                     .buttonStyle(.cc)
@@ -1716,6 +1721,8 @@ struct TerminalDirectoryMenu: View {
     @ObservedObject var rt: AccountRuntime
     @ObservedObject var terminal: TerminalSession
     let chrome: TerminalChrome
+    /// The title bar also holds the environment entry and the power switch.
+    var compact = false
     @State private var open = false
     @State private var copyCommand: String?
     @State private var folderRefresh = 0
@@ -1734,7 +1741,7 @@ struct TerminalDirectoryMenu: View {
                     .font(.cc(.footnote, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: 196)
+                    .frame(maxWidth: compact ? 120 : 196)
                 Image(systemName: "chevron.down")
                     .font(.cc(.inline, weight: .medium))
                     .foregroundStyle(.secondary)

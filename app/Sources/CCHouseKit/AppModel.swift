@@ -1386,6 +1386,16 @@ final class AppModel: ObservableObject {
         if !requestDesktopGrant(rt, action: .power) { startFromInterface(rt, announce: true) }
     }
 
+    /// The switch beside the environment name: `powerToggle`, except that an unbound environment goes straight to binding.
+    func powerSwitch(_ rt: AccountRuntime) {
+        guard canPresentGlobalSheet, runtime(rt.id) === rt, rt.powerControl.transition == nil else { return }
+        if rt.vmState == .stopped, NodeWizard.needsBinding(rt), rt.overview.isEnabled(.network) {
+            sheet = .replaceNode(rt)
+            return
+        }
+        powerToggle(rt)
+    }
+
     @discardableResult
     func requestDesktopGrant(_ rt: AccountRuntime, action: DesktopGrantPrompt.Action) -> Bool {
         guard !isQuitting, runtime(rt.id) === rt, canPresentGlobalSheet else { return false }

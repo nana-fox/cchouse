@@ -44,6 +44,45 @@ final class PowerEntryTests: XCTestCase {
         XCTAssertEqual(rt.vmState, .stopped)
     }
 
+    func testSwitchOpensBindingForAnUnboundEnvironment() throws {
+        let (model, rt) = try fixture(pending: true)
+        model.powerSwitch(rt)
+        guard case .replaceNode(let target)? = model.sheet else { return XCTFail("the switch goes straight to 绑定网络") }
+        XCTAssertTrue(target === rt)
+        XCTAssertNil(model.toast)
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
+    func testSwitchIgnoresClicksDuringATransitionAndSharesTheMenuAction() throws {
+        let (model, rt) = try fixture()
+        let vm = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        XCTAssertEqual(rt.powerControl.transition, "正在启动…")
+        model.powerSwitch(rt)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        XCTAssertEqual(rt.vmState, .running)
+        XCTAssertEqual(rt.powerControl.transition, "正在启动…", "still booting until the guest answers")
+        XCTAssertNil(rt.powerControl.toggleRefusal, "the menu can still shut it down")
+        rt.externalSessionOpened()
+        model.powerSwitch(rt)
+        XCTAssertNil(model.dialog)
+        XCTAssertNil(model.toast)
+
+        rt.confirmGuestStartup(for: vm, desktopReady: true)
+        XCTAssertNil(rt.powerControl.transition)
+        model.powerSwitch(rt)
+        guard case .activeTerminal(let target, .shutdown, _)? = model.dialog else { return XCTFail("the existing confirmation") }
+        XCTAssertTrue(target === rt)
+    }
+
+    func testSwitchSaysWhyItCannotStart() throws {
+        let (model, rt) = try fixture()
+        let permit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+        defer { rt.finishPluginEdit(permit) }
+        model.powerSwitch(rt)
+        XCTAssertEqual(model.toast?.message, AccountTxn.Kind.configurePlugin.status)
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
     func testPluginEditRefusesPowerButLeavesWorkspacesAvailable() throws {
         let (model, rt) = try fixture()
         boot(rt)

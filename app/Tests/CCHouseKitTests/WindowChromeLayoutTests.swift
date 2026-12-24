@@ -1,6 +1,7 @@
 import AppKit
 import CCHCore
 import CryptoKit
+import Darwin
 import SwiftUI
 import XCTest
 @testable import CCHouseKit
@@ -123,6 +124,67 @@ final class WindowChromeLayoutTests: XCTestCase {
         XCTAssertTrue(titles.contains("管理环境"), "\(titles)")
     }
 
+    /// One switch beside the name, in the sidebar or in the collapsed title bar.
+    func testPowerSwitchFollowsTheEnvironmentName() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("macOS 14 has no toolbar bridge") }
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let rt = model.runtimes[0]
+        let window = mainWindow(CGSize(width: 940, height: 600), dark: false)
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        let sidebar = try XCTUnwrap(element("environment.power", in: [content]))
+        XCTAssertNil(toolbarElement("environment.power", in: window))
+        XCTAssertEqual(sidebar.accessibilityLabel?(), "环境开关，示例环境")
+
+        try collapseSidebar(in: content)
+        let button = try XCTUnwrap(toolbarElement("environment.power", in: window))
+        XCTAssertEqual(button.accessibilityLabel?(), "环境开关，示例环境")
+        XCTAssertEqual(toolbarElement("toolbar.environment", in: window)?.accessibilityLabel?(), "环境菜单，示例环境，离线 · 已关机")
+        let permit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+        _ = button.accessibilityPerformPress?()
+        settle(0.2)
+        XCTAssertEqual(model.toast?.message, AccountTxn.Kind.configurePlugin.status, "reaches the shared power action")
+        rt.finishPluginEdit(permit)
+    }
+
+    /// The longest name, folder and status together must not push anything into the overflow menu.
+    func testCollapsedTerminalToolbarFitsTheMinimumWindow() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("macOS 14 has no toolbar bridge") }
+        let rt = model.runtimes[0]
+        rt.config.displayName = String(repeating: "客户项目甲设计与交付环境", count: 5)
+        let vm = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: vm, desktopReady: true)
+        defer { rt.teardown(error: nil) }
+        for _ in 0..<12 { rt.externalSessionOpened() }
+        var sockets: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
+        let (ours, peer) = (sockets[0], sockets[1])
+        defer { Darwin.close(peer) }
+        rt.terminal.adopt(fd: ours, owner: nil, release: { Darwin.close(ours) }, cwd: nil, launch: .claude)
+        rt.terminal.cwd = "/home/claude/share/" + String(repeating: "deeply-nested-project/", count: 6)
+        let failure = PTYFrame(.error, Data("{\"message\":\"PTY process could not start on this guest\"}".utf8)).encoded()
+        XCTAssertEqual(failure.withUnsafeBytes { write(peer, $0.baseAddress!, failure.count) }, failure.count)
+        settle(0.3)
+        XCTAssertNotNil(rt.terminal.ended, "fixture: the status shows 新开终端")
+        model.setTab(.terminal)
+        let window = mainWindow(CGSize(width: 940, height: 600), dark: false)
+        defer { window.close() }
+        try collapseSidebar(in: try XCTUnwrap(window.contentView))
+        let toolbar = try XCTUnwrap(window.toolbar)
+        XCTAssertNotNil(environmentEntry(in: window))
+        // Spaces and the split view separator have no view and never count as visible.
+        let controls = toolbar.items.filter { $0.view != nil }
+        XCTAssertGreaterThanOrEqual(controls.count, 4)
+        let visible = toolbar.visibleItems ?? []
+        XCTAssertEqual(controls.filter { !visible.contains($0) }.map(\.itemIdentifier.rawValue), [], "nothing overflows")
+        let frames = controls.compactMap(\.view).map { $0.convert($0.bounds, to: nil) }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(frames.map(\.maxX).max()), 940, "\(frames)")
+        XCTAssertEqual(rt.terminal.cwd?.hasPrefix("/home/claude/share/deeply"), true, "fixture: the long folder is still shown")
+    }
+
     /// The page is shorter than the window: only the rubber band of a real scroll gesture moves it.
     func testCollapsedServicePageNeverDrawsUnderTheWindowControls() throws {
         let rt = model.runtimes[0]
@@ -203,12 +265,16 @@ final class WindowChromeLayoutTests: XCTestCase {
     }
 
     private func toolbarElement(_ identifier: String, in window: NSWindow) -> AnyObject? {
+        element(identifier, in: (window.toolbar?.items ?? []).compactMap(\.view))
+    }
+
+    private func element(_ identifier: String, in roots: [NSView]) -> AnyObject? {
         func find(_ node: AnyObject, _ depth: Int) -> AnyObject? {
-            if node.accessibilityIdentifier?() == identifier, node.accessibilityRole?() == .button { return node }
-            guard depth < 20 else { return nil }
+            if node.accessibilityIdentifier?() == identifier { return node }
+            guard depth < 40 else { return nil }
             return (node.accessibilityChildren?() ?? []).lazy.compactMap { find($0 as AnyObject, depth + 1) }.first
         }
-        return (window.toolbar?.items ?? []).compactMap(\.view).lazy.compactMap { find($0, 0) }.first
+        return roots.lazy.compactMap { find($0, 0) }.first
     }
 
     /// Toggles: a second call expands it again.
