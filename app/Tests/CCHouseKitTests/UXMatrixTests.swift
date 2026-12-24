@@ -1516,6 +1516,7 @@ final class UXMatrixTests: XCTestCase {
             ("desktop-grant-stopped", .init(diskMismatch: true, canGrant: true, stopped: true), .disabled, .hidden),
             ("desktop-grant-running", .init(diskMismatch: true, canGrant: true), .disabled, .hidden),
             ("desktop-grant-scheduled", .init(diskMismatch: true, canGrant: true, grantScheduled: true), .disabled, .hidden),
+            ("desktop-install-incomplete", .init(installed: true, installationIncomplete: true), .disabled, .hidden),
             ("desktop-install-conflict", .init(installed: true, installationConflict: true), .disabled, .hidden),
             ("disk-mismatch-running", .init(diskMismatch: true), .disabled, .hidden),
             ("disk-mismatch-stopped", .init(diskMismatch: true, stopped: true), .disabled, .hidden),

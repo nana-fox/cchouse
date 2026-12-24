@@ -78,6 +78,7 @@ extension AccountRuntime {
             store.release(permit)
         }
         plugins.configurationChanged()
+        applyDeferredDesktopGrant()
     }
 
     func ownsPluginStopPermit(_ permit: OperationPermit) -> Bool {
@@ -101,6 +102,7 @@ extension AccountRuntime {
         plugins.permissionChanged()
         desktopApps.permissionChanged()
         desktopApps.operationFinished()
+        applyDeferredDesktopGrant()
     }
 
     /// An alert can outlive a concurrent CLI start. Never change the binding of a live VM.
@@ -109,6 +111,7 @@ extension AccountRuntime {
         guard !admissionClosed, lifecycleRefusal == nil, pluginEdit == nil,
               grant == desktopApps.presentation.grant else { throw DesktopAppError.busy }
         if vmState == .running || vmState == .starting {
+            desktopGrantFailed = false
             deferredDesktopGrant = grant
             return
         }
@@ -118,14 +121,28 @@ extension AccountRuntime {
             finishOperation(permit)
         }
         try requireStopped(permit)
+        deferredDesktopGrant = nil
         try store.authorizeDesktop(grant, owner: permit)
+        desktopGrantFailed = false
     }
 
-    func applyDeferredDesktopGrant() {
-        guard vmState == .stopped, let grant = deferredDesktopGrant else { return }
+    func applyDeferredDesktopGrant(afterBinding binding: OperationPermit? = nil) {
+        guard let grant = deferredDesktopGrant, !admissionClosed, vmState == .stopped, vm == nil,
+              operation == binding, pluginEdit == nil, !stopWedged, !permitReleaseAwaitsStop,
+              !MediaOccupancy.shared.occupies(paths.accountDir(id)) else { return }
         deferredDesktopGrant = nil
-        do { try authorizeDesktop(grant) }
-        catch { lastError = DesktopAppUX.grantFailure }
+        do {
+            if let binding {
+                try requireStopped(binding)
+                defer { desktopApps.refreshRegistration() }
+                try store.authorizeDesktopAfterBinding(grant, binding: binding)
+            } else {
+                try authorizeDesktop(grant)
+            }
+        } catch {
+            // The next start clears ordinary VM errors, including during a binding restart.
+            desktopGrantFailed = true
+        }
     }
 
     func requireStopped(_ permit: OperationPermit) throws {
@@ -161,10 +178,7 @@ extension AccountRuntime {
             self.registerOperationCancel(nil)
             do {
                 try self.requireStopped(permit)
-                if kind == .restart {
-                    self.finishOperation(permit)
-                    self.applyDeferredDesktopGrant()
-                }
+                if kind == .restart { self.finishOperation(permit) }
                 try perform(permit)
             } catch {
                 self.finishOperation(permit)

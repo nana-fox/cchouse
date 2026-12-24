@@ -33,6 +33,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         var diskMismatch = false
         var canGrant = false
         var grantScheduled = false
+        var installationIncomplete = false
         var installationConflict = false
         var recordUnreadable = false
         var revoked = false
@@ -65,7 +66,6 @@ struct DesktopAppRowSpec: Equatable, Codable {
         case retryUpgrade
         case openBrowser
         case revealUpgradeLog
-        case catalog
 
         var title: String {
             switch self {
@@ -81,7 +81,6 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case .recheckCatalog: "重新检查"
             case .openBrowser: "使用浏览器"
             case .revealUpgradeLog: "查看日志"
-            case .catalog: "扩展管理…"
             }
         }
 
@@ -106,7 +105,6 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case "重新检查": self = .recheckCatalog
             case "使用浏览器": self = .openBrowser
             case "查看日志": self = .revealUpgradeLog
-            case "扩展管理…": self = .catalog
             default:
                 throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown Remedy: \(value)")
             }
@@ -147,15 +145,18 @@ struct DesktopAppRowSpec: Equatable, Codable {
         }
         if f.libraryUnreadable { return row("无法读取已安装的应用", red: true, remedy: .reload) }
         if f.recordUnreadable { return row("应用状态无法读取", red: true) }
+        if f.installationIncomplete {
+            return row("应用安装未完成，暂不可用", note: "请稍后再试。")
+        }
+        if f.installationConflict {
+            return row("无法核对已安装的版本", red: true, note: "请保留当前环境并联系支持。")
+        }
         if f.revoked {
             return row("此版本已停用", f.update && !f.knownActive && f.operation == nil &&
                        !f.restartRequired && !f.memoryRequired && f.network == nil &&
                        f.environment == nil && f.waiting == nil ? .chooseUpdate : .disabled)
         }
         if let operation = f.operation { return row(operation) }
-        if f.installationConflict {
-            return row("无法核对已安装的版本", red: true, note: "请在扩展管理中移除应用后重新安装。", remedy: .catalog)
-        }
         if f.restartRequired { return row("重启环境后可用", remedy: .restart) }
         if f.memoryRequired { return row("环境内存不足") }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }

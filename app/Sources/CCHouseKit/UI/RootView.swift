@@ -394,7 +394,10 @@ struct WorkspaceView: View {
                     }
                 case .error(let err)?:
                     errorBanner(err) {
-                        Button("好") { rt.lastError = nil }.buttonStyle(.cc)
+                        Button("好") {
+                            if rt.lastError != nil { rt.lastError = nil }
+                            else { rt.desktopGrantFailed = false }
+                        }.buttonStyle(.cc)
                     }
                 case .browserOpened?:
                     BrowserOpenedBanner(rt: rt)

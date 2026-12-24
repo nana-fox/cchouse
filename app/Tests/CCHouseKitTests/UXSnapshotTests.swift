@@ -2501,6 +2501,7 @@ final class UXSnapshotTests: XCTestCase {
                 .init(diskMismatch: true, canGrant: true, stopped: true),
                 .init(diskMismatch: true, canGrant: true),
                 .init(diskMismatch: true, canGrant: true, grantScheduled: true),
+                .init(installed: true, installationIncomplete: true),
                 .init(installed: true, installationConflict: true)
             ]
             for (index, facts) in grants.enumerated() {

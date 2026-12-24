@@ -543,8 +543,9 @@ final class DesktopAppCoordinator {
         facts.canGrant = presentation.grant != nil
         facts.grantScheduled = rt.deferredDesktopGrant != nil
         if let entry, presentation.pending == nil, !diskMismatch {
-            facts.installationConflict = entry.install == .incomplete || (entry.install == .installed &&
-                (entry.version != installed?.version || entry.manifest != installed?.digest))
+            facts.installationIncomplete = entry.install == .incomplete
+            facts.installationConflict = entry.install == .installed &&
+                (entry.version != installed?.version || entry.manifest != installed?.digest)
         }
         facts.recordUnreadable = recordUnreadable
         facts.revoked = version.map { version in
@@ -1130,7 +1131,6 @@ final class DesktopAppCoordinator {
         case .retryUpgrade: retryAccountUpgrade(for: rt)
         case .openBrowser: model.setTab(.browser)
         case .revealUpgradeLog: revealUpgradeLog(for: rt)
-        case .catalog: model.presentGlobalSheet(.extensions)
         case .checkUpdate:
             if model.updater.availability.isAvailable {
                 model.checkForAppUpdates()

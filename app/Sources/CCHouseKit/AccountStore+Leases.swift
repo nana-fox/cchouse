@@ -21,6 +21,26 @@ extension AccountStore {
         }
     }
 
+    /// A NAT restart keeps its binding permit until the new VM answers. Lend its exclusive
+    /// slot synchronously, after the journal is gone, without admitting a competing operation.
+    func authorizeDesktopAfterBinding(_ grant: DesktopAppRegistration.Grant, binding: AccountTxn.Permit) throws {
+        try withAccountLock {
+            let id = binding.account
+            try requireOwner(id, binding, kind: .bind)
+            guard state(of: id, owner: binding) == .operating(binding),
+                  isFixedNodeLocked(id), try readConfig(id).network == .fixedNode else {
+                throw DesktopAppError.busy
+            }
+            let desktop = AccountTxn.Permit(account: id, kind: .desktopApps)
+            leases.owners[id] = desktop
+            defer {
+                // Quit revokes both permits. Never resurrect a revoked owner.
+                if leases.owners[id] == desktop { leases.owners[id] = binding }
+            }
+            try authorizeDesktop(grant, owner: desktop)
+        }
+    }
+
     func closeAccountWrites() {
         withAccountLock {
             leases.writesClosed = true

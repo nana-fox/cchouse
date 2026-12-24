@@ -134,14 +134,24 @@
     }
   },
   {
+    "id" : "desktop-install-incomplete",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "note" : "请稍后再试。",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "应用安装未完成，暂不可用"
+    }
+  },
+  {
     "id" : "desktop-install-conflict",
     "overviewVisible" : true,
     "spec" : {
       "exit" : "hidden",
-      "note" : "请在扩展管理中移除应用后重新安装。",
+      "note" : "请保留当前环境并联系支持。",
       "open" : "disabled",
       "red" : true,
-      "remedy" : "扩展管理…",
       "text" : "无法核对已安装的版本"
     }
   },

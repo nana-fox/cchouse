@@ -325,6 +325,38 @@ final class VolumeIdentityTests: XCTestCase {
         XCTAssertNil(attributeValue(file))
     }
 
+    func testGrantAttributeAndRenameFailuresLeaveOriginalIntact() throws {
+        let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
+        let directory = store.paths.accountDir(id)
+        try renumberRegistration(file)
+        XCTAssertEqual(removexattr(file.path, attribute, 0), 0)
+        let grant = try XCTUnwrap(DesktopAppRegistration.Grant(inspect(store), current: DesktopDiskIdentity(disk: store.paths.disk(id))))
+        let original = try Data(contentsOf: file)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        let owner = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+        defer { store.release(owner) }
+        var reachedRename = false
+        store.diskCheckpoint = { if $0 == "desktop.beforeRename" { reachedRename = true } }
+        func assertUnchanged() throws {
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertNil(attributeValue(file))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), names)
+            XCTAssertEqual(inspect(store), .diskMismatch(grant.previous))
+        }
+        // An immutable destination refuses renameat after the private file is synced.
+        XCTAssertEqual(chflags(file.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(file.path, 0) }
+        XCTAssertThrowsError(try store.authorizeDesktop(grant, owner: owner))
+        XCTAssertTrue(reachedRename)
+        try assertUnchanged()
+        XCTAssertEqual(chflags(file.path, 0), 0)
+        reachedRename = false
+        try denyEveryone("writeextattr,file_inherit,only_inherit", on: directory)
+        XCTAssertThrowsError(try store.authorizeDesktop(grant, owner: owner)) { XCTAssertTrue($0 is POSIXError) }
+        XCTAssertFalse(reachedRename)
+        try assertUnchanged()
+    }
+
     func testFailedGrantStagingLeavesOriginalAndRetryCreatesOneGeneration() throws {
         let store = try makeStore(), file = store.paths.accountDesktopAppsFile(id)
         let directory = store.paths.accountDir(id)

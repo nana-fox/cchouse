@@ -248,6 +248,7 @@ extension AccountRuntime {
         if vm == nil && vmState == .starting {
             vmState = .stopped
             bootText = nil
+            applyDeferredDesktopGrant()
         }
         pending.waiters.forEach { $0(.failure(error)) }
     }
@@ -337,6 +338,7 @@ extension AccountRuntime {
                 self.pendingStartYield = nil
                 self.vmState = .stopped
                 self.bootText = nil
+                self.applyDeferredDesktopGrant()
                 let waiters = pending.waiters
                 let fanout: (Result<Void, Error>) -> Void = { result in
                     waiters.forEach { $0(result) }
@@ -365,6 +367,7 @@ extension AccountRuntime {
             config = try store.load(id)
             let directory = paths.accountDir(id)
             let ordinary = owner == nil && bootNetworkOverride == nil && !desktopMaintenance
+            if ordinary { applyDeferredDesktopGrant() }
             let inspection = ordinary ? store.prepareDesktopRegistration(id)
                 : DesktopAppRegistration.inspect(in: directory, disk: paths.disk(id), root: paths.root)
             if ordinary, inspection == .unreadable,
@@ -884,8 +887,8 @@ extension AccountRuntime {
         }
         // A confirmed stop releases its disk claim; a quit teardown of an unstopped VM keeps it.
         MediaOccupancy.shared.refresh()
-        // Restart exchanges its permit for a desktop permit in runStoppedOperation.
-        if operation?.kind != .restart { applyDeferredDesktopGrant() }
+        // A stop owned by another operation defers this until its permit is released.
+        applyDeferredDesktopGrant()
         // Last: a waiter may start the next VM (restart).
         let stopped = stopWaiters
         stopWaiters.removeAll()

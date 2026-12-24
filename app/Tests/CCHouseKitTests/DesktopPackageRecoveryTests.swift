@@ -923,7 +923,11 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             XCTAssertEqual(try f.record(), original)
             if scenario == "absent" { XCTAssertNil(rt.desktopApps.presentation.installed) }
             if ["version", "manifest", "incomplete"].contains(scenario) {
-                XCTAssertEqual(f.model?.desktopRow(for: rt)?.spec.remedy, .catalog)
+                let row = try XCTUnwrap(f.model?.desktopRow(for: rt)?.spec)
+                XCTAssertEqual(row.open, .disabled)
+                XCTAssertNil(row.remedy)
+                XCTAssertFalse(row.note?.contains("移除应用后") == true)
+                XCTAssertEqual(row.text, scenario == "incomplete" ? "应用安装未完成，暂不可用" : "无法核对已安装的版本")
             }
         }
     }
