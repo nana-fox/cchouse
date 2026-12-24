@@ -702,8 +702,8 @@ struct MoreMenu: View {
         .background(MenuAnchor(view: anchor))
         .onAppear { if inToolbar { anchor.identifier = Self.toolbarAnchorID } }
         .disabled(!model.canPresentGlobalSheet)
-        .help(rt.config.displayName + " · " + rt.workspaceSidebarStatus)
-        .accessibilityLabel("环境菜单，" + rt.config.displayName + "，" + rt.workspaceSidebarStatus)
+        .help("\(rt.config.displayName) · \(rt.workspaceSidebarStatus)" as String)
+        .accessibilityLabel("环境菜单，\(rt.config.displayName)，\(rt.workspaceSidebarStatus)" as String)
     }
 
     private var toolbarLabel: some View {
