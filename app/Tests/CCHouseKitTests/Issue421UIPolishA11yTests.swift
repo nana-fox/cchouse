@@ -170,7 +170,7 @@ final class Issue421UIPolishA11yTests: XCTestCase {
 
         // 1. Folder removed while NSOpenPanel was open.
         XCTAssertEqual(
-            FolderRow.planReauthorization(existing: existingA, picked: snapA, in: [existingB],
+            FolderPolicy.planReauthorization(existing: existingA, picked: snapA, in: [existingB],
                                           shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                           dataRoot: dataRoot.path, home: fakeHome.path),
             .folderRemoved
@@ -178,7 +178,7 @@ final class Issue421UIPolishA11yTests: XCTestCase {
 
         // 2. Picking a directory already shared by another entry.
         XCTAssertEqual(
-            FolderRow.planReauthorization(existing: existingA, picked: snapB, in: [existingA, existingB],
+            FolderPolicy.planReauthorization(existing: existingA, picked: snapB, in: [existingA, existingB],
                                           shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                           dataRoot: dataRoot.path, home: fakeHome.path),
             .alreadyInList
@@ -186,14 +186,14 @@ final class Issue421UIPolishA11yTests: XCTestCase {
 
         // 3. Picking a DIFFERENT sensitive directory must NOT carry over previous sensitiveAck.
         XCTAssertEqual(
-            FolderRow.planReauthorization(existing: existingAWS, picked: snapSSH, in: [existingAWS],
+            FolderPolicy.planReauthorization(existing: existingAWS, picked: snapSSH, in: [existingAWS],
                                           shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                           dataRoot: dataRoot.path, home: fakeHome.path),
             .needsSensitiveConfirmation(.sensitive("~/.ssh"))
         )
 
         // 4. Reauthorizing the SAME sensitive directory preserves prior sensitiveAck.
-        let sameSensitive = FolderRow.planReauthorization(existing: existingAWS, picked: snapAWS, in: [existingAWS],
+        let sameSensitive = FolderPolicy.planReauthorization(existing: existingAWS, picked: snapAWS, in: [existingAWS],
                                                           shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                                           dataRoot: dataRoot.path, home: fakeHome.path)
         if case .replace(let replaced, let updated) = sameSensitive {
@@ -205,7 +205,7 @@ final class Issue421UIPolishA11yTests: XCTestCase {
         }
 
         // 5. Reauthorizing a normal directory resets sensitiveAck to false.
-        let normal = FolderRow.planReauthorization(existing: existingAWS, picked: snapA, in: [existingAWS],
+        let normal = FolderPolicy.planReauthorization(existing: existingAWS, picked: snapA, in: [existingAWS],
                                                    shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                                    dataRoot: dataRoot.path, home: fakeHome.path)
         if case .replace(_, let updated) = normal {
@@ -217,7 +217,7 @@ final class Issue421UIPolishA11yTests: XCTestCase {
         let blocked = try FolderPolicy.inspectInPlace(rawPath: FolderPolicy.normalize(dataRoot.path))
         let denied = FolderPolicy.makeFolder(blocked, existing: [], sensitiveAck: true)
         XCTAssertEqual(
-            FolderRow.planReauthorization(existing: denied, picked: blocked, in: [denied],
+            FolderPolicy.planReauthorization(existing: denied, picked: blocked, in: [denied],
                                           shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                           dataRoot: dataRoot.path, home: fakeHome.path),
             .blocked(FolderPolicy.Warning.dataDirectory.message)
@@ -225,8 +225,8 @@ final class Issue421UIPolishA11yTests: XCTestCase {
 
         let unacked = FolderPolicy.makeFolder(snapSSH, existing: [])
         let fresh = try FolderPolicy.inspectInPlace(rawPath: unacked.hostPath)
-        func plan(_ confirmation: FolderPolicy.Warning?) -> FolderRow.ReauthorizeDecision {
-            FolderRow.planReauthorization(existing: unacked, picked: fresh, in: [unacked],
+        func plan(_ confirmation: FolderPolicy.Warning?) -> FolderPolicy.ReauthorizeDecision {
+            FolderPolicy.planReauthorization(existing: unacked, picked: fresh, in: [unacked],
                                           shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                           dataRoot: dataRoot.path, home: fakeHome.path, confirmedWarning: confirmation)
         }
@@ -239,7 +239,7 @@ final class Issue421UIPolishA11yTests: XCTestCase {
         // Resolving the old path now must not transfer consent to a symlink target.
         try FileManager.default.removeItem(at: awsDir)
         try FileManager.default.createSymbolicLink(at: awsDir, withDestinationURL: sshDir)
-        let redirected = FolderRow.planReauthorization(existing: existingAWS, picked: snapSSH, in: [existingAWS],
+        let redirected = FolderPolicy.planReauthorization(existing: existingAWS, picked: snapSSH, in: [existingAWS],
                                                         shareRoot: FolderPolicy.guestShareRoot, samePath: false,
                                                         dataRoot: dataRoot.path, home: fakeHome.path)
         guard case .needsSensitiveConfirmation = redirected else { return XCTFail("Consent followed a link") }

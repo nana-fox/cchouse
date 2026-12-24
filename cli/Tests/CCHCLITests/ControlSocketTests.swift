@@ -581,10 +581,53 @@ final class ControlSocketTests: XCTestCase {
         }
     }
 
+    func testSharePromptRetriesWithOnlyTheAdvertisedReadOnlyLimit() throws {
+        for (readOnly, answer) in [(true, "y"), (true, "n"), (false, "y")] {
+            try withSocketRoot { root in
+                let paths = CCHPaths(root: root)
+                try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+                let listener = try bindSocket(paths.controlSocket.path)
+                defer { close(listener) }
+                XCTAssertEqual(listen(listener, 2), 0)
+                var master: Int32 = -1, slave: Int32 = -1
+                guard openpty(&master, &slave, nil, nil, nil) == 0 else { throw POSIXError(.ENOTTY) }
+                defer { close(master); close(slave) }
+                let p = process(root, ["-t", "attach", "chosen", "--", "pwd"])
+                let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+                p.standardInput = terminal
+                p.standardOutput = terminal
+                p.standardError = terminal
+                let ended = observe(p)
+                try p.run()
+                defer { killIfRunning(p) }
+                let peer = try acceptPeer(listener)
+                defer { close(peer) }
+                guard case .attachV2(_, let session) = try receiveRequest(peer) else { return XCTFail() }
+                XCTAssertEqual(session.share, .ask)
+                var fields: [String: Any] = ["folder_path": "/repo", "share_token": "1:2"]
+                if readOnly { fields["share_read_only"] = true }
+                XCTAssertTrue(IO.writeAll(peer, ControlResponse.error("unshared", code: "folder_unshared", extra: fields)))
+                let access = readOnly ? "只能读取，不能修改" : "可以读写"
+                let prompt = "当前目录 /repo 还没有共享给 chosen。共享后环境\(access)这个文件夹（之后不再询问）。\r\n共享并在这里运行？[Y/n] "
+                XCTAssertEqual(try readExactly(master, prompt.utf8.count), Data(prompt.utf8))
+                XCTAssertTrue(IO.writeAll(master, Data((answer + "\n").utf8)))
+                let retry = try acceptPeer(listener)
+                defer { close(retry) }
+                guard case .attachV2(_, let confirmed) = try receiveRequest(retry) else { return XCTFail() }
+                let allow = AttachShare.allow(FolderIdentity(dev: 1, ino: 2), readOnly: readOnly)
+                XCTAssertEqual(confirmed.share, answer == "y" ? allow : .skip)
+                XCTAssertTrue(IO.writeAll(retry, ControlResponse.error("done", code: "folder_changed")))
+                wait(for: [ended], timeout: 3)
+            }
+        }
+    }
+
     func testOldAppAndUnsharedNonInteractiveFailWithoutRetryOrStateWrite() throws {
         for (error, expected) in [(ControlResponse.error("unknown cmd attach_v2", code: "bad_request"), 125),
                                   (ControlResponse.error("unshared", code: "folder_unshared",
-                                    extra: ["folder_path": "/repo", "share_token": "1:2"]), 3)] {
+                                    extra: ["folder_path": "/repo", "share_token": "1:2"]), 3),
+                                  (ControlResponse.error("unshared", code: "folder_unshared",
+                                    extra: ["folder_path": "/repo", "share_token": "1:2", "share_read_only": true]), 3)] {
             try withSocketRoot { root in
                 let paths = CCHPaths(root: root)
                 try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)

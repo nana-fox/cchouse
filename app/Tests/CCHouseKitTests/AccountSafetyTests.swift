@@ -978,6 +978,68 @@ final class AccountSafetyTests: XCTestCase {
         throw RuntimeError("cch start did not exit")
     }
 
+    func testTerminalApprovalCannotWidenOrGuessAcrossBothControlRequests() async throws {
+        let store = try fixture()
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: project) }
+        let snap = try FolderPolicy.inspect(project.path)
+        var stale = FolderPolicy.makeFolder(snap, existing: [], readOnly: true, alias: "beta")
+        stale.hostIno = 0
+        var cfg = config(.offline)
+        cfg.sharedFolders = [stale]
+        try store.save(cfg)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let socket = store.paths.controlSocket.path
+        let approved = AttachShare.allow(snap.identity, readOnly: true)
+        var writable = stale
+        writable.readOnly = false
+        var duplicate = writable
+        duplicate.id = "duplicate"
+        duplicate.guestMount += "-2"
+
+        for strict in [false, true] {
+            func request(_ share: AttachShare, tty: Bool = true) -> ControlRequest {
+                if strict {
+                    return .attachV2(id, AttachV2(cols: 80, rows: 24, tty: tty, stdin: tty ? nil : .null,
+                                                  cwd: .host(project.path), exec: ["pwd"], share: share))
+                }
+                return .attach(id, cols: 80, rows: 24, cwd: project.path, exec: [], share: share)
+            }
+            rt.config.sharedFolders = [stale]
+            rt.folderIssues[stale.id] = "changed"
+            let before = try Data(contentsOf: store.paths.configFile(id))
+            let prompt = try await Self.control(request(.ask), socket: socket)
+            XCTAssertEqual(prompt.code, "folder_unshared")
+            XCTAssertEqual(prompt.shareReadOnly, true)
+            XCTAssertEqual(prompt.shareToken, AttachShare.token(snap.identity))
+            if strict {
+                let pipe = try await Self.control(request(.ask, tty: false), socket: socket)
+                XCTAssertEqual(pipe.code, "folder_unshared")
+            }
+            rt.folderIssues = [:]
+            // Removed, made writable, or already remounted writable while the question was open.
+            for records in [[], [writable], [FolderPolicy.makeFolder(snap, existing: [])]] {
+                rt.config.sharedFolders = records
+                let refusal = try await Self.control(request(approved), socket: socket)
+                XCTAssertTrue(refusal.error?.contains("重新运行") == true)
+                XCTAssertEqual(rt.config.sharedFolders, records)
+            }
+            rt.config.sharedFolders = [stale, duplicate]
+            for choice in [AttachShare.ask, approved, .allow(snap.identity)] {
+                let ambiguous = try await Self.control(request(choice), socket: socket)
+                XCTAssertTrue(ambiguous.error?.contains("文件夹访问") == true)
+                XCTAssertNil(ambiguous.shareToken)
+            }
+            XCTAssertEqual(rt.config.sharedFolders, [stale, duplicate])
+            XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), before)
+            XCTAssertEqual(rt.vmState, .stopped)
+        }
+    }
+
     func testControlSocketRefusesPTYSSHAndAnApprovedShareDuringReset() async throws {
         _ = NSApplication.shared
         let store = try fixture()

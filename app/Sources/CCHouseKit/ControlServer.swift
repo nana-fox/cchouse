@@ -639,6 +639,24 @@ final class ControlServer {
 
     private static let cwdUnavailable = ControlResponse.error("工作目录不可用或未获授权", code: "cwd_unavailable")
 
+    private static func changedApproval(_ share: AttachShare) -> Data {
+        if case .allow(_, true) = share {
+            return ControlResponse.error(AttachCwd.approvalChanged, code: "folder_changed")
+        }
+        return ControlResponse.error("确认后目录已变化，请重新授权", code: "folder_changed")
+    }
+
+    private static func sharePrompt(_ snap: FolderSnapshot, rt: AccountRuntime, message: String) -> Data {
+        var fields: [String: Any] = ["folder_path": FolderPolicy.display(snap.realPath),
+                                     "share_token": AttachShare.token(snap.identity)]
+        do {
+            if try rt.terminalFolder(for: snap)?.readOnly == true { fields["share_read_only"] = true }
+        } catch {
+            return ControlResponse.error("\(error)", code: "cwd_unavailable")
+        }
+        return ControlResponse.error(message, code: "folder_unshared", extra: fields)
+    }
+
     private func strictCwd(_ session: AttachV2, rt: AccountRuntime, model: AppModel) -> AttachCwd.StrictOutcome {
         AttachCwd.strict(session.cwd, share: session.share, tty: session.tty,
                          folders: rt.config.sharedFolders.filter { rt.folderIssues[$0.id] == nil },
@@ -663,13 +681,15 @@ final class ControlServer {
         switch intent {
         case .unavailable: finish(fd, Self.cwdUnavailable); return
         case .changed:
-            finish(fd, ControlResponse.error("确认后目录已变化，请重新授权", code: "folder_changed")); return
+            finish(fd, Self.changedApproval(session.share)); return
         case .ask(let snapshot):
-            finish(fd, ControlResponse.error("当前目录尚未共享给该环境", code: "folder_unshared",
-                   extra: ["folder_path": FolderPolicy.display(snapshot.realPath),
-                           "share_token": AttachShare.token(snapshot.identity)]))
+            finish(fd, Self.sharePrompt(snapshot, rt: rt, message: "当前目录尚未共享给该环境"))
             return
-        case .home, .guestPath, .mounted, .share: break
+        case .share(let snap):
+            // Refuse stale consent before boot. The actual write repeats this check after boot.
+            do { _ = try rt.approvedTerminalFolder(for: snap, approval: session.share) }
+            catch { finish(fd, ControlResponse.error("\(error)", code: "folder_changed")); return }
+        case .home, .guestPath, .mounted: break
         }
         let pending = reserveSession(fd, rt, strict: true)
         let open: (Result<VZVirtualMachine, Error>) -> Void = { result in
@@ -725,13 +745,17 @@ final class ControlServer {
                 let fresh = strictCwd(session, rt: rt, model: model)
                 if fresh == .share(approved) {
                     do {
-                        _ = try rt.addFolder(approved)
+                        _ = try rt.shareFromTerminal(approved, approval: session.share)
                         model.notifySamePathFolderChange(rt)
                     } catch let issue as SamePathPolicy.Issue {
                         finish(fd, ControlResponse.error(issue.description, code: "cwd_unavailable")); return
+                    } catch let issue as RuntimeError {
+                        finish(fd, ControlResponse.error(issue.description, code: "folder_changed")); return
                     } catch {
                         finish(fd, ControlResponse.error("目录已变化或无法共享", code: "folder_changed")); return
                     }
+                } else if case .changed = fresh {
+                    finish(fd, Self.changedApproval(session.share)); return
                 } else if case .mounted = fresh {
                     guard case .host(let path) = session.cwd, (try? FolderPolicy.inspect(path)) == approved else {
                         finish(fd, Self.cwdUnavailable); return
@@ -851,17 +875,15 @@ final class ControlServer {
         case .home(let notice): return .success((nil, notice))
         case .ask(let snap):
             let shown = FolderPolicy.display(snap.realPath)
-            return .failure(Refusal(data: ControlResponse.error(
-                "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「文件夹访问」里添加。",
-                code: "folder_unshared", extra: ["folder_path": shown, "share_token": AttachShare.token(snap.identity)])))
+            let message = "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「文件夹访问」里添加。"
+            return .failure(Refusal(data: Self.sharePrompt(snap, rt: rt, message: message)))
         case .unavailable:
             return .failure(Refusal(data: Self.cwdUnavailable))
         case .refuse(let m):
             return .failure(Refusal(data: ControlResponse.error(m, code: "folder_changed")))
         case .share(let snap):
             do {
-                // Same checks as the app's 添加 path (revalidate + pin inside AccountRuntime.addFolder).
-                let f = try rt.addFolder(snap)
+                let f = try rt.shareFromTerminal(snap, approval: share)
                 model.showToast("已共享 \(FolderPolicy.display(snap.realPath)) → \(FolderPolicy.guestDisplay(f.guestMount))（来自终端）")
                 return .success((f.guestMount, nil))
             } catch {

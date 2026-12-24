@@ -124,15 +124,16 @@ func runAttach(_ account: AccountID) -> Never {
             let driver = AttachSession(socket: connection.fd, tty: session.tty, stdin: session.stdin, pasteHandler: pasteHandler)
             let result = withExtendedLifetime(connection) { driver.run() }
             exit(result)
-        } catch ClientError.folderUnshared(let path, let identity, _) where !answered {
+        } catch ClientError.folderUnshared(let path, let identity, let readOnly, _) where !answered {
             guard session.tty, stdinTTY, isatty(STDERR_FILENO) == 1 else {
                 fail(SharePrompt.nonInteractive(path: path, account: account.rawValue), code: 3)
             }
             answered = true
-            guard CLIOutput.write(Data(SharePrompt.question(path: path, account: account.rawValue).utf8), to: STDERR_FILENO) else {
+            let question = SharePrompt.question(path: path, account: account.rawValue, readOnly: readOnly)
+            guard CLIOutput.write(Data(question.utf8), to: STDERR_FILENO) else {
                 fail("无法显示共享确认", code: 125)
             }
-            session.share = SharePrompt.reply(readLine(strippingNewline: true), identity: identity)
+            session.share = SharePrompt.reply(readLine(strippingNewline: true), identity: identity, readOnly: readOnly)
         } catch ClientError.server(_, code: let code) where session.isVersionProbe && (code == "not_running" || code == "busy") {
             cachedVersion()
         } catch ClientError.server(let message, let code) {

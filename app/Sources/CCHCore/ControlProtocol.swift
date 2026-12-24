@@ -7,9 +7,21 @@ import Foundation
 public enum AttachShare: Equatable, Sendable {
     /// First attempt: an unshared directory is answered with `folder_unshared` (nothing is shared).
     case ask
-    case allow(FolderIdentity)
+    /// A read-only prompt is an upper bound even if the configuration changes before the retry.
+    case allow(FolderIdentity, readOnly: Bool = false)
     /// 「n」 / not now: run in the account home, share nothing.
     case skip
+
+    fileprivate func encode(into obj: inout [String: Any]) {
+        switch self {
+        case .ask: break
+        case .skip: obj["share"] = "skip"
+        case .allow(let id, let readOnly):
+            obj["share"] = "allow"
+            obj["share_token"] = Self.token(id)
+            if readOnly { obj["share_read_only"] = true }
+        }
+    }
 
     /// `"<dev>:<ino>"` on the wire (JSON numbers are not safe for 64-bit inode values).
     public static func token(_ id: FolderIdentity) -> String { "\(id.dev):\(id.ino)" }
@@ -89,11 +101,7 @@ public enum ControlRequest: Equatable, Sendable {
         if let a = account { obj["account"] = a.rawValue }
         if case .attach(_, let cols, let rows, let cwd, let exec, let share) = self {
             obj["cols"] = cols; obj["rows"] = rows; obj["cwd"] = cwd ?? NSNull(); obj["exec"] = exec
-            switch share {
-            case .ask: break
-            case .allow(let id): obj["share"] = "allow"; obj["share_token"] = AttachShare.token(id)
-            case .skip: obj["share"] = "skip"
-            }
+            share.encode(into: &obj)
         }
         if case .attachV2(_, let session) = self {
             obj["cols"] = session.cols
@@ -104,11 +112,8 @@ public enum ControlRequest: Equatable, Sendable {
             obj["exec"] = session.exec
             obj["required_caps"] = session.requiredCaps
             obj["env"] = session.env
-            switch session.share {
-            case .ask: obj["share"] = "ask"
-            case .allow(let id): obj["share"] = "allow"; obj["share_token"] = AttachShare.token(id)
-            case .skip: obj["share"] = "skip"
-            }
+            obj["share"] = "ask"
+            session.share.encode(into: &obj)
         }
         if case .pasteClipboardImage(_, let token) = self { obj["paste_token"] = token }
         if case .guestClipboardSet(_, let text) = self { obj["text"] = text }
@@ -150,6 +155,10 @@ public enum ControlRequest: Equatable, Sendable {
             return parsePlugin(cmd, obj: obj, line: line)
         }
         guard let raw = obj["account"] as? String, let id = AccountID(raw) else { return .failure(.badAccount) }
+        if let flag = obj["share_read_only"], cmd == "attach" || cmd == "attach_v2" {
+            guard obj["share"] as? String == "allow", let value = flag as? NSNumber,
+                  CFGetTypeID(value) == CFBooleanGetTypeID() else { return .failure(.badArgs("invalid share_read_only")) }
+        }
         switch cmd {
         case "start": return .success(.start(id))
         case "stop": return .success(.stop(id))
@@ -173,7 +182,7 @@ public enum ControlRequest: Equatable, Sendable {
                 guard let t = obj["share_token"] as? String, let ident = AttachShare.identity(token: t) else {
                     return .failure(.badArgs("share=allow needs share_token"))
                 }
-                share = .allow(ident)
+                share = .allow(ident, readOnly: obj["share_read_only"] as? Bool == true)
             default: return .failure(.badArgs("bad share"))
             }
             return .success(.attach(id, cols: cols, rows: rows, cwd: obj["cwd"] as? String, exec: exec, share: share))
@@ -231,7 +240,7 @@ public enum ControlRequest: Equatable, Sendable {
 
     private static func parseAttachV2(_ obj: [String: Any], account: AccountID) -> Result<Self, ParseError> {
         let keys: Set<String> = ["cmd", "account", "cols", "rows", "tty", "stdin", "cwd", "exec",
-                                 "share", "share_token", "required_caps", "env"]
+                                 "share", "share_token", "share_read_only", "required_caps", "env"]
         guard Set(obj.keys).isSubset(of: keys),
               let tty = obj["tty"] as? NSNumber, CFGetTypeID(tty) == CFBooleanGetTypeID(),
               let cols = strictDimension(obj["cols"], tty: tty.boolValue),
@@ -254,7 +263,7 @@ public enum ControlRequest: Equatable, Sendable {
         case ("skip", nil) where tty.boolValue: share = .skip
         case ("allow", let token as String) where tty.boolValue:
             guard let identity = AttachShare.identity(token: token) else { return .failure(.badArgs("invalid share token")) }
-            share = .allow(identity)
+            share = .allow(identity, readOnly: obj["share_read_only"] as? Bool == true)
         default: return .failure(.badArgs("invalid share choice"))
         }
         return .success(.attachV2(account, AttachV2(cols: cols, rows: rows, tty: tty.boolValue, stdin: stdin,
@@ -375,6 +384,7 @@ public enum ControlResponse {
         /// `folder_unshared`: the directory (`~/…` form) and its identity token for `share: allow`.
         public var folderPath: String?
         public var shareToken: String?
+        public var shareReadOnly: Bool?
         public var mode: String?
         public var caps: [String]?
         public var cgroupReap: Bool?
@@ -436,6 +446,7 @@ public enum ControlResponse {
                       accountCount: obj["account_count"] as? Int,
                       cwd: obj["cwd"] as? String, notice: obj["notice"] as? String,
                       folderPath: obj["folder_path"] as? String, shareToken: obj["share_token"] as? String,
+                      shareReadOnly: obj["share_read_only"] as? Bool,
                       mode: obj["mode"] as? String, caps: obj["caps"] as? [String],
                       cgroupReap: (obj["cgroup_reap"] as? NSNumber).flatMap {
                           CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil

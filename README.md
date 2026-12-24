@@ -60,7 +60,7 @@ curl -fsSL https://cchouse.app/install.sh | bash
 - 暂停、更换环境网络、网络组件退出或 Mac 换网后，独立网络在 1 秒内停止转发。上游静默失联时，从首笔等待回包的业务请求起 20 秒内判定，确认后 1 秒内停止转发。空闲时绿点表示最近状态。[网络设置与检测](https://cchouse.app/docs/network)
 - **环境内运行与扩展本机接入**：在环境内置终端或通过 `cch claude` 运行时，请求直接经环境的独立网络网关与固定出口节点发出，不修改 `ANTHROPIC_BASE_URL`，也不在 Mac 暴露本地代理入口；服务扩展的「接入本机 Claude Code」则经本地 `127.0.0.1` 代理将本机请求转发进环境，二者隔离边界不同（详见[使用扩展](docs/plugins-user-guide.md)）。
 - 环境配置保存在本机。正式版客户端默认每天通过 Mac 本机网络向 `https://cchouse.app/appcast.xml` 自动检查一次更新（仅带常规 User-Agent，不收集设备或系统画像 `SUEnableSystemProfiling=NO`，不经过任何环境网关；可在「设置」随时关闭）。此外，Mac 会联网下载组件、生成备份链接时上传加密后的备份文件，环境内的浏览器、Claude 和其他工具会向所用服务发送请求。
-- 项目文件夹允许读写。请只授权需要的目录。环境写入的 `.git/hooks`、`.envrc` 和 `.vscode/tasks.json` 等文件可能在 Mac 上被执行。
+- 新添加的项目文件夹默认允许读写。如果原文件夹被移走并在原路径重建，进入该目录运行 `cch` 并确认重新共享后，原共享名称和访问权限会保留，只读文件夹仍为只读。请只授权需要的目录。环境写入的 `.git/hooks`、`.envrc` 和 `.vscode/tasks.json` 等文件可能在 Mac 上被执行。
 - **职责边界**：cchouse 提供隔离环境与零直连网络路由；Claude 账号的注册、计费与支付环境卫生由用户自行负责。
 
 ## 备份、恢复与卸载
