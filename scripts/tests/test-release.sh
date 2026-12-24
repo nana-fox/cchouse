@@ -3,6 +3,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 -u -I - "$ROOT" <<'PY'
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
 import json
 import os
@@ -334,7 +336,43 @@ if lost:
     sys.exit(lost[1])
 '''
 
-with tempfile.TemporaryDirectory() as temp:
+pool = ThreadPoolExecutor(min(4, os.cpu_count() or 2))
+pending = []
+
+
+@contextlib.contextmanager
+def workers():
+    try:
+        yield
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+def later(label, check, *args, **kwargs):
+    """Check an independent case on a worker thread. settle() waits for it."""
+    pending.append((label, pool.submit(check, *args, **kwargs)))
+
+
+def passed(message):
+    """Print once every case queued before it has passed."""
+    pending.append((message, None))
+
+
+def settle():
+    """Finish all queued cases. Cases with time limits or signals call this first, so they run alone."""
+    for label, check in pending:
+        if check is None:
+            print(label)
+            continue
+        try:
+            check.result()
+        except BaseException:
+            print(f"FAIL {label}", file=sys.stderr)
+            raise
+    pending.clear()
+
+
+with tempfile.TemporaryDirectory() as temp, workers():
     root = Path(temp)
     for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust", "docs/releases"):
         (root / directory).mkdir(parents=True)
@@ -652,7 +690,6 @@ fi
 case "${SKIP_SLEEP:-}:$1" in 1:[0-9]|1:[0-9][0-9]) exit 0 ;; esac
 exec /bin/sleep "$@"
 ''')
-    l2_stub_cfg = root / "scripts/m1-gate-stub-config.json"
     script("scripts/m1-gate.sh", r'''
 exec python3 -I - "$(cd "$(dirname "$0")" && pwd)/m1-gate-stub-config.json" "$@" <<'STUB_PY'
 import hashlib, json, os, signal, subprocess, sys, time
@@ -762,6 +799,17 @@ else:
 STUB_PY
 ''')
 
+    def checkout(area):
+        """Give a case its own copy of the fixture checkout, so cases can run side by side."""
+        tree = area / "tree"
+        tree.mkdir()
+        for item in ("LICENSE", "THIRD_PARTY_NOTICES.md", "app", "docs", "fixture-aarch64-elf", "guest-image", "rust", "scripts", "toolchain"):
+            if (root / item).is_dir():
+                shutil.copytree(root / item, tree / item, symlinks=True)
+            else:
+                shutil.copy2(root / item, tree)
+        return tree
+
     def run(case, publish=False, evidence=True, m1_evidence=None, wait_for_m1=None, version_tag=tag,
             recovery_mode=None, extra_flags=(), receipt_mode=None, auto_writer=True,
             evidence_timeout=None, recovery_flags=(), **overrides):
@@ -770,10 +818,9 @@ STUB_PY
         m1_evidence = (not light) if m1_evidence is None else m1_evidence
         wait_for_m1 = (not light) if wait_for_m1 is None else wait_for_m1
         smoke_mode = "full" if not light or "--with-smoke" in extra_flags else "layout-only"
-        shutil.rmtree(root / "app/build", ignore_errors=True)
-        shutil.rmtree(root / "staged.app", ignore_errors=True)
         area = root / case
         area.mkdir()
+        tree = checkout(area)
         state = area / "state.json"
         state.write_text(json.dumps(dict(local=case == "local", remote=case == "remote", draft=False, public=False)))
         events = area / "events.jsonl"
@@ -847,7 +894,7 @@ STUB_PY
             plist_data["SUPublicEDKey"] = ""
         elif publish or case in ("dry-run-with-sparkle", "dry-run-with-sparkle-ok"):
             plist_data["SUPublicEDKey"] = ed_pub_b64
-        (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(plist_data))
+        (tree / "app/Resources/Info.plist").write_bytes(plistlib.dumps(plist_data))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    CCH_SPARKLE_ARCHIVE=str(sparkle_archive),
@@ -867,7 +914,7 @@ STUB_PY
             flags += ["--m1-evidence", proof]
         if (publish and case != "missing-notes") or case in ("dry-run-with-sparkle", "dry-run-with-sparkle-ok"):
             flags += ["--notes-file", notes]
-        command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags, *extra_flags]
+        command = ["bash", tree / "scripts/release.sh", version_tag, "--out", output, *flags, *extra_flags]
         if publish and wait_for_m1:
             timeout_arg = evidence_timeout if evidence_timeout is not None else ("8" if case == "late-evidence" else "1")
             command += ["--wait-for-m1", "--evidence-timeout", str(timeout_arg)]
@@ -944,7 +991,7 @@ STUB_PY
             if case in ("recovery-interrupt", "recovery-kill", "abort-interrupt"):
                 assert before["draft"] and before["local"] and before["remote"], before
             state.write_text(json.dumps(dict(before, resume=True)))
-            result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, recovery_mode, "--out", output,
+            result = subprocess.run(["bash", tree / "scripts/release.sh", version_tag, recovery_mode, "--out", output,
                                      "--run-tests", "--evidence-timeout", "5", *recovery_flags], stdin=subprocess.DEVNULL, env=env,
                                     text=True, capture_output=True, timeout=30)
             if case == "resume-evidence":
@@ -981,8 +1028,9 @@ STUB_PY
             assert lines.count(step) == 1 and lines.index(step) < start, (step, lines)
         assert all(f"ran {test}" not in lines for test in shell_tests if test not in ran), lines
         # Script tests yield the CPU to the time-limited App and CLI tests.
-        swift_nice = int((root / ".swift-nice").read_text())
-        assert int((root / ".shell-nice").read_text()) >= min(20, swift_nice + 10), swift_nice
+        tree = output.parent / "tree"
+        swift_nice = int((tree / ".swift-nice").read_text())
+        assert int((tree / ".shell-nice").read_text()) >= min(20, swift_nice + 10), swift_nice
         cli_idx = lines.index("reached-tests cli")
         last_shell_idx = max(lines.index(f"ran {test}") for test in ran)
         stage_audits = [i for i, line in enumerate(lines) if line == "ran-privacy-audit" and cli_idx < i < start]
@@ -1016,7 +1064,7 @@ STUB_PY
             assert not state.get("signed_image"), events
         if case == "wrong-tag-after-push":
             assert not any(e[:3] == ["gh", "release", "create"] for e in events), events
-        print(f"PASS phase guard {case}")
+        print(f"PASS phase guard {case}\n", end="")
 
     specific_guard = os.environ.get("TEST_RELEASE_GUARD")
     if specific_guard:
@@ -1029,7 +1077,7 @@ STUB_PY
         result, output, events, state = run(case, publish=True)
         assert result.returncode != 0 and "no matching ci.yml push run" in result.stderr, (case, result)
         assert state["fetches"] == 1 and not git_mutations(events) and not output.exists(), events
-        print(f"PASS CI field guard {case}")
+        print(f"PASS CI field guard {case}\n", end="")
 
     specific_ci_field = os.environ.get("TEST_RELEASE_CI_FIELD")
     if specific_ci_field:
@@ -1076,7 +1124,7 @@ STUB_PY
         print("PASS light receipt states layout-only refusal scope")
         sys.exit(0)
 
-    for case in ("default", "explicit", "light-dry-run"):
+    def check_dry_run(case):
         result, output, events, state = run(case)
         assert result.returncode == 0, result
         assert "built-rust" in result.stdout and "reached-tests" in result.stdout
@@ -1094,7 +1142,14 @@ STUB_PY
         assert record["real_mac"]["m1_l2"] == ("not-covered" if light else "pending")
         assert record["release_smoke"]["mode"] == ("layout-only" if light else "full")
         assert record["real_mac"]["fresh_install"] == ("not-covered" if light else "pass")
-    print("PASS default and explicit dry-run avoid remote writes and notarization; smoke mode follows the tier")
+    for case in ("default", "explicit", "light-dry-run"):
+        later(case, check_dry_run, case)
+    passed("PASS default and explicit dry-run avoid remote writes and notarization; smoke mode follows the tier")
+
+    def check_preflight(case, message, kwargs):
+        result, output, events, _ = run(case, publish=True, **kwargs)
+        assert result.returncode != 0 and message in result.stderr, (case, result)
+        assert not output.exists() and not git_mutations(events) and "built-rust" not in result.stdout, result
 
     for case, message, kwargs in [
         ("local", "local tag already exists", {}),
@@ -1126,10 +1181,8 @@ STUB_PY
         ("private-notes", "release notes privacy audit failed", {}),
         ("light-stale-version", "Info.plist version must be 0.1.7", {}),
     ]:
-        result, output, events, _ = run(case, publish=True, **kwargs)
-        assert result.returncode != 0 and message in result.stderr, (case, result)
-        assert not output.exists() and not git_mutations(events) and "built-rust" not in result.stdout, result
-    print("PASS publish preflight refuses wrong main, CI, versions, missing heavy proof options and signing configuration")
+        later(case, check_preflight, case, message, kwargs)
+    passed("PASS publish preflight refuses wrong main, CI, versions, missing heavy proof options and signing configuration")
     failed, _, events, _ = run("light-rust-test-fails", publish=True)
     assert failed.returncode != 0 and "host test failed" in failed.stderr, failed
     assert "reached-app-build" not in failed.stdout and not git_mutations(events)
@@ -1145,6 +1198,7 @@ STUB_PY
                 return False
         return True
 
+    settle()
     # Either side failing stops the other at once; the other side here would sleep for 60 seconds.
     for case, message in (("light-shell-test-fails", "FAILED: scripts/tests/test-run-shell-tests.sh (exit 7,"),
                           ("swift-test-fails", "app test failed")):
@@ -1267,12 +1321,9 @@ STUB_PY
         "empty-bundle-pub-key": "DMG Info.plist is missing SUPublicEDKey",
     }
     for case in ci_field_cases:
-        assert_ci_field(case)
+        later(case, assert_ci_field, case)
 
-    for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-no-runtime", "bad-nested-timestamp", "bad-nested-team",
-                 "bad-sparkle-archive", "wrong-bundle-pub-key", "missing-bundle-pub-key", "empty-bundle-pub-key",
-                 "no-ticket", "gatekeeper-fails",
-                 "stale-commit", "wrong-bundle", "invalid-runtime", "missing-musl", *evidence_refusals):
+    def check_refusal(case):
         kwargs = {"receipt_mode": "layout-only"} if case == "heavy-layout-only-smoke" else {}
         if case == "bad-sparkle-archive":
             kwargs["CCH_SPARKLE_ARCHIVE"] = str(bad_sparkle_archive)
@@ -1282,13 +1333,18 @@ STUB_PY
             assert specific_refusals[case] in result.stderr, (case, result)
         if case in ("dirty-before-sign", "head-before-sign"):
             assert not any(e[:2] == ["codesign", "--force"] for e in events), events
-    print("PASS changed checkout, signer, bundle, commit, runtime, smoke mode and digest-bound M1 gates")
+
+    for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "bad-nested-no-runtime", "bad-nested-timestamp", "bad-nested-team",
+                 "bad-sparkle-archive", "wrong-bundle-pub-key", "missing-bundle-pub-key", "empty-bundle-pub-key",
+                 "no-ticket", "gatekeeper-fails",
+                 "stale-commit", "wrong-bundle", "invalid-runtime", "missing-musl", *evidence_refusals):
+        later(case, check_refusal, case)
+    passed("PASS changed checkout, signer, bundle, commit, runtime, smoke mode and digest-bound M1 gates")
 
     for case in guards:
-        assert_guard(case)
+        later(case, assert_guard, case)
 
-    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion",
-                 "notes-readback", "latest-during-notes", *(f"bad-asset-{a}" for a in assets)):
+    def check_rollback(case):
         result, output, events, state = run(case, publish=True)
         assert result.returncode != 0 and output.exists() and git_mutations(events), (case, result)
         assert not any(state[k] for k in ("local", "remote", "draft", "public")), (case, state, result)
@@ -1297,7 +1353,10 @@ STUB_PY
             assert any("DELETE" in e for e in events), events
         if case.startswith("bad-asset-"):
             assert "draft assets must be exactly the verified DMG and SHA256SUMS digests" in result.stderr, result
-    print("PASS failed push, upload, asset digest of each file, notes readback and promotion roll back")
+    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion",
+                 "notes-readback", "latest-during-notes", *(f"bad-asset-{a}" for a in assets)):
+        later(case, check_rollback, case)
+    passed("PASS failed push, upload, asset digest of each file, notes readback and promotion roll back")
 
     result, output, events, state = run("success", publish=True)
     assert result.returncode == 0 and state["local"] and state["remote"] and state["public"] and not state["draft"], (result, state)
@@ -1361,7 +1420,7 @@ STUB_PY
     assert dry_items[1].findtext(f"{sparkle_ns}phasedRolloutInterval") == "86400"
     assert_local_tests(result, output, "heavy", "clean")
     assert log.index("END tests") < log.index("START app-build")
-    assert not list((root / "docs/releases").iterdir())
+    assert not list((output.parent / "tree/docs/releases").iterdir())
     steps = [["git", "tag"], ["git", "push"], ["gh", "release", "create"],
              ["gh", "api", "--hostname", "github.com", "repos/nana-fox/cchouse/releases/42/assets"],
              ["gh", "api", "--hostname", "github.com", "--method", "PATCH"]]
@@ -1387,10 +1446,13 @@ STUB_PY
     assert "Evidence dir " in reviewed.stdout and "SHA-256 " in reviewed.stdout, reviewed.stdout
     late, _, _, remote = run("late-evidence", publish=True)
     assert late.returncode == 0 and remote["public"], late
-    for case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg", "light-duplicate"):
+    def check_light_evidence(case):
         result, _, events, state = run(case, publish=True)
         assert not state["public"] and not git_mutations(events)
         assert result.returncode != 0 and "release evidence:" in result.stderr, result
+
+    for case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg", "light-duplicate"):
+        later(case, check_light_evidence, case)
     light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8")
     assert light.returncode == 0 and remote["public"], light
     assert_local_tests(light, output, "light", "incremental")
@@ -1421,6 +1483,7 @@ STUB_PY
     assert override.returncode == 0, override
     assert json.loads((output / "release-acceptance.json").read_text())["tier_reason"] == "display-only change"
     assert run("guest-rust-fails", publish=True)[0].returncode != 0
+    settle()
     t0 = time.monotonic()
     fast_guest = run("host-slow-guest-fail", publish=True)[0]
     assert fast_guest.returncode != 0 and time.monotonic() - t0 < 5.0, fast_guest
@@ -1458,25 +1521,40 @@ STUB_PY
         else:
             raise AssertionError(f"grandchild cargo PID {cpid} survived SIGTERM")
     print("PASS automatic smoke, L2 polling and timeout, light scope and flags, fail-fast Rust and local timing log")
-    recovered, _, _, remote = run("promotion-response-lost", publish=True)
-    assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)
-    preview, preview_out, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")
-    assert preview.returncode == 0 and remote["public"], (preview, remote)
-    preview_appcast = (preview_out / "appcast.xml").read_text()
-    assert "phasedRolloutInterval" not in preview_appcast and "<!-- sparkle-signatures:" in preview_appcast
-    subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(preview_out / "appcast.xml")],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    def check_promotion_answer():
+        recovered, _, _, remote = run("promotion-response-lost", publish=True)
+        assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)
+
+    def check_preview():
+        preview, preview_out, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")
+        assert preview.returncode == 0 and remote["public"], (preview, remote)
+        preview_appcast = (preview_out / "appcast.xml").read_text()
+        assert "phasedRolloutInterval" not in preview_appcast and "<!-- sparkle-signatures:" in preview_appcast
+        subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(preview_out / "appcast.xml")],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+    def check_recovery(case, public):
+        assert run(case, publish=True, recovery_mode="--resume")[3]["public"] == public
+
+    def check_resume_evidence():
+        # A kill before upload leaves no tag; the same signed image accepts delayed heavy evidence.
+        result, output, _, state = run("resume-evidence", publish=True, recovery_mode="--resume")
+        assert state["public"] and (output / name).read_bytes() == b"dmg stapled", result
+
+    def check_abort():
+        _, output, _, state = run("abort-interrupt", publish=True, recovery_mode="--abort")
+        assert not any(state[k] for k in ("local", "remote", "draft", "public")) and (output / "release-aborted").exists()
+
+    later("promotion-response-lost", check_promotion_answer)
+    later("preview", check_preview)
     for case in ("recovery-interrupt", "recovery-kill"):
-        assert run(case, publish=True, recovery_mode="--resume")[3]["public"]
+        later(case, check_recovery, case, True)
     for case in ("light-missing-tests", "resume-wrong-tests", "resume-legacy"):
-        assert not run(case, publish=True, recovery_mode="--resume")[3]["public"]
-    # A kill before upload leaves no tag; the same signed image accepts delayed heavy evidence.
-    result, output, _, state = run("resume-evidence", publish=True, recovery_mode="--resume")
-    assert state["public"] and (output / name).read_bytes() == b"dmg stapled", result
-    _, output, _, state = run("abort-interrupt", publish=True, recovery_mode="--abort")
-    assert not any(state[k] for k in ("local", "remote", "draft", "public")) and (output / "release-aborted").exists()
-    print("PASS interrupted uploads and timed-out evidence reconcile or resume without rebuilding")
-    print("PASS annotated tag, CI provenance, private receipts, and stable/prerelease promotion")
+        later(case, check_recovery, case, False)
+    later("resume-evidence", check_resume_evidence)
+    later("abort-interrupt", check_abort)
+    passed("PASS interrupted uploads and timed-out evidence reconcile or resume without rebuilding")
+    passed("PASS annotated tag, CI provenance, private receipts, and stable/prerelease promotion")
 
     # Every failure after notarization keeps the candidate. A resume runs what has no result yet and builds nothing.
     def resume(origin, case, version_tag=tag, **overrides):
@@ -1499,7 +1577,7 @@ STUB_PY
         # A formal release runs this test with its own signing key in the environment.
         if "SPARKLE_ED_KEY_FILE" not in overrides:
             env.pop("SPARKLE_ED_KEY_FILE", None)
-        result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, "--resume", "--out", area / "output",
+        result = subprocess.run(["bash", area / "tree/scripts/release.sh", version_tag, "--resume", "--out", area / "output",
                                  "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env, text=True,
                                 capture_output=True, timeout=70)
         events = [json.loads(line) for line in (area / "events.jsonl").read_text().splitlines()[prior:]]
@@ -1527,129 +1605,160 @@ STUB_PY
         assert not (output / "release-smoke.json").exists() and (output / "release-state").is_file()
         return output
 
-    result, output, _, state = run("smoke-download-once", publish=True, SKIP_SLEEP="1")
-    log = (output / "release.log").read_text()
-    assert result.returncode == 0 and state["public"], result
-    assert "attempt 1/3 rc=75" in log and "starting over in 20s" in log and "attempt 2/3 rc=0" in log, log
+    def check_download_once():
+        result, output, _, state = run("smoke-download-once", publish=True, SKIP_SLEEP="1")
+        log = (output / "release.log").read_text()
+        assert result.returncode == 0 and state["public"], result
+        assert "attempt 1/3 rc=75" in log and "starting over in 20s" in log and "attempt 2/3 rc=0" in log, log
+
+    later("smoke-download-once", check_download_once)
 
     # Cached components are allowed only while the shipped manifest equals the previous release's, and acceptance checks it again.
-    for case, cached in (("same-components", True), ("changed-components", False), ("previous-manifest-unreadable", False)):
+    def check_components(case, cached):
         result, output, _, state = run(case, publish=True)
         assert result.returncode == 0 and state["public"], result
         assert ("--cached-components" in (root / case / "state.json.smoke-args").read_text()) == cached, case
         record = json.loads((output / "release-acceptance.json").read_text())
         assert record["release_smoke"]["components"] == ("cache" if cached else "download"), record
         assert f"Runtime components {'unchanged' if cached else 'changed or unknown'}" in (output / "release.log").read_text()
-    result, _, events, state = run("claims-cache", publish=True)
-    assert result.returncode != 0 and "cached components although the runtime manifest changed" in result.stderr, result
-    assert not git_mutations(events) and not state["public"], events
+
+    for case, cached in (("same-components", True), ("changed-components", False), ("previous-manifest-unreadable", False)):
+        later(case, check_components, case, cached)
+
+    def check_claims_cache():
+        result, _, events, state = run("claims-cache", publish=True)
+        assert result.returncode != 0 and "cached components although the runtime manifest changed" in result.stderr, result
+        assert not git_mutations(events) and not state["public"], events
+
+    later("claims-cache", check_claims_cache)
 
     # A download that never recovers stops after three attempts, again on resume, and passes only by really running.
-    output = stopped("smoke-download-down", 3)
-    refused(resume("smoke-download-down", "smoke-download-down"), "Candidate retained", 3)
-    refused(resume("smoke-download-down", "not-main"), "candidate must equal origin/main", 0)
-    refused(resume("smoke-download-down", "resume-other-commit"), "checkpoint requires its original version and commit", 0)
-    published(resume("smoke-download-down", "resumed"), 1)
-    assert json.loads((output / "release-acceptance.json").read_text())["release_smoke"]["mode"] == "full"
+    def check_smoke_download_down():
+        output = stopped("smoke-download-down", 3)
+        refused(resume("smoke-download-down", "smoke-download-down"), "Candidate retained", 3)
+        refused(resume("smoke-download-down", "not-main"), "candidate must equal origin/main", 0)
+        refused(resume("smoke-download-down", "resume-other-commit"), "checkpoint requires its original version and commit", 0)
+        published(resume("smoke-download-down", "resumed"), 1)
+        assert json.loads((output / "release-acceptance.json").read_text())["release_smoke"]["mode"] == "full"
+
+    later("smoke-download-down", check_smoke_download_down)
 
     # A real smoke failure is never retried. A planted receipt or a changed image is refused without running it.
-    output = stopped("smoke-fails", 1)
-    refused(resume("smoke-fails", "smoke-fails"), "Candidate retained", 1)
-    planted = output / "release-smoke.json"
-    planted.write_text(json.dumps(dict(dmg_sha256="0" * 64, app_commit=commit, mode="full", components="download")))
-    planted.chmod(0o600)
-    refused(resume("smoke-fails", "resumed"), "release smoke result does not match", 0)
-    planted.unlink()
+    def check_smoke_fails():
+        output = stopped("smoke-fails", 1)
+        refused(resume("smoke-fails", "smoke-fails"), "Candidate retained", 1)
+        planted = output / "release-smoke.json"
+        planted.write_text(json.dumps(dict(dmg_sha256="0" * 64, app_commit=commit, mode="full", components="download")))
+        planted.chmod(0o600)
+        refused(resume("smoke-fails", "resumed"), "release smoke result does not match", 0)
+        planted.unlink()
 
-    # A saved appcast must still carry our signature and describe this version, build and image.
-    saved_appcast = output / "appcast.xml"
-    good_appcast = saved_appcast.read_text()
-    unsigned = good_appcast.split("<!-- sparkle-signatures:", 1)[0]
+        # A saved appcast must still carry our signature and describe this version, build and image.
+        saved_appcast = output / "appcast.xml"
+        good_appcast = saved_appcast.read_text()
+        unsigned = good_appcast.split("<!-- sparkle-signatures:", 1)[0]
 
-    def signed(text, key=ed_key):
-        path = root / "resigned-appcast.xml"
-        path.write_text(text)
-        subprocess.check_call([str(sign_update_bin), "--ed-key-file", str(key), "--disable-signing-warning", str(path)],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        return path.read_text()
+        def signed(text, key=ed_key):
+            path = root / "resigned-appcast.xml"
+            path.write_text(text)
+            subprocess.check_call([str(sign_update_bin), "--ed-key-file", str(key), "--disable-signing-warning", str(path)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            return path.read_text()
 
-    other_image = root / "other.dmg"
-    other_image.write_bytes(b"dmg_stapled")
-    other_sig = subprocess.check_output([str(sign_update_bin), "--ed-key-file", str(ed_key), "-p", str(other_image)],
-                                        text=True, timeout=30).strip()
-    enclosure_sig = unsigned.split('sparkle:edSignature="', 1)[1].split('"', 1)[0]
-    for changed, message in [
-        (good_appcast.replace("Tested candidate", "Edited candidate"), "appcast signature does not match"),
-        (signed(unsigned, other_ed_key), "appcast signature does not match"),
-        (good_appcast + "<!-- appended -->\n", "exactly one signature block at its end"),
-        (unsigned + "<!-- sparkle-signatures: -->\n", "exactly one signature block at its end"),
-        (unsigned, "exactly one signature block at its end"),
-        (signed(unsigned.replace("0.1.7", "0.1.6")), "newest appcast item is not"),
-        (signed(unsigned.replace("<sparkle:version>8<", "<sparkle:version>9<")), "newest appcast item is not"),
-        (signed(unsigned.replace('length="11"', 'length="12"')), "newest appcast item is not"),
-        (signed(unsigned.replace(enclosure_sig, other_sig)), "appcast item signature does not match"),
-    ]:
-        assert changed != good_appcast
-        saved_appcast.write_text(changed)
-        refused(resume("smoke-fails", "resumed"), message, 0)
-    saved_appcast.write_text(good_appcast)
-    print("PASS resume verifies the signature, version and image of an existing appcast")
-    (output / name).chmod(0o600)
-    with (output / name).open("ab") as image:
-        image.write(b" changed")
-    refused(resume("smoke-fails", "resumed"), "candidate DMG changed during acceptance", 0)
+        other_image = root / "other.dmg"
+        other_image.write_bytes(b"dmg_stapled")
+        other_sig = subprocess.check_output([str(sign_update_bin), "--ed-key-file", str(ed_key), "-p", str(other_image)],
+                                            text=True, timeout=30).strip()
+        enclosure_sig = unsigned.split('sparkle:edSignature="', 1)[1].split('"', 1)[0]
+        for changed, message in [
+            (good_appcast.replace("Tested candidate", "Edited candidate"), "appcast signature does not match"),
+            (signed(unsigned, other_ed_key), "appcast signature does not match"),
+            (good_appcast + "<!-- appended -->\n", "exactly one signature block at its end"),
+            (unsigned + "<!-- sparkle-signatures: -->\n", "exactly one signature block at its end"),
+            (unsigned, "exactly one signature block at its end"),
+            (signed(unsigned.replace("0.1.7", "0.1.6")), "newest appcast item is not"),
+            (signed(unsigned.replace("<sparkle:version>8<", "<sparkle:version>9<")), "newest appcast item is not"),
+            (signed(unsigned.replace('length="11"', 'length="12"')), "newest appcast item is not"),
+            (signed(unsigned.replace(enclosure_sig, other_sig)), "appcast item signature does not match"),
+        ]:
+            assert changed != good_appcast
+            saved_appcast.write_text(changed)
+            refused(resume("smoke-fails", "resumed"), message, 0)
+        saved_appcast.write_text(good_appcast)
+        print("PASS resume verifies the signature, version and image of an existing appcast\n", end="")
+        (output / name).chmod(0o600)
+        with (output / name).open("ab") as image:
+            image.write(b" changed")
+        refused(resume("smoke-fails", "resumed"), "candidate DMG changed during acceptance", 0)
+
+    later("smoke-fails", check_smoke_fails)
 
     # The smoke mode chosen for the build is the one a resume runs.
-    stopped("light-smoke-fails", 1, extra_flags=("--with-smoke",))
-    planted = root / "light-smoke-fails/output/release-smoke.json"
-    planted.write_text(json.dumps(dict(dmg_sha256=digest, app_commit=commit, runtime=dict(disk_id=runtime["disk_id"],
-        version=runtime["manifest_version"], guestd_commit=commit), kind="packaged-runtime-smoke", mode="layout-only",
-        scenarios=dict(layout_2_refusal="pass"))))
-    planted.chmod(0o600)
-    refused(resume("light-smoke-fails", "resumed", smoke_mode="full"), "this release requires a full smoke, not 'layout-only'", 0)
-    planted.unlink()
-    published(resume("light-smoke-fails", "resumed", smoke_mode="full"), 1)
+    def check_light_smoke_fails():
+        stopped("light-smoke-fails", 1, extra_flags=("--with-smoke",))
+        planted = root / "light-smoke-fails/output/release-smoke.json"
+        planted.write_text(json.dumps(dict(dmg_sha256=digest, app_commit=commit, runtime=dict(disk_id=runtime["disk_id"],
+            version=runtime["manifest_version"], guestd_commit=commit), kind="packaged-runtime-smoke", mode="layout-only",
+            scenarios=dict(layout_2_refusal="pass"))))
+        planted.chmod(0o600)
+        refused(resume("light-smoke-fails", "resumed", smoke_mode="full"), "this release requires a full smoke, not 'layout-only'", 0)
+        planted.unlink()
+        published(resume("light-smoke-fails", "resumed", smoke_mode="full"), 1)
 
-    result, output, _, state = run("detach-busy-once", publish=True, SKIP_SLEEP="1")
-    assert result.returncode == 0 and state["public"], result
-    assert "Volume is busy, retrying the detach" in (output / "release.log").read_text()
-    stopped("detach-busy-forever", 0)
-    state_file = root / "detach-busy-forever/state.json"
-    assert json.loads(state_file.read_text())["detach_tried"] == 20  # ten tries in the check, ten in cleanup
-    published(resume("detach-busy-forever", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
+    later("light-smoke-fails", check_light_smoke_fails)
+
+    def check_detach_busy_once():
+        result, output, _, state = run("detach-busy-once", publish=True, SKIP_SLEEP="1")
+        assert result.returncode == 0 and state["public"], result
+        assert "Volume is busy, retrying the detach" in (output / "release.log").read_text()
+
+    later("detach-busy-once", check_detach_busy_once)
+    def check_detach_busy_forever():
+        stopped("detach-busy-forever", 0)
+        state_file = root / "detach-busy-forever/state.json"
+        assert json.loads(state_file.read_text())["detach_tried"] == 20  # ten tries in the check, ten in cleanup
+        published(resume("detach-busy-forever", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
+
+    later("detach-busy-forever", check_detach_busy_forever)
 
     # The appcast is finished on resume from the inputs saved with the checkpoint.
-    previous = root / "previous-appcast.xml"
-    previous.write_text(appcast_text.replace("<sparkle:version>8<", "<sparkle:version>7<").replace("0.1.7", "0.1.6"))
-    output = stopped("resume-appcast", 0, extra_flags=("--prev-appcast", str(previous), "--phased-rollout", "3600"))
-    assert not (output / "appcast.xml").exists()
-    refused(resume("resume-appcast", "resumed"), "SPARKLE_ED_KEY_FILE is required", 0)
-    saved = (output / "previous-appcast.xml").read_text()
-    (output / "previous-appcast.xml").write_text(saved + "\n")
-    refused(resume("resume-appcast", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), "previous appcast changed", 0)
-    (output / "previous-appcast.xml").write_text(saved)
-    published(resume("resume-appcast", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
-    resumed_text = (output / "appcast.xml").read_text()
-    subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(output / "appcast.xml")],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    resumed_items = ET.fromstring(resumed_text.split("<!-- sparkle-signatures:", 1)[0]).findall("channel/item")
-    assert [item.findtext(f"{sparkle_ns}version") for item in resumed_items] == ["8", "7"], resumed_text
-    assert resumed_items[0].findtext(f"{sparkle_ns}phasedRolloutInterval") == "3600"
-    assert "Tested candidate" in resumed_text and "cchouse-release-" not in resumed_text
-    print("PASS failures after notarization keep the candidate; resume runs every missing check and refuses real failures")
+    def check_resume_appcast():
+        previous = root / "previous-appcast.xml"
+        previous.write_text(appcast_text.replace("<sparkle:version>8<", "<sparkle:version>7<").replace("0.1.7", "0.1.6"))
+        output = stopped("resume-appcast", 0, extra_flags=("--prev-appcast", str(previous), "--phased-rollout", "3600"))
+        assert not (output / "appcast.xml").exists()
+        refused(resume("resume-appcast", "resumed"), "SPARKLE_ED_KEY_FILE is required", 0)
+        saved = (output / "previous-appcast.xml").read_text()
+        (output / "previous-appcast.xml").write_text(saved + "\n")
+        refused(resume("resume-appcast", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), "previous appcast changed", 0)
+        (output / "previous-appcast.xml").write_text(saved)
+        published(resume("resume-appcast", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
+        resumed_text = (output / "appcast.xml").read_text()
+        subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(output / "appcast.xml")],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        resumed_items = ET.fromstring(resumed_text.split("<!-- sparkle-signatures:", 1)[0]).findall("channel/item")
+        assert [item.findtext(f"{sparkle_ns}version") for item in resumed_items] == ["8", "7"], resumed_text
+        assert resumed_items[0].findtext(f"{sparkle_ns}phasedRolloutInterval") == "3600"
+        assert "Tested candidate" in resumed_text and "cchouse-release-" not in resumed_text
+
+    later("resume-appcast", check_resume_appcast)
+    passed("PASS failures after notarization keep the candidate; resume runs every missing check and refuses real failures")
 
     # A killed run leaves the image attached; the next one says where it is and how to detach it.
-    result, output, events, state = run("killed-while-mounted", publish=True)
-    assert result.returncode == -signal.SIGKILL and (output / "release-state").is_file(), result
-    volume = state["attached"][1]
-    outcome = resume("killed-while-mounted", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key))
-    refused(outcome, f"still mounted at {volume}", 0)
-    assert f"hdiutil detach {volume}" in outcome[0].stderr and "/Volumes/other" not in outcome[0].stderr, outcome[0]
-    state_file = root / "killed-while-mounted/state.json"
-    state_file.write_text(json.dumps(dict(json.loads(state_file.read_text()), attached=None)))
-    shutil.rmtree(Path(volume).parent)
-    published(resume("killed-while-mounted", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
-    print("PASS resume names the volume left mounted by a killed run and the command to detach it")
+    def check_killed_while_mounted():
+        result, output, events, state = run("killed-while-mounted", publish=True)
+        assert result.returncode == -signal.SIGKILL and (output / "release-state").is_file(), result
+        volume = state["attached"][1]
+        outcome = resume("killed-while-mounted", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key))
+        refused(outcome, f"still mounted at {volume}", 0)
+        assert f"hdiutil detach {volume}" in outcome[0].stderr and "/Volumes/other" not in outcome[0].stderr, outcome[0]
+        state_file = root / "killed-while-mounted/state.json"
+        state_file.write_text(json.dumps(dict(json.loads(state_file.read_text()), attached=None)))
+        shutil.rmtree(Path(volume).parent)
+        published(resume("killed-while-mounted", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
+
+    later("killed-while-mounted", check_killed_while_mounted)
+    passed("PASS resume names the volume left mounted by a killed run and the command to detach it")
 
     # Short GitHub outages. Reads retry a few times; writes are reconciled with the remote first.
     tls = "fatal: unable to access 'https://github.com/nana-fox/cchouse.git/': LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to github.com:443"
@@ -1670,21 +1779,33 @@ STUB_PY
     reads = [("git ls-remote", tls, 128), ("+refs/heads/main:", tls, 128), ("+refs/tags/v0.1.6:", "fatal: early EOF", 128),
              ("gh run list", "error connecting to api.github.com", 1), ("releases/latest", eof, 1), ("--paginate", eof, 1),
              ("releases/42/assets", "gh: Bad Gateway (HTTP 502)", 1), ("releases/42 --jq .body", eof, 1)]
-    result, events, state, log = outage("outage-reads", *([text, 2, error, status, "before"] for text, error, status in reads))
-    assert result.returncode == 0 and state["public"], result
-    assert log.count("retrying in 5s (attempt 2/4)") == log.count("retrying in 15s (attempt 3/4)") == len(reads), log
-    assert "git ls-remote: network error (SSL_ERROR_SYSCALL)" in log and "gh api: network error (EOF)" in log, log
-    assert count(events, create_tag) == count(events, "gh release create") == count(events, "--method PATCH") == 1, events
+    def check_outage_reads():
+        result, events, state, log = outage("outage-reads", *([text, 2, error, status, "before"] for text, error, status in reads))
+        assert result.returncode == 0 and state["public"], result
+        assert log.count("retrying in 5s (attempt 2/4)") == log.count("retrying in 15s (attempt 3/4)") == len(reads), log
+        assert "git ls-remote: network error (SSL_ERROR_SYSCALL)" in log and "gh api: network error (EOF)" in log, log
+        assert count(events, create_tag) == count(events, "gh release create") == count(events, "--method PATCH") == 1, events
+
+    later("outage-reads", check_outage_reads)
 
     # An outage that lasts stops after four tries, and nothing passes in its place.
-    for text, message in (("git ls-remote", "unable to check remote tags"), ("gh run list", "unable to query CI push run"),
-                          ("releases/latest", "unable to determine current Latest release")):
-        result, events, state, log = outage(f"outage-lasts-{text.split()[-1].replace('/', '-')}", [text, 99, tls, 128, "before"])
+    def check_lasting_outage(case, text, message):
+        result, events, state, log = outage(case, [text, 99, tls, 128, "before"])
         assert result.returncode != 0 and message in result.stderr and count(events, text) == 4, (text, result)
         assert "retrying in 30s (attempt 4/4)" in log and "gave up after 4 attempts" in log, log
         assert not git_mutations(events) and "built-rust" not in result.stdout, events
 
+    for text, message in (("git ls-remote", "unable to check remote tags"), ("gh run list", "unable to query CI push run"),
+                          ("releases/latest", "unable to determine current Latest release")):
+        case = f"outage-lasts-{text.split()[-1].replace('/', '-')}"
+        later(case, check_lasting_outage, case, text, message)
+
     # Anything but an explicit network error stops at the first try, even when the output also mentions a dropped connection.
+    def check_refused_read(case, text, error, status):
+        result, events, state, log = outage(case, [text, 99, error, status, "before"])
+        assert result.returncode != 0 and count(events, text) == 1 and "retrying" not in log, (error, result)
+        assert not git_mutations(events), events
+
     for number, (text, error, status) in enumerate((
         ("git ls-remote", "fatal: Authentication failed for 'https://github.com/nana-fox/cchouse.git/'", 128),
         ("git ls-remote", "remote: Repository not found.\nfatal: repository 'https://github.com/nana-fox/cchouse.git/' not found", 128),
@@ -1697,56 +1818,85 @@ STUB_PY
         ("releases/latest", "gh: API rate limit exceeded (HTTP 403)", 1),
         ("releases/latest", 'Get "https://api.github.com/": tls: failed to verify certificate: x509: certificate signed by unknown authority', 1),
     )):
-        result, events, state, log = outage(f"refusal-{number}", [text, 99, error, status, "before"])
-        assert result.returncode != 0 and count(events, text) == 1 and "retrying" not in log, (error, result)
-        assert not git_mutations(events), events
+        later(f"refusal-{number}", check_refused_read, f"refusal-{number}", text, error, status)
+
     # Over SSH git blames access rights for a plain timeout as well.
-    result, events, state, log = outage("outage-ssh", ["git ls-remote", 1, "ssh: connect to host github.com port 22: Operation timed out\n"
-        "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", 128, "before"])
-    assert result.returncode == 0 and state["public"], result
-    print("PASS reads survive short outages with logged, bounded retries; other failures stop at once")
+    def check_outage_ssh():
+        result, events, state, log = outage("outage-ssh", ["git ls-remote", 1, "ssh: connect to host github.com port 22: Operation timed out\n"
+            "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", 128, "before"])
+        assert result.returncode == 0 and state["public"], result
+
+    later("outage-ssh", check_outage_ssh)
+    passed("PASS reads survive short outages with logged, bounded retries; other failures stop at once")
 
     # Tag push: repeated only after the remote is seen without the tag, accepted when it already has ours.
-    result, events, state, log = outage("outage-push", [create_tag, 1, tls, 128, "before"])
-    assert result.returncode == 0 and state["public"] and count(events, create_tag) == 2, (result, events)
-    pushes = [i for i, event in enumerate(events) if create_tag in " ".join(event)]
-    assert any(event[:2] == ["git", "ls-remote"] for event in events[pushes[0]:pushes[1]]), events
-    assert "tag push did not reach GitHub" in log, log
-    result, events, state, _ = outage("outage-push-answer", [create_tag, 1, tls, 128, "after"])
-    assert result.returncode == 0 and state["public"] and count(events, create_tag) == 1, (result, events)
-    result, events, state, _ = outage("wrong-tag-after-push-lost", [create_tag, 1, tls, 128, "after"])
-    assert result.returncode != 0 and count(events, create_tag) == 1 and not count(events, "gh release create"), (result, events)
-    assert rolled_back(state), state
-    result, events, state, _ = outage("refused-push", [create_tag, 1, "remote: error: GH013\nThe requested URL returned error: 403", 1, "before"])
-    assert result.returncode != 0 and count(events, create_tag) == 1 and rolled_back(state), (result, events)
-    result, events, state, _ = outage("outage-push-lasts", [create_tag, 99, tls, 128, "before"])
-    assert result.returncode != 0 and count(events, create_tag) == 3 and rolled_back(state), (result, events)
+    def check_outage_push():
+        result, events, state, log = outage("outage-push", [create_tag, 1, tls, 128, "before"])
+        assert result.returncode == 0 and state["public"] and count(events, create_tag) == 2, (result, events)
+        pushes = [i for i, event in enumerate(events) if create_tag in " ".join(event)]
+        assert any(event[:2] == ["git", "ls-remote"] for event in events[pushes[0]:pushes[1]]), events
+        assert "tag push did not reach GitHub" in log, log
+
+    later("outage-push", check_outage_push)
+    def check_outage_push_answer():
+        result, events, state, _ = outage("outage-push-answer", [create_tag, 1, tls, 128, "after"])
+        assert result.returncode == 0 and state["public"] and count(events, create_tag) == 1, (result, events)
+
+    later("outage-push-answer", check_outage_push_answer)
+    def check_wrong_tag_after_push_lost():
+        result, events, state, _ = outage("wrong-tag-after-push-lost", [create_tag, 1, tls, 128, "after"])
+        assert result.returncode != 0 and count(events, create_tag) == 1 and not count(events, "gh release create"), (result, events)
+        assert rolled_back(state), state
+
+    later("wrong-tag-after-push-lost", check_wrong_tag_after_push_lost)
+    def check_refused_push():
+        result, events, state, _ = outage("refused-push", [create_tag, 1, "remote: error: GH013\nThe requested URL returned error: 403", 1, "before"])
+        assert result.returncode != 0 and count(events, create_tag) == 1 and rolled_back(state), (result, events)
+
+    later("refused-push", check_refused_push)
+    def check_outage_push_lasts():
+        result, events, state, _ = outage("outage-push-lasts", [create_tag, 99, tls, 128, "before"])
+        assert result.returncode != 0 and count(events, create_tag) == 3 and rolled_back(state), (result, events)
+
+    later("outage-push-lasts", check_outage_push_lasts)
 
     # Draft upload: never sent twice. A complete draft whose answer was lost passes the normal checks, anything else stops.
-    result, events, state, _ = outage("outage-create-answer", ["gh release create", 1, eof, 1, "after"])
-    assert result.returncode == 0 and state["public"] and count(events, "gh release create") == 1, (result, events)
-    result, events, state, _ = outage("outage-create", ["gh release create", 1, eof, 1, "before"])
-    assert result.returncode != 0 and count(events, "gh release create") == 1 and rolled_back(state), (result, events)
-    published(resume("outage-create", "resumed"), 0)
-    result, events, state, _ = outage(f"bad-asset-{name}-lost", ["gh release create", 1, eof, 1, "after"])
-    assert result.returncode != 0 and "draft assets must be exactly" in result.stderr and rolled_back(state), (result, state)
+    def check_outage_create_answer():
+        result, events, state, _ = outage("outage-create-answer", ["gh release create", 1, eof, 1, "after"])
+        assert result.returncode == 0 and state["public"] and count(events, "gh release create") == 1, (result, events)
+
+    later("outage-create-answer", check_outage_create_answer)
+    def check_outage_create():
+        result, events, state, _ = outage("outage-create", ["gh release create", 1, eof, 1, "before"])
+        assert result.returncode != 0 and count(events, "gh release create") == 1 and rolled_back(state), (result, events)
+        published(resume("outage-create", "resumed"), 0)
+
+    later("outage-create", check_outage_create)
+    def check_bad_asset_lost():
+        result, events, state, _ = outage(f"bad-asset-{name}-lost", ["gh release create", 1, eof, 1, "after"])
+        assert result.returncode != 0 and "draft assets must be exactly" in result.stderr and rolled_back(state), (result, state)
+
+    later("bad-asset-lost", check_bad_asset_lost)
 
     # Promotion: repeated only while the draft is still a draft and still newer than Latest.
-    result, events, state, log = outage("outage-promotion", ["--method PATCH", 1, eof, 1, "before"])
-    assert result.returncode == 0 and state["public"] and count(events, "--method PATCH") == 2, (result, events)
-    assert "promotion did not reach GitHub" in log, log
-    result, events, state, _ = outage("outage-promotion-answer", ["--method PATCH", 1, eof, 1, "after"])
-    assert result.returncode == 0 and state["public"] and count(events, "--method PATCH") == 1, (result, events)
-    result, events, state, _ = outage("latest-moved-after-lost-promotion", ["--method PATCH", 1, eof, 1, "before"])
-    assert result.returncode != 0 and "strictly newer than current Latest" in result.stderr, result
-    assert count(events, "--method PATCH") == 1 and rolled_back(state), (events, state)
-    for change, message in (
-        ("asset", "draft assets must be exactly"),
-        ("read", "draft assets must be exactly"),
-        ("tag", "remote tag changed before promotion"),
-        ("notes", "draft release notes changed on readback"),
-        ("marker", "unable to identify owned release draft"),
-    ):
+    def check_outage_promotion():
+        result, events, state, log = outage("outage-promotion", ["--method PATCH", 1, eof, 1, "before"])
+        assert result.returncode == 0 and state["public"] and count(events, "--method PATCH") == 2, (result, events)
+        assert "promotion did not reach GitHub" in log, log
+
+    later("outage-promotion", check_outage_promotion)
+    def check_outage_promotion_answer():
+        result, events, state, _ = outage("outage-promotion-answer", ["--method PATCH", 1, eof, 1, "after"])
+        assert result.returncode == 0 and state["public"] and count(events, "--method PATCH") == 1, (result, events)
+
+    later("outage-promotion-answer", check_outage_promotion_answer)
+    def check_latest_moved_after_lost_promotion():
+        result, events, state, _ = outage("latest-moved-after-lost-promotion", ["--method PATCH", 1, eof, 1, "before"])
+        assert result.returncode != 0 and "strictly newer than current Latest" in result.stderr, result
+        assert count(events, "--method PATCH") == 1 and rolled_back(state), (events, state)
+
+    later("latest-moved-after-lost-promotion", check_latest_moved_after_lost_promotion)
+    def check_change_while_waiting(change, message):
         case = "promotion-wait-" + change
         result, events, state, log = outage(case, ["--method PATCH", 1, eof, 1, "before"])
         assert "promotion did not reach GitHub" in log and (root / case / "state.json.wait").exists()
@@ -1756,17 +1906,32 @@ STUB_PY
             assert state["draft"] and state["remote"] and count(events, "--method DELETE") == 0, state
         else:
             assert rolled_back(state), state
-    print("PASS asset, tag, notes and ownership changes during promotion backoff prevent a second PATCH")
-    result, events, state, _ = outage("outage-promotion-lasts", ["--method PATCH", 99, eof, 1, "before"])
-    assert result.returncode != 0 and count(events, "--method PATCH") == 3 and rolled_back(state), (result, events)
+    for change, message in (
+        ("asset", "draft assets must be exactly"),
+        ("read", "draft assets must be exactly"),
+        ("tag", "remote tag changed before promotion"),
+        ("notes", "draft release notes changed on readback"),
+        ("marker", "unable to identify owned release draft"),
+    ):
+        later(f"promotion-wait-{change}", check_change_while_waiting, change, message)
+    passed("PASS asset, tag, notes and ownership changes during promotion backoff prevent a second PATCH")
+    def check_outage_promotion_lasts():
+        result, events, state, _ = outage("outage-promotion-lasts", ["--method PATCH", 99, eof, 1, "before"])
+        assert result.returncode != 0 and count(events, "--method PATCH") == 3 and rolled_back(state), (result, events)
+
+    later("outage-promotion-lasts", check_outage_promotion_lasts)
 
     # Deletions during rollback are not repeated. The candidate stays and a resume reconciles what is left.
-    result, events, state, _ = outage("outage-rollback", ["--method PATCH", 99, eof, 1, "before"], ["--method DELETE", 1, eof, 1, "before"])
-    assert result.returncode != 0 and "rollback could not finish" in result.stderr, result
-    assert count(events, "--method DELETE") == 1 and state["draft"] and state["remote"], (events, state)
-    published(resume("outage-rollback", "resumed"), 0)
-    print("PASS interrupted tag push, upload and promotion reconcile with GitHub and are never repeated blindly")
+    def check_outage_rollback():
+        result, events, state, _ = outage("outage-rollback", ["--method PATCH", 99, eof, 1, "before"], ["--method DELETE", 1, eof, 1, "before"])
+        assert result.returncode != 0 and "rollback could not finish" in result.stderr, result
+        assert count(events, "--method DELETE") == 1 and state["draft"] and state["remote"], (events, state)
+        published(resume("outage-rollback", "resumed"), 0)
 
+    later("outage-rollback", check_outage_rollback)
+    passed("PASS interrupted tag push, upload and promotion reconcile with GitHub and are never repeated blindly")
+
+    settle()
     # --auto-l2 offline stub tests (6 groups).
     gate_nodes = root / "gate-nodes.conf"
     gate_nodes.write_text("exit=socks5://fixture_user:fixture_pass@192.0.2.55:1080\n")
@@ -1780,7 +1945,7 @@ STUB_PY
     gate_nodes_empty.write_text("")
     gate_nodes_empty.chmod(0o600)
 
-    def set_l2_stub(mode, trace=None, **extra):
+    def set_l2_stub(mode, trace=None, tree=root, **extra):
         cfg = {
             "mode": mode,
             "trace": str(trace) if trace else None,
@@ -1790,7 +1955,7 @@ STUB_PY
             "disk_sha": "e" * 64,
             **extra,
         }
-        l2_stub_cfg.write_text(json.dumps(cfg))
+        (tree / "scripts/m1-gate-stub-config.json").write_text(json.dumps(cfg))
 
     # 1. Success path: stub writes 0600 m1-result.json + m1-result.md; strict env -i whitelist,
     #    cloned DMG digest match, and log isolation under $evidence (never $artifacts).
@@ -1855,7 +2020,6 @@ STUB_PY
     assert "START l2" in (l2_ff_out / "release.log").read_text()
     assert "END l2 rc=3" in (l2_ff_out / "release.log").read_text()
     assert (l2_ff_out / "release-state").is_file()
-    shutil.copytree(root / "staged.app", root / "staged.app.l2saved", symlinks=True)
     print("PASS --auto-l2 fast-fail exits immediately on non-zero L2 without tagging")
 
     # 3. SIGINT cleanup path: stub installs a TERM trap that sleeps 12s (> old 10s stop_jobs cap),
@@ -1875,9 +2039,8 @@ STUB_PY
     sig_ready = sig_area / "l2.ready"
     sig_marker = sig_area / "l2.marker"
     set_l2_stub("hang_trap", pids=str(sig_pids), ready=str(sig_ready), marker=str(sig_marker), grace_sleep=12)
-    shutil.rmtree(root / "app/build", ignore_errors=True)
-    shutil.rmtree(root / "staged.app", ignore_errors=True)
-    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, SUPublicEDKey=ed_pub_b64)))
+    sig_tree = checkout(sig_area)
+    (sig_tree / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, SUPublicEDKey=ed_pub_b64)))
     sig_smoke = json.dumps(dict(
         dmg_sha256=digest, app_commit=commit,
         runtime=dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit),
@@ -1905,7 +2068,7 @@ STUB_PY
     )
     sig_env.pop("CCH_ALLOW_ADHOC", None)
     sig_proc = subprocess.Popen(
-        ["bash", root / "scripts/release.sh", tag, "--publish", "--wait-for-m1",
+        ["bash", sig_tree / "scripts/release.sh", tag, "--publish", "--wait-for-m1",
          "--m1-evidence", sig_proof, "--notes-file", sig_notes, "--out", sig_out, "--auto-l2"],
         stdin=subprocess.DEVNULL, env=sig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
@@ -2002,12 +2165,9 @@ STUB_PY
     print("PASS --auto-l2 preflight rejects missing, 0644, symlink, and empty CCH_GATE_NODES before build")
 
     # 6. --resume --auto-l2 path: relaunches L2 when evidence is missing/stale and skips relaunch when valid.
-    # Restore staged.app (tests 4-5 fail in preflight after run() clears staged.app).
-    shutil.rmtree(root / "staged.app", ignore_errors=True)
-    shutil.copytree(root / "staged.app.l2saved", root / "staged.app", symlinks=True)
     # 6a. Resume from the fast-failed checkpoint (m1-result.json missing) -> auto-launches L2 and publishes.
     resume_trace = root / "auto-l2-resume-trace.json"
-    set_l2_stub("pass", trace=resume_trace)
+    set_l2_stub("pass", trace=resume_trace, tree=root / "auto-l2-fast-fail/tree")
     l2_ff_state_path = root / "auto-l2-fast-fail/state.json"
     l2_ff_events_path = root / "auto-l2-fast-fail/events.jsonl"
     prior_ff_events = len(l2_ff_events_path.read_text().splitlines())
@@ -2029,9 +2189,8 @@ STUB_PY
         EXPECTED_GUEST_BUILD=commit,
     )
     resume_env.pop("CCH_ALLOW_ADHOC", None)
-    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, SUPublicEDKey=ed_pub_b64)))
     resume_res = subprocess.run(
-        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", l2_ff_out, "--auto-l2", "--evidence-timeout", "5"],
+        ["bash", l2_ff_out.parent / "tree/scripts/release.sh", tag, "--resume", "--out", l2_ff_out, "--auto-l2", "--evidence-timeout", "5"],
         stdin=subprocess.DEVNULL, env=resume_env, text=True, capture_output=True, timeout=30,
     )
     assert resume_res.returncode == 0, resume_res
@@ -2047,7 +2206,7 @@ STUB_PY
 
     # 6b. Resume when valid L2 evidence already exists -> does NOT relaunch L2.
     skip_trace = root / "auto-l2-resume-skip-trace.json"
-    set_l2_stub("pass", trace=skip_trace)
+    set_l2_stub("pass", trace=skip_trace, tree=root / "upload-fails/tree")
     upload_fail_out = root / "upload-fails/output"
     upload_fail_state = root / "upload-fails/state.json"
     upload_fail_events = root / "upload-fails/events.jsonl"
@@ -2060,7 +2219,7 @@ STUB_PY
         EVENTS=str(upload_fail_events),
     )
     skip_res = subprocess.run(
-        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", upload_fail_out, "--auto-l2", "--evidence-timeout", "5"],
+        ["bash", upload_fail_out.parent / "tree/scripts/release.sh", tag, "--resume", "--out", upload_fail_out, "--auto-l2", "--evidence-timeout", "5"],
         stdin=subprocess.DEVNULL, env=skip_env, text=True, capture_output=True, timeout=30,
     )
     assert skip_res.returncode == 0, skip_res
@@ -2069,7 +2228,7 @@ STUB_PY
 
     # 6c. Resume when existing m1-result.json has wrong DMG digest -> relaunches L2 and succeeds.
     stale_trace = root / "auto-l2-resume-stale-trace.json"
-    set_l2_stub("pass", trace=stale_trace)
+    set_l2_stub("pass", trace=stale_trace, tree=root / "promotion-fails/tree")
     stale_out = root / "promotion-fails/output"
     stale_state = root / "promotion-fails/state.json"
     stale_events = root / "promotion-fails/events.jsonl"
@@ -2086,7 +2245,7 @@ STUB_PY
         EVENTS=str(stale_events),
     )
     stale_res = subprocess.run(
-        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", stale_out, "--auto-l2", "--evidence-timeout", "5"],
+        ["bash", stale_out.parent / "tree/scripts/release.sh", tag, "--resume", "--out", stale_out, "--auto-l2", "--evidence-timeout", "5"],
         stdin=subprocess.DEVNULL, env=stale_env, text=True, capture_output=True, timeout=30,
     )
     assert stale_res.returncode == 0, stale_res
@@ -2097,7 +2256,7 @@ STUB_PY
 
     # 6d. Resume when existing m1-result.json is corrupted non-JSON -> prints rejection reason, relaunches L2, succeeds.
     corrupt_trace = root / "auto-l2-resume-corrupt-trace.json"
-    set_l2_stub("pass", trace=corrupt_trace)
+    set_l2_stub("pass", trace=corrupt_trace, tree=root / "notes-readback/tree")
     corrupt_out = root / "notes-readback/output"
     corrupt_state = root / "notes-readback/state.json"
     corrupt_events = root / "notes-readback/events.jsonl"
@@ -2112,7 +2271,7 @@ STUB_PY
         EVENTS=str(corrupt_events),
     )
     corrupt_res = subprocess.run(
-        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", corrupt_out, "--auto-l2", "--evidence-timeout", "5"],
+        ["bash", corrupt_out.parent / "tree/scripts/release.sh", tag, "--resume", "--out", corrupt_out, "--auto-l2", "--evidence-timeout", "5"],
         stdin=subprocess.DEVNULL, env=corrupt_env, text=True, capture_output=True, timeout=30,
     )
     assert corrupt_res.returncode == 0, corrupt_res
@@ -2123,7 +2282,7 @@ STUB_PY
 
     # 6e & 6f. Resume with 0755 or missing evidence directory -> fails closed without launching L2.
     bad_ev_trace = root / "auto-l2-resume-badev-trace.json"
-    set_l2_stub("pass", trace=bad_ev_trace)
+    set_l2_stub("pass", trace=bad_ev_trace, tree=root / "tag-response-lost/tree")
     bad_ev_out = root / "tag-response-lost/output"
     bad_ev_state = root / "tag-response-lost/state.json"
     bad_ev_events = root / "tag-response-lost/events.jsonl"
@@ -2137,14 +2296,14 @@ STUB_PY
     )
     bad_ev_dir.chmod(0o755)
     wide_ev_res = subprocess.run(
-        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", bad_ev_out, "--auto-l2", "--evidence-timeout", "5"],
+        ["bash", bad_ev_out.parent / "tree/scripts/release.sh", tag, "--resume", "--out", bad_ev_out, "--auto-l2", "--evidence-timeout", "5"],
         stdin=subprocess.DEVNULL, env=bad_ev_env, text=True, capture_output=True, timeout=30,
     )
     assert wide_ev_res.returncode != 0 and "resumed --auto-l2 requires the original private M1 evidence directory" in wide_ev_res.stderr, wide_ev_res
     assert not bad_ev_trace.exists()
     shutil.rmtree(bad_ev_dir)
     miss_ev_res = subprocess.run(
-        ["bash", root / "scripts/release.sh", tag, "--resume", "--out", bad_ev_out, "--auto-l2", "--evidence-timeout", "5"],
+        ["bash", bad_ev_out.parent / "tree/scripts/release.sh", tag, "--resume", "--out", bad_ev_out, "--auto-l2", "--evidence-timeout", "5"],
         stdin=subprocess.DEVNULL, env=bad_ev_env, text=True, capture_output=True, timeout=30,
     )
     assert miss_ev_res.returncode != 0 and "resumed --auto-l2 requires the original private M1 evidence directory" in miss_ev_res.stderr, miss_ev_res
