@@ -52,9 +52,7 @@ final class WindowChromeLayoutTests: XCTestCase {
                 XCTAssertEqual(expanded.contentInsets.top, 0, "\(label): the expanded layout still uses the full height")
                 XCTAssertEqual(expanded.convert(expanded.bounds, to: nil).maxY, content.bounds.maxY, accuracy: 0.5, label)
 
-                let split = try XCTUnwrap(descendants(of: content).lazy.compactMap { $0 as? NSSplitView }.first)
-                try XCTUnwrap(split.delegate as? NSSplitViewController).toggleSidebar(nil)
-                settle(0.8)
+                try collapseSidebar(in: content)
                 let scroll = try overviewScroll(in: content)
                 let clip = scroll.contentView
                 let bottom = try XCTUnwrap(scroll.documentView).frame.height - clip.bounds.height
@@ -65,6 +63,38 @@ final class WindowChromeLayoutTests: XCTestCase {
                     settle(0.1)
                     XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label), \(position): page content under the window controls")
                 }
+            }
+        }
+    }
+
+    /// The page is shorter than the window: only the rubber band of a real scroll gesture moves it.
+    func testCollapsedServicePageNeverDrawsUnderTheWindowControls() throws {
+        let rt = model.runtimes[0]
+        let entry = try DesktopUXPreview.service()
+        var library = PluginLibrary()
+        library.plugins = [entry]
+        model.store.pluginLibrary = library
+        var settings = AccountPluginSettings()
+        settings.plugins[entry.id] = .init(enabled: true)
+        try settings.write(rt.id, in: model.store.paths)
+        rt.plugins.refreshListeners()
+        for dark in [false, true] {
+            for size in [CGSize(width: 940, height: 600), CGSize(width: 1180, height: 760)] {
+                let label = "\(Int(size.width)) \(dark ? "dark" : "light")"
+                model.serviceID = nil
+                let window = mainWindow(size, dark: dark)
+                defer { window.close() }
+                let content = try XCTUnwrap(window.contentView)
+                try collapseSidebar(in: content)
+                model.serviceID = entry.id
+                settle(0.3)
+                let scroll = try overviewScroll(in: content)
+                XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label), at rest")
+                try wheel(scroll, phase: .began, -10)
+                for _ in 0..<30 { try wheel(scroll, phase: .changed, -40); settle(0.01) }
+                XCTAssertGreaterThan(scroll.contentView.bounds.minY, 40, "\(label): fixture must reach the title bar")
+                XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label): page content under the window controls")
+                try wheel(scroll, phase: .ended, 0)
             }
         }
     }
@@ -109,6 +139,21 @@ final class WindowChromeLayoutTests: XCTestCase {
         window.orderBack(nil)
         settle(0.5)
         return window
+    }
+
+    private func collapseSidebar(in content: NSView) throws {
+        let split = try XCTUnwrap(descendants(of: content).lazy.compactMap { $0 as? NSSplitView }.first)
+        try XCTUnwrap(split.delegate as? NSSplitViewController).toggleSidebar(nil)
+        settle(0.8)
+    }
+
+    /// One trackpad event, delivered to the view directly.
+    private func wheel(_ scroll: NSScrollView, phase: CGScrollPhase, _ deltaY: Int32) throws {
+        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                          wheel1: deltaY, wheel2: 0, wheel3: 0))
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+        scroll.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: event)))
     }
 
     private func hiddenWindow(_ size: CGSize, style: NSWindow.StyleMask = .borderless) -> NSWindow {
