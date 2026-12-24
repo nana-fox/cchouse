@@ -842,6 +842,45 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertThrowsError(try model.store.save(config(.hostDirect)), "The one-way lock survives startup failure")
     }
 
+    /// Only a restart into the new network needs disk headroom, and only an admitted one may cut external sessions.
+    func testBindingChecksSpaceBeforeRevokingExternalSessions() throws {
+        let critical = HostDiskSpaceGuard.criticalBytes
+        let cases: [(label: String, booted: NetworkMode?, free: UInt64?, error: String?, revoked: Int)] = [
+            ("below the limit", .hostDirect, critical - 1, HostDiskSpaceGuard.maintenanceRefusal, 0),
+            // The fixture has no VZ machine: this error is thrown right after the operation is admitted.
+            ("at the limit", .hostDirect, critical, "未找到正在运行的环境", 1),
+            ("unreadable", .hostDirect, nil, "未找到正在运行的环境", 1),
+            ("live offline", .offline, critical - 1, nil, 0),
+            ("live fixed node", .fixedNode, critical - 1, nil, 0),
+            ("stopped", nil, critical - 1, nil, 1),
+        ]
+        for (label, booted, free, error, expected) in cases {
+            let store = try fixture()
+            let original = config(booted ?? .hostDirect)
+            try store.save(original)
+            if booted == .fixedNode { try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: id) }
+            store.availableBytes = { _ in free }
+            let runtime = AccountRuntime(config: try store.load(id), store: store)
+            defer { runtime.teardown(error: nil) }
+            if let booted {
+                let instance = runtime.beginStartAttempt(mode: booted, bootLabel: nil, completion: nil)
+                runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+            }
+            var revoked = 0
+            runtime.onExternalSessionsRevoked = { revoked += 1 }
+            let secret = ProxySecret(exit: "socks5://198.51.100.2:1080")
+            var thrown: String?
+            do {
+                try runtime.applyNewNode(secret: secret, node: try NodeURI.parse(secret.exit).get(), probe: nil)
+            } catch { thrown = String(describing: error) }
+            XCTAssertEqual(thrown, error, label)
+            XCTAssertEqual(revoked, expected, label)
+            XCTAssertNil(runtime.operation, label)
+            XCTAssertEqual(try store.load(id).network, error == nil ? .fixedNode : original.network, label)
+            XCTAssertEqual(try store.secrets.load(id) == secret, error == nil, label)
+        }
+    }
+
     func testFixedNodeFailureBeforeCommitReportsBindingFailure() throws {
         _ = NSApplication.shared
         let store = try fixture()

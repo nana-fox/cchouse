@@ -46,13 +46,15 @@ extension AccountRuntime {
         guard NetworkMode.canTransition(from: mode, to: .fixedNode) else {
             throw AccountStore.StoreError.illegalTransition(from: mode, to: .fixedNode)
         }
+        // The permit cuts a NAT guest's external sessions for good, so refuse for space before taking it.
+        if willRestartWhenApplyingNode, let free = store.availableBytes(paths.disk(id)),
+           free < HostDiskSpaceGuard.criticalBytes {
+            throw RuntimeError(HostDiskSpaceGuard.maintenanceRefusal)
+        }
         guard let permit = beginOperation(.bind) else { throw RuntimeError("环境正在执行其他操作") }
         var waitsForNewVM = false
         defer { if !waitsForNewVM { finishOperation(permit) } }
         if willRestartWhenApplyingNode {
-            if let free = store.availableBytes(paths.disk(id)), free < HostDiskSpaceGuard.criticalBytes {
-                throw RuntimeError(HostDiskSpaceGuard.maintenanceRefusal)
-            }
             guard let machine = vm else { throw RuntimeError("未找到正在运行的环境") }
             waitsForNewVM = true
             isBindingFixedNode = true
