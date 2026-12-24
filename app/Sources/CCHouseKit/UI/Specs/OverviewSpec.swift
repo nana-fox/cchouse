@@ -2,6 +2,24 @@ import CCHCore
 
 /// 概览 account controls use the same lifecycle refusal as the operation entry points.
 struct OverviewSpec: Equatable {
+    struct FolderWarning {
+        let sensitive: FolderPolicy.Warning?
+        let connected: Bool
+
+        init?(sensitive: FolderPolicy.Warning?, connected: Bool) {
+            guard sensitive != nil || connected else { return nil }
+            self.sensitive = sensitive
+            self.connected = connected
+        }
+
+        var title: String { sensitive == nil ? "继续共享这个文件夹？" : "共享敏感目录？" }
+        var confirm: String { sensitive == nil ? "继续共享" : "仍然添加" }
+        var message: String {
+            [sensitive?.message, connected ? AttachCwd.interruptWarning : nil]
+                .compactMap { $0 }.joined(separator: "\n\n")
+        }
+    }
+
     enum Control: String, CaseIterable {
         case samePath = "沿用 Mac 路径"
         case addFolder = "添加文件夹"

@@ -290,9 +290,11 @@ public enum SharePrompt {
         accepts(line) ? .allow(identity, readOnly: readOnly) : .skip
     }
 
-    public static func question(path: String, account: String, readOnly: Bool = false) -> String {
+    public static func question(path: String, account: String, readOnly: Bool = false,
+                                interruptWarning: Bool = false) -> String {
         let access = readOnly ? "只能读取，不能修改" : "可以读写"
-        return "当前目录 \(path) 还没有共享给 \(account)。共享后环境\(access)这个文件夹（之后不再询问）。\n共享并在这里运行？[Y/n] "
+        let warning = interruptWarning ? AttachCwd.interruptWarning + "\n" : ""
+        return "当前目录 \(path) 还没有共享给 \(account)。共享后环境\(access)这个文件夹（之后不再询问）。\n\(warning)共享并在这里运行？[Y/n] "
     }
 
     /// Enter / y / yes / 是 / 好 → share; anything else (n, EOF, Ctrl-D) → don't.

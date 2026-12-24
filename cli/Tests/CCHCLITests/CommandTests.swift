@@ -614,8 +614,9 @@ final class CommandTests: XCTestCase {
         }
         let req = ControlRequest.attach(id("cc01"), cols: 80, rows: 24, cwd: "/Users/x/code/app", exec: [])
         XCTAssertThrowsError(try ControlConnection(path: path).request(req)) { e in
-            guard case ClientError.folderUnshared(let p, let i, let readOnly, _) = e else { return XCTFail("\(e)") }
+            guard case ClientError.folderUnshared(let p, let i, let readOnly, let warn, _) = e else { return XCTFail("\(e)") }
             XCTAssertFalse(readOnly)
+            XCTAssertFalse(warn)
             XCTAssertEqual(p, "~/code/app")
             XCTAssertEqual(i, identity)
         }

@@ -415,6 +415,11 @@ extension AccountRuntime {
         vmState == .running && (terminal.isLive || externalSessions > 0)
     }
 
+    // externalSessions also counts handshakes, pipes and SSH forwarding.
+    func hasConnectedTerminal(in server: ControlServer?) -> Bool {
+        vmState == .running && (terminal.isLive || server?.hasLivePTY(for: id) == true)
+    }
+
     // MARK: browser view
 
     func displayView() -> GuestDisplayView {

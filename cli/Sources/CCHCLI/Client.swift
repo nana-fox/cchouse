@@ -7,7 +7,7 @@ public enum ClientError: Error, CustomStringConvertible {
     case socketPathTooLong(path: String, bytes: Int, limit: Int)
     case accountAmbiguous([AccountID])
     /// `attach` from a directory not shared with the account yet (`folder_unshared`): ask, then retry.
-    case folderUnshared(path: String, identity: FolderIdentity, readOnly: Bool, message: String)
+    case folderUnshared(path: String, identity: FolderIdentity, readOnly: Bool, interruptWarning: Bool, message: String)
     public var description: String {
         switch self {
         case .notRunning: return "cchouse 未运行，请先打开 cchouse.app"
@@ -19,7 +19,7 @@ public enum ClientError: Error, CustomStringConvertible {
             let hint = "请用 -a 指定环境 ID。"
             if accounts.isEmpty { return hint }
             return hint + "可选环境：" + accounts.map(\.rawValue).joined(separator: "、")
-        case .folderUnshared(_, _, _, let m): return m
+        case .folderUnshared(_, _, _, _, let m): return m
         }
     }
 }
@@ -163,6 +163,7 @@ public final class ControlConnection {
         if !r.ok {
             if r.code == "folder_unshared", let path = r.folderPath, let identity = r.shareToken.flatMap(AttachShare.identity(token:)) {
                 throw ClientError.folderUnshared(path: path, identity: identity, readOnly: r.shareReadOnly == true,
+                                                 interruptWarning: r.shareInterruptWarning == true,
                                                  message: r.error ?? "当前目录未共享")
             }
             if r.code == PluginControlError.accountAmbiguous.rawValue {

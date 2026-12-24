@@ -554,7 +554,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(model.contains("panel.message =") && model.contains("Self.folderChooserAccessMessage"))
         XCTAssertEqual(AppModel.folderChooserAccessMessage, "环境可读写所选文件夹。")
         XCTAssertFalse(model.contains("case addFolder("))
-        let confirm = try XCTUnwrap(model.range(of: "func confirmFolder(").map { String(model[$0.lowerBound...].prefix(700)) })
+        let start = try XCTUnwrap(model.range(of: "func confirmFolder("))
+        let end = try XCTUnwrap(model[start.upperBound...].range(of: "\n    }"))
+        let confirm = String(model[start.lowerBound..<end.upperBound])
         XCTAssertTrue(confirm.contains(".folderWarning("), confirm)
         XCTAssertEqual(FolderPolicy.shareName(for: "/Users/x/proj", existing: ["proj"]), "proj-2", "aliases never clash")
     }

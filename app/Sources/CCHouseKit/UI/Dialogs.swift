@@ -44,9 +44,11 @@ struct DialogsModifier: ViewModifier {
             case .repairPluginSettings(let rt, let repair):
                 Button("取消", role: .cancel) {}
                 Button(Self.repairPluginSettingsAction, role: .destructive) { model.delete(rt, repairing: repair) }
-            case .folderWarning(let rt, let snap, _, let alias):
+            case .folderWarning(let rt, let snap, let warning, let alias):
                 Button("取消", role: .cancel) {}
-                Button("仍然添加", role: .destructive) { model.addFolder(snap, to: rt, sensitiveAck: true, alias: alias) }
+                Button(warning.confirm, role: warning.sensitive == nil ? nil : .destructive) {
+                    model.addFolder(snap, to: rt, sensitiveAck: warning.sensitive != nil, alias: alias)
+                }
             case .error:
                 Button("好", role: .cancel) {}
             case .recoveryError:
@@ -122,7 +124,7 @@ struct DialogsModifier: ViewModifier {
         case .reset(let rt)?: return Self.confirmationTitle("重置", rt.config.displayName)
         case .delete(let rt)?: return Self.confirmationTitle("删除", rt.config.displayName)
         case .repairPluginSettings(let rt, _)?: return Self.confirmationTitle("修复扩展设置并删除", rt.config.displayName)
-        case .folderWarning?: return "共享敏感目录？"
+        case .folderWarning(_, _, let warning, _)?: return warning.title
         case .error?: return Self.errorTitle
         case .recoveryError?: return Self.recoveryTitle
         case .desktopGrant?: return DesktopAppUX.grantTitle

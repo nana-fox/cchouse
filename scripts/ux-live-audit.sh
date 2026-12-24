@@ -52,6 +52,8 @@ expected=(
   16-welcome-empty-light.png
   17-sheet-guide-light.png
   18-main-minsize-940x600-light.png
+  19-folder-warning-light.png
+  20-folder-warning-dark.png
   desktop-tabs-standard.png
   desktop-tabs-standard-dark.png
   desktop-tabs-installed.png
@@ -341,7 +343,7 @@ app_env=(
 
 wait_and_capture() {
   local out_file="$1"
-  local capture_mode="$2" # main | sheet | menu | workspace-menu
+  local capture_mode="$2" # main | sheet | alert | menu | workspace-menu
   local appearance="$3"   # light | dark | auto
   local acct="${4:-}"
   local tab="${5:-}"
@@ -446,6 +448,8 @@ func findSheetWindow(excluding mainWid: Int) -> Int? {
         let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
         let width = (b["Width"] as? Double) ?? 0
         let height = (b["Height"] as? Double) ?? 0
+        // A two-button native alert can be just 260 x 154 pt.
+        if mode == "alert", width > 240, width < 650, height > 135 { return wid }
         if width > 300, width < 650, height > 180 {
             return wid
         }
@@ -617,7 +621,7 @@ func runCapture(_ args: [String]) {
 
 if mode == "main" {
     runCapture(["-l", "\(mainWin.wid)", outFile])
-} else if mode == "sheet" {
+} else if mode == "sheet" || mode == "alert" {
     var swid: Int?
     for _ in 0..<15 {
         if let s = findSheetWindow(excluding: mainWin.wid) {
@@ -719,6 +723,10 @@ wait_and_capture "$STAGE_DIR/17-sheet-guide-light.png" sheet light cc01 overview
 
 # 18. Minimum-size 940x600 window
 wait_and_capture "$STAGE_DIR/18-main-minsize-940x600-light.png" main light cc01 overview "" "" 1 600 0
+
+# 19/20. Native warning before adding a folder while another terminal is connected.
+wait_and_capture "$STAGE_DIR/19-folder-warning-light.png" alert light cc01 overview folderWarning
+wait_and_capture "$STAGE_DIR/20-folder-warning-dark.png" alert dark cc01 overview folderWarning
 
 # Keep the audit filenames stable. Capture the actual workspace navigation
 # and extension rows, now in the sidebar rather than the title bar.

@@ -15,12 +15,14 @@ final class ControlServer {
     private final class LiveSession {
         let account: AccountID
         let bridge: FDBridge
+        let isPTY: Bool
         let bootID: String?
         var pasteToken: String?
 
-        init(account: AccountID, bridge: FDBridge, bootID: String?, pasteToken: String?) {
+        init(account: AccountID, bridge: FDBridge, isPTY: Bool, bootID: String?, pasteToken: String?) {
             self.account = account
             self.bridge = bridge
+            self.isPTY = isPTY
             self.bootID = bootID
             self.pasteToken = pasteToken
         }
@@ -435,7 +437,7 @@ final class ControlServer {
                         return
                     }
                     self.bridge(pending, response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]),
-                                filterPTY: true)
+                                isPTY: true)
                 }
             }
         case .attachV2(_, let session):
@@ -646,11 +648,17 @@ final class ControlServer {
         return ControlResponse.error("确认后目录已变化，请重新授权", code: "folder_changed")
     }
 
-    private static func sharePrompt(_ snap: FolderSnapshot, rt: AccountRuntime, message: String) -> Data {
+    func hasLivePTY(for account: AccountID) -> Bool {
+        live.values.contains { $0.account == account && $0.isPTY && $0.bridge.isLive }
+    }
+
+    private func sharePrompt(_ snap: FolderSnapshot, rt: AccountRuntime, message: String) -> Data {
         var fields: [String: Any] = ["folder_path": FolderPolicy.display(snap.realPath),
                                      "share_token": AttachShare.token(snap.identity)]
         do {
-            if try rt.terminalFolder(for: snap)?.readOnly == true { fields["share_read_only"] = true }
+            let existing = try rt.terminalFolder(for: snap)
+            if existing?.readOnly == true { fields["share_read_only"] = true }
+            if existing == nil && rt.hasConnectedTerminal(in: self) { fields["share_interrupt_warning"] = true }
         } catch {
             return ControlResponse.error("\(error)", code: "cwd_unavailable")
         }
@@ -683,7 +691,7 @@ final class ControlServer {
         case .changed:
             finish(fd, Self.changedApproval(session.share)); return
         case .ask(let snapshot):
-            finish(fd, Self.sharePrompt(snapshot, rt: rt, message: "当前目录尚未共享给该环境"))
+            finish(fd, sharePrompt(snapshot, rt: rt, message: "当前目录尚未共享给该环境"))
             return
         case .share(let snap):
             // Refuse stale consent before boot. The actual write repeats this check after boot.
@@ -723,6 +731,7 @@ final class ControlServer {
         let cwd: PTYFrame.Open2.Cwd
         let shown: String?, notice: String?
         var admitted: ShareFenceCoordinator.Committed?
+        var shareNotice: String?
         switch intent {
         case .home(let explanation):
             cwd = .guestHome; shown = nil; notice = explanation
@@ -745,8 +754,13 @@ final class ControlServer {
                 let fresh = strictCwd(session, rt: rt, model: model)
                 if fresh == .share(approved) {
                     do {
+                        let count = rt.config.sharedFolders.count
                         _ = try rt.shareFromTerminal(approved, approval: session.share)
-                        model.notifySamePathFolderChange(rt)
+                        if rt.config.sharedFolders.count > count {
+                            if rt.hasConnectedTerminal(in: self) { shareNotice = AttachCwd.reopenNotice }
+                        } else {
+                            model.notifySamePathFolderChange(rt)
+                        }
                     } catch let issue as SamePathPolicy.Issue {
                         finish(fd, ControlResponse.error(issue.description, code: "cwd_unavailable")); return
                     } catch let issue as RuntimeError {
@@ -799,8 +813,10 @@ final class ControlServer {
             shown = mapped.shown
             if session.tty && !session.isVersionProbe {
                 let mountedRoots = rt.config.sharedFolders.filter { snapshot.names.contains($0.shareName) }.map(\.hostPath)
-                notice = GitWorktreeDiagnostic.notice(hostCwd: mapped.hostPath, sharedRoots: mountedRoots,
-                                                     samePathActive: samePath)
+                let git = GitWorktreeDiagnostic.notice(hostCwd: mapped.hostPath, sharedRoots: mountedRoots,
+                                                       samePathActive: samePath)
+                let notices = [shareNotice, git].compactMap { $0 }
+                notice = notices.isEmpty ? nil : notices.joined(separator: "\n")
             } else {
                 notice = nil
             }
@@ -853,7 +869,7 @@ final class ControlServer {
                                                  "caps": accepted.opened.caps, "cgroup_reap": accepted.opened.cgroupReap,
                                                  "cwd": shown ?? NSNull(), "notice": notice ?? NSNull()]
                     fields["paste_token"] = pasteToken
-                    self.bridge(pending, response: ControlResponse.ok(fields), prefix: accepted.prefix, filterPTY: open.tty,
+                    self.bridge(pending, response: ControlResponse.ok(fields), prefix: accepted.prefix, isPTY: open.tty,
                                 pasteToken: pasteToken, bootID: accepted.opened.guestdBootID)
                 }
             }
@@ -876,14 +892,18 @@ final class ControlServer {
         case .ask(let snap):
             let shown = FolderPolicy.display(snap.realPath)
             let message = "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「文件夹访问」里添加。"
-            return .failure(Refusal(data: Self.sharePrompt(snap, rt: rt, message: message)))
+            return .failure(Refusal(data: sharePrompt(snap, rt: rt, message: message)))
         case .unavailable:
             return .failure(Refusal(data: Self.cwdUnavailable))
         case .refuse(let m):
             return .failure(Refusal(data: ControlResponse.error(m, code: "folder_changed")))
         case .share(let snap):
             do {
+                let count = rt.config.sharedFolders.count
                 let f = try rt.shareFromTerminal(snap, approval: share)
+                if rt.config.sharedFolders.count > count && rt.hasConnectedTerminal(in: self) {
+                    return .success((f.guestMount, AttachCwd.reopenNotice))
+                }
                 model.showToast("已共享 \(FolderPolicy.display(snap.realPath)) → \(FolderPolicy.guestDisplay(f.guestMount))（来自终端）")
                 return .success((f.guestMount, nil))
             } catch {
@@ -1160,7 +1180,7 @@ final class ControlServer {
         }
     }
 
-    private func bridge(_ pending: PendingHandshake, response: Data, prefix: Data = Data(), filterPTY: Bool = false,
+    private func bridge(_ pending: PendingHandshake, response: Data, prefix: Data = Data(), isPTY: Bool = false,
                         pasteToken: String? = nil, bootID: String? = nil) {
         let fd = pending.fd, rt = pending.runtime
         guard pendingHandshakes[fd] === pending, let conn = pending.connection else { return }
@@ -1170,7 +1190,7 @@ final class ControlServer {
         pending.clientWatch?.cancel()
         let key = UUID()
         let bridge = FDBridge(fd, conn.fileDescriptor, keepAlive: [conn], response: response,
-                              guestPrefix: prefix, filterPTY: filterPTY) { [weak self] in
+                              guestPrefix: prefix, filterPTY: isPTY) { [weak self] in
             DispatchQueue.main.async {
                 conn.close()
                 close(fd)
@@ -1183,7 +1203,7 @@ final class ControlServer {
                 self?.finishDrain()
             }
         }
-        live[key] = LiveSession(account: rt.id, bridge: bridge, bootID: bootID, pasteToken: pasteToken)
+        live[key] = LiveSession(account: rt.id, bridge: bridge, isPTY: isPTY, bootID: bootID, pasteToken: pasteToken)
         bridge.start()
     }
 }
