@@ -2072,7 +2072,8 @@ STUB_PY
          "--m1-evidence", sig_proof, "--notes-file", sig_notes, "--out", sig_out, "--auto-l2"],
         stdin=subprocess.DEVNULL, env=sig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    sig_deadline = time.monotonic() + 15.0
+    # Only a hang guard, like run(): the whole build runs before L2 starts and is slow under full CPU load.
+    sig_deadline = time.monotonic() + 70.0
     while time.monotonic() < sig_deadline and not sig_ready.exists():
         if sig_proc.poll() is not None:
             out_s, err_s = sig_proc.communicate()
