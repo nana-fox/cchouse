@@ -212,6 +212,100 @@ final class VMShareTests: XCTestCase {
         }
     }
 
+    func testStaleReadOnlyBoundaryUsesTheContainingVolumesCaseRules() {
+        let root = "/Volumes/test/beta"
+        for value in [-1, 0, 1] {
+            for path in ["/Volumes/test/Beta", "/Volumes/test/BETA/sub"] {
+                let conflicts = FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: path) { parent in
+                    XCTAssertEqual(parent, "/Volumes/test/")
+                    return value
+                }
+                XCTAssertEqual(conflicts, value != 1)
+            }
+        }
+        for path in [root, root + "-other", "/Volumes/test", "/Volumes/test/Betamax/sub"] {
+            XCTAssertFalse(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: path))
+        }
+        XCTAssertTrue(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: root + "/child") { _ in 1 })
+    }
+
+    @MainActor
+    func testStaleReadOnlyRootBlocksNewTerminalShares() throws {
+        let store = AccountStore(paths: CCHPaths(root: base.appendingPathComponent("runtime")))
+        try store.prepareDirectories()
+        let fm = FileManager.default
+        let project = base.appendingPathComponent("proj")
+        let original = try FolderPolicy.inspect(project.path)
+        let stale = FolderPolicy.makeFolder(original, existing: [], readOnly: true, alias: "beta")
+        let cfg = AccountConfig(id: try XCTUnwrap(AccountID("stale")), displayName: "Stale",
+                                macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
+                                network: .offline, proxy: nil, sharedFolders: [stale], machineIdB64: "AAAA")
+        let rt = AccountRuntime(config: try store.save(cfg), store: store)
+        try fm.moveItem(at: project, to: base.appendingPathComponent("moved"))
+        let before = try Data(contentsOf: store.paths.configFile(cfg.id))
+        for name in ["proj", "Proj"] {
+            let replacement = base.appendingPathComponent(name)
+            let child = replacement.appendingPathComponent("nested/sub")
+            try fm.createDirectory(at: child, withIntermediateDirectories: true)
+            let rootSnap = try FolderPolicy.inspect(replacement.path)
+            let childSnap = try FolderPolicy.inspect(child.path)
+            let sameSpelling = name == "proj"
+            let distinct = !sameSpelling && pathconf(base.path, _PC_CASE_SENSITIVE) == 1
+            if sameSpelling {
+                XCTAssertEqual(try rt.terminalFolder(for: rootSnap), stale)
+            } else if distinct {
+                XCTAssertNil(try rt.terminalFolder(for: rootSnap))
+            } else {
+                XCTAssertThrowsError(try rt.terminalFolder(for: rootSnap))
+            }
+            if distinct {
+                XCTAssertNil(try rt.terminalFolder(for: childSnap))
+            } else {
+                XCTAssertThrowsError(try rt.terminalFolder(for: childSnap))
+                XCTAssertThrowsError(try rt.shareFromTerminal(childSnap, approval: .allow(childSnap.identity)))
+            }
+            XCTAssertEqual(rt.config.sharedFolders, [stale])
+            XCTAssertEqual(try Data(contentsOf: store.paths.configFile(cfg.id)), before)
+            try fm.removeItem(at: replacement)
+        }
+    }
+
+    @MainActor
+    func testTerminalKeepsValidCoverageAndWritableParentBehavior() throws {
+        let paths = CCHPaths(root: base.appendingPathComponent("runtime"))
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let project = base.appendingPathComponent("proj")
+        let child = project.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let snap = try FolderPolicy.inspect(child.path)
+        var stale = FolderPolicy.makeFolder(try FolderPolicy.inspect(project.path), existing: [], readOnly: true)
+        stale.hostIno = 0
+        let live = FolderPolicy.makeFolder(snap, existing: [stale])
+        let cfg = AccountConfig(id: try XCTUnwrap(AccountID("covered")), displayName: "Covered",
+                                macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
+                                network: .offline, proxy: nil, sharedFolders: [stale, live], machineIdB64: "AAAA")
+        try store.save(cfg)
+        let model = try AppModel(paths: paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let server = ControlServer(path: paths.controlSocket, model: model)
+        rt.folderIssues[stale.id] = "changed"
+        let resolved = try server.resolveCwd(child.path, share: .ask, rt: rt, model: model).get()
+        XCTAssertEqual(resolved.0, live.guestMount)
+        guard case .mounted(let name, _, _, _) = AttachCwd.strict(.host(child.path), share: .ask, tty: true,
+                                                                 folders: [stale, live], dataRoot: paths.root.path)
+        else { return XCTFail("A valid child share must still be usable") }
+        XCTAssertEqual(name, live.shareName)
+        XCTAssertEqual(rt.config.sharedFolders, [stale, live])
+
+        stale.readOnly = false
+        rt.config.sharedFolders = [stale]
+        let added = try rt.shareFromTerminal(snap, approval: .allow(snap.identity))
+        XCTAssertFalse(added.readOnly)
+        XCTAssertEqual(try store.load(cfg.id).sharedFolders, [stale, added])
+    }
+
     @MainActor
     func testTerminalRecordMatchingUsesStoredBytes() throws {
         let store = AccountStore(paths: CCHPaths(root: base.appendingPathComponent("runtime")))
@@ -228,7 +322,11 @@ final class VMShareTests: XCTestCase {
             rt.config.sharedFolders = [variant]
             let probe = FolderSnapshot(realPath: base.path + "/" + asked, identity: snap.identity)
             XCTAssertFalse(variant.hostPath.utf8.elementsEqual(probe.realPath.utf8))
-            XCTAssertNil(try rt.terminalFolder(for: probe))
+            if stored == "Project", pathconf(base.path, _PC_CASE_SENSITIVE) != 1 {
+                XCTAssertThrowsError(try rt.terminalFolder(for: probe))
+            } else {
+                XCTAssertNil(try rt.terminalFolder(for: probe))
+            }
         }
     }
 

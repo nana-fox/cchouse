@@ -204,6 +204,7 @@ macOS 在挂载时分配设备号，重启或重新挂载后同一卷的设备�
   - `{"cmd":"start","account":"work"}` / `{"cmd":"stop","account":"work"}`
   - `{"cmd":"attach","account":"work","cols":120,"rows":36,"cwd":null,"exec":[]}` → 若账号已关机则自动拉起（等待就绪），成功后同 socket 走 PTY 帧协议（同 `guest-vsock.md` §3）。
   - `attach` 和 `attach_v2` 遇到尚未共享的可授权目录，返回 `folder_unshared`、`folder_path` 和 `share_token`（仍为 `dev:ino`）。规范路径与唯一一条失效记录的 `host_path` 逐字节相同时，确认后重新授权原记录，保留 ID、共享名和只读设置。多条匹配时拒绝并引导到「文件夹访问」。仅当原记录只读时，响应附带 `share_read_only: true`。CLI 显示只读提示并在 `share: "allow"` 时回传该标记。宿主提交前重新核对目录身份和权限，只读确认不得用于新增共享或改为读写。旧 CLI 不回传标记时仍沿用原记录权限。旧 App 未提供标记时，CLI 沿用读写提示，重试不附加字段。
+  - 已有有效共享覆盖工作目录时，仍使用该共享。否则，若目录是失效只读共享的严格子目录，或与该共享仅名称大小写不同且所在卷未明确区分大小写，宿主在提示前及提交前都拒绝新增共享。对大小写不同的路径组件，用 `pathconf(_PC_CASE_SENSITIVE)` 查询其父目录，查询失败时按不区分大小写处理。大小写不同不能自动重新授权。此限制与 `same_path` 开关无关，不改变失效可读写共享的处理方式。
   - `attach_v2` 的交互会话成功后返回仅供本次会话使用的 `paste_token`。终端检测到实际的 Ctrl-V 按键后，在另一连接发送 `paste_clipboard_image`，携带 `account` 和该令牌。响应 `disposition` 为 `passthrough`、`ready` 或 `cancelled`，可附 `notice`。图片经用户确认后由 App 直接发送给客机，控制 socket 只传递令牌和结果。
   - `{"cmd":"ssh_proxy","account":"work"}` → 成功后同 socket 裸字节透传至客机 `127.0.0.1:22`。
   - `plugin_list`、`plugin_on`、`plugin_off`、`plugin_add`、`plugin_rm` → 扩展管理，响应不含令牌，CLI 以 `account_flag`、`env_account` 字段透传 `-a` 与 `CCH_ACCOUNT` 原值，宿主在同一请求内按 `account_flag` > `env_account` > 默认账号 > 唯一账号解析，显式指定的账号不存在时不回落。字段与错误码见 [扩展契约 §8](plugin.md#8-控制协议cli-与界面投影)。

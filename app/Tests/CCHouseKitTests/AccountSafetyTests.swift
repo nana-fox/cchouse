@@ -978,6 +978,66 @@ final class AccountSafetyTests: XCTestCase {
         throw RuntimeError("cch start did not exit")
     }
 
+    func testStaleReadOnlyScopeIsRecheckedOnBothTerminalRequests() async throws {
+        let store = try fixture()
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = dir.appendingPathComponent("beta")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        var folder = FolderPolicy.makeFolder(try FolderPolicy.inspect(root.path), existing: [], readOnly: true)
+        try fm.moveItem(at: root, to: dir.appendingPathComponent("old"))
+        let child = root.appendingPathComponent("sub")
+        try fm.createDirectory(at: child, withIntermediateDirectories: true)
+        let sub = try FolderPolicy.inspect(child.path)
+        let parent = try FolderPolicy.inspect(root.path)
+        var cfg = config(.offline)
+        cfg.sharedFolders = [folder]
+        try store.save(cfg)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let socket = store.paths.controlSocket.path
+        let before = try Data(contentsOf: store.paths.configFile(id))
+        for strict in [false, true] {
+            for samePath in [false, true] {
+                rt.config.samePath = samePath
+                for candidate in [sub, parent] {
+                    if candidate == parent && pathconf(dir.path, _PC_CASE_SENSITIVE) == 1 { continue }
+                    folder.hostPath = candidate == sub ? parent.realPath :
+                        (parent.realPath as NSString).deletingLastPathComponent + "/Beta"
+                    func request(_ share: AttachShare) -> ControlRequest {
+                        if strict {
+                            return .attachV2(id, AttachV2(cols: 80, rows: 24, tty: true, stdin: nil,
+                                                          cwd: .host(candidate.realPath), exec: ["pwd"], share: share))
+                        }
+                        return .attach(id, cols: 80, rows: 24, cwd: candidate.realPath, exec: [], share: share)
+                    }
+                    folder.readOnly = false
+                    rt.config.sharedFolders = [folder]
+                    let prompt = try await Self.control(request(.ask), socket: socket)
+                    XCTAssertEqual(prompt.code, "folder_unshared")
+                    XCTAssertEqual(prompt.shareToken, AttachShare.token(candidate.identity))
+
+                    // The earlier writable prompt (or an old CLI) supplies only the identity.
+                    folder.readOnly = true
+                    rt.config.sharedFolders = [folder]
+                    for choice in [AttachShare.allow(candidate.identity), .ask] {
+                        let denied = try await Self.control(request(choice), socket: socket)
+                        XCTAssertFalse(denied.ok)
+                        XCTAssertNil(denied.shareToken)
+                        for text in ["只读", "已失效", "文件夹访问", "重新授权", "运行 cch"] {
+                            XCTAssertTrue(denied.error?.contains(text) == true, "\(denied)")
+                        }
+                    }
+                    XCTAssertEqual(rt.vmState, .stopped)
+                    XCTAssertEqual(rt.config.sharedFolders, [folder])
+                    XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), before)
+                }
+            }
+        }
+    }
+
     func testTerminalApprovalCannotWidenOrGuessAcrossBothControlRequests() async throws {
         let store = try fixture()
         let fm = FileManager.default
