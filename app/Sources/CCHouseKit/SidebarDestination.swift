@@ -6,6 +6,13 @@ enum SidebarDestination: Hashable {
     case tab(AppModel.Tab)
     case service(String)
 
+    static func adjacent(to current: Self, in visible: [Self], forward: Bool) -> Self? {
+        // Overview can open a service whose sidebar shortcut is hidden.
+        guard let index = visible.firstIndex(of: current) else { return forward ? visible.first : visible.last }
+        let next = index + (forward ? 1 : -1)
+        return visible.indices.contains(next) ? visible[next] : nil
+    }
+
     var preferenceID: String {
         switch self {
         case .tab(let tab): "tab." + tab.rawValue
@@ -14,12 +21,31 @@ enum SidebarDestination: Hashable {
     }
 }
 
+/// Only render the group when there is a destination or a recoverable read failure.
+struct SidebarExtensions {
+    let desktop: Bool
+    let services: [PluginLibrary.Entry]
+    let needsCheck: Bool
+
+    var hasRows: Bool { desktop || !services.isEmpty || needsCheck }
+}
+
 extension AppModel {
     /// nil means unknown. A temporary read error is not an uninstall.
     func sidebarServices(for rt: AccountRuntime) -> [PluginLibrary.Entry]? {
         guard let library = store.pluginLibrary, rt.plugins.settings != .unreadable else { return nil }
         return ExtensionsCardSpec.visiblePlugins(in: library, settings: rt.plugins.settings)
             .filter { $0.state == .installed }
+    }
+
+    func sidebarExtensions(for rt: AccountRuntime, services: [PluginLibrary.Entry]?,
+                           lastKnown: [PluginLibrary.Entry] = []) -> SidebarExtensions {
+        let presentation = desktopPresentation(for: rt)
+        return SidebarExtensions(
+            desktop: presentation.installed != nil && sidebarVisible(.tab(.application), in: rt),
+            services: (services ?? lastKnown).filter { sidebarVisible(.service($0.id), in: rt) },
+            needsCheck: services == nil || presentation.recordUnreadable
+        )
     }
 
     private func preferencePrefix(_ rt: AccountRuntime) -> String {

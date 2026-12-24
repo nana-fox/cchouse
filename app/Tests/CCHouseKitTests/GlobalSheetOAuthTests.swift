@@ -79,7 +79,7 @@ final class GlobalSheetOAuthTests: XCTestCase {
             var diagnosticsRequests = 0
             let delegate = AppDelegate(model: model) { _ in diagnosticsRequests += 1 }
             let commands = [
-                ("偏好设置…", "preferences"), ("检查更新…", "checkUpdates"),
+                ("设置…", "preferences"), ("检查更新…", "checkUpdates"),
                 ("cchouse 使用说明", "openGuide"), ("导出诊断包…", "exportDiagnostics"),
                 ("扩展管理…", "extensions"),
             ]
@@ -89,7 +89,7 @@ final class GlobalSheetOAuthTests: XCTestCase {
             }
             let status = NSMenu()
             delegate.menuNeedsUpdate(status)
-            let statusItems = try ["偏好设置…", "扩展管理…"].map { try XCTUnwrap(status.item(withTitle: $0)) }
+            let statusItems = try ["设置…", "扩展管理…"].map { try XCTUnwrap(status.item(withTitle: $0)) }
 
             for sheet in [AppModel.Sheet.exportBackup(account), .accountEntry(.new, prefill: nil),
                           .accountEntry(.restore, prefill: nil), .baseSetup, .guide] {

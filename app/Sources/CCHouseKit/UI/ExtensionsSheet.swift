@@ -607,6 +607,13 @@ private struct ExtensionsSheetRow: View {
         fallback == .desktopApp && row.id == DesktopAppRules.appID ? DesktopAppUX.shortName : row.name
     }
 
+    private var progress: String? {
+        switch row.action {
+        case .installing, .updating: row.actionTitle
+        default: nil
+        }
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
             PluginIconView(name: row.name, artifact: artifact,
@@ -625,13 +632,17 @@ private struct ExtensionsSheetRow: View {
                     .font(.cc(.footnote)).foregroundStyle(row.detailIsError ? Palette.red : Palette.ink2)
                     .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
-                if let sidebar {
-                    Toggle("在侧栏显示", isOn: sidebar)
-                        .toggleStyle(.checkbox).controlSize(.small).fixedSize()
-                        .accessibilityLabel("在侧栏显示 " + displayName)
+                if let progress {
+                    Text(progress).font(.cc(.footnote)).monospacedDigit()
+                        .foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
+            if let sidebar {
+                Toggle("在侧栏显示", isOn: sidebar)
+                    .toggleStyle(.checkbox).controlSize(.small).fixedSize()
+                    .accessibilityLabel("在侧栏显示 " + displayName)
+            }
             action
         }
         .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)
@@ -672,16 +683,10 @@ private struct ExtensionsSheetRow: View {
             }.buttonStyle(.cc)
         case .installing, .updating:
             let isUpdating: Bool = { if case .updating = row.action { return true }; return false }()
-            HStack(spacing: 4) {
-                Text(row.actionTitle)
-                    .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)
-                    .fixedSize()
-                Button("取消", action: cancel)
-                    .buttonStyle(.ccLinkQuiet)
-                    .fixedSize()
-                    .accessibilityLabel("取消\(isUpdating ? "更新" : "下载") \(row.name)")
-            }
-            .fixedSize()
+            Button("取消", action: cancel)
+                .buttonStyle(.cc)
+                .fixedSize()
+                .accessibilityLabel("取消\(isUpdating ? "更新" : "下载") \(displayName)")
         case .removing:
             Text(row.actionTitle)
                 .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)

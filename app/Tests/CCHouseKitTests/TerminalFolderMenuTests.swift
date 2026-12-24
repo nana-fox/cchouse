@@ -1,6 +1,7 @@
 import AppKit
 import CCHCore
 import Darwin
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
@@ -35,6 +36,26 @@ final class TerminalFolderMenuTests: XCTestCase {
         try store.save(config)
         model = try AppModel(paths: paths)
         return try XCTUnwrap(model.selected)
+    }
+
+    func testToolbarKeepsLongDirectoryBoundedAndOptionsReachable() throws {
+        let rt = try prepare([])
+        let chrome = TerminalChrome(palette: .light)
+        func measure(_ path: String) -> CGSize {
+            rt.terminal.cwd = path
+            let view = TerminalDirectoryMenu(rt: rt, terminal: rt.terminal, chrome: chrome)
+                .environmentObject(model!)
+            return NSHostingView(rootView: view).fittingSize
+        }
+        let home = measure("~")
+        XCTAssertGreaterThan(home.width, 36)
+        XCTAssertLessThan(home.width, 120)
+        for segment in ["项目资料", "project-directory"] {
+            let long = measure("/home/claude/" + String(repeating: segment + "/", count: 24) + "src")
+            XCTAssertGreaterThan(long.width, home.width)
+            XCTAssertLessThanOrEqual(long.width, 300, "Keep room for status and options at minimum width")
+            XCTAssertEqual(long.height, home.height, accuracy: 1, "Never wrap the directory in the toolbar")
+        }
     }
 
     /// #236: same-length Chinese names, names with spaces and duplicate names all stay distinguishable,

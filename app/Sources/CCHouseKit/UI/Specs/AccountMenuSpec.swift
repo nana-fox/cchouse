@@ -18,7 +18,7 @@ struct MoreMenuSpec: Encodable, Equatable {
             case .restart: "重启环境"
             case .exportBackup: "导出备份…"
             case .extensions: ExtensionsEntrySpec.title
-            case .preferences: "偏好设置…"
+            case .preferences: "设置…"
             case .reset: "重置环境…"
             case .delete: "删除环境…"
             }

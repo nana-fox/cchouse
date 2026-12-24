@@ -134,7 +134,7 @@ struct OnboardingSpec: Equatable, Encodable {
                     .init(icon: "terminal", title: "终端",
                           detail: "添加项目文件夹后，在「终端」输入 claude。"),
                     .init(icon: "apple.terminal", title: "外部终端",
-                          detail: "在偏好设置启用命令行后，可在 Mac 终端运行 cch claude。"),
+                          detail: "在设置启用命令行后，可在 Mac 终端运行 cch claude。"),
                 ],
                 networkCards: [],
                 footnote: nil,

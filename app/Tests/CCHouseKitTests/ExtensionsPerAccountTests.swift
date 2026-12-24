@@ -221,6 +221,51 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
     // MARK: - Overview card filtering & desktopRowVisible
 
+    func testArrowNavigationUsesVisibleDestinationsAndRecoversFromHiddenService() {
+        let visible: [SidebarDestination] = [.tab(.overview), .tab(.browser), .tab(.terminal)]
+        let hidden = SidebarDestination.service("hidden")
+        XCTAssertEqual(SidebarDestination.adjacent(to: visible[0], in: visible, forward: true), visible[1])
+        XCTAssertEqual(SidebarDestination.adjacent(to: visible[1], in: visible, forward: false), visible[0])
+        XCTAssertNil(SidebarDestination.adjacent(to: visible[2], in: visible, forward: true))
+        XCTAssertNil(SidebarDestination.adjacent(to: visible[0], in: visible, forward: false))
+        XCTAssertEqual(SidebarDestination.adjacent(to: hidden, in: visible, forward: true), visible.first)
+        XCTAssertEqual(SidebarDestination.adjacent(to: hidden, in: visible, forward: false), visible.last)
+        XCTAssertNil(SidebarDestination.adjacent(to: hidden, in: [], forward: false))
+    }
+
+    func testSidebarExtensionGroupTracksVisibleRowsInCurrentEnvironment() async throws {
+        let (model, paths, _) = try makeModel(accounts: [
+            ("acct1", .fixedNode, Self.diskA), ("acct2", .offline, Self.diskA)
+        ])
+        let suite = "sidebar-group-" + UUID().uuidString
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            model.sidebarDefaults.removePersistentDomain(forName: suite)
+            model.plugins.cancelRecovery()
+            model.shutdownControl()
+        }
+        let first = model.runtimes[0], second = model.runtimes[1]
+        func rows(_ rt: AccountRuntime) -> SidebarExtensions {
+            model.sidebarExtensions(for: rt, services: model.sidebarServices(for: rt))
+        }
+        XCTAssertFalse(rows(first).hasRows)
+        let (archive, _) = try makePluginArchive(id: Self.pluginID, in: paths)
+        let entry = try await model.plugins.addLocal(archive.path)
+        XCTAssertFalse(rows(first).hasRows, "A cached download does not belong to this environment")
+        let target = PluginAccountSelection(accountFlag: first.id.rawValue)
+        _ = try await model.plugins.enable(entry.id, selection: target)
+        _ = try await model.plugins.disable(entry.id, selection: target)
+        XCTAssertTrue(rows(first).hasRows, "Stopping the service must not remove the shortcut")
+        XCTAssertFalse(rows(second).hasRows)
+        model.setSidebarVisibility(false, for: .service(entry.id), in: first)
+        XCTAssertFalse(rows(first).hasRows)
+        XCTAssertTrue(model.sidebarExtensions(for: first, services: nil).needsCheck)
+        model.setSidebarVisibility(true, for: .service(entry.id), in: first)
+        XCTAssertTrue(rows(first).hasRows)
+        _ = try await model.plugins.remove(entry.id, from: target)
+        XCTAssertFalse(rows(first).hasRows)
+    }
+
     func testSidebarServiceRoutingAndIsolation() async throws {
         let (model, paths, _) = try makeModel(accounts: [
             ("acct1", .fixedNode, Self.diskA), ("acct2", .fixedNode, Self.diskA)
@@ -342,6 +387,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
         // while desktopRowVisible is false (overview hides it).
         let row = try XCTUnwrap(model.desktopRow(for: rt))
         XCTAssertEqual(row.spec.open, .firstInstall)
+        XCTAssertFalse(model.sidebarExtensions(for: rt, services: model.sidebarServices(for: rt)).hasRows)
         XCTAssertFalse(model.desktopRowVisible(for: rt))
 
         // desktopActions present -> visible.

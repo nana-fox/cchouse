@@ -1169,6 +1169,7 @@ final class UXSnapshotTests: XCTestCase {
 
     func testSettingsGroupTerminalAndAppUpdatesIndependently() throws {
         let source = try source("UI/PreferencesSheet.swift")
+        XCTAssertTrue(source.contains(#"CCSheet("设置","#))
         let start = try XCTUnwrap(source.range(of: "sectionTitle(\"终端\")"))
         let end = try XCTUnwrap(source.range(of: "sectionTitle(\"应用更新\")"))
         XCTAssertLessThan(start.lowerBound, end.lowerBound)
@@ -1263,7 +1264,7 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// 扩展管理… entry points (docs/ux/README.md §11.1): below 偏好设置… in the cchouse and status menus without a
+    /// 扩展管理… entry points (docs/ux/README.md §11.1): below 设置… in the cchouse and status menus without a
     /// shortcut, gated only by another open sheet; 偏好设置 itself gains no extension page.
     func testSourceLintExtensionsEntries() throws {
         let appDelegate = try source("AppDelegate.swift")
@@ -1272,7 +1273,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(entries.count, 2, "cchouse menu and status menu")
         for index in entries {
             XCTAssertTrue(lines[index].contains("keyEquivalent: \"\""), "扩展管理… has no shortcut")
-            XCTAssertTrue(lines[index - 1].contains("\"偏好设置…\""), "扩展管理… sits right below 偏好设置…")
+            XCTAssertTrue(lines[index - 1].contains("\"设置…\""), "扩展管理… sits right below 设置…")
         }
         XCTAssertTrue(appDelegate.contains("return model?.canPresentGlobalSheet == true"))
         let root = try source("UI/RootView.swift")

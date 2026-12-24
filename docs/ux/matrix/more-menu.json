@@ -30,7 +30,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -78,7 +78,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -136,7 +136,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -189,7 +189,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -243,7 +243,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -299,7 +299,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -365,7 +365,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -426,7 +426,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -476,7 +476,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -524,7 +524,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -582,7 +582,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -635,7 +635,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -689,7 +689,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -745,7 +745,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -811,7 +811,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -872,7 +872,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -921,7 +921,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -968,7 +968,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1025,7 +1025,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1077,7 +1077,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1131,7 +1131,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1187,7 +1187,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1253,7 +1253,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1314,7 +1314,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1365,7 +1365,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1414,7 +1414,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1473,7 +1473,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1527,7 +1527,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1581,7 +1581,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1637,7 +1637,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1703,7 +1703,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {
@@ -1764,7 +1764,7 @@
         {
           "action" : "preferences",
           "danger" : false,
-          "title" : "偏好设置…"
+          "title" : "设置…"
         },
         "—",
         {

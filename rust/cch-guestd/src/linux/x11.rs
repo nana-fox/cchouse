@@ -32,9 +32,10 @@ use x11rb::{
         Event,
         xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::{
-            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask,
-            MapState, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
-            SelectionNotifyEvent, SelectionRequestEvent, Window, WindowClass,
+            Atom, AtomEnum, BackingStore, ChangeWindowAttributesAux, ConnectionExt,
+            CreateWindowAux, EventMask, MapState, PropMode, Property, PropertyNotifyEvent,
+            SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Window,
+            WindowClass,
         },
     },
     rust_connection::{DefaultStream, RustConnection},
@@ -219,6 +220,23 @@ fn is_browser_window_role(raw: &[u8]) -> bool {
     raw.split(|&byte| byte == 0)
         .next()
         .is_some_and(|role| role.eq_ignore_ascii_case(b"browser"))
+}
+
+// During a RandR resize Xorg can clear the entire Chromium window to its GTK
+// background before Chromium paints. Keep the mapped window's own pixels and
+// skip the background clear together. Either hint alone still flashes.
+fn browser_resize_attributes(
+    is_browser: bool,
+    current: BackingStore,
+) -> Option<ChangeWindowAttributesAux> {
+    if !is_browser || current != BackingStore::NOT_USEFUL {
+        return None;
+    }
+    Some(
+        ChangeWindowAttributesAux::new()
+            .backing_store(BackingStore::WHEN_MAPPED)
+            .background_pixmap(x11rb::NONE),
+    )
 }
 
 fn pick_chromium_geometry_window(candidates: impl IntoIterator<Item = (Window, bool)>) -> Option<Window> {
@@ -617,17 +635,26 @@ impl X11 {
             {
                 continue;
             }
-            let geometry = self
+            let Ok(attributes) = self
                 .conn
                 .get_window_attributes(window)
                 .map_err(io::Error::other)?
-                .reply();
-            if !geometry.is_ok_and(|reply| reply.map_state == MapState::VIEWABLE) {
+                .reply()
+            else {
+                continue;
+            };
+            if attributes.map_state != MapState::VIEWABLE {
                 continue;
             }
             let is_browser = self
                 .property(window, self.wm_window_role, AtomEnum::STRING, 64)
                 .is_ok_and(|role| is_browser_window_role(&role.value));
+            if let Some(hints) = browser_resize_attributes(is_browser, attributes.backing_store)
+                && let Ok(cookie) = self.conn.change_window_attributes(window, &hints)
+            {
+                // The window may close between requests. Readiness must not depend on a rendering hint.
+                cookie.ignore_error();
+            }
             candidates.push((window, is_browser));
             if is_browser {
                 break;
@@ -1091,7 +1118,7 @@ mod tests {
     };
 
     use x11rb::{
-        protocol::xproto::{BackingStore, Depth, Format, ImageOrder, Screen, Setup},
+        protocol::xproto::{Depth, Format, ImageOrder, Screen, Setup},
         x11_utils::Serialize,
     };
 
@@ -1790,6 +1817,17 @@ mod tests {
         let mut changes = clipboard.changes();
         assert_eq!(next_change(&mut changes).await, 1);
         assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn resize_preserves_only_browser_pixels_while_mapped() {
+        let hints = browser_resize_attributes(true, BackingStore::NOT_USEFUL).unwrap();
+        assert_eq!(hints.backing_store, Some(BackingStore::WHEN_MAPPED));
+        assert_eq!(hints.background_pixmap, Some(x11rb::NONE));
+        assert!(browser_resize_attributes(false, BackingStore::NOT_USEFUL).is_none());
+        // The window watcher polls repeatedly. Leave existing backing policies alone.
+        assert!(browser_resize_attributes(true, BackingStore::WHEN_MAPPED).is_none());
+        assert!(browser_resize_attributes(true, BackingStore::ALWAYS).is_none());
     }
 
     #[test]

@@ -147,7 +147,11 @@ final class V014UITests: XCTestCase {
         let sidebar = try XCTUnwrap(src.components(separatedBy: "struct SidebarView: View").last?
             .components(separatedBy: "struct SidebarRow: View").first)
         XCTAssertFalse(sidebar.contains("List(selection: $model.selectedID)"))
-        XCTAssertTrue(sidebar.contains("List(selection: selection)"), "native workspace selection")
+        XCTAssertTrue(sidebar.contains("if extensions.hasRows"), "No empty extension header, divider or settings button")
+        XCTAssertTrue(sidebar.contains(".accessibilityAddTraits(selected ? .isSelected : [])"))
+        XCTAssertTrue(sidebar.contains(".onKeyPress(keys: [.upArrow, .downArrow])"), "Retain arrow-key navigation")
+        XCTAssertTrue(sidebar.contains("SidebarItemStyle(selected: selected)"))
+        XCTAssertTrue(sidebar.contains("Button {"), "Native workspace buttons")
         XCTAssertTrue(sidebar.contains("presentGlobalSheet(.extensions)"))
         XCTAssertTrue(sidebar.contains("presentGlobalSheet(.preferences)"))
         XCTAssertTrue(sidebar.contains(".listStyle(.sidebar)"))
@@ -177,7 +181,7 @@ final class V014UITests: XCTestCase {
         XCTAssertFalse(ready.contains("ClaudeLoginGuide"), "新建账号完成页: title + two buttons only")
         let tabs = try source("UI/Tabs.swift")
         let terminal = try XCTUnwrap(tabs.components(separatedBy: "struct TerminalTabView: View").last?
-            .components(separatedBy: "private struct TerminalDirectoryMenu").first)
+            .components(separatedBy: "struct TerminalDirectoryMenu").first)
         XCTAssertFalse(terminal.contains("ClaudeLoginGuide"), "no banner above the terminal")
         XCTAssertFalse(terminal.contains("内置终端"))
     }
