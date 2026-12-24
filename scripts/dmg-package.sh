@@ -210,7 +210,7 @@ package_dmg() {
   fi
   if [ -n "$profile" ]; then
     python3 -I "$ROOT/scripts/release-network.py" notarize "$dmg" "$profile"
-    xcrun stapler staple "$dmg"
+    python3 -I "$ROOT/scripts/release-network.py" staple "$dmg"
   fi
   hdiutil verify "$dmg" >/dev/null
 }

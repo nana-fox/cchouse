@@ -193,13 +193,14 @@ fi
 if [ -n "$prev_appcast" ] && { [ ! -f "$prev_appcast" ] || [ -L "$prev_appcast" ]; }; then
   die '--prev-appcast must be an existing regular file'
 fi
-if [ "$sparkle_sign" = yes ]; then
+check_sparkle_key() {
   [ -f "$sparkle_key_file" ] && [ ! -L "$sparkle_key_file" ] ||
     die 'SPARKLE_ED_KEY_FILE must be an existing regular file'
   [ -s "$sparkle_key_file" ] || die 'SPARKLE_ED_KEY_FILE must not be empty'
   [ "$(stat -f '%Lp:%u' "$sparkle_key_file")" = "600:$(id -u)" ] ||
     die 'SPARKLE_ED_KEY_FILE must have mode 0600 owned by the current user'
-fi
+}
+if [ "$sparkle_sign" = yes ]; then check_sparkle_key; fi
 if [ "$publish" = yes ]; then
   suffix=""
   command -v gh >/dev/null || die 'gh is required for publishing'
@@ -300,6 +301,17 @@ release_rows() {
   gh api --hostname github.com --paginate "repos/$repo/releases?per_page=100" \
     --jq ".[] | select(.tag_name == \"$tag\") | [.id, .draft, ((.body // \"\") | contains(\"$marker\"))] | @tsv"
 }
+# hdiutil exits 16 (EBUSY) while something still holds the volume. Any other failure is final.
+detach_image() {
+  local attempt rc
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    rc=0
+    hdiutil detach "$1" -quiet || rc=$?
+    if [ "$rc" -ne 16 ] || [ "$attempt" -eq 10 ]; then return "$rc"; fi
+    printf 'Volume is busy, retrying the detach in %ss (attempt %s/10)\n' "$attempt" "$((attempt + 1))" | tee -a "$release_log"
+    sleep "$attempt"
+  done
+}
 release_asset_names() {
   gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[].name'
 }
@@ -374,7 +386,7 @@ cleanup() {
     fi
   fi
   if [ -n "$mnt" ]; then
-    if hdiutil detach "$mnt" -quiet; then
+    if detach_image "$mnt"; then
       mnt=""
     elif mounts="$(mount)" && [[ "$mounts" != *" on $mnt ("* && "$mounts" != *" on /private$mnt ("* ]]; then
       mnt=""
@@ -429,6 +441,10 @@ if [ "$recovery" = yes ]; then
     IFS= read -r tier_reason || tier_reason=""
     # Older checkpoints may still be aborted.
     IFS= read -r tests_sha256 || tests_sha256=""
+    # Inputs of the steps a resume may still have to run.
+    IFS= read -r smoke_mode || smoke_mode=""
+    IFS= read -r phased_rollout || phased_rollout=""
+    IFS= read -r prev_appcast_sha256 || prev_appcast_sha256=""
   } <"$state"
   [ "$saved_tag" = "$tag" ] && [ "$saved_commit" = "$commit" ] || die 'checkpoint requires its original version and commit'
   [[ "$digest" =~ ^[a-f0-9]{64}$ && "$marker" =~ ^cchouse-release-cch-release\.[a-zA-Z0-9]{6}-$commit$ ]] ||
@@ -449,6 +465,22 @@ if [ "$mode" = --resume ]; then
   if [ "$tier" = heavy ]; then
     # The directory itself can be reattached while release acceptance polls.
     [ -n "$evidence" ] || die 'checkpoint lacks the L2 directory path'
+  fi
+  # Whatever has no result yet runs now. An existing result is never replaced, only verified.
+  if [ ! -e "$out/appcast.xml" ] && [ ! -L "$out/appcast.xml" ]; then
+    [[ "$phased_rollout" =~ ^(0|[1-9][0-9]{0,7})$ && "$prev_appcast_sha256" =~ ^(none|[a-f0-9]{64})$ ]] ||
+      die 'resumed candidate is missing signed appcast.xml'
+    [ -n "$sparkle_key_file" ] || die 'SPARKLE_ED_KEY_FILE is required to finish the appcast of this candidate'
+    check_sparkle_key
+    sparkle_sign=yes
+    if [ "$prev_appcast_sha256" != none ]; then
+      prev_appcast="$out/previous-appcast.xml"
+      [ -f "$prev_appcast" ] && [ ! -L "$prev_appcast" ] && [ "$(sha256 "$prev_appcast")" = "$prev_appcast_sha256" ] ||
+        die 'saved previous appcast changed since the checkpoint'
+    fi
+  fi
+  if [ ! -e "$out/release-smoke.json" ] && [ ! -L "$out/release-smoke.json" ]; then
+    case "$smoke_mode" in full|layout-only) ;; *) die 'resumed candidate is missing release-smoke.json' ;; esac
   fi
 fi
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
@@ -584,13 +616,10 @@ bash "$ROOT/scripts/privacy-audit.sh" || die 'worktree privacy audit failed'
 
 if [ "$recovery" = no ]; then
   draft_notes="$work/release-notes.md"
-  appcast_notes=""
   if [ -n "$notes" ]; then
     cp "$notes" "$draft_notes"
     LC_ALL=C grep -q '[^[:space:]]' "$draft_notes" || die '--notes-file must be a non-empty text file'
     bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
-    appcast_notes="$work/appcast-notes.md"
-    cp "$draft_notes" "$appcast_notes"
     printf '\n\n<!-- %s -->\n' "$marker" >>"$draft_notes"
   fi
   if [ "$publish" = yes ]; then
@@ -700,6 +729,29 @@ if [ "$recovery" = no ]; then
   python3 -I "$ROOT/scripts/release-acceptance.py" tests-receipt "$artifacts/release-tests.json" \
     "$commit" "$digest" "$tier" "$swift_mode" "$skipped_tests"
   tests_sha256="$(sha256 "$artifacts/release-tests.json")"
+  smoke_mode=layout-only
+  if [ "$tier" = heavy ] || [ "$with_smoke" = yes ]; then smoke_mode=full; fi
+  if [ "$publish" = yes ]; then
+    if [ "$tier" = heavy ]; then
+      # A fresh private directory per candidate; the L2 result is bound by the DMG digest.
+      evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
+      [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
+    else
+      evidence=""
+    fi
+    prev_appcast_sha256=none
+    if [ -n "$prev_appcast" ]; then
+      cp "$prev_appcast" "$out/previous-appcast.xml"
+      prev_appcast="$out/previous-appcast.xml"
+      prev_appcast_sha256="$(sha256 "$prev_appcast")"
+    fi
+    # The build and its tests are done. Every later check runs again, or for the first time, on --resume.
+    printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
+      "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" "$tests_sha256" \
+      "$smoke_mode" "$phased_rollout" "$prev_appcast_sha256" >"$work/release-state"
+    mv "$work/release-state" "$out/release-state"
+    checkpoint_ready=yes
+  fi
 fi
 begin_phase image-check
 # The review sees the bytes produced after signing and, for publish, stapling.
@@ -727,100 +779,72 @@ bash "$ROOT/scripts/privacy-audit.sh" --bundle "$bundled_app" || die 'DMG App pr
 if [ "$publish" = yes ]; then
   codesign --verify -R="$release_requirement" "$bundled_app"
   codesign --verify -R="$release_requirement" "$dmg"
-  xcrun stapler validate "$dmg"
+  python3 -I "$ROOT/scripts/release-network.py" validate "$dmg" | tee -a "$release_log"
   spctl --assess --type open --context context:primary-signature "$dmg"
   bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
 fi
 cp "$dmg_plist" "$work/bundle.plist"
 cp "$bundled_app/Contents/Resources/runtime-manifest.json" "$work/runtime-manifest.json"
 python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$bundled_app" >/dev/null
-hdiutil detach "$mnt" -quiet
+detach_image "$mnt" || die 'could not detach the candidate DMG'
 mnt=""
 
-if [ "$recovery" = no ]; then
-  if [ "$sparkle_sign" = yes ]; then
-    begin_phase appcast
-    [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
-    sign_update="$(ensure_sparkle_sign_update "$work/sparkle")"
-    ed_sig="$("$sign_update" --ed-key-file "$sparkle_key_file" -p "$dmg")" ||
-      die 'Sparkle sign_update failed to sign candidate DMG'
-    ed_sig="${ed_sig%$'\r'}"
-    [[ "$ed_sig" =~ ^[A-Za-z0-9+/]{86}==$ ]] ||
-      die 'Sparkle sign_update produced an invalid EdDSA signature'
-    "$sign_update" --verify --ed-key-file "$sparkle_key_file" "$dmg" "$ed_sig" >/dev/null ||
-      die 'Sparkle sign_update failed to verify candidate DMG signature'
-    appcast_args=(
-      --version "$version"
-      --build "$source_build"
-      --dmg "$dmg"
-      --url "https://cchouse.app/downloads/releases/$tag/cchouse-$tag-arm64.dmg"
-      --ed-signature "$ed_sig"
-      --min-system-version "14.0"
-      --out "$work/appcast.xml"
-    )
-    if [ "$phased_rollout" -gt 0 ]; then
-      appcast_args+=(--phased-rollout "$phased_rollout")
-    fi
-    if [ -n "$appcast_notes" ]; then
-      appcast_args+=(--notes-file "$appcast_notes")
-    fi
-    if [ -n "$prev_appcast" ]; then
-      appcast_args+=(--previous-appcast "$prev_appcast")
-    fi
-    bundle_ed_pub="$(plist "$work/bundle.plist" SUPublicEDKey 2>/dev/null || true)"
-    [ -n "$bundle_ed_pub" ] || die 'DMG Info.plist is missing SUPublicEDKey required for Sparkle signing'
-    appcast_args+=(--public-key "$bundle_ed_pub")
-    python3 -I "$ROOT/scripts/sparkle-appcast.py" "${appcast_args[@]}"
-    "$sign_update" --ed-key-file "$sparkle_key_file" --disable-signing-warning "$work/appcast.xml" >/dev/null ||
-      die 'Sparkle sign_update failed to sign appcast.xml'
-    "$sign_update" --verify --ed-key-file "$sparkle_key_file" "$work/appcast.xml" >/dev/null ||
-      die 'Sparkle sign_update failed to verify signed appcast.xml'
-    grep -q '<!-- sparkle-signatures:' "$work/appcast.xml" ||
-      die 'signed appcast.xml is missing sparkle-signatures block'
-    [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
-    mv "$work/appcast.xml" "$artifacts/appcast.xml"
+if [ "$sparkle_sign" = yes ]; then
+  begin_phase appcast
+  [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
+  sign_update="$(ensure_sparkle_sign_update "$work/sparkle")"
+  ed_sig="$("$sign_update" --ed-key-file "$sparkle_key_file" -p "$dmg")" ||
+    die 'Sparkle sign_update failed to sign candidate DMG'
+  ed_sig="${ed_sig%$'\r'}"
+  [[ "$ed_sig" =~ ^[A-Za-z0-9+/]{86}==$ ]] ||
+    die 'Sparkle sign_update produced an invalid EdDSA signature'
+  "$sign_update" --verify --ed-key-file "$sparkle_key_file" "$dmg" "$ed_sig" >/dev/null ||
+    die 'Sparkle sign_update failed to verify candidate DMG signature'
+  appcast_args=(
+    --version "$version"
+    --build "$source_build"
+    --dmg "$dmg"
+    --url "https://cchouse.app/downloads/releases/$tag/cchouse-$tag-arm64.dmg"
+    --ed-signature "$ed_sig"
+    --min-system-version "14.0"
+    --out "$work/appcast.xml"
+  )
+  if [ "$phased_rollout" -gt 0 ]; then
+    appcast_args+=(--phased-rollout "$phased_rollout")
   fi
-  if [ "$publish" = yes ]; then
-    if [ "$tier" = heavy ]; then
-      # A fresh private directory per candidate; the L2 result is bound by the DMG digest.
-      evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
-      [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
-    else
-      evidence=""
-    fi
+  if [ -f "$draft_notes" ]; then
+    # The ownership marker belongs to the GitHub draft only.
+    grep -Fvx "<!-- $marker -->" "$draft_notes" >"$work/appcast-notes.md"
+    appcast_args+=(--notes-file "$work/appcast-notes.md")
   fi
-  printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
-  if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
-    printf 'Evidence dir %s\n' "$evidence"
+  if [ -n "$prev_appcast" ]; then
+    appcast_args+=(--previous-appcast "$prev_appcast")
   fi
-  if [ "$auto_l2" = yes ]; then
-    start_auto_l2
-  fi
-  smoke_mode=layout-only
-  if [ "$tier" = heavy ] || [ "$with_smoke" = yes ]; then smoke_mode=full; fi
-  begin_phase runtime-smoke
-  set -m
-  bash "$ROOT/scripts/release-smoke.sh" --mode "$smoke_mode" --dmg "$dmg" \
-    --receipt "$artifacts/release-smoke.json" >"$artifacts/release-smoke.log" 2>&1 &
-  smoke_pid=$!
-  set +m
-  smoke_rc=0
-  wait "$smoke_pid" || smoke_rc=$?
-  smoke_pid=""
-  if [ -s "$artifacts/release-smoke.log" ]; then cat "$artifacts/release-smoke.log"; fi
-  [ "$smoke_rc" -eq 0 ] || exit "$smoke_rc"
-  if [ "$publish" = yes ]; then
-    printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
-      "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" "$tests_sha256" >"$work/release-state"
-    mv "$work/release-state" "$out/release-state"
-    checkpoint_ready=yes
-  fi
-else
+  bundle_ed_pub="$(plist "$work/bundle.plist" SUPublicEDKey 2>/dev/null || true)"
+  [ -n "$bundle_ed_pub" ] || die 'DMG Info.plist is missing SUPublicEDKey required for Sparkle signing'
+  appcast_args+=(--public-key "$bundle_ed_pub")
+  python3 -I "$ROOT/scripts/sparkle-appcast.py" "${appcast_args[@]}"
+  "$sign_update" --ed-key-file "$sparkle_key_file" --disable-signing-warning "$work/appcast.xml" >/dev/null ||
+    die 'Sparkle sign_update failed to sign appcast.xml'
+  "$sign_update" --verify --ed-key-file "$sparkle_key_file" "$work/appcast.xml" >/dev/null ||
+    die 'Sparkle sign_update failed to verify signed appcast.xml'
+  grep -q '<!-- sparkle-signatures:' "$work/appcast.xml" ||
+    die 'signed appcast.xml is missing sparkle-signatures block'
+  [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
+  mv "$work/appcast.xml" "$artifacts/appcast.xml"
+elif [ "$recovery" = yes ]; then
   [ -f "$out/appcast.xml" ] && [ ! -L "$out/appcast.xml" ] &&
     grep -q '<!-- sparkle-signatures:' "$out/appcast.xml" ||
     die 'resumed candidate is missing signed appcast.xml'
-  printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
-  if [ "$auto_l2" = yes ]; then
+fi
+printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
+if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
+  printf 'Evidence dir %s\n' "$evidence"
+fi
+if [ "$auto_l2" = yes ]; then
+  if [ "$recovery" = no ]; then
+    start_auto_l2
+  else
     private_dir "$evidence" || die 'resumed --auto-l2 requires the original private M1 evidence directory'
     if ! l2_evidence_valid; then
       for stale in "$evidence/m1-result.json" "$evidence/m1-result.md"; do
@@ -832,6 +856,29 @@ else
       start_auto_l2
     fi
   fi
+fi
+if [ ! -e "$artifacts/release-smoke.json" ] && [ ! -L "$artifacts/release-smoke.json" ]; then
+  begin_phase runtime-smoke
+  smoke_log="$artifacts/release-smoke.log"
+  : >"$smoke_log"
+  smoke_started=$SECONDS
+  # Each attempt is a complete smoke from an empty root. Only an explicit transient download error starts another.
+  for attempt in 1 2 3; do
+    smoke_rc=0
+    set -m
+    bash "$ROOT/scripts/release-smoke.sh" --mode "$smoke_mode" --dmg "$dmg" \
+      --receipt "$artifacts/release-smoke.json" >>"$smoke_log" 2>&1 &
+    smoke_pid=$!
+    set +m
+    wait "$smoke_pid" || smoke_rc=$?
+    smoke_pid=""
+    printf '%s runtime-smoke attempt %s/3 rc=%s\n' "$(date -u +%FT%TZ)" "$attempt" "$smoke_rc" >>"$release_log"
+    if [ "$smoke_rc" -ne 75 ] || [ "$attempt" -eq 3 ] || [ "$((SECONDS - smoke_started))" -ge 900 ]; then break; fi
+    printf 'Runtime smoke hit a transient download error, starting over in %ss\n' "$((attempt * 20))" | tee -a "$release_log"
+    sleep "$((attempt * 20))"
+  done
+  if [ -s "$smoke_log" ]; then cat "$smoke_log"; fi
+  [ "$smoke_rc" -eq 0 ] || exit "$smoke_rc"
 fi
 if [ "$auto_l2" = yes ]; then
   wait_auto_l2

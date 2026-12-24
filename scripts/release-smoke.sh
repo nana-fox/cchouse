@@ -21,6 +21,17 @@ case "$#" in
 esac
 work="$(mktemp -d /tmp/cch-release-smoke.XXXXXX)"
 work="$(cd "$work" && pwd -P)"
+# hdiutil exits 16 (EBUSY) while something still holds the volume. Any other failure is final.
+detach_image() {
+  local attempt rc
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    rc=0
+    hdiutil detach "$1" -quiet || rc=$?
+    if [ "$rc" -ne 16 ] || [ "$attempt" -eq 10 ]; then return "$rc"; fi
+    echo "release-smoke: volume is busy, retrying the detach in ${attempt}s (attempt $((attempt + 1))/10)" >&2
+    sleep "$attempt"
+  done
+}
 cleanup() {
   local rc=$? mounts deadline
   trap '' HUP INT TERM
@@ -36,7 +47,7 @@ cleanup() {
     wait "$py_pid" 2>/dev/null || true
     py_pid=""
   fi
-  if [ -n "$mounted" ] && ! hdiutil detach "$mounted" -quiet; then
+  if [ -n "$mounted" ] && ! detach_image "$mounted"; then
     mounts="$(mount)" || die 'could not inspect mounts; retained scratch'
     [[ "$mounts" != *" on $mounted ("* ]] || die 'could not detach DMG; retained scratch'
   fi
@@ -142,6 +153,19 @@ def runtime_failure(log):
     return None
 
 
+def transient_download(failure):
+    """True only for the App's own reports of a transport error or a busy server, from every source it tried."""
+    # Keep the codes in step with TransientNetworkRetry in the App.
+    codes = r"-(?:1001|1003|1004|1005|1006|1009|1200|2000)"
+    prefix = "runtime preparation failed: "
+    if re.fullmatch(re.escape(prefix) + r"准备未完成，请重试。 NSURLErrorDomain \(" + codes + r"\)\s*", failure):
+        return True
+    sources = failure.removeprefix(prefix + "下载未完成，请稍后重试。 ")
+    return sources != failure and all(
+        re.fullmatch(r"[^（）]+（(?:下载中断（" + codes + r"）|HTTP (?:408|429|5\d\d))）\s*", line)
+        for line in sources.splitlines() or [""])
+
+
 def await_launch(home, name, check, timeout):
     global active_process, in_drain
     log = work / (name + ".log")
@@ -158,7 +182,8 @@ def await_launch(home, name, check, timeout):
                     failure = runtime_failure(log)
                     if failure is not None:
                         print(failure, file=sys.stderr, flush=True)
-                        sys.exit(1)
+                        # release.sh may start over from an empty root on 75 (EX_TEMPFAIL).
+                        sys.exit(75 if transient_download(failure) else 1)
                 if process.poll() is not None or time.monotonic() >= deadline:
                     sys.exit(f"release-smoke: {name} did not reach its expected state")
                 time.sleep(0.25)
@@ -251,7 +276,7 @@ wait "$py_pid" || py_rc=$?
 py_pid=""
 [ "$py_rc" -eq 0 ] || exit "$py_rc"
 if [ -n "$dmg" ]; then
-  hdiutil detach "$mounted" -quiet || die 'could not detach candidate'
+  detach_image "$mounted" || die 'could not detach candidate'
   mounted=""
   commit="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["guestd_commit"])' <<<"$pin")"
   python3 -I "$ROOT/scripts/release-acceptance.py" smoke-receipt "$receipt" "$commit" "$digest" "$pin" "$mode"

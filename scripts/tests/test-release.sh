@@ -51,7 +51,7 @@ if tool == "git":
             or (case == "dirty-before-dmg-sign" and state.get("created_image") and not state.get("signed_image"))):
             print(" M app/Resources/Info.plist")
     elif args == ["rev-parse", "--verify", "HEAD"]:
-        changed = case == "head-before-sign" and Path("app/build/cchouse.app").exists()
+        changed = case == "resume-other-commit" or (case == "head-before-sign" and Path("app/build/cchouse.app").exists())
         print("3" * 40 if changed else commit)
     elif args[:1] == ["fetch"]:
         if args == ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]:
@@ -214,6 +214,9 @@ elif tool == "hdiutil":
         assert mount.parent.name.startswith("cch-release-build.") and mount.parent.parent == Path("/tmp"), mount
         shutil.copytree("staged.app", mount / "cchouse.app", symlinks=True)
     elif args[0] == "detach":
+        if case == "detach-busy-forever" or (case == "detach-busy-once" and not state.get("detach_tried")):
+            save(detach_tried=state.get("detach_tried", 0) + 1)
+            sys.exit(16)
         shutil.rmtree(Path(args[1]) / "cchouse.app")
         if case == "changed-before-acceptance":
             Path(state["image"]).chmod(0o600)
@@ -260,8 +263,8 @@ elif tool == "xcrun":
             image.write(b" stapled")
     else:
         assert args[:2] == ["stapler", "validate"]
-        if case == "no-ticket":
-            sys.exit(1)
+        if case in ("no-ticket", "resume-appcast"):
+            sys.exit(65)
 elif tool == "spctl":
     assert args[:5] == ["--assess", "--type", "open", "--context", "context:primary-signature"]
     if case == "gatekeeper-fails":
@@ -512,7 +515,7 @@ fi
                    for p in (source / folder).glob("test-*.sh")]
     for test in shell_tests:
         # Any first script marks the start; waiting for one late in the queue would depend on the CPU load.
-        script(test, 'touch .shell-started\n[ "$(umask)" = 0077 ]\n[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
+        script(test, ': >.shell-started\n[ "$(umask)" = 0077 ]\n[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
     with (root / "scripts/tests/test-run-shell-tests.sh").open("a") as stub:
         stub.write("python3 -I -c 'import sys; assert sys.dont_write_bytecode'\n")
         stub.write("ps -o nice= -p $$ | tr -d ' ' >.shell-nice\n")
@@ -567,7 +570,12 @@ fi
 ''')
     script("scripts/release-smoke.sh", '''
 [ "$1" = --mode ] && [ "$2" = "$EXPECTED_SMOKE_MODE" ] && [ "$3" = --dmg ] && [ -f "$4" ] && [ "$5" = --receipt ]
-[ "$CASE" != smoke-fails ]
+echo run >>"$STATE.smokes"
+case "$CASE" in
+  smoke-fails|light-smoke-fails) exit 1 ;;
+  smoke-download-down) exit 75 ;;
+  smoke-download-once) [ "$(wc -l <"$STATE.smokes")" -gt 1 ] || exit 75 ;;
+esac
 if [ "$CASE" = light-duplicate ]; then
   printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_SMOKE_RECEIPT:1}" >"$6"
 else
@@ -575,6 +583,8 @@ else
 fi
 echo "PASS packaged runtime smoke"
 ''')
+    # Whole-second retry delays pass at once in the cases that ask for it; polling intervals stay real.
+    script("tools/sleep", 'case "${SKIP_SLEEP:-}:$1" in 1:[0-9]|1:[0-9][0-9]) exit 0 ;; esac\nexec /bin/sleep "$@"')
     l2_stub_cfg = root / "scripts/m1-gate-stub-config.json"
     script("scripts/m1-gate.sh", r'''
 exec python3 -I - "$(cd "$(dirname "$0")" && pwd)/m1-gate-stub-config.json" "$@" <<'STUB_PY'
@@ -860,7 +870,7 @@ STUB_PY
             if case == "resume-wrong-tests":
                 tests.write_text(json.dumps(dict(json.loads(tests.read_bytes()), dmg_sha256="0" * 64)))
                 lines = checkpoint.read_text().splitlines()
-                lines[-1] = hashlib.sha256(tests.read_bytes()).hexdigest()
+                lines[10] = hashlib.sha256(tests.read_bytes()).hexdigest()
                 checkpoint.write_text("\n".join(lines) + "\n")
             if case in ("recovery-interrupt", "recovery-kill", "abort-interrupt"):
                 assert before["draft"] and before["local"] and before["remote"], before
@@ -918,7 +928,7 @@ STUB_PY
             expected["skipped"] = skipped
         assert record["local_tests"] == json.loads(receipt.read_bytes()) == expected
         if record["result"] == "accepted":
-            assert (output / "release-state").read_text().splitlines()[-1] == hashlib.sha256(receipt.read_bytes()).hexdigest()
+            assert (output / "release-state").read_text().splitlines()[10] == hashlib.sha256(receipt.read_bytes()).hexdigest()
 
     guards = {
         "dirty-before-tag": ("git worktree is dirty", False),
@@ -1398,6 +1408,108 @@ STUB_PY
     assert not any(state[k] for k in ("local", "remote", "draft", "public")) and (output / "release-aborted").exists()
     print("PASS interrupted uploads and timed-out evidence reconcile or resume without rebuilding")
     print("PASS annotated tag, CI provenance, private receipts, and stable/prerelease promotion")
+
+    # Every failure after notarization keeps the candidate. A resume runs what has no result yet and builds nothing.
+    def resume(origin, case, version_tag=tag, **overrides):
+        area = root / origin
+        light = origin.startswith("light-")
+        prior = len((area / "events.jsonl").read_text().splitlines())
+        smokes = area / "state.json.smokes"
+        smokes.unlink(missing_ok=True)
+        smoke_mode = overrides.pop("smoke_mode", "layout-only" if light else "full")
+        scenarios = dict(layout_2_refusal="pass", **(dict(fresh_install="pass") if smoke_mode == "full" else {}))
+        smoke = dict(dmg_sha256=digest, app_commit=commit, runtime=dict(disk_id=runtime["disk_id"],
+                     version=runtime["manifest_version"], guestd_commit=commit),
+                     kind="packaged-runtime-smoke", mode=smoke_mode, scenarios=scenarios)
+        env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=("light-" if light else "") + case,
+                   STATE=str(area / "state.json"), EVENTS=str(area / "events.jsonl"), TEST_TAG=version_tag, TEST_PUBLISH="1",
+                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), CCH_SPARKLE_ARCHIVE=str(sparkle_archive),
+                   MOCK_SMOKE_RECEIPT=json.dumps(smoke), EXPECTED_SMOKE_MODE=smoke_mode, SKIP_SLEEP="1", **overrides)
+        result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, "--resume", "--out", area / "output",
+                                 "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env, text=True,
+                                capture_output=True, timeout=70)
+        events = [json.loads(line) for line in (area / "events.jsonl").read_text().splitlines()[prior:]]
+        assert "built-rust" not in result.stdout and "reached-tests" not in result.stdout, result
+        assert not any(e[:3] == ["xcrun", "notarytool", "submit"] or e[:2] == ["hdiutil", "create"]
+                       or e[:2] == ["codesign", "--force"] for e in events), events
+        count = len(smokes.read_text().splitlines()) if smokes.exists() else 0
+        return result, events, json.loads((area / "state.json").read_text()), count
+
+    def refused(outcome, message, smokes):
+        result, events, state, count = outcome
+        assert result.returncode != 0 and message in result.stdout + result.stderr, (message, result)
+        assert not git_mutations(events) and not any("PATCH" in e or e[:3] == ["gh", "release", "create"] for e in events), events
+        assert not any(state[k] for k in ("local", "remote", "draft", "public")) and count == smokes, (state, count)
+
+    def published(outcome, smokes):
+        result, _, state, count = outcome
+        assert result.returncode == 0 and state["public"] and count == smokes, (result, state, count)
+
+    def stopped(case, smokes, **kwargs):
+        result, output, events, state = run(case, publish=True, SKIP_SLEEP="1", **kwargs)
+        path = root / case / "state.json.smokes"
+        count = len(path.read_text().splitlines()) if path.exists() else 0
+        refused((result, events, state, count), "Candidate retained. Resume with", smokes)
+        assert not (output / "release-smoke.json").exists() and (output / "release-state").is_file()
+        return output
+
+    result, output, _, state = run("smoke-download-once", publish=True, SKIP_SLEEP="1")
+    log = (output / "release.log").read_text()
+    assert result.returncode == 0 and state["public"], result
+    assert "attempt 1/3 rc=75" in log and "starting over in 20s" in log and "attempt 2/3 rc=0" in log, log
+
+    # A download that never recovers stops after three attempts, again on resume, and passes only by really running.
+    output = stopped("smoke-download-down", 3)
+    refused(resume("smoke-download-down", "smoke-download-down"), "Candidate retained", 3)
+    refused(resume("smoke-download-down", "not-main"), "candidate must equal origin/main", 0)
+    refused(resume("smoke-download-down", "resume-other-commit"), "checkpoint requires its original version and commit", 0)
+    published(resume("smoke-download-down", "resumed"), 1)
+    assert json.loads((output / "release-acceptance.json").read_text())["release_smoke"]["mode"] == "full"
+
+    # A real smoke failure is never retried. A planted receipt or a changed image is refused without running it.
+    output = stopped("smoke-fails", 1)
+    refused(resume("smoke-fails", "smoke-fails"), "Candidate retained", 1)
+    planted = output / "release-smoke.json"
+    planted.write_text(json.dumps(dict(dmg_sha256="0" * 64, app_commit=commit, mode="full")))
+    planted.chmod(0o600)
+    refused(resume("smoke-fails", "resumed"), "release smoke result does not match", 0)
+    planted.unlink()
+    (output / name).chmod(0o600)
+    with (output / name).open("ab") as image:
+        image.write(b" changed")
+    refused(resume("smoke-fails", "resumed"), "candidate DMG changed during acceptance", 0)
+
+    # The smoke mode chosen for the build is the one a resume runs.
+    stopped("light-smoke-fails", 1, extra_flags=("--with-smoke",))
+    published(resume("light-smoke-fails", "resumed", smoke_mode="full"), 1)
+
+    result, output, _, state = run("detach-busy-once", publish=True, SKIP_SLEEP="1")
+    assert result.returncode == 0 and state["public"], result
+    assert "Volume is busy, retrying the detach" in (output / "release.log").read_text()
+    stopped("detach-busy-forever", 0)
+    state_file = root / "detach-busy-forever/state.json"
+    assert json.loads(state_file.read_text())["detach_tried"] == 20  # ten tries in the check, ten in cleanup
+    published(resume("detach-busy-forever", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
+
+    # The appcast is finished on resume from the inputs saved with the checkpoint.
+    previous = root / "previous-appcast.xml"
+    previous.write_text(appcast_text.replace("<sparkle:version>8<", "<sparkle:version>7<").replace("0.1.7", "0.1.6"))
+    output = stopped("resume-appcast", 0, extra_flags=("--prev-appcast", str(previous), "--phased-rollout", "3600"))
+    assert not (output / "appcast.xml").exists()
+    refused(resume("resume-appcast", "resumed"), "SPARKLE_ED_KEY_FILE is required", 0)
+    saved = (output / "previous-appcast.xml").read_text()
+    (output / "previous-appcast.xml").write_text(saved + "\n")
+    refused(resume("resume-appcast", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), "previous appcast changed", 0)
+    (output / "previous-appcast.xml").write_text(saved)
+    published(resume("resume-appcast", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
+    resumed_text = (output / "appcast.xml").read_text()
+    subprocess.check_call([str(sign_update_bin), "--verify", "--ed-key-file", str(ed_key), str(output / "appcast.xml")],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    resumed_items = ET.fromstring(resumed_text.split("<!-- sparkle-signatures:", 1)[0]).findall("channel/item")
+    assert [item.findtext(f"{sparkle_ns}version") for item in resumed_items] == ["8", "7"], resumed_text
+    assert resumed_items[0].findtext(f"{sparkle_ns}phasedRolloutInterval") == "3600"
+    assert "Tested candidate" in resumed_text and "cchouse-release-" not in resumed_text
+    print("PASS failures after notarization keep the candidate; resume runs every missing check and refuses real failures")
 
     # --auto-l2 offline stub tests (6 groups).
     gate_nodes = root / "gate-nodes.conf"

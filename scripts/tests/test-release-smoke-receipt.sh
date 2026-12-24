@@ -32,7 +32,13 @@ case "$1" in
     printf '%s\n' "$2" >>attached
     while [ "$1" != -mountpoint ]; do shift; done
     cp -R fixture.app "$2/cchouse.app" ;;
-  detach) [ -d "$2/cchouse.app" ] ;;
+  detach)
+    # hdiutil exits 16 while something still holds the volume.
+    if [ -n "${DETACH_RC:-}" ] && { [ -n "${DETACH_FOREVER:-}" ] || [ ! -e "$FIXTURE/detach-tried" ]; }; then
+      echo tried >>"$FIXTURE/detach-tried"
+      exit "$DETACH_RC"
+    fi
+    [ -d "$2/cchouse.app" ] ;;
 esac
 STUB
 cat >fixture.app/Contents/MacOS/cchouse <<'STUB'
@@ -61,6 +67,9 @@ if home.name == "old":
 else:
     # A full smoke is a true cold start: nothing is seeded into the fresh root.
     assert not list(home.iterdir())
+    if os.getenv("FAIL_DOWNLOAD"):
+        print("2026-12-11 10:53:09.000 cchouse[1:2] cchouse: runtime preparation failed: " + os.environ["FAIL_DOWNLOAD"], flush=True)
+        sys.exit(23)
     if os.getenv("FAIL_SETUP"):
         print("2026-12-11 10:53:09.000 cchouse[1:2] cchouse: runtime preparation failed: fixture source unreachable", flush=True)
         time.sleep(0.35)
@@ -143,6 +152,39 @@ printf '%s\n' 'runtime preparation failed: fixture source unreachable' \
   '  second source: HTTP 404' '  snapshot source: timed out' >setup-failed.expected
 diff -u setup-failed.expected setup-failed.err
 expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
+# Only an explicit transient download error exits 75, which release.sh may retry; anything else stays a plain failure.
+download_fails() {
+  local rc=0
+  FAIL_DOWNLOAD="$2" smoke --dmg candidate.dmg --receipt evidence/download-failed.json >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq "$1" ] || { echo "download failure exited $rc, expected $1: $2" >&2; exit 1; }
+}
+download_fails 75 '准备未完成，请重试。 NSURLErrorDomain (-1200)'
+download_fails 75 $'下载未完成，请稍后重试。 a.example（下载中断（-1005））\nb.example（HTTP 503）'
+download_fails 1 '准备未完成，请重试。 NSURLErrorDomain (-1202)'
+download_fails 1 $'下载未完成，请稍后重试。 a.example（下载中断（-1005））\nb.example（SHA-256 校验失败）'
+download_fails 1 $'下载未完成，请稍后重试。 a.example（HTTP 503）\nb.example（HTTP 404）'
+download_fails 1 '安装未完成，请重试。 NSURLErrorDomain (-1200)'
+[ ! -e evidence/download-failed.json ]
+echo 'PASS only explicit transient download errors are marked retryable'
+# A briefly busy volume is detached on a later try. One that stays busy, or any other error, fails without a receipt.
+mkdir "$work/fast"
+printf '#!/bin/bash\nexec /bin/sleep 0\n' >"$work/fast/sleep"
+chmod +x "$work/fast/sleep"
+detach_case() { PATH="$work/fast:$PATH" smoke --mode layout-only --dmg candidate.dmg --receipt "evidence/$1.json" >"$1.log" 2>&1; }
+DETACH_RC=16 detach_case detach-busy-once
+grep -Fq 'volume is busy, retrying' detach-busy-once.log
+[ -f evidence/detach-busy-once.json ]
+rm evidence/detach-busy-once.json detach-tried
+export DETACH_FOREVER=1
+DETACH_RC=16 expect_fail detach_case detach-busy-forever
+[ "$(wc -l <detach-tried)" -eq 20 ] # ten tries in the main path and ten in cleanup
+rm detach-tried
+DETACH_RC=1 expect_fail detach_case detach-error
+[ "$(wc -l <detach-tried)" -eq 2 ]
+unset DETACH_FOREVER
+rm detach-tried
+[ ! -e evidence/detach-busy-forever.json ] && [ ! -e evidence/detach-error.json ]
+echo 'PASS a busy volume is retried within bounds and never yields a receipt while it stays mounted'
 printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
 expect_fail bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/wrong-guest.json
 [ "$(find evidence -type f | sort | paste -sd ' ' -)" = 'evidence/explicit-full.json evidence/layout-only.json evidence/release-smoke.json' ]
