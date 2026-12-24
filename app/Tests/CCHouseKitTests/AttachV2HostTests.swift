@@ -233,7 +233,42 @@ final class AttachV2HostTests: XCTestCase {
         }
     }
 
-    private func withBridge(tty: Bool, _ work: (AccountRuntime, ControlServer, Int32, Int32, PTYFrame.Open2) async throws -> Void) async throws {
+    func testLowSpaceBindingRefusalKeepsTheLiveExternalSession() async throws {
+        try await withBridge(tty: true, network: .hostDirect) { runtime, _, cli, guest, open in
+            XCTAssertEqual(try Self.frame(guest).kind, .open2)
+            let instance = runtime.beginStartAttempt(mode: .hostDirect, bootLabel: nil, completion: nil)
+            runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }) {}
+            let opened = PTYFrame(.opened, try JSONEncoder().encode(
+                PTYFrame.Opened(caps: open.requiredCaps, cgroupReap: false, guestdBootID: "boot")))
+            XCTAssertTrue(writeBytes(guest, opened.encoded()))
+            let reply = try await Task.detached { try Self.line(cli) }.value
+            XCTAssertTrue(ControlResponse.parse(reply)?.ok == true)
+
+            let original = runtime.config
+            let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+            runtime.store.availableBytes = { _ in HostDiskSpaceGuard.criticalBytes - 1 }
+            XCTAssertTrue(runtime.willRestartWhenApplyingNode)
+            XCTAssertThrowsError(try runtime.applyNewNode(secret: secret, node: NodeURI.parse(secret.exit).get(), probe: nil)) {
+                XCTAssertEqual(String(describing: $0), HostDiskSpaceGuard.maintenanceRefusal)
+            }
+            XCTAssertEqual(runtime.externalSessions, 1)
+            XCTAssertEqual(runtime.vmState, .running)
+            XCTAssertEqual(runtime.bootedMode, .hostDirect)
+            XCTAssertEqual(runtime.config, original)
+            XCTAssertFalse(runtime.store.isFixedNodeLocked(runtime.id))
+            XCTAssertNil(runtime.operation)
+            XCTAssertNil(runtime.lifecycleRefusal)
+
+            let output = PTYFrame.data(Data("still here".utf8)), input = PTYFrame.data(Data("pwd\r".utf8))
+            XCTAssertTrue(writeBytes(guest, output.encoded()))
+            XCTAssertTrue(writeBytes(cli, input.encoded()))
+            let (toClient, toGuest) = try await Task.detached { (try Self.frame(cli), try Self.frame(guest)) }.value
+            XCTAssertEqual(toClient, output)
+            XCTAssertEqual(toGuest, input)
+        }
+    }
+
+    private func withBridge(tty: Bool, network: NetworkMode = .offline, _ work: (AccountRuntime, ControlServer, Int32, Int32, PTYFrame.Open2) async throws -> Void) async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = CCHPaths(root: root)
@@ -241,7 +276,7 @@ final class AttachV2HostTests: XCTestCase {
         try store.prepareDirectories()
         let account = AccountID("fixture")!
         try store.save(AccountConfig(id: account, displayName: "fixture", macAddress: "02:11:22:33:44:55",
-                                     cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA"))
+                                     cpus: 2, memoryMiB: 2048, network: network, proxy: nil, machineIdB64: "AAAA"))
         let model = try AppModel(paths: paths, secrets: MemorySecretStore())
         let runtime = try XCTUnwrap(model.runtime(account))
         let server = ControlServer(path: paths.controlSocket, model: model)
