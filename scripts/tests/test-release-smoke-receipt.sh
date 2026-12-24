@@ -73,9 +73,11 @@ else:
         while True:
             time.sleep(0.1)
     if os.getenv("GROUP_CHILD"):
+        # Publish the fresh root only once the child handles SIGTERM; an earlier signal kills it unmarked.
         child = subprocess.Popen(
-            ["python3", "-c", "import pathlib, signal, sys, time; p = pathlib.Path(sys.argv[1]); signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), p.write_text('done'), sys.exit(0)));\nwhile True: time.sleep(0.1)", str(fixture / "child.done")]
-        )
+            ["python3", "-c", "import pathlib, signal, sys, time; p = pathlib.Path(sys.argv[1]); signal.signal(signal.SIGTERM, lambda *_: (time.sleep(3), p.write_text('done'), sys.exit(0))); print('ready', flush=True)\nwhile True: time.sleep(0.1)", str(fixture / "child.done")],
+            stdout=subprocess.PIPE, text=True)
+        assert child.stdout.readline() == "ready\n"
         (fixture / "child.pid").write_text(str(child.pid))
     (home / "layout-version").write_text("3\n")
     base = home / "base"
@@ -193,6 +195,17 @@ GROUP_CHILD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" 
 [ -f "$work/child.done" ] || { echo "missing child.done" >&2; exit 1; }
 [ -s "$work/child.pid" ] || { echo "missing child.pid" >&2; exit 1; }
 expect_fail kill -0 "$(cat "$work/child.pid")"
+# Counterexample: a smoke that ignores the group must return before the child is done.
+mkdir -p "$work/unwaited/scripts"
+ln -s "$ROOT/scripts/release-acceptance.py" "$work/unwaited/scripts/"
+sed 's/^def pgroup_alive(.*/&\
+    return False/' "$ROOT/scripts/release-smoke.sh" >"$work/unwaited/scripts/release-smoke.sh"
+rm -f "$work/child.done" "$work/child.pid"
+GROUP_CHILD=1 bash "$work/unwaited/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/unwaited.json"
+[ ! -f "$work/child.done" ] || { echo "child.done check cannot detect an unwaited child" >&2; exit 1; }
+# Let the orphan finish so it cannot write into the next case.
+for _ in $(seq 1 300); do kill -0 "$(cat "$work/child.pid")" 2>/dev/null || break; sleep 0.1; done
+[ -f "$work/child.done" ] || { echo "unwaited child never finished" >&2; exit 1; }
 # Failing process-table query must fail closed and still wait/drain same-group children.
 bad_ps="$work/bad-ps"
 mkdir -p "$bad_ps"
