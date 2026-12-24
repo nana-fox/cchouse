@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 from pathlib import Path, PurePosixPath
 import signal
@@ -130,12 +130,6 @@ def build_lanes(paths: list[str]) -> list[list[str]]:
         lanes.append((1, m1_lane[0], m1_lane))
     lanes.sort(key=lambda item: (item[0], item[1]))
     return [lane for _, _, lane in lanes]
-
-
-class _SignalExit(BaseException):
-    def __init__(self, signum: int) -> None:
-        super().__init__(signum)
-        self.signum = signum
 
 
 def _signal_proc_group(proc: subprocess.Popen[str], signum: int) -> None:
@@ -337,29 +331,35 @@ def main(argv: list[str]) -> int:
     cancel_event = threading.Event()
     started_all = time.monotonic()
 
+    received: list[int] = []
+
     def handle_signal(signum: int, _frame: object) -> None:
-        cancel_event.set()
-        raise _SignalExit(signum)
+        # Only record it. Raising here can land inside threading's own locking and surface as another
+        # exception, which would skip the cleanup below; taking a lock here could deadlock.
+        received.append(signum)
 
     prev_sigterm = signal.signal(signal.SIGTERM, handle_signal)
     prev_sigint = signal.signal(signal.SIGINT, handle_signal)
     pool = ThreadPoolExecutor(max_workers=jobs)
     try:
-        futures = [
+        pending = {
             pool.submit(run_lane, group, print_lock, cancel_event, active_procs, proc_lock, args.fail_fast)
             for group in lanes
-        ]
-        for future in as_completed(futures):
-            all_results.extend(future.result())
-    except _SignalExit as exc:
-        cancel_event.set()
-        # Ignore further termination signals while reaping child process groups.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        terminate_active_procs(active_procs, proc_lock)
-        pool.shutdown(wait=True, cancel_futures=True)
-        print(f"Interrupted by signal {exc.signum}; terminated active test process groups", file=sys.stderr, flush=True)
-        return 128 + exc.signum
+        }
+        while pending and not received:
+            # The timeout bounds how long a signal that arrives just before the wait goes unnoticed.
+            done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+            for future in done:
+                all_results.extend(future.result())
+        if received:
+            cancel_event.set()
+            # Ignore further termination signals while reaping child process groups.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            terminate_active_procs(active_procs, proc_lock)
+            pool.shutdown(wait=True, cancel_futures=True)
+            print(f"Interrupted by signal {received[0]}; terminated active test process groups", file=sys.stderr, flush=True)
+            return 128 + received[0]
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
         signal.signal(signal.SIGTERM, prev_sigterm)
