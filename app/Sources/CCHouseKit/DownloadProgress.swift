@@ -59,10 +59,25 @@ struct DownloadProgress {
     }
 
     static func detail(received: Int64, total: Int64?, bytesPerSecond: Double) -> String {
-        let megabyte = 1_000_000.0
-        let roundedReceivedMB = String(format: "%.0f", Double(received) / megabyte)
-        let receivedMB = received > 0 && roundedReceivedMB == "0" ? "<1" : roundedReceivedMB
-        let totalMB = total.map { String(format: "%.0f", Double($0) / megabyte) } ?? "—"
-        return String(format: "%@ / %@ MB · %.1f MB/s", receivedMB, totalMB, bytesPerSecond / megabyte)
+        "\(amount(received: received, total: total)) · \(rate(bytesPerSecond))"
     }
+
+    /// First setup and base updates: the fixed total counts verified cache and reserves the larger Claude Code
+    /// form, so it is not the download size. Rounding never shows the full amount before everything is verified.
+    static func preparationDetail(prepared: UInt64, total: UInt64, bytesPerSecond: Double) -> String {
+        var received = Int64(clamping: prepared)
+        let total = Int64(clamping: total)
+        let megabyte: Int64 = 1_000_000
+        if received < total, total >= megabyte, megabytes(received) == megabytes(total) { received -= megabyte }
+        return "已准备 \(amount(received: received, total: total))（实际下载通常更少） · 下载速度 \(rate(bytesPerSecond))"
+    }
+
+    private static func amount(received: Int64, total: Int64?) -> String {
+        let receivedMB = received > 0 && megabytes(received) == "0" ? "<1" : megabytes(received)
+        return "\(receivedMB) / \(total.map(megabytes) ?? "—") MB"
+    }
+
+    private static func megabytes(_ bytes: Int64) -> String { String(format: "%.0f", Double(bytes) / 1_000_000) }
+
+    private static func rate(_ bytesPerSecond: Double) -> String { String(format: "%.1f MB/s", bytesPerSecond / 1_000_000) }
 }

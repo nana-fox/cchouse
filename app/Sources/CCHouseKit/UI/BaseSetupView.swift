@@ -110,7 +110,7 @@ struct BaseSetupView: View {
             case .working(let stepTitle, let detail, let fraction):
                 if let fraction { WizardProgressBar(value: fraction) }
                 else { ProgressView().progressViewStyle(.linear) }
-                HStack(spacing: 8) {
+                HStack(spacing: 0) {
                     Text(stepTitle)
                         .font(.cc(.body, weight: .medium))
                         .foregroundStyle(Palette.ink)

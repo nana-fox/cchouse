@@ -1,4 +1,5 @@
 import CCHCore
+import Combine
 import CryptoKit
 import XCTest
 @testable import CCHouseKit
@@ -48,6 +49,74 @@ final class RuntimeSetupTests: XCTestCase {
         XCTAssertTrue(reopened.downloadPaused)
         let events = await worker.events
         XCTAssertEqual(events.count, 2, "cancelling must drain both tasks before admitting retry")
+    }
+
+    /// Issue #584: the fixed total reserves the larger Claude Code form and counts the cache, so it must not read as download traffic.
+    func testPreparationTextCoversEveryDownloadPath() async throws {
+        typealias Step = (done: Double, rate: Double, switching: Bool)
+        let scenarios: [(name: String, system: Bool, claude: Bool, steps: [Step])] = [
+            ("fresh", true, true, [(0, 0, false), (0.4, 12_400_000, false), (1, 0, false)]),
+            ("all cached", true, true, [(1, 0, false)]),
+            ("system only", true, false, [(0, 0, false), (0.5, 8_000_000, false), (1, 0, false)]),
+            ("Claude Code only", false, true, [(0, 0, false), (0.5, 8_000_000, false), (1, 0, false)]),
+            ("raw fallback", false, true, [(0.36, 9_000_000, false), (0.36, 0, true), (0.7, 9_000_000, false), (1, 0, false)]),
+            ("resume", true, true, [(0.6, 0, false), (0.8, 5_000_000, false), (1, 0, false)]),
+        ]
+        for scenario in scenarios {
+            let (store, cache, manifest, media) = try fixture()
+            if !(scenario.system && scenario.claude) {
+                let installer = RuntimeWorker(store: store, media: media)
+                let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                    manifest: manifest, indexSize: 1, downloader: installer, provisioner: installer, guestBin: installer)) { _ in }
+                setup.start()
+                await setup.waitUntilStopped()
+                XCTAssertEqual(setup.state, .idle, scenario.name)
+                try FileManager.default.removeItem(at: scenario.system ? store.paths.baseDir : store.paths.claudeCacheDir)
+            }
+            let worker = RuntimeWorker(store: store, media: media, waitsForBoth: scenario.system && scenario.claude,
+                                       steps: scenario.steps.map { .init(done: $0.done, rate: $0.rate, switching: $0.switching) })
+            let inputs = BaseSetup.Inputs(manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)
+            let setup = BaseSetup(store: store, claudeCache: ClaudeCache(paths: store.paths), inputs: inputs) { XCTAssertTrue($0, scenario.name) }
+            var states: [BaseSetup.State] = []
+            let observer = setup.$state.sink { states.append($0) }
+            defer { observer.cancel() }
+            setup.start()
+            await setup.waitUntilStopped()
+            let events = await worker.events
+            XCTAssertEqual([events.contains("system"), events.contains("claude")], [scenario.system, scenario.claude], scenario.name)
+
+            let total = try inputs.total(system: scenario.system, claude: scenario.claude)
+            let totalMB = Int((Double(total) / 1_000_000).rounded())
+            var last = (prepared: -1, fraction: -1.0)
+            var details = 0
+            for case .working(let title, let detail?, let fraction?) in states where title != "正在安装…" {
+                let match = try XCTUnwrap(detail.wholeMatch(of: #/已准备 (<1|\d+) / (\d+) MB（实际下载通常更少） · 下载速度 \d+\.\d MB/s/#),
+                                          "\(scenario.name): \(detail)")
+                let prepared = Int(match.1) ?? 0
+                XCTAssertEqual(Int(match.2), totalMB, scenario.name)
+                XCTAssertGreaterThanOrEqual(prepared, last.prepared, scenario.name)
+                XCTAssertGreaterThanOrEqual(fraction, last.fraction, scenario.name)
+                XCTAssertLessThanOrEqual(fraction, 1, scenario.name)
+                XCTAssertEqual(prepared == totalMB, fraction == 1, "\(scenario.name): \(detail)")
+                last = (prepared, fraction)
+                details += 1
+            }
+            XCTAssertGreaterThan(details, 1, scenario.name)
+            XCTAssertEqual(last.fraction, 1, scenario.name)
+            XCTAssertEqual(states.contains { if case .working("正在切换下载源…", _, _) = $0 { return true }; return false },
+                           scenario.steps.contains(where: \.switching), scenario.name)
+        }
+    }
+
+    func testPreparationTextShowsTheFullAmountOnlyOnceVerified() {
+        func text(_ prepared: UInt64, _ total: UInt64 = 1_031_400_000, rate: Double = 0) -> String {
+            DownloadProgress.preparationDetail(prepared: prepared, total: total, bytesPerSecond: rate)
+        }
+        XCTAssertEqual(text(211_000_000, rate: 12_400_000), "已准备 211 / 1031 MB（实际下载通常更少） · 下载速度 12.4 MB/s")
+        XCTAssertEqual(text(0), "已准备 0 / 1031 MB（实际下载通常更少） · 下载速度 0.0 MB/s")
+        XCTAssertEqual(text(1), "已准备 <1 / 1031 MB（实际下载通常更少） · 下载速度 0.0 MB/s")
+        XCTAssertEqual(text(1_031_399_999), "已准备 1030 / 1031 MB（实际下载通常更少） · 下载速度 0.0 MB/s")
+        XCTAssertEqual(text(1_031_400_000), "已准备 1031 / 1031 MB（实际下载通常更少） · 下载速度 0.0 MB/s")
     }
 
     private func fixture() throws -> (AccountStore, ClaudeCache, RuntimeManifest, Data) {
@@ -112,13 +181,30 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
     let store: AccountStore
     let media: Data
     let suspended: Bool
+    struct Step: Sendable {
+        let done: Double
+        let rate: Double
+        let switching: Bool
+    }
+    private let waitsForBoth: Bool
+    private let steps: [Step]
     var events: [String] = []
     private var preparedManifest: RuntimeManifest?
 
-    init(store: AccountStore, media: Data, suspended: Bool = false) {
+    init(store: AccountStore, media: Data, suspended: Bool = false, waitsForBoth: Bool = true, steps: [Step] = []) {
+        self.waitsForBoth = waitsForBoth
+        self.steps = steps
         self.store = store
         self.media = media
         self.suspended = suspended
+    }
+
+    /// `budget` is this component's share of the fixed total; like the real downloader, only the last step reaches it.
+    private func report(_ budget: UInt64, to progress: @Sendable (ComponentDownloadProgress) -> Void) {
+        for step in steps {
+            progress(.init(stage: .downloading, totalBytes: budget, completedBytes: UInt64(Double(budget) * step.done),
+                           bytesPerSecond: step.rate, isSwitchingSource: step.switching, isResumeProgressConfirmed: true))
+        }
     }
 
     func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
@@ -140,10 +226,11 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
         }
         // Meet the other downloader so this test fails if the two become serial again.
         let deadline = ContinuousClock.now + .seconds(2)
-        while !events.contains("claude") && ContinuousClock.now < deadline {
+        while waitsForBoth, !events.contains("claude"), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        guard events.contains("claude") else { throw RuntimeError("Claude download did not start in parallel") }
+        guard !waitsForBoth || events.contains("claude") else { throw RuntimeError("Claude download did not start in parallel") }
+        report(manifest.debianImage.sizeBytes + 1 + manifest.debPackages.reduce(0) { $0 + $1.sizeBytes }, to: progress)
         return .init(debianImage: store.paths.root, packagesIndex: store.paths.root, debPackages: [:])
     }
 
@@ -151,6 +238,7 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
         progress: @escaping @Sendable (ComponentDownloadProgress) -> Void) async throws -> PreparedClaudeComponent {
         events.append("claude")
         if suspended { try await Task.sleep(for: .seconds(30)) }
+        report(max(manifest.claudeCode.zstSizeBytes, manifest.claudeCode.rawSizeBytes), to: progress)
         let file = store.paths.root.appendingPathComponent("pinned-claude")
         try FileOps.writeAtomically(media, to: file, mode: 0o600)
         return .raw(file)
