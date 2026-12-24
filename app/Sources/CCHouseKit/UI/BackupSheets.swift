@@ -278,7 +278,7 @@ struct ExportBackupSheet: View {
                         .font(.cc(.footnote))
                         .foregroundStyle(Palette.amber)
                         .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
+                    Spacer()
                     CCCopyLink(title: title, copiedTitle: "已复制密码") {
                         BackupPassphraseClipboard.copy(randomPassword, to: passwordPasteboard ?? .general)
                     }
