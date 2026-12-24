@@ -83,18 +83,20 @@ cd "$ROOT"
 . "$ROOT/scripts/sparkle-tools.sh"
 repo=nana-fox/cchouse
 ref="refs/tags/$tag"
-gh_release() { gh release "$@" --repo "github.com/$repo"; }
-remote_tag() { git ls-remote --exit-code --tags --refs origin "$ref"; }
+# Reads retry explicit network errors. Writes run once and return 75 when their result on GitHub is unknown.
+github_read() { RELEASE_RETRY_LOG="$release_log" bash "$ROOT/scripts/release-github.sh" read "$@"; }
+github_write() { RELEASE_RETRY_LOG="$release_log" bash "$ROOT/scripts/release-github.sh" once "$@"; }
+remote_tag() { github_read git ls-remote --exit-code --tags --refs origin "$ref"; }
 sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
 plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1"; }
 commit="$(git rev-parse --verify HEAD)"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die 'expected a full Git commit SHA'
 verify_ci() {
   local main run run_id sha branch event status conclusion extra
-  git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main || die 'unable to fetch origin/main'
+  github_read git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main || die 'unable to fetch origin/main'
   main="$(git rev-parse --verify refs/remotes/origin/main)" || die 'unable to resolve origin/main'
   [ "$commit" = "$main" ] || die 'candidate must equal origin/main'
-  run="$(gh run list --repo "github.com/$repo" --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 \
+  run="$(github_read gh run list --repo "github.com/$repo" --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 \
     --json databaseId,headSha,headBranch,event,status,conclusion \
     --jq '.[] | [.databaseId, .headSha, .headBranch, .event, .status, (.conclusion // "")] | join(" ")')" ||
     die 'unable to query CI push run'
@@ -122,13 +124,13 @@ print(value)
 verify_latest_version() {
   [ "$make_latest" = true ] || return 0
   local latest prev_plist prev_build
-  latest="$(gh api --hostname github.com "repos/$repo/releases/latest" --jq .tag_name)" ||
+  latest="$(github_read gh api --hostname github.com "repos/$repo/releases/latest" --jq .tag_name)" ||
     die 'unable to determine current Latest release'
   [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid current Latest release tag'
   python3 -I -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("."))) <= tuple(map(int, sys.argv[2].split("."))))' \
     "$version" "${latest#v}" || die 'candidate version must be strictly newer than current Latest'
   [[ "$source_build" =~ ^[1-9][0-9]*$ ]] || die 'candidate CFBundleVersion must be a positive integer'
-  git fetch --no-tags origin "+refs/tags/$latest:refs/tags/$latest" ||
+  github_read git fetch --no-tags origin "+refs/tags/$latest:refs/tags/$latest" ||
     die "unable to fetch current Latest tag $latest"
   prev_plist="$(git show "refs/tags/$latest:app/Resources/Info.plist")" ||
     die "unable to read app/Resources/Info.plist from $latest"
@@ -212,19 +214,6 @@ if [ "$publish" = yes ]; then
     esac
   done
 fi
-if [ "$mode" = --publish ]; then
-  if git show-ref --verify --quiet "$ref"; then
-    die "local tag already exists: $tag"
-  else
-    [ "$?" -eq 1 ] || die "unable to check local tags for $tag"
-  fi
-  if remote_tag >/dev/null; then
-    die "remote tag already exists: $tag"
-  else
-    [ "$?" -eq 2 ] || die "unable to check remote tags for $tag"
-  fi
-fi
-
 if [ -n "$notes" ] && { [ ! -f "$notes" ] || ! LC_ALL=C grep -q '[^[:space:]]' "$notes"; }; then
   die '--notes-file must be a non-empty text file'
 fi
@@ -290,7 +279,7 @@ classify_release() {
   local args=(--head "$commit")
   if [ -n "$requested_tier" ]; then args+=(--tier "$requested_tier"); fi
   if [ -n "$tier_reason" ]; then args+=("--reason=$tier_reason"); fi
-  bash "$ROOT/scripts/release-tier.sh" "${args[@]}"
+  RELEASE_RETRY_LOG="$release_log" bash "$ROOT/scripts/release-tier.sh" "${args[@]}"
 }
 verify_tier_baseline() {
   [ "$(classify_release)" = "$classification" ] || die 'public release baseline changed during acceptance'
@@ -298,7 +287,7 @@ verify_tier_baseline() {
 # Filter the GitHub response by tag with gh's jq. The marker lets rollback identify the draft it owns
 # even if the create request succeeded remotely and its response never arrived.
 release_rows() {
-  gh api --hostname github.com --paginate "repos/$repo/releases?per_page=100" \
+  github_read gh api --hostname github.com --paginate "repos/$repo/releases?per_page=100" \
     --jq ".[] | select(.tag_name == \"$tag\") | [.id, .draft, ((.body // \"\") | contains(\"$marker\"))] | @tsv"
 }
 # hdiutil exits 16 (EBUSY) while something still holds the volume. Any other failure is final.
@@ -312,12 +301,59 @@ detach_image() {
     sleep "$attempt"
   done
 }
+# A killed run leaves its image attached, and hdiutil refuses to attach the same file twice.
+report_attached_image() {
+  local volume
+  hdiutil info -plist 2>/dev/null | python3 -I -c '
+import os, plistlib, sys
+for image in plistlib.loads(sys.stdin.buffer.read())["images"]:
+    if os.path.realpath(image.get("image-path", "")) == os.path.realpath(sys.argv[1]):
+        entities = image["system-entities"]
+        print(next((e["mount-point"] for e in entities if e.get("mount-point")), entities[0]["dev-entry"]))
+' "$dmg" | while IFS= read -r volume; do
+    printf 'release: the candidate DMG is still mounted at %s, left by an interrupted run. Detach it, then resume: hdiutil detach %q\n' \
+      "$volume" "$volume" >&2
+  done
+}
+# The lease lets the push create the tag only while GitHub has none, so repeating it cannot replace anything.
+push_tag() {
+  local attempt rc remote
+  for attempt in 1 2 3; do
+    rc=0
+    github_write git push --no-follow-tags --force-with-lease="$ref:" origin "$ref:$ref" || rc=$?
+    [ "$rc" -eq 75 ] || return "$rc"
+    rc=0
+    remote="$(remote_tag)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      [ "$remote" = "$tag_oid"$'\t'"$ref" ]
+      return
+    fi
+    if [ "$rc" -ne 2 ] || [ "$attempt" -eq 3 ]; then return 1; fi
+    printf 'The tag push did not reach GitHub, pushing again in %ss (attempt %s/3)\n' "$((attempt * 5))" "$((attempt + 1))" | tee -a "$release_log"
+    sleep "$((attempt * 5))"
+  done
+}
+# Publishing the same draft again changes nothing, but Latest may have moved while the network was down.
+promote_draft() {
+  local attempt rc row
+  for attempt in 1 2 3; do
+    verify_latest_version
+    rc=0
+    github_write gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    row="$(release_rows)" || return 1
+    [ "$row" != "$id"$'\tfalse\ttrue' ] || return 0
+    if [ "$rc" -ne 75 ] || [ "$row" != "$id"$'\ttrue\ttrue' ] || [ "$attempt" -eq 3 ]; then return 1; fi
+    printf 'The promotion did not reach GitHub, trying again in %ss (attempt %s/3)\n' "$((attempt * 5))" "$((attempt + 1))" | tee -a "$release_log"
+    sleep "$((attempt * 5))"
+  done
+}
 release_asset_names() {
-  gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[].name'
+  github_read gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[].name'
 }
 verify_published_assets() {
   local listed expected
-  listed="$(gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[] | [.name, .digest, .state] | @tsv')" ||
+  listed="$(github_read gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[] | [.name, .digest, .state] | @tsv')" ||
     return 1
   expected="$(printf '%s\tsha256:%s\tuploaded\n' "$name" "$digest" SHA256SUMS "$(sha256 "$out/SHA256SUMS")" |
     LC_ALL=C sort)" || return 1
@@ -423,6 +459,18 @@ release_log="$(mktemp "$out.release.XXXXXX")"
 printf '%s START %s (%s %s)\n' "$started_at" "$phase" "$tag" "$mode" >"$release_log"
 name="cchouse-$tag-arm64$suffix.dmg"
 work="$(mktemp -d "$(dirname "$out")/cch-release.XXXXXX")"
+if [ "$mode" = --publish ]; then
+  if git show-ref --verify --quiet "$ref"; then
+    die "local tag already exists: $tag"
+  else
+    [ "$?" -eq 1 ] || die "unable to check local tags for $tag"
+  fi
+  if remote_tag >/dev/null; then
+    die "remote tag already exists: $tag"
+  else
+    [ "$?" -eq 2 ] || die "unable to check remote tags for $tag"
+  fi
+fi
 if [ "$recovery" = yes ]; then
   artifacts="$out"
   lock_candidate
@@ -759,8 +807,10 @@ begin_phase image-check
 mountpoint="$build_work/mount"
 mkdir "$mountpoint"
 mnt="$mountpoint"
-hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mnt" -quiet ||
+hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mnt" -quiet || {
+  report_attached_image || true
   die 'could not mount the candidate DMG read-only'
+}
 bundled_app="$mnt/cchouse.app"
 dmg_plist="$bundled_app/Contents/Info.plist"
 [ "$(plist "$dmg_plist" CFBundleShortVersionString)" = "$version" ] || die 'DMG contains a stale App version'
@@ -842,9 +892,10 @@ if [ "$sparkle_sign" = yes ]; then
   [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
   mv "$work/appcast.xml" "$artifacts/appcast.xml"
 elif [ "$recovery" = yes ]; then
-  [ -f "$out/appcast.xml" ] && [ ! -L "$out/appcast.xml" ] &&
-    grep -q '<!-- sparkle-signatures:' "$out/appcast.xml" ||
-    die 'resumed candidate is missing signed appcast.xml'
+  [ -f "$out/appcast.xml" ] && [ ! -L "$out/appcast.xml" ] || die 'resumed candidate is missing signed appcast.xml'
+  bundle_ed_pub="$(plist "$work/bundle.plist" SUPublicEDKey)" || die 'DMG Info.plist is missing SUPublicEDKey'
+  python3 -I "$ROOT/scripts/sparkle-appcast.py" verify "$out/appcast.xml" --version "$version" --build "$source_build" \
+    --dmg "$dmg" --public-key "$bundle_ed_pub" || die 'appcast.xml does not belong to this candidate'
 fi
 printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
 if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
@@ -936,10 +987,13 @@ if [ "$publish" = yes ]; then
   tag_oid="$(git rev-parse --verify "$ref")"
   printf '%s\n' "$tag_oid" >"$work/tag-oid"
   mv "$work/tag-oid" "$out/tag-oid"
-  git push --no-follow-tags --force-with-lease="$ref:" origin "$ref:$ref"
+  push_tag || die 'unable to push the release tag'
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote annotated tag does not match'
   release_attempted=yes
-  gh_release create "$tag" --verify-tag --draft "${prerelease[@]+"${prerelease[@]}"}" --title "cchouse $tag" --notes-file "$draft_notes" "${paths[@]}"
+  # GitHub accepts several drafts for one tag, so the upload is never repeated here. After a network error the
+  # checks below accept only a complete draft; anything less rolls back and leaves the candidate to --resume.
+  github_write gh release create "$tag" --verify-tag --draft "${prerelease[@]+"${prerelease[@]}"}" --title "cchouse $tag" \
+    --notes-file "$draft_notes" "${paths[@]}" --repo "github.com/$repo" || [ "$?" -eq 75 ] || die 'unable to upload the release draft'
   row="$(release_rows)" || die 'unable to locate release draft'
   IFS=$'\t' read -r id draft owned <<<"$row"
   [[ "$row" != *$'\n'* && "$id" =~ ^[0-9]+$ && "$draft" = true && "$owned" = true ]] || die 'unable to identify owned release draft'
@@ -947,14 +1001,11 @@ if [ "$publish" = yes ]; then
   # GitHub computes each asset's SHA-256 on upload; the set must be exactly the verified DMG and checksums.
   verify_published_assets "$id" || die 'draft assets must be exactly the verified DMG and SHA256SUMS digests'
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote tag changed before promotion'
-  remote_notes="$(gh api --hostname github.com "repos/$repo/releases/$id" --jq .body)" ||
+  remote_notes="$(github_read gh api --hostname github.com "repos/$repo/releases/$id" --jq .body)" ||
     die 'unable to read back draft release notes'
   [ "$remote_notes" = "$(cat "$draft_notes")" ] || die 'draft release notes changed on readback'
   begin_phase promotion
-  verify_latest_version
-  if ! gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent; then
-    [ "$(release_rows)" = "$id"$'\tfalse\ttrue' ] || die 'unable to publish verified draft'
-  fi
+  promote_draft || die 'unable to publish verified draft'
   promoted=yes
   echo "published verified DMG $out/$name ($commit)"
 else

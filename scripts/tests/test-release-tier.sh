@@ -28,6 +28,12 @@ git push -q origin refs/tags/v1.2.3
 git tag v9.9.9
 cat >tools/gh <<'MOCK'
 #!/bin/bash
+echo "$1" >>"$PWD/gh-calls.log"
+if [ -n "${GH_FAULT:-}" ] && [ "$(grep -cx "$1" "$PWD/gh-calls.log")" -le 2 ]; then
+  printf 'partial output\n'
+  printf '%s\n' "$GH_FAULT" >&2
+  exit 1
+fi
 case "$1" in
   api)
     if [ -e "$PWD/baseline/rows-extra" ]; then
@@ -41,7 +47,8 @@ case "$1" in
   *) exit 99 ;;
 esac
 MOCK
-chmod +x tools/gh
+printf '#!/bin/bash\nexit 0\n' >tools/sleep
+chmod +x tools/gh tools/sleep
 export PATH="$work/tools:$PATH"
 public="$(git rev-parse HEAD)"
 export MOCK_PUBLIC_COMMIT=-
@@ -68,6 +75,14 @@ echo changed >docs/guide.md
 git commit -qam docs
 check light
 check heavy --tier heavy
+# A short outage must not raise the tier or change the baseline. A refusal is not asked twice.
+: >gh-calls.log
+GH_FAULT='Get "https://api.github.com/repos": EOF' RELEASE_RETRY_LOG="$work/retry.log" check light
+[ "$(grep -cx api gh-calls.log) $(grep -cx release gh-calls.log) $(grep -c 'retrying in' retry.log)" = '3 3 4' ]
+: >gh-calls.log
+GH_FAULT='gh: Not Found (HTTP 404)' bash "$ROOT/scripts/release-tier.sh" 2>/dev/null | grep -q '"tier": "heavy".*could not verify'
+[ "$(cat gh-calls.log)" = api ]
+echo 'PASS baseline queries survive a short outage and stop at a refusal'
 if bash "$ROOT/scripts/release-tier.sh" --tier light; then exit 1; fi
 # The real presentation file can ship alone. A candidate cannot use a policy
 # edit to cover a mixed change, even with a reasoned light override.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Print a machine-readable tier for the complete public-release-to-candidate diff.
 set -euo pipefail
-exec python3 -I - "$@" <<'PY'
+exec python3 -I - "$(dirname "$0")/release-github.sh" "$@" <<'PY'
 import argparse
 from fnmatch import fnmatchcase
 import json
@@ -17,7 +17,8 @@ parser.add_argument("--tier", choices=["heavy", "light"])
 parser.add_argument("--reason")
 parser.add_argument("--info-plist-version-only", nargs=2, metavar=("BASE", "HEAD"),
                     help="only exit 0 if Info.plist differs in nothing but its version keys")
-args = parser.parse_args()
+github = ("bash", sys.argv[1], "read", "--timeout", "30")
+args = parser.parse_args(sys.argv[2:])
 if args.tier == "light":
     if not args.reason or not args.reason.strip() or len(args.reason.splitlines()) != 1 or args.reason.endswith(("\n", "\r")):
         parser.error("--tier light requires a non-empty single-line --reason")
@@ -28,6 +29,10 @@ result = {"tier": "heavy", "reason": "", "previous_tag": None, "previous_commit"
 
 def command(*argv):
     return subprocess.check_output(argv, timeout=30, stderr=subprocess.DEVNULL)
+
+
+def remote(*argv):
+    return subprocess.check_output((*github, *argv))
 
 
 # Paths that change the shipped DMG bytes or a security boundary. No maintainer override.
@@ -76,7 +81,7 @@ def hard_path(path, base, head):
 
 
 def classify():
-    published = command(
+    published = remote(
         "gh", "api", "--hostname", "github.com", "--paginate",
         "repos/nana-fox/cchouse/releases?per_page=100", "--jq",
         '.[] | select(.draft == false and .published_at != null) | .tag_name as $tag | '
@@ -100,8 +105,8 @@ def classify():
         return "public App asset has missing or contradictory digest evidence"
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?", tag):
         return "invalid public release tag"
-    checksums = command("gh", "release", "download", tag, "--repo", "github.com/nana-fox/cchouse",
-                        "--pattern", "SHA256SUMS", "--output", "-").decode()
+    checksums = remote("gh", "release", "download", tag, "--repo", "github.com/nana-fox/cchouse",
+                       "--pattern", "SHA256SUMS", "--output", "-").decode()
     expected_name = f"cchouse-{tag}-arm64.dmg"
     matching = [parts[0] for line in checksums.splitlines() if len(parts := line.split()) == 2
                 and parts[1] == expected_name]
@@ -109,7 +114,7 @@ def classify():
         return "public App asset and SHA256SUMS disagree"
     ref = f"refs/tags/{tag}"
     local_ref = command("git", "rev-parse", "--verify", ref).strip()
-    if command("git", "ls-remote", "--exit-code", "--tags", "--refs", "origin", ref).strip() != local_ref + b"\t" + ref.encode():
+    if remote("git", "ls-remote", "--exit-code", "--tags", "--refs", "origin", ref).strip() != local_ref + b"\t" + ref.encode():
         return "local tag disagrees with the public remote"
     if command("git", "cat-file", "-t", local_ref).strip() != b"tag":
         return "public release tag is not annotated"
