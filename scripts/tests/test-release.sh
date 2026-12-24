@@ -1441,6 +1441,9 @@ STUB_PY
                    STATE=str(area / "state.json"), EVENTS=str(area / "events.jsonl"), TEST_TAG=version_tag, TEST_PUBLISH="1",
                    TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), CCH_SPARKLE_ARCHIVE=str(sparkle_archive),
                    MOCK_SMOKE_RECEIPT=json.dumps(smoke), EXPECTED_SMOKE_MODE=smoke_mode, SKIP_SLEEP="1", **overrides)
+        # A formal release runs this test with its own signing key in the environment.
+        if "SPARKLE_ED_KEY_FILE" not in overrides:
+            env.pop("SPARKLE_ED_KEY_FILE", None)
         result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, "--resume", "--out", area / "output",
                                  "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env, text=True,
                                 capture_output=True, timeout=70)
