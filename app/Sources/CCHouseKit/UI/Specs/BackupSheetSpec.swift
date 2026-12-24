@@ -68,9 +68,9 @@ struct RestoreContentsSpec: Encodable {
 
 struct ExportSheetSpec: Encodable {
     /// Combined standing note on the export form (docs/ux/README.md §8).
-    private static let exclusions = "不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。"
-    static let standardNote = "备份保留环境配置，" + exclusions
-    static let nodeSecretNote = "备份保留环境配置（含加密的网络凭据），" + exclusions
+    private static let scope = "、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。"
+    static let standardNote = "备份保留环境配置" + scope
+    static let nodeSecretNote = "备份保留环境配置（含加密的网络凭据）" + scope
     static let uploadingNote = "上传的是加密后的文件，没有密码无法打开。"
     static let previousLinkTitle = "上次的备份链接"
     static let previousLinkRevoke = "撤销上次链接"

@@ -28,8 +28,8 @@ final class V014UITests: XCTestCase {
         }
         let standard = ExportSheetSpec.summaryNote(mode: .offline, needsBinding: false)
         let withNode = ExportSheetSpec.summaryNote(mode: .fixedNode, needsBinding: false)
-        XCTAssertEqual(standard, "备份保留环境配置，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
-        XCTAssertEqual(withNode, "备份保留环境配置（含加密的网络凭据），不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
+        XCTAssertEqual(standard, "备份保留环境配置、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
+        XCTAssertEqual(withNode, "备份保留环境配置（含加密的网络凭据）、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
         XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, nil)
         XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .fixedNode, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, withNode)
         XCTAssertEqual(ExportBackupSheet.exportNote, standard)

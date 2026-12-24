@@ -272,7 +272,7 @@ enum DesktopAppUX {
         "无法核对「\(account)」以前的应用记录。允许后，Claude Desktop 可在当前环境中使用。现有资料会保留，打开前会重新检查应用。" + permissionNote
     }
     static let diskMismatch = "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。"
-    static let diskMismatchScope = "备份会保留登录状态和配置，桌面应用自己的资料不包含在备份里。"
+    static let diskMismatchScope = "备份保留环境配置、已有的 Claude Code 和浏览器资料，不包含桌面应用资料。"
     static let diskMismatchOnlineExportRefusal = "环境磁盘与桌面应用登记不一致，请先将此环境关机再导出备份。"
     static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和环境内的其他文件，请先另存。"
     static let removeNote = "所有环境将移除此应用，环境内的应用资料会保留。"
