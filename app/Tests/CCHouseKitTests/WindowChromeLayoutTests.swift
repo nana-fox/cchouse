@@ -206,17 +206,18 @@ final class WindowChromeLayoutTests: XCTestCase {
                 defer { window.close() }
                 let content = try XCTUnwrap(window.contentView)
                 try collapseSidebar(in: content)
+                let overview = try overviewScroll(in: content)
                 model.serviceID = entry.id
+                // The page switch has no fixed duration. Until it lands, the scroll view found here is the overview's,
+                // which then leaves the window and never moves.
+                let deadline = Date().addingTimeInterval(5)
+                while try overviewScroll(in: content) === overview, Date() < deadline { settle(0.01) }
                 settle(0.3)
                 let scroll = try overviewScroll(in: content)
+                XCTAssertFalse(scroll === overview, "\(label): the service page must replace the overview")
                 XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label), at rest")
                 try wheel(scroll, phase: .began, -10)
-                // A busy machine delays the rubber band, so keep dragging until the page has moved.
-                let deadline = Date().addingTimeInterval(5)
-                while scroll.contentView.bounds.minY <= 40, Date() < deadline {
-                    try wheel(scroll, phase: .changed, -40)
-                    settle(0.01)
-                }
+                for _ in 0..<30 { try wheel(scroll, phase: .changed, -40); settle(0.01) }
                 XCTAssertGreaterThan(scroll.contentView.bounds.minY, 40, "\(label): fixture must reach the title bar")
                 XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label): page content under the window controls")
                 try wheel(scroll, phase: .ended, 0)
