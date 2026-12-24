@@ -213,6 +213,52 @@ class Plans(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             run_tx(triggers_before, clean_after, recovering=True, check_fails=True)
 
+    def test_recover_finishes_only_pending_base_triggers_when_apt_has_no_changes(self):
+        app = {"name": "claude-desktop", "version": "1.0", "architecture": "arm64", "sha256": "a" * 64}
+        base = [{"name": name, "version": "1", "architecture": arch}
+                for name, arch in (("libglib2.0-0t64", "arm64"), ("data", "all"), ("done", "arm64"))]
+        manifest = {"packages": [app], "base_packages": base}
+        for journal in ([], [Path("0001")]):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                plan = {"manifest": manifest, "work": tmp, "stage": tmp, "permit": str(work / "permit"),
+                        "expires": 1, "job_id": "1" * 32}
+                optout = work / "optout"
+                optout.write_bytes(b'CLAUDE_DESKTOP_ADD_REPO="false"\n')
+                db = {("claude-desktop", "arm64"): ("1.0", "install ok installed"),
+                      ("done", "arm64"): ("1", "install ok installed"),
+                      ("data", "all"): ("1", "install ok triggers-pending"),
+                      ("libglib2.0-0t64", "arm64"): ("1", "install ok triggers-pending")}
+                triggers = []
+
+                def command(args, **kwargs):
+                    output = b""
+                    if args[:2] == ["/usr/bin/dpkg", "--triggers-only"]:
+                        triggers.append(args[2:])
+                        self.assertEqual(args[2:], ["data", "libglib2.0-0t64:arm64"])
+                        for key in (("data", "all"), ("libglib2.0-0t64", "arm64")):
+                            db[key] = ("1", "install ok installed")
+                    elif args[:2] == ["/usr/bin/dpkg", "--audit"] and not triggers:
+                        output = b"triggers-pending\n"
+                    return subprocess.CompletedProcess(args, 0, stdout=output)
+
+                with (
+                    patch.object(Path, "iterdir", return_value=journal),
+                    patch.object(package, "installed", side_effect=db.copy),
+                    patch.object(package, "configure_apt", return_value={}),
+                    patch.object(package, "conceal_runtime"),
+                    patch.object(package, "make_repository"),
+                    patch.object(package, "verify_recovery"),
+                    patch.object(package, "command", side_effect=command),
+                    patch.object(package, "verified_payload", return_value={}),
+                    patch.object(package, "atomic"),
+                    patch.object(package, "set_repo_opt_out"),
+                    patch.object(package, "divert"),
+                    patch.object(package, "OPTOUT", optout),
+                ):
+                    self.assertEqual(package.transaction(plan, recovering=True), {})
+                self.assertEqual(len(triggers), 1)
+
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("dpkg-deb"), "requires root and Debian package tooling")
     def test_signed_digest_fixture_fails_debian_package_metadata(self):
         digest = "97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"

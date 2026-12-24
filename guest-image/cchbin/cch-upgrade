@@ -78,7 +78,7 @@ SystemCallFilter=~statx:ENOSYS
 
 # Keep the base recipe pinned. Apply the same precheck as guestd to the
 # bundled seed only, never to bytes read from an account.
-DESKTOP_PACKAGE_SHA256 = "bcb44a2c62a3ebac97b07d2f1b44e7a8501a6d261cbe722b28414b344dd63738"
+DESKTOP_PACKAGE_SHA256 = "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d"
 
 
 def desktop_package(seed):
@@ -95,6 +95,22 @@ def desktop_package(seed):
             )
 
         if not all(base_ready(item) for item in base):""",
+    )
+    data = data.replace(
+        b"    if not interrupted:",
+        b"""    # APT does not invoke dpkg for a no-op install, even with pending base triggers.
+    if all(exact(before, identity(item)) for item in packages):
+        pending = sorted(
+            name if arch == "all" else f"{name}:{arch}"
+            for name, version, arch in map(identity, plan["manifest"]["base_packages"])
+            if before.get((name, arch)) == (version, "install ok triggers-pending")
+        )
+        if pending:
+            set_repo_opt_out()
+            divert(True)
+            command(["/usr/bin/dpkg", "--triggers-only", *pending])
+            return
+    if not interrupted:""",
     )
     require(hashlib.sha256(data).hexdigest() == DESKTOP_PACKAGE_SHA256)
     return data

@@ -120,8 +120,22 @@ const PACKAGE_PRECHECK: &str = r#"        if recovering and manifest:
             )
 
         if not all(base_ready(item) for item in base):"#;
+const PACKAGE_TRIGGERS: &str = r#"    # APT does not invoke dpkg for a no-op install, even with pending base triggers.
+    if all(exact(before, identity(item)) for item in packages):
+        pending = sorted(
+            name if arch == "all" else f"{name}:{arch}"
+            for name, version, arch in map(identity, plan["manifest"]["base_packages"])
+            if before.get((name, arch)) == (version, "install ok triggers-pending")
+        )
+        if pending:
+            set_repo_opt_out()
+            divert(True)
+            command(["/usr/bin/dpkg", "--triggers-only", *pending])
+            return
+    if not interrupted:"#;
 static DESKTOP_PACKAGE: LazyLock<String> = LazyLock::new(|| {
     PACKAGE_SEED.replace("        if not all(exact(before, item) for item in base):", PACKAGE_PRECHECK)
+        .replace("    if not interrupted:", PACKAGE_TRIGGERS)
 });
 const CCH_DESKTOP_SESSION_PROBE_BYTES: &[u8] =
     include_bytes!("../../../../guest-image/files/cch-desktop-session-probe");
@@ -169,7 +183,7 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
         target_bytes: DESKTOP_PACKAGE.as_bytes(),
         known_stock_sha256: &[
             "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
-            "bcb44a2c62a3ebac97b07d2f1b44e7a8501a6d261cbe722b28414b344dd63738",
+            "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -949,6 +963,7 @@ mod tests {
                 let upgrade = include_str!("../../../../guest-image/cchbin/cch-upgrade");
                 assert_eq!(disk_bytes, PACKAGE_SEED.as_bytes());
                 assert!(upgrade.contains(PACKAGE_PRECHECK));
+                assert!(upgrade.contains(PACKAGE_TRIGGERS));
                 assert!(upgrade.contains(&format!("DESKTOP_PACKAGE_SHA256 = \"{current_hash}\"")));
             } else {
                 assert_eq!(
