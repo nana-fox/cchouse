@@ -899,7 +899,10 @@ final class AppModel: ObservableObject {
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
         rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() ?? true }
         rt.onGuestEvent = { [weak self] rt, e in self?.clipboardOAuthCoordinator.guestEvent(rt, e) }
-        rt.terminal.hostPasteboard = { [weak self] in self?.clipboardOAuthCoordinator.hostPasteboard() ?? .general }
+        rt.terminal.onCopy = { [weak self, weak rt] text in
+            guard let self, let rt else { return }
+            self.clipboardOAuthCoordinator.terminalCopied(text, from: rt)
+        }
         rt.onBindingRetryConfigChanged = { [weak self] in
             self?.showToast("环境设置已变化，请重新绑定网络，或将此环境关机后再启动。", duration: 6)
         }
