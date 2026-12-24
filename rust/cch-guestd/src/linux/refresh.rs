@@ -254,11 +254,28 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
     },
 ]);
 
-/// Refreshes managed stock guest files on normal boot without ever blocking or aborting startup.
+// Recovery audits systemd units against the pre-interruption snapshot.
+// Both boot modes may refresh the helper, but must leave that snapshot valid.
+fn boot_files(maintenance: bool, pending: io::Result<bool>) -> &'static [ManagedFile] {
+    match pending {
+        Ok(true) => MANAGED_FILES
+            .iter()
+            .find(|entry| entry.rel_path == "usr/local/bin/cch-desktop-package")
+            .map_or(&[], std::slice::from_ref),
+        Ok(false) if !maintenance => &MANAGED_FILES,
+        _ => &[],
+    }
+}
+
+/// Refreshes stock files before the desktop recovery loop starts.
 #[cfg(target_os = "linux")]
-pub(super) fn refresh_stock_files(user: &Arc<GuestUser>) {
+pub(super) fn refresh_stock_files(user: &Arc<GuestUser>, maintenance: bool) {
     // SAFETY: geteuid() has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let entries = boot_files(maintenance, super::desktop_apps::package_pending());
+    if entries.is_empty() {
         return;
     }
     let guest_home_rel = match user.home.strip_prefix("/") {
@@ -277,7 +294,7 @@ pub(super) fn refresh_stock_files(user: &Arc<GuestUser>) {
     let summary = refresh_all_with(
         Path::new("/"),
         guest_home_rel,
-        &MANAGED_FILES,
+        entries,
         ids,
         run_as_guest_user_linux,
     );
@@ -1472,6 +1489,39 @@ mod tests {
 
         for (path, ino) in before_inodes {
             assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), ino);
+        }
+    }
+
+    #[test]
+    fn pending_package_defers_unit_changes_until_the_next_normal_boot() {
+        for maintenance in [false, true] {
+            let root = TempRoot::new("pending-package");
+            let helper = root.write_file("usr/local/bin/cch-desktop-package", PACKAGE_SEED.as_bytes(), 0o755);
+            let unit = root.write_file(
+                "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
+                CCH_SESSION_SLICE_CONF_BYTES,
+                0o644,
+            );
+            let boot = |maintenance, pending| {
+                refresh_all_with(
+                    &root.0,
+                    Path::new("home/claude"),
+                    boot_files(maintenance, pending),
+                    current_ids(),
+                    |_, _, work| work(),
+                )
+            };
+            let summary = boot(maintenance, Ok(true));
+            assert_eq!(fs::read(&unit).unwrap(), CCH_SESSION_SLICE_CONF_BYTES);
+            assert_eq!(fs::read(&helper).unwrap(), DESKTOP_PACKAGE.as_bytes());
+            assert_eq!(summary.refreshed, 1);
+            assert_eq!(summary.missing, 0);
+            assert!(!summary.systemd_user_reload);
+            assert_eq!(boot(true, Ok(false)).refreshed, 0);
+            assert_eq!(boot(false, Err(io::Error::other("unknown"))).refreshed, 0);
+            assert_eq!(fs::read(&unit).unwrap(), CCH_SESSION_SLICE_CONF_BYTES);
+            assert!(boot(false, Ok(false)).systemd_user_reload);
+            assert_eq!(fs::read(&unit).unwrap(), include_bytes!("cch-portal-gtk.conf"));
         }
     }
 
