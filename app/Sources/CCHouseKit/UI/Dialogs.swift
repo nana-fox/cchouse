@@ -31,6 +31,9 @@ struct DialogsModifier: ViewModifier {
             case .activeTerminal(let rt, let action, let vm):
                 Button("取消", role: .cancel) {}
                 Button(action.rawValue, role: .destructive) { model.performPowerAction(action, for: rt, vm: vm) }
+            case .lowDiskSpaceStart(let rt, _, let action):
+                Button("取消", role: .cancel) {}
+                Button(Self.continueStart) { model.confirmLowDiskSpaceStart(rt, action: action) }
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
@@ -76,6 +79,7 @@ struct DialogsModifier: ViewModifier {
         } message: { d in
             switch d {
             case .activeTerminal: Text(Self.activeTerminalMessage)
+            case .lowDiskSpaceStart(_, let bytes, _): Text(Self.lowSpaceMessage(bytes))
             case .reset: Text(Self.resetMessage)
             case .delete: Text(Self.deleteMessage)
             case .repairPluginSettings: Text(Self.repairPluginSettingsMessage)
@@ -96,6 +100,10 @@ struct DialogsModifier: ViewModifier {
     /// Keep the scope of data loss explicit.
     static let activeTerminalMessage = "有活动终端，此操作会结束正在运行的任务。"
     static func confirmationTitle(_ action: String, _ object: String) -> String { "\(action)「\(object)」？" }
+    static let continueStart = "继续启动"
+    static func lowSpaceMessage(_ bytes: UInt64) -> String {
+        "Mac 可用空间仅剩 \(HostDiskSpaceGuard.formatGiB(bytes))。继续启动可能导致文件无法保存，建议先释放空间。"
+    }
     static let resetMessage = "将清空环境内文件和登录状态，保留网络配置和项目文件夹授权。" + DesktopAppUX.backupExclusions
     static let resetBackupAction = "先导出备份…"
     static let deleteMessage = "此环境及其中的文件将永久删除，不可恢复。Mac 上已授权的项目文件夹会保留。" + DesktopAppUX.backupExclusions
@@ -110,6 +118,7 @@ struct DialogsModifier: ViewModifier {
     private var title: String {
         switch model.dialog {
         case .activeTerminal(let rt, let action, _)?: return Self.confirmationTitle(action.rawValue, rt.config.displayName)
+        case .lowDiskSpaceStart(let rt, _, _)?: return Self.confirmationTitle("启动", rt.config.displayName)
         case .reset(let rt)?: return Self.confirmationTitle("重置", rt.config.displayName)
         case .delete(let rt)?: return Self.confirmationTitle("删除", rt.config.displayName)
         case .repairPluginSettings(let rt, _)?: return Self.confirmationTitle("修复扩展设置并删除", rt.config.displayName)

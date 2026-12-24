@@ -33,6 +33,13 @@
     "title" : "允许此环境使用 Claude Desktop？"
   },
   {
+    "action" : "继续启动",
+    "message" : "Mac 可用空间仅剩 1.0 GiB。继续启动可能导致文件无法保存，建议先释放空间。",
+    "secondaryAction" : "取消",
+    "surface" : "启动环境 · Mac 空间不足",
+    "title" : "启动「示例环境」？"
+  },
+  {
     "action" : "重置",
     "message" : "将清空环境内文件和登录状态，保留网络配置和项目文件夹授权。加密备份不含桌面应用资料、服务扩展数据和环境内的其他文件，请先另存。",
     "secondaryAction" : "先导出备份…",

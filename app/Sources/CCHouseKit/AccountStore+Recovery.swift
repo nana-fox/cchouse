@@ -211,20 +211,26 @@ extension AccountStore {
         if current != target { try writeSnapshot(target) }
         diskCheckpoint("reset.config")
         try checkpoint(.afterConfig)
-        try replaceWithClone(directory.appendingPathComponent("disk.raw"), at: paths.disk(id), journal: directory)
+        let installed = try replaceWithClone(directory.appendingPathComponent("disk.raw"), at: paths.disk(id), journal: directory)
         diskCheckpoint("reset.installDisk")
         try checkpoint(.afterDisk)
-        try replaceWithClone(directory.appendingPathComponent("efi.nvram"), at: paths.efi(id), journal: directory)
+        _ = try replaceWithClone(directory.appendingPathComponent("efi.nvram"), at: paths.efi(id), journal: directory)
         diskCheckpoint("reset.installEFI")
         // A pre-existing malformed registration remains intact. Its old disk identity
         // cannot authorize Desktop or an online export against the replacement disk.
         let accountDirectory = paths.accountDir(id)
-        do {
-            let previous = try DesktopAppRegistration.read(in: accountDirectory, root: paths.root)
-            try DesktopAppRegistration.recordFreshClone(in: accountDirectory, root: paths.root,
-                                                        accountInstance: previous?.accountInstance ?? UUID())
-        } catch {
-            // Desktop registration is an optional domain. The reset journal still settles its media.
+        guard try DesktopDiskIdentity(disk: paths.disk(id)) == installed else { throw StoreError.transactionPending(id) }
+        // Only the read is optional. A failed registration write must leave the commit replayable.
+        if case .success(let previous) = Result(catching: {
+            try DesktopAppRegistration.read(in: accountDirectory, root: paths.root)
+        }) {
+            let fresh = DesktopAppRegistration(disk: installed, neverAdmitted: true,
+                                               accountInstance: previous?.accountInstance ?? UUID())
+            try fresh.write(in: accountDirectory, root: paths.root) {
+                guard try DesktopDiskIdentity(disk: paths.disk(id)) == installed else {
+                    throw StoreError.transactionPending(id)
+                }
+            }
         }
         // A fresh base disk supersedes any incomplete restore markers from the old disk.
         for marker in [restorePendingFile(id), restoredFoldersFile(id)] {
@@ -235,15 +241,17 @@ extension AccountStore {
         return try finishMedia(record, config: target, committed: true)
     }
 
-    private func replaceWithClone(_ original: URL, at destination: URL, journal: URL) throws {
+    private func replaceWithClone(_ original: URL, at destination: URL, journal: URL) throws -> DesktopDiskIdentity {
         try requireWritesOpen()
         let scratch = journal.appendingPathComponent("replacement.tmp")
         if (try? FileManager.default.removeItem(at: scratch)) != nil { diskCheckpoint("journal.clearReplacement") }
         try FileOps.clone(original, to: scratch)
+        let installed = try DesktopDiskIdentity(disk: scratch)
         diskCheckpoint("journal.cloneReplacement." + original.lastPathComponent)
         guard chmod(scratch.path, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         diskCheckpoint("journal.replacementMode")
         guard Darwin.rename(scratch.path, destination.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        return installed
     }
 
     private func rollbackPlan(_ original: AccountConfig, target: AccountConfig,

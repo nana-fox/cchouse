@@ -42,6 +42,12 @@ final class DesktopAppCatalog: ObservableObject {
     private var accountConfigSinks: [ObjectIdentifier: AnyCancellable] = [:]
     private var activeCacheDigests: Set<String> = []
     private var activeCacheDiskIDs: Set<String> = []
+    // Main-actor admission spans download and installation. The existing VM-bound
+    // pending job outlives a cancelled or timed-out host task until reconciliation.
+    var hasActiveDesktopInstall: Bool {
+        accounts.allObjects.contains { $0.desktopApps.installInProgress }
+    }
+
     private var removingInFlight = false
 
     init(paths: CCHPaths) {

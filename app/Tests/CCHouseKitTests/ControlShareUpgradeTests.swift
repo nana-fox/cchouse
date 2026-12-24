@@ -94,6 +94,32 @@ final class ControlShareUpgradeTests: XCTestCase {
         }.value
     }
 
+    func testCLIAndMaintenanceCannotConfirmLowSpaceColdBoot() async throws {
+        let (model, rt, socket) = try makeModel()
+        defer { model.shutdownControl() }
+        model.store.availableBytes = { _ in 1 << 30 }
+        rt.onStartVMForTesting = { _, _, completion in
+            XCTFail("unexpected boot")
+            completion?(.failure(RuntimeError("unexpected boot")))
+            return true
+        }
+        model.powerToggle(rt)
+        guard case .lowDiskSpaceStart = model.dialog else { return XCTFail("missing prompt") }
+        for request in [ControlRequest.start(id), .sshProxy(id)] {
+            let response = try await Self.sendControl(request, socket: socket)
+            XCTAssertEqual(response.code, "start_failed")
+            XCTAssertEqual(response.error, HostDiskSpaceGuard.startRefusal)
+        }
+        let permit = try XCTUnwrap(rt.beginOperation(.desktopApps))
+        defer { rt.finishOperation(permit) }
+        var refused = false
+        rt.start(owner: permit, bootNetworkOverride: .offline, desktopMaintenance: true) {
+            if case .failure = $0 { refused = true }
+        }
+        XCTAssertTrue(refused)
+        guard case .lowDiskSpaceStart = model.dialog else { return XCTFail("prompt consumed") }
+    }
+
     func testConcurrentCLIStartsCannotAcceptAnOpenDesktopPrompt() async throws {
         let (model, rt, socket) = try makeModel(network: .hostDirect)
         defer { model.shutdownControl() }

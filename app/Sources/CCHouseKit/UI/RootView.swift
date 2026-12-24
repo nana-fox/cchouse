@@ -338,31 +338,45 @@ enum WorkspaceBanner: Equatable {
     case connecting
     case startupError(String)
     case error(String)
+    case hostSpace(String)
     case browserOpened
     case baseSetup
 
     static func pick(disconnected: Bool, wakeVerifying: Bool = false, connecting: Bool = false,
                      error: String?, browserOpened: Bool,
-                     startupError: String? = nil, baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
+                     startupError: String? = nil, baseNeedsSetup: Bool = false, hostSpace: String? = nil) -> WorkspaceBanner? {
         if let startupError { return .startupError(startupError) }
         if wakeVerifying { return .wakeVerifying }
         if connecting { return .connecting }
         if disconnected { return .disconnect }
         if let error { return .error(error) }
+        if let hostSpace { return .hostSpace(hostSpace) }
         if browserOpened { return .browserOpened }
         return baseNeedsSetup ? .baseSetup : nil
     }
 
     @MainActor
     static func pick(for rt: AccountRuntime,
-                     baseNeedsSetup: Bool = false) -> WorkspaceBanner? {
+                     baseNeedsSetup: Bool = false, hostSpace: String? = nil) -> WorkspaceBanner? {
         pick(disconnected: rt.showsDisconnect,
              wakeVerifying: rt.showsWakeVerification,
              connecting: rt.showsConnectingBanner,
              error: rt.workspaceBannerError,
              browserOpened: rt.browserOpened,
              startupError: rt.guestStartupError,
-             baseNeedsSetup: baseNeedsSetup)
+             baseNeedsSetup: baseNeedsSetup, hostSpace: hostSpace)
+    }
+}
+
+struct HostSpaceBanner: View {
+    let message: String
+    var body: some View {
+        Text(message)
+            .font(.cc(.footnote))
+            .foregroundStyle(Palette.natText)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .workspaceBanner(background: Palette.natBg, divider: Palette.natBorder)
     }
 }
 
@@ -378,7 +392,7 @@ struct WorkspaceView: View {
                 DisconnectBanner(rt: rt, restartRequired: true)
             } else {
                 switch WorkspaceBanner.pick(for: rt,
-                                            baseNeedsSetup: model.baseNeedsSetup) {
+                                            baseNeedsSetup: model.baseNeedsSetup, hostSpace: model.hostDiskSpaceWarning) {
                 case .wakeVerifying?:
                     WakeVerifyingBanner()
                 case .connecting?:
@@ -399,6 +413,8 @@ struct WorkspaceView: View {
                             else { rt.desktopGrantFailed = false }
                         }.buttonStyle(.cc)
                     }
+                case .hostSpace(let message)?:
+                    HostSpaceBanner(message: message)
                 case .browserOpened?:
                     BrowserOpenedBanner(rt: rt)
                 case .baseSetup?:

@@ -236,7 +236,7 @@ final class DesktopSpaceFailureTests: XCTestCase {
         guard case .macSpace(let requiredBytes, _) = warning else {
             return XCTFail("Expected .macSpace, got \(warning)")
         }
-        XCTAssertEqual(requiredBytes, DesktopSpaceBudget.minimumBytes)
+        XCTAssertEqual(requiredBytes, DesktopSpaceBudget.minimumBytes + DesktopSpaceBudget.hostHeadroomBytes)
         let blockedRow = try XCTUnwrap(harness.model.desktopRow(for: harness.rt))
         XCTAssertEqual(blockedRow.spec.open, .disabled)
         XCTAssertTrue(blockedRow.spec.text.hasPrefix("Mac 空间不足"))
@@ -341,6 +341,62 @@ final class DesktopSpaceFailureTests: XCTestCase {
         await harness.model.recheckDesktopCapacity(harness.rt, warning: updatedWarning, retryDelay: .milliseconds(20))
         XCTAssertNil(harness.model.capacityWarning(for: harness.rt))
         try await harness.retryInstallAndAssertSuccess()
+    }
+
+    func testInsufficientHeadroomDoesNotStopCurrentVMForInstall() async throws {
+        let h = try await InstallHarness.ready()
+        defer { h.close() }
+        let vm = try XCTUnwrap(h.rt.readyVM)
+        h.model.store.availableBytes = { _ in DesktopArtifactStore.minimumHostBytes - 1 }
+        h.model.openDesktop(h.rt, replacing: h.selection, restartForDesktop: true)
+        XCTAssertEqual(h.rt.readyVM, vm)
+        XCTAssertEqual(h.rt.vmState, .running)
+        XCTAssertNil(h.model.desktopActions[ObjectIdentifier(h.rt)])
+        XCTAssertEqual(h.model.capacityWarning(for: h.rt),
+                       .macSpace(requiredBytes: DesktopArtifactStore.minimumHostBytes, target: .accountDisk))
+    }
+
+    func testCrossAccountInstallWaitsForGuestAfterCancellationAndTimeout() async throws {
+        for timeout in [false, true] {
+            let h = try await InstallHarness.ready()
+            defer { h.close() }
+            let catalog = h.model.store.desktopCatalog
+            let otherID = try XCTUnwrap(AccountID("other"))
+            let other = h.model.added(AccountConfig(id: otherID, displayName: "Other", macAddress: "02:00:00:00:00:43",
+                cpus: 2, memoryMiB: 6144, network: .offline, proxy: nil, machineIdB64: ""))
+            h.rt.desktopApps.guestSpaceExec = { _, _, _ in 0 }
+            if timeout { h.rt.desktopApps.packageTimeout = .zero }
+            let install = Task { try await h.rt.desktopApps.install(h.selection) }
+            defer { install.cancel() }
+            let service = Task.detached { [guest = h.guest] in
+                var snap = guest.snapshot(installed: false)
+                for field in ["device", "session", "resource"] { snap[field] = "ready" }
+                let status = try await guest.request("desktop_status")
+                try await guest.reply(status, snap)
+                let freeze = try await guest.request("desktop_quiesce")
+                let lease = try XCTUnwrap(freeze["lease_id"]?.string)
+                try await guest.reply(freeze, ["quiescence": guest.clear(lease)])
+                let proof = try await guest.request("desktop_status")
+                snap["quiescence"] = guest.clear(lease)
+                try await guest.reply(proof, snap)
+                let submit = try await guest.request("desktop_package")
+                let jobID = try XCTUnwrap(submit["job_id"]?.string)
+                let job = ["job_id": jobID, "app_id": DesktopGuest.appID, "kind": "install", "state": "running"]
+                try await guest.reply(submit, ["job": job])
+            }
+            try await service.value
+            XCTAssertTrue(catalog.hasActiveDesktopInstall)
+            if !timeout { install.cancel() }
+            if case .success = await install.result { XCTFail("unsettled job reported success") }
+            XCTAssertNotNil(h.rt.desktopApps.presentation.pending)
+            h.rt.desktopApps.disconnected()
+            XCTAssertTrue(catalog.hasActiveDesktopInstall)
+            h.model.openDesktop(other, replacing: h.selection)
+            XCTAssertNil(h.model.desktopActions[ObjectIdentifier(other)])
+            XCTAssertTrue(h.model.toast?.message.contains("稍后重试") == true)
+            h.rt.teardown(error: "模拟异常退出")
+            XCTAssertFalse(catalog.hasActiveDesktopInstall)
+        }
     }
 
     // MARK: - Test Harness
@@ -543,6 +599,7 @@ final class DesktopSpaceFailureTests: XCTestCase {
             XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
             XCTAssertNil(model.capacityWarning(for: rt))
             XCTAssertEqual(rt.desktopApps.presentation.installed?.version, appVersion)
+            XCTAssertFalse(model.store.desktopCatalog.hasActiveDesktopInstall)
         }
 
         func close() {

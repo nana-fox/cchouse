@@ -866,6 +866,15 @@ final class AccountDesktopApps {
 
     // MARK: Package work
 
+    var packageTimeout: Duration = .seconds(10 * 60)
+    private var installing = false
+    var installInProgress: Bool {
+        if installing { return true }
+        guard binding != nil else { return false }
+        let pending = currentInspection().matchedRecord?.pending?.kind
+        return pending == .install || pending == .upgrade || expectedPackage != nil
+    }
+
     func install(_ selection: DesktopArtifactStore.Selection,
                  onProgress: (@MainActor @Sendable (DesktopArtifactStore.DownloadProgress) -> Void)? = nil,
                  onInstalling: (@MainActor () -> Void)? = nil) async throws {
@@ -876,6 +885,13 @@ final class AccountDesktopApps {
             try await reconcile()
             guard binding?.vm == vm, runtime.operation == nil else { throw DesktopAppError.busy }
         }
+        guard !catalog.hasActiveDesktopInstall else { throw DesktopAppError.busy }
+        installing = true
+        defer {
+            installing = false
+            if installInProgress { reconcileAfterReconnect() }
+        }
+        try Task.checkCancellation()
         try await refreshCapabilities(runtime, vm: vm)
         let observed = try await status(nil)
         let app = observed.state.entry
@@ -908,8 +924,10 @@ final class AccountDesktopApps {
         } else {
             forwardProgress = nil
         }
+        try Task.checkCancellation()
         try await catalog.cache(selection, replacing: previous, on: runtime.paths.disk(runtime.id), progress: forwardProgress)
         downloadPhase.active = false
+        try Task.checkCancellation()
         guard binding?.vm == vm, runtime.operation == nil else { throw DesktopAppError.busy }
         onInstalling?()
         let budget = try catalog.artifacts.cachedBudget(selection, previousDigest: previous)
@@ -1014,7 +1032,6 @@ final class AccountDesktopApps {
             }
             if let budget {
                 try await checkGuestSpace(budget)
-                try checkHostSpace(runtime.paths.disk(runtime.id), bytes: budget.hostGrowth, target: .accountDisk)
             }
             let proof = try await status(.lease(lease))
             guard proof.quiescence?.purpose == .package, proof.quiescence?.state == .clear,
@@ -1032,6 +1049,11 @@ final class AccountDesktopApps {
                 command = .uninstall
             }
             guard binding?.vm == vm, runtime.operation == permit else { throw DesktopAppError.busy }
+            if let budget {
+                try Task.checkCancellation()
+                let required = try DesktopArtifactStore.hostRequiredBytes(budget.hostGrowth, target: .accountDisk)
+                try checkHostSpace(runtime.paths.disk(runtime.id), bytes: required, target: .accountDisk)
+            }
             ticket = kind == .uninstall ? gate.ticket() : launchTicket()
             fresh.neverAdmitted = false
             fresh.pending = .init(jobID: id, kind: kind)
@@ -1046,7 +1068,7 @@ final class AccountDesktopApps {
             throw error
         }
 
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10 * 60))
+        let deadline = ContinuousClock.now.advanced(by: packageTimeout)
         let expiry = selection.flatMap { DesktopAppRules.date($0.authorization.expiresAt) }
         let refusal: DesktopGuest.Code?
         do {

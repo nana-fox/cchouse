@@ -900,6 +900,7 @@ final class DesktopAppCoordinator {
                      restartForDesktop: Bool = false,
                      expectSystemUpgrade: Bool = false,
                      grant: DesktopAppRegistration.Grant? = nil,
+                     lowSpaceConfirmed: Bool = false,
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
@@ -909,6 +910,26 @@ final class DesktopAppCoordinator {
         guard model.desktopActions[key]?.work == nil else { return }
         let wasInstalled = desktopPresentation(for: rt).installed != nil
         let willInstall = selection != nil || expectSystemUpgrade
+        if !lowSpaceConfirmed, rt.vmState == .stopped || restartForDesktop {
+            let level = model.refreshHostDiskSpace()
+            if willInstall || restartForDesktop {
+                // Do not stop a running environment for work that already cannot fit.
+                let minimum = expectSystemUpgrade ? HostDiskSpaceGuard.warningEnterBytes : DesktopArtifactStore.minimumHostBytes
+                if let free = rt.store.availableBytes(rt.paths.disk(rt.id)) ?? rt.store.availableBytes(rt.paths.accountsDir),
+                   free < minimum {
+                    model.desktopCapacity[key] = .macSpace(requiredBytes: minimum, target: .accountDisk)
+                    return
+                }
+            } else if case .critical(let bytes) = level {
+                model.dialog = .lowDiskSpaceStart(rt, bytes, .desktop)
+                return
+            }
+        }
+        if willInstall, model.store.desktopCatalog.hasActiveDesktopInstall ||
+            model.desktopActions.values.contains(where: { $0.work == .installing || $0.work == .upgrading }) {
+            model.showToast("另一项桌面应用安装或更新正在进行，请稍后重试")
+            return
+        }
         let navigation = UUID()
         if model.selected === rt {
             // An explicit Open supersedes a previous tab click, including an unfinished focus request.
@@ -980,7 +1001,9 @@ final class DesktopAppCoordinator {
                     if let grant { try rt.authorizeDesktop(grant) }
                     let bootLabel = expectSystemUpgrade ? "正在更新系统组件…" : nil
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        rt.start(bootText: bootLabel, bootPurpose: .desktopApp) { continuation.resume(with: $0) }
+                        rt.start(bootText: bootLabel, bootPurpose: .desktopApp, lowSpaceConfirmed: lowSpaceConfirmed) {
+                            continuation.resume(with: $0)
+                        }
                     }
                     if model.desktopActions[key]?.id == action.id {
                         model.desktopActions[key]?.awaitingRestart = false
@@ -1081,7 +1104,7 @@ final class DesktopAppCoordinator {
                     return
                 }
                 if error as? DesktopAppError == .insufficientSpace {
-                    model.desktopCapacity[key] = .checkFailed(target: .host(.accountDisk, requiredBytes: DesktopSpaceBudget.minimumBytes))
+                    model.desktopCapacity[key] = .checkFailed(target: .host(.accountDisk, requiredBytes: DesktopArtifactStore.minimumHostBytes))
                     model.desktopActions[key] = nil
                     return
                 }

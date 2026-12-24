@@ -634,14 +634,18 @@ final class DesktopArtifactStoreTests: XCTestCase {
         try await store.cache(firstSelection)
         XCTAssertEqual(debRequests.withLock { $0 }, 1)
 
-        // When APFS clonefile succeeds, space accounting only requires the manifest bytes (0 extra for cloned .deb).
+        // Same volume: shared .deb is cloned, both apps coexist, headroom is counted once.
+        let disk = store.paths.root.appendingPathComponent("fixture.raw")
+        try Data(count: 4096).write(to: disk)
         let checkedSpace = OSAllocatedUnfairLock(initialState: [UInt64]())
         store.hostSpaceOverride = { _, bytes in checkedSpace.withLock { $0.append(bytes) } }
 
         let progress = ProgressSamples()
-        try await store.cache(secondSelection) { progress.add($0) }
+        try await store.cache(secondSelection, replacing: Self.manifestDigest, on: disk) { progress.add($0) }
         XCTAssertEqual(debRequests.withLock { $0 }, 1, "Shared .deb must be reused across bundles without redownloading")
-        XCTAssertEqual(checkedSpace.withLock { $0 }, [UInt64(secondManifest.count)])
+        let budget = try store.cachedBudget(secondSelection, previousDigest: Self.manifestDigest)
+        let required = UInt64(secondManifest.count) + budget.hostGrowth + DesktopSpaceBudget.hostHeadroomBytes
+        XCTAssertEqual(checkedSpace.withLock { $0 }, [required])
         XCTAssertEqual(progress.values.first, .init(receivedBytes: 0, totalBytes: secondSelection.downloadBytes))
         XCTAssertEqual(progress.values.last, .init(receivedBytes: secondSelection.downloadBytes, totalBytes: secondSelection.downloadBytes))
 
@@ -657,8 +661,6 @@ final class DesktopArtifactStoreTests: XCTestCase {
         XCTAssertEqual(statB.st_nlink, 1, "Cloned sealed artifact must keep st_nlink == 1")
         XCTAssertNotEqual(statA.st_ino, statB.st_ino, "APFS clonefile produces an independent inode")
 
-        let disk = store.paths.root.appendingPathComponent("fixture.raw")
-        try Data(count: 4096).write(to: disk)
         try store.admit(firstSelection, previousDigest: nil, disk: disk) { lease, _ in
             XCTAssertEqual(lease.manifest.baseDiskID, Self.base)
         }

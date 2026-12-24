@@ -50,6 +50,9 @@ extension AccountRuntime {
         var waitsForNewVM = false
         defer { if !waitsForNewVM { finishOperation(permit) } }
         if willRestartWhenApplyingNode {
+            if let free = store.availableBytes(paths.disk(id)), free < HostDiskSpaceGuard.criticalBytes {
+                throw RuntimeError(HostDiskSpaceGuard.maintenanceRefusal)
+            }
             guard let machine = vm else { throw RuntimeError("未找到正在运行的环境") }
             waitsForNewVM = true
             isBindingFixedNode = true
