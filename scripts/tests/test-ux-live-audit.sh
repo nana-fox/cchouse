@@ -156,15 +156,16 @@ fi
 if grep -Eq '03-menu-open\.png|15-workspace-view-menu\.png' "$case_dir/out"; then
   bad 'default run listed stale menu shots'
 fi
-for required in 16-welcome-empty-light.png 17-sheet-guide-light.png 18-main-minsize-940x600-light.png; do
+for required in 16-welcome-empty-light.png 17-sheet-guide-light.png 18-main-minsize-940x600-light.png \
+  19-folder-warning-light.png 20-folder-warning-dark.png; do
   grep -Fq "$required" "$case_dir/out" || bad "default run missing $required"
 done
-[ "$(grep -c '\.png$' "$case_dir/out")" = 20 ] || bad "default run should list all 20 background shots (got $(grep -c '\.png$' "$case_dir/out"))"
+[ "$(grep -c '\.png$' "$case_dir/out")" = 22 ] || bad "default run should list all 22 background shots (got $(grep -c '\.png$' "$case_dir/out"))"
 
 run_case menus --with-menus
 [ "$status" -eq 0 ] || bad "menu run should succeed (got $status)"
-[ "$(cut -d ' ' -f 2-3 "$case_dir/launches" | sort | uniq -c | awk '{$1=$1; print}')" = $'1 0 1\n1 0 workspace\n15 1 unset' ] || bad 'menu requests should be confined to the two explicit menu launches'
-[ "$(grep -c '\.png$' "$case_dir/out")" = 22 ] || bad "menu run should list all 22 shots (got $(grep -c '\.png$' "$case_dir/out"))"
+[ "$(cut -d ' ' -f 2-3 "$case_dir/launches" | sort | uniq -c | awk '{$1=$1; print}')" = $'1 0 1\n1 0 workspace\n17 1 unset' ] || bad 'menu requests should be confined to the two explicit menu launches'
+[ "$(grep -c '\.png$' "$case_dir/out")" = 24 ] || bad "menu run should list all 24 shots (got $(grep -c '\.png$' "$case_dir/out"))"
 check_cleaned 'menu run'
 
 run_case fail-keep --keep-open
