@@ -28,7 +28,7 @@ use smoltcp::wire::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket, UnixDatagram},
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant, sleep, timeout},
 };
@@ -109,8 +109,8 @@ struct Health {
     hijack_business_mask: AtomicUsize,
     accepts: AtomicUsize,
     reject_auth_all: AtomicBool,
-    reject_auth_accept_mask: AtomicUsize,
-    reject_auth_delay_ms: AtomicU64,
+    reject_second_auth: AtomicBool,
+    release_auth_rejection: Notify,
     record_dials: AtomicBool,
     record_peer_close: AtomicBool,
     record_probe_close: AtomicBool,
@@ -142,8 +142,8 @@ impl Default for Health {
             hijack_business_mask: AtomicUsize::new(0),
             accepts: AtomicUsize::new(0),
             reject_auth_all: AtomicBool::new(false),
-            reject_auth_accept_mask: AtomicUsize::new(0),
-            reject_auth_delay_ms: AtomicU64::new(0),
+            reject_second_auth: AtomicBool::new(false),
+            release_auth_rejection: Notify::new(),
             record_dials: AtomicBool::new(false),
             record_peer_close: AtomicBool::new(false),
             record_probe_close: AtomicBool::new(false),
@@ -246,15 +246,19 @@ async fn serve(
     let mut greeting = [0; 3];
     socket.read_exact(&mut greeting).await?;
     let accept_idx = health.accepts.fetch_add(1, Ordering::SeqCst);
-    let reject_auth = health.reject_auth_all.load(Ordering::SeqCst)
-        || (accept_idx < usize::BITS as usize
-            && (health.reject_auth_accept_mask.load(Ordering::SeqCst) & (1 << accept_idx)) != 0);
-    if reject_auth {
-        let delay = health.reject_auth_delay_ms.load(Ordering::SeqCst);
-        if delay != 0 {
-            sleep(Duration::from_millis(delay)).await;
+    let reject_auth = if health.reject_second_auth.load(Ordering::SeqCst) {
+        // A second successful resolver would retire the pending auth attempt.
+        match accept_idx {
+            0 => false,
+            1 => {
+                health.release_auth_rejection.notified().await;
+                true
+            }
+            _ => return Ok(()),
         }
-    }
+    } else {
+        health.reject_auth_all.load(Ordering::SeqCst)
+    };
     if greeting == [5, 1, 2] {
         socket.write_all(&[5, 2]).await?;
         let mut hdr = [0; 2];
@@ -4026,12 +4030,18 @@ async fn proxy_auth_rejection_revokes_with_proxy_auth_reason_even_when_peer_succ
     // second candidate returns AuthRejected ([1, 1]). FatalAuth must override the OK peer
     // and immediately revoke with PauseReason::ProxyAuth.
     let proxy = Proxy::start().await;
-    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
-    proxy.health.reject_auth_accept_mask.store(1 << 1, Ordering::SeqCst);
-    proxy.health.reject_auth_delay_ms.store(80, Ordering::SeqCst);
-    let mut h = Harness::new().await;
+    // Greeting order need not match resolver order. Let the first succeed for any target.
+    proxy.health.allowed.store(0b11111, Ordering::SeqCst);
+    proxy
+        .health
+        .reject_second_auth
+        .store(true, Ordering::SeqCst);
+    let mut timing = fixture_timing();
+    timing.connect = Duration::from_secs(2); // Keep the pending handshake alive across the state wait.
+    let mut h = Harness::with_timing(Some(timing)).await;
     h.configure_auth(proxy.endpoint, "user", "secret").await;
     h.state(State::Connected).await;
+    proxy.health.release_auth_rejection.notify_one();
     h.state(State::PausedDisconnected).await;
     assert_eq!(
         h.pause_reason(),
@@ -4041,8 +4051,11 @@ async fn proxy_auth_rejection_revokes_with_proxy_auth_reason_even_when_peer_succ
 
     // Part 2: Post-admission business TCP SOCKS5 AuthRejected immediately revokes the
     // generation with PauseReason::ProxyAuth (not a silent retry).
-    proxy.health.reject_auth_accept_mask.store(0, Ordering::SeqCst);
-    proxy.health.reject_auth_delay_ms.store(0, Ordering::SeqCst);
+    proxy
+        .health
+        .reject_second_auth
+        .store(false, Ordering::SeqCst);
+    proxy.health.allowed.store(0b00011, Ordering::SeqCst);
     h.configure_auth(proxy.endpoint, "user", "secret").await;
     h.state(State::Connected).await;
     proxy.wait_for_replies(2).await;
