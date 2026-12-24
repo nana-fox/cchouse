@@ -78,13 +78,18 @@ else:
             print("seeded", file=stream)
     else:
         (home / "layout-version").write_text("3\n")
+        if os.getenv("CRASH_AT_LAYOUT"):
+            time.sleep(float(os.environ["CRASH_AT_LAYOUT"]))
+            sys.exit(int(os.getenv("CRASH_CODE", "23")))
+        if os.getenv("BAD_EXIT_AT_LAYOUT"):
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(23))
         if os.getenv("STOP_AT_LAYOUT"):
             while True:
                 time.sleep(0.1)
     downloads.mkdir(parents=True, exist_ok=True)
     for body in (b"image", b"deb", b"zst"):
         file = downloads / hashlib.sha256(body).hexdigest()
-        if not file.exists() or os.getenv("REDOWNLOAD"):
+        if not file.exists() or os.getenv("REDOWNLOAD") in ("all", body.decode()):
             staged = home / "staged"
             staged.write_bytes(body)
             staged.rename(file)
@@ -196,7 +201,9 @@ grep -Fq 'components: verified local cache' cache-hit.log
 cached_smoke cache-not-allowed download
 [ "$(paste -sd ' ' events)" = 'old fresh' ]
 # An App that downloads again is never reported as cached.
-STOP_AT_LAYOUT=1 REDOWNLOAD=1 cached_smoke cache-ignored download --cached-components
+STOP_AT_LAYOUT=1 REDOWNLOAD=all cached_smoke cache-ignored download --cached-components
+# One component from the cache is enough to report it, so a changed manifest is still refused.
+STOP_AT_LAYOUT=1 REDOWNLOAD=image cached_smoke cache-mixed cache --cached-components
 image="$cache/$(printf image | shasum -a 256 | awk '{print $1}')"
 printf IMAGE >"$image"
 cached_smoke cache-corrupt download --cached-components
@@ -219,6 +226,22 @@ WRONG_CLAUDE=1 STOP_AT_LAYOUT=1 expect_fail smoke --component-cache "$cache" --c
 rm "$image"
 WRONG_CLAUDE=1 expect_fail smoke --component-cache "$cache" --cached-components --dmg candidate.dmg --receipt evidence/cache-wrong.json
 [ ! -e "$image" ] && [ ! -e evidence/cache-wrong.json ]
+# The launch that creates the layout is judged like the next one, although that one would pass.
+cached_smoke cache-refill download
+layout_fails() { # layout_fails EXPECTED_RC MESSAGE
+  local rc=0
+  rm -f events
+  smoke --component-cache "$cache" --cached-components --dmg candidate.dmg --receipt evidence/layout-failed.json >layout-failed.log 2>&1 || rc=$?
+  [ "$rc" -eq "$1" ] && [ "$(paste -sd ' ' events)" = 'old fresh' ] && [ ! -e evidence/layout-failed.json ] &&
+    grep -Fq "$2" layout-failed.log || { echo "failed first launch: rc=$rc, expected $1 and: $2" >&2; cat layout-failed.log >&2; exit 1; }
+}
+CRASH_AT_LAYOUT=0 layout_fails 1 'layout App exited with status 23'
+CRASH_AT_LAYOUT=1 layout_fails 1 'layout App exited with status 23'
+CRASH_AT_LAYOUT=1 CRASH_CODE=0 layout_fails 1 'layout did not reach its expected state'
+STOP_AT_LAYOUT=1 BAD_EXIT_AT_LAYOUT=1 layout_fails 1 'layout App exited with status 23'
+FAIL_SETUP=1 layout_fails 1 'runtime preparation failed: fixture source unreachable'
+FAIL_DOWNLOAD='准备未完成，请重试。 NSURLErrorDomain (-1200)' layout_fails 75 'NSURLErrorDomain (-1200)'
+echo 'PASS a first launch that fails after writing its layout never yields a receipt'
 echo 'PASS verified components skip only the download; any missing, changed or unsafe cache means a cold one'
 # Only an explicit transient download error exits 75, which release.sh may retry; anything else stays a plain failure.
 download_fails() {

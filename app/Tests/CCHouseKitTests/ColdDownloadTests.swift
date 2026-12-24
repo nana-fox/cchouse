@@ -18,7 +18,9 @@ final class ColdDownloadTests: XCTestCase {
         // The downloader publishes a file only after its size and SHA-256 match the manifest.
         let downloader = ComponentDownloader(paths: CCHPaths(root: root), resources: resources)
         let system = try await downloader.prepareSystemComponents(manifest) { _ in }
-        XCTAssertEqual(system.debPackages.count, manifest.debPackages.count)
+        guard system.debPackages.count == manifest.debPackages.count else {
+            return XCTFail("downloaded \(system.debPackages.count) of \(manifest.debPackages.count) packages")
+        }
         _ = try await downloader.prepareClaudeCode(manifest) { _ in }
         print("Cold download verified \(manifest.debPackages.count + 2) components")
     }

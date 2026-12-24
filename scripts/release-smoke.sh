@@ -174,7 +174,8 @@ def transient_download(failure):
         for line in sources.splitlines() or [""])
 
 
-def await_launch(home, name, check, timeout):
+def await_launch(home, name, check, timeout, settle=0):
+    """Wait for check, then for the App to keep running settle seconds more, and stop it."""
     global active_process, in_drain
     log = work / (name + ".log")
     with log.open("wb") as stream:
@@ -185,8 +186,13 @@ def await_launch(home, name, check, timeout):
         failure = None
         try:
             deadline = time.monotonic() + timeout
-            while not check(log):
-                if name == "fresh":
+            reached = False
+            while True:
+                if not reached and check(log):
+                    reached, deadline = True, time.monotonic() + settle
+                if reached and time.monotonic() >= deadline:
+                    break
+                if name != "old":
                     failure = runtime_failure(log)
                     if failure is not None:
                         print(failure, file=sys.stderr, flush=True)
@@ -235,8 +241,8 @@ def await_launch(home, name, check, timeout):
                 in_drain = False
             if cancelled:
                 sys.exit(cancel_code)
-            if name == "fresh" and failure is None and status != 0:
-                sys.exit(f"release-smoke: fresh App exited with status {status}")
+            if name != "old" and failure is None and status != 0:
+                sys.exit(f"release-smoke: {name} App exited with status {status}")
 
 def digest(path):
     checksum = hashlib.sha256()
@@ -315,7 +321,7 @@ if cache and sys.argv[6] == "yes":
         print(f"release-smoke: component cache not used: {error}", flush=True)
     else:
         # The App still meets an empty root and creates its layout there before any component is added.
-        await_launch(home, "layout", lambda _: (home / "layout-version").is_file(), 60)
+        await_launch(home, "layout", lambda _: (home / "layout-version").is_file(), 60, settle=3)
         downloads.mkdir(mode=0o700, parents=True, exist_ok=True)
         for name in components():
             os.replace(seed / name, downloads / name)
@@ -334,11 +340,12 @@ if (digest(base / "debian13-arm64.raw") != local["disk"]["sha256"]
     sys.exit("release-smoke: fresh system disk or Claude Code hash disagrees with its pin")
 if list((home / "run").glob("base-staging-*")):
     sys.exit("release-smoke: provisioner staging survived shutdown")
-# The App publishes a download by renaming a new file into place, so an unchanged inode means it used the cache.
-cached = bool(seeded) and all((downloads / name).is_file() and (downloads / name).stat().st_ino == inode
-                              for name, inode in seeded.items())
+# The App publishes a download by renaming a new file into place, so only a new inode proves it did not use the cache.
+cached = [name for name, inode in seeded.items()
+          if not (downloads / name).is_file() or (downloads / name).stat().st_ino == inode]
 (work / "components").write_text("cache" if cached else "download")
-print(f"release-smoke: components: {'verified local cache' if cached else 'cold download'} ({len(components())} files)")
+print(f"release-smoke: components: {'verified local cache' if cached else 'cold download'} "
+      f"({len(cached) or len(components())} of {len(components())} files)")
 if cache and not cached:
     try:
         save_components(downloads)

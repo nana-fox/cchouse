@@ -88,6 +88,7 @@ jobs:
         env:
           CCH_COLD_DOWNLOAD: '1'
         run: |
+          set -o pipefail
           swift test --package-path app --skip-build --force-resolved-versions --disable-index-store \
             -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings --filter ColdDownloadTests 2>&1 | tee cold-download.log
           grep -Fq 'Cold download verified' cold-download.log

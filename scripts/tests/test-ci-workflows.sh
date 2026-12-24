@@ -161,6 +161,15 @@ cold = macos_steps.last
 require_check(cold['timeout-minutes'] == 35 && cold.dig('env', 'CCH_COLD_DOWNLOAD') == '1' &&
               cold['run'].to_s.include?('--filter ColdDownloadTests') && !cold.key?('if') && !cold.key?('continue-on-error'),
               'macos-verify.yml must end with the uncached download of every pinned runtime component')
+# Run the step as GitHub does (bash -e, no pipefail): it passes only when the test passes and prints its marker.
+[[0, true, true], [1, true, false], [0, false, false]].each do |status, marker, passes|
+  Dir.mktmpdir do |dir|
+    File.write(File.join(dir, 'swift'), "#!/bin/sh\n#{'echo Cold download verified 3 components' if marker}\nexit #{status}\n")
+    File.chmod(0o755, File.join(dir, 'swift'))
+    _, result = Open3.capture2e({'PATH' => "#{dir}:#{ENV.fetch('PATH')}"}, 'bash', '-e', '-c', cold['run'], chdir: dir)
+    require_check(result.success? == passes, "cold download step with swift exit #{status}, marker #{marker} must #{passes ? 'pass' : 'fail'}")
+  end
+end
 macos_commands = macos_steps.map { |step| step['run'] }.compact.join("\n")
 require_check(macos_steps.all? { |step| !step.key?('uses') || step['uses'].to_s.match?(/@[0-9a-f]{40}\z/) },
               'all actions in macos-verify.yml must be pinned to 40-char commit SHAs')
