@@ -382,6 +382,36 @@ final class DesktopSpaceFailureTests: XCTestCase {
                        .macSpace(requiredBytes: DesktopArtifactStore.minimumHostBytes, target: .accountDisk))
     }
 
+    func testRetryReconcilesOwnPendingInstallBeforeStartingNewWork() async throws {
+        let h = try await InstallHarness.ready()
+        defer { h.close() }
+        let rt = h.rt, key = ObjectIdentifier(rt)
+        let directory = rt.paths.accountDir(rt.id)
+        var record = try XCTUnwrap(DesktopAppRegistration.read(in: directory))
+        let jobID = DesktopGuest.newID()
+        record.pending = .init(jobID: jobID, kind: .install)
+        try record.write(in: directory)
+        rt.desktopApps.refreshRegistration()
+
+        for incomplete in [true, false] {
+            XCTAssertTrue(h.model.store.desktopCatalog.hasActiveDesktopInstall)
+            h.model.openDesktop(rt, replacing: h.selection)
+            let action = try XCTUnwrap(h.model.desktopActions[key]?.id, "retry must reach reconciliation")
+            h.model.openDesktop(rt, replacing: h.selection)
+            XCTAssertEqual(h.model.desktopActions[key]?.id, action)
+            let query = try await h.guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, jobID)
+            var snapshot = h.guest.snapshot(incomplete: incomplete)
+            for field in ["device", "session", "resource"] { snapshot[field] = "ready" }
+            snapshot["job"] = ["job_id": jobID, "app_id": DesktopGuest.appID,
+                               "kind": "install", "state": "failed", "code": "package_failed"]
+            try await h.guest.reply(query, snapshot)
+            try await eventually { h.model.desktopActions[key]?.work == nil }
+            XCTAssertEqual(rt.desktopApps.presentation.pending, incomplete ? .install : nil)
+            XCTAssertEqual(h.model.store.desktopCatalog.hasActiveDesktopInstall, incomplete)
+        }
+    }
+
     func testCrossAccountInstallWaitsForGuestAfterCancellationAndTimeout() async throws {
         for timeout in [false, true] {
             let h = try await InstallHarness.ready()

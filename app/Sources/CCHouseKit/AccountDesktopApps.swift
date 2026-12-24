@@ -867,7 +867,7 @@ final class AccountDesktopApps {
     // MARK: Package work
 
     var packageTimeout: Duration = .seconds(10 * 60)
-    private var installing = false
+    private(set) var installing = false
     var installInProgress: Bool {
         if installing { return true }
         guard binding != nil else { return false }

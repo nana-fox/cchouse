@@ -925,7 +925,7 @@ final class DesktopAppCoordinator {
                 return
             }
         }
-        if willInstall, model.store.desktopCatalog.hasActiveDesktopInstall ||
+        if willInstall, model.store.desktopCatalog.hasActiveDesktopInstall(excludingPendingFor: rt) ||
             model.desktopActions.values.contains(where: { $0.work == .installing || $0.work == .upgrading }) {
             model.showToast("另一项桌面应用安装或更新正在进行，请稍后重试")
             return
