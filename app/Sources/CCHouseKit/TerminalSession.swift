@@ -519,13 +519,10 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
 
-    var hostPasteboard: () -> NSPasteboard = { .general }
+    /// Selection copy and OSC 52, wired by AppModel to the clipboard coordinator.
+    var onCopy: ((String) -> Void)?
 
-    // Both terminal paths write only to the Mac. Do not mark the text as already
-    // delivered to the guest browser, which may still need it on an explicit paste.
-    func copyToHost(_ text: String) {
-        _ = ClipboardOAuthCoordinator.writeGuestText(text, to: hostPasteboard())
-    }
+    func copyToHost(_ text: String) { onCopy?(text) }
 
     /// OSC 52 from guest programs: only into the host pasteboard while this terminal is in front.
     func clipboardCopy(source: TerminalView, content: Data) {

@@ -20,6 +20,13 @@ final class ClipboardOAuthCoordinator {
     /// Only the latest terminal link click may navigate.
     private var terminalLinkClick: UInt64 = 0
     var hostPasteboard: () -> NSPasteboard = { .general }
+    /// The latest terminal copy and the pasteboard state it left. Memory only: after an app restart, or for a
+    /// recreated account with the same ID, the origin is unknown and the copy counts as another environment's.
+    private struct TerminalCopy {
+        weak var source: AccountRuntime?
+        let changeCount: Int
+    }
+    private var terminalCopy: TerminalCopy?
 
     init(model: AppModel) { self.model = model }
 
@@ -70,11 +77,18 @@ final class ClipboardOAuthCoordinator {
     // The marker survives a VM restart and disappears on a fresh Mac copy, even of identical text.
     private static let guestOrigin = NSPasteboard.PasteboardType("com.cchouse.guest-copy")
 
-    static func writeGuestText(_ text: String, to board: NSPasteboard) -> Bool {
+    /// Returns the pasteboard state holding the text, nil if it was not written.
+    static func writeGuestText(_ text: String, to board: NSPasteboard) -> Int? {
         let item = NSPasteboardItem()
-        guard item.setString(text, forType: .string), item.setData(Data(), forType: guestOrigin) else { return false }
-        board.clearContents()
-        return board.writeObjects([item])
+        guard item.setString(text, forType: .string), item.setData(Data(), forType: guestOrigin) else { return nil }
+        let changeCount = board.clearContents()
+        return board.writeObjects([item]) ? changeCount : nil
+    }
+
+    /// Terminal copies write only to the Mac. Do not mark the text as already delivered:
+    /// the same environment's browser still needs it.
+    func terminalCopied(_ text: String, from rt: AccountRuntime) {
+        terminalCopy = Self.writeGuestText(text, to: hostPasteboard()).map { TerminalCopy(source: rt, changeCount: $0) }
     }
 
     /// Supply a continuation only for a queued paste key. Focus and timer pushes are automatic.
@@ -88,9 +102,11 @@ final class ClipboardOAuthCoordinator {
                            beforePaste: (() -> Void)?) {
         let session = clipboardSession(for: rt)
         let changeCount = pasteboard.changeCount
-        // Only the queued paste key may forward a guest copy. Skip before hostPush records
-        // this changeCount, so a focus event or timer tick cannot consume a later explicit paste.
-        if beforePaste == nil, pasteboard.types?.contains(Self.guestOrigin) == true { return }
+        // Only the queued paste key may forward a guest copy, except a terminal copy to its own environment.
+        // Skip before hostPush records this changeCount, so a focus event or timer tick cannot consume a
+        // later explicit paste.
+        let ownTerminalCopy = terminalCopy?.source === rt && terminalCopy?.changeCount == changeCount
+        if beforePaste == nil, !ownTerminalCopy, pasteboard.types?.contains(Self.guestOrigin) == true { return }
         let readText = { self.hostClipboardText(from: pasteboard, changeCount: changeCount) }
         switch session.clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
                                           changeCount: changeCount, text: readText) {
@@ -158,8 +174,8 @@ final class ClipboardOAuthCoordinator {
         case .clipboardChanged(let text):
             guard ClipboardPolicy.mayExchange(context(for: rt)), ClipboardPolicy.fits(text) else { return }
             let pb = hostPasteboard()
-            guard Self.writeGuestText(text, to: pb) else { return }
-            clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: pb.changeCount) // don't echo it back
+            guard let changeCount = Self.writeGuestText(text, to: pb) else { return }
+            clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: changeCount) // don't echo it back
         case .browserOpened:
             // The guest already opened the page in its own browser. Without a user click the host only notes it
             // for that environment: no window, account, tab or clipboard change, and no login inference.

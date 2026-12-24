@@ -149,7 +149,8 @@ final class HostClipboardPushTests: XCTestCase {
             let model = guest.model
             model.hostHooks.isAppActive = { true }
             model.hostHooks.isMainWindowKey = { true }
-            XCTAssertTrue(ClipboardOAuthCoordinator.writeGuestText("fixture host text", to: guest.pasteboard))
+            XCTAssertEqual(ClipboardOAuthCoordinator.writeGuestText("fixture host text", to: guest.pasteboard),
+                           guest.pasteboard.changeCount)
             guest.startNextVM()
             model.showGuestBrowser(for: guest.runtime)
             model.noteUserGesture(guest.runtime)
@@ -187,6 +188,114 @@ final class HostClipboardPushTests: XCTestCase {
                 try other.reply(to: XCTUnwrap(frames.first), ok: true)
                 XCTAssertTrue(pasted)
             }
+        }
+    }
+
+    /// Issue #585: right-click paste sends no key to the host, so the text must already be there.
+    func testTerminalCopySyncsToItsOwnBrowserWithoutPasteKey() throws {
+        try withGuest { guest in
+            guest.copyInTerminal()
+            guest.push()
+            try guest.reply(to: guest.singlePush(), ok: true)
+            guest.push()
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+            var pasted = false
+            guest.push { pasted = true }
+            XCTAssertTrue(pasted, "⌘V has nothing left to wait for")
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+
+            guest.copyInTerminal()
+            guest.push()
+            try guest.reply(to: guest.singlePush(), ok: true)
+            guest.startNextVM()
+            guest.push()
+            try guest.reply(to: guest.singlePush(), ok: true)
+        }
+    }
+
+    func testTerminalCopyReachesAnotherEnvironmentOnlyOnPaste() throws {
+        try withGuest { source in
+            source.copyInTerminal()
+            try withConnection(model: source.model, pasteboard: source.pasteboard, account: "other") { other in
+                defer { other.runtime.teardown(error: nil) }
+                other.push()
+                source.push()
+                try source.reply(to: source.singlePush(), ok: true)
+                other.push()
+                XCTAssertTrue(try other.drainPushes().isEmpty)
+                var pasted = false
+                other.push { pasted = true }
+                try other.reply(to: other.singlePush(), ok: true)
+                XCTAssertTrue(pasted)
+
+                source.copyInTerminal()
+                other.push()
+                XCTAssertTrue(try other.drainPushes().isEmpty, "One paste does not open automatic sync")
+                source.pasteboard.clearContents()
+                XCTAssertTrue(source.pasteboard.setString("fixture host text", forType: .string))
+                other.push()
+                try other.reply(to: other.singlePush(), ok: true)
+            }
+        }
+    }
+
+    func testTerminalCopyStaysSuspendedAfterProgrammaticFocus() throws {
+        try withGuest { guest in
+            guest.model.hostHooks.isAppActive = { true }
+            guest.model.hostHooks.isMainWindowKey = { true }
+            guest.copyInTerminal()
+            guest.model.showGuestBrowser(for: guest.runtime)
+            guest.push()
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+            guest.model.noteUserGesture(guest.runtime)
+            try guest.reply(to: guest.singlePush(), ok: true)
+        }
+    }
+
+    func testBrowserCopyIsNotEchoedAfterTerminalCopyOrVMRestart() throws {
+        try withGuest { guest in
+            guest.model.hostHooks.isAppActive = { true }
+            guest.model.hostHooks.isMainWindowKey = { true }
+            guest.model.tab = .browser
+            guest.copyInTerminal()
+            guest.model.clipboardOAuthCoordinator.guestEvent(guest.runtime, .clipboardChanged("fixture host text"))
+            guest.push()
+            guest.startNextVM()
+            guest.push()
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+        }
+    }
+
+    /// The origin lives in memory only: another app process, or a recreated account with the same ID, cannot claim it.
+    func testTerminalCopyOriginIsUnknownAfterAppRestartOrAccountRecreation() throws {
+        try withGuest { guest in
+            guest.copyInTerminal()
+            try withConnection(model: guest.model, pasteboard: guest.pasteboard, account: "push") { recreated in
+                defer { recreated.runtime.teardown(error: nil) }
+                XCTAssertEqual(recreated.runtime.id, guest.runtime.id)
+                try checkOnlyPasteForwards(recreated)
+            }
+            try withGuest(pasteboard: guest.pasteboard, checkOnlyPasteForwards)
+        }
+    }
+
+    private func checkOnlyPasteForwards(_ guest: Guest) throws {
+        guest.push()
+        XCTAssertTrue(try guest.drainPushes().isEmpty)
+        var pasted = false
+        guest.push { pasted = true }
+        try guest.reply(to: guest.singlePush(), ok: true)
+        XCTAssertTrue(pasted)
+    }
+
+    func testTerminalCopyExposesNoEnvironmentIdentityOnPasteboard() throws {
+        try withGuest { guest in
+            guest.copyInTerminal()
+            let items = try XCTUnwrap(guest.pasteboard.pasteboardItems)
+            XCTAssertEqual(items.count, 1)
+            let marker = NSPasteboard.PasteboardType("com.cchouse.guest-copy")
+            XCTAssertEqual(Set(items[0].types), [.string, marker])
+            XCTAssertEqual(items[0].data(forType: marker) ?? Data(), Data())
         }
     }
 
@@ -270,7 +379,11 @@ final class HostClipboardPushTests: XCTestCase {
         defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         XCTAssertTrue(pasteboard.setString("fixture host text", forType: .string))
+        try withGuest(pasteboard: pasteboard, test)
+    }
 
+    /// A fresh AppModel on an existing pasteboard, as after an app restart.
+    private func withGuest(pasteboard: NSPasteboard, _ test: (Guest) throws -> Void) throws {
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-push-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = try AppModel(paths: CCHPaths(root: root), secrets: MemorySecretStore())
@@ -319,6 +432,10 @@ final class HostClipboardPushTests: XCTestCase {
         func push(context: ClipboardPolicy.Context? = nil, completion: (() -> Void)? = nil) {
             model.sendHostClipboard(to: runtime, context: context ?? self.context,
                                     pasteboard: pasteboard, completion: completion)
+        }
+
+        func copyInTerminal() {
+            runtime.terminal.copyToHost("fixture host text")
         }
 
         func reply(to id: String, ok: Bool) throws {
