@@ -223,10 +223,26 @@ final class VMShareTests: XCTestCase {
                 XCTAssertEqual(conflicts, value != 1)
             }
         }
-        for path in [root, root + "-other", "/Volumes/test", "/Volumes/test/Betamax/sub"] {
+        for path in [root, root + "-other", "/Volumes/test/Betamax/sub"] {
             XCTAssertFalse(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: path))
         }
+        XCTAssertTrue(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: "/Volumes/test"))
         XCTAssertTrue(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: root + "/child") { _ in 1 })
+    }
+
+    func testReadOnlyOverlapUsesCanonicalEquivalenceWithoutFoldingDistinctCase() {
+        let root = "/Volumes/test/caf\u{e9}"
+        let alias = "/Volumes/test/cafe\u{301}"
+        for value in [-1, 0, 1] {
+            for (stored, candidate) in [(root, alias), (alias, root), (root, alias + "/sub"), (alias + "/sub", root)] {
+                XCTAssertTrue(FolderPolicy.conflictsWithReadOnlyRoot(stored, candidate: candidate) { _ in value })
+            }
+            XCTAssertEqual(FolderPolicy.conflictsWithReadOnlyRoot(root + "/sub", candidate: "/Volumes/test/CAFE\u{301}") {
+                _ in value
+            }, value != 1)
+        }
+        XCTAssertFalse(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: "/Volumes/test/cafe"))
+        XCTAssertFalse(FolderPolicy.conflictsWithReadOnlyRoot(root, candidate: alias + "-other"))
     }
 
     @MainActor
@@ -322,7 +338,7 @@ final class VMShareTests: XCTestCase {
             rt.config.sharedFolders = [variant]
             let probe = FolderSnapshot(realPath: base.path + "/" + asked, identity: snap.identity)
             XCTAssertFalse(variant.hostPath.utf8.elementsEqual(probe.realPath.utf8))
-            if stored == "Project", pathconf(base.path, _PC_CASE_SENSITIVE) != 1 {
+            if stored != "Project" || pathconf(base.path, _PC_CASE_SENSITIVE) != 1 {
                 XCTAssertThrowsError(try rt.terminalFolder(for: probe))
             } else {
                 XCTAssertNil(try rt.terminalFolder(for: probe))

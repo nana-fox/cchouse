@@ -10,18 +10,20 @@ extension FolderPolicy {
                                           caseSensitivity: (String) -> Int = { pathconf($0, _PC_CASE_SENSITIVE) }) -> Bool {
         let stored = root.utf8.split(separator: 0x2F)
         let requested = candidate.utf8.split(separator: 0x2F)
-        guard !stored.isEmpty, requested.count >= stored.count else { return false }
-        var changedCase = false
+        guard !stored.isEmpty else { return false }
+        var alias = false
         for (expected, actual) in zip(stored, requested) where !expected.elementsEqual(actual) {
             let name = String(decoding: actual, as: UTF8.self)
-            guard name.compare(String(decoding: expected, as: UTF8.self),
-                               options: [.literal, .caseInsensitive]) == .orderedSame else { return false }
+            let original = String(decoding: expected, as: UTF8.self)
+            alias = true
+            // Canonically equivalent Unicode spellings alias even on case-sensitive APFS.
+            if name == original { continue }
+            guard name.caseInsensitiveCompare(original) == .orderedSame else { return false }
             let parent = String(decoding: candidate.utf8[..<actual.startIndex], as: UTF8.self)
             guard caseSensitivity(parent) != 1 else { return false }
-            changedCase = true
         }
         // A byte-identical root keeps the existing terminal reauthorization flow.
-        return changedCase || requested.count > stored.count
+        return alias || requested.count != stored.count
     }
 
     enum ReauthorizeDecision: Equatable {
@@ -147,7 +149,7 @@ extension AccountRuntime {
         for folder in config.sharedFolders where folder.readOnly {
             guard FolderPolicy.conflictsWithReadOnlyRoot(folder.hostPath, candidate: snap.realPath) else { continue }
             if folderIssues[folder.id] != nil || (try? FolderPolicy.verify(folder, dataRoot: paths.root.path)) == nil {
-                throw RuntimeError("原只读共享已失效。请先在「文件夹访问」中重新授权，或回到原共享目录（名称大小写须一致）运行 cch 重新确认。")
+                throw RuntimeError("当前目录与已失效的只读共享重叠，不能新增可读写共享。请先在「文件夹访问」中重新授权，或恢复原目录名称和写法后，在原共享根目录运行 cch 重新确认。")
             }
         }
         return matches.first

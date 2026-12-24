@@ -991,6 +991,12 @@ final class AccountSafetyTests: XCTestCase {
         try fm.createDirectory(at: child, withIntermediateDirectories: true)
         let sub = try FolderPolicy.inspect(child.path)
         let parent = try FolderPolicy.inspect(root.path)
+        let ancestor = try FolderPolicy.inspect(dir.path)
+        let unicode = ancestor.realPath + "/caf\u{e9}"
+        try fm.createDirectory(atPath: unicode, withIntermediateDirectories: false)
+        let alias = try FolderPolicy.inspect(unicode)
+        let alternate = alias.realPath.utf8.elementsEqual(unicode.utf8) ? ancestor.realPath + "/cafe\u{301}" : unicode
+        XCTAssertFalse(alias.realPath.utf8.elementsEqual(alternate.utf8))
         var cfg = config(.offline)
         cfg.sharedFolders = [folder]
         try store.save(cfg)
@@ -1002,10 +1008,13 @@ final class AccountSafetyTests: XCTestCase {
         for strict in [false, true] {
             for samePath in [false, true] {
                 rt.config.samePath = samePath
-                for candidate in [sub, parent] {
+                for candidate in [sub, parent, ancestor, alias] {
                     if candidate == parent && pathconf(dir.path, _PC_CASE_SENSITIVE) == 1 { continue }
-                    folder.hostPath = candidate == sub ? parent.realPath :
-                        (parent.realPath as NSString).deletingLastPathComponent + "/Beta"
+                    switch candidate {
+                    case parent: folder.hostPath = (parent.realPath as NSString).deletingLastPathComponent + "/Beta"
+                    case alias: folder.hostPath = alternate
+                    default: folder.hostPath = parent.realPath
+                    }
                     func request(_ share: AttachShare) -> ControlRequest {
                         if strict {
                             return .attachV2(id, AttachV2(cols: 80, rows: 24, tty: true, stdin: nil,
