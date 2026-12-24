@@ -125,7 +125,7 @@ final class StoreControlDiskHygieneTests: XCTestCase {
 
     // MARK: - M-41: setFolders duplicate id / shareName guard & removeFolder undo deleted-runtime guard
 
-    func testInlineReauthorizationRefreshesIdentityAndRequestsRemount() throws {
+    func testInlineReauthorizationRefreshesIdentityAndRequestsRemount() async throws {
         let (paths, store) = try makeStoreWithBase()
         let cfg = try store.create(id: AccountID("recreated")!, displayName: "Recreated",
                                    network: .offline, node: nil, secret: nil, probe: nil)
@@ -142,8 +142,15 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         try fm.createDirectory(at: project, withIntermediateDirectories: false)
         rt.vmState = .running
         defer { rt.vmState = .stopped }
-        rt.folderIssues[original.id] = "changed"
         let revision = rt.shareFence.revision
+        let before = try Data(contentsOf: paths.configFile(cfg.id))
+        await rt.refreshFolderIdentities()
+        guard case .needsReauthorization = rt.folderUnavailable(original) else {
+            return XCTFail("Returning to overview must reveal the replaced folder")
+        }
+        XCTAssertNil(rt.folderIssues[original.id])
+        XCTAssertEqual(rt.shareFence.revision, revision)
+        XCTAssertEqual(try Data(contentsOf: paths.configFile(cfg.id)), before)
         let snap = try FolderPolicy.inspectInPlace(rawPath: original.hostPath)
         let decision = FolderPolicy.planReauthorization(existing: original, picked: snap, in: rt.config.sharedFolders,
                                                       shareRoot: cfg.shareRoot, samePath: false, dataRoot: paths.root.path)
@@ -156,6 +163,7 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         try rt.setFolders(replacement, reauthorizing: original.id)
         XCTAssertEqual(try store.load(cfg.id).sharedFolders, [updated])
         XCTAssertNil(rt.folderIssues[original.id])
+        XCTAssertNil(rt.folderUnavailable(updated))
         XCTAssertEqual(rt.shareFence.revision, revision + 1)
 
         // Retry of the very same identity must still verify at save time.
@@ -164,6 +172,44 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         XCTAssertThrowsError(try rt.setFolders(replacement, reauthorizing: updated.id))
         XCTAssertNotNil(rt.folderIssues[updated.id])
         XCTAssertEqual(rt.shareFence.revision, revision + 1)
+    }
+
+    func testOverviewDropsStaleChecksAndLeavesMountRejectionsAlone() async throws {
+        let (_, store) = try makeStoreWithBase()
+        let cfg = try store.create(id: AccountID("observed")!, displayName: "Observed",
+                                   network: .offline, node: nil, secret: nil, probe: nil)
+        let rt = AccountRuntime(config: cfg, store: store)
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: base) }
+        let project = base.appendingPathComponent("project")
+        let old = base.appendingPathComponent("old")
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        let folder = FolderPolicy.makeFolder(try FolderPolicy.inspect(project.path), existing: [])
+        try rt.setFolders([folder])
+        await rt.refreshFolderIdentities()
+        XCTAssertNil(rt.folderUnavailable(folder))
+        try fm.moveItem(at: project, to: old)
+        await rt.refreshFolderIdentities()
+        XCTAssertEqual(rt.folderUnavailable(folder), .missing)
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        await rt.refreshFolderIdentities { false }
+        XCTAssertTrue(rt.changedFolderIDs.isEmpty)
+        await rt.refreshFolderIdentities {
+            rt.config.sharedFolders = []
+            return true
+        }
+        XCTAssertTrue(rt.changedFolderIDs.isEmpty)
+        rt.config.sharedFolders = [folder]
+        await rt.refreshFolderIdentities()
+        XCTAssertEqual(rt.changedFolderIDs, [folder.id])
+        try fm.removeItem(at: project)
+        try fm.moveItem(at: old, to: project)
+        rt.folderIssues[folder.id] = "mount rejected"
+        await rt.refreshFolderIdentities()
+        XCTAssertTrue(rt.changedFolderIDs.isEmpty)
+        XCTAssertEqual(rt.folderUnavailable(folder), .needsReauthorization("mount rejected"))
+        XCTAssertEqual(rt.vmState, .stopped)
     }
 
     func testSetFoldersRechecksReplacementsBeforeSaving() throws {

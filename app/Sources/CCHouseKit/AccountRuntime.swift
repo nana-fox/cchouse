@@ -367,6 +367,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Shared folders refused at the last boot / hot-mount (folder id → reason); need re-authorization.
     @Published var folderIssues: [String: String] = [:]
+    /// Overview observations are transient. Never turn them into mount failures or permission decisions.
+    @Published var changedFolderIDs: Set<String> = []
     /// Open fds of the folders currently shared with the VM (see VMFactory.share).
     var folderPins: [String: PinnedFolder] = [:] {
         didSet { mountedShares = Set(folderPins.keys) }

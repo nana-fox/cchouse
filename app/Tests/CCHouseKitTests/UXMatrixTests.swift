@@ -1319,6 +1319,43 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    @MainActor func testOverviewFolderIdentityMatrix() async throws {
+        struct Row: Encodable {
+            let state: String
+            let badge: String
+            let action: String
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("project")
+        let store = AccountStore(paths: CCHPaths(root: root.appendingPathComponent("data")))
+        try store.prepareDirectories()
+        let fm = FileManager.default
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        let folder = FolderPolicy.makeFolder(try FolderPolicy.inspect(project.path), existing: [], readOnly: true)
+        let cfg = AccountConfig(id: AccountID("folders")!, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                sharedFolders: [folder], machineIdB64: "AAAA")
+        let rt = AccountRuntime(config: cfg, store: store)
+        var rows: [Row] = []
+        func record(_ state: String) async {
+            await rt.refreshFolderIdentities()
+            let status = rt.folderUnavailable(folder)
+            rows.append(Row(state: state, badge: FolderRow.unavailableBadge(for: status)?.label ?? "—",
+                            action: status?.reauthorizationTitle ?? "—"))
+        }
+        await record("原文件夹")
+        try fm.moveItem(at: project, to: root.appendingPathComponent("old"))
+        await record("原位置为空")
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        await record("原位置同名重建")
+        try fm.removeItem(at: project)
+        try fm.moveItem(at: root.appendingPathComponent("old"), to: project)
+        await record("原文件夹移回")
+        try assertSheetMatrix("overview-folders", title: "概览 · 文件夹访问", rows: rows,
+                              headers: ["回到概览时", "状态", "行内授权按钮"]) { [$0.state, $0.badge, $0.action] }
+    }
+
     /// 概览's 网络 card: the button and the wizard it opens for every network state.
     @MainActor func testOverviewActionsMatrix() throws {
         struct Row: Encodable {

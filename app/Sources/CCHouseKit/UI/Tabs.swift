@@ -761,6 +761,14 @@ struct FoldersCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
+    @State private var activation = 0
+
+    private struct Check: Equatable {
+        let runtime: ObjectIdentifier
+        let folders: [AccountConfig.SharedFolder]
+        let activation: Int
+    }
+
     var body: some View {
         Card(label: "文件夹访问") {
             HStack(spacing: 14) {
@@ -797,6 +805,12 @@ struct FoldersCard: View {
                 }
                 .padding(.horizontal, -10)
             }
+        }
+        .task(id: Check(runtime: ObjectIdentifier(rt), folders: rt.config.sharedFolders, activation: activation)) {
+            await rt.refreshFolderIdentities { model.selected === rt }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            activation += 1
         }
     }
 }
@@ -889,8 +903,8 @@ struct FolderRow: View {
             .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             Spacer(minLength: 0)
             HStack(spacing: 14) {
-                if case .needsReauthorization? = unavailable {
-                    Button("重新授权") { reauthorizeFolder() }
+                if let title = unavailable?.reauthorizationTitle {
+                    Button(title) { reauthorizeFolder() }
                         .buttonStyle(.ccLink)
                         .fixedSize()
                         .gated(.addFolder, by: rt.overview, help: "重新授权原文件夹")
@@ -1693,6 +1707,7 @@ struct TerminalDirectoryMenu: View {
     let chrome: TerminalChrome
     @State private var open = false
     @State private var copyCommand: String?
+    @State private var folderRefresh = 0
 
     private var currentPath: String { terminal.cwd ?? "~" }
     private var displayLabel: String {
@@ -1734,7 +1749,17 @@ struct TerminalDirectoryMenu: View {
             .environment(\.colorScheme, chrome.colorScheme)
             .presentationBackground(chrome.toolbar)
         }
-        .onChange(of: open) { _, isOpen in if !isOpen { copyCommand = nil } }
+        .onChange(of: open) { _, isOpen in
+            if isOpen { folderRefresh += 1 } else { copyCommand = nil }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            folderRefresh += 1
+        }
+        .task(id: folderRefresh) {
+            // The original directory may have returned while the overview was off screen.
+            guard !rt.changedFolderIDs.isEmpty else { return }
+            await rt.refreshFolderIdentities { model.selected === rt }
+        }
     }
 
     /// A live or connecting terminal is never typed into (#549): the menu turns into the copy pane.
