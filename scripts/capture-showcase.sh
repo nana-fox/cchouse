@@ -170,7 +170,8 @@ accounts = [
                 "host_ino": st_api.st_ino,
             },
         ],
-        "same_path": True,
+        # Preview mode has no guest mounts, so same-path rows would show a pending warning.
+        "same_path": False,
         "clipboard_sync": True,
         "created_at": now_iso,
         "machine_id_b64": "AQIDBAUGBwgJCgsMDQ4PEA==",
