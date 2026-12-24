@@ -124,12 +124,12 @@ func runAttach(_ account: AccountID) -> Never {
             let driver = AttachSession(socket: connection.fd, tty: session.tty, stdin: session.stdin, pasteHandler: pasteHandler)
             let result = withExtendedLifetime(connection) { driver.run() }
             exit(result)
-        } catch ClientError.folderUnshared(let path, let identity, let readOnly, _) where !answered {
+        } catch ClientError.folderUnshared(let path, let identity, let readOnly, let warn, _) where !answered {
             guard session.tty, stdinTTY, isatty(STDERR_FILENO) == 1 else {
                 fail(SharePrompt.nonInteractive(path: path, account: account.rawValue), code: 3)
             }
             answered = true
-            let question = SharePrompt.question(path: path, account: account.rawValue, readOnly: readOnly)
+            let question = SharePrompt.question(path: path, account: account.rawValue, readOnly: readOnly, interruptWarning: warn)
             guard CLIOutput.write(Data(question.utf8), to: STDERR_FILENO) else {
                 fail("无法显示共享确认", code: 125)
             }

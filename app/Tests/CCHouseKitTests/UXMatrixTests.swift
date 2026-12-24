@@ -621,6 +621,13 @@ final class UXMatrixTests: XCTestCase {
             let action: String?
             let secondaryAction: String?
         }
+        XCTAssertNil(OverviewSpec.FolderWarning(sensitive: nil, connected: false))
+        let shared = try XCTUnwrap(OverviewSpec.FolderWarning(sensitive: nil, connected: true))
+        let sensitive = try XCTUnwrap(OverviewSpec.FolderWarning(sensitive: .homeDirectory, connected: false))
+        let combined = try XCTUnwrap(OverviewSpec.FolderWarning(sensitive: .homeDirectory, connected: true))
+        XCTAssertEqual(shared.message, AttachCwd.interruptWarning)
+        XCTAssertEqual(sensitive.message, FolderPolicy.Warning.homeDirectory.message)
+        XCTAssertEqual(combined.message, sensitive.message + "\n\n" + shared.message)
         let rows = [
             Row(surface: "关机", title: DialogsModifier.confirmationTitle("关机", "示例环境"),
                 message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.shutdown.rawValue, secondaryAction: nil),
@@ -658,12 +665,19 @@ final class UXMatrixTests: XCTestCase {
                 secondaryAction: ExportSheetSpec.previousLinkKeep),
             Row(surface: "选择项目文件夹", title: nil, message: AppModel.folderChooserAccessMessage,
                 action: nil, secondaryAction: nil),
+            Row(surface: "新增项目文件夹 · 已连接终端", title: shared.title, message: shared.message,
+                action: shared.confirm, secondaryAction: "取消"),
+            Row(surface: "新增敏感目录 · 无终端", title: sensitive.title, message: sensitive.message,
+                action: sensitive.confirm, secondaryAction: "取消"),
+            Row(surface: "新增敏感目录 · 已连接终端", title: combined.title, message: combined.message,
+                action: combined.confirm, secondaryAction: "取消"),
             Row(surface: "通用错误", title: DialogsModifier.errorTitle, message: "重启失败：…",
                 action: "好", secondaryAction: nil),
         ]
         try assertSheetMatrix("confirmations", title: "操作确认文案", rows: rows,
                               headers: ["界面", "标题", "文案", "主动作", "次动作"]) {
-            [$0.surface, $0.title ?? "—", $0.message, $0.action ?? "—", $0.secondaryAction ?? "—"]
+            [$0.surface, $0.title ?? "—", $0.message.replacingOccurrences(of: "\n\n", with: "<br>"),
+             $0.action ?? "—", $0.secondaryAction ?? "—"]
         }
     }
 

@@ -5,6 +5,9 @@ import Foundation
 /// The question itself is asked in the user's terminal by `cch` (「共享当前目录？[Y/n]」): the app never
 /// pops a window for it. Credential, home and data directories are never offered from the CLI.
 public enum AttachCwd {
+    public static let interruptWarning = "其他终端里正在跑的命令可能会读写文件失败。请先保存文件，或等命令跑完再共享。"
+    public static let reopenNotice = "已共享。如果原来的终端读写失败，请重新进入项目并重新打开文件。"
+
     public static let reservedShare = "__cchouse_transfer__"
 
     public static func containsReservedShare(_ path: String) -> Bool {

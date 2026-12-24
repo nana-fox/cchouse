@@ -582,7 +582,8 @@ final class ControlSocketTests: XCTestCase {
     }
 
     func testSharePromptRetriesWithOnlyTheAdvertisedReadOnlyLimit() throws {
-        for (readOnly, answer) in [(true, "y"), (true, "n"), (false, "y")] {
+        for (readOnly, warn, answer) in [(true, false, "y"), (true, false, "n"), (false, false, "y"),
+                                         (false, true, "y"), (false, true, "n")] {
             try withSocketRoot { root in
                 let paths = CCHPaths(root: root)
                 try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
@@ -606,9 +607,11 @@ final class ControlSocketTests: XCTestCase {
                 XCTAssertEqual(session.share, .ask)
                 var fields: [String: Any] = ["folder_path": "/repo", "share_token": "1:2"]
                 if readOnly { fields["share_read_only"] = true }
+                if warn { fields["share_interrupt_warning"] = true }
                 XCTAssertTrue(IO.writeAll(peer, ControlResponse.error("unshared", code: "folder_unshared", extra: fields)))
                 let access = readOnly ? "只能读取，不能修改" : "可以读写"
-                let prompt = "当前目录 /repo 还没有共享给 chosen。共享后环境\(access)这个文件夹（之后不再询问）。\r\n共享并在这里运行？[Y/n] "
+                let warning = warn ? "其他终端里正在跑的命令可能会读写文件失败。请先保存文件，或等命令跑完再共享。\r\n" : ""
+                let prompt = "当前目录 /repo 还没有共享给 chosen。共享后环境\(access)这个文件夹（之后不再询问）。\r\n\(warning)共享并在这里运行？[Y/n] "
                 XCTAssertEqual(try readExactly(master, prompt.utf8.count), Data(prompt.utf8))
                 XCTAssertTrue(IO.writeAll(master, Data((answer + "\n").utf8)))
                 let retry = try acceptPeer(listener)

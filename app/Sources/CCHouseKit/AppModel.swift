@@ -57,7 +57,7 @@ final class AppModel: ObservableObject {
         case reset(AccountRuntime)
         case delete(AccountRuntime)
         case repairPluginSettings(AccountRuntime, AccountStore.PluginSettingsRepair)
-        case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
+        case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: OverviewSpec.FolderWarning, alias: String?)
         case error(String)
         case recoveryError(String)
         case desktopGrant(DesktopGrantPrompt)
@@ -720,6 +720,11 @@ final class AppModel: ObservableObject {
         }
         if let sheetKind = env["CCH_PREVIEW_SHEET"] {
             switch sheetKind {
+            case "folderWarning":
+                if let rt = selected, let warning = OverviewSpec.FolderWarning(sensitive: nil, connected: true) {
+                    let snap = FolderSnapshot(realPath: "", identity: .init(dev: 0, ino: 0))
+                    dialog = .folderWarning(rt, snapshot: snap, warning: warning, alias: nil)
+                }
             case "newAccount":
                 sheet = .accountEntry(.new, prefill: nil)
             case "preferences":
@@ -1843,8 +1848,14 @@ final class AppModel: ObservableObject {
            rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.approves(snap) }) {
             showToast("已在列表中"); return false
         }
-        if let w = FolderPolicy.warning(for: snap, dataRoot: store.paths.root.path) {
-            dialog = w.isBlocking ? .error(w.message) : .folderWarning(rt, snapshot: snap, warning: w, alias: alias)
+        let sensitive = FolderPolicy.warning(for: snap, dataRoot: store.paths.root.path)
+        if let sensitive, sensitive.isBlocking { dialog = .error(sensitive.message); return false }
+        if rt.config.samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: rt.config.sharedFolders) {
+            dialog = .error(issue.description)
+            return false
+        }
+        if let warning = OverviewSpec.FolderWarning(sensitive: sensitive, connected: rt.hasConnectedTerminal(in: control)) {
+            dialog = .folderWarning(rt, snapshot: snap, warning: warning, alias: alias)
             return false
         }
         return addFolder(snap, to: rt, alias: alias)
@@ -1877,7 +1888,11 @@ final class AppModel: ObservableObject {
         }
         do {
             let f = try rt.addFolder(snap, sensitiveAck: sensitiveAck, alias: alias)
-            showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
+            if rt.hasConnectedTerminal(in: control) {
+                showToast(AttachCwd.reopenNotice, duration: 5)
+            } else {
+                showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
+            }
             return true
         } catch {
             dialog = .error(UserErrorFormatter.prefixed("添加失败", error))

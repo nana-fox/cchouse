@@ -385,6 +385,7 @@ public enum ControlResponse {
         public var folderPath: String?
         public var shareToken: String?
         public var shareReadOnly: Bool?
+        public var shareInterruptWarning: Bool?
         public var mode: String?
         public var caps: [String]?
         public var cgroupReap: Bool?
@@ -447,6 +448,7 @@ public enum ControlResponse {
                       cwd: obj["cwd"] as? String, notice: obj["notice"] as? String,
                       folderPath: obj["folder_path"] as? String, shareToken: obj["share_token"] as? String,
                       shareReadOnly: obj["share_read_only"] as? Bool,
+                      shareInterruptWarning: obj["share_interrupt_warning"] as? Bool,
                       mode: obj["mode"] as? String, caps: obj["caps"] as? [String],
                       cgroupReap: (obj["cgroup_reap"] as? NSNumber).flatMap {
                           CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil

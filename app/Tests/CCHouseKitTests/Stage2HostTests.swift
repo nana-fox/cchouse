@@ -98,6 +98,108 @@ final class Stage2HostTests: XCTestCase {
         }
     }
 
+    func testAddingFolderWarnsOnlyForConnectedTerminalsBeforeSaving() async throws {
+        try await withServer { fixture in
+            let rt = fixture.runtime, model = fixture.model
+            let project = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: project) }
+            let snap = try FolderPolicy.inspect(project.path)
+            @MainActor func promptWarning() throws -> Bool? {
+                guard case .failure(let refusal) = fixture.server.resolveCwd(project.path, share: .ask, rt: rt, model: model)
+                else { throw RuntimeError("Expected a share question") }
+                XCTAssertEqual(ControlResponse.parse(refusal.data)?.code, "folder_unshared")
+                let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: refusal.data) as? [String: Any])
+                return fields["share_interrupt_warning"] as? Bool
+            }
+
+            XCTAssertNil(try promptWarning())
+            rt.externalSessionOpened() // A reservation alone is not a connected terminal.
+            XCTAssertNil(try promptWarning())
+            rt.externalSessionClosed()
+            var pair: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw POSIXError(.ENOTSOCK) }
+            defer { Darwin.close(pair[1]) }
+            let fd = pair[0]
+            rt.terminal.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil)
+            XCTAssertEqual(try promptWarning(), true)
+            let before = rt.shareFence.revision
+            XCTAssertFalse(model.confirmFolder(snap, alias: "project", to: rt))
+            guard case .folderWarning(_, let selected, let warning, let alias) = model.dialog else {
+                return XCTFail("Expected cancellable warning")
+            }
+            XCTAssertEqual(selected, snap)
+            XCTAssertEqual(alias, "project")
+            XCTAssertNil(warning.sensitive)
+            XCTAssertEqual(warning.message, AttachCwd.interruptWarning)
+            model.dialog = nil
+            XCTAssertTrue(rt.config.sharedFolders.isEmpty)
+            XCTAssertEqual(rt.shareFence.revision, before)
+            rt.terminal.close()
+            XCTAssertNil(try promptWarning())
+            _ = try await fixture.openTTY()
+            XCTAssertEqual(try promptWarning(), true)
+            XCTAssertNil(try fixture.server.resolveCwd(project.path, share: .skip, rt: rt, model: model).get().0)
+            XCTAssertTrue(rt.config.sharedFolders.isEmpty)
+            // Older clients still send only the original directory approval.
+            let result = try fixture.server.resolveCwd(project.path, share: .allow(snap.identity), rt: rt, model: model).get()
+            XCTAssertNotNil(result.0)
+            XCTAssertTrue(result.1?.contains("重新打开文件") == true)
+            XCTAssertEqual(rt.config.sharedFolders.map(\.hostPath), [snap.realPath])
+        }
+    }
+
+    func testSamePathNonTTYSessionKeepsPostShareNoticeWithoutConfirmation() throws {
+        // The preview runtime never mounts the folder. Use the test sources because
+        // the system temporary directory is usually outside the same-path roots.
+        let project = try FolderPolicy.inspect(URL(fileURLWithPath: #filePath).deletingLastPathComponent().path)
+        guard SamePathPolicy.validateCandidate(project.realPath, existing: []) == nil else {
+            throw XCTSkip("Checkout outside same-path roots")
+        }
+        try withModel(folders: []) { model, rt in
+            try rt.setSamePath(true)
+            rt.applyUIPreviewState(mode: .offline, claude: nil, externalSessions: 1)
+            XCTAssertTrue(model.confirmFolder(project, alias: "project", to: rt))
+            XCTAssertNil(model.dialog)
+            XCTAssertTrue(model.toast?.message.contains("重开会话") == true)
+        }
+    }
+
+    func testOverviewNoTerminalSharesImmediatelyAndConnectedConfirmationRevalidates() throws {
+        try withModel(folders: []) { model, rt in
+            let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: parent) }
+            let a = parent.appendingPathComponent("alpha"), b = parent.appendingPathComponent("beta")
+            for dir in [a, b] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+            rt.applyUIPreviewState(mode: .offline, claude: nil, externalSessions: 1)
+            XCTAssertTrue(model.confirmFolder(try FolderPolicy.inspect(a.path), alias: "alpha", to: rt))
+            XCTAssertNil(model.dialog)
+            var pair: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw POSIXError(.ENOTSOCK) }
+            let fd = pair[0]
+            rt.terminal.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil)
+            defer { rt.terminal.close(); Darwin.close(pair[1]) }
+            XCTAssertFalse(model.confirmFolder(try FolderPolicy.inspect(b.path), alias: "beta", to: rt))
+            guard case .folderWarning(_, let selected, let warning, let alias) = model.dialog else {
+                return XCTFail("Expected a warning before save")
+            }
+            model.dialog = nil
+            try FileManager.default.moveItem(at: b, to: parent.appendingPathComponent("moved"))
+            try FileManager.default.createDirectory(at: b, withIntermediateDirectories: false)
+            XCTAssertFalse(model.addFolder(selected, to: rt, sensitiveAck: warning.sensitive != nil, alias: alias))
+            XCTAssertEqual(rt.config.sharedFolders.map(\.shareName), ["alpha"])
+            model.dialog = nil
+            XCTAssertFalse(model.confirmFolder(try FolderPolicy.inspect(b.path), alias: "beta", to: rt))
+            guard case .folderWarning(_, let fresh, let next, let name) = model.dialog else {
+                return XCTFail("Expected a new warning")
+            }
+            model.dialog = nil
+            XCTAssertTrue(model.addFolder(fresh, to: rt, sensitiveAck: next.sensitive != nil, alias: name))
+            XCTAssertEqual(rt.config.sharedFolders.map(\.shareName), ["alpha", "beta"])
+            XCTAssertEqual(model.toast?.message, AttachCwd.reopenNotice)
+        }
+    }
+
     func testTextAndInvalidTokenNeverReadImagePayload() async throws {
         try await withServer { fixture in
             let token = try await fixture.openTTY()
@@ -172,6 +274,8 @@ final class Stage2HostTests: XCTestCase {
         }
 
         let firstToken = try await fixture.openTTY(for: first, bootID: "boot-first")
+        XCTAssertTrue(first.hasConnectedTerminal(in: fixture.server))
+        XCTAssertFalse(second.hasConnectedTerminal(in: fixture.server))
         let secondToken = try await fixture.openTTY(for: second, bootID: "boot-second")
         fixture.server.readPasteboardPNG = { GuestProtocol.pngSignature }
 
