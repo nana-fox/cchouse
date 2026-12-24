@@ -2438,6 +2438,22 @@ final class UXSnapshotTests: XCTestCase {
         pendingRuntime.refreshRestoreMarkers()
         XCTAssertTrue(pendingRuntime.restorePending)
         try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
+        try shot("overview-pending-dark", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas, dark: true)
+
+        // While that restore is still running the page looks as if there were no marker.
+        let restore = try XCTUnwrap(pendingRuntime.beginOperation(.restore))
+        defer { pendingRuntime.finishOperation(restore) }
+        let restoring = try [false, true].map { dark in
+            try shot("overview-restoring" + (dark ? "-dark" : ""), OverviewView(rt: pendingRuntime), model: pendingModel,
+                     canvas: Self.pageCanvas, dark: dark)
+        }
+        try pendingModel.store.clearRestorePending(pending.id)
+        pendingRuntime.refreshRestoreMarkers()
+        XCTAssertFalse(pendingRuntime.restorePending)
+        for (dark, png) in zip([false, true], restoring) {
+            XCTAssertEqual(try shot("overview-restoring-unmarked", OverviewView(rt: pendingRuntime), model: pendingModel,
+                                    canvas: Self.pageCanvas, dark: dark), png, "dark: \(dark)")
+        }
     }
 
     /// Issue #387 & #534: clipboard sync is built-in always-on (no Overview card, no browser capsule toggle,

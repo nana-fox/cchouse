@@ -597,6 +597,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: account
 
+    /// Hidden while the restore is still running. A failed one can keep its permit until the VM's stop is confirmed.
+    var showsRestorePendingNote: Bool {
+        restorePending && (operation?.kind != .restore || releaseAfterStop != nil)
+    }
+
     func refreshRestoreMarkers() {
         restorePending = store.isRestorePending(id)
         restoredFolderNames = store.restoredFolderNames(id)

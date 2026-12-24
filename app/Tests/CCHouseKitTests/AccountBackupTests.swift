@@ -149,6 +149,8 @@ final class AccountBackupTests: XCTestCase {
         var vmState: AccountRuntime.VMState
         var lifecycleRefusal: String? { currentPermit?.kind.status }
 
+        /// When set, permits and restore markers go through the real runtime.
+        var runtime: AccountRuntime?
         var currentPermit: AccountTxn.Permit?
         var cancelHandler: (() -> Void)?
         var buildString: String? = "deadbeef"
@@ -184,7 +186,13 @@ final class AccountBackupTests: XCTestCase {
 
         func beginOperation(_ kind: AccountTxn.Kind) -> AccountTxn.Permit? {
             guard currentPermit == nil else { return nil }
-            let permit = AccountTxn.Permit(account: id, kind: kind)
+            let permit: AccountTxn.Permit
+            if let runtime {
+                guard let real = runtime.beginOperation(kind) else { return nil }
+                permit = real
+            } else {
+                permit = AccountTxn.Permit(account: id, kind: kind)
+            }
             currentPermit = permit
             return permit
         }
@@ -193,6 +201,7 @@ final class AccountBackupTests: XCTestCase {
         var finishDeferred = false
 
         func finishOperation(_ permit: AccountTxn.Permit) {
+            runtime?.finishOperation(permit)
             // Mirrors AccountRuntime: an unconfirmed stop keeps the permit until VZ settles it.
             if currentPermit == permit, stopLeavesVMRunning, vmState != .stopped {
                 finishDeferred = true
@@ -209,7 +218,7 @@ final class AccountBackupTests: XCTestCase {
             cancelHandler = cancel
         }
 
-        func refreshRestoreMarkers() {}
+        func refreshRestoreMarkers() { runtime?.refreshRestoreMarkers() }
 
         func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws {
             bootOverrides.append(bootNetworkOverride)
@@ -939,6 +948,67 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertEqual(restoreHost?.vmState, .stopped)
         XCTAssertGreaterThanOrEqual(restoreHost?.stopCount ?? 0, 1)
         XCTAssertNil(restoreHost?.currentPermit)
+    }
+
+    /// Issue #651: the 概览 warning stays away while the restore is running and shows for every unfinished one.
+    @MainActor
+    func testRestorePendingNoteShowsOnlyOnceTheRestoreHasStopped() async throws {
+        enum Outcome: String, CaseIterable { case success, failure, cancelled, stopUnconfirmed }
+        for outcome in Outcome.allCases {
+            let name = outcome.rawValue.lowercased()
+            let inspected = try await makeClaudeOnlyInspectedBackup(source: "\(name)-src")
+            let targetID = AccountID("\(name)-note")!
+            var runtime: AccountRuntime?
+            var stages: [AccountBackupCoordinator.RestoreProgress.Stage] = []
+            do {
+                _ = try await AccountBackupCoordinator.restoreAccount(
+                    inspected: inspected,
+                    options: .init(displayName: name, targetID: targetID, allowHostDirect: false, restoreBrowserState: true),
+                    store: store,
+                    expectedGuestBuild: "deadbeef",
+                    makeRuntime: { [store] cfg in
+                        let rt = AccountRuntime(config: cfg, store: store!)
+                        let host = FakeBackupHost(config: cfg, vmState: .stopped)
+                        host.runtime = rt
+                        runtime = rt
+                        host.execHandler = { [unowned host] _, _ in
+                            // App killed here: the next launch reads only what is on disk.
+                            let relaunched = AccountRuntime(config: cfg, store: AccountStore(paths: store!.paths))
+                            XCTAssertTrue(relaunched.showsRestorePendingNote, name)
+                            relaunched.teardown(error: nil)
+                            switch outcome {
+                            case .success: return 0
+                            case .failure, .stopUnconfirmed: return LogicalStateScripts.verifyFailed
+                            case .cancelled:
+                                host.cancelHandler?()
+                                throw CancellationError()
+                            }
+                        }
+                        if outcome == .stopUnconfirmed { host.onStop = { rt.stopWedged = true } }
+                        return host
+                    },
+                    onProgress: { progress in
+                        stages.append(progress.stage)
+                        guard let runtime else { return }
+                        XCTAssertEqual(runtime.showsRestorePendingNote, false, "\(name): \(progress.stage)")
+                    }
+                )
+                XCTAssertEqual(outcome, .success)
+            } catch {
+                XCTAssertNotEqual(outcome, .success, "\(error)")
+            }
+            XCTAssertEqual(stages, [.creatingAccount, .bootingOffline, .installingState, .stoppingTempVM], name)
+            let rt = try XCTUnwrap(runtime)
+            XCTAssertEqual(rt.showsRestorePendingNote, outcome != .success, name)
+            XCTAssertEqual(store.isRestorePending(targetID), outcome != .success, name)
+            if outcome == .stopUnconfirmed {
+                XCTAssertEqual(rt.operation?.kind, .restore, "the permit stays held until the stop is confirmed")
+                rt.stopWedged = false
+            }
+            rt.teardown(error: nil)
+            XCTAssertNil(rt.operation, name)
+            XCTAssertEqual(rt.showsRestorePendingNote, outcome != .success, name)
+        }
     }
 
     @MainActor
