@@ -19,9 +19,18 @@
 | 档位 | 最终 DMG 实启 | 实机 L2 | Swift 构建 | 预计耗时 |
 | --- | --- | --- | --- | --- |
 | light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 增量，加 `--clean` 全量清理 | 在打包、公证和实启之外，还需串行跑完本地测试，耗时视机器与缓存而定 |
-| heavy | `full`：无缓存空目录真冷启，校验系统盘与 Claude Code 摘要，再验布局 2 拒启 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于全量构建、本地测试、组件下载与 L2 用时 |
+| heavy | `full`：空目录首启并完整装盘，校验系统盘与 Claude Code 摘要，再验布局 2 拒启；组件来源见下文 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于全量构建、本地测试、组件下载与 L2 用时 |
 
-验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`。大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官方网站，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。
+验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`。
+
+`full` 实启的组件来源记在回执的 `components` 与 `release.log` 中：
+
+- `cache`：候选 DMG 内的 `runtime-manifest.json` 与上一正式版 tag 中的逐字节相同，且本机 `~/Library/Caches/cchouse-gate/smoke-components/` 中每个组件的大小和 SHA-256 都与清单一致。App 先在空目录中首启并建立布局，退出后放入组件，再次启动走完整的解压、装盘与校验。省去的只有下载。
+- `download`：清单有变化、无法核验，或缓存缺失、不符、权限不安全时，从空目录冷下载全部组件。通过后更新缓存。
+
+App 若没有采用缓存而重新下载，回执记为 `download`。清单有变化而回执写 `cache` 时验收拒绝。换一台发布机或首次使用时必然是冷下载。每日 macOS 验证从真实来源冷下载全部锁定组件并核对摘要；托管 runner 不能启动安装用虚拟机，装盘仍由发版实启覆盖。
+
+大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官方网站，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。
 
 ## 启动与提交证据
 

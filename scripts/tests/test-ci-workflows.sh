@@ -154,9 +154,13 @@ require_check(macos_jobs.transform_values { |job| job.values_at('name', 'runs-on
                 'native' => ['Rust, App and CLI', 'macos-15'],
               }, 'macos-verify.yml must define a single macos-15 native job')
 macos_native = macos_jobs.fetch('native')
-require_check(macos_native['timeout-minutes'] == 25,
-              'macos-verify.yml native job must have a 25-minute timeout')
+require_check(macos_native['timeout-minutes'] == 60,
+              'macos-verify.yml native job must have a 60-minute timeout')
 macos_steps = macos_native.fetch('steps')
+cold = macos_steps.last
+require_check(cold['timeout-minutes'] == 35 && cold.dig('env', 'CCH_COLD_DOWNLOAD') == '1' &&
+              cold['run'].to_s.include?('--filter ColdDownloadTests') && !cold.key?('if') && !cold.key?('continue-on-error'),
+              'macos-verify.yml must end with the uncached download of every pinned runtime component')
 macos_commands = macos_steps.map { |step| step['run'] }.compact.join("\n")
 require_check(macos_steps.all? { |step| !step.key?('uses') || step['uses'].to_s.match?(/@[0-9a-f]{40}\z/) },
               'all actions in macos-verify.yml must be pinned to 40-char commit SHAs')

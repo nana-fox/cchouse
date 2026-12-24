@@ -17,6 +17,7 @@ from pathlib import Path
 SMOKE_KIND = "packaged-runtime-smoke"
 # light accepts either smoke mode; heavy requires the cold empty-root provisioning run.
 SMOKE_MODES = {"light": ("layout-only", "full"), "heavy": ("full",)}
+SMOKE_COMPONENTS = ("cache", "download")
 # The release-script tests read only these checkout files; the rest of their trees are fixtures they write.
 SCRIPT_TESTS = ("scripts/tests/test-install-sh.sh", "scripts/tests/test-release.sh")
 SCRIPT_TEST_INPUTS = frozenset((
@@ -80,14 +81,20 @@ def bundled_runtime(app):
     return pin
 
 
-def smoke_result(commit, digest, pin, mode):
+def smoke_result(commit, digest, pin, mode, components=None):
     scenarios = {"layout_2_refusal": "pass"}
     if mode == "full":
         scenarios["fresh_install"] = "pass"
     elif mode != "layout-only":
         raise ValueError(f"invalid smoke mode: {mode}")
-    return {"dmg_sha256": digest, "app_commit": commit, "runtime": pin, "kind": SMOKE_KIND,
-            "mode": mode, "scenarios": scenarios}
+    # Where a full smoke got the pinned runtime components from.
+    if components not in (SMOKE_COMPONENTS if mode == "full" else (None,)):
+        raise ValueError(f"invalid smoke components: {components}")
+    result = {"dmg_sha256": digest, "app_commit": commit, "runtime": pin, "kind": SMOKE_KIND,
+              "mode": mode, "scenarios": scenarios}
+    if components:
+        result["components"] = components
+    return result
 
 
 def read_plist(path):
@@ -177,7 +184,7 @@ def verify_local_tests(directory, commit, digest, tier, expected_sha256):
     return receipt
 
 
-def verify_smoke_evidence(directory, commit, digest, pin, tier):
+def verify_smoke_evidence(directory, commit, digest, pin, tier, components_unchanged):
     path = regular_file(directory / "release-smoke.json")
     if path.stat().st_mode & 0o777 != 0o600:
         raise ValueError("release smoke result must have mode 0600")
@@ -186,7 +193,9 @@ def verify_smoke_evidence(directory, commit, digest, pin, tier):
     mode = receipt.get("mode") if isinstance(receipt, dict) else None
     if mode not in SMOKE_MODES[tier]:
         raise ValueError(f"{tier} release requires a {' or '.join(SMOKE_MODES[tier])} smoke, not {mode!r}")
-    expected = smoke_result(commit, digest, pin, mode)
+    expected = smoke_result(commit, digest, pin, mode, receipt.get("components"))
+    if receipt.get("components") == "cache" and not components_unchanged:
+        raise ValueError("release smoke used cached components although the runtime manifest changed")
     if receipt != expected:
         raise ValueError("release smoke result does not match the candidate DMG, App commit, runtime manifest, guestd commit and scenarios")
     return expected
@@ -255,6 +264,7 @@ def main():
     parser.add_argument("--tier-reason")
     parser.add_argument("--smoke-dir", type=Path)
     parser.add_argument("--local-tests-sha256")
+    parser.add_argument("--components-unchanged", action="store_true")
     parser.add_argument("--wait-timeout", type=int, default=0)
     parser.add_argument("--runtime-manifest", type=Path, required=True)
     parser.add_argument("--evidence", type=Path)
@@ -272,7 +282,7 @@ def main():
     if args.smoke_dir:
         verify_private_directory(args.smoke_dir)
         local_tests = verify_local_tests(args.smoke_dir, args.commit, args.digest, args.tier, args.local_tests_sha256)
-        smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin, args.tier)
+        smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin, args.tier, args.components_unchanged)
         result.update(smoke["scenarios"])
     elif not standalone_l2:
         parser.error("release requires final-DMG smoke evidence")
@@ -327,8 +337,8 @@ if __name__ == "__main__":
         if len(sys.argv) > 1 and sys.argv[1] == "runtime-pin":
             print(json.dumps(bundled_runtime(Path(sys.argv[2]))))
         elif len(sys.argv) > 1 and sys.argv[1] == "smoke-receipt":
-            receipt, commit, digest, pin, mode = sys.argv[2:]
-            atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin), mode))
+            receipt, commit, digest, pin, mode, *components = sys.argv[2:]
+            atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin), mode, *components))
         elif len(sys.argv) > 1 and sys.argv[1] == "tests-receipt":
             receipt, commit, digest, tier, mode, *skipped = sys.argv[2:]
             skipped = json_document(skipped[0]) if skipped and skipped[0] else None

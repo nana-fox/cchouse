@@ -788,6 +788,17 @@ cp "$bundled_app/Contents/Resources/runtime-manifest.json" "$work/runtime-manife
 python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$bundled_app" >/dev/null
 detach_image "$mnt" || die 'could not detach the candidate DMG'
 mnt=""
+# Only a manifest identical to the previous release's lets the smoke use components verified on this Mac.
+components_unchanged=no
+previous_commit="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("previous_commit") or "")' <<<"$classification")"
+if [[ "$previous_commit" =~ ^[a-f0-9]{40}$ ]] &&
+   git show "$previous_commit:app/Resources/runtime-manifest.json" >"$work/previous-manifest.json" 2>/dev/null &&
+   cmp -s "$work/previous-manifest.json" "$work/runtime-manifest.json"; then
+  components_unchanged=yes
+  printf 'Runtime components unchanged since %s\n' "$previous_commit" >>"$release_log"
+else
+  printf 'Runtime components changed or unknown, the smoke downloads them\n' >>"$release_log"
+fi
 
 if [ "$sparkle_sign" = yes ]; then
   begin_phase appcast
@@ -862,11 +873,16 @@ if [ ! -e "$artifacts/release-smoke.json" ] && [ ! -L "$artifacts/release-smoke.
   smoke_log="$artifacts/release-smoke.log"
   : >"$smoke_log"
   smoke_started=$SECONDS
+  smoke_args=(--mode "$smoke_mode")
+  if [ "$smoke_mode" = full ]; then
+    smoke_args+=(--component-cache "$HOME/Library/Caches/cchouse-gate/smoke-components")
+    if [ "$components_unchanged" = yes ]; then smoke_args+=(--cached-components); fi
+  fi
   # Each attempt is a complete smoke from an empty root. Only an explicit transient download error starts another.
   for attempt in 1 2 3; do
     smoke_rc=0
     set -m
-    bash "$ROOT/scripts/release-smoke.sh" --mode "$smoke_mode" --dmg "$dmg" \
+    bash "$ROOT/scripts/release-smoke.sh" "${smoke_args[@]}" --dmg "$dmg" \
       --receipt "$artifacts/release-smoke.json" >>"$smoke_log" 2>&1 &
     smoke_pid=$!
     set +m
@@ -878,6 +894,7 @@ if [ ! -e "$artifacts/release-smoke.json" ] && [ ! -L "$artifacts/release-smoke.
     sleep "$((attempt * 20))"
   done
   if [ -s "$smoke_log" ]; then cat "$smoke_log"; fi
+  grep '^release-smoke: component' "$smoke_log" >>"$release_log" || true
   [ "$smoke_rc" -eq 0 ] || exit "$smoke_rc"
 fi
 if [ "$auto_l2" = yes ]; then
@@ -885,6 +902,7 @@ if [ "$auto_l2" = yes ]; then
 fi
 acceptance=(--tier "$tier" --smoke-dir "$artifacts" --local-tests-sha256 "$tests_sha256")
 if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi
+if [ "$components_unchanged" = yes ]; then acceptance+=(--components-unchanged); fi
 if [ "$publish" = yes ]; then
   acceptance+=(--team "$release_team_id" --ci-run "$ci_run" --wait-timeout "$evidence_timeout")
 fi

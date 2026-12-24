@@ -19,7 +19,10 @@ guest = b"a" * 40
 (contents / "Info.plist").write_bytes(plistlib.dumps(dict(CCHGitCommit="a" * 40, CCHGuestdCommit="a" * 40,
     CCHGuestBinChecksums={"cch-guestd": hashlib.sha256(guest).hexdigest()})))
 (res / "runtime-manifest.json").write_text(json.dumps(dict(disk_id="b" * 64, manifest_version="13.1.2",
-    claude_code=dict(version="2.1.1", raw_sha256=hashlib.sha256(b"Claude").hexdigest()),
+    claude_code=dict(version="2.1.1", raw_sha256=hashlib.sha256(b"Claude").hexdigest(),
+                     zst_sha256=hashlib.sha256(b"zst").hexdigest(), zst_size_bytes=3),
+    debian_image=dict(sha256=hashlib.sha256(b"image").hexdigest(), size_bytes=5),
+    deb_packages=[dict(sha256=hashlib.sha256(b"deb").hexdigest(), size_bytes=3)],
     packages_index=dict(resource="Packages.gz", sha256=hashlib.sha256(b"index").hexdigest()))))
 PY
 cat >tools/hdiutil <<'STUB'
@@ -65,8 +68,26 @@ if home.name == "old":
         (home / "sentinel").write_text("changed")
     print("refusing data root", flush=True)
 else:
-    # A full smoke is a true cold start: nothing is seeded into the fresh root.
-    assert not list(home.iterdir())
+    # The first launch always finds an empty root and creates the layout itself. Only verified
+    # components may be waiting on the second launch.
+    downloads = home / "downloads/sha256"
+    if list(home.iterdir()):
+        assert (home / "layout-version").read_text() == "3\n" and not (home / "base").exists()
+        assert sorted(p.read_bytes() for p in downloads.iterdir()) == [b"deb", b"image", b"zst"]
+        with (fixture / "events").open("a") as stream:
+            print("seeded", file=stream)
+    else:
+        (home / "layout-version").write_text("3\n")
+        if os.getenv("STOP_AT_LAYOUT"):
+            while True:
+                time.sleep(0.1)
+    downloads.mkdir(parents=True, exist_ok=True)
+    for body in (b"image", b"deb", b"zst"):
+        file = downloads / hashlib.sha256(body).hexdigest()
+        if not file.exists() or os.getenv("REDOWNLOAD"):
+            staged = home / "staged"
+            staged.write_bytes(body)
+            staged.rename(file)
     if os.getenv("FAIL_DOWNLOAD"):
         print("2026-12-11 10:53:09.000 cchouse[1:2] cchouse: runtime preparation failed: " + os.environ["FAIL_DOWNLOAD"], flush=True)
         sys.exit(23)
@@ -129,7 +150,7 @@ assert data["dmg_sha256"] == hashlib.sha256(Path("candidate.dmg").read_bytes()).
 assert data["app_commit"] == "a" * 40
 assert data["runtime"] == dict(disk_id="b" * 64, version="13.1.2", guestd_commit="a" * 40)
 assert data["kind"] == "packaged-runtime-smoke" and data["mode"] == "full"
-assert data["scenarios"] == {"fresh_install": "pass", "layout_2_refusal": "pass"}
+assert data["scenarios"] == {"fresh_install": "pass", "layout_2_refusal": "pass"} and data["components"] == "download"
 PY
 rm events
 smoke --mode layout-only --dmg candidate.dmg --receipt evidence/layout-only.json >layout.out
@@ -152,6 +173,53 @@ printf '%s\n' 'runtime preparation failed: fixture source unreachable' \
   '  second source: HTTP 404' '  snapshot source: timed out' >setup-failed.expected
 diff -u setup-failed.expected setup-failed.err
 expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
+# Verified components skip only the download. The empty-root launch, installation and every pin still run.
+cache="$work/cache/smoke-components"
+cached_smoke() { # cached_smoke NAME EXPECTED_SOURCE FLAGS...
+  local case_name="$1" want="$2"; shift 2
+  rm -f events
+  smoke --component-cache "$cache" "$@" --dmg candidate.dmg --receipt "evidence/$case_name.json" >"$case_name.log" 2>&1 ||
+    { cat "$case_name.log" >&2; exit 1; }
+  python3 -c 'import json, sys; got = json.load(open(sys.argv[1]))["components"]; assert got == sys.argv[2], got' \
+    "evidence/$case_name.json" "$want"
+  grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' "$case_name.log"
+  rm "evidence/$case_name.json"
+}
+mkdir -m 700 "$work/cache"
+cached_smoke cache-empty download --cached-components
+[ "$(paste -sd ' ' events)" = 'old fresh' ]
+[ "$(find "$cache" -type f | wc -l | tr -d ' ')" = 3 ] && [ "$(stat -f %Lp "$cache")" = 700 ]
+STOP_AT_LAYOUT=1 cached_smoke cache-hit cache --cached-components
+[ "$(paste -sd ' ' events)" = 'old fresh fresh seeded' ]
+grep -Fq 'components: verified local cache' cache-hit.log
+# Without the caller's word that the pins are unchanged, a complete cache is not used.
+cached_smoke cache-not-allowed download
+[ "$(paste -sd ' ' events)" = 'old fresh' ]
+# An App that downloads again is never reported as cached.
+STOP_AT_LAYOUT=1 REDOWNLOAD=1 cached_smoke cache-ignored download --cached-components
+image="$cache/$(printf image | shasum -a 256 | awk '{print $1}')"
+printf IMAGE >"$image"
+cached_smoke cache-corrupt download --cached-components
+[ "$(paste -sd ' ' events)" = 'old fresh' ] && [ "$(cat "$image")" = image ]
+rm "$image"
+cached_smoke cache-missing download --cached-components
+[ "$(paste -sd ' ' events)" = 'old fresh' ] && [ "$(cat "$image")" = image ]
+rm "$image"; ln -s "$work/candidate.dmg" "$image"
+cached_smoke cache-symlink download --cached-components
+chmod 755 "$cache"
+cached_smoke cache-public download --cached-components
+[ "$(paste -sd ' ' events)" = 'old fresh' ]
+chmod 700 "$cache"
+printf stale >"$cache/$(printf stale | shasum -a 256 | awk '{print $1}')"
+printf note >"$cache/note"
+cached_smoke cache-prune download
+[ "$(find "$cache" -type f | wc -l | tr -d ' ')" = 4 ] && [ -f "$cache/note" ]
+# A cached run fails on a wrong pin exactly like a cold one, and a failed run saves nothing.
+WRONG_CLAUDE=1 STOP_AT_LAYOUT=1 expect_fail smoke --component-cache "$cache" --cached-components --dmg candidate.dmg --receipt evidence/cache-wrong.json
+rm "$image"
+WRONG_CLAUDE=1 expect_fail smoke --component-cache "$cache" --cached-components --dmg candidate.dmg --receipt evidence/cache-wrong.json
+[ ! -e "$image" ] && [ ! -e evidence/cache-wrong.json ]
+echo 'PASS verified components skip only the download; any missing, changed or unsafe cache means a cold one'
 # Only an explicit transient download error exits 75, which release.sh may retry; anything else stays a plain failure.
 download_fails() {
   local rc=0

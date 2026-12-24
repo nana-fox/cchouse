@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Launch the packaged App against fresh, private roots and attest the actual observations.
 # layout-only: the signed binary starts and refuses a layout 2 root without touching it.
-# full: also provisions an empty root from scratch (no download cache) and checks every pin.
+# full: also provisions an empty root and checks every pin. It downloads every component, unless the caller
+# passes --cached-components and each one in the private --component-cache matches its pinned size and SHA-256.
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release-smoke: $*" >&2; exit 1; }
-usage='usage: release-smoke.sh [--mode layout-only|full] MOUNTED_APP | [--mode layout-only|full] --dmg IMAGE --receipt FILE'
-mode=full dmg="" receipt="" mounted="" py_pid=""
+usage='usage: release-smoke.sh [--mode layout-only|full] [--component-cache DIR [--cached-components]] MOUNTED_APP | --dmg IMAGE --receipt FILE'
+mode=full cache="" use_cache=no dmg="" receipt="" mounted="" py_pid=""
 if [ "${1:-}" = --mode ]; then
   [ "$#" -ge 2 ] && { [ "$2" = layout-only ] || [ "$2" = full ]; } || die "$usage"
   mode="$2"; shift 2
+fi
+if [ "${1:-}" = --component-cache ]; then
+  [ "$#" -ge 2 ] && [[ "$2" = /* ]] || die "$usage"
+  cache="$2"; shift 2
+  if [ "${1:-}" = --cached-components ]; then use_cache=yes; shift; fi
 fi
 case "$#" in
   1) app="$1" ;;
@@ -68,7 +74,7 @@ if [ -n "$dmg" ]; then
   app="$mounted/cchouse.app"
 fi
 pin="$(python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$app")"
-python3 -I - "$app" "$work" "$pin" "$mode" <<'PY' &
+python3 -I - "$app" "$work" "$pin" "$mode" "$cache" "$use_cache" <<'PY' &
 import hashlib
 import json
 import os
@@ -77,11 +83,13 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 app, work = map(Path, sys.argv[1:3])
 pin = json.loads(sys.argv[3])
 mode = sys.argv[4]
+cache = Path(sys.argv[5]) if sys.argv[5] else None
 manifest = json.loads((app / "Contents/Resources/runtime-manifest.json").read_bytes())
 binary = (app / "Contents/MacOS/cchouse").resolve()
 
@@ -237,6 +245,47 @@ def digest(path):
             checksum.update(block)
     return checksum.hexdigest()
 
+def components():
+    pinned = manifest["claude_code"]
+    return {pinned["zst_sha256"]: pinned["zst_size_bytes"],
+            **{item["sha256"]: item["size_bytes"] for item in (manifest["debian_image"], *manifest["deb_packages"])}}
+
+
+def private_cache():
+    if cache.is_symlink() or not cache.is_dir() or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o077:
+        raise ValueError("component cache must be a private directory")
+
+
+def clone(source, target):
+    """Copy every pinned component and verify the copies, which are the bytes used from here on."""
+    pins = components()
+    for name, size in pins.items():
+        file = source / name
+        if file.is_symlink() or not file.is_file() or file.stat().st_size != size:
+            raise ValueError(f"component {name} is missing or has the wrong size")
+    for flags in (["-c"], []):
+        if subprocess.run(["cp", *flags, *(source / name for name in pins), target], stderr=subprocess.DEVNULL).returncode == 0:
+            break
+    else:
+        raise OSError("could not copy the components")
+    for name in pins:
+        if digest(target / name) != name:
+            raise ValueError(f"component {name} does not match its SHA-256")
+
+
+def save_components(downloads):
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache.mkdir(mode=0o700, exist_ok=True)
+    private_cache()
+    with tempfile.TemporaryDirectory(prefix=".save-", dir=cache) as staged:
+        clone(downloads, Path(staged))
+        for name in components():
+            os.replace(Path(staged) / name, cache / name)
+    for file in cache.iterdir():
+        if re.fullmatch(r"[a-f0-9]{64}", file.name) and file.name not in components():
+            file.unlink()
+
+
 old = work / "old"
 old.mkdir()
 marker, sentinel = old / "layout-version", old / "sentinel"
@@ -254,6 +303,23 @@ if mode == "layout-only":
 
 home = work / "fresh"
 home.mkdir()
+downloads = home / "downloads/sha256"
+seeded = {}
+if cache and sys.argv[6] == "yes":
+    seed = work / "seed"
+    seed.mkdir()
+    try:
+        private_cache()
+        clone(cache, seed)
+    except (OSError, ValueError) as error:
+        print(f"release-smoke: component cache not used: {error}", flush=True)
+    else:
+        # The App still meets an empty root and creates its layout there before any component is added.
+        await_launch(home, "layout", lambda _: (home / "layout-version").is_file(), 60)
+        downloads.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in components():
+            os.replace(seed / name, downloads / name)
+            seeded[name] = (downloads / name).stat().st_ino
 await_launch(home, "fresh", lambda _: (home / "claude-bin/current").is_file() and (home / "base/manifest.json").is_file(), 1800)
 base = home / "base"
 local = json.loads((base / "manifest.json").read_bytes())
@@ -268,6 +334,16 @@ if (digest(base / "debian13-arm64.raw") != local["disk"]["sha256"]
     sys.exit("release-smoke: fresh system disk or Claude Code hash disagrees with its pin")
 if list((home / "run").glob("base-staging-*")):
     sys.exit("release-smoke: provisioner staging survived shutdown")
+# The App publishes a download by renaming a new file into place, so an unchanged inode means it used the cache.
+cached = bool(seeded) and all((downloads / name).is_file() and (downloads / name).stat().st_ino == inode
+                              for name, inode in seeded.items())
+(work / "components").write_text("cache" if cached else "download")
+print(f"release-smoke: components: {'verified local cache' if cached else 'cold download'} ({len(components())} files)")
+if cache and not cached:
+    try:
+        save_components(downloads)
+    except (OSError, ValueError) as error:
+        print(f"release-smoke: component cache not saved: {error}")
 print("PASS empty-root setup produced verified layout 3 media and pinned Claude Code")
 PY
 py_pid=$!
@@ -278,6 +354,9 @@ py_pid=""
 if [ -n "$dmg" ]; then
   detach_image "$mounted" || die 'could not detach candidate'
   mounted=""
+  components=""
+  if [ "$mode" = full ]; then components="$(cat "$work/components")"; fi
   commit="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["guestd_commit"])' <<<"$pin")"
-  python3 -I "$ROOT/scripts/release-acceptance.py" smoke-receipt "$receipt" "$commit" "$digest" "$pin" "$mode"
+  python3 -I "$ROOT/scripts/release-acceptance.py" smoke-receipt "$receipt" "$commit" "$digest" "$pin" "$mode" \
+    ${components:+"$components"}
 fi

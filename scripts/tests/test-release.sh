@@ -67,6 +67,11 @@ if tool == "git":
             sys.exit(99)
     elif args == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
         print("3" * 40 if case == "not-main" else commit)
+    elif args == ["show", f"{'4' * 40}:app/Resources/runtime-manifest.json"]:
+        if case.endswith("previous-manifest-unreadable"):
+            sys.exit(128)
+        text = Path("app/Resources/runtime-manifest.json").read_text()
+        sys.stdout.write(text if case.endswith("same-components") else text + " ")
     elif args == ["show", f"{'4' * 40}:app/Resources/Info.plist"]:
         print(Path("app/Resources/Info.plist").read_text())
     elif args[:1] == ["show"] and len(args) == 2 and args[1].startswith("refs/tags/") and args[1].endswith(":app/Resources/Info.plist"):
@@ -569,7 +574,14 @@ if [ "$CASE" = wrong-bundle ]; then
 fi
 ''')
     script("scripts/release-smoke.sh", '''
-[ "$1" = --mode ] && [ "$2" = "$EXPECTED_SMOKE_MODE" ] && [ "$3" = --dmg ] && [ -f "$4" ] && [ "$5" = --receipt ]
+echo "$*" >>"$STATE.smoke-args"
+[ "$1" = --mode ] && [ "$2" = "$EXPECTED_SMOKE_MODE" ]
+if [ "$2" = full ]; then
+  [ "$3" = --component-cache ] && [ "$4" = "$HOME/Library/Caches/cchouse-gate/smoke-components" ]
+  shift 2
+  if [ "$3" = --cached-components ]; then shift; fi
+fi
+[ "$3" = --dmg ] && [ -f "$4" ] && [ "$5" = --receipt ]
 echo run >>"$STATE.smokes"
 case "$CASE" in
   smoke-fails|light-smoke-fails) exit 1 ;;
@@ -727,6 +739,8 @@ STUB_PY
             scenarios["fresh_install"] = "pass"
         smoke = dict(dmg_sha256=digest if publish else hashlib.sha256(b"dmg").hexdigest(), app_commit=commit, runtime=pin,
                      kind="packaged-runtime-smoke", mode=receipt_mode, scenarios=scenarios)
+        if receipt_mode == "full":
+            smoke["components"] = "cache" if "claims-cache" in case or case.endswith("same-components") else "download"
         if evidence:
             proof.mkdir(mode=0o700)
         report = data = None
@@ -1421,6 +1435,8 @@ STUB_PY
         smoke = dict(dmg_sha256=digest, app_commit=commit, runtime=dict(disk_id=runtime["disk_id"],
                      version=runtime["manifest_version"], guestd_commit=commit),
                      kind="packaged-runtime-smoke", mode=smoke_mode, scenarios=scenarios)
+        if smoke_mode == "full":
+            smoke["components"] = "download"
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=("light-" if light else "") + case,
                    STATE=str(area / "state.json"), EVENTS=str(area / "events.jsonl"), TEST_TAG=version_tag, TEST_PUBLISH="1",
                    TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), CCH_SPARKLE_ARCHIVE=str(sparkle_archive),
@@ -1458,6 +1474,18 @@ STUB_PY
     assert result.returncode == 0 and state["public"], result
     assert "attempt 1/3 rc=75" in log and "starting over in 20s" in log and "attempt 2/3 rc=0" in log, log
 
+    # Cached components are allowed only while the shipped manifest equals the previous release's, and acceptance checks it again.
+    for case, cached in (("same-components", True), ("changed-components", False), ("previous-manifest-unreadable", False)):
+        result, output, _, state = run(case, publish=True)
+        assert result.returncode == 0 and state["public"], result
+        assert ("--cached-components" in (root / case / "state.json.smoke-args").read_text()) == cached, case
+        record = json.loads((output / "release-acceptance.json").read_text())
+        assert record["release_smoke"]["components"] == ("cache" if cached else "download"), record
+        assert f"Runtime components {'unchanged' if cached else 'changed or unknown'}" in (output / "release.log").read_text()
+    result, _, events, state = run("claims-cache", publish=True)
+    assert result.returncode != 0 and "cached components although the runtime manifest changed" in result.stderr, result
+    assert not git_mutations(events) and not state["public"], events
+
     # A download that never recovers stops after three attempts, again on resume, and passes only by really running.
     output = stopped("smoke-download-down", 3)
     refused(resume("smoke-download-down", "smoke-download-down"), "Candidate retained", 3)
@@ -1470,7 +1498,7 @@ STUB_PY
     output = stopped("smoke-fails", 1)
     refused(resume("smoke-fails", "smoke-fails"), "Candidate retained", 1)
     planted = output / "release-smoke.json"
-    planted.write_text(json.dumps(dict(dmg_sha256="0" * 64, app_commit=commit, mode="full")))
+    planted.write_text(json.dumps(dict(dmg_sha256="0" * 64, app_commit=commit, mode="full", components="download")))
     planted.chmod(0o600)
     refused(resume("smoke-fails", "resumed"), "release smoke result does not match", 0)
     planted.unlink()
