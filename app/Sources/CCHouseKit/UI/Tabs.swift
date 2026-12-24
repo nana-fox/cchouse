@@ -1561,6 +1561,7 @@ struct TerminalTabView: View {
                 surface.toolbar {
                     ToolbarItem(placement: .navigation) {
                         TerminalDirectoryMenu(rt: rt, terminal: session, chrome: chrome)
+                            .terminalToolbarControl(chrome)
                     }
                     // Keep the center slot stable while the shell connects or changes directory.
                     // Removing it would reflow the navigation item and shift the folder icon.
@@ -1572,7 +1573,7 @@ struct TerminalTabView: View {
                     } else if session.connecting || session.ended != nil || rt.externalSessions > 0 {
                         ToolbarItem(placement: .status) { status }
                     }
-                    ToolbarItem(placement: .primaryAction) { options }
+                    ToolbarItem(placement: .primaryAction) { options.terminalToolbarControl(chrome) }
                 }
             } else {
                 // macOS 14 has no NSHostingController scene toolbar bridge.
@@ -1595,6 +1596,17 @@ struct TerminalTabView: View {
         .onAppear { rt.terminal.openIfNeeded() }
         .onChange(of: rt.vmState) { _, s in
             if s == .running { rt.terminal.openIfNeeded() }
+        }
+    }
+}
+
+private extension View {
+    // Glass provides its own contrast. Earlier toolbars sit directly on the terminal canvas.
+    @ViewBuilder func terminalToolbarControl(_ chrome: TerminalChrome) -> some View {
+        if #available(macOS 26, *) {
+            self
+        } else {
+            self.foregroundStyle(chrome.ink).environment(\.colorScheme, chrome.colorScheme)
         }
     }
 }

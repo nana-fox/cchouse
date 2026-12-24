@@ -438,6 +438,7 @@ enum WorkspaceBanner: Equatable {
 
 /// One banner and one workspace for the selected environment.
 struct WorkspaceView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
@@ -518,6 +519,13 @@ struct WorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea(.container, edges: fullHeightGuest ? .top : [])
+        }
+        .background {
+            // Keep the transparent title bar on the terminal palette even when a banner pushes the surface down.
+            if model.visibleTab == .terminal, rt.vmState != .stopped {
+                model.terminalPalette(appearanceIsDark: colorScheme == .dark).background.color
+                    .ignoresSafeArea(.container, edges: .top)
+            }
         }
         .navigationTitle(rt.config.displayName)
         .toolbarBackground(.hidden, for: .windowToolbar)
