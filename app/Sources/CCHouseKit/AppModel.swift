@@ -1700,9 +1700,12 @@ final class AppModel: ObservableObject {
             self.desktopActions[ObjectIdentifier(rt)] = nil
             self.desktopCapacity[ObjectIdentifier(rt)] = nil
             self.desktopReinstallAccounts.remove(rt.id)
-            if self.selectedID == rt.id { self.selectedID = self.runtimes.first?.id }
+            // The user may be on another environment's page by the time this one is gone.
+            if self.selectedID == rt.id {
+                self.selectedID = self.runtimes.first?.id
+                self.tab = .overview
+            }
             self.normalizeDefault()
-            self.tab = .overview
             if let cleanupError { self.dialog = .error(String(describing: cleanupError)) }
             else { self.showToast("已删除 \(name)") }
         }
@@ -1733,7 +1736,7 @@ final class AppModel: ObservableObject {
                 if hadDesktopApp { self.markDesktopReinstall(rt.id) }
                 self.desktopActions[ObjectIdentifier(rt)] = nil
                 self.desktopCapacity[ObjectIdentifier(rt)] = nil
-                self.tab = .overview
+                if self.selected === rt { self.tab = .overview }
                 rt.start(owner: owner) { [weak self = self, weak rt = rt] result in
                     guard let rt, rt.operation == owner else { return }
                     rt.finishOperation(owner)

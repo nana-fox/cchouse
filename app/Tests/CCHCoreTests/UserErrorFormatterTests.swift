@@ -63,11 +63,11 @@ final class UserErrorFormatterTests: XCTestCase {
 
     func testPrefixedAvoidsDuplicatingPrefix() {
         let err = SamePathPolicy.Issue.unsupportedPath("/tmp/foo")
-        XCTAssertTrue(err.description.contains("保持相同路径"))
+        XCTAssertTrue(err.description.contains("「沿用 Mac 路径」"))
         XCTAssertFalse(err.description.contains("Mac 同路径"))
         let msg = UserErrorFormatter.prefixed("操作失败", err)
         XCTAssertTrue(msg.hasPrefix("操作失败："))
-        XCTAssertTrue(msg.contains("保持相同路径"))
+        XCTAssertTrue(msg.contains("「沿用 Mac 路径」"))
     }
 
     func testMicroCopyPolishResetLabelAndNodeURI() {

@@ -467,6 +467,10 @@ final class ExtensionsPerAccountTests: XCTestCase {
         rt2.plugins.refreshListeners()
         XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt2.plugins.settings, preview: nil))
 
+        // A service page names the file that failed: this account's settings, or the shared library.
+        XCTAssertEqual(ExtensionsCardSpec.unreadableText(library: model.store.pluginLibrary), "扩展设置无法读取")
+        XCTAssertEqual(ExtensionsCardSpec.unreadableText(library: nil), "无法读取已安装的扩展")
+
         // Library nil -> unreadable fault must never be hidden.
         XCTAssertTrue(ExtensionsCard.isShown(library: nil, settings: .missing, preview: nil))
     }
@@ -521,6 +525,63 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertTrue(model.sidebarVisible(.service(Self.pluginID), in: rt))
         XCTAssertNil(model.extensionsCatalog.targetAccount,
                      "Deleting the target account while the sheet is open must fall back to 0-account mode")
+    }
+
+    /// Issue #588: finishing work on one environment leaves the page of another one alone.
+    func testDeleteAndResetOnlyReturnToOverviewForTheSelectedEnvironment() async throws {
+        for (action, staysSelected) in [("delete", false), ("delete", true), ("reset", false), ("reset", true)] {
+            let label = "\(action), still selected: \(staysSelected)"
+            let (model, _, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA), ("acct2", .fixedNode, Self.diskA)])
+            defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+            model.store.availableBytes = { _ in 1 << 40 }
+            let target = model.runtimes[0], other = model.runtimes[1]
+            var restarted = false
+            for rt in [target, other] {
+                rt.onStartVMForTesting = { _, _, completion in
+                    restarted = true
+                    completion?(.success(()))
+                    return true
+                }
+            }
+            // Hold the shutdown open: that is when the user switches environments.
+            var finishStop: (() -> Void)?
+            target.vmState = .running
+            target.onStopForTesting = { finishStop = $0 }
+            model.selectedID = target.id
+            if action == "delete" { model.delete(target) } else { model.reset(target) }
+            if !staysSelected { model.selectedID = other.id }
+            model.tab = .browser
+            try XCTUnwrap(finishStop, label)()
+            if action == "delete" { try await waitUntil { model.runtime(target.id) == nil } }
+            else { try await waitUntil { restarted && target.operation == nil } }
+            XCTAssertNil(model.dialog, label)
+            XCTAssertTrue(model.selected === (action == "delete" || !staysSelected ? other : target), label)
+            XCTAssertEqual(model.tab, staysSelected ? .overview : .browser, label)
+        }
+    }
+
+    /// Issue #588: the low-space banner already occupies the one banner slot.
+    func testDegradedBannerYieldsToHostSpaceBanner() throws {
+        let (model, _, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let rt = model.runtimes[0]
+        model.selectedID = rt.id
+        let attempt = rt.beginStartAttempt(mode: rt.mode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        rt.setNetConnectedForTesting(true)
+        rt.networkDegraded = true
+        model.store.availableBytes = { _ in 1 << 40 }
+        _ = model.refreshHostDiskSpace()
+        XCTAssertTrue(BrowserView.showsDegradedBanner(for: rt, in: model))
+
+        model.store.availableBytes = { _ in 3 << 30 }
+        _ = model.refreshHostDiskSpace()
+        guard case .hostSpace = WorkspaceBanner.pick(for: rt, baseNeedsSetup: model.baseNeedsSetup,
+                                                     hostSpace: model.hostDiskSpaceWarning) else {
+            return XCTFail("fixture: the space banner is on screen")
+        }
+        XCTAssertFalse(BrowserView.showsDegradedBanner(for: rt, in: model))
     }
 
     func testServiceInstallUncachedDownloadsThenEnablesWhileOpenAndSkipsEnableWhenClosed() async throws {

@@ -167,7 +167,8 @@ struct ExtensionsCard: View {
             switch content {
             case .unreadable:
                 HStack {
-                    Text(ExtensionsCardSpec.libraryUnreadable)
+                    Text(preview == nil ? ExtensionsCardSpec.unreadableText(library: model.store.pluginLibrary)
+                         : ExtensionsCardSpec.libraryUnreadable)
                         .font(.cc(.footnote)).foregroundStyle(Palette.red)
                     Spacer()
                     Button("重试") { _ = try? model.plugins.list() }.buttonStyle(.ccLink)

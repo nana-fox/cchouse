@@ -540,7 +540,7 @@ final class CommandTests: XCTestCase {
         let q = SharePrompt.question(path: "~/code/app", account: "work")
         XCTAssertTrue(q.contains("~/code/app") && q.contains("work") && q.hasSuffix("[Y/n] "), q)
         let ni = SharePrompt.nonInteractive(path: "~/code/app", account: "work")
-        XCTAssertTrue(ni.contains("不是交互式终端") && ni.contains("项目文件夹"), ni)
+        XCTAssertTrue(ni.contains("不是交互式终端") && ni.contains("「文件夹访问」"), ni)
     }
 
     func testAttachRequestCarriesShareAnswer() throws {

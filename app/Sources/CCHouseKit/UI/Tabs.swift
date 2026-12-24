@@ -1197,11 +1197,13 @@ struct BrowserView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
-    private var showsDegradedBanner: Bool {
+    private var showsDegradedBanner: Bool { Self.showsDegradedBanner(for: rt, in: model) }
+
+    static func showsDegradedBanner(for rt: AccountRuntime, in model: AppModel) -> Bool {
         let workspaceBannerActive =
             (model.gatewayRestartRequired.contains(rt.id) && rt.vmState == .running)
             || WorkspaceBanner.pick(for: rt,
-                                    baseNeedsSetup: model.baseNeedsSetup) != nil
+                                    baseNeedsSetup: model.baseNeedsSetup, hostSpace: model.hostDiskSpaceWarning) != nil
         let desktopAppOverlay: Bool
         if case .app = rt.desktopAppProjection.focus {
             desktopAppOverlay = true
