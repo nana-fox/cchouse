@@ -13,6 +13,8 @@ final class WindowChromeLayoutTests: XCTestCase {
     private var model: AppModel!
 
     override func setUp() async throws {
+        // AppKit stops the sidebar and rubber band animations while the display sleeps.
+        try XCTSkipIf(CGDisplayIsAsleep(CGMainDisplayID()) != 0, "needs a display that is awake")
         _ = NSApplication.shared
         root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchwc-\(UUID().uuidString.prefix(8))")
         let paths = CCHPaths(root: root)
@@ -37,9 +39,9 @@ final class WindowChromeLayoutTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        model.shutdownControl()
+        model?.shutdownControl()
         model = nil
-        try? FileManager.default.removeItem(at: root)
+        if let root { try? FileManager.default.removeItem(at: root) }
     }
 
     func testCollapsedOverviewNeverDrawsUnderTheWindowControls() throws {
@@ -209,7 +211,12 @@ final class WindowChromeLayoutTests: XCTestCase {
                 let scroll = try overviewScroll(in: content)
                 XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label), at rest")
                 try wheel(scroll, phase: .began, -10)
-                for _ in 0..<30 { try wheel(scroll, phase: .changed, -40); settle(0.01) }
+                // A busy machine delays the rubber band, so keep dragging until the page has moved.
+                let deadline = Date().addingTimeInterval(5)
+                while scroll.contentView.bounds.minY <= 40, Date() < deadline {
+                    try wheel(scroll, phase: .changed, -40)
+                    settle(0.01)
+                }
                 XCTAssertGreaterThan(scroll.contentView.bounds.minY, 40, "\(label): fixture must reach the title bar")
                 XCTAssertEqual(try titleBarColors(of: window).count, 1, "\(label): page content under the window controls")
                 try wheel(scroll, phase: .ended, 0)
