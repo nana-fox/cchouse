@@ -439,6 +439,8 @@ class UpgradeTests(unittest.TestCase):
             stock = b"[Service]\nSlice=session.slice\n"
             self.assertEqual([p for p, spec in files.items() if b"SystemCallFilter=" in spec[0]], [gtk])
             data, mode, _, _, hashes = files[gtk]
+            guestd_conf = GUEST_IMAGE.parent / "rust/cch-guestd/src/linux/cch-portal-gtk.conf"
+            self.assertEqual(data, guestd_conf.read_bytes())
             self.assertIn(b"SystemCallFilter=~statx:ENOSYS", data.splitlines())
             self.assertEqual(hashes, (hashlib.sha256(stock).hexdigest(),))
             gtk.parent.mkdir(parents=True)
@@ -450,6 +452,13 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(pending({gtk: files[gtk]}), [gtk])
                 gtk.write_bytes(data)
                 self.assertEqual(pending({gtk: files[gtk]}), [])
+                for path, spec in files.items():
+                    if path != gtk and spec[0] == stock:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                        path.chmod(mode)
+                        with self.assertRaises(ValueError):
+                            pending({path: spec})
                 gtk.write_bytes(stock + b"# custom\n")
                 with self.assertRaises(ValueError):
                     pending({gtk: files[gtk]})

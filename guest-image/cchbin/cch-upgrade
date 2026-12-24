@@ -64,14 +64,28 @@ def require(condition):
         raise ValueError()
 
 
+# Keep the maintenance target identical to the normal boot refresh. The base
+# recipe still seeds the original session.slice drop-in for all five units.
+GTK_PORTAL_CONF = b"""[Service]
+Slice=session.slice
+# virtiofs multi-share roots can return incomplete statx data with BTIME.
+# Let glibc use fstatat in this chooser backend only. guestd still needs BTIME.
+SystemCallFilter=~statx:ENOSYS
+"""
+
+
 def managed_files(user):
     files = {}
 
     def add(destination, source, mode=0o644):
         path = Path(destination)
         uid, gid = (user.pw_uid, user.pw_gid) if path.is_relative_to("/home/claude") else (0, 0)
-        data = (b"exec /usr/local/bin/cch-x-session\n" if source == "xinitrc"
-                else (ROOT / "files" / source).read_bytes())
+        if source == "xinitrc":
+            data = b"exec /usr/local/bin/cch-x-session\n"
+        elif source == "cch-portal-gtk.conf":
+            data = GTK_PORTAL_CONF
+        else:
+            data = (ROOT / "files" / source).read_bytes()
         files[path] = data, mode, uid, gid, LEGACY.get(source)
 
     for name in ("cch-chromium", "cch-x-session", "cch-ime-bridge", "cch-desktop-session-probe",

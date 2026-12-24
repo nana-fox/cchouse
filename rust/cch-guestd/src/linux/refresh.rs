@@ -175,7 +175,7 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         rel_path: "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
         ownership: Ownership::Root,
         mode: 0o644,
-        target_bytes: include_bytes!("../../../../guest-image/files/cch-portal-gtk.conf"),
+        target_bytes: include_bytes!("cch-portal-gtk.conf"),
         known_stock_sha256: &[
             SESSION_SLICE_SHA256,
             "ce2fbc616c9aeeb6a33b1b954e3812704128c138120a874d013df8de80386b82",
@@ -889,7 +889,7 @@ mod tests {
     ];
 
     #[test]
-    fn managed_manifest_matches_repo_guest_image_files_byte_for_byte() {
+    fn managed_manifest_matches_stock_sources_byte_for_byte() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -904,11 +904,17 @@ mod tests {
             assert!(seen.insert((entry.ownership as u8, entry.rel_path)));
             assert_eq!(entry.mode & !0o0777, 0);
 
-            let disk_bytes = fs::read(files_dir.join(source_name)).unwrap();
+            // The GTK override ships with guestd, independently of the base image.
+            let source = if *source_name == "cch-portal-gtk.conf" {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/linux").join(source_name)
+            } else {
+                files_dir.join(source_name)
+            };
+            let disk_bytes = fs::read(&source).unwrap();
             assert_eq!(
                 entry.target_bytes,
                 disk_bytes.as_slice(),
-                "manifest bytes diverged from guest-image/files/{source_name}"
+                "manifest bytes diverged from {}", source.display()
             );
 
             let current_hash = sha256_hex(&disk_bytes);

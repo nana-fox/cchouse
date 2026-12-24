@@ -83,10 +83,9 @@ install -Dm0644 "$F/cch-logind.conf" /etc/systemd/logind.conf.d/zz-cch-desktop.c
 for unit in getty@tty1.service ssh.service cch-ssh-hostkeys.service cch-desktop-shutdown.service; do
   install -Dm0644 "$F/cch-normal-boot.conf" "/etc/systemd/system/$unit.d/90-cch-normal.conf"
 done
-for unit in gnome-keyring-daemon xdg-desktop-portal xdg-document-portal xdg-permission-store; do
+for unit in gnome-keyring-daemon xdg-desktop-portal xdg-desktop-portal-gtk xdg-document-portal xdg-permission-store; do
   install -Dm0644 "$F/cch-session-slice.conf" "/etc/systemd/user/$unit.service.d/90-cch-desktop.conf"
 done
-install -Dm0644 "$F/cch-portal-gtk.conf" /etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf
 install -Dm0644 "$F/cch-desktop.desktop" /usr/local/share/applications/cch-desktop.desktop
 install -m 0644 "$F/cch-desktop-mimeapps.list" /etc/xdg/mimeapps.list
 install -d -o root -g root -m 0755 /etc/xdg/autostart
