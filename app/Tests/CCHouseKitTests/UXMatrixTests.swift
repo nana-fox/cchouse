@@ -36,11 +36,12 @@ private enum UXMatrix {
     static var setup: [SetupRow] {
         Surface.allCases.flatMap { surface in
             // Visit every combination, including overlapping work and transient model updates.
-            (0..<64).map { flags in
+            (0..<128).map { flags in
                 func has(_ bit: Int) -> Bool { flags & (1 << bit) != 0 }
                 return SetupRow(id: "\(surface.rawValue)-\(flags)", snapshot: .init(
                     surface: surface, needsSetup: has(0), updating: has(1), working: has(2),
-                    failed: has(3), paused: has(4), hasPartial: has(5)
+                    failed: has(3), paused: has(4), hasPartial: has(5),
+                    downloading: has(6)
                 ))
             }
         }
@@ -146,15 +147,15 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
 
-        | 状态 | 需要准备 | 有新版 | 工作中 | 失败 | 暂停 | 有断点 | 标题 | 主按钮 | 自动开始 | 可新建环境 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 状态 | 需要准备 | 有新版 | 工作中 | 失败 | 暂停 | 有断点 | 下载阶段 | 标题 | 主按钮 | 停止按钮 | 失败补充 | 自动开始 | 可新建环境 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
             let s = row.snapshot
             let spec = row.spec
-            let input = [s.needsSetup, s.updating, s.working, s.failed, s.paused, s.hasPartial].map(bit)
-            let output = [spec.title, spec.primaryTitle, bit(spec.autoStart), bit(spec.newAccountEnabled)]
+            let input = [s.needsSetup, s.updating, s.working, s.failed, s.paused, s.hasPartial, s.downloading].map(bit)
+            let output = [spec.title, spec.primaryTitle, spec.stopTitle, spec.failureNote ?? "—", bit(spec.autoStart), bit(spec.newAccountEnabled)]
             markdown += "| " + ([row.id] + input + output).joined(separator: " | ") + " |\n"
         }
         try assertGolden("setup.md", markdown)
@@ -1954,6 +1955,8 @@ final class UXInvariantTests: XCTestCase {
             }
             if input.hasPartial { XCTAssertEqual(spec.primaryTitle, "继续下载", row.id) }
             XCTAssertFalse(spec.title.contains("关闭此窗口"), row.id)
+            XCTAssertEqual(spec.stopTitle, input.downloading ? "暂停下载" : "取消", row.id)
+            XCTAssertEqual(spec.failureNote, input.failed && input.downloading && input.hasPartial ? "已保留未完成的下载。" : nil, row.id)
         }
     }
 
@@ -1961,7 +1964,6 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(SetupScreenSpec.derive(.init(surface: .page, needsSetup: true)).primaryTitle, "下载")
         XCTAssertEqual(SetupScreenSpec.derive(.init(surface: .sheet, needsSetup: false, updating: true)).primaryTitle, "更新")
         XCTAssertEqual(SetupScreenSpec.derive(.init(surface: .page, needsSetup: true, failed: true)).primaryTitle, "重试")
-        XCTAssertEqual(SetupScreenSpec.cancelTitle, "取消")
     }
 
     func testNodeSheetCopyAcrossMatrix() throws {

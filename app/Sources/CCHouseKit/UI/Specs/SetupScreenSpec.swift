@@ -11,14 +11,16 @@ struct SetupSnapshot: Encodable {
     var failed = false
     var paused = false
     var hasPartial = false
+    /// The running work, or the failure, belongs to the download stage.
+    var downloading = false
 }
 
 struct SetupScreenSpec: Equatable, Encodable {
-    static let cancelTitle = "取消"
-
     let surface: Surface
     let title: String
     let primaryTitle: String
+    let stopTitle: String
+    let failureNote: String?
     let autoStart: Bool
     let newAccountEnabled: Bool
 
@@ -32,6 +34,8 @@ struct SetupScreenSpec: Equatable, Encodable {
         else { primaryTitle = snapshot.updating ? "更新" : "下载" }
 
         return Self(surface: snapshot.surface, title: title, primaryTitle: primaryTitle,
+                    stopTitle: snapshot.downloading ? "暂停下载" : "取消",
+                    failureNote: snapshot.failed && snapshot.downloading && snapshot.hasPartial ? "已保留未完成的下载。" : nil,
                     autoStart: snapshot.surface == .page && snapshot.needsSetup && !snapshot.updating
                         && !snapshot.working && !snapshot.failed && !paused,
                     newAccountEnabled: !snapshot.needsSetup && !snapshot.working)

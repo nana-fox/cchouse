@@ -134,8 +134,12 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private let freshDownloading = BaseSetupView.Facts(
-        state: .working(title: "正在下载…", detail: "已准备 211 / 1031 MB（实际下载通常更少） · 下载速度 12.4 MB/s", fraction: 0.205))
-    private let freshChecking = BaseSetupView.Facts(state: .working(title: "正在下载…", detail: nil, fraction: nil))
+        state: .working(title: "正在下载…", detail: "已准备 211 / 1031 MB（实际下载通常更少） · 下载速度 12.4 MB/s", fraction: 0.205), downloading: true)
+    private let freshChecking = BaseSetupView.Facts(state: .working(title: "正在下载…", detail: nil, fraction: nil), downloading: true)
+    private let freshPausing = BaseSetupView.Facts(
+        state: .working(title: "正在暂停…", detail: nil, fraction: nil), cancelling: true, downloading: true)
+    private let freshFailed = BaseSetupView.Facts(
+        state: .failed("下载未完成，请稍后重试。", detail: "snapshot.debian.org（HTTP 503）"), hasPartial: true, downloading: true)
     private let freshInstalling = BaseSetupView.Facts(
         state: .working(title: "正在安装…", detail: nil, fraction: 0.6))
     private let freshPaused = BaseSetupView.Facts(downloadPaused: true, hasPartial: true)
@@ -726,7 +730,7 @@ final class UXSnapshotTests: XCTestCase {
     func testSetupPageFitsTheMainArea() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
-        for (name, facts) in [("checking", freshChecking), ("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
+        for (name, facts) in [("checking", freshChecking), ("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling), ("pausing", freshPausing), ("failed", freshFailed)] {
             let size = fitting(setupView(model, facts), model: model)
             XCTAssertGreaterThan(size.height, 160, "\(name): icon, title and progress / form")
             XCTAssertLessThanOrEqual(size.height, Self.pageCanvas.height, "\(name): \(size.height)pt")
@@ -777,7 +781,7 @@ final class UXSnapshotTests: XCTestCase {
         let (freshModel, freshRoot) = try makeModel()
         defer { dispose(freshModel, freshRoot) }
         freshModel.onboardingSlide = .network
-        for (name, facts) in [("checking", freshChecking), ("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
+        for (name, facts) in [("checking", freshChecking), ("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling), ("pausing", freshPausing), ("failed", freshFailed)] {
             let size = fitting(setupView(freshModel, facts), model: freshModel)
             XCTAssertLessThanOrEqual(size.height, minDetailHeight, "\(name): \(size.height)pt exceeds 940×600 detail height")
         }
@@ -1953,6 +1957,15 @@ final class UXSnapshotTests: XCTestCase {
         try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
         try withRepoAppIcon {
             try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)
+        }
+        for (name, facts) in [("pausing", freshPausing), ("failed", freshFailed)] {
+            for dark in [false, true] {
+                let suffix = "\(name)\(dark ? "-dark" : "")"
+                try withRepoAppIcon {
+                    try shot("setup-page-\(suffix)", setupView(model, facts), model: model, canvas: Self.pageCanvas, dark: dark)
+                }
+                try shot("setup-sheet-\(suffix)", setupView(model, facts, inSheet: true), model: model, dark: dark)
+            }
         }
         try shot("setup-sheet-base-failed", setupView(model, failedUpdate, inSheet: true), model: model)
         let (ready, readyRoot) = try makeModel(readyBase: true)
