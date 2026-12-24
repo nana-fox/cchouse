@@ -551,7 +551,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// General (non-network) error eligible for the workspace banner.
     var workspaceBannerError: String? {
         if defersGeneralErrorBanner { return nil }
-        return lastError ?? (desktopGrantFailed ? DesktopAppUX.grantFailure : nil)
+        // Once the stop is confirmed after all, restarting cchouse is no longer needed.
+        let error = lastError == PowerControlSpec.stopFailedRefusal && !stopWedged ? nil : lastError
+        return error ?? (desktopGrantFailed ? DesktopAppUX.grantFailure : nil)
     }
     var awaitingGuestStartup: Bool { vmState == .starting || (vmState == .running && guestStartup == .waiting) }
     var guestStartupError: String? { guestStartupTimeout?.description }

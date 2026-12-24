@@ -65,7 +65,8 @@ struct MoreMenuSpec: Encodable, Equatable {
         let destructive = [Item(action: .reset, title: Action.reset.title, disabledReason: resetReason),
                            Item(action: .delete, title: Action.delete.title, disabledReason: lifecycleRefusal, danger: true)]
 
-        var entries: [Entry] = (operationStatus ?? lifecycleRefusal).map { [.status($0)] } ?? []
+        let status = power.stopFailed ? lifecycleRefusal : operationStatus ?? lifecycleRefusal
+        var entries: [Entry] = status.map { [.status($0)] } ?? []
         entries += join([account, global, destructive])
         return Self(entries: entries)
     }
@@ -137,6 +138,7 @@ struct PowerControlSpec {
     /// The stop timed out: `lifecycleRefusal` says what to do, nothing is in progress any more.
     var stopFailed = false
 
+    static let stopFailedRefusal = "环境未能停止，请重启 cchouse"
     static func title(_ vmState: AccountRuntime.VMState) -> String { vmState == .stopped ? "启动" : "关机" }
     var isOn: Bool { vmState != .stopped }
     var accessibilityValue: String {

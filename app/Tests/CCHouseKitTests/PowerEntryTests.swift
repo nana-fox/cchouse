@@ -157,6 +157,19 @@ final class PowerEntryTests: XCTestCase {
         }
     }
 
+    func testShutdownDuringBootReplacesTheBootOverlay() throws {
+        let (_, rt) = try fixture()
+        _ = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        XCTAssertEqual(rt.workspaceBootOverlay(for: .browser), "正在启动 示例…")
+        rt.setVMStateForTesting(.stopping)
+        XCTAssertEqual(rt.workspaceBootOverlay(for: .browser), "正在关机…")
+        XCTAssertNil(rt.workspaceBootOverlay(for: .overview))
+        // A restart or network switch names its own stop.
+        rt.bootText = "正在重启…"
+        XCTAssertNotNil(rt.beginOperation(.restart))
+        XCTAssertEqual(rt.workspaceBootOverlay(for: .browser), "正在重启…")
+    }
+
     func testStoppingKeepsSwitchOnUntilTeardown() {
         var state = AccountRuntime.VMState.running
         XCTAssertEqual(AccountRuntime.beginStopping(&state), .requestGraceful)
