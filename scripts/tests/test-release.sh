@@ -27,7 +27,7 @@ digest = hashlib.sha256(b"dmg stapled").hexdigest()
 assets = [name, "SHA256SUMS"]
 
 fixture = r'''#!/usr/bin/env python3
-import hashlib, json, os, shutil, signal, sys
+import hashlib, json, os, plistlib, shutil, signal, subprocess, sys
 from pathlib import Path
 
 tool, *args = [Path(sys.argv[0]).name, *sys.argv[1:]]
@@ -43,6 +43,25 @@ with open(os.environ["EVENTS"], "a") as out:
 def save(**changes):
     state.update(changes)
     state_path.write_text(json.dumps(state))
+
+def kill_release():
+    # gh and git run below release-github.sh, so walk up to the release script itself.
+    pid = os.getppid()
+    while "scripts/release.sh" not in subprocess.check_output(["ps", "-o", "command=", "-p", str(pid)], text=True):
+        pid = int(subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)]))
+    os.kill(pid, signal.SIGKILL)
+
+# FAULTS holds [command text, times, stderr, exit status, "before" or "after" the command takes effect].
+lost = None
+for text, times, message, status, moment in json.loads(os.environ.get("FAULTS", "[]")):
+    seen = state.get(f"fault {text}", 0)
+    if text in " ".join([tool, *args]) and seen < times:
+        save(**{f"fault {text}": seen + 1})
+        if moment == "before":
+            print("partial output of a failed call")
+            print(message, file=sys.stderr)
+            sys.exit(status)
+        lost = message, status
 
 if tool == "git":
     if args[0] == "status":
@@ -99,7 +118,7 @@ if tool == "git":
         sys.exit(0 if state["local"] else 1)
     elif args == ["ls-remote", "--exit-code", "--tags", "--refs", "origin", ref]:
         if state["remote"]:
-            wrong = case == "wrong-tag-after-push" and not state.get("read_pushed_tag")
+            wrong = case.startswith("wrong-tag-after-push") and not state.get("read_pushed_tag")
             save(read_pushed_tag=True)
             print(f"{'4' * 40 if wrong else oid}\t{ref}")
         else:
@@ -155,7 +174,8 @@ elif tool == "gh":
                 assert state["notes"].strip().splitlines()[-1].strip("<!--> ") in args[-1]
                 print(f'42\t{str(state["draft"]).lower()}\ttrue')
         elif args[3] == "repos/nana-fox/cchouse/releases/latest":
-            promoted_tag = case == "newer-latest" or (case == "latest-moved-before-promotion" and state["draft"])
+            promoted_tag = (case == "newer-latest" or (case == "latest-moved-before-promotion" and state["draft"])
+                            or (case == "latest-moved-after-lost-promotion" and state.get("fault --method PATCH")))
             print(tag if case == "equal-latest" else
                   "v0.1.10" if promoted_tag or state.get("latest_during_notes") else "v0.1.6")
         elif args[3:] == ["repos/nana-fox/cchouse/releases/42", "--jq", ".body"]:
@@ -174,7 +194,7 @@ elif tool == "gh":
                 if args[-1] == ".[].name":
                     print(path.name)
                 else:
-                    data = path.read_bytes() + (b" corruption" if case == f"bad-asset-{path.name}" else b"")
+                    data = path.read_bytes() + (b" corruption" if case in (f"bad-asset-{path.name}", f"bad-asset-{path.name}-lost") else b"")
                     print(f"{path.name}\tsha256:{hashlib.sha256(data).hexdigest()}\tuploaded")
         elif args[3:6] == ["--method", "PATCH", "repos/nana-fox/cchouse/releases/42"]:
             latest = "false" if "-" in tag else "true"
@@ -202,7 +222,7 @@ elif tool == "gh":
             assert body.startswith("## Release fixture\n") and body.strip().endswith("-->")
             save(draft=True, notes=body)
             if case == "recovery-kill" and not state.get("resume"):
-                os.kill(os.getppid(), signal.SIGKILL)
+                kill_release()
                 sys.exit(1)
             if case in ("upload-fails", "light-missing-tests") or (case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume")):
                 sys.exit(1)
@@ -217,7 +237,20 @@ elif tool == "hdiutil":
         assert "-readonly" in args
         mount = Path(args[args.index("-mountpoint") + 1])
         assert mount.parent.name.startswith("cch-release-build.") and mount.parent.parent == Path("/tmp"), mount
+        if state.get("attached"):
+            print("hdiutil: attach failed - Resource busy", file=sys.stderr)
+            sys.exit(1)
         shutil.copytree("staged.app", mount / "cchouse.app", symlinks=True)
+        if case == "killed-while-mounted":
+            save(attached=[args[1], str(mount)])
+            kill_release()
+    elif args == ["info", "-plist"]:
+        images = [{"image-path": "/fixture/other.dmg", "system-entities": [{"dev-entry": "/dev/disk8", "mount-point": "/Volumes/other"}]}]
+        if state.get("attached"):
+            image, mount = state["attached"]
+            images.append({"image-path": image, "system-entities": [{"dev-entry": "/dev/disk9"},
+                                                                    {"dev-entry": "/dev/disk9s1", "mount-point": mount}]})
+        sys.stdout.buffer.write(plistlib.dumps({"images": images}))
     elif args[0] == "detach":
         if case == "detach-busy-forever" or (case == "detach-busy-once" and not state.get("detach_tried")):
             save(detach_tried=state.get("detach_tried", 0) + 1)
@@ -287,6 +320,9 @@ elif tool == "rustup":
         print("aarch64-unknown-linux-musl")
 else:
     sys.exit(96)
+if lost:
+    print(lost[0], file=sys.stderr)
+    sys.exit(lost[1])
 '''
 
 with tempfile.TemporaryDirectory() as temp:
@@ -294,7 +330,7 @@ with tempfile.TemporaryDirectory() as temp:
     for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust", "docs/releases"):
         (root / directory).mkdir(parents=True)
     for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "run-shell-tests.py",
-                  "dmg-package.sh", "release-network.py", "sparkle-tools.sh", "sparkle-appcast.py"):
+                  "dmg-package.sh", "release-network.py", "release-github.sh", "sparkle-tools.sh", "sparkle-appcast.py"):
         shutil.copy2(source / "scripts" / name_, root / "scripts")
     # Obtain the real pinned Sparkle 2.10.1 archive once for all test cases in this run.
     archive_path = "app/.cache/sparkle/2.10.1/Sparkle-2.10.1.tar.xz"
@@ -350,10 +386,13 @@ with tempfile.TemporaryDirectory() as temp:
         return base64.b64encode(seed).decode("ascii"), base64.b64encode(pub).decode("ascii")
 
     ed_seed_b64, ed_pub_b64 = ed25519_keypair()
-    _, other_ed_pub_b64 = ed25519_keypair()
+    other_ed_seed_b64, other_ed_pub_b64 = ed25519_keypair()
     ed_key = root / "sparkle-ed.key"
     ed_key.write_text(ed_seed_b64 + "\n")
     ed_key.chmod(0o600)
+    other_ed_key = root / "sparkle-other.key"
+    other_ed_key.write_text(other_ed_seed_b64 + "\n")
+    other_ed_key.chmod(0o600)
     wide_key = root / "sparkle-wide.key"
     wide_key.write_text(ed_seed_b64 + "\n")
     wide_key.chmod(0o644)
@@ -1505,6 +1544,40 @@ STUB_PY
     planted.chmod(0o600)
     refused(resume("smoke-fails", "resumed"), "release smoke result does not match", 0)
     planted.unlink()
+
+    # A saved appcast must still carry our signature and describe this version, build and image.
+    saved_appcast = output / "appcast.xml"
+    good_appcast = saved_appcast.read_text()
+    unsigned = good_appcast.split("<!-- sparkle-signatures:", 1)[0]
+
+    def signed(text, key=ed_key):
+        path = root / "resigned-appcast.xml"
+        path.write_text(text)
+        subprocess.check_call([str(sign_update_bin), "--ed-key-file", str(key), "--disable-signing-warning", str(path)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        return path.read_text()
+
+    other_image = root / "other.dmg"
+    other_image.write_bytes(b"dmg_stapled")
+    other_sig = subprocess.check_output([str(sign_update_bin), "--ed-key-file", str(ed_key), "-p", str(other_image)],
+                                        text=True, timeout=30).strip()
+    enclosure_sig = unsigned.split('sparkle:edSignature="', 1)[1].split('"', 1)[0]
+    for changed, message in [
+        (good_appcast.replace("Tested candidate", "Edited candidate"), "appcast signature does not match"),
+        (signed(unsigned, other_ed_key), "appcast signature does not match"),
+        (good_appcast + "<!-- appended -->\n", "exactly one signature block at its end"),
+        (unsigned + "<!-- sparkle-signatures: -->\n", "exactly one signature block at its end"),
+        (unsigned, "exactly one signature block at its end"),
+        (signed(unsigned.replace("0.1.7", "0.1.6")), "newest appcast item is not"),
+        (signed(unsigned.replace("<sparkle:version>8<", "<sparkle:version>9<")), "newest appcast item is not"),
+        (signed(unsigned.replace('length="11"', 'length="12"')), "newest appcast item is not"),
+        (signed(unsigned.replace(enclosure_sig, other_sig)), "appcast item signature does not match"),
+    ]:
+        assert changed != good_appcast
+        saved_appcast.write_text(changed)
+        refused(resume("smoke-fails", "resumed"), message, 0)
+    saved_appcast.write_text(good_appcast)
+    print("PASS resume verifies the signature, version and image of an existing appcast")
     (output / name).chmod(0o600)
     with (output / name).open("ab") as image:
         image.write(b" changed")
@@ -1548,6 +1621,118 @@ STUB_PY
     assert resumed_items[0].findtext(f"{sparkle_ns}phasedRolloutInterval") == "3600"
     assert "Tested candidate" in resumed_text and "cchouse-release-" not in resumed_text
     print("PASS failures after notarization keep the candidate; resume runs every missing check and refuses real failures")
+
+    # A killed run leaves the image attached; the next one says where it is and how to detach it.
+    result, output, events, state = run("killed-while-mounted", publish=True)
+    assert result.returncode == -signal.SIGKILL and (output / "release-state").is_file(), result
+    volume = state["attached"][1]
+    outcome = resume("killed-while-mounted", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key))
+    refused(outcome, f"still mounted at {volume}", 0)
+    assert f"hdiutil detach {volume}" in outcome[0].stderr and "/Volumes/other" not in outcome[0].stderr, outcome[0]
+    state_file = root / "killed-while-mounted/state.json"
+    state_file.write_text(json.dumps(dict(json.loads(state_file.read_text()), attached=None)))
+    shutil.rmtree(Path(volume).parent)
+    published(resume("killed-while-mounted", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), 1)
+    print("PASS resume names the volume left mounted by a killed run and the command to detach it")
+
+    # Short GitHub outages. Reads retry a few times; writes are reconciled with the remote first.
+    tls = "fatal: unable to access 'https://github.com/nana-fox/cchouse.git/': LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to github.com:443"
+    eof = 'Get "https://api.github.com/repos/nana-fox/cchouse/releases": EOF'
+    create_tag = f"git push --no-follow-tags --force-with-lease=refs/tags/{tag}: origin"
+
+    def outage(case, *faults, **kwargs):
+        result, output, events, state = run(case, publish=True, SKIP_SLEEP="1", FAULTS=json.dumps(faults), **kwargs)
+        logs = [output / "release.log"] if output.exists() else (root / case).glob("output.release.*")
+        return result, events, state, "".join(log.read_text() for log in logs)
+
+    def count(events, text):
+        return sum(text in " ".join(event) for event in events)
+
+    def rolled_back(state):
+        return not any(state[k] for k in ("local", "remote", "draft", "public"))
+
+    reads = [("git ls-remote", tls, 128), ("+refs/heads/main:", tls, 128), ("+refs/tags/v0.1.6:", "fatal: early EOF", 128),
+             ("gh run list", "error connecting to api.github.com", 1), ("releases/latest", eof, 1), ("--paginate", eof, 1),
+             ("releases/42/assets", "gh: Bad Gateway (HTTP 502)", 1), ("releases/42 --jq .body", eof, 1)]
+    result, events, state, log = outage("outage-reads", *([text, 2, error, status, "before"] for text, error, status in reads))
+    assert result.returncode == 0 and state["public"], result
+    assert log.count("retrying in 5s (attempt 2/4)") == log.count("retrying in 15s (attempt 3/4)") == len(reads), log
+    assert "git ls-remote: network error (SSL_ERROR_SYSCALL)" in log and "gh api: network error (EOF)" in log, log
+    assert count(events, create_tag) == count(events, "gh release create") == count(events, "--method PATCH") == 1, events
+
+    # An outage that lasts stops after four tries, and nothing passes in its place.
+    for text, message in (("git ls-remote", "unable to check remote tags"), ("gh run list", "unable to query CI push run"),
+                          ("releases/latest", "unable to determine current Latest release")):
+        result, events, state, log = outage(f"outage-lasts-{text.split()[-1].replace('/', '-')}", [text, 99, tls, 128, "before"])
+        assert result.returncode != 0 and message in result.stderr and count(events, text) == 4, (text, result)
+        assert "retrying in 30s (attempt 4/4)" in log and "gave up after 4 attempts" in log, log
+        assert not git_mutations(events) and "built-rust" not in result.stdout, events
+
+    # Anything but an explicit network error stops at the first try, even when the output also mentions a dropped connection.
+    for number, (text, error, status) in enumerate((
+        ("git ls-remote", "fatal: Authentication failed for 'https://github.com/nana-fox/cchouse.git/'", 128),
+        ("git ls-remote", "remote: Repository not found.\nfatal: repository 'https://github.com/nana-fox/cchouse.git/' not found", 128),
+        ("git ls-remote", "Permission denied (publickey).\nfatal: Could not read from remote repository.", 128),
+        ("git ls-remote", "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: early EOF", 128),
+        ("git ls-remote", "fatal: unable to access 'https://github.com/': SSL certificate problem: unable to get local issuer certificate", 128),
+        ("git ls-remote", "", 128),
+        ("releases/latest", "gh: Not Found (HTTP 404)", 1),
+        ("releases/latest", "gh: Bad credentials (HTTP 401)", 1),
+        ("releases/latest", "gh: API rate limit exceeded (HTTP 403)", 1),
+        ("releases/latest", 'Get "https://api.github.com/": tls: failed to verify certificate: x509: certificate signed by unknown authority', 1),
+    )):
+        result, events, state, log = outage(f"refusal-{number}", [text, 99, error, status, "before"])
+        assert result.returncode != 0 and count(events, text) == 1 and "retrying" not in log, (error, result)
+        assert not git_mutations(events), events
+    # Over SSH git blames access rights for a plain timeout as well.
+    result, events, state, log = outage("outage-ssh", ["git ls-remote", 1, "ssh: connect to host github.com port 22: Operation timed out\n"
+        "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", 128, "before"])
+    assert result.returncode == 0 and state["public"], result
+    print("PASS reads survive short outages with logged, bounded retries; other failures stop at once")
+
+    # Tag push: repeated only after the remote is seen without the tag, accepted when it already has ours.
+    result, events, state, log = outage("outage-push", [create_tag, 1, tls, 128, "before"])
+    assert result.returncode == 0 and state["public"] and count(events, create_tag) == 2, (result, events)
+    pushes = [i for i, event in enumerate(events) if create_tag in " ".join(event)]
+    assert any(event[:2] == ["git", "ls-remote"] for event in events[pushes[0]:pushes[1]]), events
+    assert "tag push did not reach GitHub" in log, log
+    result, events, state, _ = outage("outage-push-answer", [create_tag, 1, tls, 128, "after"])
+    assert result.returncode == 0 and state["public"] and count(events, create_tag) == 1, (result, events)
+    result, events, state, _ = outage("wrong-tag-after-push-lost", [create_tag, 1, tls, 128, "after"])
+    assert result.returncode != 0 and count(events, create_tag) == 1 and not count(events, "gh release create"), (result, events)
+    assert rolled_back(state), state
+    result, events, state, _ = outage("refused-push", [create_tag, 1, "remote: error: GH013\nThe requested URL returned error: 403", 1, "before"])
+    assert result.returncode != 0 and count(events, create_tag) == 1 and rolled_back(state), (result, events)
+    result, events, state, _ = outage("outage-push-lasts", [create_tag, 99, tls, 128, "before"])
+    assert result.returncode != 0 and count(events, create_tag) == 3 and rolled_back(state), (result, events)
+
+    # Draft upload: never sent twice. A complete draft whose answer was lost passes the normal checks, anything else stops.
+    result, events, state, _ = outage("outage-create-answer", ["gh release create", 1, eof, 1, "after"])
+    assert result.returncode == 0 and state["public"] and count(events, "gh release create") == 1, (result, events)
+    result, events, state, _ = outage("outage-create", ["gh release create", 1, eof, 1, "before"])
+    assert result.returncode != 0 and count(events, "gh release create") == 1 and rolled_back(state), (result, events)
+    published(resume("outage-create", "resumed"), 0)
+    result, events, state, _ = outage(f"bad-asset-{name}-lost", ["gh release create", 1, eof, 1, "after"])
+    assert result.returncode != 0 and "draft assets must be exactly" in result.stderr and rolled_back(state), (result, state)
+
+    # Promotion: repeated only while the draft is still a draft and still newer than Latest.
+    result, events, state, log = outage("outage-promotion", ["--method PATCH", 1, eof, 1, "before"])
+    assert result.returncode == 0 and state["public"] and count(events, "--method PATCH") == 2, (result, events)
+    assert "promotion did not reach GitHub" in log, log
+    result, events, state, _ = outage("outage-promotion-answer", ["--method PATCH", 1, eof, 1, "after"])
+    assert result.returncode == 0 and state["public"] and count(events, "--method PATCH") == 1, (result, events)
+    result, events, state, _ = outage("latest-moved-after-lost-promotion", ["--method PATCH", 1, eof, 1, "before"])
+    assert result.returncode != 0 and "strictly newer than current Latest" in result.stderr, result
+    assert count(events, "--method PATCH") == 1 and rolled_back(state), (events, state)
+    result, events, state, _ = outage("outage-promotion-lasts", ["--method PATCH", 99, eof, 1, "before"])
+    assert result.returncode != 0 and count(events, "--method PATCH") == 3 and rolled_back(state), (result, events)
+
+    # Deletions during rollback are not repeated. The candidate stays and a resume reconciles what is left.
+    result, events, state, _ = outage("outage-rollback", ["--method PATCH", 99, eof, 1, "before"], ["--method DELETE", 1, eof, 1, "before"])
+    assert result.returncode != 0 and "rollback could not finish" in result.stderr, result
+    assert count(events, "--method DELETE") == 1 and state["draft"] and state["remote"], (events, state)
+    published(resume("outage-rollback", "resumed"), 0)
+    print("PASS interrupted tag push, upload and promotion reconcile with GitHub and are never repeated blindly")
 
     # --auto-l2 offline stub tests (6 groups).
     gate_nodes = root / "gate-nodes.conf"

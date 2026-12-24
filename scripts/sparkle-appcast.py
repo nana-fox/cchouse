@@ -11,11 +11,13 @@ from email.utils import format_datetime, parsedate_to_datetime
 import hashlib
 import html
 from html.parser import HTMLParser
+import io
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
+from typing import BinaryIO
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
@@ -44,6 +46,10 @@ ED_SIG_RE = re.compile(r"^[A-Za-z0-9+/]{86}==$")
 ED_PUB_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 
 SPARKLE_COMMENT_RE = re.compile(r"<!--\s*sparkle-(?:signatures|sign-warning):.*?-->", re.DOTALL)
+# sign_update appends this block; length covers every byte before it.
+SIGNATURE_BLOCK_RE = re.compile(
+    rb"<!-- sparkle-signatures:\nedSignature: ([A-Za-z0-9+/]{86}==)\nlength: ([1-9][0-9]*)\n-->\n?\Z"
+)
 DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -140,7 +146,7 @@ def _ed_decodepoint(data: bytes) -> tuple[int, int, int, int] | None:
     return (x, y, 1, (x * y) % _ED_P)
 
 
-def ed25519_verify_file(pub_bytes: bytes, file_path: Path, sig_bytes: bytes) -> bool:
+def ed25519_verify(pub_bytes: bytes, stream: BinaryIO, sig_bytes: bytes) -> bool:
     if len(pub_bytes) != 32 or len(sig_bytes) != 64:
         return False
     a_pt = _ed_decodepoint(pub_bytes)
@@ -151,12 +157,8 @@ def ed25519_verify_file(pub_bytes: bytes, file_path: Path, sig_bytes: bytes) -> 
     hasher = hashlib.sha512()
     hasher.update(sig_bytes[:32])
     hasher.update(pub_bytes)
-    with file_path.open("rb") as stream:
-        while True:
-            chunk = stream.read(1024 * 1024)
-            if not chunk:
-                break
-            hasher.update(chunk)
+    while chunk := stream.read(1024 * 1024):
+        hasher.update(chunk)
     k = int.from_bytes(hasher.digest(), "little") % _ED_L
     lhs = _ed_encodepoint(_ed_scalarmult(_ED_B, s_int))
     rhs = _ed_encodepoint(_ed_point_add(r_pt, _ed_scalarmult(a_pt, k)))
@@ -480,6 +482,42 @@ def atomic_write(path: Path, content: str) -> None:
         raise
 
 
+def verify_signed_appcast(argv: list[str]) -> int:
+    """Check an existing signed appcast with the App's public key: feed signature, newest item and its image."""
+    parser = argparse.ArgumentParser(prog="sparkle-appcast.py verify", description=verify_signed_appcast.__doc__)
+    parser.add_argument("appcast", type=Path)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--build", required=True)
+    parser.add_argument("--dmg", type=Path, required=True)
+    parser.add_argument("--public-key", required=True)
+    args = parser.parse_args(argv)
+
+    pub_bytes = decode_canonical_base64(args.public_key, 32, ED_PUB_RE, "--public-key")
+    raw = args.appcast.read_bytes()
+    block = SIGNATURE_BLOCK_RE.search(raw)
+    if not block or raw.count(b"sparkle-signatures:") != 1:
+        raise ValueError("appcast must carry exactly one signature block at its end")
+    signature = decode_canonical_base64(block[1].decode(), 64, ED_SIG_RE, "appcast signature")
+    if int(block[2]) != block.start() or not ed25519_verify(pub_bytes, io.BytesIO(raw[:block.start()]), signature):
+        raise ValueError("appcast signature does not match the App public key")
+
+    items, _ = load_previous_items(args.appcast)
+    item = items[0] if items else ET.Element("item")
+    enclosure = item.find("enclosure")
+    found = (item.findtext(f"{SPARKLE_PREFIX}shortVersionString"), item.findtext(f"{SPARKLE_PREFIX}version"),
+             enclosure.attrib["length"] if enclosure is not None else None)
+    expected = (args.version, args.build, str(args.dmg.stat().st_size))
+    if found != expected:
+        raise ValueError(f"newest appcast item is not this release: version, build and length {found}, expected {expected}")
+    dmg_signature = decode_canonical_base64(
+        enclosure.attrib[f"{SPARKLE_PREFIX}edSignature"], 64, ED_SIG_RE, "appcast item signature"
+    )
+    with args.dmg.open("rb") as stream:
+        if not ed25519_verify(pub_bytes, stream, dmg_signature):
+            raise ValueError("appcast item signature does not match the DMG")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True, help="Release version without leading v (e.g. 0.1.31)")
@@ -522,8 +560,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.public_key is not None:
         pub_bytes = decode_canonical_base64(args.public_key, 32, ED_PUB_RE, "--public-key")
-        if not ed25519_verify_file(pub_bytes, args.dmg, sig_bytes):
-            raise ValueError("EdDSA signature does not match --dmg and --public-key")
+        with args.dmg.open("rb") as stream:
+            if not ed25519_verify(pub_bytes, stream, sig_bytes):
+                raise ValueError("EdDSA signature does not match --dmg and --public-key")
 
     if not MIN_SYS_RE.fullmatch(args.min_system_version):
         raise ValueError(f"invalid --min-system-version: {args.min_system_version!r}")
@@ -581,6 +620,6 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        raise SystemExit(verify_signed_appcast(sys.argv[2:]) if sys.argv[1:2] == ["verify"] else main())
     except (OSError, ValueError) as exc:
         sys.exit(f"sparkle-appcast: {exc}")

@@ -22,7 +22,8 @@ SMOKE_COMPONENTS = ("cache", "download")
 SCRIPT_TESTS = ("scripts/tests/test-install-sh.sh", "scripts/tests/test-release.sh")
 SCRIPT_TEST_INPUTS = frozenset((
     *SCRIPT_TESTS, "install.sh", "scripts/release.sh", "scripts/release-acceptance.py", "scripts/release-test-stage.sh",
-    "scripts/run-shell-tests.py", "scripts/dmg-package.sh", "scripts/release-network.py", "scripts/sparkle-tools.sh",
+    "scripts/run-shell-tests.py", "scripts/dmg-package.sh", "scripts/release-network.py", "scripts/release-github.sh",
+    "scripts/sparkle-tools.sh",
     "scripts/sparkle-appcast.py", "scripts/privacy-audit.py", "scripts/release-tier.sh", "app/scripts/build-app.sh",
     "app/Resources/cchouse.entitlements", "app/Resources/Packages.gz",
 ))
