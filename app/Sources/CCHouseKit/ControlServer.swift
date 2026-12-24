@@ -852,7 +852,7 @@ final class ControlServer {
         case .ask(let snap):
             let shown = FolderPolicy.display(snap.realPath)
             return .failure(Refusal(data: ControlResponse.error(
-                "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「项目文件夹」里添加。",
+                "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「文件夹访问」里添加。",
                 code: "folder_unshared", extra: ["folder_path": shown, "share_token": AttachShare.token(snap.identity)])))
         case .unavailable:
             return .failure(Refusal(data: Self.cwdUnavailable))

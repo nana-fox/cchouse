@@ -253,7 +253,7 @@ final class ShareFenceCoordinator {
                             needsBindCleanup = false
                         }
                     } else if desired.enabled {
-                        for spec in specs { errors[spec.shareName] = "当前环境不支持「保持相同路径」" }
+                        for spec in specs { errors[spec.shareName] = "当前环境不支持「沿用 Mac 路径」" }
                     }
                     committed = Committed(bootID: boot, generation: tx.generation, names: names,
                                           samePathShares: active, samePathErrors: errors)

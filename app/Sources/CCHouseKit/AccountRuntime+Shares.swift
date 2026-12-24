@@ -22,7 +22,7 @@ extension AccountRuntime {
 
     func samePathError(for name: String) -> String? {
         guard config.samePath, vmState == .running else { return nil }
-        if let peer = shareFence.peer, !peer.supportsSamePath { return "当前环境不支持「保持相同路径」" }
+        if let peer = shareFence.peer, !peer.supportsSamePath { return "当前环境不支持「沿用 Mac 路径」" }
         return shareFence.committed?.samePathErrors[name]
     }
 

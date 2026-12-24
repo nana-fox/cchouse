@@ -176,8 +176,8 @@ private struct WorkspaceSidebar: View {
                                         .font(.cc(.status)).frame(width: 24, height: 24)
                                 }
                                 .buttonStyle(.borderless)
-                                .accessibilityLabel("管理扩展")
-                                .help("管理扩展")
+                                .accessibilityLabel(ExtensionsEntrySpec.title)
+                                .help(ExtensionsEntrySpec.title)
                                 .disabled(!model.canOpenExtensions)
                             }
                         }
@@ -251,7 +251,7 @@ private struct WorkspaceSidebar: View {
         .help(name)
         .contextMenu {
             Button("从侧栏隐藏") { model.setSidebarVisibility(false, for: item, in: rt) }
-            Button("管理扩展") { model.presentGlobalSheet(.extensions) }.disabled(!model.canOpenExtensions)
+            Button(ExtensionsEntrySpec.title) { model.presentGlobalSheet(.extensions) }.disabled(!model.canOpenExtensions)
         }
     }
     private func destination(_ tab: AppModel.Tab, _ icon: String) -> some View {

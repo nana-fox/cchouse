@@ -372,6 +372,12 @@ enum ExtensionsCardSpec {
     static let title = "扩展"
     static let manageTitle = "管理…"
     static let libraryUnreadable = "无法读取已安装的扩展"
+    static let settingsUnreadable = "扩展设置无法读取"
+
+    /// The one red line of an unreadable card. A service page also gets here when only this account's settings fail.
+    static func unreadableText(library: PluginLibrary?) -> String {
+        library == nil ? libraryUnreadable : settingsUnreadable
+    }
 
     enum Content: String, Encodable {
         /// No extension installed: the overview is unchanged.
@@ -546,7 +552,7 @@ struct PluginRowSpec: Encodable, Equatable {
         }
         switch f.phase {
         case .removing: return row(1, "正在移除…", on: f.enabled, enabled: false)
-        case .settingsUnreadable: return row(2, "扩展设置无法读取", red: true, on: false, enabled: false)
+        case .settingsUnreadable: return row(2, ExtensionsCardSpec.settingsUnreadable, red: true, on: false, enabled: false)
         case .notAllowed:
             return f.hostDirect ? row(4, "需要独立网络", on: false, enabled: false, remedy: .bind)
                 : row(3, "需绑定独立网络", on: false, enabled: false, remedy: .bind)
