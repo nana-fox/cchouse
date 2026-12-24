@@ -287,7 +287,7 @@ Mac 数据卷可用空间低于 5 GiB 时，工作区提示实际余量和保存
    - `AppDelegate` 使用 `NSHostingController`（开启 `sceneBridgingOptions = [.toolbars, .title]`），`toolbarStyle = .unifiedCompact`、`titlebarSeparatorStyle = .none`，禁止使用无 toolbar 桥接的纯 `NSHostingView` 手画顶栏。
    - `RootView` 使用原生 `NavigationSplitView` + `.listStyle(.sidebar)`，保留系统交通灯和侧栏折叠按钮。主导航用单色图标和常规字重，选中项用中等字重、中性灰底及辅助功能选中标记。
    - 侧栏宽度 168–250pt，建议 184pt。主导航为概览、浏览器、终端。仅在有可见的已安装扩展或读取故障提示时显示扩展分组和分隔线。
-   - 侧栏展开时，概览、浏览器和桌面应用使用整块显示区，收起时避开窗口控件，概览滚动内容不进入标题栏区域。macOS 15 及以上将终端目录与选项放在窗口工具栏。
+   - 侧栏展开时，概览、浏览器和桌面应用使用整块显示区，收起时避开窗口控件，概览和扩展服务页的滚动内容不进入标题栏区域。macOS 15 及以上将终端目录与选项放在窗口工具栏。
 2. **SDK 链接对齐**：
    - `app/scripts/build-app.sh` 在签名之前以 `xcrun vtool -set-build-version` 写入当前 Xcode SDK 版本（macOS ≥ 26），并用 `otool -l` 机械校验，防止 SwiftPM 隐式写入旧 SDK（如 `14.0`）导致系统降级成兼容外观并出现接缝台阶。
 3. **深 / 浅色自适应 Token**：

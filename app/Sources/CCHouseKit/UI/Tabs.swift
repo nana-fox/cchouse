@@ -59,10 +59,7 @@ struct OverviewView: View {
             .frame(maxWidth: .infinity)
         }
         .ignoresSafeArea(.container, edges: sidebarExpanded ? .top : [])
-        .overlay(alignment: .top) {
-            // The window controls sit over this page when collapsed, and a scroll view still draws under the title bar.
-            if !sidebarExpanded { Color.clear.frame(height: 0).background(Palette.canvas, ignoresSafeAreaEdges: .top) }
-        }
+        .titleBarCover(!sidebarExpanded)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
@@ -80,6 +77,13 @@ extension AccountRuntime {
 }
 
 extension View {
+    /// The window controls sit over the page when the sidebar is collapsed, and a scroll view still draws under the title bar.
+    func titleBarCover(_ covered: Bool) -> some View {
+        overlay(alignment: .top) {
+            if covered { Color.clear.frame(height: 0).background(Palette.canvas, ignoresSafeAreaEdges: .top) }
+        }
+    }
+
     /// A 概览 control: while the account refuses changes it is disabled and its help says why.
     func gated(_ control: OverviewSpec.Control, by spec: OverviewSpec, help: String = "") -> some View {
         disabled(!spec.isEnabled(control)).help(spec.disabledReason(control) ?? help)

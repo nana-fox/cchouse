@@ -546,7 +546,9 @@ struct WorkspaceView: View {
                         ScrollView {
                             ExtensionsCard(rt: rt, serviceID: id)
                                 .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
-                        }.id(id)
+                        }
+                        .titleBarCover(!sidebarExpanded)
+                        .id(id)
                     } else {
                         OverviewView(rt: rt, sidebarExpanded: sidebarExpanded)
                     }
