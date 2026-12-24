@@ -463,12 +463,36 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pending({gtk: files[gtk]})
 
+    def test_desktop_package_refresh_and_maintenance_accept_only_stock(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root).resolve()
+            files, _, _ = remap_managed_state(base)
+            path = base / "usr/local/bin/cch-desktop-package"
+            seed = (GUEST_IMAGE / "files" / path.name).read_bytes()
+            data, mode, _, _, legacy = files[path]
+            self.assertEqual(legacy, (hashlib.sha256(seed).hexdigest(),))
+            self.assertNotEqual(data, seed)
+            path.parent.mkdir(parents=True)
+            with patch.object(Path, "lstat", emulated_lstat(base)):
+                pending = upgrade["pending_files"]
+                # Pre-desktop images still receive the helper at maintenance time.
+                self.assertEqual(pending({path: files[path]}), [path])
+                path.write_bytes(seed)
+                path.chmod(mode)
+                self.assertEqual(pending({path: files[path]}), [path])
+                path.write_bytes(data)
+                self.assertEqual(pending({path: files[path]}), [])
+                path.write_bytes(seed + b"# custom\n")
+                with self.assertRaises(ValueError):
+                    pending({path: files[path]})
+
     def test_legacy_whitelist_shape_and_exclusions(self):
         legacy = upgrade["LEGACY"]
         self.assertEqual(
             set(legacy),
             {
                 "cch-chromium",
+                "cch-desktop-package",
                 "cch-desktop-session-probe",
                 "cch-portal-gtk.conf",
                 "cch-guestd.service",

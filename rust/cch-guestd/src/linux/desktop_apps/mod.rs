@@ -32,6 +32,10 @@ use crate::linux::{
 };
 use wire::{APP, Event, Kind, Operation, Purpose, Request};
 
+pub(super) fn package_pending() -> io::Result<bool> {
+    Ok(store::transaction_active()? || store::unsettled()?)
+}
+
 const STALE: &str = "stale_generation";
 const DENIED: &str = "not_allowed";
 const UNVERIFIED: &str = "stop_unverified";

@@ -1,19 +1,20 @@
-import importlib.machinery
-import importlib.util
 import os
+import runpy
 import shutil
 import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 source = Path(__file__).resolve().parents[1] / "files/cch-desktop-package"
-loader = importlib.machinery.SourceFileLoader("desktop_package", str(source))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-package = importlib.util.module_from_spec(spec)
-loader.exec_module(package)
+package = ModuleType("desktop_package")
+# Exercise the helper shipped by maintenance and guestd, including on new disks.
+upgrade = runpy.run_path(str(source.parents[1] / "cchbin/cch-upgrade"))
+helper = upgrade["desktop_package"](source.read_bytes())
+exec(compile(helper, str(source), "exec"), package.__dict__)
 
 
 class Plans(unittest.TestCase):
@@ -98,6 +99,165 @@ class Plans(unittest.TestCase):
                         b'CLAUDE_DESKTOP_ADD_REPO=false\nCLAUDE_DESKTOP_ADD_REPO=true\n'):
             with self.assertRaises(package.Unverified):
                 package.repo_opt_out(invalid)
+
+    def test_recovery_accepts_base_triggers_pending_only_in_manifest_precheck(self):
+        base = {"name": "libgtk-3-0t64", "version": "3.24.49-3", "architecture": "arm64"}
+        app = {"name": "claude-desktop", "version": "1.2.3-1", "architecture": "arm64",
+               "size": 123, "sha256": "a" * 64}
+
+        def run_tx(before_db, after_db, *, recovering, manifest=True, verified=True, audit=b"", check_fails=False):
+            with tempfile.TemporaryDirectory() as root:
+                work = Path(root)
+                stage = work / "stage"
+                stage.mkdir()
+                optout = work / "optout"
+                optout.write_bytes(b'CLAUDE_DESKTOP_ADD_REPO="false"\n')
+                plan = {
+                    "job_id": "1" * 32,
+                    "work": str(work),
+                    "stage": str(stage) if manifest else None,
+                    "manifest": {"packages": [app], "base_packages": [base],
+                                 "keyring_sha256": "b" * 64} if manifest else None,
+                    "old_version": "1.2.3-1",
+                    "expires": 9999999999,
+                    "permit": str(work / "permit"),
+                }
+                dbs = [before_db, before_db, after_db] if recovering else [before_db, after_db]
+
+                def fake_command(args, **kwargs):
+                    if args[:2] == ["/usr/bin/dpkg", "--audit"]:
+                        return subprocess.CompletedProcess(args, 0, stdout=audit)
+                    if args[:2] == ["/usr/bin/apt-get", "check"] and check_fails:
+                        raise subprocess.CalledProcessError(100, args)
+                    return subprocess.CompletedProcess(args, 0, stdout=b"")
+
+                with (
+                    patch.object(package, "installed", side_effect=dbs),
+                    patch.object(package, "configure_apt", return_value={}),
+                    patch.object(package, "conceal_runtime"),
+                    patch.object(package, "make_repository"),
+                    patch.object(package, "verify_recovery", side_effect=None if verified else package.Unverified),
+                    patch.object(package, "recover_dpkg"),
+                    patch.object(package, "execute_apt"),
+                    patch.object(package, "command", side_effect=fake_command),
+                    patch.object(package, "verified_payload", return_value={"identities": [], "sandbox": "/bin/true"}),
+                    patch.object(package, "atomic"),
+                    patch.object(package, "divert"),
+                    patch.object(package, "OPTOUT", optout),
+                ):
+                    return package.transaction(plan, recovering=recovering)
+
+        base_key = (base["name"], base["architecture"])
+        app_key = (app["name"], app["architecture"])
+        clean_after = {
+            base_key: (base["version"], "install ok installed"),
+            app_key: (app["version"], "install ok installed"),
+        }
+        triggers_before = {
+            base_key: (base["version"], "install ok triggers-pending"),
+            app_key: (app["version"], "install ok unpacked"),
+        }
+
+        # Verified manifest install recovery accepts matching base triggers-pending before apt,
+        # provided the final installed state is strictly install ok installed.
+        result = run_tx(triggers_before, clean_after, recovering=True)
+        self.assertEqual(result, {"identities": [], "sandbox": "/bin/true"})
+
+        self.assertEqual(run_tx({base_key: clean_after[base_key]}, clean_after, recovering=False), result)
+        with self.assertRaises(package.Unverified):
+            run_tx(triggers_before, clean_after, recovering=True, verified=False)
+
+        # Normal install must NOT accept triggers-pending on base packages.
+        with self.assertRaises(package.Unverified):
+            run_tx(triggers_before, clean_after, recovering=False)
+
+        # Both the application and base packages must finish fully installed.
+        for key in (base_key, app_key):
+            pending = (clean_after[key][0], "install ok triggers-pending")
+            with self.subTest(final=key), self.assertRaises(package.Unverified):
+                run_tx(triggers_before, {**clean_after, key: pending}, recovering=True)
+
+        # Other non-installed dpkg states (including half-configured) must be rejected.
+        for bad_state in (
+            "install ok half-configured",
+            "install ok triggers-awaited",
+            "install ok unpacked",
+            "install ok half-installed",
+            "deinstall ok config-files",
+            "deinstall ok not-installed",
+        ):
+            with self.assertRaises(package.Unverified, msg=bad_state):
+                run_tx({base_key: (base["version"], bad_state)}, clean_after, recovering=True)
+
+        # Missing base package, wrong version, or wrong architecture must be rejected.
+        for bad_before in (
+            {},
+            {base_key: ("3.24.49-4", "install ok triggers-pending")},
+            {(base["name"], "amd64"): (base["version"], "install ok triggers-pending")},
+        ):
+            with self.assertRaises(package.Unverified):
+                run_tx(bad_before, clean_after, recovering=True)
+
+        # Uninstall recovery must NOT accept triggers-pending on claude-desktop.
+        with self.assertRaises(package.Unverified):
+            run_tx(
+                {app_key: (app["version"], "install ok triggers-pending")},
+                {app_key: (app["version"], "deinstall ok not-installed")},
+                recovering=True,
+                manifest=False,
+            )
+
+        # dpkg --audit and apt-get check remain enforced during recovery.
+        with self.assertRaises(package.Unverified):
+            run_tx(triggers_before, clean_after, recovering=True, audit=b"triggers-pending\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_tx(triggers_before, clean_after, recovering=True, check_fails=True)
+
+    def test_recover_finishes_only_pending_base_triggers_when_apt_has_no_changes(self):
+        app = {"name": "claude-desktop", "version": "1.0", "architecture": "arm64", "sha256": "a" * 64}
+        base = [{"name": name, "version": "1", "architecture": arch}
+                for name, arch in (("libglib2.0-0t64", "arm64"), ("data", "all"), ("done", "arm64"))]
+        manifest = {"packages": [app], "base_packages": base}
+        for journal in ([], [Path("0001")]):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                plan = {"manifest": manifest, "work": tmp, "stage": tmp, "permit": str(work / "permit"),
+                        "expires": 1, "job_id": "1" * 32}
+                optout = work / "optout"
+                optout.write_bytes(b'CLAUDE_DESKTOP_ADD_REPO="false"\n')
+                db = {("claude-desktop", "arm64"): ("1.0", "install ok installed"),
+                      ("done", "arm64"): ("1", "install ok installed"),
+                      ("data", "all"): ("1", "install ok triggers-pending"),
+                      ("libglib2.0-0t64", "arm64"): ("1", "install ok triggers-pending")}
+                triggers = []
+
+                def command(args, **kwargs):
+                    output = b""
+                    if args[:2] == ["/usr/bin/dpkg", "--triggers-only"]:
+                        triggers.append(args[2:])
+                        self.assertEqual(args[2:], ["data", "libglib2.0-0t64:arm64"])
+                        for key in (("data", "all"), ("libglib2.0-0t64", "arm64")):
+                            db[key] = ("1", "install ok installed")
+                    elif args[:2] == ["/usr/bin/dpkg", "--audit"] and not triggers:
+                        output = b"triggers-pending\n"
+                    return subprocess.CompletedProcess(args, 0, stdout=output)
+
+                with (
+                    patch.object(Path, "iterdir", return_value=journal),
+                    patch.object(package, "installed", side_effect=db.copy),
+                    patch.object(package, "configure_apt", return_value={}),
+                    patch.object(package, "conceal_runtime"),
+                    patch.object(package, "make_repository"),
+                    patch.object(package, "verify_recovery"),
+                    patch.object(package, "command", side_effect=command),
+                    patch.object(package, "verified_payload", return_value={}),
+                    patch.object(package, "atomic"),
+                    patch.object(package, "set_repo_opt_out"),
+                    patch.object(package, "divert"),
+                    patch.object(package, "OPTOUT", optout),
+                ):
+                    self.assertEqual(package.transaction(plan, recovering=True), {})
+                self.assertEqual(len(triggers), 1)
 
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("dpkg-deb"), "requires root and Debian package tooling")
     def test_signed_digest_fixture_fails_debian_package_metadata(self):

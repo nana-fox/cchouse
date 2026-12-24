@@ -1,10 +1,14 @@
 use std::{
     collections::BTreeSet,
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -19,7 +23,7 @@ use super::{
     process::Identity,
     wire::{APP, Kind, hex, version_parts},
 };
-use crate::linux::state::boot_id;
+use crate::linux::{plugins::fs as safe, share::mount_id, state::boot_id};
 
 const LIMIT: u64 = 512 * 1024;
 const PACKAGE: &str = "/usr/local/bin/cch-desktop-package";
@@ -279,7 +283,16 @@ pub(super) fn recovery_identities(job: &Job) -> io::Result<BTreeSet<Identity>> {
     if !list.status.success() {
         return Err(invalid());
     }
-    for path in recovery_paths(&list.stdout, managed_diversion()?)? {
+    let paths = recovery_paths(&list.stdout, managed_diversion()?, || {
+        verify_empty_install(
+            job,
+            dpkg_status()?.as_deref(),
+            Path::new("/"),
+            0,
+            &mut identities,
+        )
+    })?;
+    for path in paths {
         let metadata = match path.symlink_metadata() {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -292,10 +305,124 @@ pub(super) fn recovery_identities(job: &Job) -> io::Result<BTreeSet<Identity>> {
     Ok(identities)
 }
 
-fn recovery_paths(list: &[u8], diverted: bool) -> io::Result<Vec<&Path>> {
+// dpkg has recorded the interrupted unpack, but has not published its file
+// list yet. Never infer an empty payload from a missing list alone.
+fn verify_empty_install(
+    job: &Job,
+    status: Option<&str>,
+    root: &Path,
+    owner: u32,
+    identities: &mut BTreeSet<Identity>,
+) -> io::Result<()> {
+    let target = job.target.as_ref().ok_or_else(invalid)?;
+    // db:Status-Abbrev iHR = install reinstreq half-installed.
+    if !job.dirty
+        || !matches!(job.state, JobState::Running | JobState::Failed)
+        || !matches!(job.kind, Kind::Install | Kind::Upgrade)
+        || version_parts(&target.version).is_none()
+        || !hex(&target.manifest_sha256, 64)
+        || status != Some(format!("iHR\tarm64\t{}", target.version).as_str())
+    {
+        return Err(invalid());
+    }
+    let root = safe::open_absolute(root)?;
+    let mount = mount_id(&root)?;
+    let lookup = |path: &str| -> io::Result<Option<File>> {
+        let mut node = root.try_clone()?;
+        for part in path[1..].split('/') {
+            node = match safe::open_node(&node, &CString::new(part)?) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                result => result?,
+            };
+            let meta = node.metadata()?;
+            if !meta.is_dir()
+                || meta.uid() != owner
+                || meta.mode() & 0o022 != 0
+                || mount_id(&node)? != mount
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Some(node))
+    };
+    for path in [
+        ENTRY,
+        REAL_ENTRY,
+        "/var/lib/dpkg/info/claude-desktop.list",
+        "/var/lib/dpkg/info/claude-desktop:arm64.list",
+    ] {
+        if lookup(path)?.is_some() {
+            return Err(invalid());
+        }
+    }
+
+    // Directories can be committed before dpkg publishes the file list.
+    // Share one budget across both roots and keep the original identities.
+    let mut remaining = 4096;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for path in ["/usr/lib/claude-desktop", "/opt/Claude Desktop"] {
+        if let Some(dir) = lookup(path)? {
+            partial_payload(&dir, mount, owner, 8, &mut remaining, deadline, identities)?;
+        }
+    }
+    Ok(())
+}
+
+fn partial_payload(
+    dir: &File,
+    mount: u64,
+    owner: u32,
+    depth: usize,
+    remaining: &mut usize,
+    deadline: Instant,
+    identities: &mut BTreeSet<Identity>,
+) -> io::Result<()> {
+    if depth == 0 || Instant::now() >= deadline {
+        return Err(invalid());
+    }
+    for item in fs::read_dir(safe::path(dir))? {
+        *remaining = remaining.checked_sub(1).ok_or_else(invalid)?;
+        let name = CString::new(item?.file_name().as_bytes())?;
+        // O_PATH | O_NOFOLLOW also works for an incomplete mode-0000 file.
+        let node = safe::open_node(dir, &name)?;
+        let meta = node.metadata()?;
+        if meta.uid() != owner || meta.mode() & 0o022 != 0 || mount_id(&node)? != mount {
+            return Err(invalid());
+        }
+        if meta.is_dir() {
+            partial_payload(
+                &node,
+                mount,
+                owner,
+                depth - 1,
+                remaining,
+                deadline,
+                identities,
+            )?;
+        } else if !meta.is_file() || meta.nlink() != 1 {
+            return Err(invalid());
+        } else if meta.mode() & 0o111 != 0 {
+            identities.insert(meta.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn recovery_paths(
+    list: &[u8],
+    diverted: bool,
+    verify_empty: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Vec<&Path>> {
+    if diverted && list == b"Package 'claude-desktop' does not contain any files (!)\n" {
+        verify_empty()?;
+        return Ok(Vec::new());
+    }
     let destination = format!("locally diverted to: {REAL_ENTRY}");
     let diversion = diversion_description();
-    std::str::from_utf8(list)
+    let paths = std::str::from_utf8(list)
         .map_err(|_| invalid())?
         .lines()
         .filter(|path| !diverted || (*path != destination && *path != diversion))
@@ -309,7 +436,11 @@ fn recovery_paths(list: &[u8], diverted: bool) -> io::Result<Vec<&Path>> {
                 path
             }))
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    if paths.is_empty() {
+        return Err(invalid());
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -317,7 +448,141 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_install_with_no_package_files() {
+        let empty = b"Package 'claude-desktop' does not contain any files (!)\n";
+        assert!(recovery_paths(empty, true, || Ok(())).unwrap().is_empty());
+        assert!(recovery_paths(empty, true, || Err(invalid())).is_err());
+        assert!(recovery_paths(empty, false, || Ok(())).is_err());
+        for other in [
+            &empty[..empty.len() - 1],
+            b"",
+            b"locally diverted to: /usr/bin/claude-desktop.cch-real\n",
+            b"Package 'another' does not contain any files (!)\n",
+            b"Package 'claude-desktop' does not contain any files (!)\n/usr/bin/extra\n",
+            b"Package 'claude-desktop' does not contain any files (!)\r\n",
+        ] {
+            assert!(recovery_paths(other, true, || Ok(())).is_err());
+        }
+    }
+
+    fn interrupted_install() -> Job {
+        serde_json::from_value(json!({
+            "job_id": "1".repeat(32), "kind": "install", "state": "running", "dirty": true,
+            "target": {"version": "1.0", "manifest_sha256": "2".repeat(64),
+                       "index_serial": 1, "index_sha256": "3".repeat(64), "expires": 1}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn empty_install_requires_matching_half_installed_target_and_absent_entries() {
+        let root = std::env::temp_dir().join(format!("cch-empty-install-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut job = interrupted_install();
+        let owner = root.metadata().unwrap().uid();
+        let check = |job: &Job, status: Option<&str>| {
+            verify_empty_install(job, status, &root, owner, &mut BTreeSet::new())
+        };
+        let status = Some("iHR\tarm64\t1.0");
+        assert!(check(&job, status).is_ok());
+        for wrong in [
+            None,
+            Some("ii \tarm64\t1.0"),
+            Some("iH \tarm64\t1.0"),
+            Some("iHR\tamd64\t1.0"),
+            Some("iHR\tarm64\t1.1"),
+        ] {
+            assert!(check(&job, wrong).is_err());
+        }
+        for name in [
+            ENTRY,
+            REAL_ENTRY,
+            "/usr/lib/claude-desktop",
+            "/opt/Claude Desktop",
+            "/var/lib/dpkg/info/claude-desktop.list",
+        ] {
+            let path = root.join(&name[1..]);
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(path.parent().unwrap())
+                .unwrap();
+            fs::write(&path, b"existing file").unwrap();
+            assert!(check(&job, status).is_err());
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("missing", &path).unwrap();
+            assert!(check(&job, status).is_err());
+            fs::remove_file(&path).unwrap();
+        }
+        job.dirty = false;
+        assert!(check(&job, status).is_err());
+        job.dirty = true;
+        job.kind = Kind::Uninstall;
+        assert!(check(&job, status).is_err());
+        job.kind = Kind::Install;
+        job.target = None;
+        assert!(check(&job, status).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_unpack_collects_partial_executables_without_following_links() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("cch-unpack-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let job = interrupted_install();
+        let status = Some("iHR\tarm64\t1.0");
+        let owner = root.metadata().unwrap().uid();
+        let mkdir = |path: &Path| {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(path)
+                .unwrap();
+        };
+        let app = root.join("usr/lib/claude-desktop");
+        mkdir(&app);
+        for (name, mode) in [
+            ("LICENSES.chromium.html.dpkg-new", 0o644),
+            ("chrome-sandbox.dpkg-new", 0o4755),
+            ("chrome_100_percent.pak.dpkg-new", 0o000),
+        ] {
+            let path = app.join(name);
+            fs::write(&path, b"partial").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let old = Identity::from(root.metadata().unwrap());
+        let mut ids = BTreeSet::from([old]);
+        let sandbox = Identity::from(app.join("chrome-sandbox.dpkg-new").metadata().unwrap());
+        verify_empty_install(&job, status, &root, owner, &mut ids).unwrap();
+        assert!(ids == BTreeSet::from([old, sandbox]));
+
+        let nested = root.join("opt/Claude Desktop/sub");
+        mkdir(&nested);
+        let binary = nested.join("app");
+        fs::copy(app.join("chrome-sandbox.dpkg-new"), &binary).unwrap();
+        verify_empty_install(&job, status, &root, owner, &mut ids).unwrap();
+        assert!(ids.contains(&Identity::from(binary.metadata().unwrap())));
+        let link = app.join("link");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+        assert!(verify_empty_install(&job, status, &root, owner, &mut ids).is_err());
+        fs::remove_file(link).unwrap();
+
+        let dir = safe::open_absolute(&app).unwrap();
+        let mount = mount_id(&dir).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(partial_payload(&dir, mount, owner, 8, &mut 2, deadline, &mut ids).is_err());
+        assert!(partial_payload(&dir, mount, owner, 8, &mut 3, Instant::now(), &mut ids).is_err());
+        mkdir(&app.join("sub"));
+        assert!(partial_payload(&dir, mount, owner, 1, &mut 4, deadline, &mut ids).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn interrupted_recovery_scans_real_dpkg_divert_paths() {
+        let recovery_paths = |list, diverted| recovery_paths(list, diverted, || Err(invalid()));
         let listing = b"/.\n/usr/bin/claude-desktop\nlocally diverted to: /usr/bin/claude-desktop.cch-real\n/usr/lib/claude-desktop/app\nlocal diversion of /usr/bin/claude-desktop to /usr/bin/claude-desktop.cch-real\n";
         assert_eq!(
             recovery_paths(listing, true).unwrap(),
@@ -367,7 +632,7 @@ pub(super) fn installed_record() -> io::Result<Option<Installed>> {
     Ok(installed)
 }
 
-pub(super) fn dpkg() -> io::Result<Option<String>> {
+fn dpkg_status() -> io::Result<Option<String>> {
     let output = Command::new("/usr/bin/dpkg-query")
         .env_clear()
         .env("LC_ALL", "C")
@@ -387,6 +652,13 @@ pub(super) fn dpkg() -> io::Result<Option<String>> {
     }
     let text = std::str::from_utf8(&output.stdout).map_err(|_| invalid())?;
     let line = text.strip_suffix('\n').ok_or_else(invalid)?;
+    Ok(Some(line.to_owned()))
+}
+
+pub(super) fn dpkg() -> io::Result<Option<String>> {
+    let Some(line) = dpkg_status()? else {
+        return Ok(None);
+    };
     let fields = line.split('\t').collect::<Vec<_>>();
     match fields.as_slice() {
         ["ii ", "arm64", version] if version_parts(version).is_some() => {

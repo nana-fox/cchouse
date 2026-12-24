@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +16,9 @@ assert subprocess.check_output(["dpkg", "--print-architecture"]).strip() == b"ar
 assert not Path("/usr/bin/claude-desktop").exists()
 helper = "/usr/local/bin/cch-desktop-package"
 seed = Path(__file__).resolve().parents[1] / "files"
-subprocess.run(["install", str(seed / "cch-desktop-package"), helper], check=True)
+upgrade = runpy.run_path(str(seed.parent / "cchbin/cch-upgrade"))
+Path(helper).write_bytes(upgrade["desktop_package"]((seed / "cch-desktop-package").read_bytes()))
+Path(helper).chmod(0o755)
 subprocess.run(["install", str(seed / "cch-policy-rc-placeholder"), "/usr/sbin/policy-rc.d"], check=True)
 key = b"cchouse synthetic keyring bytes\n"
 keyring = Path("/usr/share/keyrings/claude-desktop-archive-keyring.asc")

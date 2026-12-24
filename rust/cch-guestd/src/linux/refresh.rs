@@ -24,6 +24,7 @@ use std::{
         },
     },
     path::Path,
+    sync::LazyLock,
 };
 
 #[cfg(target_os = "linux")]
@@ -106,6 +107,36 @@ pub(crate) struct RefreshSummary {
 }
 
 const CCH_CHROMIUM_BYTES: &[u8] = include_bytes!("../../../../guest-image/files/cch-chromium");
+// The locked base image still seeds the old helper. Only transform the
+// embedded source. The stock refresh checks the on-disk hash before writing.
+const PACKAGE_SEED: &str = include_str!("../../../../guest-image/files/cch-desktop-package");
+const PACKAGE_PRECHECK: &str = r#"        if recovering and manifest:
+            verify_recovery(plan)
+
+        def base_ready(item):
+            name, version, arch = item
+            return exact(before, item) or (
+                recovering and manifest and before.get((name, arch)) == (version, "install ok triggers-pending")
+            )
+
+        if not all(base_ready(item) for item in base):"#;
+const PACKAGE_TRIGGERS: &str = r#"    # APT does not invoke dpkg for a no-op install, even with pending base triggers.
+    if all(exact(before, identity(item)) for item in packages):
+        pending = sorted(
+            name if arch == "all" else f"{name}:{arch}"
+            for name, version, arch in map(identity, plan["manifest"]["base_packages"])
+            if before.get((name, arch)) == (version, "install ok triggers-pending")
+        )
+        if pending:
+            set_repo_opt_out()
+            divert(True)
+            command(["/usr/bin/dpkg", "--triggers-only", *pending])
+            return
+    if not interrupted:"#;
+static DESKTOP_PACKAGE: LazyLock<String> = LazyLock::new(|| {
+    PACKAGE_SEED.replace("        if not all(exact(before, item) for item in base):", PACKAGE_PRECHECK)
+        .replace("    if not interrupted:", PACKAGE_TRIGGERS)
+});
 const CCH_DESKTOP_SESSION_PROBE_BYTES: &[u8] =
     include_bytes!("../../../../guest-image/files/cch-desktop-session-probe");
 const CCH_DESKTOP_MEMORY_CONF_BYTES: &[u8] =
@@ -120,7 +151,7 @@ const SESSION_SLICE_SHA256: &str =
 const SESSION_SLICE_STOCK_SHA256: &[&str] = &[SESSION_SLICE_SHA256];
 
 /// Allowlisted stock guest files managed on boot.
-pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
+static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
     ManagedFile {
         rel_path: "usr/local/bin/cch-chromium",
         ownership: Ownership::Root,
@@ -142,6 +173,17 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         known_stock_sha256: &[
             "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
             "871064f1746b11a71506d249d07ba79dafd913f5432941e91e6c80cca8a2cced",
+        ],
+        post_refresh: PostRefresh::None,
+    },
+    ManagedFile {
+        rel_path: "usr/local/bin/cch-desktop-package",
+        ownership: Ownership::Root,
+        mode: 0o755,
+        target_bytes: DESKTOP_PACKAGE.as_bytes(),
+        known_stock_sha256: &[
+            "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
+            "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -210,13 +252,30 @@ pub(crate) const MANAGED_FILES: &[ManagedFile] = &[
         ],
         post_refresh: PostRefresh::OpenboxReconfigure,
     },
-];
+]);
 
-/// Refreshes managed stock guest files on normal boot without ever blocking or aborting startup.
+// Recovery audits systemd units against the pre-interruption snapshot.
+// Both boot modes may refresh the helper, but must leave that snapshot valid.
+fn boot_files(maintenance: bool, pending: io::Result<bool>) -> &'static [ManagedFile] {
+    match pending {
+        Ok(true) => MANAGED_FILES
+            .iter()
+            .find(|entry| entry.rel_path == "usr/local/bin/cch-desktop-package")
+            .map_or(&[], std::slice::from_ref),
+        Ok(false) if !maintenance => &MANAGED_FILES,
+        _ => &[],
+    }
+}
+
+/// Refreshes stock files before the desktop recovery loop starts.
 #[cfg(target_os = "linux")]
-pub(super) fn refresh_stock_files(user: &Arc<GuestUser>) {
+pub(super) fn refresh_stock_files(user: &Arc<GuestUser>, maintenance: bool) {
     // SAFETY: geteuid() has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let entries = boot_files(maintenance, super::desktop_apps::package_pending());
+    if entries.is_empty() {
         return;
     }
     let guest_home_rel = match user.home.strip_prefix("/") {
@@ -235,7 +294,7 @@ pub(super) fn refresh_stock_files(user: &Arc<GuestUser>) {
     let summary = refresh_all_with(
         Path::new("/"),
         guest_home_rel,
-        MANAGED_FILES,
+        entries,
         ids,
         run_as_guest_user_linux,
     );
@@ -862,6 +921,10 @@ mod tests {
             "cch-desktop-session-probe",
         ),
         (
+            "usr/local/bin/cch-desktop-package",
+            "cch-desktop-package",
+        ),
+        (
             "etc/systemd/user/app.slice.d/90-cch-desktop.conf",
             "cch-desktop-memory.conf",
         ),
@@ -911,13 +974,22 @@ mod tests {
                 files_dir.join(source_name)
             };
             let disk_bytes = fs::read(&source).unwrap();
-            assert_eq!(
-                entry.target_bytes,
-                disk_bytes.as_slice(),
-                "manifest bytes diverged from {}", source.display()
-            );
+            let current_hash = sha256_hex(entry.target_bytes);
+            if *source_name == "cch-desktop-package" {
+                // Maintenance pins its generated bytes to this same digest.
+                let upgrade = include_str!("../../../../guest-image/cchbin/cch-upgrade");
+                assert_eq!(disk_bytes, PACKAGE_SEED.as_bytes());
+                assert!(upgrade.contains(PACKAGE_PRECHECK));
+                assert!(upgrade.contains(PACKAGE_TRIGGERS));
+                assert!(upgrade.contains(&format!("DESKTOP_PACKAGE_SHA256 = \"{current_hash}\"")));
+            } else {
+                assert_eq!(
+                    entry.target_bytes,
+                    disk_bytes.as_slice(),
+                    "manifest bytes diverged from {}", source.display()
+                );
+            }
 
-            let current_hash = sha256_hex(&disk_bytes);
             assert!(
                 entry.known_stock_sha256.contains(&current_hash.as_str()),
                 "current stock hash {current_hash} missing from known_stock_sha256 for {rel_path}"
@@ -1391,7 +1463,7 @@ mod tests {
         let root = TempRoot::new("full-manifest");
         let ids = current_ids();
         let mut before_inodes = Vec::new();
-        for entry in MANAGED_FILES {
+        for entry in MANAGED_FILES.iter() {
             let rel = match entry.ownership {
                 Ownership::Root => entry.rel_path.to_owned(),
                 Ownership::GuestUser => format!("home/claude/{}", entry.rel_path),
@@ -1403,7 +1475,7 @@ mod tests {
         let summary = refresh_all_with(
             &root.0,
             Path::new("home/claude"),
-            MANAGED_FILES,
+            &MANAGED_FILES,
             ids,
             |_, _, work| work(),
         );
@@ -1417,6 +1489,39 @@ mod tests {
 
         for (path, ino) in before_inodes {
             assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), ino);
+        }
+    }
+
+    #[test]
+    fn pending_package_defers_unit_changes_until_the_next_normal_boot() {
+        for maintenance in [false, true] {
+            let root = TempRoot::new("pending-package");
+            let helper = root.write_file("usr/local/bin/cch-desktop-package", PACKAGE_SEED.as_bytes(), 0o755);
+            let unit = root.write_file(
+                "etc/systemd/user/xdg-desktop-portal-gtk.service.d/90-cch-desktop.conf",
+                CCH_SESSION_SLICE_CONF_BYTES,
+                0o644,
+            );
+            let boot = |maintenance, pending| {
+                refresh_all_with(
+                    &root.0,
+                    Path::new("home/claude"),
+                    boot_files(maintenance, pending),
+                    current_ids(),
+                    |_, _, work| work(),
+                )
+            };
+            let summary = boot(maintenance, Ok(true));
+            assert_eq!(fs::read(&unit).unwrap(), CCH_SESSION_SLICE_CONF_BYTES);
+            assert_eq!(fs::read(&helper).unwrap(), DESKTOP_PACKAGE.as_bytes());
+            assert_eq!(summary.refreshed, 1);
+            assert_eq!(summary.missing, 0);
+            assert!(!summary.systemd_user_reload);
+            assert_eq!(boot(true, Ok(false)).refreshed, 0);
+            assert_eq!(boot(false, Err(io::Error::other("unknown"))).refreshed, 0);
+            assert_eq!(fs::read(&unit).unwrap(), CCH_SESSION_SLICE_CONF_BYTES);
+            assert!(boot(false, Ok(false)).systemd_user_reload);
+            assert_eq!(fs::read(&unit).unwrap(), include_bytes!("cch-portal-gtk.conf"));
         }
     }
 
@@ -1490,7 +1595,7 @@ mod tests {
         assert!(!second.systemd_user_reload);
 
         // Every /etc/systemd/user/** entry in MANAGED_FILES must trigger SystemdUserReload.
-        for managed in MANAGED_FILES {
+        for managed in MANAGED_FILES.iter() {
             if managed.rel_path.starts_with("etc/systemd/user/") {
                 assert_eq!(
                     managed.post_refresh,
@@ -1634,5 +1739,47 @@ mod tests {
             checked_legacy >= 3,
             "expected at least cch-chromium, cch-desktop-session-probe, and openbox-rc.xml in LEGACY cross-check"
         );
+    }
+
+    #[test]
+    fn desktop_package_helper_refresh_matches_only_known_stock_and_preserves_missing_or_custom() {
+        const OLD_HELPER_SHA256: &str =
+            "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9";
+
+        let entry = MANAGED_FILES
+            .iter()
+            .find(|item| item.rel_path == "usr/local/bin/cch-desktop-package")
+            .expect("cch-desktop-package must be registered in MANAGED_FILES");
+        assert_eq!(entry.ownership, Ownership::Root);
+        assert_eq!(entry.mode, 0o755);
+        assert_eq!(entry.post_refresh, PostRefresh::None);
+        assert_eq!(
+            entry.known_stock_sha256,
+            &[OLD_HELPER_SHA256, sha256_hex(entry.target_bytes).as_str()]
+        );
+
+        let root = TempRoot::new("desktop-package-helper");
+        let ids = current_ids();
+        let refresh =
+            || refresh_entry_in_root(&root.0, Path::new("home/claude"), entry, ids).unwrap();
+
+        // Missing parent directory and missing file must both be skipped without creating anything.
+        assert_eq!(refresh(), RefreshOutcome::Missing);
+        assert!(!root.0.join("usr").exists());
+        root.mkdir("usr/local/bin", 0o755);
+        assert_eq!(refresh(), RefreshOutcome::Missing);
+        assert!(!root.0.join(entry.rel_path).exists());
+
+        // Unknown-origin / user-modified helper must be preserved untouched.
+        let custom = b"#!/usr/bin/python3 -I\n# custom local helper\n";
+        let path = root.write_file(entry.rel_path, custom, 0o755);
+        assert_eq!(refresh(), RefreshOutcome::UserModified);
+        assert_eq!(fs::read(&path).unwrap(), custom);
+
+        assert_eq!(sha256_hex(PACKAGE_SEED.as_bytes()), OLD_HELPER_SHA256);
+        fs::write(&path, PACKAGE_SEED).unwrap();
+        assert_eq!(refresh(), RefreshOutcome::Refreshed);
+        assert_eq!(fs::read(&path).unwrap(), entry.target_bytes);
+        assert_eq!(refresh(), RefreshOutcome::UpToDate);
     }
 }

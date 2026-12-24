@@ -51,9 +51,9 @@ pub fn run() -> io::Result<()> {
         .build()?
         .block_on(async {
             let maintenance = desktop_apps::maintenance();
+            refresh::refresh_stock_files(&user, maintenance);
             if !maintenance {
                 chromium_policy::ensure_managed_policy();
-                refresh::refresh_stock_files(&user);
                 let share_user = Arc::clone(&user);
                 tokio::spawn(async move { share::mount_on_start(&share_user).await });
                 state.plugins.start(user.home.clone());
