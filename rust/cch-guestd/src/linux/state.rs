@@ -57,7 +57,33 @@ pub(crate) struct Fence {
     shares: BTreeMap<String, Option<u64>>,
     active_binds: BTreeMap<String, VerifiedBind>,
     /// Guest-visible nodes observed before the host was allowed to replace the share table.
-    previous_inodes: BTreeMap<String, u64>,
+    previous: BTreeMap<String, PreviousShare>,
+}
+
+/// A denied open is neither proof of absence nor an inode. Keep all observed
+/// candidates across unconfirmed replacements until a successful commit.
+#[derive(Clone, Default)]
+struct PreviousShare {
+    inodes: BTreeSet<u64>,
+    denied: bool,
+}
+
+impl PreviousShare {
+    fn observe(&mut self, inode: u64) {
+        // An initially unknown baseline cannot be recovered by a later scan:
+        // the host may already have replaced the share in the meantime.
+        if !self.denied || !self.inodes.is_empty() {
+            self.inodes.insert(inode);
+        }
+    }
+
+    fn accepts(&self, share: &ExpectedShare, inode: u64) -> bool {
+        let has_birth = share.expected_btime_sec.is_some() && share.expected_btime_nsec.is_some();
+        if self.denied && (self.inodes.is_empty() || !share.require_new_inode || !has_birth) {
+            return false;
+        }
+        !share.require_new_inode || !self.inodes.contains(&inode)
+    }
 }
 
 impl Fence {
@@ -162,17 +188,17 @@ impl GuestState {
         fence.active = None;
         fence.pending = None;
         fence.active_binds.clear();
-        fence.previous_inodes.extend(
-            committed
-                .into_iter()
-                .filter_map(|(name, ino)| ino.map(|ino| (name, ino))),
-        );
+        for (name, inode) in committed {
+            if let Some(inode) = inode {
+                fence.previous.entry(name).or_default().observe(inode);
+            }
+        }
         let root = self.share_root.clone();
         let guest_home = self.git_guest_home.clone();
         let pending = (tx_id.clone(), generation);
         tokio::task::spawn_blocking(move || {
             sync_gitconfig(guest_home.as_deref(), &fence);
-            fence.previous_inodes.extend(snapshot_inodes(&root)?);
+            snapshot_inodes(&root, &mut fence.previous)?;
             fence.pending = Some(pending);
             Ok::<_, io::Error>(())
         })
@@ -245,14 +271,14 @@ impl GuestState {
             return Err(invalid("share fence transaction mismatch"));
         }
         fence.shares = self
-            .verify_shares(expected, &fence.previous_inodes)
+            .verify_shares(expected, &fence.previous)
             .await?
             .into_iter()
             .map(|(name, ino)| (name, Some(ino)))
             .collect();
         fence.active = Some(generation);
         fence.pending = None;
-        fence.previous_inodes.clear();
+        fence.previous.clear();
         let guest_home = self.git_guest_home.clone();
         tokio::task::spawn_blocking(move || sync_gitconfig(guest_home.as_deref(), &fence))
             .await
@@ -267,21 +293,21 @@ impl GuestState {
     async fn verify_shares(
         &self,
         expected: Vec<ExpectedShare>,
-        previous_inodes: &BTreeMap<String, u64>,
+        previous: &BTreeMap<String, PreviousShare>,
     ) -> io::Result<BTreeMap<String, u64>> {
         let deadline = Instant::now() + SHARE_RETRY;
         let expected = Arc::<[ExpectedShare]>::from(expected);
-        let previous_inodes = Arc::new(previous_inodes.clone());
+        let previous = Arc::new(previous.clone());
         timeout_at(deadline, async {
             if self.drop_caches {
                 drop_caches().await?;
             }
             loop {
                 let expected = Arc::clone(&expected);
-                let previous_inodes = Arc::clone(&previous_inodes);
+                let previous = Arc::clone(&previous);
                 let root = self.share_root.clone();
                 let verified = tokio::task::spawn_blocking(move || {
-                    verify_snapshot(&root, &expected, &previous_inodes)
+                    verify_snapshot(&root, &expected, &previous)
                 })
                 .await
                 .map_err(io::Error::other)?;
@@ -337,6 +363,8 @@ fn open_share_root(root: &Path) -> io::Result<OwnedFd> {
 }
 
 fn open_share_dir(root: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    #[cfg(test)]
+    tests::check_open(root, name)?;
     let name = CString::new(name).map_err(|_| invalid("share name contains NUL"))?;
     open_dir(root.as_raw_fd(), &name)
 }
@@ -373,23 +401,32 @@ fn birth_time(dir: &OwnedFd) -> io::Result<(i64, u32)> {
     Ok((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec))
 }
 
-fn snapshot_inodes(root: &Path) -> io::Result<BTreeMap<String, u64>> {
+fn snapshot_inodes(root: &Path, previous: &mut BTreeMap<String, PreviousShare>) -> io::Result<()> {
     let root = match open_share_root(root) {
         Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let mut inodes = BTreeMap::new();
-    // Enumerate the same pinned root used for the no-follow opens below.
+    // Update in place: a later enumeration or stat failure must not lose a denied name.
     for entry in fs::read_dir(format!("/proc/self/fd/{}", root.as_raw_fd()))? {
         let name = entry?.file_name();
         let Some(name) = name.to_str().filter(|name| is_share_name(name)) else {
             continue;
         };
-        match open_share_dir(&root, name).and_then(|dir| directory_stat(&dir)) {
-            Ok(stat) => {
-                inodes.insert(name.into(), stat.st_ino);
+        let stat = match open_share_dir(&root, name) {
+            // VirtioFS can still enumerate a moved share while denying openat.
+            // Commit must verify its replacement or see ENOENT for this exact name.
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                previous.entry(name.into()).or_default().denied = true;
+                continue;
             }
+            opened => opened.and_then(|dir| directory_stat(&dir)),
+        };
+        match stat {
+            Ok(stat) => previous
+                .entry(name.into())
+                .or_default()
+                .observe(stat.st_ino),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -398,15 +435,15 @@ fn snapshot_inodes(root: &Path) -> io::Result<BTreeMap<String, u64>> {
             Err(error) => return Err(error),
         }
     }
-    Ok(inodes)
+    Ok(())
 }
 
 fn verify_snapshot(
     root: &Path,
     expected: &[ExpectedShare],
-    previous_inodes: &BTreeMap<String, u64>,
+    previous: &BTreeMap<String, PreviousShare>,
 ) -> io::Result<BTreeMap<String, u64>> {
-    if expected.is_empty() && previous_inodes.is_empty() {
+    if expected.is_empty() && previous.is_empty() {
         return Ok(BTreeMap::new());
     }
     let root = open_share_root(root)?;
@@ -415,12 +452,13 @@ fn verify_snapshot(
     for share in expected {
         let dir = open_share_dir(&root, &share.share_name)?;
         let stat = directory_stat(&dir)?;
-        let previous = previous_inodes.get(&share.share_name).copied();
         if stat.st_dev != root_dev
             || share
                 .host_ino
                 .is_some_and(|expected| stat.st_ino != expected)
-            || (share.require_new_inode && previous == Some(stat.st_ino))
+            || previous
+                .get(&share.share_name)
+                .is_some_and(|old| !old.accepts(share, stat.st_ino))
         {
             return Err(invalid("share device or inode is unverified"));
         }
@@ -431,10 +469,7 @@ fn verify_snapshot(
         }
         verified.insert(share.share_name.clone(), stat.st_ino);
     }
-    for name in previous_inodes
-        .keys()
-        .filter(|name| !verified.contains_key(*name))
-    {
+    for name in previous.keys().filter(|name| !verified.contains_key(*name)) {
         match open_share_dir(&root, name) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -769,15 +804,16 @@ pub(crate) mod tests {
             .unwrap();
         let fence = state.fence().await;
         assert_eq!(fence.expected_inode("repo", 1), Some(Some(new_inode)));
-        assert!(fence.previous_inodes.is_empty());
+        assert!(fence.previous.is_empty());
         drop(fence);
 
         // A short disappearance before the next begin cannot erase the committed baseline.
         fs::rename(&repo, retired.0.join("new")).unwrap();
         state.fence_begin(BOOT, "next".into(), 2).await.unwrap();
-        assert_eq!(
-            state.fence().await.previous_inodes.get("repo"),
-            Some(&new_inode)
+        assert!(
+            state.fence().await.previous["repo"]
+                .inodes
+                .contains(&new_inode)
         );
     }
 
@@ -818,6 +854,235 @@ pub(crate) mod tests {
             fs::metadata("/proc").unwrap().dev()
         );
         assert!(verify_snapshot(root, &[share("proc")], &BTreeMap::new()).is_err());
+    }
+
+    // Scoped to the fixture, even on blocking worker threads. chmod cannot
+    // reproduce VirtioFS EPERM and is ineffective when running as root.
+    pub(super) fn check_open(root: &OwnedFd, name: &str) -> io::Result<()> {
+        if name == "beta" {
+            let path = fs::read_link(format!("/proc/self/fd/{}", root.as_raw_fd()))?;
+            for (marker, code) in [
+                (".simulate-eperm", libc::EPERM),
+                (".simulate-eacces", libc::EACCES),
+            ] {
+                if path.join(marker).is_file() {
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn replacement(beta: &Path) -> ExpectedShare {
+        let (sec, nsec) = birth_time(&open_share_root(beta).unwrap()).unwrap();
+        ExpectedShare {
+            require_new_inode: true,
+            expected_btime_sec: Some(sec),
+            expected_btime_nsec: Some(nsec),
+            ..share("beta")
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_known_share_requires_a_fresh_inode_and_verified_birth() {
+        let scratch = Scratch::new("denied-new");
+        let retired = Scratch::new("denied-old");
+        let root = &scratch.0;
+        let beta = root.join("beta");
+        fs::create_dir(&beta).unwrap();
+        let state = state(root);
+        open_fence(&state, 1, &["beta"]).await;
+
+        for generation in [2, 3] {
+            let marker = root.join(".simulate-eperm");
+            fs::write(&marker, b"").unwrap();
+            state
+                .fence_begin(BOOT, "replace".into(), generation)
+                .await
+                .unwrap();
+            fs::remove_file(marker).unwrap();
+            let fence = state.fence().await;
+            let check = |item| verify_snapshot(root, &[item], &fence.previous);
+            assert!(check(replacement(&beta)).is_err());
+            fs::rename(&beta, retired.0.join(generation.to_string())).unwrap();
+            fs::create_dir(&beta).unwrap();
+            let next = replacement(&beta);
+            assert!(
+                check(ExpectedShare {
+                    require_new_inode: false,
+                    ..next.clone()
+                })
+                .is_err()
+            );
+            assert!(
+                check(ExpectedShare {
+                    require_new_inode: true,
+                    ..share("beta")
+                })
+                .is_err()
+            );
+            assert!(
+                check(ExpectedShare {
+                    expected_btime_nsec: Some(
+                        (next.expected_btime_nsec.unwrap() + 1) % 1_000_000_000
+                    ),
+                    ..next.clone()
+                })
+                .is_err()
+            );
+            drop(fence);
+            state
+                .fence_commit(BOOT, "replace".into(), generation, vec![next])
+                .await
+                .unwrap();
+            let fence = state.fence().await;
+            assert!(fence.previous.is_empty());
+            assert_eq!(
+                fence.expected_inode("beta", generation),
+                Some(Some(fs::metadata(&beta).unwrap().ino()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_name_survives_failed_scan_and_superseded_transaction() {
+        let scratch = Scratch::new("denied-retry");
+        let root = &scratch.0;
+        let beta = root.join("beta");
+        fs::create_dir(&beta).unwrap();
+        let state = state(root);
+        fs::write(root.join(".simulate-eperm"), b"").unwrap();
+        state.fence_begin(BOOT, "first".into(), 1).await.unwrap();
+        fs::rename(root.join(".simulate-eperm"), root.join(".simulate-eacces")).unwrap();
+        let error = state.fence_begin(BOOT, "bad".into(), 2).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        fs::remove_file(root.join(".simulate-eacces")).unwrap();
+        fs::remove_dir(&beta).unwrap();
+        fs::write(&beta, b"file").unwrap();
+        state.fence_begin(BOOT, "file".into(), 3).await.unwrap();
+        assert!(verify_snapshot(root, &[], &state.fence().await.previous).is_err());
+        fs::remove_file(&beta).unwrap();
+        symlink(root, &beta).unwrap();
+        state.fence_begin(BOOT, "link".into(), 4).await.unwrap();
+        assert!(verify_snapshot(root, &[], &state.fence().await.previous).is_err());
+        fs::remove_file(&beta).unwrap();
+        assert!(
+            state
+                .fence_commit(BOOT, "file".into(), 3, vec![])
+                .await
+                .is_err()
+        );
+        assert!(state.fence().await.previous.contains_key("beta"));
+        state
+            .fence_commit(BOOT, "link".into(), 4, vec![])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fence_denied_beta_requires_confirmed_removal_before_admitting_gamma() {
+        let scratch = Scratch::new("denied-committed");
+        let root = &scratch.0;
+        let beta = root.join("beta");
+        fs::create_dir(root.join("alpha")).unwrap();
+        fs::create_dir(&beta).unwrap();
+        let state = state(root);
+        open_fence(&state, 1, &["alpha", "beta"]).await;
+        let old = fs::metadata(&beta).unwrap().ino();
+        fs::write(root.join(".simulate-eperm"), b"").unwrap();
+        let fd = open_share_root(root).unwrap();
+        assert_eq!(
+            open_share_dir(&fd, "beta").unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+
+        state.fence_begin(BOOT, "add".into(), 2).await.unwrap();
+        assert!(!state.fence().await.admits("alpha", 1));
+        fs::create_dir(root.join("gamma")).unwrap();
+        let expected = vec![share("alpha"), share("gamma")];
+        assert!(
+            state
+                .fence_commit(BOOT, "add".into(), 2, expected.clone())
+                .await
+                .is_err()
+        );
+        assert!(!state.fence().await.admits("gamma", 2));
+        fs::remove_file(root.join(".simulate-eperm")).unwrap();
+        let retired = Scratch::new("unconfirmed");
+        fs::rename(&beta, retired.0.join("old")).unwrap();
+        fs::create_dir(&beta).unwrap();
+        let intermediate = fs::metadata(&beta).unwrap().ino();
+        state.fence_begin(BOOT, "retry".into(), 3).await.unwrap();
+        {
+            let fence = state.fence().await;
+            let history = &fence.previous["beta"];
+            assert!(history.denied);
+            assert_eq!(history.inodes, BTreeSet::from([old, intermediate]));
+            assert!(!history.accepts(&replacement(&beta), old));
+        }
+        fs::remove_dir(&beta).unwrap();
+        state
+            .fence_commit(BOOT, "retry".into(), 3, expected)
+            .await
+            .unwrap();
+        let fence = state.fence().await;
+        assert!(fence.admits("alpha", 3) && fence.admits("gamma", 3));
+        assert!(!fence.admits("beta", 3));
+    }
+
+    #[tokio::test]
+    async fn fence_denied_beta_without_baseline_survives_retry_and_empty_commit() {
+        let scratch = Scratch::new("denied-first");
+        let root = &scratch.0;
+        let beta = root.join("beta");
+        fs::create_dir(&beta).unwrap();
+        fs::write(root.join(".simulate-eperm"), b"").unwrap();
+        let state = state(root);
+        state.fence_begin(BOOT, "first".into(), 1).await.unwrap();
+        assert!(
+            state
+                .fence_commit(BOOT, "first".into(), 1, vec![])
+                .await
+                .is_err()
+        );
+        // A retry that no longer lists beta must not forget the unresolved name.
+        fs::remove_file(root.join(".simulate-eperm")).unwrap();
+        fs::remove_dir(&beta).unwrap();
+        state.fence_begin(BOOT, "next".into(), 2).await.unwrap();
+        fs::create_dir(&beta).unwrap();
+        assert!(
+            state
+                .fence_commit(BOOT, "next".into(), 2, vec![])
+                .await
+                .is_err()
+        );
+        // A later successful scan cannot retroactively establish the original inode.
+        state.fence_begin(BOOT, "visible".into(), 3).await.unwrap();
+        let retired = Scratch::new("denied-visible");
+        fs::rename(&beta, retired.0.join("old")).unwrap();
+        fs::create_dir(&beta).unwrap();
+        let expected = replacement(&beta);
+        assert!(
+            state
+                .fence_commit(BOOT, "visible".into(), 3, vec![expected])
+                .await
+                .is_err()
+        );
+        assert_eq!(state.fence().await.active, None);
+        fs::remove_dir(&beta).unwrap();
+        state.fence_begin(BOOT, "remove".into(), 4).await.unwrap();
+        state
+            .fence_commit(BOOT, "remove".into(), 4, vec![])
+            .await
+            .unwrap();
+        assert!(state.fence().await.previous.is_empty());
+        state.fence_begin(BOOT, "add".into(), 5).await.unwrap();
+        fs::create_dir(&beta).unwrap();
+        state
+            .fence_commit(BOOT, "add".into(), 5, vec![replacement(&beta)])
+            .await
+            .unwrap();
+        assert!(state.fence().await.admits("beta", 5));
     }
 
     #[tokio::test]
