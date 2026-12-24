@@ -120,6 +120,8 @@ private struct WorkspaceSidebar: View {
     @State private var knownServices: [PluginLibrary.Entry] = []
     private var services: [PluginLibrary.Entry]? { model.sidebarServices(for: rt) }
     @FocusState private var focused: SidebarDestination?
+    /// The row that got the focus from a click: it shows no keyboard ring until the keyboard is used.
+    @State private var clicked: SidebarDestination?
 
     private var current: SidebarDestination {
         if let id = model.serviceID { return .service(id) }
@@ -194,9 +196,17 @@ private struct WorkspaceSidebar: View {
             guard let current else { return }
             knownServices = current
         }
+        .onChange(of: focusable) { _, items in
+            guard let focused, !items.contains(focused) else { return }
+            self.focused = items.contains(current) ? current : items.first
+        }
+        .onChange(of: focused) { _, item in
+            if item != clicked { clicked = nil }
+        }
     }
 
-    private func move(from item: SidebarDestination, forward: Bool) {
+    /// The enabled rows in display order.
+    private var focusable: [SidebarDestination] {
         let installed = services
         let extensions = model.sidebarExtensions(for: rt, services: installed, lastKnown: knownServices)
         var items = AppModel.Tab.standard.filter { model.canSelectWorkspaceTab($0) }.map(SidebarDestination.tab)
@@ -204,15 +214,20 @@ private struct WorkspaceSidebar: View {
         if installed != nil && rt.lifecycleRefusal == nil {
             items += extensions.services.map { .service($0.id) }
         }
-        guard let next = SidebarDestination.adjacent(to: item, in: items,
-                                                   forward: forward) else { return }
+        return items
+    }
+
+    /// Arrows only move the focus: entering a page may start the environment and hands it the keyboard.
+    private func move(from item: SidebarDestination, forward: Bool) {
+        clicked = nil
+        guard let next = SidebarDestination.adjacent(to: item, in: focusable, forward: forward) else { return }
         focused = next
-        select(next)
     }
 
     private func row<Icon: View>(_ item: SidebarDestination, _ title: String, @ViewBuilder icon: () -> Icon) -> some View {
         let selected = current == item
         return Button {
+            clicked = item
             focused = item
             select(item)
         } label: {
@@ -226,14 +241,20 @@ private struct WorkspaceSidebar: View {
             .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(SidebarItemStyle(selected: selected))
+        .buttonStyle(SidebarItemStyle(selected: selected, keyboardFocused: focused == item && clicked != item))
         .accessibilityAddTraits(selected ? .isSelected : [])
         // Arrow navigation must work even when macOS skips buttons in the Tab order.
         .focusable(interactions: .edit)
+        .focusEffectDisabled()
         .focused($focused, equals: item)
         .onKeyPress(keys: [.upArrow, .downArrow]) { key in
             guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
             move(from: item, forward: key.key == .downArrow)
+            return .handled
+        }
+        .onKeyPress(keys: [.return, .space], phases: .down) { key in
+            guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
+            select(item)
             return .handled
         }
         .listRowInsets(EdgeInsets(top: 1, leading: -8, bottom: 1, trailing: -8))
@@ -265,6 +286,7 @@ private struct WorkspaceSidebar: View {
 
 private struct SidebarItemStyle: ButtonStyle {
     let selected: Bool
+    var keyboardFocused = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
@@ -278,6 +300,9 @@ private struct SidebarItemStyle: ButtonStyle {
             .foregroundStyle(enabled ? Palette.ink : Palette.controlDisabledInk)
             .background(Palette.ink.opacity(configuration.isPressed ? active : highlight),
                         in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            // A ring, not a fill: the current page keeps the fill, so both stay readable on the same row.
+            .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous),
+                            keyboardFocused ? Palette.accent : .clear, width: 2)
             .onHover { hovered = $0 }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
     }

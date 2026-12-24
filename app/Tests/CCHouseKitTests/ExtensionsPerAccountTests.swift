@@ -4,6 +4,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import os
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
@@ -231,6 +232,101 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertEqual(SidebarDestination.adjacent(to: hidden, in: visible, forward: true), visible.first)
         XCTAssertEqual(SidebarDestination.adjacent(to: hidden, in: visible, forward: false), visible.last)
         XCTAssertNil(SidebarDestination.adjacent(to: hidden, in: [], forward: false))
+    }
+
+    /// Issue #587: real key events through the hosted sidebar. Arrows only move the focus; Return and Space enter.
+    func testSidebarArrowsMoveFocusAndOnlyReturnOrSpaceEnters() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        let suite = "sidebar-keys-" + UUID().uuidString
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            model.sidebarDefaults.removePersistentDomain(forName: suite)
+            model.plugins.cancelRecovery()
+            model.shutdownControl()
+        }
+        model.store.availableBytes = { _ in 1 << 40 }
+        let rt = model.runtimes[0]
+        var starts = 0
+        rt.onStartVMForTesting = { _, _, _ in starts += 1; return true }
+        model.selectedID = rt.id
+        let target = PluginAccountSelection(accountFlag: rt.id.rawValue)
+        for id in [Self.pluginID, Self.otherPluginID] {
+            let entry = try await model.plugins.addLocal(try makePluginArchive(id: id, in: paths).0.path)
+            _ = try await model.plugins.enable(entry.id, selection: target)
+            _ = try await model.plugins.disable(entry.id, selection: target)
+        }
+        let services = try XCTUnwrap(model.sidebarServices(for: rt)).map(\.id)
+        XCTAssertEqual(services.count, 2)
+
+        let window = SidebarKeyWindow(model: model)
+        defer { window.close() }
+        window.clickOverview()
+
+        for _ in 0..<6 {
+            window.press(.down)
+            XCTAssertEqual(model.tab, .overview)
+            XCTAssertNil(model.serviceID)
+            XCTAssertEqual(starts, 0, "Moving the focus must not start the environment")
+        }
+        window.press(.enter)
+        XCTAssertEqual(model.serviceID, services.last)
+
+        window.press(.up)
+        XCTAssertEqual(model.serviceID, services.last)
+        window.press(.space)
+        XCTAssertEqual(model.serviceID, services.first)
+
+        for _ in 0..<6 { window.press(.up) }
+        XCTAssertEqual(model.serviceID, services.first)
+        window.press(.enter)
+        XCTAssertNil(model.serviceID)
+        XCTAssertEqual(model.tab, .overview)
+
+        window.press(.down)
+        XCTAssertEqual(starts, 0)
+        window.press(.enter)
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertEqual(starts, 1, "Return enters like a click, including the start")
+    }
+
+    func testSidebarFocusLeavesHiddenAndRemovedExtensions() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("acct1", .fixedNode, Self.diskA)])
+        let suite = "sidebar-focus-" + UUID().uuidString
+        model.sidebarDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            model.sidebarDefaults.removePersistentDomain(forName: suite)
+            model.plugins.cancelRecovery()
+            model.shutdownControl()
+        }
+        let rt = model.runtimes[0]
+        rt.onStartVMForTesting = { _, _, _ in XCTFail("unexpected boot"); return true }
+        model.selectedID = rt.id
+        let target = PluginAccountSelection(accountFlag: rt.id.rawValue)
+        for id in [Self.pluginID, Self.otherPluginID] {
+            let entry = try await model.plugins.addLocal(try makePluginArchive(id: id, in: paths).0.path)
+            _ = try await model.plugins.enable(entry.id, selection: target)
+            _ = try await model.plugins.disable(entry.id, selection: target)
+        }
+        let services = try XCTUnwrap(model.sidebarServices(for: rt)).map(\.id)
+        let window = SidebarKeyWindow(model: model)
+        defer { window.close() }
+        window.clickOverview()
+
+        for _ in 0..<4 { window.press(.down) }
+        model.setSidebarVisibility(false, for: .service(services[1]), in: rt)
+        window.settle()
+        window.press(.enter)
+        XCTAssertNil(model.serviceID, "The hidden row must not be entered")
+        XCTAssertEqual(model.tab, .overview)
+
+        for _ in 0..<3 { window.press(.down) }
+        window.press(.enter)
+        XCTAssertEqual(model.serviceID, services[0], "The focus continues from the current page")
+        _ = try await model.plugins.remove(services[0], from: target)
+        window.settle()
+        window.press(.enter)
+        XCTAssertNil(model.serviceID)
+        XCTAssertEqual(model.tab, .overview)
     }
 
     func testSidebarExtensionGroupTracksVisibleRowsInCurrentEnvironment() async throws {
@@ -943,5 +1039,71 @@ final class ExtensionsPerAccountTests: XCTestCase {
                 }
             }
         }
+    }
+}
+
+/// Hosts the real sidebar and delivers events to it directly. SwiftUI only routes focus in an ordered window, so it is
+/// ordered behind everything, fully transparent and click-through. It never activates the app.
+@MainActor
+private final class SidebarKeyWindow {
+    enum Key: UInt16 {
+        case down = 125, up = 126, enter = 36, space = 49
+
+        var characters: String {
+            switch self {
+            case .down: String(UnicodeScalar(NSDownArrowFunctionKey)!)
+            case .up: String(UnicodeScalar(NSUpArrowFunctionKey)!)
+            case .enter: "\r"
+            case .space: " "
+            }
+        }
+    }
+
+    private final class Window: NSWindow {
+        override var isKeyWindow: Bool { true }
+        override var canBecomeKey: Bool { true }
+    }
+
+    private let window: Window
+
+    init(model: AppModel) {
+        window = Window(contentRect: CGRect(x: 0, y: 0, width: 220, height: 600), styleMask: [.titled],
+                        backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: SidebarView().environmentObject(model))
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.orderBack(nil)
+        settle()
+    }
+
+    func close() { window.close() }
+
+    func settle() {
+        for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    /// A click on 「概览」, the row just below the environment name.
+    func clickOverview() {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: CGPoint(x: 100, y: 525), modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                 clickCount: 1, pressure: 1) else { return XCTFail("mouse event") }
+            window.sendEvent(event)
+        }
+        settle()
+    }
+
+    func press(_ key: Key) {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: key == .down || key == .up ? [.function, .numericPad] : [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                               context: nil, characters: key.characters,
+                                               charactersIgnoringModifiers: key.characters, isARepeat: false,
+                                               keyCode: key.rawValue) else { return XCTFail("key event") }
+            window.sendEvent(event)
+        }
+        settle()
     }
 }
