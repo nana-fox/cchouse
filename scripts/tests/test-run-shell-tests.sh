@@ -236,6 +236,128 @@ for label, pid in (("bash", bash_pid), ("sleep", sleep_pid)):
             break
         time.sleep(0.05)
     assert dead, f"orphan {label} process {pid} survived SIGTERM"
+
+# --exclude drops discovered tests and refuses paths that would not have run.
+excluded = list_lane("all", extra=("--exclude", "scripts/tests/test-release.sh",
+                                   "--exclude", "scripts/tests/test-install-sh.sh"))
+assert excluded == [p for p in disk_all if p not in ("scripts/tests/test-release.sh", "scripts/tests/test-install-sh.sh")]
+typo = subprocess.run(["python3", "-I", str(runner), "--lane", "all", "--list", "--exclude", "scripts/tests/test-nope.sh"],
+                      cwd=root, capture_output=True, text=True)
+assert typo.returncode == 2 and "not selected" in typo.stderr, typo
+
+# --fail-fast stops the remaining tests and their descendants on the first failure.
+fast_dir = work / "fail-fast"
+fast_dir.mkdir()
+(fast_dir / "test-fails.sh").write_text("#!/usr/bin/env bash\nsleep 0.3\nexit 4\n")
+(fast_dir / "test-slow.sh").write_text(f"""#!/usr/bin/env bash
+sleep 60 &
+printf '%s\\n' "$!" > "{fast_dir}/sleep.pid"
+wait
+""")
+started = time.monotonic()
+fast = subprocess.run(["python3", "-I", str(runner), "--fail-fast", *map(str, sorted(fast_dir.glob("test-*.sh")))],
+                      capture_output=True, text=True, timeout=20, env=dict(os.environ, CCH_SHELL_TEST_JOBS="2"))
+assert fast.returncode == 1 and time.monotonic() - started < 8, fast
+assert "FAILED: " + str(fast_dir / "test-fails.sh") + " (exit 4" in fast.stderr, fast
+sleep_pid = int((fast_dir / "sleep.pid").read_text())
+for _ in range(40):
+    try:
+        os.kill(sleep_pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError(f"--fail-fast left sleep {sleep_pid} running")
+
+# A child that ignores TERM outlives its test shell. Cancelling must still kill the whole group,
+# whether the child closed the output pipe or keeps it open and would block the reader.
+for output in ("closed", "inherited"):
+    for trigger in ("fail-fast", "TERM", "INT"):
+        case_dir = work / f"stubborn-{output}-{trigger}"
+        case_dir.mkdir()
+        redirect = ">/dev/null 2>&1" if output == "closed" else ""
+        (case_dir / "test-stubborn.sh").write_text(f"""#!/usr/bin/env bash
+(trap '' TERM; exec sleep 25) {redirect} &
+printf '%s\\n' "$!" >"{case_dir}/pid.tmp"
+sleep 0.2
+mv "{case_dir}/pid.tmp" "{case_dir}/pid"
+wait
+""")
+        (case_dir / "test-trigger.sh").write_text(f"""#!/usr/bin/env bash
+until [ -e "{case_dir}/pid" ]; do sleep 0.05; done
+{'exit 7' if trigger == 'fail-fast' else 'exit 0'}
+""")
+        proc = subprocess.Popen(["python3", "-I", str(runner), "--fail-fast", *map(str, sorted(case_dir.glob("test-*.sh")))],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env=dict(os.environ, CCH_SHELL_TEST_JOBS="2"))
+        while not (case_dir / "pid").exists():
+            assert proc.poll() is None, proc.communicate()
+            time.sleep(0.05)
+        started = time.monotonic()
+        if trigger != "fail-fast":
+            proc.send_signal(getattr(signal, f"SIG{trigger}"))
+        stubborn = int((case_dir / "pid").read_text())
+        try:
+            proc.communicate(timeout=15)
+            for _ in range(40):
+                try:
+                    os.kill(stubborn, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError(f"{trigger} left a TERM-ignoring child running (output {output})")
+        finally:
+            for pid, stop in ((stubborn, os.kill), (proc.pid, os.kill)):
+                try:
+                    stop(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            proc.wait()
+        assert proc.returncode == {"fail-fast": 1, "TERM": 143, "INT": 130}[trigger], (output, trigger, proc.returncode)
+
+# A script that exits while its own background child still runs takes the same path: the child is stopped,
+# the runner does not wait for the child to close the output, and no output is lost.
+for output in ("closed", "inherited"):
+    case_dir = work / f"own-child-{output}"
+    case_dir.mkdir()
+    redirect = ">/dev/null 2>&1" if output == "closed" else ""
+    (case_dir / "test-own-child.sh").write_text(f"""#!/usr/bin/env bash
+(trap '' TERM; exec sleep 25) {redirect} &
+printf '%s\\n' "$!" >"{case_dir}/pid"
+sleep 0.2
+echo own-child-failed
+exit 7
+""")
+    started = time.monotonic()
+    proc = subprocess.Popen(["python3", "-I", str(runner), "--fail-fast", str(case_dir / "test-own-child.sh")],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=15)
+        assert proc.returncode == 1 and "(exit 7," in err and "\nown-child-failed\n" in out, (output, out, err)
+        stubborn = int((case_dir / "pid").read_text())
+        for _ in range(40):
+            try:
+                os.kill(stubborn, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"a failed script left its own child running (output {output})")
+    finally:
+        for pid in (int((case_dir / "pid").read_text()), proc.pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+
+# A passing script's output is replayed whole and in order, stdout and stderr interleaved as written.
+ordered = work / "test-ordered.sh"
+ordered.write_text("#!/usr/bin/env bash\nfor i in $(seq 1 3000); do echo \"out $i\"; echo \"err $i\" >&2; done\nprintf 'no newline'\n")
+passed = subprocess.run(["python3", "-I", str(runner), str(ordered)], capture_output=True, text=True)
+expected = "".join(f"out {i}\nerr {i}\n" for i in range(1, 3001)) + "no newline\nSummary: 1/1 passed"
+assert passed.returncode == 0 and f"s) ===\n{expected}" in passed.stdout, passed.stdout[-300:]
 PY
 
 echo "PASS: run-shell-tests parallel execution, M1 serialization, lane partition, and exit propagation"

@@ -15,6 +15,8 @@ parser = argparse.ArgumentParser(description="Classify a candidate against the l
 parser.add_argument("--head", default="HEAD")
 parser.add_argument("--tier", choices=["heavy", "light"])
 parser.add_argument("--reason")
+parser.add_argument("--info-plist-version-only", nargs=2, metavar=("BASE", "HEAD"),
+                    help="only exit 0 if Info.plist differs in nothing but its version keys")
 args = parser.parse_args()
 if args.tier == "light":
     if not args.reason or not args.reason.strip() or len(args.reason.splitlines()) != 1 or args.reason.endswith(("\n", "\r")):
@@ -59,6 +61,10 @@ def version_only(base, head):
     except (ValueError, KeyError, AttributeError, TypeError, ExpatError, plistlib.InvalidFileException,
             subprocess.SubprocessError):
         return False
+
+
+if args.info_plist_version_only:
+    sys.exit(not version_only(*args.info_plist_version_only))
 
 
 def hard_path(path, base, head):

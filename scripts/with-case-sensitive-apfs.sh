@@ -8,6 +8,7 @@ mount="$work/mount"
 image="$work/cases.sparseimage"
 cleanup() {
   local status=$?
+  trap '' HUP INT TERM # A second signal must not cut the detach and removal short.
   if [ -d "$mount" ] && ! rmdir "$mount" 2>/dev/null; then
     if ! hdiutil detach "$mount" -quiet; then
       echo "case-sensitive APFS: could not detach $mount" >&2

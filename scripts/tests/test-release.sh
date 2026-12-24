@@ -118,6 +118,14 @@ if tool == "git":
     elif args == ["update-ref", "-d", ref, oid]:
         assert state["local"] and not state["remote"]
         save(local=False)
+    elif case.endswith("skip-script-tests") and args == ["cat-file", "-t", "refs/tags/v0.1.6"]:
+        print("tag")
+    elif case.endswith("skip-script-tests") and args == ["rev-parse", "--verify", "refs/tags/v0.1.6^{commit}"]:
+        print("4" * 40)
+    elif case.endswith("skip-script-tests") and args == ["merge-base", "--is-ancestor", "4" * 40, commit]:
+        pass
+    elif case.endswith("skip-script-tests") and args[:1] == ["diff"] and args[-3:] == ["4" * 40, commit, "--"]:
+        sys.stdout.write(f":100644 100644 {'a' * 40} {'b' * 40} M\0app/Sources/cchouse/App.swift\0")
     else:
         sys.exit(99)
 elif tool == "gh":
@@ -409,9 +417,35 @@ exec "$@"
 if [ "$1" = package ]; then
   [ "$4" = clean ]
   echo "cleaned-swift-products $3"
+elif [ "$1" = build ]; then
+  # Compilation finishes before the script tests start, so it cannot starve their time limits.
+  [ "$2 $3" = '--build-tests --package-path' ]
+  [ ! -e .shell-started ] || { echo 'script tests started during the Swift build' >&2; exit 1; }
+  if [ "$4" = app ]; then [ "$(umask)" = 0022 ]; else [ "$(umask)" = 0077 ]; fi
+  echo "built-tests $4"
 else
   [ "$1" = test ]
-  if [ "$3" = app ]; then [ "$APFS_FIXTURE" = 1 ]; fi
+  [[ " $* " == *' --skip-build '* ]] || { echo 'tests were not compiled first' >&2; exit 1; }
+  if [ "$3" = app ]; then
+    [ "$APFS_FIXTURE" = 1 ]
+    ps -o nice= -p $$ | tr -d ' ' >.swift-nice
+    case "$CASE" in
+      light-shell-test-fails|tests-term)
+        sleep 60 &
+        echo "$!" >>"$TESTS_PID_FILE"
+        wait
+        ;;
+      swift-test-fails)
+        until [ -s "$TESTS_PID_FILE" ]; do sleep 0.05; done
+        echo "app test failed" >&2
+        exit 1
+        ;;
+    esac
+    # The script tests run alongside the App tests, not after them.
+    for _ in $(seq 100); do [ -e .shell-started ] && break; sleep 0.1; done
+    [ -e .shell-started ] || { echo 'script tests did not start alongside the App tests' >&2; exit 1; }
+    rm .shell-started
+  fi
   if [ "$3" = cli ]; then [ "$(umask)" = 0077 ]; fi
   echo "reached-tests $3"
 fi
@@ -425,6 +459,7 @@ if [ "$1" = clippy ] || [ "$1" = test ]; then
   common="--manifest-path rust/Cargo.toml --workspace --exclude cch-guestd --locked"
   if [ "$1" = clippy ]; then
     [ "$*" = "clippy $common --all-targets -- -D warnings" ]
+    rm -f .shell-started
   else
     [ "$*" = "test $common --release" ]
     if [ "$CASE" = light-rust-test-fails ]; then echo "host test failed" >&2; exit 1; fi
@@ -476,9 +511,13 @@ fi
     shell_tests = [str(p.relative_to(source)) for folder in ("guest-image/tests", "scripts/tests")
                    for p in (source / folder).glob("test-*.sh")]
     for test in shell_tests:
-        script(test, '[ "$(umask)" = 0077 ]\n[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
+        # Any first script marks the start; waiting for one late in the queue would depend on the CPU load.
+        script(test, 'touch .shell-started\n[ "$(umask)" = 0077 ]\n[ "$CCH_HOSTILE" = 1 ]\necho "ran $0"')
     with (root / "scripts/tests/test-run-shell-tests.sh").open("a") as stub:
         stub.write("python3 -I -c 'import sys; assert sys.dont_write_bytecode'\n")
+        stub.write("ps -o nice= -p $$ | tr -d ' ' >.shell-nice\n")
+        stub.write('case "${CASE:-}" in swift-test-fails|tests-term) sleep 60 & echo "$!" >>"$TESTS_PID_FILE"; wait ;; '
+                   'light-shell-test-fails) until [ -s "$TESTS_PID_FILE" ]; do sleep 0.05; done ;; esac\n')
         stub.write('if [ "${CASE:-}" = light-shell-test-fails ]; then echo "shell test failed" >&2; exit 7; fi\n')
     script("scripts/privacy-audit.sh", '''
 if [ "${1:-}" = --text ]; then
@@ -782,8 +821,9 @@ STUB_PY
         if publish and report is not None and auto_writer:
             writer = threading.Thread(target=write_evidence, daemon=True)
             writer.start()
+        # Only a hang guard: a whole dry run took 24s under full CPU load, and the limits below must fire first.
         result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env,
-                                text=True, capture_output=True, timeout=30)
+                                text=True, capture_output=True, timeout=70)
         stop.set()
         if writer:
             writer.join()
@@ -851,14 +891,21 @@ STUB_PY
     def git_mutations(events):
         return [event for event in events if event[:2] in [["git", "tag"], ["git", "push"], ["git", "update-ref"]]]
 
-    def assert_local_tests(result, output, tier, mode):
+    script_tests = ["scripts/tests/test-install-sh.sh", "scripts/tests/test-release.sh"]
+
+    def assert_local_tests(result, output, tier, mode, skipped=None):
         lines = result.stdout.splitlines()
         start = lines.index("reached-app-build")
-        for step in ("checked-rust clippy", "checked-rust test", "reached-tests app", "reached-tests cli",
-                     *(f"ran {test}" for test in shell_tests)):
+        ran = [test for test in shell_tests if not skipped or test not in script_tests]
+        for step in ("checked-rust clippy", "checked-rust test", "built-tests app", "built-tests cli",
+                     "reached-tests app", "reached-tests cli", *(f"ran {test}" for test in ran)):
             assert lines.count(step) == 1 and lines.index(step) < start, (step, lines)
+        assert all(f"ran {test}" not in lines for test in shell_tests if test not in ran), lines
+        # Script tests yield the CPU to the time-limited App and CLI tests.
+        swift_nice = int((root / ".swift-nice").read_text())
+        assert int((root / ".shell-nice").read_text()) >= min(20, swift_nice + 10), swift_nice
         cli_idx = lines.index("reached-tests cli")
-        last_shell_idx = max(lines.index(f"ran {test}") for test in shell_tests)
+        last_shell_idx = max(lines.index(f"ran {test}") for test in ran)
         stage_audits = [i for i, line in enumerate(lines) if line == "ran-privacy-audit" and cli_idx < i < start]
         assert len(stage_audits) == 1 and last_shell_idx < stage_audits[0] < start, (stage_audits, last_shell_idx, start, lines)
         for package in ("app", "cli"):
@@ -866,8 +913,10 @@ STUB_PY
         record = json.loads((output / "release-acceptance.json").read_bytes())
         receipt = output / "release-tests.json"
         assert receipt.stat().st_mode & 0o777 == 0o600
-        assert record["local_tests"] == json.loads(receipt.read_bytes()) == dict(
-            result="pass", app_commit=commit, dmg_sha256=record["dmg_sha256"], tier=tier, swift_mode=mode)
+        expected = dict(result="pass", app_commit=commit, dmg_sha256=record["dmg_sha256"], tier=tier, swift_mode=mode)
+        if skipped:
+            expected["skipped"] = skipped
+        assert record["local_tests"] == json.loads(receipt.read_bytes()) == expected
         if record["result"] == "accepted":
             assert (output / "release-state").read_text().splitlines()[-1] == hashlib.sha256(receipt.read_bytes()).hexdigest()
 
@@ -1005,13 +1054,59 @@ STUB_PY
     failed, _, events, _ = run("light-rust-test-fails", publish=True)
     assert failed.returncode != 0 and "host test failed" in failed.stderr, failed
     assert "reached-app-build" not in failed.stdout and not git_mutations(events)
-    failed_shell, _, events, _ = run("light-shell-test-fails", publish=True)
-    assert failed_shell.returncode != 0, failed_shell
-    assert "FAILED: scripts/tests/test-run-shell-tests.sh (exit 7," in failed_shell.stderr, failed_shell
-    assert "shell test failed" in failed_shell.stdout, failed_shell
-    assert "reached-app-build" not in failed_shell.stdout and not git_mutations(events), (failed_shell, events)
-    shell_fail_lines = failed_shell.stdout.splitlines()
-    assert "ran-privacy-audit" not in shell_fail_lines[shell_fail_lines.index("reached-tests cli") + 1:], shell_fail_lines
+    def gone(pids):
+        for pid in pids:
+            for _ in range(40):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                return False
+        return True
+
+    # Either side failing stops the other at once; the other side here would sleep for 60 seconds.
+    for case, message in (("light-shell-test-fails", "FAILED: scripts/tests/test-run-shell-tests.sh (exit 7,"),
+                          ("swift-test-fails", "app test failed")):
+        pid_file = root / f"{case}.pids"
+        t0 = time.monotonic()
+        failed_side, _, events, state = run(case, publish=True, TESTS_PID_FILE=str(pid_file))
+        assert failed_side.returncode != 0 and time.monotonic() - t0 < 45, (case, failed_side)
+        assert message in failed_side.stdout + failed_side.stderr, (case, failed_side)
+        if case == "light-shell-test-fails":
+            assert "shell test failed" in failed_side.stdout, failed_side
+        assert "reached-app-build" not in failed_side.stdout and not git_mutations(events), (case, failed_side, events)
+        assert not any(state[k] for k in ("local", "remote", "draft", "public")), state
+        side_pids = [int(line) for line in pid_file.read_text().split()]
+        assert side_pids and gone(side_pids), (case, side_pids)
+        fail_lines = failed_side.stdout.splitlines()
+        assert "ran-privacy-audit" not in fail_lines[fail_lines.index("checked-rust test") + 1:], fail_lines
+    print("PASS a failing script or App test stops the other side at once and nothing is published")
+
+    # SIGTERM while both sides run reaps every test process and publishes nothing.
+    term_pids = root / "tests-term.pids"
+    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, CFBundleShortVersionString=tag[1:])))
+    tests_term_out = root / "tests-term-out"
+    tests_term_env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE="tests-term", FINAL_OUT=str(tests_term_out),
+                          STATE=str(root / "tests-term-state.json"), EVENTS=str(root / "tests-term-events.jsonl"),
+                          TEST_TAG=tag, TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
+                          EXPECTED_GUEST_BUILD=commit, TESTS_PID_FILE=str(term_pids))
+    (root / "tests-term-state.json").write_text(json.dumps(dict(local=False, remote=False, draft=False, public=False, fetches=0)))
+    (root / "tests-term-events.jsonl").write_text("")
+    tests_term = subprocess.Popen(["bash", root / "scripts/release.sh", tag, "--dry-run", "--out", tests_term_out],
+                                  stdin=subprocess.DEVNULL, env=tests_term_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not (term_pids.exists() and len(term_pids.read_text().split()) >= 2):
+        time.sleep(0.05)
+    side_pids = [int(line) for line in term_pids.read_text().split()]
+    assert len(side_pids) == 2, side_pids
+    t_kill = time.monotonic()
+    tests_term.terminate()
+    term_stdout, _ = tests_term.communicate(timeout=30)
+    assert tests_term.returncode != 0 and time.monotonic() - t_kill < 10, (tests_term.returncode, time.monotonic() - t_kill)
+    assert gone(side_pids) and not tests_term_out.exists() and "reached-app-build" not in term_stdout, side_pids
+    print("PASS SIGTERM during the parallel tests reaps both sides and leaves no candidate")
     for missing_dir in ("guest-image/tests", "scripts/tests"):
         stage_root = root / f"empty-{missing_dir.replace('/', '-')}"
         for sub in ("scripts/tests", "guest-image/tests", "app", "cli"):
@@ -1039,6 +1134,33 @@ STUB_PY
             shutil.rmtree(stage_home.parent, ignore_errors=True)
         assert stage_res.returncode != 0 and f"no shell tests found in {missing_dir}" in stage_res.stderr, (missing_dir, stage_res)
         assert "ran-privacy-audit" not in stage_res.stdout, stage_res
+
+    # The script tests' temporary files live under the stage's own short directory. It is removed and the
+    # exit status kept even when nobody reads the replayed log any more.
+    (stage_root / "scripts/tests/test-fails.sh").write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$TMPDIR" >tmpdir.tmp\ntouch "$TMPDIR/left-behind"\nmv tmpdir.tmp shell-tmpdir\n'
+        'until [ -e reader-closed ]; do sleep 0.05; done\nhead -c 200000 /dev/zero | tr "\\0" x\nexit 5\n')
+    stage_home.mkdir(mode=0o700, parents=True)
+    stage_proc = subprocess.Popen(["bash", stage_root / "scripts/release-test-stage.sh", "--incremental"], stdin=subprocess.DEVNULL,
+                                  env=dict(stage_env, CASE="closed-stdout"), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for line in stage_proc.stdout:
+            if line == "built-tests cli\n":
+                break
+        stage_proc.stdout.close()
+        (stage_root / "reader-closed").touch()
+        stage_proc.stderr.read()
+        assert stage_proc.wait(timeout=60) == 1, stage_proc.returncode
+    finally:
+        if stage_proc.poll() is None:
+            stage_proc.terminate()
+            stage_proc.wait(timeout=60)
+        shutil.rmtree(stage_home.parent, ignore_errors=True)
+    shell_tmp = Path((stage_root / "shell-tmpdir").read_text().strip())
+    assert shell_tmp.parent.name.startswith("cch-release-tests.") and shell_tmp.parent.parent == Path("/tmp"), shell_tmp
+    # Unix socket paths allow 103 bytes; stay below the default macOS per-user TMPDIR.
+    assert len(str(shell_tmp)) <= 40 and not shell_tmp.parent.exists(), shell_tmp
+    print("PASS the stage keeps script-test temporary files short and removes them when its output is closed")
 
     evidence_refusals = {
         "blocked-result": "M1 L2 must be PASS",
@@ -1200,6 +1322,15 @@ STUB_PY
     assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
     assert record["release_smoke"]["mode"] == "layout-only"
     assert not (output / "m1-gate.md").exists()
+    # Unchanged release-script inputs since the verified baseline skip only those two tests, on the receipt.
+    skip, output, _, remote = run("light-skip-script-tests", publish=True, version_tag="v0.1.8")
+    assert skip.returncode == 0 and remote["public"], skip
+    skip_record = dict(tests=script_tests, baseline_tag="v0.1.6", baseline_commit="4" * 40,
+                       reason="release script test inputs unchanged since baseline")
+    assert_local_tests(skip, output, "light", "incremental", skipped=skip_record)
+    assert f"Skipping unchanged release script tests {json.dumps(skip_record)}" in skip.stdout, skip.stdout
+    assert "Skipping unchanged release script tests" in (output / "release.log").read_text()
+    print("PASS unchanged release-script inputs skip test-release.sh and test-install-sh.sh on the receipt")
     full, output, _, remote = run("light-with-smoke", publish=True, version_tag="v0.1.8",
                                   extra_flags=("--with-smoke", "--clean"))
     assert full.returncode == 0 and remote["public"] and "cleaned-swift-products" in full.stdout, full
@@ -1348,8 +1479,8 @@ STUB_PY
         evidence_timeout=60,
         CCH_GATE_NODES=str(gate_nodes),
     )
-    ff_elapsed = time.monotonic() - t_ff
-    assert l2_ff.returncode != 0 and ff_elapsed < 15.0, (l2_ff, ff_elapsed)
+    ff_elapsed = time.monotonic() - t_ff  # Waiting out --evidence-timeout would take over 60s.
+    assert l2_ff.returncode != 0 and ff_elapsed < 45.0, (l2_ff, ff_elapsed)
     assert "m1-gate-l2.log" in l2_ff.stderr and "stub-l2: diagnostic failure tail" in l2_ff.stderr, l2_ff.stderr
     assert not git_mutations(l2_ff_events) and not any(l2_ff_state[k] for k in ("local", "remote", "draft", "public")), (l2_ff_events, l2_ff_state)
     assert "START l2" in (l2_ff_out / "release.log").read_text()
@@ -1450,7 +1581,7 @@ STUB_PY
     )
     to_elapsed = time.monotonic() - t_to
     assert to_res.returncode != 0 and "auto-l2 timed out" in to_res.stderr, (to_res, to_elapsed)
-    assert to_elapsed < 18.0, to_elapsed
+    assert to_elapsed < 45.0, to_elapsed  # Needing SIGKILL after the 60s grace would take over 63s.
     assert "m1-gate-l2.log" in to_res.stderr and "stub-l2: hanging intentionally" in to_res.stderr, to_res.stderr
     assert "END l2 rc=timeout" in (to_out / "release.log").read_text()
     assert not git_mutations(to_events) and not any(to_state[k] for k in ("local", "remote", "draft", "public"))

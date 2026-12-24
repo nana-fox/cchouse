@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -29,6 +30,7 @@ LINUX_LANE_TESTS = frozenset({
     "scripts/tests/test-release-network.sh",
     "scripts/tests/test-release-readme.sh",
     "scripts/tests/test-release-review-evidence.sh",
+    "scripts/tests/test-release-test-skip.sh",
     "scripts/tests/test-release-tier.sh",
     "scripts/tests/test-run-shell-tests.sh",
     "guest-image/tests/test-color-scheme.sh",
@@ -143,23 +145,38 @@ def _signal_proc_group(proc: subprocess.Popen[str], signum: int) -> None:
         pass
 
 
-def terminate_active_procs(
-    active_procs: set[subprocess.Popen[str]],
-    proc_lock: threading.Lock,
-    grace_seconds: float = 2.0,
-) -> None:
-    with proc_lock:
-        procs = list(active_procs)
+def _group_alive(proc: subprocess.Popen[str]) -> bool:
+    # The leader can exit on SIGTERM while a child that ignores it lives on. Reap the leader, then ask the group.
+    proc.poll()
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # macOS reports EPERM while the last member is mid-exit.
+    return True
+
+
+def terminate_groups(procs: list[subprocess.Popen[str]], grace_seconds: float = 2.0) -> None:
     for proc in procs:
         _signal_proc_group(proc, signal.SIGTERM)
     deadline = time.monotonic() + grace_seconds
-    while time.monotonic() < deadline:
-        if all(proc.poll() is not None for proc in procs):
-            return
+    while True:
+        procs = [proc for proc in procs if _group_alive(proc)]
+        if not procs or time.monotonic() >= deadline:
+            break
         time.sleep(0.05)
     for proc in procs:
-        if proc.poll() is None:
-            _signal_proc_group(proc, signal.SIGKILL)
+        _signal_proc_group(proc, signal.SIGKILL)
+
+
+def terminate_active_procs(
+    active_procs: set[subprocess.Popen[str]],
+    proc_lock: threading.Lock,
+) -> None:
+    with proc_lock:
+        procs = list(active_procs)
+    terminate_groups(procs)
 
 
 def run_script(
@@ -171,24 +188,31 @@ def run_script(
     if cancel_event.is_set():
         return path, 143, 0.0, ""
     started = time.monotonic()
-    proc = subprocess.Popen(
-        ["bash", path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
-    with proc_lock:
-        active_procs.add(proc)
-        should_abort = cancel_event.is_set()
-    if should_abort:
-        _signal_proc_group(proc, signal.SIGTERM)
-    try:
-        output, _ = proc.communicate()
-    finally:
+    # A file, not a pipe: a child that outlives the script must not hold up reading its output.
+    with tempfile.TemporaryFile("a+", errors="replace") as log:
+        proc = subprocess.Popen(
+            ["bash", path],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
         with proc_lock:
-            active_procs.discard(proc)
+            active_procs.add(proc)
+            should_abort = cancel_event.is_set()
+        try:
+            if should_abort:
+                # Registered too late for the canceller's snapshot.
+                terminate_groups([proc])
+            proc.wait()
+            # Cancelled or finished on its own, the script leaves none of its group behind.
+            if _group_alive(proc):
+                terminate_groups([proc])
+        finally:
+            with proc_lock:
+                active_procs.discard(proc)
+        log.seek(0)
+        output = log.read()
     elapsed = time.monotonic() - started
     return path, proc.returncode, elapsed, output
 
@@ -199,6 +223,7 @@ def run_lane(
     cancel_event: threading.Event,
     active_procs: set[subprocess.Popen[str]],
     proc_lock: threading.Lock,
+    fail_fast: bool = False,
 ) -> list[tuple[str, int, float]]:
     results: list[tuple[str, int, float]] = []
     for path in lane:
@@ -211,6 +236,9 @@ def run_lane(
             print(f"=== {status} {path} ({elapsed:.1f}s) ===", flush=True)
             if output:
                 print(output, end="" if output.endswith("\n") else "\n", flush=True)
+        if code != 0 and fail_fast and not cancel_event.is_set():
+            cancel_event.set()
+            terminate_active_procs(active_procs, proc_lock)
     return results
 
 
@@ -229,6 +257,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--list",
         action="store_true",
         help="print selected test scripts (sorted) without running them",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="drop a selected test script (repo-relative); unknown paths are an error",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop the remaining tests after the first failure",
     )
     parser.add_argument(
         "paths",
@@ -260,6 +300,13 @@ def main(argv: list[str]) -> int:
         return 2
 
     selected = filter_by_lane(paths, lane)
+    excluded = {normalize_repo_path(path) for path in args.exclude}
+    unknown = excluded - {normalize_repo_path(path) for path in selected}
+    if unknown:
+        for path in sorted(unknown):
+            print(f"excluded test script not selected: {path}", file=sys.stderr)
+        return 2
+    selected = [path for path in selected if normalize_repo_path(path) not in excluded]
     if args.list:
         for path in sorted(selected):
             print(path)
@@ -299,7 +346,7 @@ def main(argv: list[str]) -> int:
     pool = ThreadPoolExecutor(max_workers=jobs)
     try:
         futures = [
-            pool.submit(run_lane, group, print_lock, cancel_event, active_procs, proc_lock)
+            pool.submit(run_lane, group, print_lock, cancel_event, active_procs, proc_lock, args.fail_fast)
             for group in lanes
         ]
         for future in as_completed(futures):

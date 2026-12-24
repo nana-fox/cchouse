@@ -29,7 +29,9 @@
 
 两个档位的正式发布都要求干净工作区、候选等于 `origin/main`、同一 SHA 的 GitHub `main` 分支 `push` Linux CI 已通过，并对工作区、发布说明和 DMG 内 App 各跑一次隐私审计。宿主与客机 Rust 每次都在私有目录并行全新编译，任一失败立即中止另一个。
 
-两个档位每次新构建（含 `--dry-run`）都在 App 打包构建前串行执行本地测试。宿主 Rust 在独立目录跑 Clippy 和 release 测试，Swift 跑 App（区分大小写的 APFS）和 CLI 测试，再跑 `guest-image/tests/` 与 `scripts/tests/` 的全部 shell 测试及隐私审计。heavy 清理两个 Swift 包，light 默认增量，可传 `--clean`。原 `--run-tests` 参数仍兼容。
+两个档位每次新构建（含 `--dry-run`）都在 App 打包构建前执行本地测试。宿主 Rust 先在独立目录跑 Clippy 和 release 测试，随后编译 Swift 的 App 和 CLI 测试，编译完再让 App（区分大小写的 APFS）和 CLI 测试与 `guest-image/tests/`、`scripts/tests/` 的 shell 测试并行，shell 测试以 `nice -n 10` 让出 CPU，M1 门禁类测试共用清理范围仍彼此串行。任一方失败或中途取消即中止另一方并回收其进程组，两方都通过后再跑隐私审计。
+
+`test-release.sh` 与 `test-install-sh.sh` 只测发布与安装脚本。`release-tier.sh` 核验过的上一正式版注释 tag 到候选之间，若这两个测试读取的仓库文件（`release-acceptance.py` 的 `SCRIPT_TEST_INPUTS`）均未变化、`Info.plist` 只改版本号，且 `scripts/`、`app/scripts/`、`app/Resources/`、`guest-image/tests/` 下没有增删文件，就跳过这两个测试。基线无法核验、比较出错或有任何上述变化时照常运行。每日 macOS 验证不受影响，仍完整运行。heavy 清理两个 Swift 包，light 默认增量，可传 `--clean`。原 `--run-tests` 参数仍兼容。
 
 正式 DMG 须通过 Developer ID 签名与 `-R` 要求校验、Apple 公证、`stapler` 与 `spctl`，并核对 plist 版本、提交、bundle id、`runtime-manifest.json` 与 guestd。
 
@@ -70,7 +72,7 @@ CCH_GATE_NODES="$NODES" scripts/release.sh "$VERSION" --publish --wait-for-m1 \
 
 ## 中断恢复
 
-- 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要，文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
+- 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要；跳过上述两个测试时另记 `skipped`（测试名、基线 tag 与提交），验收和续发按同一规则重算核对。文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
 - 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪；若续发时传入 `--auto-l2` 且原私有证据目录中尚无通过校验的 L2 回执，脚本会用已验证摘要的原候选 DMG 克隆副本自动重新拉起 L2，已有合格回执则不重复启动。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
 - 如果公证提交结果不明，按日志中的上传文件名和候选 SHA-256 查 `notarytool history`，拿到 ID 后用 `notarytool info` 对账。此时尚未生成可续跑的已验证候选，重传由操作者决定。
 - 清理演练目录和挂载。各轮的阶段耗时写入私有输出目录的 `release.log`。

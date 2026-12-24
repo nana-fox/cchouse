@@ -14,14 +14,15 @@ import sys
 import time
 
 
-REAP_GRACE_SECONDS = 0.25
+REAP_GRACE_SECONDS = 3
 REAP_POLL_INTERVAL_SECONDS = 0.01
 
 
 def wait_for_group_exit(pid, *, grace=REAP_GRACE_SECONDS, interval=REAP_POLL_INTERVAL_SECONDS):
     # Wait briefly for PID 1 to finish reaping grandchildren that were already
     # SIGKILLed before the watchdog exited, avoiding false leak reports on
-    # loaded Linux runners while still catching genuine leaks.
+    # loaded runners. Every timer outlives its case limit by more than this
+    # grace, so a genuinely leaked timer is still alive when it ends.
     deadline = time.monotonic() + grace
     while True:
         try:
@@ -50,11 +51,11 @@ def kill_fixture_group(pid, *, grace=REAP_GRACE_SECONDS):
     return True
 
 
-def run_fixture(name, commands, *, limit, deadline, expect_leak=False):
+def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=sys.argv[1]):
     started = time.monotonic()
     timed_out = False
     child = subprocess.Popen(
-        ["/bin/bash", "-c", "set -uo pipefail\n" + sys.argv[1] + "\n" + commands],
+        ["/bin/bash", "-c", "set -uo pipefail\n" + function + "\n" + commands],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -127,34 +128,69 @@ done
     deadline=20,
 )
 
+# These fork-heavy batches slow down several times over beside the parallel release tests. Both limits
+# leave room for that but stay well below the timer, so a pipeline held until the timer still fails.
+PIPELINE_TIMER = 30
+BATCH_LIMIT = 20
+SINGLE_LIMIT = 10
+assert SINGLE_LIMIT < BATCH_LIMIT < PIPELINE_TIMER - REAP_GRACE_SECONDS
 pipeline = r'''
 export LC_ALL=C
 TIMEFORMAT='%R'
 for ((i = 0; i < 25; i++)); do
-  { time n=$(timeout_run 3 printf 'a\nb\n' | wc -l | tr -d ' ') 2>&3; } 3>&2 2>&1 || exit "$?"
+  { time n=$(timeout_run @TIMER@ printf 'a\nb\n' | wc -l | tr -d ' ') 2>&3; } 3>&2 2>&1 || exit "$?"
   if [ "$n" != 2 ]; then
     printf 'iteration %s returned %s instead of 2\n' "$((i + 1))" "$n" >&2
     exit 1
   fi
 done
-'''
+'''.replace("@TIMER@", str(PIPELINE_TIMER))
 max_elapsed = 0.0
 for batch in range(1, 21):
     name = f"pipeline command substitution batch {batch}"
-    # Check each process group before even its earliest 3s timer could expire.
-    output, errors, returncode, _ = run_fixture(name, pipeline, limit=2.5, deadline=12)
+    # Check each process group before even its earliest timer could expire.
+    output, errors, returncode, _ = run_fixture(name, pipeline, limit=BATCH_LIMIT, deadline=BATCH_LIMIT)
     if returncode or errors:
         raise SystemExit(f"FAIL: {name} returned {returncode}, stderr={errors!r}")
     timings = [float(line) for line in output.splitlines()]
-    if len(timings) != 25 or max(timings) >= 1.5:
-        raise SystemExit(f"FAIL: {name} expected 25 timings under 1.5s, got {timings}")
+    if len(timings) != 25 or max(timings) >= SINGLE_LIMIT:
+        raise SystemExit(f"FAIL: {name} expected 25 timings under {SINGLE_LIMIT}s, got {timings}")
     max_elapsed = max(max_elapsed, max(timings))
 print(f"PASS: 500 pipeline command substitutions (max {max_elapsed:.3f}s, no residual processes)")
+
+# Without the fix the orphaned timer holds the pipe open, or survives unnoticed if its output is detached.
+unfixed = r'''
+timeout_run() {
+  local secs="$1"; shift
+  "$@" 0<&0 & local p=$!
+  ( sleep "$secs"; kill "$p" 2>/dev/null ) @REDIRECT@ & local w=$!
+  wait "$p"; local rc=$?
+  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  return "$rc"
+}
+'''
+try:
+    run_fixture("pipeline held by an unfixed watchdog", pipeline, limit=SINGLE_LIMIT, deadline=SINGLE_LIMIT,
+                function=unfixed.replace("@REDIRECT@", ""))
+except SystemExit as error:
+    assert "did not complete within" in str(error), error
+else:
+    raise SystemExit("FAIL: the limits no longer catch a pipeline held until the timer")
+print(f"PASS: a pipeline held by the unfixed watchdog exceeds {SINGLE_LIMIT}s")
+run_fixture(
+    "leak detector catches a timer orphaned by an unfixed watchdog",
+    f"timeout_run {PIPELINE_TIMER} /bin/sleep 0.2",
+    limit=2,
+    deadline=5,
+    expect_leak=True,
+    function=unfixed.replace("@REDIRECT@", "</dev/null >/dev/null 2>&1"),
+)
+print("PASS: a timer orphaned by the unfixed watchdog is reported")
 
 # Sanity-check that the reap grace window still catches genuinely leaked children.
 run_fixture(
     "leak detector catches orphaned background process",
-    r"""/bin/sleep 5 </dev/null >/dev/null 2>&1 &""",
+    r"""/bin/sleep 30 </dev/null >/dev/null 2>&1 &""",
     limit=2,
     deadline=5,
     expect_leak=True,
