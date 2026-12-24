@@ -1578,7 +1578,7 @@ struct TerminalTabView: View {
     }
 }
 
-private extension View {
+extension View {
     // Glass provides its own contrast. Earlier toolbars sit directly on the terminal canvas.
     @ViewBuilder func terminalToolbarControl(_ chrome: TerminalChrome) -> some View {
         if #available(macOS 26, *) {

@@ -488,8 +488,28 @@ struct WorkspaceView: View {
         sidebarExpanded && GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: model.visibleTab)
     }
 
+    /// The terminal's colors while they also paint the title bar.
+    private var titleBarChrome: TerminalChrome? {
+        guard model.visibleTab == .terminal, rt.vmState != .stopped else { return nil }
+        return TerminalChrome(palette: model.terminalPalette(appearanceIsDark: colorScheme == .dark))
+    }
+
+    @ViewBuilder private var environmentEntry: some View {
+        if let titleBarChrome {
+            MoreMenu(rt: rt, inToolbar: true).terminalToolbarControl(titleBarChrome)
+        } else {
+            MoreMenu(rt: rt, inToolbar: true)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            // macOS 14 has no NSHostingController scene toolbar bridge: a row of its own, over no content.
+            if #unavailable(macOS 15), !sidebarExpanded {
+                environmentEntry.buttonStyle(.borderless)
+                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                    .padding(.horizontal, 18)
+            }
             // At most one banner: 网关终态 > 启动未确认 > 唤醒核对 > 首连中 > 断开 > 错误 > 已打开网页 > 系统组件.
             if model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
                 DisconnectBanner(rt: rt, restartRequired: true)
@@ -565,9 +585,20 @@ struct WorkspaceView: View {
         }
         .background {
             // Keep the transparent title bar on the terminal palette even when a banner pushes the surface down.
-            if model.visibleTab == .terminal, rt.vmState != .stopped {
-                model.terminalPalette(appearanceIsDark: colorScheme == .dark).background.color
+            if let titleBarChrome {
+                titleBarChrome.canvas
                     .ignoresSafeArea(.container, edges: .top)
+            }
+        }
+        .toolbar {
+            if !sidebarExpanded {
+                if #available(macOS 26, *) {
+                    // Its own capsule: the shared one would merge it with the terminal's directory menu.
+                    ToolbarItem(placement: .navigation) { environmentEntry.buttonStyle(.glass).buttonBorderShape(.capsule) }
+                        .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .navigation) { environmentEntry }
+                }
             }
         }
         .navigationTitle(rt.config.displayName)
@@ -610,24 +641,51 @@ private struct MenuAnchor: NSViewRepresentable {
 struct MoreMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    /// The collapsed sidebar's stand-in in the title bar. `false`: the sidebar's own row.
+    var inToolbar = false
     @State private var anchor = NSView()
 
+    static let toolbarAnchorID = NSUserInterfaceItemIdentifier("toolbar.environment")
+
     var body: some View {
-        Button(rt.config.displayName) {
-            Self.scheduleTracking {
-                guard anchor.window != nil, model.canPresentGlobalSheet, model.selected === rt else { return }
-                let controller = EnvironmentMenu(model: model, current: rt)
-                // NSMenu keeps its delegate and targets weak during synchronous tracking.
-                _ = withExtendedLifetime(controller) {
-                    controller.menu.popUp(positioning: nil, at: NSPoint(x: -8, y: anchor.bounds.minY), in: anchor)
-                }
+        Group {
+            if inToolbar {
+                Button(action: openMenu) { toolbarLabel }
+                    .accessibilityIdentifier(Self.toolbarAnchorID.rawValue)
+            } else {
+                Button(rt.config.displayName, action: openMenu)
+                    .buttonStyle(WorkspaceButtonStyle(rt: rt))
             }
         }
-        .buttonStyle(WorkspaceButtonStyle(rt: rt))
         .background(MenuAnchor(view: anchor))
+        .onAppear { if inToolbar { anchor.identifier = Self.toolbarAnchorID } }
         .disabled(!model.canPresentGlobalSheet)
         .help(rt.config.displayName + " · " + rt.workspaceSidebarStatus)
         .accessibilityLabel("环境菜单，" + rt.config.displayName + "，" + rt.workspaceSidebarStatus)
+    }
+
+    private var toolbarLabel: some View {
+        HStack(spacing: 6) {
+            StatusDot(color: rt.workspaceStatusDot, size: 7)
+            Text(rt.config.displayName)
+                .font(.cc(.footnote, weight: .medium))
+                .lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: 180, alignment: .leading)
+            Image(systemName: "chevron.down").font(.cc(.inline, weight: .medium)).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 5)
+        .fixedSize()
+    }
+
+    private func openMenu() {
+        Self.scheduleTracking {
+            guard anchor.window != nil, model.canPresentGlobalSheet, model.selected === rt else { return }
+            let controller = EnvironmentMenu(model: model, current: rt)
+            // NSMenu keeps its delegate and targets weak during synchronous tracking.
+            _ = withExtendedLifetime(controller) {
+                controller.menu.popUp(positioning: nil, at: NSPoint(x: -8, y: anchor.bounds.minY), in: anchor)
+            }
+        }
     }
 
     static func scheduleTracking(_ block: @escaping @MainActor () -> Void) {
