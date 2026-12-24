@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded retries for Developer ID timestamps and Apple notarization."""
+"""Bounded retries for Developer ID timestamps, Apple notarization and its tickets."""
 
 import hashlib
 import json
@@ -130,10 +130,36 @@ def notarize(dmg, profile):
     raise RuntimeError(f"notary status timed out for {identifier}")
 
 
+def ticket(action, dmg):
+    """Staple or validate. Only a failing ticket service is retried, never an invalid or revoked ticket."""
+    delays = (5, 15, 30, 60, 120)
+    deadline = time.monotonic() + 600
+    for attempt in range(len(delays) + 1):
+        try:
+            completed = subprocess.run(["xcrun", "stapler", action, dmg], stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, timeout=120)
+            code, output = completed.returncode, completed.stdout.decode(errors="replace").strip()
+        except subprocess.TimeoutExpired:
+            code, output = "timeout", ""
+        if output:
+            print(output, flush=True)
+        if code == 0:
+            return
+        # EX_NOHOST is the ticket service. Right after Accepted the ticket itself can still be missing.
+        transient = code in (68, "timeout") or (action == "staple" and code == 65 and "Record not found" in output)
+        if not transient or attempt == len(delays) or time.monotonic() + delays[attempt] >= deadline:
+            raise RuntimeError(f"stapler {action} failed (exit {code})")
+        print(f"stapler {action} hit a transient error (exit {code}), retrying in {delays[attempt]}s "
+              f"(attempt {attempt + 2}/{len(delays) + 1})", flush=True)
+        time.sleep(delays[attempt])
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "sign":
             sign(sys.argv[2:])
+        elif sys.argv[1] in ("staple", "validate"):
+            ticket(sys.argv[1], sys.argv[2])
         else:
             notarize(Path(sys.argv[2]), sys.argv[3])
     except (OSError, RuntimeError) as error:

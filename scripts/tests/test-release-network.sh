@@ -11,7 +11,7 @@ import json, os, sys
 from pathlib import Path
 tool = Path(sys.argv[0]).name
 case = os.environ["CASE"]
-event = sys.argv[2] if tool == "xcrun" else tool
+event = tool if tool != "xcrun" else sys.argv[2]
 events = Path(os.environ["EVENTS"])
 before = events.read_text().splitlines()
 with events.open("a") as out:
@@ -24,6 +24,16 @@ if event == "codesign":
         fail("The specified item could not be found in the keychain.")
     if case == "always-ts" or (case == "timestamp" and count == 0):
         fail("The timestamp service is not available.")
+elif event in {"staple", "validate"}:
+    assert sys.argv[1:] == ["stapler", event, "candidate.dmg"], sys.argv
+    if case == "ticket-missing":
+        print("CloudKit query for candidate.dmg failed due to \"Record not found\".")
+        sys.exit(65)
+    if case == "ticket-down" or (case == "ticket-lost" and count < 2):
+        print("The staple and validate action failed! Error 68.")
+        sys.exit(68)
+    if case in {"ticket-invalid", "ticket-revoked"}:
+        sys.exit(65 if case == "ticket-invalid" else 77)
 elif event == "submit":
     Path("upload-name").write_text(Path(sys.argv[3]).name)
     if case in {"lost", "missing", "delayed", "unknown", "bad-history"} and count == 0:
@@ -83,4 +93,16 @@ run id-before-loss 0 'submit info' notarize candidate.dmg fixture
 run wait-lost 0 'submit info info' notarize candidate.dmg fixture
 run rejected 1 'submit info' notarize candidate.dmg fixture
 run pending 1 "submit$(printf ' info%.0s' {1..60})" notarize candidate.dmg fixture
+for action in staple validate; do
+  run ok 0 "$action" "$action" candidate.dmg
+  run ticket-lost 0 "$action $action $action" "$action" candidate.dmg
+  run ticket-down 1 "$action $action $action $action $action $action" "$action" candidate.dmg
+  grep -Fq 'transient error (exit 68), retrying' log
+  run ticket-invalid 1 "$action" "$action" candidate.dmg
+  run ticket-revoked 1 "$action" "$action" candidate.dmg
+done
+# A ticket can lag behind Accepted, but a stapled image whose ticket is gone is a real failure.
+run ticket-missing 1 'staple staple staple staple staple staple' staple candidate.dmg
+run ticket-missing 1 'validate' validate candidate.dmg
+echo 'PASS stapling and ticket validation retry only ticket service failures, within bounds'
 echo 'PASS timestamp retries, history recovery, ID polling, rejection and retry bounds'

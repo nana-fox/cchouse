@@ -19,9 +19,18 @@
 | 档位 | 最终 DMG 实启 | 实机 L2 | Swift 构建 | 预计耗时 |
 | --- | --- | --- | --- | --- |
 | light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 增量，加 `--clean` 全量清理 | 在打包、公证和实启之外，还需串行跑完本地测试，耗时视机器与缓存而定 |
-| heavy | `full`：无缓存空目录真冷启，校验系统盘与 Claude Code 摘要，再验布局 2 拒启 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于全量构建、本地测试、组件下载与 L2 用时 |
+| heavy | `full`：空目录首启并完整装盘，校验系统盘与 Claude Code 摘要，再验布局 2 拒启；组件来源见下文 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于全量构建、本地测试、组件下载与 L2 用时 |
 
-验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`。大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官方网站，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。
+验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`，且必须与本次构建要求的模式一致。
+
+`full` 实启的组件来源记在回执的 `components` 与 `release.log` 中：
+
+- `cache`：候选 DMG 内的 `runtime-manifest.json` 与上一公开版本 tag 中的逐字节相同，且本机 `~/Library/Caches/cchouse-gate/smoke-components/` 中每个组件的大小和 SHA-256 都与清单一致。App 先在空目录中首启并建立布局，确认仍正常运行后由脚本退出（崩溃、报错或异常退出即失败），再放入组件，再次启动走完整的解压、装盘与校验。省去的只有下载。
+- `download`：清单有变化、无法核验，或缓存缺失、不符、权限不安全时，从空目录冷下载全部组件。通过后更新缓存。
+
+只要有一个组件用了缓存就记 `cache`，全部重新下载才记 `download`。清单有变化而回执写 `cache` 时验收拒绝。换一台发布机或首次使用时必然是冷下载。每日 macOS 验证从真实来源冷下载全部锁定组件并核对摘要；托管 runner 不能启动安装用虚拟机，装盘仍由发版实启覆盖。
+
+大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官方网站，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。
 
 ## 启动与提交证据
 
@@ -73,6 +82,19 @@ CCH_GATE_NODES="$NODES" scripts/release.sh "$VERSION" --publish --wait-for-m1 \
 ## 中断恢复
 
 - 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要；跳过上述两个测试时另记 `skipped`（测试名、基线 tag 与提交），验收和续发按同一规则重算核对。文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
-- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪；若续发时传入 `--auto-l2` 且原私有证据目录中尚无通过校验的 L2 回执，脚本会用已验证摘要的原候选 DMG 克隆副本自动重新拉起 L2，已有合格回执则不重复启动。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
+- 正式发布在公证票据装订完成、测试回执写好后立即写入检查点 `release-state`，早于镜像检查、appcast、实启和 L2。之后任何一步中断都保留候选，不必重新编译、测试、签名或公证。
+- 续发每次都从头复核候选：提交、版本、DMG 摘要、测试回执、签名、公证票据、Gatekeeper、内置运行环境和 CI。没有 `appcast.xml` 就补做，此时须重新提供 `SPARKLE_ED_KEY_FILE`；没有 `release-smoke.json` 就按检查点记下的模式补跑实启。已有的回执只核对、不重跑，不符即停止。检查点存在只说明候选可以续发，不代表检查已通过。
+- 脚本只对下列明确的短暂错误自动重试，每次都写入 `release.log`。次数用完或遇到其他错误即停止，不会放行：
+
+  | 步骤 | 重试条件 | 上限 |
+  | --- | --- | --- |
+  | 装订与校验公证票据 | `stapler` 返回 68（票据服务异常）或单次超时；刚公证完、装订时票据尚查不到 | 6 次，约 10 分钟 |
+  | 卸载候选镜像 | `hdiutil` 返回 16（卷正忙） | 10 次，共等待 45 秒 |
+  | 最终 DMG 实启 | App 报告的下载错误全部是网络中断、超时、TLS 连接失败，或 HTTP 408、429、5xx，且 App 随后以 0 正常退出 | 3 次，每次都从空目录完整重跑；15 分钟后不再安排新的重试 |
+
+- 实启因其他原因失败时，先查 `release-smoke.log` 与 `release.log` 中各次的退出码，确认原因后再续发，不要靠反复续发碰运气。
+- 卸载一直失败时，先用 `hdiutil detach` 手动卸下日志中的卷，再续发。
+- 装订最终失败仍须重新构建，因为装订会改变 DMG 字节，此前没有可续发的候选。
+- 保留 `OUT` 和本轮证据目录。实启或下载中断、回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪；若续发时传入 `--auto-l2` 且原私有证据目录中尚无通过校验的 L2 回执，脚本会用已验证摘要的原候选 DMG 克隆副本自动重新拉起 L2，已有合格回执则不重复启动。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
 - 如果公证提交结果不明，按日志中的上传文件名和候选 SHA-256 查 `notarytool history`，拿到 ID 后用 `notarytool info` 对账。此时尚未生成可续跑的已验证候选，重传由操作者决定。
 - 清理演练目录和挂载。各轮的阶段耗时写入私有输出目录的 `release.log`。

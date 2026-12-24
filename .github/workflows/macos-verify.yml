@@ -16,7 +16,7 @@ jobs:
   native:
     name: Rust, App and CLI
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       RUSTFLAGS: -D warnings
@@ -81,3 +81,14 @@ jobs:
         run: |
           command -v zstd >/dev/null || brew install zstd
           bash scripts/ci-native.sh test
+      # Releases may reuse components verified on the release Mac, so every pinned source is downloaded for real here.
+      # Hosted runners cannot start the installer VM; the release smoke covers the installation.
+      - name: Download every pinned runtime component without a cache
+        timeout-minutes: 35
+        env:
+          CCH_COLD_DOWNLOAD: '1'
+        run: |
+          set -o pipefail
+          swift test --package-path app --skip-build --force-resolved-versions --disable-index-store \
+            -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings --filter ColdDownloadTests 2>&1 | tee cold-download.log
+          grep -Fq 'Cold download verified' cold-download.log

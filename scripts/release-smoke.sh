@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Launch the packaged App against fresh, private roots and attest the actual observations.
 # layout-only: the signed binary starts and refuses a layout 2 root without touching it.
-# full: also provisions an empty root from scratch (no download cache) and checks every pin.
+# full: also provisions an empty root and checks every pin. It downloads every component, unless the caller
+# passes --cached-components and each one in the private --component-cache matches its pinned size and SHA-256.
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release-smoke: $*" >&2; exit 1; }
-usage='usage: release-smoke.sh [--mode layout-only|full] MOUNTED_APP | [--mode layout-only|full] --dmg IMAGE --receipt FILE'
-mode=full dmg="" receipt="" mounted="" py_pid=""
+usage='usage: release-smoke.sh [--mode layout-only|full] [--component-cache DIR [--cached-components]] MOUNTED_APP | --dmg IMAGE --receipt FILE'
+mode=full cache="" use_cache=no dmg="" receipt="" mounted="" py_pid=""
 if [ "${1:-}" = --mode ]; then
   [ "$#" -ge 2 ] && { [ "$2" = layout-only ] || [ "$2" = full ]; } || die "$usage"
   mode="$2"; shift 2
+fi
+if [ "${1:-}" = --component-cache ]; then
+  [ "$#" -ge 2 ] && [[ "$2" = /* ]] || die "$usage"
+  cache="$2"; shift 2
+  if [ "${1:-}" = --cached-components ]; then use_cache=yes; shift; fi
 fi
 case "$#" in
   1) app="$1" ;;
@@ -21,6 +27,17 @@ case "$#" in
 esac
 work="$(mktemp -d /tmp/cch-release-smoke.XXXXXX)"
 work="$(cd "$work" && pwd -P)"
+# hdiutil exits 16 (EBUSY) while something still holds the volume. Any other failure is final.
+detach_image() {
+  local attempt rc
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    rc=0
+    hdiutil detach "$1" -quiet || rc=$?
+    if [ "$rc" -ne 16 ] || [ "$attempt" -eq 10 ]; then return "$rc"; fi
+    echo "release-smoke: volume is busy, retrying the detach in ${attempt}s (attempt $((attempt + 1))/10)" >&2
+    sleep "$attempt"
+  done
+}
 cleanup() {
   local rc=$? mounts deadline
   trap '' HUP INT TERM
@@ -36,7 +53,7 @@ cleanup() {
     wait "$py_pid" 2>/dev/null || true
     py_pid=""
   fi
-  if [ -n "$mounted" ] && ! hdiutil detach "$mounted" -quiet; then
+  if [ -n "$mounted" ] && ! detach_image "$mounted"; then
     mounts="$(mount)" || die 'could not inspect mounts; retained scratch'
     [[ "$mounts" != *" on $mounted ("* ]] || die 'could not detach DMG; retained scratch'
   fi
@@ -57,7 +74,7 @@ if [ -n "$dmg" ]; then
   app="$mounted/cchouse.app"
 fi
 pin="$(python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$app")"
-python3 -I - "$app" "$work" "$pin" "$mode" <<'PY' &
+python3 -I - "$app" "$work" "$pin" "$mode" "$cache" "$use_cache" <<'PY' &
 import hashlib
 import json
 import os
@@ -66,11 +83,13 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 app, work = map(Path, sys.argv[1:3])
 pin = json.loads(sys.argv[3])
 mode = sys.argv[4]
+cache = Path(sys.argv[5]) if sys.argv[5] else None
 manifest = json.loads((app / "Contents/Resources/runtime-manifest.json").read_bytes())
 binary = (app / "Contents/MacOS/cchouse").resolve()
 
@@ -142,7 +161,29 @@ def runtime_failure(log):
     return None
 
 
-def await_launch(home, name, check, timeout):
+def transient_download(failure):
+    """True only for the App's own reports of a transport error or a busy server, from every source it tried."""
+    # Keep the codes in step with TransientNetworkRetry in the App.
+    codes = r"-(?:1001|1003|1004|1005|1006|1009|1200|2000)"
+    prefix = "runtime preparation failed: "
+    if re.fullmatch(re.escape(prefix) + r"准备未完成，请重试。 NSURLErrorDomain \(" + codes + r"\)\s*", failure):
+        return True
+    sources = failure.removeprefix(prefix + "下载未完成，请稍后重试。 ")
+    return sources != failure and all(
+        re.fullmatch(r"[^（）]+（(?:下载中断（" + codes + r"）|HTTP (?:408|429|5\d\d))）\s*", line)
+        for line in sources.splitlines() or [""])
+
+
+def exit_on_failure(log):
+    failure = runtime_failure(log)
+    if failure is not None:
+        print(failure, file=sys.stderr, flush=True)
+        # release.sh may start over from an empty root on 75 (EX_TEMPFAIL).
+        sys.exit(75 if transient_download(failure) else 1)
+
+
+def await_launch(home, name, check, timeout, settle=0):
+    """Wait for check, then for the App to keep running settle seconds more, and stop it."""
     global active_process, in_drain
     log = work / (name + ".log")
     with log.open("wb") as stream:
@@ -150,15 +191,16 @@ def await_launch(home, name, check, timeout):
         env.pop("CCH_LAUNCHED_BY_CLI", None)
         process = subprocess.Popen([binary], env=env, stdout=stream, stderr=stream, start_new_session=True)
         active_process = process
-        failure = None
         try:
             deadline = time.monotonic() + timeout
-            while not check(log):
-                if name == "fresh":
-                    failure = runtime_failure(log)
-                    if failure is not None:
-                        print(failure, file=sys.stderr, flush=True)
-                        sys.exit(1)
+            reached = False
+            while True:
+                if not reached and check(log):
+                    reached, deadline = True, time.monotonic() + settle
+                if reached and time.monotonic() >= deadline:
+                    break
+                if name != "old":
+                    exit_on_failure(log)
                 if process.poll() is not None or time.monotonic() >= deadline:
                     sys.exit(f"release-smoke: {name} did not reach its expected state")
                 time.sleep(0.25)
@@ -202,8 +244,11 @@ def await_launch(home, name, check, timeout):
                 in_drain = False
             if cancelled:
                 sys.exit(cancel_code)
-            if name == "fresh" and failure is None and status != 0:
-                sys.exit(f"release-smoke: fresh App exited with status {status}")
+            # This replaces a pending 75: an App that crashed after a download error is not retried.
+            if name != "old" and status != 0:
+                sys.exit(f"release-smoke: {name} App exited with status {status}")
+    if name == "layout":
+        exit_on_failure(log)
 
 def digest(path):
     checksum = hashlib.sha256()
@@ -211,6 +256,47 @@ def digest(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             checksum.update(block)
     return checksum.hexdigest()
+
+def components():
+    pinned = manifest["claude_code"]
+    return {pinned["zst_sha256"]: pinned["zst_size_bytes"],
+            **{item["sha256"]: item["size_bytes"] for item in (manifest["debian_image"], *manifest["deb_packages"])}}
+
+
+def private_cache():
+    if cache.is_symlink() or not cache.is_dir() or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o077:
+        raise ValueError("component cache must be a private directory")
+
+
+def clone(source, target):
+    """Copy every pinned component and verify the copies, which are the bytes used from here on."""
+    pins = components()
+    for name, size in pins.items():
+        file = source / name
+        if file.is_symlink() or not file.is_file() or file.stat().st_size != size:
+            raise ValueError(f"component {name} is missing or has the wrong size")
+    for flags in (["-c"], []):
+        if subprocess.run(["cp", *flags, *(source / name for name in pins), target], stderr=subprocess.DEVNULL).returncode == 0:
+            break
+    else:
+        raise OSError("could not copy the components")
+    for name in pins:
+        if digest(target / name) != name:
+            raise ValueError(f"component {name} does not match its SHA-256")
+
+
+def save_components(downloads):
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache.mkdir(mode=0o700, exist_ok=True)
+    private_cache()
+    with tempfile.TemporaryDirectory(prefix=".save-", dir=cache) as staged:
+        clone(downloads, Path(staged))
+        for name in components():
+            os.replace(Path(staged) / name, cache / name)
+    for file in cache.iterdir():
+        if re.fullmatch(r"[a-f0-9]{64}", file.name) and file.name not in components():
+            file.unlink()
+
 
 old = work / "old"
 old.mkdir()
@@ -229,6 +315,23 @@ if mode == "layout-only":
 
 home = work / "fresh"
 home.mkdir()
+downloads = home / "downloads/sha256"
+seeded = {}
+if cache and sys.argv[6] == "yes":
+    seed = work / "seed"
+    seed.mkdir()
+    try:
+        private_cache()
+        clone(cache, seed)
+    except (OSError, ValueError) as error:
+        print(f"release-smoke: component cache not used: {error}", flush=True)
+    else:
+        # The App still meets an empty root and creates its layout there before any component is added.
+        await_launch(home, "layout", lambda _: (home / "layout-version").is_file(), 60, settle=3)
+        downloads.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in components():
+            os.replace(seed / name, downloads / name)
+            seeded[name] = (downloads / name).stat().st_ino
 await_launch(home, "fresh", lambda _: (home / "claude-bin/current").is_file() and (home / "base/manifest.json").is_file(), 1800)
 base = home / "base"
 local = json.loads((base / "manifest.json").read_bytes())
@@ -243,6 +346,17 @@ if (digest(base / "debian13-arm64.raw") != local["disk"]["sha256"]
     sys.exit("release-smoke: fresh system disk or Claude Code hash disagrees with its pin")
 if list((home / "run").glob("base-staging-*")):
     sys.exit("release-smoke: provisioner staging survived shutdown")
+# The App publishes a download by renaming a new file into place, so only a new inode proves it did not use the cache.
+cached = [name for name, inode in seeded.items()
+          if not (downloads / name).is_file() or (downloads / name).stat().st_ino == inode]
+(work / "components").write_text("cache" if cached else "download")
+print(f"release-smoke: components: {'verified local cache' if cached else 'cold download'} "
+      f"({len(cached) or len(components())} of {len(components())} files)")
+if cache and not cached:
+    try:
+        save_components(downloads)
+    except (OSError, ValueError) as error:
+        print(f"release-smoke: component cache not saved: {error}")
 print("PASS empty-root setup produced verified layout 3 media and pinned Claude Code")
 PY
 py_pid=$!
@@ -251,8 +365,11 @@ wait "$py_pid" || py_rc=$?
 py_pid=""
 [ "$py_rc" -eq 0 ] || exit "$py_rc"
 if [ -n "$dmg" ]; then
-  hdiutil detach "$mounted" -quiet || die 'could not detach candidate'
+  detach_image "$mounted" || die 'could not detach candidate'
   mounted=""
+  components=""
+  if [ "$mode" = full ]; then components="$(cat "$work/components")"; fi
   commit="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["guestd_commit"])' <<<"$pin")"
-  python3 -I "$ROOT/scripts/release-acceptance.py" smoke-receipt "$receipt" "$commit" "$digest" "$pin" "$mode"
+  python3 -I "$ROOT/scripts/release-acceptance.py" smoke-receipt "$receipt" "$commit" "$digest" "$pin" "$mode" \
+    ${components:+"$components"}
 fi
