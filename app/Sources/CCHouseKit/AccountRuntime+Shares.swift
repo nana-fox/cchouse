@@ -115,6 +115,11 @@ extension AccountRuntime {
             }
         }
 
+        var reauthorizationTitle: String? {
+            if case .needsReauthorization = self { return "重新授权" }
+            return nil
+        }
+
         var detail: String? {
             switch self {
             case .missing: nil
@@ -129,9 +134,35 @@ extension AccountRuntime {
     func setMountedSharesForTests(_ names: Set<String>?) { mountedShares = names }
     #endif
 
+    /// Inspect the approved path without following links or touching the live share fence.
+    func refreshFolderIdentities(isCurrent: () -> Bool = { true }) async {
+        let folders = config.sharedFolders
+        let changed = await Task.detached(priority: .utility) {
+            var result = Set<String>()
+            for folder in folders {
+                do {
+                    let found = try FolderPolicy.inspectInPlace(rawPath: folder.hostPath)
+                    if !folder.approves(found) { result.insert(folder.id) }
+                } catch FolderCheckError.missing {
+                    continue // folderUnavailable handles a missing path separately
+                } catch {
+                    result.insert(folder.id)
+                }
+            }
+            return result
+        }.value
+        guard !Task.isCancelled, isCurrent(), folders == config.sharedFolders,
+              zip(folders, config.sharedFolders).allSatisfy({ $0.hostPath.utf8.elementsEqual($1.hostPath.utf8) })
+        else { return }
+        if changedFolderIDs != changed { changedFolderIDs = changed }
+    }
+
     func folderUnavailable(_ folder: AccountConfig.SharedFolder) -> FolderUnavailable? {
         if !FileManager.default.fileExists(atPath: folder.hostPath) { return .missing }
         if let issue = folderIssues[folder.id] { return .needsReauthorization(issue) }
+        if changedFolderIDs.contains(folder.id) {
+            return .needsReauthorization(FolderCheckError.changed(folder.hostPath).description)
+        }
         if let mountedShares, !mountedShares.contains(folder.shareName) { return .notMounted }
         if config.samePath, !isSamePathMounted(folder.shareName) { return .samePathPending(samePathError(for: folder.shareName)) }
         return nil
@@ -226,6 +257,7 @@ extension AccountRuntime {
         var c = config
         c.sharedFolders = folders
         config = try store.save(c)
+        changedFolderIDs = changedFolderIDs.intersection(seenIDs).subtracting(verified)
         folderIssues = folderIssues.filter { id, _ in seenIDs.contains(id) && !verified.contains(id) }
         if !folders.isEmpty && !restoredFolderNames.isEmpty {
             store.clearRestoredFolderNames(id)
@@ -359,6 +391,7 @@ extension AccountRuntime {
     }
 
     func noteFolderRejections(_ rejected: VMFactory.Rejected) {
+        changedFolderIDs = []
         folderIssues = Dictionary(rejected.map { ($0.folder.id, $0.reason) }, uniquingKeysWith: { a, _ in a })
         if let first = rejected.first { lastError = first.reason }
     }

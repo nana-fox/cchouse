@@ -761,6 +761,14 @@ struct FoldersCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
+    @State private var activation = 0
+
+    private struct Check: Equatable {
+        let runtime: ObjectIdentifier
+        let folders: [AccountConfig.SharedFolder]
+        let activation: Int
+    }
+
     var body: some View {
         Card(label: "文件夹访问") {
             HStack(spacing: 14) {
@@ -797,6 +805,12 @@ struct FoldersCard: View {
                 }
                 .padding(.horizontal, -10)
             }
+        }
+        .task(id: Check(runtime: ObjectIdentifier(rt), folders: rt.config.sharedFolders, activation: activation)) {
+            await rt.refreshFolderIdentities { model.selected === rt }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            activation += 1
         }
     }
 }
@@ -889,8 +903,8 @@ struct FolderRow: View {
             .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             Spacer(minLength: 0)
             HStack(spacing: 14) {
-                if case .needsReauthorization? = unavailable {
-                    Button("重新授权") { reauthorizeFolder() }
+                if let title = unavailable?.reauthorizationTitle {
+                    Button(title) { reauthorizeFolder() }
                         .buttonStyle(.ccLink)
                         .fixedSize()
                         .gated(.addFolder, by: rt.overview, help: "重新授权原文件夹")
