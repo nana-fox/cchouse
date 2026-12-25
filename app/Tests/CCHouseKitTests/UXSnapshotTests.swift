@@ -85,7 +85,7 @@ final class UXSnapshotTests: XCTestCase {
         } else {
             AnyView(base)
         }
-        let host = NSHostingView(rootView: root)
+        let host = SnapshotHostingView(rootView: root)
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         host.layoutSubtreeIfNeeded()
         settle(host)
@@ -2445,14 +2445,16 @@ final class UXSnapshotTests: XCTestCase {
         defer { pendingRuntime.finishOperation(restore) }
         let restoring = try [false, true].map { dark in
             try shot("overview-restoring" + (dark ? "-dark" : ""), OverviewView(rt: pendingRuntime), model: pendingModel,
-                     canvas: Self.pageCanvas, dark: dark)
+                     canvas: Self.pageCanvas, dark: dark, stableWithin: .seconds(2))
         }
         try pendingModel.store.clearRestorePending(pending.id)
         pendingRuntime.refreshRestoreMarkers()
         XCTAssertFalse(pendingRuntime.restorePending)
         for (dark, png) in zip([false, true], restoring) {
-            XCTAssertEqual(try shot("overview-restoring-unmarked", OverviewView(rt: pendingRuntime), model: pendingModel,
-                                    canvas: Self.pageCanvas, dark: dark), png, "dark: \(dark)")
+            let name = "overview-restoring-unmarked" + (dark ? "-dark" : "")
+            let unmarked = try shot(name, OverviewView(rt: pendingRuntime), model: pendingModel,
+                                    canvas: Self.pageCanvas, dark: dark, stableWithin: .seconds(2))
+            try assertSamePNG(name, expected: png, actual: unmarked)
         }
     }
 
@@ -3777,6 +3779,96 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(rep.size.height, canvas.height, accuracy: 0.5)
     }
 
+    /// Issue #673: a pointer event reached an offscreen page and the capture showed a link's hover fade.
+    func testSnapshotHostIgnoresThePointer() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let size = CGSize(width: 160, height: 60)
+        let link = Button("浏览扩展") {}.buttonStyle(.ccLink).frame(width: size.width, height: size.height)
+
+        func changesUnderPointer(_ host: NSView) throws -> Bool {
+            let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            host.frame = CGRect(origin: .zero, size: size)
+            settle(host)
+            let resting = try rgba(renderBitmap(host))
+            let area = try XCTUnwrap(host.trackingAreas.first { $0.owner === host })
+            host.mouseEntered(with: PointerEnteredEvent(host: host, area: area, point: CGPoint(x: size.width / 2, y: size.height / 2)))
+            settle(host, seconds: 0.3)
+            return try rgba(renderBitmap(host)) != resting
+        }
+
+        XCTAssertTrue(try changesUnderPointer(NSHostingView(rootView: link)), "The event really hovers the link")
+        XCTAssertFalse(try changesUnderPointer(host(link, model: model)))
+    }
+
+    /// Issue #673: a mismatch keeps both PNGs as they were, whatever made them differ.
+    func testMismatchedShotsKeepTheirEvidence() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+
+        /// The evidence directory named by the one failure `body` must record.
+        func evidence(_ reason: String, _ body: () throws -> Void) throws -> URL {
+            var messages: [String] = []
+            let options = XCTExpectedFailure.Options()
+            options.issueMatcher = { messages.append($0.compactDescription); return true }
+            try XCTExpectFailure(reason, options: options, failingBlock: body)
+            XCTAssertEqual(messages.count, 1, reason)
+            let message = try XCTUnwrap(messages.first)
+            XCTAssertTrue(message.contains(reason), message)
+            let path = try XCTUnwrap(message.components(separatedBy: "Rendered evidence: ").last)
+            let directory = URL(fileURLWithPath: path)
+            addTeardownBlock {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path), "\(reason): evidence outlives the test")
+                try? FileManager.default.removeItem(at: directory)
+            }
+            return directory
+        }
+        func file(_ directory: URL, _ name: String) throws -> Data {
+            try Data(contentsOf: directory.appendingPathComponent("\(name).png"))
+        }
+        func changedPixels(_ directory: URL) throws -> Bool {
+            let pixels = try rgba(XCTUnwrap(NSBitmapImageRep(data: file(directory, "diff"))))
+            return stride(from: 0, to: pixels.count, by: 4).contains { pixels[$0] != 0 }
+        }
+        func text(_ value: String, width: CGFloat = 120) throws -> NSBitmapImageRep {
+            try renderSnapshotBitmap(Text(value).frame(width: width, height: 60), model: model)
+        }
+        func png(_ rep: NSBitmapImageRep, _ properties: [NSBitmapImageRep.PropertyKey: Any] = [:]) throws -> Data {
+            try XCTUnwrap(rep.representation(using: .png, properties: properties))
+        }
+
+        let one = try text("One"), expected = try png(one)
+        for (reason, actual, hasDiff, changed) in [
+            ("pixels differ", try png(text("Two")), true, true),
+            ("only the encoding differs", try png(one, [.interlaced: true]), true, false),
+            ("expected 240×120, actual 280×120", try png(text("One", width: 140)), false, false),
+        ] {
+            XCTAssertNotEqual(actual, expected, reason)
+            let directory = try evidence(reason) { try assertSamePNG("evidence-dark", expected: expected, actual: actual) }
+            XCTAssertTrue(directory.lastPathComponent.contains("evidence-dark"))
+            XCTAssertEqual(try file(directory, "expected"), expected, reason)
+            XCTAssertEqual(try file(directory, "actual"), actual, reason)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: directory.appendingPathComponent("diff.png").path), hasDiff, reason)
+            if hasDiff { XCTAssertEqual(try changedPixels(directory), changed, reason) }
+        }
+
+        let clock = TimelineView(.periodic(from: .now, by: 0.01)) { context in
+            Text("\(context.date.timeIntervalSince1970)").frame(width: 240, height: 60)
+        }
+        var last = Data()
+        let directory = try evidence("still changing") {
+            last = try png(renderSnapshotBitmap(clock, model: model, dark: true, name: "changing-dark", stableWithin: .milliseconds(200)))
+        }
+        XCTAssertTrue(directory.lastPathComponent.contains("changing-dark"))
+        XCTAssertEqual(try file(directory, "previous"), last)
+        XCTAssertNotEqual(try file(directory, "last"), last)
+        XCTAssertTrue(try changedPixels(directory))
+    }
+
     func testShotRejectsSolidBlankRender() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
         defer { dispose(model, root) }
@@ -3787,7 +3879,8 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private func renderSnapshotBitmap<V: View>(_ view: V, model: AppModel, canvas: CGSize? = nil,
-                                               dark: Bool = false, name: String = "snapshot") throws -> NSBitmapImageRep {
+                                               dark: Bool = false, name: String = "snapshot",
+                                               stableWithin limit: Duration? = nil) throws -> NSBitmapImageRep {
         let host = host(view, model: model, dark: dark, displayScale: Self.snapshotScale)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let size = canvas ?? host.fittingSize
@@ -3805,12 +3898,31 @@ final class UXSnapshotTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         host.layoutSubtreeIfNeeded()
 
-        let rep = try Self.makeSnapshotBitmapRep(for: host.bounds, scale: Self.snapshotScale)
+        func capture() throws -> NSBitmapImageRep {
+            let rep = try Self.makeSnapshotBitmapRep(for: host.bounds, scale: Self.snapshotScale)
+            appearance.performAsCurrentDrawingAppearance {
+                host.cacheDisplay(in: host.bounds, to: rep)
+            }
+            return rep
+        }
+        var rep = try capture()
+        if let limit {
+            let deadline = ContinuousClock.now.advanced(by: limit)
+            while true {
+                settle(host)
+                let next = try capture()
+                if try rgba(next) == rgba(rep) { break }
+                if ContinuousClock.now >= deadline {
+                    let evidence = try keepEvidence(name, ("previous", XCTUnwrap(rep.representation(using: .png, properties: [:]))),
+                                                    ("last", XCTUnwrap(next.representation(using: .png, properties: [:]))))
+                    XCTFail("\(name): still changing after \(limit). \(evidence)")
+                    break
+                }
+                rep = next
+            }
+        }
         XCTAssertEqual(rep.pixelsWide, max(1, Int((host.bounds.width * Self.snapshotScale).rounded(.up))), name)
         XCTAssertEqual(rep.pixelsHigh, max(1, Int((host.bounds.height * Self.snapshotScale).rounded(.up))), name)
-        appearance.performAsCurrentDrawingAppearance {
-            host.cacheDisplay(in: host.bounds, to: rep)
-        }
         return rep
     }
 
@@ -3820,8 +3932,8 @@ final class UXSnapshotTests: XCTestCase {
     /// temporary directory that is removed when the test finishes.
     @discardableResult
     private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
-                               dark: Bool = false) throws -> Data {
-        let rep = try renderSnapshotBitmap(view, model: model, canvas: canvas, dark: dark, name: name)
+                               dark: Bool = false, stableWithin limit: Duration? = nil) throws -> Data {
+        let rep = try renderSnapshotBitmap(view, model: model, canvas: canvas, dark: dark, name: name, stableWithin: limit)
         XCTAssertGreaterThan(rep.pixelsWide, 0, name)
         XCTAssertGreaterThan(rep.pixelsHigh, 0, name)
         let pixels = try rgba(rep)
@@ -3846,6 +3958,54 @@ final class UXSnapshotTests: XCTestCase {
         return directory
     }
 
+    /// Fails unless the PNGs are byte for byte the same, and keeps both when they are not.
+    private func assertSamePNG(_ name: String, expected: Data, actual: Data) throws {
+        guard actual != expected else { return }
+        let evidence = try keepEvidence(name, ("expected", expected), ("actual", actual))
+        XCTAssertEqual(actual, expected, "\(name): \(evidence)")
+    }
+
+    /// Writes both PNGs untouched, then a diff when their sizes match. The directory outlives the test.
+    private func keepEvidence(_ name: String, _ first: (label: String, png: Data), _ second: (label: String, png: Data)) throws -> String {
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("cchux-shot-\(name)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        for (label, png) in [first, second] {
+            try png.write(to: output.appendingPathComponent("\(label).png"), options: .atomic)
+        }
+        let a = try XCTUnwrap(NSBitmapImageRep(data: first.png), name), b = try XCTUnwrap(NSBitmapImageRep(data: second.png), name)
+        let reason: String
+        if a.pixelsWide == b.pixelsWide, a.pixelsHigh == b.pixelsHigh {
+            let (count, mask) = try pixelDiff(a, b)
+            try XCTUnwrap(mask.representation(using: .png, properties: [:]))
+                .write(to: output.appendingPathComponent("diff.png"), options: .atomic)
+            reason = count == 0 ? "same pixels, only the encoding differs" : "\(count) of \(a.pixelsWide * a.pixelsHigh) pixels differ"
+        } else {
+            reason = "\(first.label) \(a.pixelsWide)×\(a.pixelsHigh), \(second.label) \(b.pixelsWide)×\(b.pixelsHigh)"
+        }
+        return "\(reason). Rendered evidence: \(output.path)"
+    }
+
+    /// The changed pixels of two bitmaps of the same size, red on black.
+    private func pixelDiff(_ baseline: NSBitmapImageRep, _ actual: NSBitmapImageRep) throws -> (count: Int, mask: NSBitmapImageRep) {
+        let width = actual.pixelsWide, height = actual.pixelsHigh
+        let expected = try rgba(baseline), rendered = try rgba(actual)
+        let mask = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                                  isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: width * 4,
+                                                  bitsPerPixel: 32))
+        let bytes = try XCTUnwrap(mask.bitmapData)
+        var differences = 0
+        for pixel in stride(from: 0, to: expected.count, by: 4) {
+            let changed = expected[pixel..<pixel + 4] != rendered[pixel..<pixel + 4]
+            bytes[pixel] = changed ? 255 : 0
+            bytes[pixel + 1] = 0
+            bytes[pixel + 2] = 0
+            bytes[pixel + 3] = 255
+            if changed { differences += 1 }
+        }
+        return (differences, mask)
+    }
+
     private func compareShot(_ name: String, baseline: NSBitmapImageRep, renderedPNG: Data) throws {
         let actual = try XCTUnwrap(NSBitmapImageRep(data: renderedPNG), name)
         let width = actual.pixelsWide, height = actual.pixelsHigh
@@ -3853,25 +4013,12 @@ final class UXSnapshotTests: XCTestCase {
         var differences = 0
         var diff: NSBitmapImageRep?
         if sameSize {
-            let expected = try rgba(baseline), rendered = try rgba(actual)
-            if expected == rendered {
+            let (count, mask) = try pixelDiff(baseline, actual)
+            if count == 0 {
                 print("\(name): 0 of \(width * height) pixels differ")
                 return
             }
-            let mask = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
-                                                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                                      isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: width * 4,
-                                                      bitsPerPixel: 32))
-            let bytes = try XCTUnwrap(mask.bitmapData)
-            for pixel in stride(from: 0, to: expected.count, by: 4) {
-                let changed = expected[pixel..<pixel + 4] != rendered[pixel..<pixel + 4]
-                bytes[pixel] = changed ? 255 : 0
-                bytes[pixel + 1] = 0
-                bytes[pixel + 2] = 0
-                bytes[pixel + 3] = 255
-                if changed { differences += 1 }
-            }
-            diff = mask
+            (differences, diff) = (count, mask)
         }
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("cchux-shot-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
@@ -3896,4 +4043,33 @@ final class UXSnapshotTests: XCTestCase {
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         return Data(bytes: try XCTUnwrap(context.data), count: bytesPerRow * image.height)
     }
+}
+
+/// A snapshot shows the page at rest. A pointer event reaching the offscreen host starts a hover fade,
+/// and the capture then lands on one of its frames (#673).
+private final class SnapshotHostingView: NSHostingView<AnyView> {
+    override func mouseEntered(with event: NSEvent) {}
+    override func mouseMoved(with event: NSEvent) {}
+}
+
+/// `NSEvent.enterExitEvent` carries no tracking area, and NSHostingView ignores such an event.
+private final class PointerEnteredEvent: NSEvent {
+    private let host: NSView
+    private let area: NSTrackingArea
+    private let point: CGPoint
+
+    init(host: NSView, area: NSTrackingArea, point: CGPoint) {
+        (self.host, self.area, self.point) = (host, area, point)
+        super.init()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var type: NSEvent.EventType { .mouseEntered }
+    override var window: NSWindow? { host.window }
+    override var windowNumber: Int { host.window?.windowNumber ?? 0 }
+    override var trackingArea: NSTrackingArea? { area }
+    override var locationInWindow: NSPoint { point }
+    override var timestamp: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    override var modifierFlags: NSEvent.ModifierFlags { [] }
 }
