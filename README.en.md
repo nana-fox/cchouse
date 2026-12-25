@@ -12,9 +12,9 @@ Free and open source. No sign-up or telemetry. You need a Mac with an M-series c
 
 ## Who it is for
 
-- **You have several Claude accounts**: each one lives in its own isolated environment, and they can all be online at once.
-- **You want a fixed exit for an account**: bind a dedicated network to its environment. If the connection drops, networking pauses instead of falling back to your Mac’s direct connection.
-- **You don’t want tools to see your whole Mac**: an environment can only read and write the project folders you authorize.
+- **You have several Claude accounts**: create one environment per account. Each has its own browser, terminal and sign-in state, and you can use them at the same time.
+- **You want an account to use its own network route**: bring your own proxy link and bind it to that account’s environment. If the route drops, that environment goes offline instead of switching to your Mac’s network. cchouse does not provide routes, and the exit IP depends on yours.
+- **You don’t want Claude to read every file on your Mac**: Claude running inside an environment can only access the Mac folders you authorize. Clipboard text syncs with your Mac while you use an environment.
 
 ## Three steps to start
 
