@@ -1,20 +1,20 @@
 # cchouse
 
-**Use multiple Claude accounts at the same time on one Mac.** Create one environment per account. Each keeps its own browser, terminal and sign-in state, so you can switch environments without signing out.
+**Give Claude its own space on your Mac. Secure, stable and simple.** You choose which project folders on your Mac to share with it. Once you bind your own proxy link, a disconnect takes the environment offline instead of switching to your Mac’s network. The browser and Claude Code are set up on first launch, so you just sign in.
 
 **[Download for Mac](https://github.com/nana-fox/cchouse/releases/latest)** · [Three steps to start](#three-steps-to-start) · [Documentation (Chinese)](https://cchouse.app/docs/) · [Website](https://cchouse.app) · [中文](README.md)
 
-Free and open source. No sign-up or telemetry. You need a Mac with an M-series chip, macOS 14 or later, and your own Claude accounts. The app interface is in Chinese.
+Free and open source. No sign-up or telemetry. You need a Mac with an M-series chip, macOS 14 or later, and your own Claude account. The app interface is in Chinese.
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="Environment overview with sign-in status, network and shared project folders" width="900">
 </p>
 
-## Who it is for
+## Why cchouse
 
-- **You have several Claude accounts**: create one environment per account. Each has its own browser, terminal and sign-in state, and you can use them at the same time.
-- **You want an account to use its own network route**: bring your own proxy link and bind it to that account’s environment. Once a disconnect is detected, that environment goes offline instead of switching to your Mac’s network. cchouse does not provide routes, and the exit IP depends on yours.
-- **You want to choose which projects to share**: you decide which Mac project folders each environment can use. Clipboard text can sync with your Mac automatically while the environment’s browser or desktop app is in focus.
+- **Secure**: each environment has its own system disk, so sign-in data and installed tools stay separate from your Mac. You decide which Mac project folders to share. Newly shared folders are readable and writable by default.
+- **Stable**: once you bind your own proxy link, the environment uses only that route. When a disconnect is confirmed, it goes offline instead of switching to your Mac’s network. cchouse does not provide routes, and the exit IP depends on yours.
+- **Simple**: install the app, create an environment and sign in to Claude. Use the browser and terminal in the app window. If you close the main window, the environment keeps running in the background.
 
 ## Three steps to start
 
