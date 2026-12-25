@@ -2,7 +2,7 @@
   {
     "bullets" : [
       {
-        "detail" : "环境只能访问你授权的 Mac 项目文件夹。",
+        "detail" : "由你选择共享哪些 Mac 项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
       },
@@ -57,7 +57,7 @@
         "title" : "浏览器"
       },
       {
-        "detail" : "添加项目文件夹后，在「终端」输入 claude。",
+        "detail" : "点「登录 Claude」，或在命令提示符下输入 claude。",
         "icon" : "terminal",
         "title" : "终端"
       },
@@ -78,7 +78,7 @@
   {
     "bullets" : [
       {
-        "detail" : "环境只能访问你授权的 Mac 项目文件夹。",
+        "detail" : "由你选择共享哪些 Mac 项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
       },
@@ -137,7 +137,7 @@
         "title" : "浏览器"
       },
       {
-        "detail" : "添加项目文件夹后，在「终端」输入 claude。",
+        "detail" : "点「登录 Claude」，或在命令提示符下输入 claude。",
         "icon" : "terminal",
         "title" : "终端"
       },
@@ -160,7 +160,7 @@
   {
     "bullets" : [
       {
-        "detail" : "环境只能访问你授权的 Mac 项目文件夹。",
+        "detail" : "由你选择共享哪些 Mac 项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
       },
@@ -219,7 +219,7 @@
         "title" : "浏览器"
       },
       {
-        "detail" : "添加项目文件夹后，在「终端」输入 claude。",
+        "detail" : "点「登录 Claude」，或在命令提示符下输入 claude。",
         "icon" : "terminal",
         "title" : "终端"
       },

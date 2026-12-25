@@ -90,7 +90,7 @@ struct OnboardingSpec: Equatable, Encodable {
                 lead: "",
                 bullets: [
                     .init(icon: "folder.badge.gearshape", title: "文件隔离",
-                          detail: "环境只能访问你授权的 Mac 项目文件夹。"),
+                          detail: "由你选择共享哪些 Mac 项目文件夹。"),
                     .init(icon: "network.badge.shield.half.filled", title: "断线保护",
                           detail: "绑定独立网络后，断线时自动暂停联网。"),
                     .init(icon: "checkmark.circle", title: "登录就能用",
@@ -132,7 +132,7 @@ struct OnboardingSpec: Equatable, Encodable {
                     .init(icon: "safari", title: "浏览器",
                           detail: "在「浏览器」页登录 claude.ai。"),
                     .init(icon: "terminal", title: "终端",
-                          detail: "添加项目文件夹后，在「终端」输入 claude。"),
+                          detail: "点「登录 Claude」，或在命令提示符下输入 claude。"),
                     .init(icon: "apple.terminal", title: "外部终端",
                           detail: "在设置启用命令行后，可在 Mac 终端运行 cch claude。"),
                 ],
