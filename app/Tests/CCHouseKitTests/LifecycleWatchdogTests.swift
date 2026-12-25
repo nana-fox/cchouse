@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Virtualization
 import XCTest
+import os
 @testable import CCHouseKit
 
 /// #410: lifecycle reliability (M-03 probe cancellation & quit cleanup, M-06 continuation/Task
@@ -679,17 +680,26 @@ final class LifecycleWatchdogTests: XCTestCase {
         defer { modelB.shutdownControl() }
         let rtB = try XCTUnwrap(modelB.selected)
         rtB.setVMStateForTesting(.running)
+        let drained = expectation(description: "quit drained")
+        let hasDrained = OSAllocatedUnfairLock(initialState: false)
         rtB.onStopForTesting = { finish in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { finish() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                finish()
+                hasDrained.withLock { $0 = true }
+                drained.fulfill()
+            }
         }
         let delegateB = AppDelegate(model: modelB, exportDiagnosticsAction: { _ in })
         delegateB.quitWatchdogGraceForTesting = 0.25
         let unexpectedForce = expectation(description: "watchdog must not fire after drain")
         unexpectedForce.isInverted = true
-        delegateB.onForceQuitForTesting = { unexpectedForce.fulfill() }
+        // A stalled main thread may drain after the grace; firing before the drain is then correct.
+        delegateB.onForceQuitForTesting = { if hasDrained.withLock({ $0 }) { unexpectedForce.fulfill() } }
 
         let replyB = delegateB.applicationShouldTerminate(NSApp)
         XCTAssertEqual(replyB, .terminateLater)
+        wait(for: [drained], timeout: 5)
+        XCTAssertEqual(delegateB.applicationShouldTerminate(NSApp), .terminateNow)
         wait(for: [unexpectedForce], timeout: 0.45)
     }
 }

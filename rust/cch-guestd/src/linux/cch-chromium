@@ -12,19 +12,33 @@ if [ -r /etc/chromium.d/apikeys ]; then
   . /etc/chromium.d/apikeys
 fi
 profile=$HOME/.config/chromium
+marker=$HOME/.cch-restore-session
+pending=$marker.pending
 last_status=0
 while true; do
   if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&
     [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then
     exit 0
   fi
-  # Consume once, even on launch failure or if an external link already took the profile.
-  # A newer Preferences means another browser ran after the controlled quit.
-  marker=$HOME/.cch-restore-session
+  # Rename on the same filesystem: keep the original mtime across a poweroff
+  # during startup, but leave guestd free to mkdir a NEW marker while we are stopped.
   controlled=false
-  if [ -d "$marker" ]; then
-    if [ ! "$profile/Default/Preferences" -nt "$marker" ]; then controlled=true; fi
-    rmdir "$marker" 2>/dev/null || controlled=false
+  if { [ -d "$marker" ] || [ -d "$pending" ]; } &&
+    /usr/bin/python3 -I - "$marker" "$pending" "$profile/Default/Preferences" 2>/dev/null <<'PYMARK'
+import os, stat, sys
+
+marker, pending, prefs = sys.argv[1:]
+if os.path.lexists(marker):
+    if not stat.S_ISDIR(os.lstat(marker).st_mode) or os.listdir(marker):
+        sys.exit(1)
+    os.replace(marker, pending)
+# A newer Preferences means another browser ran after the controlled quit.
+saved = os.lstat(pending)
+if not stat.S_ISDIR(saved.st_mode) or os.listdir(pending) or os.stat(prefs).st_mtime_ns > saved.st_mtime_ns:
+    sys.exit(1)
+PYMARK
+  then
+    controlled=true
   fi
   # A Chromium cold-started for an external link owns the profile: wait for it instead of forwarding our arguments.
   owner=$(readlink "$profile/SingletonLock" 2>/dev/null) || owner=
@@ -33,7 +47,9 @@ while true; do
     ''|*[!0-9]*) ;;
     *)
       case $(readlink "/proc/$pid/exe" 2>/dev/null) in
-        /usr/lib/chromium/chromium|"/usr/lib/chromium/chromium (deleted)") sleep 1; continue ;;
+        /usr/lib/chromium/chromium|"/usr/lib/chromium/chromium (deleted)")
+          rmdir "$pending" 2>/dev/null || :
+          sleep 1; continue ;;
       esac
       ;;
   esac
@@ -130,5 +146,7 @@ PY
     --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \
     --disable-features=Translate,MediaRouter "$@"
   last_status=$?
+  # Consume once, including launch failure and SIGKILL. Never remove the new marker.
+  rmdir "$pending" 2>/dev/null || :
   sleep 1
 done
