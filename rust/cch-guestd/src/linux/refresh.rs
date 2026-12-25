@@ -162,6 +162,7 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
             "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
             "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650",
             "1da4851c653b26b0889ce5046f462668042725adc4cec37d812a59dfb2e233dd",
+            "4d6b80b964337dd71e371449d4ab8df8d1bf65838d48da805f6a0b694e6e1ce3",
         ],
         post_refresh: PostRefresh::None,
     },

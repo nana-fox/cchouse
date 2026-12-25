@@ -198,6 +198,7 @@ extension AccountRuntime {
         activeBootNetworkOverride = networkOverride
         guestStartup = .waiting
         guestBuild = nil
+        browserPoweroffGeneration = nil
         vmState = .starting
         pendingHostPath = nil
         hostOutageReason = nil
@@ -635,17 +636,35 @@ extension AccountRuntime {
         if delay <= 0 {
             target.requestStop()
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                // Never after a hard stop began, teardown, or for another machine.
-                guard let self, self.isCurrentStopTarget(target), self.vmState == .stopping,
-                      !self.stopWedged, self.hardStopDeadline == nil, !self.hardStopInFlight,
-                      DispatchTime.now() < deadline else { return }
-                target.requestStop()
+            let prepareAt = DispatchTime.now() + delay
+            DispatchQueue.main.asyncAfter(deadline: prepareAt) { [weak self] in
+                guard let self, self.canRequestACPI(target, before: deadline) else { return }
+                // logind may end Chromium immediately on ACPI. Allow at most another 500 ms
+                // for a normal browser quit, without moving the original hard-stop deadline.
+                let limit = min(prepareAt + 0.5, deadline)
+                let now = DispatchTime.now()
+                guard self.guest.isConnected, self.browserPoweroffGeneration == self.guest.connectionGeneration,
+                      now < limit else {
+                    target.requestStop()
+                    return
+                }
+                let remaining = Double(limit.uptimeNanoseconds - now.uptimeNanoseconds) / 1e9
+                self.guest.send(.chromiumPreparePoweroff, timeout: remaining, admit: { DispatchTime.now() < limit }) {
+                    [weak self] _ in
+                    // GuestChannel completes once on reply, failure, disconnect or timeout.
+                    guard self?.canRequestACPI(target, before: deadline) == true else { return }
+                    target.requestStop()
+                }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
             self?.finishStoppingTarget(target)
         }
+    }
+
+    private func canRequestACPI(_ target: StopTarget, before deadline: DispatchTime) -> Bool {
+        isCurrentStopTarget(target) && vmState == .stopping && !stopWedged &&
+            hardStopDeadline == nil && !hardStopInFlight && DispatchTime.now() < deadline
     }
 
     private func isCurrentStopTarget(_ target: StopTarget) -> Bool {
