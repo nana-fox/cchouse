@@ -208,9 +208,6 @@ package_dmg() {
   else
     codesign --verify -R="$release_requirement" "$dmg"
   fi
-  if [ -n "$profile" ]; then
-    python3 -I "$ROOT/scripts/release-network.py" notarize "$dmg" "$profile"
-    python3 -I "$ROOT/scripts/release-network.py" staple "$dmg"
-  fi
-  hdiutil verify "$dmg" >/dev/null
+  # The release driver checkpoints the signed bytes before notarization.
+  if [ -z "$profile" ]; then hdiutil verify "$dmg" >/dev/null; fi
 }

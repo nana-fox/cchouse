@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
-  echo '       release.sh VERSION [--resume | --abort] --out EXISTING_DIR'
+  echo '       release.sh VERSION [--resume [--resubmit-notary] | --abort] --out EXISTING_DIR'
   echo '       [--tier heavy | --tier light --reason REASON] [--run-tests] [--clean] [--with-smoke]'
   echo '       [--prev-appcast FILE] [--phased-rollout SECONDS] [--evidence-timeout SECONDS (default 3600)]'
   echo '       [--auto-l2]'
@@ -22,7 +22,7 @@ version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
 mode="" out="" evidence="" notes="" prev_appcast="" phased_rollout="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
-tier_reason="" clean=no with_smoke=no auto_l2=no
+tier_reason="" clean=no with_smoke=no auto_l2=no resubmit=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
@@ -55,10 +55,12 @@ while [ "$#" -gt 0 ]; do
     --clean) clean=yes; shift ;;
     --with-smoke) with_smoke=yes; shift ;;
     --auto-l2) auto_l2=yes; shift ;;
+    --resubmit-notary) resubmit=yes; shift ;;
     *) die "unknown option: $1" ;;
   esac
 done
 mode="${mode:---dry-run}"
+[ "$resubmit" = no ] || [ "$mode" = --resume ] || die '--resubmit-notary requires --resume'
 if [ "$requested_tier" = light ]; then
   [ -n "$tier_reason" ] || die '--tier light requires --reason'
 else
@@ -232,7 +234,7 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-checkpoint_ready=no rust_pids="" tests_pid="" smoke_pid="" l2_pid="" l2_log="" l2_started=""
+checkpoint_ready=no notary_action="" pending="$out/notary" rust_pids="" tests_pid="" smoke_pid="" l2_pid="" l2_log="" l2_started=""
 # Background jobs start under `set -m`, so each owns a process group that stop_jobs ends with its children.
 stop_jobs() {
   local p deadline=$((SECONDS + 10))
@@ -453,6 +455,10 @@ cleanup() {
   if [ -z "$mnt" ] && [ -n "$work" ]; then rm -rf -- "$work" || status=1; fi
   if [ -z "$mnt" ] && [ -n "$build_work" ]; then rm -rf -- "$build_work" || status=1; fi
   if [ -n "$release_log" ]; then
+    if [ "$phase" = notarization ] && [ -f "$pending/submission" ] && grep -q '^Notary submission ID ' "$release_log" &&
+       [ -f "$dmg" ] && [ ! -L "$dmg" ] && [ "$(sha256 "$dmg")" = "$digest" ]; then
+      checkpoint_ready=yes
+    fi
     finish_phase || status=1
     local elapsed=$((SECONDS - started))
     printf '%s TOTAL %ss (%s) status=%s\n' "$(date -u +%FT%TZ)" "$elapsed" "$phase_times" "$status" >>"$release_log" || status=1
@@ -490,10 +496,23 @@ if [ "$mode" = --publish ]; then
     [ "$?" -eq 2 ] || die "unable to check remote tags for $tag"
   fi
 fi
+private_file() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%Lp:%u' "$1")" = "600:$(id -u)" ]
+}
+tests_dir="$out"
 if [ "$recovery" = yes ]; then
   artifacts="$out"
   lock_candidate
   state="$out/release-state"
+  if [ ! -e "$state" ] && [ ! -L "$state" ] && private_dir "$pending"; then
+    state="$pending/inputs"
+    private_file "$state" || die 'invalid notary inputs'
+    tests_dir="$pending"
+    notary_action=wait
+    if [ "$resubmit" = yes ]; then notary_action=resubmit; fi
+  elif [ "$resubmit" = yes ]; then
+    die '--resubmit-notary requires a pending notary submission'
+  fi
   [ -f "$state" ] && [ ! -L "$state" ] || die 'output has no verified candidate to resume'
   {
     IFS= read -r saved_tag
@@ -512,12 +531,35 @@ if [ "$recovery" = yes ]; then
     IFS= read -r smoke_mode || smoke_mode=""
     IFS= read -r phased_rollout || phased_rollout=""
     IFS= read -r prev_appcast_sha256 || prev_appcast_sha256=""
+    if [ -n "$notary_action" ]; then
+      IFS= read -r notes_sha256 || die 'incomplete notary inputs'
+    fi
   } <"$state"
   [ "$saved_tag" = "$tag" ] && [ "$saved_commit" = "$commit" ] || die 'checkpoint requires its original version and commit'
   [[ "$digest" =~ ^[a-f0-9]{64}$ && "$marker" =~ ^cchouse-release-cch-release\.[a-zA-Z0-9]{6}-$commit$ ]] ||
     die 'invalid release checkpoint'
-  [ ! -e "$out/release-aborted" ] || die 'this release has already been aborted'
-  checkpoint_ready=yes
+  [ ! -e "$out/release-aborted" ] && [ ! -L "$out/release-aborted" ] || die 'this release has already been aborted'
+  if [ -z "$notary_action" ]; then
+    checkpoint_ready=yes
+  elif [ "$mode" = --abort ]; then
+    # Nothing can have been tagged or uploaded to GitHub before stapling.
+    touch "$out/release-aborted"
+    if private_file "$pending/submission"; then mv "$pending/submission" "$work/aborted-submission"; fi
+    echo "Aborted notarization recovery for $tag. Private candidate kept in $out."
+    exit 0
+  else
+    profile="${NOTARY_PROFILE:-}"
+    [ -n "$profile" ] || die 'NOTARY_PROFILE is required to resume notarization'
+    private_file "$pending/submission" && private_file "$pending/release-tests.json" ||
+      die 'missing or unsafe notary checkpoint'
+    private_file "$out/release-notes.md" && [ "$(sha256 "$out/release-notes.md")" = "$notes_sha256" ] ||
+      die 'release notes changed since notary submission'
+    [ -f "$out/$name" ] && [ ! -L "$out/$name" ] && [ "$(sha256 "$out/$name")" = "$digest" ] ||
+      die 'DMG changed since notary submission'
+    for file in appcast.xml release-smoke.json release-tests.json tag-oid; do
+      [ ! -e "$out/$file" ] && [ ! -L "$out/$file" ] || die "unexpected file before stapling: $file"
+    done
+  fi
 else
   classification="$(classify_release)"
   marker="cchouse-release-$(basename "$work")-$commit"
@@ -528,7 +570,7 @@ case "$tier" in heavy|light) ;; *) die 'invalid release tier' ;; esac
 if [ "$mode" = --resume ]; then
   [[ "$tests_sha256" =~ ^[a-f0-9]{64}$ ]] || die 'checkpoint lacks release-tests.json digest'
   # Reject unusable checkpoints before reconciling a draft or touching a tag.
-  python3 -I "$ROOT/scripts/release-acceptance.py" verify-tests "$out" "$commit" "$digest" "$tier" "$tests_sha256"
+  python3 -I "$ROOT/scripts/release-acceptance.py" verify-tests "$tests_dir" "$commit" "$digest" "$tier" "$tests_sha256"
   if [ "$tier" = heavy ]; then
     # The directory itself can be reattached while release acceptance polls.
     [ -n "$evidence" ] || die 'checkpoint lacks the L2 directory path'
@@ -646,6 +688,7 @@ tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
 if [ "$recovery" = yes ]; then
   if [ -f "$out/tag-oid" ]; then tag_oid="$(cat "$out/tag-oid")"; fi
   if git show-ref --verify --quiet "$ref"; then
+    [ -z "$notary_action" ] || die 'unexpected tag before stapling'
     local_oid="$(git rev-parse --verify "$ref")"
     [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ] &&
       { [ -z "$tag_oid" ] || [ "$tag_oid" = "$local_oid" ]; } || die 'local tag does not belong to this candidate'
@@ -789,11 +832,6 @@ if [ "$recovery" = no ]; then
   echo '== Assemble and verify candidate DMG'
   package_dmg "$ROOT/app/build/cchouse.app" "$dmg" "$work/payload" "$identity" "$profile" verify_release_checkout |
     tee -a "$release_log"
-  digest="$(sha256 "$dmg")"
-  chmod a-w "$dmg"
-  python3 -I "$ROOT/scripts/release-acceptance.py" tests-receipt "$artifacts/release-tests.json" \
-    "$commit" "$digest" "$tier" "$swift_mode" "$skipped_tests"
-  tests_sha256="$(sha256 "$artifacts/release-tests.json")"
   smoke_mode=layout-only
   if [ "$tier" = heavy ] || [ "$with_smoke" = yes ]; then smoke_mode=full; fi
   if [ "$publish" = yes ]; then
@@ -810,12 +848,52 @@ if [ "$recovery" = no ]; then
       prev_appcast="$out/previous-appcast.xml"
       prev_appcast_sha256="$(sha256 "$prev_appcast")"
     fi
-    # The build and its tests are done. Every later check runs again, or for the first time, on --resume.
-    printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
-      "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" "$tests_sha256" \
-      "$smoke_mode" "$phased_rollout" "$prev_appcast_sha256" >"$work/release-state"
+    notary_action=new
+  fi
+fi
+
+write_checkpoint() {
+  printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
+    "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" "$tests_sha256" \
+    "$smoke_mode" "$phased_rollout" "$prev_appcast_sha256"
+}
+record_tests() {
+  python3 -I "$ROOT/scripts/release-acceptance.py" tests-receipt "$1/release-tests.json" \
+    "$commit" "$digest" "$tier" "$swift_mode" "$skipped_tests"
+  tests_sha256="$(sha256 "$1/release-tests.json")"
+}
+if [ -n "$notary_action" ]; then
+  begin_phase notarization
+  if [ "$notary_action" = new ]; then
+    mkdir "$pending"
+    digest="$(sha256 "$dmg")"
+    record_tests "$pending"
+    write_checkpoint >"$work/inputs"
+    sha256 "$draft_notes" >>"$work/inputs"
+    mv "$work/inputs" "$pending/inputs"
+  else
+    # Recover only the parameters of the verified test receipt, never the final digest.
+    test_args="$(python3 -I -c '
+import json, sys
+receipt = json.load(sys.stdin)
+print(receipt["swift_mode"], json.dumps(receipt.get("skipped")))
+' <"$pending/release-tests.json")"
+    read -r swift_mode skipped_tests <<<"$test_args"
+  fi
+  python3 -I "$ROOT/scripts/release-network.py" notarize "$dmg" "$profile" "$notary_action" "$digest" | tee -a "$release_log"
+  [ -f "$dmg" ] && [ ! -L "$dmg" ] && [ "$(sha256 "$dmg")" = "$digest" ] || die 'DMG changed while awaiting notarization'
+  python3 -I "$ROOT/scripts/release-network.py" staple "$dmg" | tee -a "$release_log"
+  hdiutil verify "$dmg" >/dev/null
+fi
+if [ "$recovery" = no ] || [ -n "$notary_action" ]; then
+  digest="$(sha256 "$dmg")"
+  chmod a-w "$dmg"
+  record_tests "$artifacts"
+  if [ "$publish" = yes ]; then
+    write_checkpoint >"$work/release-state"
     mv "$work/release-state" "$out/release-state"
     checkpoint_ready=yes
+    mv "$pending/submission" "$work/completed-submission"
   fi
 fi
 begin_phase image-check

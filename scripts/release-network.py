@@ -84,11 +84,19 @@ def history_id(notary, name):
     return None
 
 
-def notarize(dmg, profile):
-    def notary(operation, *args, timeout=30):
-        return call(["xcrun", "notarytool", operation, *args, "--keychain-profile", profile,
-                     "--output-format", "json"], timeout)
+def dmg_digest(dmg):
+    digest = hashlib.sha256()
+    with dmg.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
+
+class UploadDenied(RuntimeError):
+    """The service explicitly refused the upload before issuing an ID."""
+
+
+def submit(dmg, notary):
     # The unique upload name identifies this invocation in history. A hard link preserves the exact signed bytes.
     with tempfile.TemporaryDirectory(prefix=".cch-notary.", dir=dmg.parent) as temp:
         upload = Path(temp) / f"{dmg.stem}-{uuid.uuid4().hex}.dmg"
@@ -98,19 +106,26 @@ def notarize(dmg, profile):
         identifier = submission_id(document(output))
         if not identifier:
             if not ok and not TRANSIENT.search(error):
+                if re.search(r"HTTP(?: status(?: code)?)?[: =]+40[13]\b", error, re.I):
+                    raise UploadDenied(f"notary upload denied: {error}")
                 raise RuntimeError(f"notary upload failed: {error}")
             try:
                 identifier = history_id(notary, upload.name)
             except RuntimeError as recovery_error:
                 print(str(recovery_error), file=sys.stderr)
             if not identifier:
-                with dmg.open("rb") as stream:
-                    digest = hashlib.sha256()
-                    for block in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(block)
-                print(f"Submission unknown for {upload.name}, DMG SHA-256 {digest.hexdigest()}", flush=True)
+                print(f"Submission unknown for {upload.name}, DMG SHA-256 {dmg_digest(dmg)}", flush=True)
                 raise RuntimeError("check notarytool history before any manual upload")
 
+    return identifier
+
+
+def submission_record(identifier, inputs, wait_only=False):
+    header = identifier + "\n" + ("wait-only\n" if wait_only else "")
+    return header + hashlib.sha256(header.encode() + inputs).hexdigest() + "\n"
+
+
+def poll(notary, identifier, record, resubmit=False):
     print(f"Notary submission ID {identifier}", flush=True)
     for attempt in range(60):
         ok, output, error = notary("info", identifier)
@@ -120,14 +135,65 @@ def notarize(dmg, profile):
             if submission_id(data) != identifier or status not in {"Accepted", "In Progress", "Invalid", "Rejected"}:
                 raise RuntimeError(f"invalid notary status response for {identifier}")
             if status == "Accepted":
-                return
+                return status
             if status in {"Invalid", "Rejected"}:
+                if record:
+                    record.unlink()
                 raise RuntimeError(f"notary status {status} for {identifier}")
+            if resubmit:
+                return status
         elif not TRANSIENT.search(error):
             raise RuntimeError(f"notary status lookup failed for {identifier}: {error}")
         if attempt < 59:
             time.sleep(min(2 ** (attempt + 1), 30))
     raise RuntimeError(f"notary status timed out for {identifier}")
+
+
+def notarize(dmg, profile, action=None, digest=None):
+    def notary(operation, *args, timeout=30):
+        return call(["xcrun", "notarytool", operation, *args, "--keychain-profile", profile,
+                     "--output-format", "json"], timeout)
+
+    def save(identifier, wait_only=False):
+        with tempfile.NamedTemporaryFile(mode="w", dir=record.parent, delete=False) as temp:
+            temp.write(submission_record(identifier, inputs, wait_only))
+        os.replace(temp.name, record)
+
+    record = None
+    original = None
+    if action:
+        pending = dmg.parent / "notary"
+        record = pending / "submission"
+        if pending.is_symlink() or record.is_symlink() or (pending / "inputs").is_symlink():
+            raise RuntimeError("unsafe notary submission file")
+        inputs = (pending / "inputs").read_bytes()
+    if action in ("wait", "resubmit"):
+        saved = record.read_bytes().decode("ascii")
+        original = saved.partition("\n")[0]
+        wait_only = saved == submission_record(original, inputs, wait_only=True)
+        if submission_id({"id": original}) != original or not (wait_only or saved == submission_record(original, inputs)):
+            raise RuntimeError("invalid notary submission checkpoint")
+        if wait_only and action == "resubmit":
+            raise RuntimeError("previous upload unconfirmed; use --resume without --resubmit-notary")
+        if poll(notary, original, record, resubmit=action == "resubmit") == "Accepted":
+            return
+    elif action not in (None, "new") or (record and record.exists()):
+        raise RuntimeError("unexpected notary submission")
+
+    if digest and (dmg.is_symlink() or dmg_digest(dmg) != digest):
+        raise RuntimeError("DMG changed before notary submission")
+    if original:
+        # A crash or an ambiguous upload must still allow polling, never a second upload.
+        save(original, wait_only=True)
+    try:
+        identifier = submit(dmg, notary)
+    except UploadDenied:
+        if original:
+            save(original)
+        raise
+    if record:
+        save(identifier)
+    poll(notary, identifier, record)
 
 
 def ticket(action, dmg):
@@ -161,6 +227,6 @@ if __name__ == "__main__":
         elif sys.argv[1] in ("staple", "validate"):
             ticket(sys.argv[1], sys.argv[2])
         else:
-            notarize(Path(sys.argv[2]), sys.argv[3])
-    except (OSError, RuntimeError) as error:
+            notarize(Path(sys.argv[2]), *sys.argv[3:])
+    except (OSError, RuntimeError, UnicodeError) as error:
         sys.exit(f"release: {error}")

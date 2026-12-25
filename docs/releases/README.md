@@ -81,6 +81,31 @@ CCH_GATE_NODES="$NODES" scripts/release.sh "$VERSION" --publish --wait-for-m1 \
 
 ## 中断恢复
 
+### 等待公证超时
+
+候选仍须等于 `origin/main`。保留原输出目录和证据目录，在原提交上设置 `NOTARY_PROFILE` 和 `SPARKLE_ED_KEY_FILE`。拿到公证提交 ID 后，脚本会在私有目录 `$OUT/notary/` 保存该 ID 和装订前的检查点。等待超时后任选下列一条命令。heavy 需要自动跑 L2 时仍加 `--auto-l2`。
+
+```bash
+# 继续查询原提交，不重复上传公证文件
+scripts/release.sh "$VERSION" --resume --out "$OUT"
+
+# 原提交长时间没结果时，明确要求再提交一次
+scripts/release.sh "$VERSION" --resume --resubmit-notary --out "$OUT"
+```
+
+两条命令都会核对原版本、提交、档位、发布说明、装订前的 DMG 摘要、测试回执和公证 ID，无需重新编译或重跑构建前测试。只有显式要求重提且 Apple 确认原提交仍为 `In Progress` 时，脚本才会把同一个已签名 DMG 上传一次，改查新 ID。原提交已通过就直接装订。Apple 明确返回 `Invalid` 或 `Rejected` 时停止，不能续等或重提该记录。
+
+上传结果不明且无法从历史中唯一确认 ID 时，脚本停止。按日志中的上传文件名和 SHA-256 核对候选，用 `notarytool history` 和 `notarytool info` 对账。脚本不接受手填 ID。
+
+- 首次上传没有拿到 ID，无法续发，查明结果后需重新构建。
+- 重提前会先把原 ID 标为只能续等。若重提中断或结果不明，用普通 `--resume` 仍可查原 ID，脚本拒绝再次上传。若上传被明确拒绝授权（HTTP 401 或 403），原 ID 仍可续等，修复授权后也可再次明确要求重提。
+
+要放弃本轮，运行 `scripts/release.sh "$VERSION" --abort --out "$OUT"`，保留本地 DMG，不取消 Apple 已收到的提交。
+
+### 装订后的候选
+
+装订会改变 DMG 字节。装订完成后，脚本重新计算最终摘要，用它生成输出目录顶层的测试回执和 `release-state`，再执行签名与公证票据校验、appcast、实启、相应档位的 L2 和发布检查。
+
 - 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要；跳过上述两个测试时另记 `skipped`（测试名、基线 tag 与提交），验收和续发按同一规则重算核对。文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
 - 正式发布在公证票据装订完成、测试回执写好后立即写入检查点 `release-state`，早于镜像检查、appcast、实启和 L2。之后任何一步中断都保留候选，不必重新编译、测试、签名或公证。
 - 续发每次都从头复核候选：提交、版本、DMG 摘要、测试回执、签名、公证票据、Gatekeeper、内置运行环境和 CI。没有 `appcast.xml` 就补做，此时须重新提供 `SPARKLE_ED_KEY_FILE`；已有的 `appcast.xml` 用候选 App 内置的公钥核对签名，并核对最新一项的版本、构建号、DMG 大小与 DMG 签名，不需要私钥。没有 `release-smoke.json` 就按检查点记下的模式补跑实启。已有的回执只核对、不重跑，不符即停止。检查点存在只说明候选可以续发，不代表检查已通过。
@@ -99,7 +124,6 @@ CCH_GATE_NODES="$NODES" scripts/release.sh "$VERSION" --publish --wait-for-m1 \
 - 脚本被强杀后候选镜像可能仍挂载，续发会停下并写明卷路径和 `hdiutil detach` 命令。卸载后再续发。
 - 实启因其他原因失败时，先查 `release-smoke.log` 与 `release.log` 中各次的退出码，确认原因后再续发，不要靠反复续发碰运气。
 - 卸载一直失败时，先用 `hdiutil detach` 手动卸下日志中的卷，再续发。
-- 装订最终失败仍须重新构建，因为装订会改变 DMG 字节，此前没有可续发的候选。
+- 装订失败时，如果 DMG 字节未变且公证检查点仍完整，可用普通 `--resume` 再查原 ID 并装订。若 DMG 已变但尚未写入 `release-state`，须重新构建。
 - 保留 `OUT` 和本轮证据目录。实启或下载中断、回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。heavy 续发会在 `--evidence-timeout` 内等待原 L2 目录和两份回执就绪；若续发时传入 `--auto-l2` 且原私有证据目录中尚无通过校验的 L2 回执，脚本会用已验证摘要的原候选 DMG 克隆副本自动重新拉起 L2，已有合格回执则不重复启动。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
-- 如果公证提交结果不明，按日志中的上传文件名和候选 SHA-256 查 `notarytool history`，拿到 ID 后用 `notarytool info` 对账。此时尚未生成可续跑的已验证候选，重传由操作者决定。
 - 清理演练目录和挂载。各轮的阶段耗时写入私有输出目录的 `release.log`。
