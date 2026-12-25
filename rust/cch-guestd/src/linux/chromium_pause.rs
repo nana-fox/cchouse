@@ -121,7 +121,10 @@ impl ChromiumPauseController {
         if self.is_paused() || self.shutting_down.swap(true, Ordering::AcqRel) {
             return Err(io::Error::other("browser busy"));
         }
-        if self.host.request_quit()? {
+        let deadline = Instant::now() + Duration::from_millis(2800);
+        self.host.stop_restore_wrappers()?;
+        let ops = LinuxProcessOps { uid: self.host.user.uid() };
+        if signal_for_poweroff(&ops, window_open).await? {
             // Older disks have no logind inhibitor. Finish here whenever possible,
             // leaving only slow exits to the inhibitor on newer disks.
             // Never turn a user-initiated last-window close or a wrapper
@@ -129,7 +132,7 @@ impl ChromiumPauseController {
             self.host.poweroff_restore_pending.store(window_open, Ordering::Release);
             // The host starts this request when it revokes network access.
             // Keep room for the marker and reply inside its 2.6 + 0.5 s limit.
-            self.host.wait_for_exit(Duration::from_millis(2800)).await?;
+            self.host.wait_for_exit(deadline.saturating_duration_since(Instant::now())).await?;
             if take_restore(&self.host.poweroff_restore_pending, Ok(BrowserExit::Unforced))? {
                 self.host.mark_restore(POWEROFF_MARK_WAIT).await;
             }
@@ -341,7 +344,7 @@ impl<H: ChromiumHost> Drop for PauseRollback<'_, H> {
 }
 
 impl GuestChromium {
-    fn request_quit(&self) -> io::Result<bool> {
+    fn stop_restore_wrappers(&self) -> io::Result<()> {
         let uid = self.user.uid();
         let wrappers = find_wrapper_pids(uid);
         // A disk refresh does not upgrade a wrapper that was already running.
@@ -353,7 +356,7 @@ impl GuestChromium {
                 return Err(io::Error::other("chromium wrapper exited"));
             }
         }
-        signal_main(&LinuxProcessOps { uid })
+        Ok(())
     }
 
     async fn wait_for_exit(&self, wait: Duration) -> io::Result<()> {
@@ -396,6 +399,19 @@ fn can_restore(wrappers: &[i32]) -> bool {
 
 fn supports_restore(cmdline: &[u8]) -> bool {
     is_wrapper_cmdline(cmdline) && cmdline.split(|&b| b == 0).nth(2) == Some(b"--controlled-restore")
+}
+
+async fn signal_for_poweroff(ops: &impl ProcessOps, window_open: bool) -> io::Result<bool> {
+    let first = signal_main(ops);
+    if window_open || matches!(first, Ok(true)) {
+        return first;
+    }
+    // The user may have closed the last window just as the wrapper launched
+    // about:blank. Give that process one chance to install its HUP handler.
+    // Otherwise logind can turn this into SessionEnded and reopen the closed
+    // session. The wrapper is stopped, and we never retry a delivered signal.
+    sleep(Duration::from_millis(500)).await;
+    signal_main(ops)
 }
 
 /// A normal quit flushes NetworkService. Never send HUP to helpers, or
@@ -1125,6 +1141,24 @@ mod tests {
             (self.on_signal)(&mut procs, pid, signal);
             true
         }
+    }
+
+    #[tokio::test]
+    async fn poweroff_rechecks_a_starting_blank_browser_without_repeating_a_delivered_hup() {
+        let table = FakeProcessTable::new(vec![], |_, _, _| {});
+        let quit = signal_for_poweroff(&table, false);
+        tokio::pin!(quit);
+        tokio::select! {
+            _ = &mut quit => panic!("missed a wrapper restart"),
+            () = tokio::task::yield_now() => {}
+        }
+        table.procs.lock().unwrap().push(ChromiumPid { pid: 21, is_main: true });
+        assert!(quit.await.unwrap());
+        assert_eq!(table.signals(), [(21, libc::SIGHUP)]);
+
+        let ready = FakeProcessTable::new(vec![ChromiumPid { pid: 22, is_main: true }], |_, _, _| {});
+        assert!(signal_for_poweroff(&ready, false).await.unwrap());
+        assert_eq!(ready.signals(), [(22, libc::SIGHUP)]);
     }
 
     #[test]
