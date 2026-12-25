@@ -32,7 +32,7 @@ Alternatively, run the installer in Terminal. It verifies the download and attem
 curl -fsSL https://cchouse.app/install.sh | bash
 ```
 
-Official builds check for app updates automatically once a day. You can also check manually via **cchouse → Check for Updates…** (cchouse → 检查更新…) or in **Settings** (设置), turn off **Check for updates automatically** (自动检查更新) at any time, or opt in to **Download automatically and install on quit** (自动下载，退出时安装). A new version may appear in an update window or as a reminder in the menu bar and Settings. Neither shuts down running environments. Official releases are notarized by Apple and signed with EdDSA. Installation waits for backups, upgrades and installs to finish, and asks you to confirm shutdown if environments are running.
+Official builds check for app updates automatically once a day. You can also check manually via **cchouse → Check for Updates…** (cchouse → 检查更新…) or in **Settings** (设置), turn off **Check for updates automatically** (自动检查更新) at any time, or opt in to **Download automatically and install on quit** (自动下载，退出时安装). A new version may appear in an update window or as a reminder in the menu bar and Settings. Neither shuts down running environments. Official releases are notarized by Apple and signed with EdDSA. If you choose to update and restart now, cchouse waits for tasks such as backups and upgrades to finish, then asks before shutting down any running environments. If you choose to install on quit, save your work and let those tasks finish before quitting.
 
 To upgrade manually with a `.dmg` or by re-running `install.sh`, save your work, back up important data and quit with `⌘Q`. Wait for the app to exit before replacing it or running the installer again.
 
@@ -117,7 +117,7 @@ Guides in Chinese · [Network](https://cchouse.app/docs/network) · [Backups](ht
 | `Ctrl-V` (in Mac terminal `cch`) | Paste clipboard image into the active environment terminal |
 | `⌘Q` | Shut down running environments and quit; save your work first |
 
-- **Download interrupted or slow**: If the download can be resumed, click **Resume download** (继续下载). Otherwise choose **Download again** (重新下载) or **Retry** (重试) as shown. See [Troubleshooting (Chinese)](https://cchouse.app/docs/troubleshooting) for mirror and network checks.
+- **Download interrupted or slow**: If the initial download is slow, wait or click **Pause download** (暂停下载). Once it pauses or fails, use the button shown on screen: **Resume download** (继续下载), **Download again** (重新下载) or **Retry** (重试). See [Troubleshooting (Chinese)](https://cchouse.app/docs/troubleshooting) for mirror and network checks.
 - **Signed in via Browser, but CLI is signed out**: Browser and Claude Code sign-in states are separate. Open **Terminal** (终端) and run `claude` to sign in to the CLI.
 - **Network disconnected banner**: Dedicated-network environments pause traffic automatically on loss. Click **Retry** (重试) in the banner, or **Replace** (更换) to switch to another link. If the banner only shows **Restart** (重启), save your work first.
 - **`cch` not found or cannot reach the app**: Keep cchouse open, confirm **Settings → Terminal command** (设置 → 终端命令 cch) is enabled, verify your `PATH`, and copy the environment ID from the first column of `cch list`.
