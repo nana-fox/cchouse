@@ -1,6 +1,6 @@
 # cchouse
 
-**Use multiple Claude accounts at the same time on one Mac.** Your work and personal accounts each get their own browser, terminal and sign-in state. They stay separate, and you can switch without signing in again.
+**Use multiple Claude accounts at the same time on one Mac.** Create one environment per account. Each keeps its own browser, terminal and sign-in state, so you can switch environments without signing out.
 
 **[Download for Mac](https://github.com/nana-fox/cchouse/releases/latest)** · [Three steps to start](#three-steps-to-start) · [Documentation (Chinese)](https://cchouse.app/docs/) · [Website](https://cchouse.app) · [中文](README.md)
 
@@ -19,7 +19,7 @@ Free and open source. No sign-up or telemetry. You need a Mac with an M-series c
 ## Three steps to start
 
 1. **Install**. Download and open the `.dmg`, drag the cchouse app inside it into **Applications**, open it from there and wait for first-time setup to finish.
-2. **Create an environment**. To try it out, choose **Local Network** (本机网络), which shares your Mac’s exit. Choose **Dedicated network** (独立网络) when you need a separate exit.
+2. **Create an environment**. To try it out, choose **Local Network** (本机网络), which shares your Mac’s exit. Choose **Dedicated network** (独立网络) to use your own proxy link.
 3. **Sign in to Claude**. For the web app, sign in under **Browser** (浏览器). For Claude Code, click **Sign in to Claude** (登录 Claude) and follow the prompts in the terminal. If you see a shell prompt instead, enter `claude`.
 
 ## Install or upgrade
@@ -32,7 +32,7 @@ Alternatively, run the installer in Terminal. It verifies the download and attem
 curl -fsSL https://cchouse.app/install.sh | bash
 ```
 
-Official builds check for app updates automatically once a day. You can also check manually via **cchouse → Check for Updates…** (cchouse → 检查更新…) or in **Settings** (设置), turn off **Check for updates automatically** (自动检查更新) at any time, or opt in to **Download automatically and install on quit** (自动下载，退出时安装). When a new version is available, cchouse shows a gentle reminder in the menu bar and Settings without interrupting running environments. Update packages are verified by both Apple notarization and EdDSA signatures; before relaunching, cchouse safely shuts down running environments and automatically defers installation while backups, upgrades, or installs are in progress.
+Official builds check for app updates automatically once a day. You can also check manually via **cchouse → Check for Updates…** (cchouse → 检查更新…) or in **Settings** (设置), turn off **Check for updates automatically** (自动检查更新) at any time, or opt in to **Download automatically and install on quit** (自动下载，退出时安装). A new version may appear in an update window or as a reminder in the menu bar and Settings. Neither shuts down running environments. Official releases are notarized by Apple and signed with EdDSA. If you choose to update and restart now, cchouse waits for tasks such as backups and upgrades to finish, then asks before shutting down any running environments. If you choose to install on quit, save your work and let those tasks finish before quitting.
 
 To upgrade manually with a `.dmg` or by re-running `install.sh`, save your work, back up important data and quit with `⌘Q`. Wait for the app to exit before replacing it or running the installer again.
 
@@ -40,20 +40,20 @@ To upgrade manually with a `.dmg` or by re-running `install.sh`, save your work,
 
 The labels below match the controls in the app.
 
-1. Open cchouse and wait for system components and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试). [Troubleshooting download issues (Chinese)](https://cchouse.app/docs/troubleshooting)
+1. Open cchouse and wait for system components and Claude Code setup to finish. If the download is interrupted, follow the prompt on screen. [Troubleshooting download issues (Chinese)](https://cchouse.app/docs/troubleshooting)
 2. Click **New environment** (+ 新建环境) and enter a name. For **Dedicated network** (独立网络, the default), paste one network link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线). If you already have a backup file or backup link, press `⌘⇧R` to restore.
 3. For the web app, sign in to claude.ai in **Browser** (浏览器). For Claude Code, if you created the environment with network access, click **Sign in to Claude** (登录 Claude) on the final setup screen to open it directly in **Terminal** (终端). If you chose **Offline** (离线), click **Done** (完成), then **Bind network** (绑定网络) under **Overview → Network** (概览 → 网络). Once connected, enter `claude` at the shell prompt in **Terminal**. If it asks for authorization, press `⌘2` in the same environment, check the account and authorize. Press `⌘3` to see the result in Terminal.
 4. To work on a project, go to **Overview → Folder access → Add folder** (概览 → 文件夹访问 → + 添加文件夹). The environment can read and write the folder.
 
-The sidebar shows Overview, Browser and Terminal for the current environment. Use the switch next to the environment name to start or shut down the environment. Click the name to create or switch environments. When the sidebar is hidden, the name and the switch move to the top of the window. Installed apps and services appear under **Extensions** (扩展). Click the sliders next to the heading to manage them. The sidebar hides the group when there are no visible extensions. App settings are at the bottom of the sidebar.
+The sidebar shows Overview, Browser and Terminal for the current environment. Use the switch next to the environment name to start or shut down the environment. Click the name to create or switch environments. When the sidebar is hidden, the name and the switch move to the top of the window. By default, installed apps and services appear under **Extensions** (扩展). Click the sliders next to the heading to manage them. The sidebar hides the group when there are no visible extensions. App settings are at the bottom of the sidebar.
 
-The browser and Claude Code can use different accounts. Overview shows the details Claude Code can confirm. Some sign-in methods omit the email or plan. Cached usage in this environment may come from an earlier session.
+The browser and Claude Code can use different accounts. Overview shows the Claude Code account first. If only the browser is signed in, it may show the web account instead. Some sign-in methods omit the email or plan. Cached usage in this environment may come from an earlier session.
 
 To change folders in a connected terminal, choose **Copy Command** (复制命令) and paste the command at an empty shell prompt. Switching sidebar views keeps the session running. When the built-in Claude session ends, choose **New Terminal** (新开终端) to open a login shell. If you use custom shell settings, run `claude` there.
 
-After a normal shutdown or restart, the browser reopens your regular tabs the next time you start that environment. Incognito tabs stay closed. A forced shutdown can lose tabs.
+By default, the browser reopens your saved regular tabs after a normal shutdown or restart. Incognito tabs stay closed. A forced shutdown can lose tabs.
 
-To install your first extension, select **Browse extensions** (浏览扩展) in Overview. You can always open **cchouse → Manage extensions** (扩展管理…) from the menu bar. All environments share the download cache on your Mac. Clicking **Install** (安装) on Claude Desktop caches the package (if needed) and hands off directly to the one-time install confirmation for that environment (memory and CPU are allocated automatically on boot based on usage; a running environment will prompt to restart once to add memory). Closing its window can leave the app running. Click **Quit** (退出) next to it under **Overview → Extensions** (概览 → 扩展) to stop it.
+To install your first extension, select **Browse extensions** (浏览扩展) in Overview. You can always open **cchouse → Manage extensions** (扩展管理…) from the menu bar. All environments share the download cache on your Mac. After you click **Install** (安装) next to Claude, keep the extension manager open and confirm when the download finishes. If you are asked to restart the environment, save your work first. Closing its window can leave the app running. Click **Quit** (退出) next to it under **Overview → Extensions** (概览 → 扩展) to stop it.
 
 Guides in Chinese · [Installation](https://cchouse.app/docs/installation) · [Quick start](https://cchouse.app/docs/quickstart) · [Project folders](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 
@@ -76,18 +76,18 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 ## Network and data boundaries
 
 - **Dedicated network** routes the environment through the bound network with no direct fallback. Different links can share an exit. Choose distinct exits and verify their IPs under **Overview → Network** (概览 → 网络). Binding a network prevents switching back to Local Network.
-- **Local Network (`host_direct`)** isolates files and local workspace state only; it uses macOS `VZNAT`, **does not isolate your exit IP**, and provides no zero-direct kill-switch protection. Its egress IP and IPv6 behavior depend entirely on the host Mac’s network or proxy configuration. Environments share the Mac’s exit and can reach each other’s listening services on the same NAT subnet. **Offline** disables environment networking until you bind a network. Folder access is controlled separately; clipboard sync is built in and gated by foreground focus.
+- **Local Network (`host_direct`)** isolates files and local workspace state only; it uses macOS `VZNAT`, **does not isolate your exit IP**, and has no disconnect protection. IPv6 is disabled in the environment by default. Other environments on the same NAT subnet may reach services that listen on the network. **Offline** disables environment networking until you bind a network. Folder access is controlled separately; clipboard sync is built in and gated by foreground focus.
 - For dedicated networks, forwarding stops within one second of a pause, network switch, network-component exit or a change in the Mac’s network. While waiting for a response, silent loss is detected within 20 seconds of the first unanswered request. Forwarding stops within one second of confirmation. An idle green dot reflects the last known state.
-- **In-environment CLI vs. local extension proxy**: Running `claude` in the built-in terminal or `cch claude` in a Mac terminal uses that environment’s own network. A fixed exit and disconnect protection apply only to environments bound to a dedicated network. Neither command alters `ANTHROPIC_BASE_URL` or exposes a local proxy endpoint on the Mac. Enabling **Connect local Claude Code** (接入本机 Claude Code) on a service extension forwards host requests through a local `127.0.0.1` proxy into the environment; the two paths have different isolation boundaries (see [Using extensions (Chinese)](docs/plugins-user-guide.md)).
-- Environment settings stay on the Mac. By default, official builds check `https://cchouse.app/appcast.xml` once a day over the Mac’s own network (standard User-Agent only; no device or system profiling, `SUEnableSystemProfiling=NO`; never routed through any environment gateway; can be turned off anytime in **Settings**). The Mac also downloads components and uploads encrypted backup files when you create a backup link. Browsers, Claude and other tools make requests to the services you use.
+- **In-environment CLI vs. local extension proxy**: Running `claude` in the built-in terminal or `cch claude` in a Mac terminal uses that environment’s own network. Only environments bound to a dedicated network use their own route and have disconnect protection. The exit IP depends on your route. Neither command alters `ANTHROPIC_BASE_URL` or exposes a local proxy endpoint on the Mac. Enabling **Connect local Claude Code** (接入本机 Claude Code) on a service extension forwards host requests through a local `127.0.0.1` proxy into the environment; the two paths have different isolation boundaries (see [Using extensions (Chinese)](docs/plugins-user-guide.md)).
+- Environment settings are stored on the Mac. By default, official builds check `https://cchouse.app/appcast.xml` for updates every day over the Mac’s network, without sending a system profile. You can turn this off in **Settings**. The Mac also downloads components. Creating a backup link uploads the encrypted backup, its size and its checksum. Browsers, Claude and other tools make requests to the services you use.
 - New shares allow read and write access by default. Share only necessary folders. Files written by the environment, including `.git/hooks`, `.envrc` and `.vscode/tasks.json`, may run on the host when you use Git, load an environment or run IDE tasks.
 - When you share another folder while a terminal is connected to the same environment, Overview and the updated `cch` prompt you to save your files or wait for commands to finish. You may need to re-enter the project directory and reopen files in existing terminals.
 - If a shared folder is replaced at the same path, run `cch attach <environment-id>` at the shared root and confirm to keep its name and permissions. For a sensitive location, or if no confirmation appears, check the folder under **Overview → Folder access** (概览 → 文件夹访问) and reauthorize it there. Until you reauthorize a read-only share, `cch` blocks new shares from its parent folders and subfolders. If only the Unicode representation changed, or only capitalization changed on a case-insensitive volume, reauthorize it in **Folder access**.
-- **Scope boundary**: cchouse provides isolated environments and zero-direct network routing; Claude account registration, billing, and payment environment hygiene remain the user’s responsibility.
+- **Scope boundary**: cchouse provides isolated environments. With a dedicated network, a disconnect never falls back to a direct connection. You manage your own Claude account and billing.
 
 ## Back up and restore
 
-Click the environment name and choose **Manage environment → Export backup** (管理环境 → 导出备份) to save a `.cchbackup` file locally or create a one-time backup link (only the encrypted file is uploaded; the password never leaves the Mac and the link can be revoked). Keep the password safe. The encrypted file includes environment settings, available Claude Code and browser data, and bound network connection details.
+Click the environment name and choose **Manage environment → Export backup** (管理环境 → 导出备份) to save a `.cchbackup` file locally or create a one-time backup link (this uploads the encrypted backup, its size and its checksum, but never the password; you can revoke the link until it is used). Keep the password safe. The encrypted file includes environment settings, available Claude Code and browser data, and bound network connection details.
 
 **The backup excludes** desktop app installation records, data and logins, as well as service extension data and other files inside the environment. Save work files separately. Mac project folders stay on the Mac.
 
@@ -115,9 +115,9 @@ Guides in Chinese · [Network](https://cchouse.app/docs/network) · [Backups](ht
 | `⌘+` / `⌘-` / `⌘0` (built-in terminal) | Zoom in / zoom out / reset built-in terminal font size |
 | `⌃⌘S` / `⌃⌘F` | Toggle sidebar / toggle full screen |
 | `Ctrl-V` (in Mac terminal `cch`) | Paste clipboard image into the active environment terminal |
-| `⌘Q` | Safely shut down running environments and quit |
+| `⌘Q` | Shut down running environments and quit; save your work first |
 
-- **Download interrupted or slow**: First-run setup supports resumable downloads—click **Resume download** (继续下载) or **Retry** (重试). See [Troubleshooting (Chinese)](https://cchouse.app/docs/troubleshooting) for mirror and network checks.
+- **Download interrupted or slow**: If the initial download is slow, wait or click **Pause download** (暂停下载). Once it pauses or fails, use the button shown on screen: **Resume download** (继续下载), **Download again** (重新下载) or **Retry** (重试). See [Troubleshooting (Chinese)](https://cchouse.app/docs/troubleshooting) for mirror and network checks.
 - **Signed in via Browser, but CLI is signed out**: Browser and Claude Code sign-in states are separate. Open **Terminal** (终端) and run `claude` to sign in to the CLI.
 - **Network disconnected banner**: Dedicated-network environments pause traffic automatically on loss. Click **Retry** (重试) in the banner, or **Replace** (更换) to switch to another link. If the banner only shows **Restart** (重启), save your work first.
 - **`cch` not found or cannot reach the app**: Keep cchouse open, confirm **Settings → Terminal command** (设置 → 终端命令 cch) is enabled, verify your `PATH`, and copy the environment ID from the first column of `cch list`.
