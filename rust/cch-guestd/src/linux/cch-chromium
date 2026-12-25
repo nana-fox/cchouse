@@ -51,6 +51,79 @@ while true; do
       done
     fi
   fi
+  # While a crash prompt is pending Chromium suspends session writes, even
+  # after an orderly exit. Hiding the bubble alone doesn't acknowledge it.
+  # Let Chromium finish an EMPTY restore, keeping its session cookies without
+  # reopening the crashing page or rewriting Preferences.
+  if [ "${1:-}" = about:blank ] && [ -f "$profile/Default/Preferences" ] &&
+    grep -qs '"exit_type": *"Crashed"' "$profile/Default/Preferences" &&
+    /usr/bin/python3 -I - "$owner" 2>/dev/null <<'PY'
+import json, os, re, stat, sys
+
+def directory(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    if os.fstat(fd).st_uid != os.getuid():
+        raise ValueError()
+    return fd
+
+def regular(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    s = os.fstat(fd)
+    if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_nlink != 1:
+        raise ValueError()
+    return os.fdopen(fd, "rb")
+
+def unchanged():
+    try:
+        owner = os.readlink("SingletonLock", dir_fd=root)
+    except FileNotFoundError:
+        owner = ""
+    current = os.stat("Preferences", dir_fd=profile, follow_symlinks=False)
+    return owner == sys.argv[1] and os.path.samestat(before, current) and before.st_ctime_ns == current.st_ctime_ns
+
+def snapshots():
+    # Chromium searches both stores. Leave Tabs_* (recently closed),
+    # History, Cookies and all other profile data to the browser.
+    for store in ("Sessions", "Sessions_Encrypted"):
+        try:
+            folder = directory(profile, store)
+        except FileNotFoundError:
+            continue
+        for name in os.listdir(folder):
+            if not name.startswith(("Session_", "Apps_")):
+                continue
+            if not re.fullmatch(r"(Session|Apps)_[0-9]+", name):
+                raise ValueError()
+            with regular(folder, name) as f:
+                if f.read(4) not in (b"SNSS", b""):
+                    raise ValueError()
+            yield folder, name
+
+home = directory(None, os.environ["HOME"])
+root = directory(directory(home, ".config"), "chromium")
+# Never force a different profile when the user has created more than one.
+if any(name.startswith("Profile ") for name in os.listdir(root)):
+    sys.exit(1)
+profile = directory(root, "Default")
+with regular(profile, "Preferences") as f:
+    before = os.fstat(f.fileno())
+    if before.st_size > 16 * 1024 * 1024:
+        sys.exit(1)
+    prefs = json.load(f)
+if prefs["profile"]["exit_type"] != "Crashed" or "restore_on_startup" in prefs.get("session", {}):
+    sys.exit(1)
+# Validate the whole set before discarding any crashed-session files.
+files = list(snapshots())
+if not unchanged():
+    sys.exit(1)
+for folder, name in files:
+    os.unlink(name, dir_fd=folder)
+if list(snapshots()) or not unchanged():
+    sys.exit(1)
+PY
+  then
+    set -- --profile-directory=Default --hide-crash-restore-bubble --restore-last-session about:blank
+  fi
   /usr/lib/chromium/chromium --no-first-run --no-default-browser-check \
     --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \
     --disable-domain-reliability --disable-sync \

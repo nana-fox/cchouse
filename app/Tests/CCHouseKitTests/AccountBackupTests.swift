@@ -568,6 +568,17 @@ final class AccountBackupTests: XCTestCase {
         }
     }
 
+    func testPauseFailureDescriptionOnlyIncludesSafeCategory() {
+        let untrusted = "guest private detail"
+        for (kind, label) in [(GuestChannelError.Kind.disconnected, "disconnected"),
+                              (.timedOut, "timedOut"), (.remote, "remote")] {
+            let failure = AccountBackupCoordinator.PauseFailure(GuestChannelError(kind: kind, message: untrusted, code: untrusted))
+            XCTAssertEqual(String(describing: failure), label)
+        }
+        XCTAssertEqual(String(describing: AccountBackupCoordinator.PauseFailure(CancellationError())), "cancelled")
+        XCTAssertEqual(String(describing: AccountBackupCoordinator.PauseFailure(NSError(domain: untrusted, code: 42))), "unknown")
+    }
+
     @MainActor
     func testOnlyConfirmedBrowserRefusalKeepsOnlineExportRunning() async throws {
         let config = try store.create(id: AccountID("refusal")!, displayName: "Refusal",

@@ -149,15 +149,18 @@ enum AccountBackupCoordinator {
     }
 
     /// Retained in memory for diagnostics only. A guest reply is not safe UI or log text.
-    struct PauseFailure: Error, Equatable {
+    struct PauseFailure: Error, Equatable, CustomStringConvertible {
         let typeName: String
         let message: String
         let channel: GuestChannelError?
+        // Only the payload-free channel kind or a fixed local category may leave memory.
+        let description: String
 
         init(_ error: Error) {
             typeName = String(reflecting: type(of: error))
             message = String(describing: error)
             channel = error as? GuestChannelError
+            description = channel.map { String(describing: $0.kind) } ?? (error is CancellationError ? "cancelled" : "unknown")
         }
     }
 
