@@ -418,6 +418,59 @@
     }
   },
   {
+    "id" : "keyring-wait",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在打开…"
+    }
+  },
+  {
+    "id" : "keyring-guest-start",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "重启",
+      "text" : "登录钥匙环不可用"
+    }
+  },
+  {
+    "id" : "keyring-timeout",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : true,
+      "remedy" : "重启",
+      "text" : "登录钥匙环不可用，请重启环境后重试"
+    }
+  },
+  {
+    "id" : "keyring-late-ready",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "current",
+      "red" : true,
+      "text" : "等待登录钥匙环超时，请重新打开"
+    }
+  },
+  {
+    "id" : "opening-unverified",
+    "overviewVisible" : true,
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "重启",
+      "text" : "应用暂不可用"
+    }
+  },
+  {
     "id" : "resource-unverified",
     "overviewVisible" : false,
     "spec" : {

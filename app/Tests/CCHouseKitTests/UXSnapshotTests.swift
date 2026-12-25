@@ -2803,6 +2803,17 @@ final class UXSnapshotTests: XCTestCase {
                      ExtensionsCard(rt: rt, preview: Self.runningCard, application: model.desktopRow(for: rt))
                         .padding(12).frame(width: 473).fixedSize(horizontal: false, vertical: true),
                      model: model, dark: dark)
+            for (phase, facts) in [
+                ("wait", DesktopAppRowSpec.Facts(installed: true, work: .opening, progressText: DesktopAppUX.opening,
+                                                 environment: DesktopAppUX.keyringUnavailable)),
+                ("timeout", DesktopAppRowSpec.Facts(installed: true, failure: .keyringTimeout,
+                                                    environment: DesktopAppUX.keyringUnavailable))
+            ] {
+                try shot("desktop-keyring-" + phase + suffix,
+                         ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.shortName, .derive(facts)))
+                            .padding(12).frame(width: 473).fixedSize(horizontal: false, vertical: true),
+                         model: model, dark: dark)
+            }
             try shot("desktop-workspace-stopped" + suffix, DesktopAppWorkspace(rt: rt), model: model,
                      canvas: CGSize(width: 600, height: 475), dark: dark)
             model.desktopPreview = nil

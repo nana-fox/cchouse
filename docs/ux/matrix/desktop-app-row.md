@@ -43,6 +43,11 @@
 | legacy-upgrade-failed | 0 | 自动更新未完成，暂无法安装 | 查看日志 / 重试 | disabled | hidden | 1 |
 | legacy | 0 | 这个环境建得较早，暂时装不了 | 导出备份… | disabled | hidden | 0 |
 | keyring | 0 | 登录钥匙环不可用 | 重启 | disabled | hidden | 0 |
+| keyring-wait | 1 | 正在打开… | — | progress | hidden | 0 |
+| keyring-guest-start | 1 | 登录钥匙环不可用 | 重启 | disabled | hidden | 0 |
+| keyring-timeout | 1 | 登录钥匙环不可用，请重启环境后重试 | 重启 | disabled | hidden | 1 |
+| keyring-late-ready | 1 | 等待登录钥匙环超时，请重新打开 | — | current | hidden | 1 |
+| opening-unverified | 1 | 应用暂不可用 | 重启 | disabled | hidden | 0 |
 | resource-unverified | 0 | 应用暂不可用 | 重启 | disabled | hidden | 0 |
 | reconnect | 1 | 无法连接到应用 | — | reconnect | hidden | 1 |
 | reconnect-unknown | 1 | 无法连接到应用 | — | reconnect | disabled | 1 |

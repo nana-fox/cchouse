@@ -590,7 +590,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         }
     }
 
-    private final class OfflineURLProtocol: URLProtocol, @unchecked Sendable {
+    final class OfflineURLProtocol: URLProtocol, @unchecked Sendable {
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func stopLoading() {}
@@ -1129,7 +1129,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertNil(written.pending)
     }
 
-    private struct Link {
+    struct Link {
         let fd: Int32
         let peer: PluginSocket
         let guest: Guest
