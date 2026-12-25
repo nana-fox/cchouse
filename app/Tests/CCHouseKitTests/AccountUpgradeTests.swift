@@ -1298,6 +1298,26 @@ final class AccountUpgradeTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserProbeRetainsOrdinaryDesktopStartupStatus() async throws {
+        let manifest = try bundledRuntimeManifest()
+        try await withOverviewRowFixture(accountEffectiveBaseDiskID: manifest.diskID) { fixture in
+            let runtime = fixture.runtime
+            runtime.vmState = .starting
+            let ordinary = try XCTUnwrap(fixture.model.desktopRow(for: runtime)).spec.text
+            let owner = try XCTUnwrap(runtime.beginOperation(.desktopApps))
+            runtime.upgradeTask = Task {}
+            defer {
+                runtime.upgradeTask = nil
+                runtime.vmState = .stopped
+                runtime.finishOperation(owner)
+            }
+            let probing = try XCTUnwrap(fixture.model.desktopRow(for: runtime)).spec.text
+            XCTAssertEqual(probing, ordinary)
+            XCTAssertNotEqual(probing, "正在更新系统组件…")
+        }
+    }
+
+    @MainActor
     func testOverviewRowState1BaseUpdatingInBackground() async throws {
         // Non-auto-upgradeable account while base is updating in background shows baseUpdating copy.
         let oldDiskID = String(repeating: "1", count: 64)

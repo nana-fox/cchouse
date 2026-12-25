@@ -650,7 +650,7 @@ final class DesktopAppCoordinator {
                 facts.environment = "应用暂不可用"
             } else if guest?.resource == .insufficientMemory, !vmNeedsMemoryUpgrade { facts.memoryRequired = true }
         }
-        if rt.isUpgrading, action?.work == nil {
+        if rt.isUpgrading, rt.canAutoUpgradeSystem, action?.work == nil {
             facts.waiting = "正在更新系统组件…"
         } else if !oneClickUpgradeInstall, !oneClickRestartableFirstInstall {
             if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
