@@ -3,6 +3,7 @@ import CCHCore
 import CryptoKit
 import SwiftUI
 import XCTest
+import zlib
 @testable import CCHouseKit
 
 /// docs/ux: offscreen layout checks of the real SwiftUI views on every `swift test`. Each rendered
@@ -3837,14 +3838,24 @@ final class UXSnapshotTests: XCTestCase {
         func text(_ value: String, width: CGFloat = 120) throws -> NSBitmapImageRep {
             try renderSnapshotBitmap(Text(value).frame(width: width, height: 60), model: model)
         }
-        func png(_ rep: NSBitmapImageRep, _ properties: [NSBitmapImageRep.PropertyKey: Any] = [:]) throws -> Data {
-            try XCTUnwrap(rep.representation(using: .png, properties: properties))
+        func png(_ rep: NSBitmapImageRep) throws -> Data {
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        }
+        /// The same pixels in different bytes: a tEXt chunk before the closing 12-byte IEND.
+        /// Encoder options cannot promise that; some Macs ignore `.interlaced`.
+        func reencoded(_ png: Data) throws -> Data {
+            func bigEndian(_ value: Int) -> Data { withUnsafeBytes(of: UInt32(value).bigEndian) { Data($0) } }
+            let end = png.count - 12
+            XCTAssertEqual(png.suffix(8).prefix(4), Data("IEND".utf8))
+            let text = Data("Comment\0same pixels".utf8), body = Data("tEXt".utf8) + text
+            let crc = body.withUnsafeBytes { crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count)) }
+            return png.prefix(end) + bigEndian(text.count) + body + bigEndian(Int(crc)) + png.suffix(12)
         }
 
         let one = try text("One"), expected = try png(one)
         for (reason, actual, hasDiff, changed) in [
             ("pixels differ", try png(text("Two")), true, true),
-            ("only the encoding differs", try png(one, [.interlaced: true]), true, false),
+            ("only the encoding differs", try reencoded(expected), true, false),
             ("expected 240×120, actual 280×120", try png(text("One", width: 140)), false, false),
         ] {
             XCTAssertNotEqual(actual, expected, reason)
