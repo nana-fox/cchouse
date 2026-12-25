@@ -645,7 +645,7 @@ final class DesktopAppCoordinator {
         facts.upgradeModifiedPaths = rt.upgradeModifiedPaths
         if !oneClickUpgradeInstall {
             if isLegacyEnvironment { facts.environment = legacyStatus }
-            else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
+            else if guest?.session == .keyringUnavailable { facts.environment = DesktopAppUX.keyringUnavailable }
             else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
                 facts.environment = "应用暂不可用"
             } else if guest?.resource == .insufficientMemory, !vmNeedsMemoryUpgrade { facts.memoryRequired = true }
@@ -838,23 +838,30 @@ final class DesktopAppCoordinator {
         }
     }
 
+    private struct KeyringTimeout: Error {}
+
     func waitForDesktopOpen(_ rt: AccountRuntime, vm: UUID, action: UUID, until deadline: ContinuousClock.Instant,
                             sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void) async throws {
         let key = ObjectIdentifier(rt)
+        let opening = model.desktopActions[key]?.work == .opening
+        let epoch = rt.pingEpoch
+        func deadlineError() -> Error {
+            if opening, rt.desktopAppProjection.guest?.session == .keyringUnavailable { return KeyringTimeout() }
+            return DesktopGuest.Code.notAllowed
+        }
         func ready() throws -> Bool {
             try Task.checkCancellation()
             guard model.runtime(rt.id) === rt, rt.readyVM == vm, rt.allowsDesktopControl,
                   model.desktopActions[key]?.id == action, !rt.desktopApps.handshakeFailed,
-                  rt.lifecycleRefusal == nil, ContinuousClock.now < deadline
+                  rt.lifecycleRefusal == nil, !opening || rt.pingEpoch == epoch
             else { throw DesktopGuest.Code.notAllowed }
+            guard ContinuousClock.now < deadline else { throw deadlineError() }
             let projection = rt.desktopAppProjection
             switch projection.admission {
             case .available, .revoked, .memoryRequired, .restartRequired: return true
             default:
-                // On boot the keyring can lag behind the guest handshake. Keep package
-                // work within the existing readiness wait instead of starting it early.
-                return rt.desktopApps.legacy ||
-                    (projection.guest?.session == .keyringUnavailable && model.desktopActions[key]?.work == .opening)
+                // During boot the guest can report an unavailable keyring before its probe finishes.
+                return rt.desktopApps.legacy
             }
         }
 
@@ -862,6 +869,7 @@ final class DesktopAppCoordinator {
         // re-read state in the consumer, after @Published setters have committed.
         if try ready() { return }
         let (signals, listener) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var expired: Error?
         var invalidated = false
         func invalidate() {
             // finish() alone cannot withdraw a wake already delivered to the consumer.
@@ -880,11 +888,15 @@ final class DesktopAppCoordinator {
             model.$runtimes.sink { if !$0.contains(where: { $0 === rt }) { invalidate() } },
             // Handshake failure sends a manual notification from didSet.
             rt.objectWillChange.sink { _ in
-                if rt.desktopApps.handshakeFailed || !rt.allowsDesktopControl { invalidate() }
+                if rt.desktopApps.handshakeFailed || !rt.allowsDesktopControl || (opening && rt.pingEpoch != epoch) {
+                    invalidate()
+                }
             }
         ]
         let timer = Task {
             await sleepUntil(deadline)
+            guard !Task.isCancelled, !invalidated else { return }
+            expired = deadlineError()
             invalidate()
         }
         defer {
@@ -897,7 +909,7 @@ final class DesktopAppCoordinator {
             if try ready() { return }
         }
         try Task.checkCancellation()
-        throw DesktopGuest.Code.notAllowed
+        throw expired ?? DesktopGuest.Code.notAllowed
     }
 
     func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?,
@@ -946,11 +958,20 @@ final class DesktopAppCoordinator {
         let initialProgress: String? = if expectSystemUpgrade { "正在更新系统组件…" }
             else if restartForDesktop { "正在重启环境…" }
             else if willInstall && rt.vmState == .stopped { "正在启动环境…" }
+            else if !willInstall { DesktopAppUX.opening }
             else { nil }
         let needsStartOrRestart = restartForDesktop || rt.vmState == .stopped
         let action = DesktopAppAction(work: initialWork, progressText: initialProgress, awaitingRestart: needsStartOrRestart)
         model.desktopActions[key] = action
+        // Cancel even if the user switches back before the waiting task resumes.
+        let selectionChange = willInstall ? nil : model.$selectedID
+            .first { [id = rt.id] in $0 != id }
+            .sink { [weak model] _ in
+                guard model?.desktopActions[key]?.id == action.id else { return }
+                model?.desktopActions[key] = nil
+            }
         Task { [weak self, weak rt] in
+            defer { selectionChange?.cancel() }
             guard let self, let rt else { return }
             let model = self.model
             guard model.runtime(rt.id) === rt, model.desktopActions[key]?.id == action.id else { return }
@@ -1028,6 +1049,7 @@ final class DesktopAppCoordinator {
                 }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(20))
                 try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: deadline, sleepUntil: sleepUntil)
+                selectionChange?.cancel()
                 guard !Task.isCancelled, model.runtime(rt.id) === rt, rt.readyVM == vm,
                       model.desktopActions[key]?.id == action.id, rt.desktopApps.hasControl,
                       !rt.desktopApps.handshakeFailed, rt.lifecycleRefusal == nil,
@@ -1064,8 +1086,8 @@ final class DesktopAppCoordinator {
                     model.desktopCapacity[key] = nil
                     model.desktopReinstallAccounts.remove(rt.id)
                     model.desktopActions[key]?.work = .opening
-                    model.desktopActions[key]?.progressText = nil
                 }
+                model.desktopActions[key]?.progressText = nil
                 if rt.desktopAppProjection.installed?.hasWindow == true {
                     do { try await rt.desktopApps.activateApp() }
                     catch DesktopGuest.Code.noWindow {
@@ -1112,7 +1134,7 @@ final class DesktopAppCoordinator {
                     model.desktopActions[key] = nil
                     return
                 }
-                model.desktopActions[key] = .init(failure: packageFailure ?? .open)
+                model.desktopActions[key] = .init(failure: error is KeyringTimeout ? .keyringTimeout : packageFailure ?? .open)
             }
         }
     }

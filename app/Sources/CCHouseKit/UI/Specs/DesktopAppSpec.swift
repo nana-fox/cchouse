@@ -16,7 +16,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
     }
 
     enum Failure: Equatable {
-        case install, upgrade, open, exit, stopUnverified, space(SpaceFailure)
+        case install, upgrade, open, keyringTimeout, exit, stopUnverified, space(SpaceFailure)
     }
 
     struct Facts {
@@ -160,6 +160,13 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.restartRequired { return row("重启环境后可用", remedy: .restart) }
         if f.memoryRequired { return row("环境内存不足") }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }
+        if f.environment == DesktopAppUX.keyringUnavailable {
+            // Guest-reported startup also maps to .opening, but has no host readiness progress.
+            if f.work == .opening, f.progressText == DesktopAppUX.opening { return row(DesktopAppUX.opening, .progress) }
+            if f.failure == .keyringTimeout {
+                return row("登录钥匙环不可用，请重启环境后重试", red: true, remedy: .restart)
+            }
+        }
         if let environment = f.environment {
             return deriveLegacyOrEnvironment(environment, facts: f, row: row)
         }
@@ -169,9 +176,12 @@ struct DesktopAppRowSpec: Equatable, Codable {
             let presentation = DesktopAppUX.spacePresentation(space)
             return row(presentation.text, f.installed ? .current : .disabled, red: true, note: presentation.note)
         }
-        if f.work == .opening { return row(f.progressText ?? "正在打开…", .progress) }
+        if f.work == .opening { return row(f.progressText ?? DesktopAppUX.opening, .progress) }
         if f.failure == .install { return row("安装失败", f.authorization == nil ? .firstInstall : .disabled, red: true) }
         if f.failure == .upgrade { return row("更新失败", f.update && !f.knownActive ? .chooseUpdate : .disabled, red: true) }
+        if f.failure == .keyringTimeout {
+            return row("等待登录钥匙环超时，请重新打开", f.installed ? .current : .disabled, red: true)
+        }
         if f.failure == .open { return row("打开失败", f.installed ? .current : .disabled, red: true) }
         if let authorization = f.authorization {
             if f.installed { return row(authorization, .current) }
@@ -230,6 +240,8 @@ struct DesktopAppRowSpec: Equatable, Codable {
 }
 
 enum DesktopAppUX {
+    static let opening = "正在打开…"
+    static let keyringUnavailable = "登录钥匙环不可用"
     static let shortName = "Claude"
     static let name = "Claude Desktop"
     static let binding = "需绑定独立网络"

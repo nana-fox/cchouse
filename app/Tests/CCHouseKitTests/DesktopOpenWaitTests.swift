@@ -12,6 +12,9 @@ final class DesktopOpenWaitTests: XCTestCase {
     /// The timer starts only after subscription. Finishing the stream fires it without sleeping.
     private func start(_ f: Fixture) async throws -> AsyncStream<Void>.Continuation {
         let model = try XCTUnwrap(f.model)
+        model.store.desktopCatalog.artifacts = DesktopArtifactStore(
+            paths: f.runtime.paths, https: PluginHTTPS(testProtocol: DesktopPackageRecoveryTests.OfflineURLProtocol.self)
+        )
         let started = expectation(description: "waiting for desktop")
         let (ticks, timer) = AsyncStream<Void>.makeStream()
         let earliest = ContinuousClock.now + .seconds(20)
@@ -60,37 +63,147 @@ final class DesktopOpenWaitTests: XCTestCase {
         try await expectFailure(f)
     }
 
+    private func keyringHandshake(_ f: Fixture) async throws -> Data {
+        let rt = f.runtime
+        f.ping(capabilities: capabilities, build: nil)
+        let hello = try await f.guest.request("desktop_hello")
+        try await f.guest.reply(hello, ["events": ["desktop_state"]])
+        let query = try await f.guest.request("desktop_status")
+        var state = f.guest.snapshot(installed: true)
+        state["device"] = "ready"
+        state["resource"] = "ready"
+        state["session"] = "keyring_unavailable"
+        try await f.guest.reply(query, state)
+        let policy = try await f.guest.request("desktop_policy")
+        XCTAssertEqual(rt.desktopAppProjection.guest?.session, .keyringUnavailable)
+        XCTAssertEqual(rt.desktopAppProjection.admission, .unavailable)
+
+        let client = try XCTUnwrap(hello["client_session_id"]?.string)
+        let generation = try XCTUnwrap(policy["policy_generation"]?.uint64)
+        var event = state
+        event.removeValue(forKey: "focus")
+        event["event"] = "desktop_state"
+        event["guestd_boot_id"] = f.boot
+        event["client_session_id"] = client
+        event["session_generation"] = 1
+        event["policy_generation"] = generation
+        event["session"] = "ready"
+        return try JSONSerialization.data(withJSONObject: event)
+    }
+
+    func testOpenWaitsForKeyringThenLaunchesOnce() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), rt = f.runtime, key = ObjectIdentifier(rt)
+        let timer = try await start(f)
+        defer { timer.finish() }
+        let ready = try await keyringHandshake(f)
+        try await assertNoOpen(f)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "正在打开…")
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.open, .progress)
+        rt.guest.handle(ready)
+        let query = try await f.guest.request("desktop_status")
+        var state = f.guest.snapshot(installed: true)
+        for field in ["device", "resource", "session"] { state[field] = "ready" }
+        try await f.guest.reply(query, state)
+        let launch = try await f.guest.request("desktop_launch")
+        try await f.guest.reply(launch, ["instance_id": DesktopGuest.newID(), "state": "running"])
+        let completed = expectation(description: "open succeeded")
+        let observation = model.$desktopActions.first { $0[key] == nil }.sink { _ in completed.fulfill() }
+        defer { observation.cancel() }
+        await fulfillment(of: [completed], timeout: 3)
+        try await assertNoOpen(f)
+    }
+
+    func testOpenKeyringDeadlineExplainsRecoveryWithoutLateLaunch() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), rt = f.runtime, key = ObjectIdentifier(rt)
+        let timer = try await start(f)
+        let ready = try await keyringHandshake(f)
+        try await assertNoOpen(f)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "正在打开…")
+        timer.finish()
+        let failed = expectation(description: "keyring timeout")
+        let observation = model.$desktopActions.first { $0[key]?.failure != nil }.sink { _ in failed.fulfill() }
+        defer { observation.cancel() }
+        await fulfillment(of: [failed], timeout: 3)
+        let spec = try XCTUnwrap(model.desktopRow(for: rt)?.spec)
+        XCTAssertEqual(spec.text, "登录钥匙环不可用，请重启环境后重试")
+        XCTAssertEqual(spec.remedy, .restart)
+        XCTAssertEqual(spec.open, .disabled)
+        try await assertNoOpen(f)
+        rt.guest.handle(ready)
+        XCTAssertEqual(rt.desktopAppProjection.admission, .available)
+        try await assertNoOpen(f)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "等待登录钥匙环超时，请重新打开")
+    }
+
+    func testSwitchingAccountCancelsKeyringWait() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let model = try XCTUnwrap(f.model), key = ObjectIdentifier(f.runtime)
+        let timer = try await start(f)
+        defer { timer.finish() }
+        let ready = try await keyringHandshake(f)
+        model.selectedID = nil
+        model.selectedID = f.runtime.id
+        let cancelled = expectation(description: "wait cancelled before deadline")
+        let observation = model.$desktopActions.first { $0[key] == nil }.sink { _ in cancelled.fulfill() }
+        defer { observation.cancel() }
+        await fulfillment(of: [cancelled], timeout: 3)
+        f.runtime.guest.handle(ready)
+        try await assertNoOpen(f)
+    }
+
+    func testRevocationDuringKeyringWaitPreventsLaunch() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let rt = f.runtime
+        let timer = try await start(f)
+        defer { timer.finish() }
+        let ready = try await keyringHandshake(f)
+        try await assertNoOpen(f)
+        let ledger: [String: Any] = [
+            "version": 1, "serial": 2, "payload_sha256": String(repeating: "a", count: 64),
+            "issued_at": "2026-01-01T00:00:00Z", "revoked": [["id": DesktopGuest.appID, "version": "1.0"]]
+        ]
+        try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: ledger),
+                                    to: rt.paths.appIndexStateFile, mode: 0o600)
+        rt.store.desktopCatalog.reload()
+        rt.desktopApps.catalogChanged()
+        rt.guest.handle(ready)
+        XCTAssertEqual(rt.desktopAppProjection.admission, .revoked)
+        let query = try await f.guest.request("desktop_status")
+        var state = f.guest.snapshot(installed: true)
+        for field in ["device", "resource", "session"] { state[field] = "ready" }
+        try await f.guest.reply(query, state)
+        try await expectFailure(f)
+        XCTAssertEqual(f.model?.desktopRow(for: rt)?.spec.text, "此版本已停用")
+        try await assertNoOpen(f)
+    }
+
+    func testDisconnectDuringKeyringWaitDoesNotReplayOnReconnect() async throws {
+        let f = try Fixture(installed: true, withModel: true)
+        defer { f.close() }
+        let timer = try await start(f)
+        defer { timer.finish() }
+        let ready = try await keyringHandshake(f)
+        f.channel.onDisconnected?()
+        try await expectFailure(f)
+        f.channel.handle(ready)
+        try await makeReady(f)
+        try await assertNoOpen(f)
+    }
+
     func testUpgradeWaitsForKeyringReadinessOrDeadline() async throws {
         for recovers in [true, false] {
             let f = try Fixture(installed: true, withModel: true)
             defer { f.close() }
             let model = try XCTUnwrap(f.model), rt = f.runtime, vm = try XCTUnwrap(rt.readyVM)
-            f.ping(capabilities: capabilities, build: nil)
-            let hello = try await f.guest.request("desktop_hello")
-            try await f.guest.reply(hello, ["events": ["desktop_state"]])
-            let query = try await f.guest.request("desktop_status")
-            var state = f.guest.snapshot(installed: true)
-            state["device"] = "ready"
-            state["resource"] = "ready"
-            state["session"] = "keyring_unavailable"
-            try await f.guest.reply(query, state)
-            let policy = try await f.guest.request("desktop_policy")
-            XCTAssertEqual(rt.desktopAppProjection.guest?.session, .keyringUnavailable)
-            XCTAssertEqual(rt.desktopAppProjection.admission, .unavailable)
-
+            let ready = try await keyringHandshake(f)
             let action = DesktopAppAction(work: .upgrading)
             model.desktopActions[ObjectIdentifier(rt)] = action
-            let client = try XCTUnwrap(hello["client_session_id"]?.string)
-            let generation = try XCTUnwrap(policy["policy_generation"]?.uint64)
-            var event = state
-            event.removeValue(forKey: "focus")
-            event["event"] = "desktop_state"
-            event["guestd_boot_id"] = f.boot
-            event["client_session_id"] = client
-            event["session_generation"] = 1
-            event["policy_generation"] = generation
-            event["session"] = "ready"
-            let ready = try JSONSerialization.data(withJSONObject: event)
             do {
                 try await model.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(3)) {
                     guard recovers else { return } // Fire the deadline without a readiness signal.
@@ -195,6 +308,8 @@ final class DesktopOpenWaitTests: XCTestCase {
         let original = try await start(f)
         model.desktopActions[key] = nil
         let replacement = try await start(f)
+        _ = try await keyringHandshake(f)
+        try await assertNoOpen(f)
         let current = try XCTUnwrap(model.desktopActions[key]?.id)
         original.finish()
         let vm = try XCTUnwrap(rt.readyVM)
