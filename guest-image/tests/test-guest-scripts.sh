@@ -13,7 +13,7 @@ root = Path(sys.argv[1])
 files = root / "files"
 
 netmode = files / "cch-netmode"
-chromium = files / "cch-chromium"
+chromium = root.parent / "rust/cch-guestd/src/linux/cch-chromium"
 xsession = files / "cch-x-session"
 
 for script in (netmode, chromium, xsession):

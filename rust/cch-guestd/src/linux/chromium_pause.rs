@@ -121,10 +121,13 @@ impl ChromiumPauseController {
             return Err(io::Error::other("browser busy"));
         }
         if self.host.request_quit()? {
-            // ACPI can race a slow but successful quit. The shutdown inhibitor
-            // owns the final exit check and marker, even if this RPC times out.
+            // Older disks have no logind inhibitor. Finish here whenever possible,
+            // leaving only slow exits to the inhibitor on newer disks.
             self.host.poweroff_hup_sent.store(true, Ordering::Release);
             self.host.wait_for_exit(Duration::from_millis(400)).await?;
+            if take_restore(&self.host.poweroff_hup_sent, Ok(BrowserExit::Unforced))? {
+                self.host.mark_restore().await;
+            }
         }
         Ok(())
     }
@@ -359,9 +362,16 @@ impl GuestChromium {
         // Missing the marker costs tabs, not the cookie flush.
         if let Ok(mut mark) = self.user.command("/usr/bin/mkdir", Spawn::default()) {
             mark.args(["-m", "700", ".cch-restore-session"]);
-            let _ = bounded_output(mark, 256, Duration::from_millis(150)).await;
+            let _ = bounded_output(mark, 256, Duration::from_millis(50)).await;
         }
     }
+}
+
+// The first completed exit check consumes the request, including on failed
+// shutdown cleanup. A retry after SIGKILL must not certify an ordinary quit.
+fn take_restore(pending: &AtomicBool, exit: io::Result<BrowserExit>) -> io::Result<bool> {
+    let requested = pending.swap(false, Ordering::AcqRel);
+    Ok(exit? == BrowserExit::Unforced && requested)
 }
 
 fn supports_restore(cmdline: &[u8]) -> bool {
@@ -426,9 +436,9 @@ impl ChromiumHost for GuestChromium {
     async fn shutdown_for_poweroff(&self) -> io::Result<()> {
         let uid = self.user.uid();
         stop_matching_wrappers(uid);
-        let exit = terminate_chromium_processes(uid, SHUTDOWN_TERMINATE_BUDGET).await?;
+        let exit = terminate_chromium_processes(uid, SHUTDOWN_TERMINATE_BUDGET).await;
         stop_matching_wrappers(uid);
-        if self.poweroff_hup_sent.swap(false, Ordering::AcqRel) && exit == BrowserExit::Unforced {
+        if take_restore(&self.poweroff_hup_sent, exit)? {
             self.mark_restore().await;
         }
         sync_filesystem().await
@@ -769,6 +779,25 @@ mod tests {
     use tokio::{sync::Notify, time::timeout};
 
     use super::*;
+
+    #[test]
+    fn controlled_restore_is_consumed_once_even_without_a_shutdown_listener() {
+        let pending = AtomicBool::new(false);
+        let normal = || take_restore(&pending, Ok(BrowserExit::Unforced)).unwrap();
+        assert!(!normal());
+        pending.store(true, Ordering::Release);
+        assert!(normal()); // preparation finished before ACPI
+        assert!(!normal()); // later inhibitor
+        pending.store(true, Ordering::Release);
+        // Preparation timed out, leaving cleanup to the inhibitor.
+        assert!(normal());
+        pending.store(true, Ordering::Release);
+        assert!(!take_restore(&pending, Ok(BrowserExit::Killed)).unwrap());
+        assert!(!normal());
+        pending.store(true, Ordering::Release);
+        assert!(take_restore(&pending, Err(io::Error::other("still alive"))).is_err());
+        assert!(!normal());
+    }
 
     #[derive(Default)]
     struct Gate {

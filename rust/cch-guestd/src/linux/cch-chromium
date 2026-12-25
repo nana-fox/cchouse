@@ -1,0 +1,61 @@
+#!/bin/sh
+# Keep one maximized Chromium alive (⌘W on the last tab exits it). Profile stays on the local ext4 disk.
+# Launch /usr/lib/chromium/chromium directly (sourcing only apikeys) so /dev/shm is used without Debian wrapper flags.
+# Preserve Debian wrapper desktop identity so WM_CLASS stays chromium/Chromium for X11 and Openbox rules.
+# Advertise support on the running wrapper, including when boot-time refresh just replaced an old file.
+if [ "${1:-}" != --controlled-restore ]; then
+  exec "$0" --controlled-restore
+fi
+export CHROME_DESKTOP=chromium.desktop
+export CHROME_WRAPPER=/usr/bin/chromium
+if [ -r /etc/chromium.d/apikeys ]; then
+  . /etc/chromium.d/apikeys
+fi
+profile=$HOME/.config/chromium
+last_status=0
+while true; do
+  if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&
+    [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then
+    exit 0
+  fi
+  # Consume once, even on launch failure or if an external link already took the profile.
+  # A newer Preferences means another browser ran after the controlled quit.
+  marker=$HOME/.cch-restore-session
+  controlled=false
+  if [ -d "$marker" ]; then
+    if [ ! "$profile/Default/Preferences" -nt "$marker" ]; then controlled=true; fi
+    rmdir "$marker" 2>/dev/null || controlled=false
+  fi
+  # A Chromium cold-started for an external link owns the profile: wait for it instead of forwarding our arguments.
+  owner=$(readlink "$profile/SingletonLock" 2>/dev/null) || owner=
+  pid=${owner##*-}
+  case "$pid" in
+    ''|*[!0-9]*) ;;
+    *)
+      case $(readlink "/proc/$pid/exe" 2>/dev/null) in
+        /usr/lib/chromium/chromium|"/usr/lib/chromium/chromium (deleted)") sleep 1; continue ;;
+      esac
+      ;;
+  esac
+  set -- about:blank
+  # After a startup crash Preferences may still describe the previous clean shutdown.
+  if [ "$last_status" = 0 ] && [ -f "$profile/Default/Preferences" ] &&
+    { grep -qs '"exit_type": *"SessionEnded"' "$profile/Default/Preferences" ||
+      { "$controlled" && grep -qs '"exit_type": *"Normal"' "$profile/Default/Preferences"; }; }; then
+    if grep -qs '"restore_on_startup": *[0-9]' "$profile/Default/Preferences"; then
+      set --
+    else
+      for session in "$profile"/Default/Sessions/Session_*; do
+        [ -f "$session" ] && set -- --restore-last-session
+        break
+      done
+    fi
+  fi
+  /usr/lib/chromium/chromium --no-first-run --no-default-browser-check \
+    --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \
+    --disable-domain-reliability --disable-sync \
+    --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \
+    --disable-features=Translate,MediaRouter "$@"
+  last_status=$?
+  sleep 1
+done

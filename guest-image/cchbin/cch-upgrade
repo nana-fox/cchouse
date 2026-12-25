@@ -171,6 +171,12 @@ def pending_files(files):
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024)
         require((stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) == (mode, uid, gid))
         current = path.read_bytes()
+        # The frozen seed predates controlled restore. A normal boot may
+        # already have installed this stock wrapper before maintenance.
+        if path.name == "cch-chromium" and hashlib.sha256(current).hexdigest() == (
+            "4d6b80b964337dd71e371449d4ab8df8d1bf65838d48da805f6a0b694e6e1ce3"
+        ):
+            continue
         if current != data:
             require(legacy is not None and hashlib.sha256(current).hexdigest() in legacy)
             pending.append(path)

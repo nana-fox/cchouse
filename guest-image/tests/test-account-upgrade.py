@@ -463,6 +463,21 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pending({gtk: files[gtk]})
 
+    def test_maintenance_preserves_guestd_chromium_wrapper_but_rejects_custom_versions(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root).resolve()
+            files, _, _ = remap_managed_state(base)
+            path = base / "usr/local/bin/cch-chromium"
+            path.parent.mkdir(parents=True)
+            wrapper = (GUEST_IMAGE.parent / "rust/cch-guestd/src/linux/cch-chromium").read_bytes()
+            path.write_bytes(wrapper)
+            path.chmod(files[path][1])
+            with patch.object(Path, "lstat", emulated_lstat(base)):
+                self.assertEqual(upgrade["pending_files"]({path: files[path]}), [])
+                path.write_bytes(wrapper + b"# custom\n")
+                with self.assertRaises(ValueError):
+                    upgrade["pending_files"]({path: files[path]})
+
     def test_desktop_package_refresh_and_maintenance_accept_only_stock(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root).resolve()

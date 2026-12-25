@@ -273,8 +273,8 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap();
-        let script = std::fs::read_to_string(repo_root.join("guest-image/files/cch-chromium"))
-            .expect("read guest-image/files/cch-chromium");
+        let script = std::fs::read_to_string(repo_root.join("rust/cch-guestd/src/linux/cch-chromium"))
+            .expect("read rust/cch-guestd/src/linux/cch-chromium");
 
         // Must export Debian desktop identity (preserving WM_CLASS=chromium/Chromium), source only
         // /etc/chromium.d/apikeys, and never override TMPDIR or execute /usr/bin/chromium.
@@ -316,7 +316,7 @@ mod tests {
         let script_flags = &tokens[1..tokens.len() - 1];
         assert_eq!(
             script_flags, CHROMIUM_FALLBACK_ARGS,
-            "CHROMIUM_FALLBACK_ARGS drifted from guest-image/files/cch-chromium"
+            "CHROMIUM_FALLBACK_ARGS drifted from rust/cch-guestd/src/linux/cch-chromium"
         );
         assert!(script.contains("set -- about:blank"));
         assert!(script.contains("set -- --restore-last-session"));

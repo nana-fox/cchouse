@@ -2,10 +2,8 @@
 # Keep one maximized Chromium alive (⌘W on the last tab exits it). Profile stays on the local ext4 disk.
 # Launch /usr/lib/chromium/chromium directly (sourcing only apikeys) so /dev/shm is used without Debian wrapper flags.
 # Preserve Debian wrapper desktop identity so WM_CLASS stays chromium/Chromium for X11 and Openbox rules.
-# Advertise support on the running wrapper, including when boot-time refresh just replaced an old file.
-if [ "${1:-}" != --controlled-restore ]; then
-  exec "$0" --controlled-restore
-fi
+# Restore the last session only after Chromium ended on a signal (poweroff, restart, backup pause), never after the
+# last tab was closed or a crash. An explicit startup choice in Chromium settings is left to Chromium.
 export CHROME_DESKTOP=chromium.desktop
 export CHROME_WRAPPER=/usr/bin/chromium
 if [ -r /etc/chromium.d/apikeys ]; then
@@ -17,14 +15,6 @@ while true; do
   if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&
     [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then
     exit 0
-  fi
-  # Consume once, even on launch failure or if an external link already took the profile.
-  # A newer Preferences means another browser ran after the controlled quit.
-  marker=$HOME/.cch-restore-session
-  controlled=false
-  if [ -d "$marker" ]; then
-    if [ ! "$profile/Default/Preferences" -nt "$marker" ]; then controlled=true; fi
-    rmdir "$marker" 2>/dev/null || controlled=false
   fi
   # A Chromium cold-started for an external link owns the profile: wait for it instead of forwarding our arguments.
   owner=$(readlink "$profile/SingletonLock" 2>/dev/null) || owner=
@@ -40,8 +30,7 @@ while true; do
   set -- about:blank
   # After a startup crash Preferences may still describe the previous clean shutdown.
   if [ "$last_status" = 0 ] && [ -f "$profile/Default/Preferences" ] &&
-    { grep -qs '"exit_type": *"SessionEnded"' "$profile/Default/Preferences" ||
-      { "$controlled" && grep -qs '"exit_type": *"Normal"' "$profile/Default/Preferences"; }; }; then
+    grep -qs '"exit_type": *"SessionEnded"' "$profile/Default/Preferences"; then
     if grep -qs '"restore_on_startup": *[0-9]' "$profile/Default/Preferences"; then
       set --
     else
