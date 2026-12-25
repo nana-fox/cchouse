@@ -404,7 +404,7 @@ final class AccountDesktopApps {
         return knownInstance != instance
     }
 
-    private func updateState(_ state: DesktopGuest.State) {
+    private func updateState(_ state: DesktopGuest.State, job: DesktopGuest.Job? = nil) {
         let wasReady = self.state?.device == .ready && self.state?.session == .ready && self.state?.resource == .ready
         let previousVersion = self.state?.entry?.version
         let previousInstance = knownInstance
@@ -419,8 +419,22 @@ final class AccountDesktopApps {
         if previousInstance != knownInstance { onExitInvalidated?(false) }
         if case .app(let instance) = focus, instance != state.entry?.instance { focus = .none }
         let ready = state.device == .ready && state.session == .ready && state.resource == .ready
-        if wasReady != ready || previousVersion != state.entry?.version { permissionChanged() }
+        if wasReady != ready || (previousVersion != state.entry?.version && !isStagingUpgrade(state, job: job)) {
+            permissionChanged()
+        }
         stopRevokedInstance()
+    }
+
+    // While staging, guestd reports incomplete without a version. Reissuing policy
+    // for that transition alone would withdraw the very permission the job needs.
+    private func isStagingUpgrade(_ state: DesktopGuest.State, job: DesktopGuest.Job?) -> Bool {
+        guard state.entry?.install == .incomplete, canUseNetwork, !packageRevoked,
+              let id = expectedPackage?.jobID, packageLease?.id == id,
+              let pending = try? registration().pending, pending.kind == .upgrade, pending.jobID == id
+        else { return false }
+        // Unsolicited state events carry no job. Check the job on status replies too.
+        guard let job else { return true }
+        return job.id == id && job.kind == .upgrade && (job.state == .accepted || job.state == .running)
     }
 
     private var canUseNetwork: Bool { runtime?.desktopNetworkReady == true }
@@ -550,7 +564,7 @@ final class AccountDesktopApps {
     }
 
     private func apply(_ status: DesktopGuest.Status) {
-        updateState(status.state)
+        updateState(status.state, job: status.job)
         focus = status.focus
         if let observed = status.job { job = observed }
         publish()
@@ -1112,6 +1126,7 @@ final class AccountDesktopApps {
             if packageLease != nil { try await releasePackageLease() }
             return false
         }
+        var deadline = deadline
         while let remaining = Self.remaining(until: deadline) {
             try Task.checkCancellation()
             guard binding?.vm == vm, runtime.operation == owner else { throw DesktopAppError.busy }
@@ -1124,8 +1139,18 @@ final class AccountDesktopApps {
             } catch {
                 observed = nil
             }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DesktopAppError.packageFailed }
             if let observed, let job = observed.job, job.kind == pending.kind {
+                // Recovery must still be able to record what was installed while offline.
+                if installing, job.state == .succeeded, packageRevoked || !canUseNetwork {
+                    throw DesktopAppError.packageFailed
+                }
                 switch job.state {
+                case .succeeded where pending.kind != .uninstall && observed.state.entry?.install == .incomplete:
+                    // guestd persists success before clearing active_job. Poll the same job
+                    // until its version is visible, never extending either deadline.
+                    deadline = min(deadline, .now.advanced(by: .seconds(5)))
                 case .succeeded, .failed:
                     let entry = observed.state.entry
                     let apps: [DesktopAppRegistration.Installed]

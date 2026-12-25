@@ -555,6 +555,149 @@ final class DesktopSpaceFailureTests: XCTestCase {
         }
     }
 
+    func testUpgradeKeepsInstallPolicyWhileGuestStagesPackage() async throws {
+        try await checkPackage(.staging)
+        try await checkPackage(.stateEvent)
+    }
+
+    func testUpgradeStillWithdrawsPermissionOnInvalidation() async throws {
+        for change in [PackageChange.notReady, .network, .revoked, .otherTask, .otherKind, .otherLease, .absent] {
+            try await checkPackage(change)
+        }
+    }
+
+    func testInstallWaitsForCompletedJobToPublishItsVersion() async throws {
+        try await checkPackage(.publishing, upgrading: false)
+    }
+
+    func testUpgradeWaitsForCompletedJobToPublishItsVersion() async throws {
+        try await checkPackage(.publishing)
+    }
+
+    func testCompletedJobStillRequiresValidInstallation() async throws {
+        for interrupt in [Publication.offline, .revoked, .cancelled, .timeout, .wrongVersion] {
+            try await checkPackage(.publishing, publication: interrupt)
+        }
+    }
+
+    private enum Publication { case visible, offline, revoked, cancelled, timeout, wrongVersion }
+    private enum PackageChange {
+        case publishing, staging, stateEvent, notReady, network, revoked, otherTask, otherKind, otherLease, absent
+    }
+
+    private func checkPackage(_ change: PackageChange, upgrading: Bool = true,
+                              publication: Publication = .visible) async throws {
+        let h = try await InstallHarness.ready(upgrading: upgrading)
+        defer { h.close() }
+        let rt = h.rt, guest = h.guest
+        rt.desktopApps.guestSpaceExec = { _, _, _ in 0 }
+        func revoke() throws {
+            let file = rt.paths.appIndexStateFile
+            var ledger = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            ledger["revoked"] = [["id": DesktopGuest.appID, "version": h.selection.app.version]]
+            try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: ledger), to: file, mode: 0o600)
+            rt.store.desktopCatalog.reload()
+            XCTAssertEqual(rt.store.desktopCatalog.revocations?.first?.version, h.selection.app.version)
+            rt.desktopApps.catalogChanged()
+        }
+        if publication == .timeout { rt.desktopApps.packageTimeout = .seconds(1) }
+        let install = Task { try await rt.desktopApps.install(h.selection) }
+        defer { install.cancel() }
+        let status = try await guest.request("desktop_status")
+        var old = upgrading ? h.installedSnapshot() : guest.snapshot(installed: false)
+        for field in ["device", "session", "resource"] { old[field] = "ready" }
+        try await guest.reply(status, old)
+        let freeze = try await guest.request("desktop_quiesce")
+        let lease = try XCTUnwrap(freeze["lease_id"]?.string)
+        if change == .otherLease {
+            try await guest.reply(freeze, ["quiescence": guest.clear(DesktopGuest.newID())])
+            try await guest.release(lease)
+            if case .success = await install.result { XCTFail("Accepted an unrelated lease") }
+            XCTAssertNil(rt.desktopApps.presentation.pending)
+            return
+        }
+        try await guest.reply(freeze, ["quiescence": guest.clear(lease)])
+        let proof = try await guest.request("desktop_status")
+        old["quiescence"] = guest.clear(lease)
+        try await guest.reply(proof, old)
+        let submit = try await guest.request("desktop_package")
+        let kind = upgrading ? "upgrade" : "install"
+        XCTAssertEqual(submit["kind"]?.string, kind)
+        XCTAssertEqual(submit["job_id"]?.string, lease)
+        let job = ["job_id": lease, "app_id": DesktopGuest.appID, "kind": kind, "state": "running"]
+        try await guest.reply(submit, ["job": job])
+        let query = try await guest.request("desktop_status")
+        var snap = guest.snapshot(incomplete: change != .absent)
+        for field in ["device", "session", "resource"] { snap[field] = "ready" }
+        if change == .stateEvent {
+            var event = snap
+            event.removeValue(forKey: "focus")
+            event["event"] = "desktop_state"
+            event["guestd_boot_id"] = h.boot
+            event["client_session_id"] = try XCTUnwrap(submit["client_session_id"]?.string)
+            event["session_generation"] = 1
+            event["policy_generation"] = try XCTUnwrap(submit["policy_generation"]?.uint64)
+            rt.guest.handle(try JSONSerialization.data(withJSONObject: event))
+            XCTAssertEqual(rt.desktopAppProjection.installed?.install, .incomplete)
+        }
+        snap["job"] = job
+        switch change {
+        case .publishing:
+            snap["job"] = job.merging(["state": "succeeded"]) { _, new in new }
+        case .notReady: snap["resource"] = "unverified"
+        case .network: rt.config.network = .offline
+        case .revoked:
+            try revoke()
+        case .otherTask:
+            let dir = rt.paths.accountDir(rt.id)
+            var registration = try XCTUnwrap(DesktopAppRegistration.read(in: dir))
+            registration.pending = .init(jobID: DesktopGuest.newID(), kind: .upgrade)
+            try registration.write(in: dir)
+        case .otherKind:
+            snap["job"] = job.merging(["kind": "install"]) { _, new in new }
+        case .staging, .stateEvent, .otherLease, .absent: break
+        }
+        try await guest.reply(query, snap)
+        if change == .staging || change == .stateEvent || change == .publishing {
+            // A new policy before the next poll would invalidate the guest's write permit.
+            let poll = try await guest.request("desktop_status", allowPolicy: change == .publishing)
+            XCTAssertEqual(poll["job_id"]?.string, lease)
+            var done = h.installedSnapshot(version: h.selection.app.version, digest: h.selection.variant.manifestDigest)
+            switch publication {
+            case .offline: rt.config.network = .offline
+            case .revoked: try revoke()
+            case .cancelled: install.cancel()
+            case .timeout: done = snap
+            case .wrongVersion: done = h.installedSnapshot()
+            case .visible: break
+            }
+            done["job"] = job.merging(["state": "succeeded"]) { _, new in new }
+            try await guest.reply(poll, done)
+            if publication != .visible {
+                do {
+                    try await install.value
+                    XCTFail("Accepted invalid result: \(publication)")
+                } catch is CancellationError {
+                    XCTAssertEqual(publication, .cancelled)
+                } catch DesktopAppError.packageFailed {
+                    XCTAssertNotEqual(publication, .cancelled)
+                }
+                XCTAssertNotNil(rt.desktopApps.presentation.pending)
+                return
+            }
+            try await guest.release(lease)
+            try await install.value
+            XCTAssertEqual(rt.desktopApps.presentation.installed?.version, h.selection.app.version)
+            return
+        }
+        let policy = try await guest.request("desktop_policy")
+        XCTAssertEqual(policy["allow_install"]?.bool, false, "\(change)")
+        XCTAssertGreaterThan(try XCTUnwrap(policy["policy_generation"]?.uint64),
+                             try XCTUnwrap(submit["policy_generation"]?.uint64))
+        install.cancel()
+        if case .success = await install.result { XCTFail("Invalidated upgrade succeeded: \(change)") }
+    }
+
     func testCrossAccountInstallWaitsForGuestAfterCancellationAndTimeout() async throws {
         for timeout in [false, true] {
             let h = try await InstallHarness.ready()
@@ -614,7 +757,10 @@ final class DesktopSpaceFailureTests: XCTestCase {
         let peer: PluginSocket
         let boot = DesktopGuest.newID()
 
-        init() throws {
+        static let oldManifest = Data(String(decoding: DesktopSpaceFailureTests.manifestData, as: UTF8.self)
+            .replacingOccurrences(of: "1:2.0~rc1-1", with: "1.0").utf8)
+
+        init(upgrading: Bool = false) throws {
             _ = NSApplication.shared
             root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-space-harness-\(UUID().uuidString.prefix(8))")
             let paths = CCHPaths(root: root)
@@ -672,11 +818,15 @@ final class DesktopSpaceFailureTests: XCTestCase {
             let share = try DesktopArtifactStore.prepareShare(in: paths)
 
             // Populate immutable sha256 cache directory and library.json.
-            let shaDir = paths.appSHA256Dir.appendingPathComponent(DesktopSpaceFailureTests.manifestDigest, isDirectory: true)
-            try FileManager.default.createDirectory(at: shaDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            try FileOps.writeAtomically(DesktopSpaceFailureTests.manifestData, to: shaDir.appendingPathComponent("manifest.json"), mode: 0o444)
-            try FileOps.writeAtomically(DesktopSpaceFailureTests.artifactData, to: shaDir.appendingPathComponent(DesktopSpaceFailureTests.packageDigest + ".deb"), mode: 0o444)
-            XCTAssertEqual(chmod(shaDir.path, 0o555), 0)
+            func cacheBundle(_ bytes: Data) throws {
+                let shaDir = paths.appSHA256Dir.appendingPathComponent(DesktopAppRules.digest(bytes), isDirectory: true)
+                try FileManager.default.createDirectory(at: shaDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                try FileOps.writeAtomically(bytes, to: shaDir.appendingPathComponent("manifest.json"), mode: 0o444)
+                try FileOps.writeAtomically(DesktopSpaceFailureTests.artifactData, to: shaDir.appendingPathComponent(DesktopSpaceFailureTests.packageDigest + ".deb"), mode: 0o444)
+                XCTAssertEqual(chmod(shaDir.path, 0o555), 0)
+            }
+            try cacheBundle(DesktopSpaceFailureTests.manifestData)
+            if upgrading { try cacheBundle(Self.oldManifest) }
             let libraryBytes = try JSONSerialization.data(withJSONObject: [
                 "version": 1,
                 "entries": [[
@@ -703,7 +853,10 @@ final class DesktopSpaceFailureTests: XCTestCase {
             let diskURL = paths.disk(id)
             try Data(count: 4096).write(to: diskURL)
             let disk = try DesktopDiskIdentity(disk: diskURL)
-            let registration = DesktopAppRegistration(disk: disk, neverAdmitted: false)
+            var registration = DesktopAppRegistration(disk: disk, neverAdmitted: false)
+            if upgrading {
+                registration.apps = [.init(version: "1.0", digest: DesktopAppRules.digest(Self.oldManifest))]
+            }
             try registration.write(in: paths.accountDir(id), root: root)
 
             var fds: [Int32] = [-1, -1]
@@ -726,8 +879,17 @@ final class DesktopSpaceFailureTests: XCTestCase {
             rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
         }
 
-        static func ready() async throws -> InstallHarness {
-            let harness = try InstallHarness()
+        func installedSnapshot(version: String = "1.0", digest: String? = nil) -> [String: Any] {
+            var snap = guest.snapshot(installed: true)
+            snap["entries"] = [["app_id": DesktopGuest.appID, "run_state": "stopped", "has_window": false,
+                                "install_state": "installed", "app_version": version,
+                                "manifest_sha256": digest ?? DesktopAppRules.digest(Self.oldManifest)]]
+            for field in ["device", "session", "resource"] { snap[field] = "ready" }
+            return snap
+        }
+
+        static func ready(upgrading: Bool = false) async throws -> InstallHarness {
+            let harness = try InstallHarness(upgrading: upgrading)
             await harness.model.store.desktopCatalog.startupSweep?.value
             let capabilities = [DesktopGuest.controlCapability, DesktopGuest.appsCapability]
             harness.rt.desktopApps.receivePing([
@@ -735,9 +897,9 @@ final class DesktopSpaceFailureTests: XCTestCase {
                 "capabilities": .array(capabilities.map { .string($0) })
             ], vm: try XCTUnwrap(harness.rt.readyVM))
             let hello = try await harness.guest.request("desktop_hello")
-            try await harness.guest.reply(hello, ["events": []])
+            try await harness.guest.reply(hello, ["events": upgrading ? ["desktop_state"] : []])
             let initial = try await harness.guest.request("desktop_status")
-            var snap = harness.guest.snapshot(installed: false)
+            var snap = upgrading ? harness.installedSnapshot() : harness.guest.snapshot(installed: false)
             for field in ["device", "session", "resource"] { snap[field] = "ready" }
             try await harness.guest.reply(initial, snap)
             _ = try await harness.guest.request("desktop_policy")
