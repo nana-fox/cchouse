@@ -164,6 +164,7 @@ final class AccountBackupTests: XCTestCase {
         var browserFrozen = false
         var pauseError: Error?
         var pauseRolledBack = false
+        var cancelDuringPause = false
         var resumeError: Error?
         var onResume: (() -> Void)?
         var pluginProofError: Error?
@@ -283,6 +284,10 @@ final class AccountBackupTests: XCTestCase {
         }
 
         func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
+            if cancelDuringPause {
+                cancelHandler?()
+                try Task.checkCancellation()
+            }
             browserFrozen = !pauseRolledBack
             if let pauseError { throw pauseError }
             return pauseLease
@@ -529,6 +534,36 @@ final class AccountBackupTests: XCTestCase {
             case .detach: return ["prove", "attach", "detach"]
             case .resume: return ["prove", "attach", "detach", "resume"]
             case .releaseDesktop: return ["prove", "attach", "detach", "resume", "release-desktop"]
+            }
+        }
+    }
+
+    @MainActor
+    func testCancelOnlineExportSettlesOutstandingPauseBeforeCleanup() async throws {
+        let config = try store.create(id: AccountID("cancelpause")!, displayName: "Cancel",
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let destination = root.appendingPathComponent("cancel.cchbackup")
+        for refused in [false, true] {
+            let host = FakeBackupHost(config: config, vmState: .running)
+            host.cancelDuringPause = true
+            if refused {
+                host.pauseRolledBack = true
+                host.pauseError = GuestChannelError(message: "chromium_export_refused")
+            }
+            do {
+                try await AccountBackupCoordinator.exportAccount(
+                    host: host, store: store, passphrase: "correct horse battery staple",
+                    includeProxySecret: false, destinationURL: destination, expectedGuestBuild: "deadbeef"
+                )
+                XCTFail("Cancelled export must not publish a backup")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+                XCTAssertEqual(host.stopCount, 0)
+                XCTAssertEqual(host.resumeTokens, refused ? [] : [host.pauseLease.token])
+                XCTAssertTrue(host.desktopReleased)
+                XCTAssertFalse(host.browserFrozen)
+                XCTAssertTrue(host.attachedShares.isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
             }
         }
     }

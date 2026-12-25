@@ -171,11 +171,22 @@ extension AccountBackupCoordinator {
 
                 onProgress(.init(stage: .quiescingBrowser))
                 let lease: ChromiumPauseLease
-                do { lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs) }
-                catch let error as GuestChannelError where error.kind == .remote && error.message == "chromium_export_refused" {
+                try Task.checkCancellation()
+                do {
+                    if wasStopped {
+                        lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs)
+                    } else {
+                        // Cancelling a live export must not discard the bounded
+                        // pause reply. Cleanup needs the lease or proof of rollback.
+                        lease = try await Task { @MainActor in
+                            try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs)
+                        }.value
+                    }
+                } catch let error as GuestChannelError where error.kind == .remote && error.message == "chromium_export_refused" {
                     // guestd has rolled back and issued no lease. Normal cleanup
                     // thaws the desktop and stops only a temporary export boot.
-                    throw BackupError.guestFailed("浏览器未能正常退出，已中止导出。请先处理未保存的网页、下载或其他浏览器窗口，再重试。")
+                    try Task.checkCancellation()
+                    throw BackupError.guestFailed("浏览器未能正常退出，已中止导出。请先保存网页、完成下载并关闭其他浏览器进程。若仍无法导出，请关闭并重新打开内置浏览器后重试。")
                 }
                 catch { throw ExportCleanupStep.pauseBrowser } // The guest may have paused without returning a lease.
                 activeLeaseToken = lease.token

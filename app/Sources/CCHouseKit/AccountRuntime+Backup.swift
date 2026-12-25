@@ -65,7 +65,19 @@ extension AccountRuntime: BackupAccountHost {
     }
 
     func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
-        let request = GuestProtocol.Request.chromiumPause(ttlSecs: ttlSecs, forExport: operation?.kind == .exportBackup)
+        let forExport = operation?.kind == .exportBackup
+        if forExport, activeBootNetworkOverride == .offline, let vm = readyVM {
+            // On a temporary boot guestd can answer before the wrapper consumes
+            // the last session. Pausing then can catch Chromium mid-restore.
+            // Keep a headless guest exportable if the desktop never appears.
+            let owner = operation
+            let deadline = ContinuousClock.now + .seconds(8)
+            while !guiReady && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+                guard acceptsReadyVM(vm), operation == owner else { throw CancellationError() }
+            }
+        }
+        let request = GuestProtocol.Request.chromiumPause(ttlSecs: ttlSecs, forExport: forExport)
         let body = try await guest.sendAsync(request, timeout: 30)
         guard let token = body["lease_token"]?.string, !token.isEmpty else {
             throw AccountBackupCoordinator.BackupError.guestFailed("未能确认浏览器已暂停。")

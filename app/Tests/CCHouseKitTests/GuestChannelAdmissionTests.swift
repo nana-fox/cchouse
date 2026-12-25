@@ -135,6 +135,35 @@ final class GuestChannelAdmissionTests: XCTestCase {
         XCTAssertEqual(rt.vmState, .stopped)
     }
 
+    func testTemporaryExportWaitsForBrowserBeforePause() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { peer.close(); guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        defer { rt.finishOperation(permit) }
+        let vm = rt.beginStartAttempt(mode: .offline, bootLabel: nil, networkOverride: .offline, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: vm, desktopReady: false)
+
+        let pause = Task { try await rt.chromiumPause(ttlSecs: 180) }
+        defer { pause.cancel() }
+        try await Task.sleep(for: .milliseconds(150))
+        let quiet = try peer.withFD { fd in
+            var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            return poll(&ready, 1, 0) == 0
+        }
+        XCTAssertTrue(quiet, "guestd can answer before the browser has restored its session")
+        rt.confirmGuestStartup(for: vm, desktopReady: true)
+        let request = try await pluginRequest(from: peer)
+        XCTAssertEqual(request["op"] as? String, "chromium_pause")
+        XCTAssertEqual(request["for_export"] as? Bool, true)
+        guest.handle(try JSONSerialization.data(withJSONObject: [
+            "id": try XCTUnwrap(request["id"]), "ok": true, "lease_token": "test-lease"
+        ]))
+        _ = try await pause.value
+    }
+
     func testOnlyExportRequestsControlledChromiumQuit() async throws {
         let (guest, peer, guestFD) = try pluginGuest()
         defer { peer.close(); guest.close(); close(guestFD) }
