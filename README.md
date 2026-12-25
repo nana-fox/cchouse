@@ -1,6 +1,6 @@
 # cchouse
 
-**在 Mac 上，给 Claude 一个独立的空间。安全、稳定、简单。** 把哪些 Mac 项目文件夹共享给它，由你选择。绑定自备线路后，断线会暂停联网，不会改走 Mac 的网络。浏览器和 Claude Code 会在首次启动时备好，登录就能用。
+**在 Mac 上，给 Claude 一个独立的空间。安全、稳定、简单。** 首次启动会备好浏览器和 Claude Code，登录就能用。
 
 **[下载 Mac 版](https://github.com/nana-fox/cchouse/releases/latest)** · [三步上手](#三步上手) · [使用文档](https://cchouse.app/docs/) · [官网](https://cchouse.app) · [English](README.en.md)
 
@@ -12,9 +12,9 @@
 
 ## 为什么用 cchouse
 
-- **安全**：登录资料和安装的工具都放在环境里，与 Mac 分开。共享哪些项目文件夹，由你决定。
+- **安全**：登录资料与 Mac 分开，工具在环境里运行。共享哪些项目文件夹，由你决定。
 - **稳定**：绑定自备线路后，环境只走这条线路。确认断线就暂停联网，不会改走 Mac 的网络。
-- **简单**：浏览器和终端都在一个窗口里，装好登录就能用。关掉主窗口，任务继续在后台运行。
+- **简单**：浏览器和终端都在一个窗口里。关掉主窗口，任务继续在后台运行。
 
 ## 三步上手
 
@@ -38,16 +38,16 @@ curl -fsSL https://cchouse.app/install.sh | bash
 cchouse 免费。Claude 订阅和自备线路的费用由各自的服务商收取。
 
 **必须自备线路吗？**
-不用。「本机网络」和 Mac 共用网络，不隔离出口 IP，也没有断线保护。想要独立出口或断线保护，再用「独立网络」。[了解网络选择](https://cchouse.app/docs/network)
+不用。「本机网络」和 Mac 共用网络，不隔离出口 IP，也没有断线保护。「独立网络」有断线保护，出口 IP 由你的线路决定。[了解网络选择](https://cchouse.app/docs/network)
 
 **Claude 会动我 Mac 上的文件吗？**
-它能读写你共享的项目文件夹，改动会直接写回 Mac。其中的脚本和配置可能被 Mac 上的工具执行，请只共享信任的项目。[了解文件夹授权](https://cchouse.app/docs/workspace)
+它默认能读写你共享的项目文件夹，改动会直接写回 Mac。其中的脚本和配置可能被 Mac 上的工具执行，请只共享信任的项目。[了解文件夹授权](https://cchouse.app/docs/workspace)
 
 **能在我常用的终端里用吗？**
 可以。在「设置」启用终端命令后，到已共享的项目目录运行 `cch claude`。[查看用法](https://cchouse.app/docs/cli)
 
 **怎么升级和换 Mac？**
-App 默认每天检查更新。换 Mac 时，可以导出加密备份再恢复，项目文件需另外拷贝。[查看备份范围](https://cchouse.app/docs/backup)
+App 默认每天检查更新。换 Mac 时，可以导出加密备份再恢复，工作文件需另外拷贝。[查看备份范围](https://cchouse.app/docs/backup)
 
 更多问题看[排查指南](https://cchouse.app/docs/troubleshooting)，或到 [Issues](https://github.com/nana-fox/cchouse/issues) 反馈。
 

@@ -1,6 +1,6 @@
 # cchouse
 
-**Give Claude its own space on your Mac. Secure, stable and simple.** You choose which project folders on your Mac to share with it. Once you bind your own proxy link, a disconnect takes the environment offline instead of switching to your Mac’s network. The browser and Claude Code are set up on first launch, so you just sign in.
+**Give Claude its own space on your Mac. Secure, stable and simple.** The browser and Claude Code are set up on first launch, so you just sign in.
 
 **[Download for Mac](https://github.com/nana-fox/cchouse/releases/latest)** · [Three steps to start](#three-steps-to-start) · [Documentation (Chinese)](https://cchouse.app/docs/) · [Website](https://cchouse.app) · [中文](README.md)
 
@@ -12,9 +12,9 @@ Free and open source. No sign-up or telemetry. You need a Mac with an M-series c
 
 ## Why cchouse
 
-- **Secure**: sign-in data and installed tools live in the environment, separate from your Mac. You decide which project folders to share.
+- **Secure**: sign-in data stays separate from your Mac, and tools run in the environment. You decide which project folders to share.
 - **Stable**: once you bind your own proxy link, the environment uses only that route. When a disconnect is confirmed, it goes offline instead of switching to your Mac’s network.
-- **Simple**: the browser and terminal share one window, ready once you sign in. Close the main window and your tasks keep running in the background.
+- **Simple**: the browser and terminal share one window. Close the main window and your tasks keep running in the background.
 
 ## Three steps to start
 
@@ -40,16 +40,16 @@ The linked guides are in Chinese.
 cchouse is free. Your Claude subscription and proxy service are billed by their own providers.
 
 **Do I need my own proxy link?**
-No. Local Network shares your Mac’s connection. It does not isolate your exit IP and has no disconnect protection. For a separate exit or disconnect protection, use a dedicated network. [Network options](https://cchouse.app/docs/network)
+No. Local Network shares your Mac’s connection. It does not isolate your exit IP and has no disconnect protection. A dedicated network adds disconnect protection, and your proxy link determines the exit IP. [Network options](https://cchouse.app/docs/network)
 
 **Can Claude change files on my Mac?**
-It can read and write the project folders you share, and changes are saved straight to your Mac. Scripts and settings in those folders may be run by tools on your Mac, so share only projects you trust. [Project folders](https://cchouse.app/docs/workspace)
+By default it can read and write the project folders you share, and changes are saved straight to your Mac. Scripts and settings in those folders may be run by tools on your Mac, so share only projects you trust. [Project folders](https://cchouse.app/docs/workspace)
 
 **Can I use my usual terminal?**
 Yes. Enable the terminal command in **Settings** (设置), then run `cch claude` in a shared project folder. [Terminal guide](https://cchouse.app/docs/cli)
 
 **How do I update or move to a new Mac?**
-The app checks for updates daily by default. To move, export an encrypted backup and restore it on the new Mac. Copy project files separately. [What backups include](https://cchouse.app/docs/backup)
+The app checks for updates daily by default. To move, export an encrypted backup and restore it on the new Mac. Copy work files separately. [What backups include](https://cchouse.app/docs/backup)
 
 For anything else, see [Troubleshooting](https://cchouse.app/docs/troubleshooting) or open an [issue](https://github.com/nana-fox/cchouse/issues).
 
