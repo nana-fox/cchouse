@@ -10,7 +10,7 @@ struct OnboardingSpec: Equatable, Encodable {
 
         var tabTitle: String {
             switch self {
-            case .isolation: return "多开不串号"
+            case .isolation: return "安全稳定"
             case .network: return "网络怎么选"
             case .start: return "怎么开始用"
             }
@@ -86,15 +86,15 @@ struct OnboardingSpec: Equatable, Encodable {
             return Self(
                 surface: surface,
                 slide: slide,
-                headline: "多个 Claude 账号，同时在线不串号",
+                headline: "给 Claude 一个独立的空间",
                 lead: "",
                 bullets: [
-                    .init(icon: "person.2.crop.square.stack", title: "独立登录",
-                          detail: "各自保存网页与终端登录状态，切换不用重登。"),
-                    .init(icon: "network.badge.shield.half.filled", title: "独立网络",
-                          detail: "支持为每个环境单独设置出口，断开时自动暂停联网。"),
                     .init(icon: "folder.badge.gearshape", title: "文件隔离",
-                          detail: "仅可读写你授权的项目文件夹。"),
+                          detail: "环境只能访问你授权的 Mac 项目文件夹。"),
+                    .init(icon: "network.badge.shield.half.filled", title: "断线保护",
+                          detail: "绑定独立网络后，断线时自动暂停联网。"),
+                    .init(icon: "checkmark.circle", title: "登录就能用",
+                          detail: "首次准备会备好浏览器和 Claude Code。"),
                 ],
                 networkCards: [],
                 footnote: nil,
