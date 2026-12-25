@@ -72,7 +72,7 @@ pub(crate) trait ChromiumHost: Send + Sync + 'static {
 
 pub(crate) struct GuestChromium {
     user: Arc<GuestUser>,
-    poweroff_hup_sent: AtomicBool,
+    poweroff_restore_pending: AtomicBool,
 }
 
 #[derive(Default)]
@@ -106,7 +106,7 @@ impl ChromiumPauseController {
     pub(crate) fn new(user: Arc<GuestUser>) -> Arc<Self> {
         let host = GuestChromium {
             user,
-            poweroff_hup_sent: AtomicBool::new(false),
+            poweroff_restore_pending: AtomicBool::new(false),
         };
         // If a previous guestd exited while the cch-chromium loop was SIGSTOP'd, recover it immediately.
         host.resume_wrappers();
@@ -115,7 +115,7 @@ impl ChromiumPauseController {
 
     /// Must run before ACPI. Once logind signals SessionEnding, Chromium can exit
     /// without waiting for the network process to commit pending cookies.
-    pub(crate) async fn prepare_poweroff(&self) -> io::Result<()> {
+    pub(crate) async fn prepare_poweroff(&self, browser_visible: bool) -> io::Result<()> {
         let _op = self.op_lock.try_lock().map_err(|_| io::Error::other("browser busy"))?;
         if self.is_paused() || self.shutting_down.swap(true, Ordering::AcqRel) {
             return Err(io::Error::other("browser busy"));
@@ -123,11 +123,13 @@ impl ChromiumPauseController {
         if self.host.request_quit()? {
             // Older disks have no logind inhibitor. Finish here whenever possible,
             // leaving only slow exits to the inhibitor on newer disks.
-            self.host.poweroff_hup_sent.store(true, Ordering::Release);
+            // Never turn a user-initiated last-window close or a wrapper
+            // restart in progress into a request to reopen the old session.
+            self.host.poweroff_restore_pending.store(browser_visible, Ordering::Release);
             // The host starts this request when it revokes network access.
             // Keep room for the marker and reply inside its 2.6 + 0.5 s limit.
             self.host.wait_for_exit(Duration::from_millis(2800)).await?;
-            if take_restore(&self.host.poweroff_hup_sent, Ok(BrowserExit::Unforced))? {
+            if take_restore(&self.host.poweroff_restore_pending, Ok(BrowserExit::Unforced))? {
                 self.host.mark_restore().await;
             }
         }
@@ -440,7 +442,7 @@ impl ChromiumHost for GuestChromium {
         stop_matching_wrappers(uid);
         let exit = terminate_chromium_processes(uid, SHUTDOWN_TERMINATE_BUDGET).await;
         stop_matching_wrappers(uid);
-        if take_restore(&self.poweroff_hup_sent, exit)? {
+        if take_restore(&self.poweroff_restore_pending, exit)? {
             self.mark_restore().await;
         }
         sync_filesystem().await
@@ -522,6 +524,12 @@ trait ProcessOps {
     fn signal(&self, pid: i32, signal: libc::c_int) -> bool;
 }
 
+fn catches_hup(status: &str) -> bool {
+    status.lines().find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & 1 != 0)
+}
+
 struct LinuxProcessOps {
     uid: u32,
 }
@@ -532,6 +540,13 @@ impl ProcessOps for LinuxProcessOps {
     }
 
     fn signal(&self, pid: i32, signal: libc::c_int) -> bool {
+        // Chromium resets its one-shot handler even when a user cancels
+        // quitting. A second HUP would kill the browser without saving.
+        if signal == libc::SIGHUP && !fs::read_to_string(format!("/proc/{pid}/status"))
+            .is_ok_and(|status| catches_hup(&status))
+        {
+            return false;
+        }
         send_signal(pid, signal)
     }
 }
@@ -781,6 +796,14 @@ mod tests {
     use tokio::{sync::Notify, time::timeout};
 
     use super::*;
+
+    #[test]
+    fn never_send_hup_without_a_live_handler() {
+        assert!(catches_hup("State: S\nSigCgt:\t00000001418144ff\n"));
+        assert!(!catches_hup("SigCgt:\t00000001418144fe"));
+        assert!(!catches_hup("SigCgt: invalid"));
+        assert!(!catches_hup("SigIgn: 1"));
+    }
 
     #[test]
     fn controlled_restore_is_consumed_once_even_without_a_shutdown_listener() {

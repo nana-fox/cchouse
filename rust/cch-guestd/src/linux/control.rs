@@ -343,7 +343,7 @@ impl Control {
                 self.ime.reset(generation).await?;
             }
             Operation::ChromiumPreparePoweroff => {
-                self.desktop.chromium_pause.prepare_poweroff().await?;
+                self.desktop.prepare_poweroff().await?;
             }
             Operation::ChromiumPause { ttl_secs } => {
                 return self
