@@ -523,6 +523,111 @@ final class GuestDisplayHostTests: XCTestCase {
         XCTAssertTrue(window.firstResponderRequests.isEmpty, "sendIME failure setting dialog must not steal first responder")
     }
 
+    /// Issue #662: the 「cchouse」 menu item and ⌘⇧I are the only ways to the input bar, and share one gate.
+    func testIMEBarMenuItemOpensOnlyOverAUsableGuestPage() throws {
+        _ = NSApplication.shared
+        let model = try makeModel()
+        let rt = try XCTUnwrap(model.runtime(AccountID("cc01")!))
+        let delegate = AppDelegate(model: model) { _ in }
+        let menu = try XCTUnwrap(delegate.buildMainMenu().items.first?.submenu)
+        let item = try XCTUnwrap(menu.item(withTitle: "中文输入条"))
+        XCTAssertEqual(item.keyEquivalent, "i")
+        XCTAssertEqual(item.keyEquivalentModifierMask, [.command, .shift])
+        func click() { _ = delegate.perform(item.action, with: item) }
+        func assertBlocked(_ message: String, line: UInt = #line) {
+            XCTAssertFalse(delegate.validateMenuItem(item), message, line: line)
+            click()
+            XCTAssertFalse(model.imeVisible, message, line: line)
+        }
+
+        model.tab = .browser
+        assertBlocked("stopped environment")
+        makeOnline(rt)
+        for tab in [AppModel.Tab.overview, .terminal, .application] {
+            model.tab = tab
+            assertBlocked("\(tab) shows no guest page")
+        }
+
+        model.tab = .browser
+        XCTAssertTrue(delegate.validateMenuItem(item))
+        XCTAssertEqual(item.state, .off)
+        click()
+        XCTAssertTrue(model.imeVisible)
+        XCTAssertTrue(delegate.validateMenuItem(item))
+        XCTAssertEqual(item.state, .on)
+
+        // ⌘⇧I still held once the bar took the focus: its repeats reach the menu and must not close the bar.
+        let cg = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 34, keyDown: true))
+        cg.flags = [.maskCommand, .maskShift]
+        cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        NSApp.postEvent(try XCTUnwrap(NSEvent(cgEvent: cg)), atStart: true)
+        XCTAssertEqual(NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .default, dequeue: true)?.isARepeat, true)
+        click()
+        XCTAssertTrue(model.imeVisible, "auto-repeat does not toggle again")
+        cg.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+        NSApp.postEvent(try XCTUnwrap(NSEvent(cgEvent: cg)), atStart: true)
+        XCTAssertEqual(NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .default, dequeue: true)?.isARepeat, false)
+        click()
+        XCTAssertFalse(model.imeVisible)
+
+        model.sheet = .preferences
+        assertBlocked("open sheet")
+        model.sheet = nil
+        rt.bootText = "正在启动…"
+        assertBlocked("boot overlay")
+        rt.bootText = nil
+
+        // Every network scrim (wake verification, initial connect, disconnect) covers the page.
+        rt.bootedMode = .fixedNode
+        rt.netConnected = false
+        XCTAssertEqual(rt.fixedNetworkDisplayState, .disconnected)
+        assertBlocked("disconnect scrim")
+        rt.hostOutageReason = .sleep
+        rt.reconnecting = true
+        XCTAssertEqual(rt.fixedNetworkDisplayState, .wakeVerifying)
+        assertBlocked("wake verification scrim")
+        rt.hostOutageReason = nil
+        rt.reconnecting = false
+        rt.initialConnectAttempt = .init(vmID: try XCTUnwrap(rt.readyVM), requestToken: UUID(),
+                                         generation: rt.netGeneration, deadline: ContinuousClock.now + .seconds(60))
+        XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting)
+        assertBlocked("initial connect scrim")
+        rt.clearInitialConnect()
+        rt.netConnected = true
+        XCTAssertTrue(delegate.validateMenuItem(item))
+
+        _ = try configureDesktopAppWindow(rt, model: model)
+        assertBlocked("browser page while the desktop app has the guest focus")
+        model.tab = .application
+        XCTAssertTrue(delegate.validateMenuItem(item))
+        click()
+        XCTAssertTrue(model.imeVisible)
+    }
+
+    /// Shutting down leaves the guest page without a tab click: the bar must not stay open (menu ticked) behind it.
+    func testShutdownClosesTheIMEBarOnBothGuestPages() async throws {
+        let model = try makeModel()
+        let rt = try XCTUnwrap(model.runtime(AccountID("cc01")!))
+        let item = NSMenuItem(title: "", action: NSSelectorFromString("toggleIME"), keyEquivalent: "")
+        let delegate = AppDelegate(model: model) { _ in }
+        for tab in [AppModel.Tab.browser, .application] {
+            makeOnline(rt)
+            if tab == .application { _ = try configureDesktopAppWindow(rt, model: model) }
+            model.tab = tab
+            model.toggleIME()
+            // Let the changes above settle: a usable page keeps its bar.
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertTrue(model.imeVisible, "\(tab)")
+
+            rt.vmState = .stopping
+            try await eventually { !model.imeVisible }
+            XCTAssertEqual(model.visibleTab, tab == .application ? .overview : tab)
+            XCTAssertFalse(delegate.validateMenuItem(item))
+            XCTAssertEqual(item.state, .off, "\(tab)")
+            rt.teardown(error: nil)
+        }
+    }
+
     func testLeavingValidPageReleasesHeldKeysAndClearsComposition() throws {
         let model = try makeModel()
         let rt = try XCTUnwrap(model.runtime(AccountID("cc01")!))
