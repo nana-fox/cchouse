@@ -66,6 +66,7 @@ pub(crate) struct Owner {
 enum Request {
     Owner(oneshot::Sender<io::Result<Owner>>),
     Geometry(oneshot::Sender<io::Result<Geometry>>),
+    HasBrowserWindow(oneshot::Sender<io::Result<bool>>),
     Set {
         selection: Option<Selection>,
         expected: Option<Owner>,
@@ -147,6 +148,12 @@ impl Clipboard {
         await_reply(reply).await
     }
 
+    pub(crate) async fn has_browser_window(&self) -> io::Result<bool> {
+        let (send, reply) = oneshot::channel();
+        self.send(Request::HasBrowserWindow(send))?;
+        await_reply(reply).await
+    }
+
     pub(crate) async fn geometry(&self) -> io::Result<Geometry> {
         let (send, reply) = oneshot::channel();
         self.send(Request::Geometry(send))?;
@@ -214,6 +221,11 @@ async fn await_reply<T>(reply: oneshot::Receiver<io::Result<T>>) -> io::Result<T
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?
+}
+
+fn is_chromium_class(raw: &[u8]) -> bool {
+    raw.split(|&byte| byte == 0)
+        .any(|name| name.eq_ignore_ascii_case(b"chromium"))
 }
 
 fn is_browser_window_role(raw: &[u8]) -> bool {
@@ -441,6 +453,12 @@ fn handle(x11: &mut Option<X11>, request: Request, writes: &AtomicU64) {
         Request::Owner(reply) => {
             let _ = reply.send(x11.as_ref().map_or_else(|| Err(unavailable()), X11::owner));
         }
+        Request::HasBrowserWindow(reply) => {
+            let _ = reply.send(
+                x11.as_ref()
+                    .map_or_else(|| Err(unavailable()), X11::has_browser_window),
+            );
+        }
         Request::Geometry(reply) => {
             let _ = reply.send(
                 x11.as_ref()
@@ -603,6 +621,19 @@ impl X11 {
         })
     }
 
+    fn is_chromium_window(&self, window: Window) -> bool {
+        self.property(window, AtomEnum::WM_CLASS, AtomEnum::STRING, 64)
+            .is_ok_and(|class| is_chromium_class(&class.value))
+    }
+
+    fn has_browser_window(&self) -> io::Result<bool> {
+        // Openbox keeps minimized windows in _NET_CLIENT_LIST. Unlike readiness,
+        // session restore needs no visible geometry or changes to resize hints.
+        let clients = self.property(self.root, self.client_list, AtomEnum::WINDOW, 1024)?;
+        let mut windows = clients.value32().ok_or_else(unavailable)?;
+        Ok(windows.any(|window| self.is_chromium_window(window)))
+    }
+
     fn geometry(&self) -> io::Result<Geometry> {
         let manager = self
             .property(self.root, self.wm_check, AtomEnum::WINDOW, 1)?
@@ -625,14 +656,7 @@ impl X11 {
         let clients = self.property(self.root, self.client_list, AtomEnum::WINDOW, 1024)?;
         let mut candidates = Vec::new();
         for window in clients.value32().ok_or_else(unavailable)? {
-            let Ok(class) = self.property(window, AtomEnum::WM_CLASS, AtomEnum::STRING, 64) else {
-                continue;
-            };
-            if !class
-                .value
-                .split(|&byte| byte == 0)
-                .any(|name| name.eq_ignore_ascii_case(b"chromium"))
-            {
+            if !self.is_chromium_window(window) {
                 continue;
             }
             let Ok(attributes) = self
@@ -1828,6 +1852,14 @@ mod tests {
         // The window watcher polls repeatedly. Leave existing backing policies alone.
         assert!(browser_resize_attributes(true, BackingStore::WHEN_MAPPED).is_none());
         assert!(browser_resize_attributes(true, BackingStore::ALWAYS).is_none());
+    }
+
+    #[test]
+    fn chromium_window_class_matches_instance_or_class_exactly() {
+        assert!(is_chromium_class(b"profile\0Chromium\0"));
+        assert!(is_chromium_class(b"chromium\0other\0"));
+        assert!(!is_chromium_class(b"chromium-helper\0Other\0"));
+        assert!(!is_chromium_class(b""));
     }
 
     #[test]
