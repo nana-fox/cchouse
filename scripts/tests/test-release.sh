@@ -481,6 +481,12 @@ with tempfile.TemporaryDirectory() as temp, workers():
         path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + contents + "\n")
         path.chmod(0o755)
 
+    # python3 -I ignores the variable that points Apple's Python at its bytecode cache, so every call
+    # would recompile the standard library.
+    python = root / "tools/python3"
+    python.write_text(f'#!/bin/bash\nexec "{sys.executable}" -X pycache_prefix="{root}/pycache" "$@"\n')
+    python.chmod(0o755)
+
     runner = root / "tools/dispatch"
     runner.write_text(fixture)
     runner.chmod(0o755)
