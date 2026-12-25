@@ -184,7 +184,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         do {
             let oldDiskID = String(repeating: "1", count: 64)
             let newDiskID = String(repeating: "2", count: 64)
-            let manifest = try makeManifest(diskID: newDiskID)
+            let manifest = try makeManifest(diskID: newDiskID, version: "13.20261221.1")
             let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
             let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker,
                                                          prewritePaused: true, prewritePartial: true)
@@ -220,7 +220,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         // Subcase B: First-time install (!baseAvailable) + run/base-paused -> manual pause semantics stay intact.
         do {
             let newDiskID = String(repeating: "3", count: 64)
-            let manifest = try makeManifest(diskID: newDiskID)
+            let manifest = try makeManifest(diskID: newDiskID, version: "13.20261221.1")
             let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendDownload: true)
             _ = NSApplication.shared
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-first-paused-\(UUID().uuidString.prefix(8))")
@@ -260,7 +260,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
 
     func testAccountDownloadRespectsPauseAndProtectsPartialsUntilCancellation() async throws {
         let diskID = String(repeating: "2", count: 64)
-        let manifest = try makeManifest(diskID: diskID)
+        let manifest = try makeManifest(diskID: diskID, version: "13.20261221.1")
         for paused in [true, false] {
             let worker = ControlledBackgroundWorker(newDiskID: diskID, suspendDownload: true)
             let (model, rt, root) = try makeModelFixture(oldDiskID: diskID, manifest: manifest, worker: worker,
@@ -1427,8 +1427,10 @@ final class BaseBackgroundSetupTests: XCTestCase {
         // When the account stops, notifyResourceAvailabilityChanged from .idle must kick off
         // background download + provisioning and commit the new base.
         rt.teardown(error: nil)
-        try await waitUntil { model.store.baseInfo?.diskID == newDiskID }
-        XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+        // Publishing the template precedes completion of the background task.
+        try await waitUntil {
+            model.store.baseInfo?.diskID == newDiskID && model.baseSetup.backgroundPhase == .idle
+        }
         let provisionsAfterStop = await worker.provisionCalls
         XCTAssertEqual(provisionsAfterStop, 1)
     }

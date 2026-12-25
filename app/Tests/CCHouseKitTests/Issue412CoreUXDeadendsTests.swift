@@ -249,7 +249,7 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
         // Also verify handleObservedDiskIDsChanged retains target base disk ID for attached auto-upgradable account.
         let manifestFile = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../Resources/runtime-manifest.json")
+            .appendingPathComponent("../../Resources/legacy-runtime.json")
         let bundledManifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: manifestFile))
         let patchedJSON = try XCTUnwrap(String(data: Data(contentsOf: manifestFile), encoding: .utf8))
             .replacingOccurrences(of: bundledManifest.diskID, with: Self.diskB)

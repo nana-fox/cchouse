@@ -140,10 +140,27 @@ struct AccountUpgrade: Sendable {
         manifest.debPackages.filter { ["chromium", "chromium-common"].contains($0.name) }
     }
 
+    // The original .114 disk keeps its kernel and system libraries. Its full
+    // maintenance transaction can only earn the last compatible Desktop ID.
+    static let legacyDiskID = "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c"
+    static let december26DiskID = "d7d1fd718847538db8720e9dd029fd47b54961b349f83d7e8500d6806afdf80e"
+
+    static func systemTarget(for config: AccountConfig, manifest: RuntimeManifest) -> String? {
+        guard config.needsSystemUpgrade(to: manifest.diskID), supports(manifest) else { return nil }
+        return manifest.diskID == december26DiskID ? legacyDiskID : manifest.diskID
+    }
+
     static func supports(_ manifest: RuntimeManifest) -> Bool {
         // These recipes share the same desktop delta. Existing accounts keep their initrd.
         let packages = packages(in: manifest)
-        return ["13.20261211.1", "13.20261213.1", "13.20261215.1", "13.20261221.1"].contains(manifest.manifestVersion) && packages.count == 2
+        if manifest.manifestVersion == "13.20261226.1" {
+            guard manifest.diskID == december26DiskID,
+                  packages.allSatisfy({ $0.version == "156.0.8078.159-1~deb13u1" }) else { return false }
+        } else {
+            guard ["13.20261211.1", "13.20261213.1", "13.20261215.1", "13.20261221.1"].contains(manifest.manifestVersion),
+                  manifest.diskID != december26DiskID else { return false }
+        }
+        return packages.count == 2
             && Set(packages.map(\.name)) == ["chromium", "chromium-common"]
             && packages.allSatisfy { $0.arch == "arm64" }
     }
@@ -212,8 +229,6 @@ struct AccountUpgrade: Sendable {
         return true
     }
 
-    var supported: Bool { Self.supports(manifest) }
-
     static let foregroundRetryDelays: [Duration] = [.seconds(2), .seconds(5)]
 
     @MainActor
@@ -240,6 +255,22 @@ struct AccountUpgrade: Sendable {
         }
     }
 
+    // cch-upgrade checks every non-browser package during full maintenance.
+    // Never substitute the new template's package table or skip that check.
+    func maintenanceManifest(resources: URL, browserOnly: Bool) throws -> RuntimeManifest {
+        guard !browserOnly, manifest.diskID == Self.december26DiskID else { return manifest }
+        let bytes = try Data(contentsOf: resources.appendingPathComponent("legacy-runtime.json"))
+        guard DesktopAppRules.digest(bytes) == "a7b44f495239d7dab1d3f09e107a2e78c2d4d6446d89e462c4cfb5eb00b17d8c" else {
+            throw ProvisioningError.invalidComponents
+        }
+        let legacy = try JSONDecoder().decode(RuntimeManifest.self, from: bytes)
+        try legacy.validate()
+        guard legacy.diskID == Self.legacyDiskID, Self.packages(in: legacy) == packages else {
+            throw ProvisioningError.invalidComponents
+        }
+        return legacy
+    }
+
     func stage(in directory: URL, browser: AccountTxn.BrowserUpdate? = nil) async throws -> Boot {
         try Task.checkCancellation()
         try manifest.validate()
@@ -249,7 +280,8 @@ struct AccountUpgrade: Sendable {
         try fm.createDirectory(at: bin, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
         try fm.copyItem(at: resources.appendingPathComponent("cch-upgrade"), to: bin.appendingPathComponent("cch-guestd"))
         try fm.copyItem(at: resources.appendingPathComponent("guest-files"), to: bin.appendingPathComponent("files"))
-        try FileOps.writeAtomically(JSONEncoder().encode(manifest), to: bin.appendingPathComponent("runtime-manifest.json"))
+        let recipe = try maintenanceManifest(resources: resources, browserOnly: browser != nil)
+        try FileOps.writeAtomically(JSONEncoder().encode(recipe), to: bin.appendingPathComponent("runtime-manifest.json"))
         if let browser {
             guard browser.supported, browser.target == browserTarget else { throw ProvisioningError.invalidComponents }
             try FileOps.writeAtomically(JSONEncoder().encode(browser), to: bin.appendingPathComponent("browser-update.json"))

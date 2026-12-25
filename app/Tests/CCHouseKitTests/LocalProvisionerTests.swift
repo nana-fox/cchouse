@@ -54,8 +54,19 @@ final class LocalProvisionerTests: XCTestCase {
         let canonical = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys, .withoutEscapingSlashes])
         XCTAssertEqual(digest(canonical), manifest.diskID, "Recompute disk_id using generate-manifest.py's canonical JSON formula.")
         XCTAssertTrue(AccountUpgrade.supports(manifest), "The bundled recipe must support existing account upgrades.")
-        XCTAssertEqual(manifest.diskID, "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c")
-        let previous = BaseManifest(version: manifest.manifestVersion, diskID: "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2",
+        XCTAssertEqual(manifest.diskID, "d7d1fd718847538db8720e9dd029fd47b54961b349f83d7e8500d6806afdf80e")
+        XCTAssertEqual(manifest.debianImage.build, "20261217-2695")
+        let versions = Dictionary(uniqueKeysWithValues: manifest.debPackages.map { ($0.name, $0.version) })
+        XCTAssertEqual(versions["sudo"], "1.9.16p2-3+deb13u9")
+        XCTAssertEqual(versions["dbus-user-session"], "1.16.6-0+deb13u1")
+        XCTAssertEqual(versions["libheif1"], "1.23.7-2~deb13u1")
+        XCTAssertEqual(versions["libde265-0"], "1.1.3-0+deb13u1")
+        let preceding = BaseManifest(version: "13.20261221.1", diskID: "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c",
+                                    diskSHA256: manifest.debianImage.sha256, diskSize: 12 << 30,
+                                    efiSHA256: manifest.debianImage.sha256)
+        XCTAssertTrue(RuntimeFreshness.canAutoUpgrade(installed: preceding, to: manifest))
+        XCTAssertTrue(AccountStore.shouldExpandFreshClone(preceding))
+        let previous = BaseManifest(version: "13.20261221.1", diskID: "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2",
                                     diskSHA256: manifest.debianImage.sha256, diskSize: 12 << 30,
                                     efiSHA256: manifest.debianImage.sha256)
         XCTAssertTrue(RuntimeFreshness.canAutoUpgrade(installed: previous, to: manifest))
@@ -75,7 +86,7 @@ final class LocalProvisionerTests: XCTestCase {
     }
 
     func testBundledManifestVersionLocksGuestFilesRecipe() throws {
-        let pinnedManifestVersion = "13.20261221.1"
+        let pinnedManifestVersion = "13.20261226.1"
         let pinnedRecipeDigest = "88314510785a464eca5ed6bcd32fb30071e8020a76210dab995515c1e2594922"
         let updateInstructions = "When guest-image/files/ changes, bump manifest_version in "
             + "app/Resources/runtime-manifest.json, recompute disk_id, and update the pinned version and recipe digest in this test."

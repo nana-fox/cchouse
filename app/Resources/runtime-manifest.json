@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "manifest_version": "13.20261221.1",
+  "manifest_version": "13.20261226.1",
   "required_free_bytes": 5368709120,
   "mirrors": {
     "debian_cloud": [
@@ -62,10 +62,10 @@
     }
   },
   "debian_image": {
-    "build": "20261130-2678",
-    "relative_path": "20261130-2678/debian-13-generic-arm64-20261130-2678.tar.xz",
-    "sha256": "2358ecceddf223efe090d6efe29eeeeaa3549b88ebc407570583136d8d472425",
-    "size_bytes": 304602936
+    "build": "20261217-2695",
+    "relative_path": "20261217-2695/debian-13-generic-arm64-20261217-2695.tar.xz",
+    "sha256": "ab93aade58767ced70aa3a7f0a163a32495edca8098eef4c051864398b66e873",
+    "size_bytes": 300853716
   },
   "claude_code": {
     "version": "2.1.334",
@@ -259,26 +259,6 @@
       "pool_path": "pool/main/d/dav1d/libdav1d7_1.5.1-1_arm64.deb",
       "size_bytes": 252128,
       "sha256": "bcb430fa4c5f05bc3fa4dd9f18b7b0498ec9701c23e83bf57a29996216c3a245"
-    },
-    {
-      "archive": "debian_main",
-      "name": "dbus-user-session",
-      "version": "1.16.2-2",
-      "arch": "arm64",
-      "filename": "dbus-user-session_1.16.2-2_arm64.deb",
-      "pool_path": "pool/main/d/dbus/dbus-user-session_1.16.2-2_arm64.deb",
-      "size_bytes": 52128,
-      "sha256": "765c63b00e0054a2ec1e599b14eda13e3a7902c652be3482dda037b8de15cc17"
-    },
-    {
-      "archive": "debian_main",
-      "name": "dbus",
-      "version": "1.16.2-2",
-      "arch": "arm64",
-      "filename": "dbus_1.16.2-2_arm64.deb",
-      "pool_path": "pool/main/d/dbus/dbus_1.16.2-2_arm64.deb",
-      "size_bytes": 70668,
-      "sha256": "984e4c740ecd258e862eae9d0aed11ff75f83eff60b95ab27cb6c9a7dd0028c1"
     },
     {
       "archive": "debian_main",
@@ -952,16 +932,6 @@
     },
     {
       "archive": "debian_main",
-      "name": "libde265-0",
-      "version": "1.0.15-1+deb13u2",
-      "arch": "arm64",
-      "filename": "libde265-0_1.0.15-1+deb13u2_arm64.deb",
-      "pool_path": "pool/main/libd/libde265/libde265-0_1.0.15-1+deb13u2_arm64.deb",
-      "size_bytes": 153012,
-      "sha256": "c110a500d23d37288e12dccb91aef3bcd9c596e4f2195191d6e5c95cd2d8a8ed"
-    },
-    {
-      "archive": "debian_main",
       "name": "libdeflate0",
       "version": "1.23-2",
       "arch": "arm64",
@@ -1089,36 +1059,6 @@
       "pool_path": "pool/main/libg/libgudev/libgudev-1.0-0_238-6_arm64.deb",
       "size_bytes": 13720,
       "sha256": "f0fec02f1bbc0803c9d044413609d3cd0fde24bfe6a5141a38aabfa86c292b21"
-    },
-    {
-      "archive": "debian_main",
-      "name": "libheif-plugin-dav1d",
-      "version": "1.23.6-2~deb13u1",
-      "arch": "arm64",
-      "filename": "libheif-plugin-dav1d_1.23.6-2~deb13u1_arm64.deb",
-      "pool_path": "pool/main/libh/libheif/libheif-plugin-dav1d_1.23.6-2~deb13u1_arm64.deb",
-      "size_bytes": 22124,
-      "sha256": "5773e4c881fef1d6375bc128d591cdf0b23e8065435e56e26d9b9f05c8bd4b2e"
-    },
-    {
-      "archive": "debian_main",
-      "name": "libheif-plugin-libde265",
-      "version": "1.23.6-2~deb13u1",
-      "arch": "arm64",
-      "filename": "libheif-plugin-libde265_1.23.6-2~deb13u1_arm64.deb",
-      "pool_path": "pool/main/libh/libheif/libheif-plugin-libde265_1.23.6-2~deb13u1_arm64.deb",
-      "size_bytes": 20144,
-      "sha256": "0dd5754422872ddfdd318dbf3f4d738aaf0e2ed5515bf4dd903d3496f1687765"
-    },
-    {
-      "archive": "debian_main",
-      "name": "libheif1",
-      "version": "1.23.6-2~deb13u1",
-      "arch": "arm64",
-      "filename": "libheif1_1.23.6-2~deb13u1_arm64.deb",
-      "pool_path": "pool/main/libh/libheif/libheif1_1.23.6-2~deb13u1_arm64.deb",
-      "size_bytes": 710288,
-      "sha256": "6b8ec2479782237598e37a1e36c0c7733d57aeccc81233b1dd003c62a6f13ad8"
     },
     {
       "archive": "debian_main",
@@ -2399,17 +2339,88 @@
       "pool_path": "pool/updates/main/c/chromium/chromium_156.0.8078.159-1~deb13u1_arm64.deb",
       "size_bytes": 79549560,
       "sha256": "9ad4d4295986d00e674642dbfa40e4f4594bc8c04d51ce1ff9b7d71df08e1911"
+    },
+    {
+      "archive": "debian_security",
+      "name": "dbus-user-session",
+      "version": "1.16.6-0+deb13u1",
+      "arch": "arm64",
+      "filename": "dbus-user-session_1.16.6-0+deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/d/dbus/dbus-user-session_1.16.6-0+deb13u1_arm64.deb",
+      "size_bytes": 54984,
+      "sha256": "7780cf3a0834b96dc1e070df0b61e9951d47d865adeaee132be1baefb68e7118"
+    },
+    {
+      "archive": "debian_security",
+      "name": "dbus",
+      "version": "1.16.6-0+deb13u1",
+      "arch": "arm64",
+      "filename": "dbus_1.16.6-0+deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/d/dbus/dbus_1.16.6-0+deb13u1_arm64.deb",
+      "size_bytes": 73368,
+      "sha256": "5699acaf0f52aae757a4cb701149ba00f9e000c00d7bcbccc03cf0e13c80d2d9"
+    },
+    {
+      "archive": "debian_security",
+      "name": "libde265-0",
+      "version": "1.1.3-0+deb13u1",
+      "arch": "arm64",
+      "filename": "libde265-0_1.1.3-0+deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/libd/libde265/libde265-0_1.1.3-0+deb13u1_arm64.deb",
+      "size_bytes": 153604,
+      "sha256": "ae0dfd9166a2e6b9c6d795d6ec547eb9b9f56f9295b1ba0b87a350fcb1a7fa0c"
+    },
+    {
+      "archive": "debian_security",
+      "name": "libheif-plugin-dav1d",
+      "version": "1.23.7-2~deb13u1",
+      "arch": "arm64",
+      "filename": "libheif-plugin-dav1d_1.23.7-2~deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/libh/libheif/libheif-plugin-dav1d_1.23.7-2~deb13u1_arm64.deb",
+      "size_bytes": 22904,
+      "sha256": "126d68c9da8566a7eaaa5d870c6ef20bd897f858245b750583b966f53798926a"
+    },
+    {
+      "archive": "debian_security",
+      "name": "libheif-plugin-libde265",
+      "version": "1.23.7-2~deb13u1",
+      "arch": "arm64",
+      "filename": "libheif-plugin-libde265_1.23.7-2~deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/libh/libheif/libheif-plugin-libde265_1.23.7-2~deb13u1_arm64.deb",
+      "size_bytes": 21116,
+      "sha256": "d5a4bbd092497225849e05e46f6506b67603f69ad06e97a9662a92cefafe6092"
+    },
+    {
+      "archive": "debian_security",
+      "name": "libheif1",
+      "version": "1.23.7-2~deb13u1",
+      "arch": "arm64",
+      "filename": "libheif1_1.23.7-2~deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/libh/libheif/libheif1_1.23.7-2~deb13u1_arm64.deb",
+      "size_bytes": 725108,
+      "sha256": "54db852bffb83fe74e2b554f78ce0e0979d9db1def2593cb8ecaa8422bcdeeb5"
+    },
+    {
+      "archive": "debian_security",
+      "name": "sudo",
+      "version": "1.9.16p2-3+deb13u9",
+      "arch": "arm64",
+      "filename": "sudo_1.9.16p2-3+deb13u9_arm64.deb",
+      "pool_path": "pool/updates/main/s/sudo/sudo_1.9.16p2-3+deb13u9_arm64.deb",
+      "size_bytes": 1993188,
+      "sha256": "20989c7cfd4d4b636fdb6b6603508cbab0e52564ec63bec109f368a5fd0f7a60"
     }
   ],
   "packages_index": {
     "resource": "Packages.gz",
-    "sha256": "f6d7fc84ded14d46180279ce3198831035ddb67c1cba0383aeead049f8451bad"
+    "sha256": "971951a84798ce8c4445a21e848db32f5a6a38d2df8c786f85fc4358fdab6956"
   },
-  "disk_id": "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c",
+  "disk_id": "d7d1fd718847538db8720e9dd029fd47b54961b349f83d7e8500d6806afdf80e",
   "supersedes_disk_ids": [
     "f1b81ff37878789b1f55de70f5d52b1cb47fa9414c7e185ff1af23aa129b10c4",
     "f29b3106e70b60f1b02d6365f69be269e91f2266d3f40ecaf64503fdd97e3943",
     "b888483b5cc4f9892a2f882e149191e74cc921a5b9e9d21a4929c1ce2495106f",
-    "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2"
+    "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2",
+    "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c"
   ]
 }

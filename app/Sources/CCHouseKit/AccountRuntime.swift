@@ -102,7 +102,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 desktopApps.permissionChanged()
             }
             if (systemUpgradeSkip != nil || upgradeRetryLock != nil),
-               let target = upgradeManifest()?.diskID, !config.needsSystemUpgrade(to: target) {
+               systemUpgradeTarget == nil {
                 systemUpgradeSkip = nil
                 upgradeRetryLock = nil
                 upgradeModifiedPaths = []

@@ -368,6 +368,72 @@ final class AccountUpgradeTests: XCTestCase {
         return rt
     }
 
+    func testFullMaintenanceRequiresOriginalPackageTable() throws {
+        let manifest = try bundledRuntimeManifest()
+        let store = try fixture()
+        let upgrade = AccountUpgrade(manifest: manifest, paths: store.paths, id: id)
+        let dir = store.paths.root
+        let path = dir.appendingPathComponent("legacy-runtime.json")
+        XCTAssertThrowsError(try upgrade.maintenanceManifest(resources: dir, browserOnly: false))
+        XCTAssertEqual(try upgrade.maintenanceManifest(resources: dir, browserOnly: true), manifest)
+        try Data("{}".utf8).write(to: path)
+        XCTAssertThrowsError(try upgrade.maintenanceManifest(resources: dir, browserOnly: false))
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources")
+        let legacy = try upgrade.maintenanceManifest(resources: resources, browserOnly: false)
+        XCTAssertEqual(legacy.diskID, AccountUpgrade.legacyDiskID)
+        XCTAssertEqual(legacy.debPackages.count, 232)
+        XCTAssertEqual(legacy.debPackages.first { $0.name == "dbus-user-session" }?.version, "1.16.2-2")
+        XCTAssertEqual(AccountUpgrade.packages(in: legacy), upgrade.packages)
+    }
+
+    func testLegacyMappingRequiresApprovedRecipeAndBrowserPair() throws {
+        let config = try fixture().load(id)
+        let bytes = try JSONEncoder().encode(bundledRuntimeManifest())
+        let source = String(decoding: bytes, as: UTF8.self)
+        for (original, replacement) in [(AccountUpgrade.december26DiskID, target), (latest, previous)] {
+            let changed = source.replacingOccurrences(of: original, with: replacement)
+            XCTAssertNotEqual(changed, source)
+            let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(changed.utf8))
+            XCTAssertNil(AccountUpgrade.systemTarget(for: config, manifest: manifest))
+        }
+    }
+
+    @MainActor
+    func testFreshResetAndConcurrentDesktopTargets() throws {
+        let manifest = try bundledRuntimeManifest()
+        let store = try fixture()
+        let old = try runtime(store)
+        XCTAssertEqual(old.systemUpgradeTarget, AccountUpgrade.legacyDiskID)
+        let hash = DesktopAppRules.digest(original)
+        try BaseManifest(version: manifest.manifestVersion, diskID: manifest.diskID, diskSHA256: hash,
+                         diskSize: UInt64(original.count), efiSHA256: hash).encoded().write(to: store.paths.baseManifest)
+        let freshID = try XCTUnwrap(AccountID("fresh"))
+        let config = try store.create(id: freshID, displayName: "新建", network: .offline, node: nil, secret: nil, probe: nil)
+        let fresh = AccountRuntime(config: config, store: store)
+        fresh.upgradeManifest = { manifest }
+        XCTAssertNil(fresh.systemUpgradeTarget)
+        XCTAssertEqual(config.desktopDiskID, manifest.diskID)
+        let catalog = store.desktopCatalog
+        catalog.attach(old)
+        catalog.attach(fresh)
+        XCTAssertEqual(catalog.retainedDiskIDs(), [try XCTUnwrap(old.config.baseDiskID), AccountUpgrade.legacyDiskID, manifest.diskID])
+        let permit = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+        try store.beginUpgrade(permit, target: XCTUnwrap(old.systemUpgradeTarget))
+        try store.commitUpgrade(permit, target: AccountUpgrade.legacyDiskID)
+        old.config = try XCTUnwrap(store.recoverAccount(id, owner: permit))
+        store.release(permit)
+        XCTAssertNil(old.systemUpgradeTarget)
+        XCTAssertEqual(old.config.desktopDiskID, AccountUpgrade.legacyDiskID)
+        XCTAssertEqual(catalog.retainedDiskIDs(), [AccountUpgrade.legacyDiskID, manifest.diskID])
+        _ = try store.reset(id)
+        old.config = try store.load(id)
+        XCTAssertNil(old.config.effectiveBaseDiskID)
+        XCTAssertNil(old.systemUpgradeTarget)
+        XCTAssertEqual(old.config.desktopDiskID, manifest.diskID)
+        XCTAssertEqual(catalog.retainedDiskIDs(), [manifest.diskID])
+    }
+
     func testInstalledPairRequiresTwoUnambiguousHealthyArm64Records() {
         func record(_ name: String, _ version: String) -> String {
             "Package: \(name)\nStatus: install ok installed\nArchitecture: arm64\nVersion: \(version)\n\n"
@@ -511,7 +577,7 @@ final class AccountUpgradeTests: XCTestCase {
         await ordinaryBoot(rt)
         XCTAssertFalse(store.transactionPending(id))
         XCTAssertEqual(try store.load(id).browserVersion, latest)
-        XCTAssertEqual(try store.load(id).effectiveBaseDiskID, rt.upgradeManifest()?.diskID)
+        XCTAssertEqual(try store.load(id).effectiveBaseDiskID, AccountUpgrade.legacyDiskID)
     }
 
     @MainActor
@@ -700,6 +766,57 @@ final class AccountUpgradeTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyOrdinaryBootSurvivesUnavailableUpgradePackages() async throws {
+        let failures: [Error] = [
+            URLError(.notConnectedToInternet),
+            URLError(.networkConnectionLost),
+            ComponentDownloader.Failure.sourcesExhausted([
+                .init(host: "deb.debian.org", statusOrReason: "离线", category: .transientNetwork)
+            ]),
+            ComponentDownloader.Failure.insufficientDiskSpace(required: 2, available: 1)
+        ]
+        for failure in failures {
+            let store = try fixture(), rt = try runtime(store)
+            rt.prepareUpgradePackages = { _ in throw failure }
+            rt.runUpgradeForTesting = { _ in
+                XCTFail("Missing components must never enter maintenance")
+                throw ProvisioningError.invalidComponents
+            }
+            await ordinaryBoot(rt)
+            XCTAssertTrue(rt.canAutoUpgradeSystem)
+            XCTAssertFalse(store.transactionPending(id))
+            XCTAssertNil(try store.load(id).effectiveBaseDiskID)
+            XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), original)
+        }
+    }
+
+    @MainActor
+    func testLegacyBootDoesNotIgnoreCancellationInvalidCacheOrRequiredDesktopUpgrade() async throws {
+        let failures: [(VMBootPurpose, Error)] = [
+            (.standard, URLError(.cancelled)),
+            (.standard, ComponentDownloader.Failure.invalidCacheEntry),
+            (.desktopApp, URLError(.networkConnectionLost))
+        ]
+        for (purpose, failure) in failures {
+            let store = try fixture(), rt = try runtime(store)
+            rt.prepareUpgradePackages = { _ in throw failure }
+            rt.onStartVMForTesting = { _, _, completion in
+                XCTFail("Unexpected ordinary boot")
+                completion?(.success(()))
+                return true
+            }
+            let done = expectation(description: "upgrade failure")
+            rt.start(bootPurpose: purpose) { result in
+                if case .success = result { XCTFail("Upgrade should have failed") }
+                done.fulfill()
+            }
+            await fulfillment(of: [done], timeout: 5)
+            XCTAssertFalse(store.transactionPending(id))
+            XCTAssertNil(try store.load(id).effectiveBaseDiskID)
+        }
+    }
+
+    @MainActor
     func testCategory1HostSpaceAndDownloadFailuresDoNotLockRetry() async throws {
         let cases: [(name: String, error: Error, expected: String)] = [
             (
@@ -765,7 +882,7 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertEqual(prepareCalls, 2, testCase.name)
             XCTAssertEqual(upgradeRuns, 1, testCase.name)
             XCTAssertNil(rt.systemUpgradeSkip, testCase.name)
-            XCTAssertEqual(try store.load(id).effectiveBaseDiskID, rt.upgradeManifest()?.diskID, testCase.name)
+            XCTAssertEqual(try store.load(id).effectiveBaseDiskID, AccountUpgrade.legacyDiskID, testCase.name)
         }
     }
 
@@ -815,7 +932,7 @@ final class AccountUpgradeTests: XCTestCase {
         XCTAssertEqual(prepareCalls, 2)
         XCTAssertEqual(upgradeRuns, 1)
         XCTAssertNil(rt.systemUpgradeSkip)
-        XCTAssertEqual(try store.load(id).effectiveBaseDiskID, rt.upgradeManifest()?.diskID)
+        XCTAssertEqual(try store.load(id).effectiveBaseDiskID, AccountUpgrade.legacyDiskID)
     }
 
     @MainActor
@@ -907,7 +1024,7 @@ final class AccountUpgradeTests: XCTestCase {
         XCTAssertEqual(upgradeRuns, 2)
         XCTAssertEqual(ordinaryBoots, 2)
         XCTAssertNil(rt.systemUpgradeSkip)
-        XCTAssertEqual(try store.load(id).effectiveBaseDiskID, rt.upgradeManifest()?.diskID)
+        XCTAssertEqual(try store.load(id).effectiveBaseDiskID, AccountUpgrade.legacyDiskID)
     }
 
     @MainActor
@@ -1101,7 +1218,7 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertEqual(downloads, attempt)
             XCTAssertEqual(runs, attempt - 1)
             XCTAssertNil(rt.systemUpgradeSkip)
-            XCTAssertEqual(try store.load(id).effectiveBaseDiskID, attempt == 1 ? nil : rt.upgradeManifest()?.diskID)
+            XCTAssertEqual(try store.load(id).effectiveBaseDiskID, attempt == 1 ? nil : AccountUpgrade.legacyDiskID)
         }
     }
 
@@ -1243,7 +1360,9 @@ final class AccountUpgradeTests: XCTestCase {
             try FileOps.writeAtomically(Data("pending\n".utf8), to: store.restorePendingFile(accountID), mode: 0o600)
         }
 
-        // Write a signed desktop app index with variant targeting manifest.diskID + cached library entry.
+        // Only offer the variant matching the resulting disk, never a fallback.
+        let targetDiskID = accountEffectiveBaseDiskID ??
+            (accountBaseVersion == "13.20261204.1" && !restorePending ? AccountUpgrade.legacyDiskID : manifest.diskID)
         let key = Curve25519.Signing.PrivateKey()
         let appVersion = "1:2.0~rc1-1"
         let appEntry: [String: Any] = [
@@ -1252,7 +1371,7 @@ final class AccountUpgradeTests: XCTestCase {
             "version": appVersion,
             "min_app_version": "0.0.0",
             "variants": [[
-                "base_disk_id": manifest.diskID,
+                "base_disk_id": targetDiskID,
                 "architecture": "arm64",
                 "manifest_sha256": String(repeating: "b", count: 64),
                 "manifest_size": 256,
@@ -1283,7 +1402,7 @@ final class AccountUpgradeTests: XCTestCase {
         let verified = try artifactStore.accept(envelopeData)
         if revokeDesktopApp {
             // Simulate a high-water index-state revocation causing desktopSelection(for:) to return nil
-            // while the cached index still lists a variant for manifest.diskID.
+            // while the cached index still lists a variant for targetDiskID.
             let statePayload = try JSONSerialization.data(withJSONObject: [
                 "version": 1,
                 "serial": 2,
@@ -1310,7 +1429,7 @@ final class AccountUpgradeTests: XCTestCase {
         model.store.desktopCatalog.setIndexForTesting(verified, library: cachedLibrary)
         let rt = try XCTUnwrap(model.runtime(accountID))
         model.selectedID = rt.id
-        return OverviewRowFixture(model: model, runtime: rt, root: root, manifest: manifest, targetDiskID: manifest.diskID)
+        return OverviewRowFixture(model: model, runtime: rt, root: root, manifest: manifest, targetDiskID: targetDiskID)
     }
 
     @MainActor
@@ -1671,7 +1790,7 @@ final class AccountUpgradeTests: XCTestCase {
             await self.fulfillment(of: [done], timeout: 5)
             XCTAssertEqual(upgradeRuns, 1)
             XCTAssertEqual(downloader.upgradePrepareCalls, 1)
-            XCTAssertEqual(try f.model.store.load(self.id).effectiveBaseDiskID, f.manifest.diskID)
+            XCTAssertEqual(try f.model.store.load(self.id).effectiveBaseDiskID, AccountUpgrade.legacyDiskID)
             XCTAssertEqual(f.model.store.baseInfo?.diskID, oldDiskID,
                            "base image remains old while account upgrade succeeded independently")
 
@@ -1742,7 +1861,7 @@ final class AccountUpgradeTests: XCTestCase {
         freshRT.start { _ in secondDone.fulfill() }
         await fulfillment(of: [secondDone], timeout: 5)
         XCTAssertEqual(rerunCount, 1)
-        XCTAssertEqual(try freshModel.store.load(id).effectiveBaseDiskID, manifest.diskID)
+        XCTAssertEqual(try freshModel.store.load(id).effectiveBaseDiskID, AccountUpgrade.legacyDiskID)
         XCTAssertNil(freshRT.systemUpgradeSkip)
     }
 
@@ -1938,7 +2057,7 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertEqual(bootPlans.first?.0, VMResourcePlan(cpus: 4, memoryMiB: 6144))
             XCTAssertEqual(bootPlans.first?.1, .desktopApp)
             XCTAssertEqual(observedProgressWhileUpgrading, "正在更新系统组件…")
-            XCTAssertEqual(try f.model.store.load(self.id).effectiveBaseDiskID, f.manifest.diskID)
+            XCTAssertEqual(try f.model.store.load(self.id).effectiveBaseDiskID, AccountUpgrade.legacyDiskID)
             XCTAssertNil(f.model.dialog, "Must never pop a second confirmation dialog")
         }
     }

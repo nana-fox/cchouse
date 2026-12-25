@@ -19,12 +19,12 @@ extension AccountRuntime {
         case lockedForSession(target: String)
     }
 
-    /// True when this account's system components can be upgraded automatically (ignoring any session skip).
+    var systemUpgradeTarget: String? {
+        upgradeManifest().flatMap { AccountUpgrade.systemTarget(for: config, manifest: $0) }
+    }
+
     var isUpgradeEligibleIgnoringSkip: Bool {
-        guard let manifest = upgradeManifest(),
-              config.needsSystemUpgrade(to: manifest.diskID),
-              !restorePending else { return false }
-        return AccountUpgrade.supports(manifest)
+        !restorePending && systemUpgradeTarget != nil
     }
 
     /// True when this account's system components can be upgraded automatically on start/restart.
@@ -65,6 +65,12 @@ extension AccountRuntime {
         return operation?.kind.status
     }
 
+    private static func canDeferUpgradeDownload(_ error: Error) -> Bool {
+        if case ComponentDownloader.Failure.insufficientDiskSpace = error { return true }
+        if (error as? URLError)?.code == .cancelled { return false }
+        return BaseSetup.isRetryableBackgroundDownloadError(error)
+    }
+
     private func browserPlan(_ upgrade: AccountUpgrade, owner: OperationPermit) async throws -> AccountTxn.BrowserUpdate? {
         guard let target = upgrade.browserTarget, let browserPackagesReady else { return nil }
         let disk = paths.disk(id)
@@ -100,10 +106,11 @@ extension AccountRuntime {
         guard !restorePending, registration.permitsDevice, registration.matchedRecord?.pending == nil,
               let manifest = upgradeManifest() ?? browserManifest() else { return false }
         let upgrade = AccountUpgrade(manifest: manifest, paths: paths, id: id)
-        let system = upgrade.supported && config.needsSystemUpgrade(to: manifest.diskID)
-            && !isUpgradeLocked(for: manifest.diskID)
+        let target = AccountUpgrade.systemTarget(for: config, manifest: manifest)
+        let system = target.map { !isUpgradeLocked(for: $0) } ?? false
+        let targetID = target ?? manifest.diskID
         guard system || (browserPackagesReady != nil && upgrade.browserTarget != nil
-                          && (!isUpgradeLocked(for: manifest.diskID) || systemUpgradeSkip == .modified)),
+                          && (!isUpgradeLocked(for: targetID) || systemUpgradeSkip == .modified)),
               let owner = beginOperation(.desktopApps) else { return false }
         if system { clearUpgradeSkipForRetry() }
         if let completion { upgradeWaiters.append(completion) }
@@ -133,7 +140,7 @@ extension AccountRuntime {
                     try Task.checkCancellation()
                     guard operation == owner else { throw CancellationError() }
                     try upgrade.checkSpace()
-                    let plan = browser.map(AccountTxn.UpgradePlan.browser) ?? .system(manifest.diskID)
+                    let plan = browser.map(AccountTxn.UpgradePlan.browser) ?? .system(targetID)
                     beganTransaction = true
                     let directory = try store.beginUpgrade(owner, plan: plan)
                     try await runUpgrade(upgrade, in: directory, owner: owner, browser: browser) {
@@ -151,6 +158,10 @@ extension AccountRuntime {
             } catch AccountUpgrade.Outcome.blocked(let number) {
                 blocked = true
                 inode = number
+            } catch let error where system && !beganTransaction && bootPurpose == .standard
+                && original.proxy?.isPendingBinding != true && Self.canDeferUpgradeDownload(error) {
+                // Defer until the next cold start. The ordinary boot below still
+                // requires recovery, ownership and cancellation checks to pass.
             } catch {
                 failure = error
             }
@@ -158,7 +169,7 @@ extension AccountRuntime {
             // runOffline awaits terminal VZ state, bounded. A stop it could not confirm leaves the
             // maintenance VM claimed: keep the disk, the journal and (outside quit) the permit.
             if MediaOccupancy.shared.occupies(paths.accountDir(id)) {
-                holdUnstoppedUpgrade(owner: owner, target: system ? manifest.diskID : nil)
+                holdUnstoppedUpgrade(owner: owner, target: system ? targetID : nil)
                 return
             }
             // During quit the store is sealed; launch recovery owns the journal.
@@ -170,7 +181,7 @@ extension AccountRuntime {
                         config = settled
                         // Keep the v1 commit unchanged. Only after retirement can
                         // a previously recorded hint follow the verified full upgrade.
-                        if system, settled.effectiveBaseDiskID == manifest.diskID, settled.browserVersion != nil,
+                        if system, settled.effectiveBaseDiskID == targetID, settled.browserVersion != nil,
                            let target = upgrade.browserTarget, target != settled.browserVersion,
                            let disk = try? ProvisioningMedia.fingerprint(paths.disk(id)),
                            let corrected = try? store.recordInstalledBrowser(target, before: settled, disk: disk, owner: owner) {
@@ -207,12 +218,12 @@ extension AccountRuntime {
             finishOperation(owner)
             if Task.isCancelled || admissionClosed {
                 if system && maintenanceStarted {
-                    upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                    upgradeRetryLock = .lockedForSession(target: targetID)
                 }
                 complete(.failure(CancellationError()))
             } else if !safeToBoot || store.transactionPending(id) {
                 if system {
-                    upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                    upgradeRetryLock = .lockedForSession(target: targetID)
                     systemUpgradeSkip = .failed
                 }
                 let error = AccountStore.StoreError.transactionPending(id)
@@ -221,13 +232,13 @@ extension AccountRuntime {
             } else if system, let failure {
                 switch failure {
                 case AccountUpgrade.Outcome.guestSpace:
-                    upgradeRetryLock = .skipNextOrdinaryBoot(target: manifest.diskID, ordinaryBootActive: false)
+                    upgradeRetryLock = .skipNextOrdinaryBoot(target: targetID, ordinaryBootActive: false)
                     systemUpgradeSkip = nil
                 case ComponentDownloader.Failure.insufficientDiskSpace:
                     break
                 default:
                     if beganTransaction {
-                        upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                        upgradeRetryLock = .lockedForSession(target: targetID)
                         systemUpgradeSkip = .failed
                     }
                 }
@@ -239,7 +250,7 @@ extension AccountRuntime {
                 // rollback, re-enter once with that path locked for this session.
                 let tryBrowser = system && modified
                 if tryBrowser {
-                    upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                    upgradeRetryLock = .lockedForSession(target: targetID)
                     systemUpgradeSkip = .modified
                 }
                 startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
