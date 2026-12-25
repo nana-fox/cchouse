@@ -552,7 +552,10 @@ final class AccountUpgradeTests: XCTestCase {
         let disk = store.paths.disk(id), original = try Data(contentsOf: disk)
         let config = try store.load(id)
         rt.readBrowserVersion = { _ in self.previous }
-        rt.browserPackagesReady = { _ in true }
+        rt.browserPackagesReady = { _ in
+            XCTAssertTrue(rt.powerControl.switchBusy, "A double click must not cancel the initial probe")
+            return true
+        }
         let stopped = expectation(description: "cancelled and settled")
         rt.runUpgradeForTesting = { _ in
             let handle = try FileHandle(forWritingTo: disk)

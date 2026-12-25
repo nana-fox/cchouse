@@ -225,7 +225,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var upgradeTask: Task<Void, Never>? {
         didSet { objectWillChange.send() }
     }
-    var browserMaintenance = false
+    @Published var browserMaintenance = false
     var canCancelBrowser: Bool { browserMaintenance && canJoinUpgrade }
     var isUpgrading: Bool { upgradeTask != nil }
     var upgradeWaiters: [(Result<Void, Error>) -> Void] = []

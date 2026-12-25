@@ -105,7 +105,6 @@ extension AccountRuntime {
         guard system || (browserPackagesReady != nil && upgrade.browserTarget != nil
                           && (!isUpgradeLocked(for: manifest.diskID) || systemUpgradeSkip == .modified)),
               let owner = beginOperation(.desktopApps) else { return false }
-        browserMaintenance = !system
         if system { clearUpgradeSkipForRetry() }
         if let completion { upgradeWaiters.append(completion) }
         bootText = "正在启动…"
@@ -139,6 +138,8 @@ extension AccountRuntime {
                     let directory = try store.beginUpgrade(owner, plan: plan)
                     try await runUpgrade(upgrade, in: directory, owner: owner, browser: browser) {
                         maintenanceStarted = true
+                        // Keep the switch busy during ordinary startup probes and staging.
+                        browserMaintenance = browser != nil
                     }
                     try Task.checkCancellation()
                     guard operation == owner else { throw CancellationError() }
@@ -153,6 +154,7 @@ extension AccountRuntime {
             } catch {
                 failure = error
             }
+            browserMaintenance = false
             // runOffline awaits terminal VZ state, bounded. A stop it could not confirm leaves the
             // maintenance VM claimed: keep the disk, the journal and (outside quit) the permit.
             if MediaOccupancy.shared.occupies(paths.accountDir(id)) {
