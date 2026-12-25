@@ -1129,7 +1129,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertNil(written.pending)
     }
 
-    private struct Link {
+    struct Link {
         let fd: Int32
         let peer: PluginSocket
         let guest: Guest

@@ -844,7 +844,6 @@ final class DesktopAppCoordinator {
                             sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void) async throws {
         let key = ObjectIdentifier(rt)
         let opening = model.desktopActions[key]?.work == .opening
-        let epoch = rt.pingEpoch
         func deadlineError() -> Error {
             if opening, rt.desktopAppProjection.guest?.session == .keyringUnavailable { return KeyringTimeout() }
             return DesktopGuest.Code.notAllowed
@@ -853,7 +852,7 @@ final class DesktopAppCoordinator {
             try Task.checkCancellation()
             guard model.runtime(rt.id) === rt, rt.readyVM == vm, rt.allowsDesktopControl,
                   model.desktopActions[key]?.id == action, !rt.desktopApps.handshakeFailed,
-                  rt.lifecycleRefusal == nil, !opening || rt.pingEpoch == epoch
+                  rt.lifecycleRefusal == nil
             else { throw DesktopGuest.Code.notAllowed }
             guard ContinuousClock.now < deadline else { throw deadlineError() }
             let projection = rt.desktopAppProjection
@@ -888,9 +887,7 @@ final class DesktopAppCoordinator {
             model.$runtimes.sink { if !$0.contains(where: { $0 === rt }) { invalidate() } },
             // Handshake failure sends a manual notification from didSet.
             rt.objectWillChange.sink { _ in
-                if rt.desktopApps.handshakeFailed || !rt.allowsDesktopControl || (opening && rt.pingEpoch != epoch) {
-                    invalidate()
-                }
+                if rt.desktopApps.handshakeFailed || !rt.allowsDesktopControl { invalidate() }
             }
         ]
         let timer = Task {
