@@ -68,7 +68,7 @@ pub(crate) trait ChromiumHost: Send + Sync + 'static {
     fn resume_wrappers(&self);
     /// Stop wrappers and signal the main process. True means a marker is pending.
     fn start_export_quit(&self) -> impl Future<Output = io::Result<bool>> + Send;
-    fn finish_export_quit(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn finish_export_quit(&self, shutting_down: &AtomicBool) -> impl Future<Output = io::Result<()>> + Send;
     fn quiesce(&self, for_export: bool) -> impl Future<Output = io::Result<()>> + Send;
     fn shutdown_for_poweroff(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn read_version(&self) -> impl Future<Output = io::Result<Option<String>>> + Send;
@@ -229,7 +229,8 @@ impl<H: ChromiumHost> ChromiumPauseController<H> {
             // Keep the rollback guard in the bounded exit/marker task. Dropping
             // the handle then rolls back *after* that task, never issuing a lease.
             rollback = tokio::spawn(async move {
-                rollback.controller.host.finish_export_quit().await?;
+                let controller = &rollback.controller;
+                controller.host.finish_export_quit(&controller.shutting_down).await?;
                 Ok::<_, io::Error>(rollback)
             })
             .await
@@ -412,6 +413,19 @@ fn take_restore(pending: &AtomicBool, exit: io::Result<BrowserExit>) -> io::Resu
     Ok(exit? == BrowserExit::Unforced && requested)
 }
 
+fn take_export_restore(
+    pending: &AtomicBool,
+    shutting_down: bool,
+    exit: io::Result<()>,
+) -> io::Result<bool> {
+    // Once shutdown has begun, the inhibitor owns the pending marker.
+    // It can distinguish a graceful exit from its own SIGKILL.
+    if shutting_down {
+        return exit.map(|()| false);
+    }
+    take_restore(pending, exit.map(|()| BrowserExit::Unforced))
+}
+
 fn can_restore(wrappers: &[i32]) -> bool {
     !wrappers.is_empty() && wrappers.iter().all(|pid| {
         fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| supports_restore(&cmd))
@@ -472,15 +486,23 @@ impl ChromiumHost for GuestChromium {
             return Ok(false);
         }
         // Older wrappers cannot consume a marker. Still require a clean exit.
-        if !restore {
+        if restore {
+            self.poweroff_restore_pending.store(true, Ordering::Release);
+        } else {
             self.wait_for_exit(TERM_WAIT).await?;
         }
         Ok(restore)
     }
 
-    async fn finish_export_quit(&self) -> io::Result<()> {
-        self.wait_for_exit(TERM_WAIT).await?;
-        self.mark_restore(Duration::from_secs(1)).await;
+    async fn finish_export_quit(&self, shutting_down: &AtomicBool) -> io::Result<()> {
+        let exit = self.wait_for_exit(TERM_WAIT).await;
+        if take_export_restore(
+            &self.poweroff_restore_pending,
+            shutting_down.load(Ordering::Acquire),
+            exit,
+        )? {
+            self.mark_restore(Duration::from_secs(1)).await;
+        }
         Ok(())
     }
 
@@ -903,6 +925,25 @@ mod tests {
         assert!(!normal());
     }
 
+    #[test]
+    fn shutdown_takes_over_export_after_disconnect_and_never_marks_a_kill() {
+        let pending = AtomicBool::new(true);
+        // Both waiters see the process disappear. Only the shutdown path
+        // knows whether it had to send SIGKILL.
+        for (exit, expected) in [(BrowserExit::Killed, false), (BrowserExit::Unforced, true)] {
+            pending.store(true, Ordering::Release);
+            assert!(!take_export_restore(&pending, true, Ok(())).unwrap());
+            assert_eq!(take_restore(&pending, Ok(exit)).unwrap(), expected);
+            assert!(!take_export_restore(&pending, true, Ok(())).unwrap());
+        }
+        pending.store(true, Ordering::Release);
+        assert!(take_export_restore(&pending, false, Ok(())).unwrap());
+        assert!(!take_restore(&pending, Ok(BrowserExit::Unforced)).unwrap());
+        pending.store(true, Ordering::Release);
+        assert!(take_export_restore(&pending, false, Err(io::Error::other("timeout"))).is_err());
+        assert!(!take_restore(&pending, Ok(BrowserExit::Unforced)).unwrap());
+    }
+
     #[derive(Default)]
     struct Gate {
         entered: Notify,
@@ -929,7 +970,7 @@ mod tests {
             Ok(false)
         }
 
-        async fn finish_export_quit(&self) -> io::Result<()> {
+        async fn finish_export_quit(&self, _: &AtomicBool) -> io::Result<()> {
             unreachable!()
         }
 

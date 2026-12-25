@@ -967,7 +967,7 @@ mod tests {
                 Ok(true)
             }
 
-            async fn finish_export_quit(&self) -> io::Result<()> {
+            async fn finish_export_quit(&self, _: &std::sync::atomic::AtomicBool) -> io::Result<()> {
                 self.exited.notified().await;
                 self.events.lock().unwrap().push("mark");
                 Ok(())
