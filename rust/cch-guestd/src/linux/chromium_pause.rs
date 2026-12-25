@@ -215,7 +215,15 @@ impl<H: ChromiumHost> ChromiumPauseController<H> {
             armed: true,
         };
 
-        self.host.quiesce(for_export).await?;
+        if let Err(error) = self.host.quiesce(for_export).await {
+            if for_export {
+                // Only acknowledge a refused export before a lease exists. Drop
+                // the rollback guard first so the wrapper is free to run again.
+                drop(rollback);
+                return Err(io::Error::other("chromium_export_refused"));
+            }
+            return Err(error);
+        }
         let version = self.host.read_version().await?;
         let major = version.as_deref().and_then(parse_chromium_major);
 
@@ -544,6 +552,12 @@ trait ProcessOps {
     fn signal(&self, pid: i32, signal: libc::c_int) -> bool;
 }
 
+fn catches_hup(status: &str) -> bool {
+    status.lines().find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & 1 != 0)
+}
+
 struct LinuxProcessOps {
     uid: u32,
 }
@@ -554,6 +568,13 @@ impl ProcessOps for LinuxProcessOps {
     }
 
     fn signal(&self, pid: i32, signal: libc::c_int) -> bool {
+        // Chromium resets its one-shot handler even when a user cancels
+        // quitting. A second HUP would kill the browser without saving.
+        if signal == libc::SIGHUP && !fs::read_to_string(format!("/proc/{pid}/status"))
+            .is_ok_and(|status| catches_hup(&status))
+        {
+            return false;
+        }
         send_signal(pid, signal)
     }
 }
@@ -1003,11 +1024,20 @@ mod tests {
         assert_eq!(resumes(&controller), 1);
     }
 
+    #[test]
+    fn never_send_hup_without_a_live_handler() {
+        assert!(catches_hup("State: S\nSigCgt:\t00000001418144ff\n"));
+        assert!(!catches_hup("SigCgt:\t00000001418144fe"));
+        assert!(!catches_hup("SigCgt: invalid"));
+        assert!(!catches_hup("SigIgn: 1"));
+    }
+
     #[tokio::test]
     async fn export_uses_clean_quit_and_rolls_back_without_issuing_a_lease_on_failure() {
         let controller = ChromiumPauseController::with_host(FakeHost::default());
         controller.host.fail_quiesce.store(true, Ordering::SeqCst);
-        assert!(controller.pause(120, true).await.is_err());
+        let error = controller.pause(120, true).await.unwrap_err();
+        assert_eq!(error.to_string(), "chromium_export_refused");
         assert!(controller.host.exporting.load(Ordering::SeqCst));
         assert!(!controller.is_paused());
         assert_eq!(resumes(&controller), 1);

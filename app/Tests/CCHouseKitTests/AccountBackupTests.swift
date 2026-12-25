@@ -533,6 +533,33 @@ final class AccountBackupTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyConfirmedBrowserRefusalKeepsOnlineExportRunning() async throws {
+        let config = try store.create(id: AccountID("refusal")!, displayName: "Refusal",
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let destination = root.appendingPathComponent("refusal.cchbackup")
+        for error in [GuestChannelError(message: "chromium_export_refused"),
+                      GuestChannelError(kind: .timedOut, message: "chromium_export_refused"),
+                      GuestChannelError(kind: .disconnected, message: "lost"),
+                      GuestChannelError(message: "browser_already_paused")] {
+            let confirmed = error.kind == .remote && error.message == "chromium_export_refused"
+            let host = FakeBackupHost(config: config, vmState: .running)
+            host.pauseError = error
+            do {
+                try await AccountBackupCoordinator.exportAccount(
+                    host: host, store: store, passphrase: "correct horse battery staple",
+                    includeProxySecret: false, destinationURL: destination, expectedGuestBuild: "deadbeef"
+                )
+                XCTFail("A failed quit must never publish a backup")
+            } catch {
+                XCTAssertEqual(host.stopCount, confirmed ? 0 : 1)
+                XCTAssertEqual(host.desktopReleased, confirmed)
+                XCTAssertTrue(host.attachedShares.isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            }
+        }
+    }
+
+    @MainActor
     func testOnlineExportStopsBeforeFinishingWhenCleanupFails() async throws {
         let config = try store.create(id: AccountID("cleanup")!, displayName: "Cleanup",
                                       network: .offline, node: nil, secret: nil, probe: nil)
