@@ -1354,7 +1354,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             }
         }
 
-        func request(_ op: String, timeout: Duration = .seconds(2)) async throws -> [String: SendableJSON] {
+        func request(_ op: String, timeout: Duration = .seconds(2), allowPolicy: Bool = true) async throws -> [String: SendableJSON] {
             let deadline = ContinuousClock.now.advanced(by: timeout)
             while true {
                 let bytes = try reader.line(limit: DesktopGuest.maxFrame, by: deadline, exact: true)
@@ -1362,6 +1362,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
                 let actual = object["op"] as? String
                 let request = object.mapValues(SendableJSON.init)
                 if actual == "desktop_policy" {
+                    XCTAssertTrue(allowPolicy, "Unexpected policy while waiting for \(op)")
                     try await reply(request, ["policy_generation": try XCTUnwrap(request["policy_generation"]?.uint64)])
                     if op == actual { return request }
                     continue
