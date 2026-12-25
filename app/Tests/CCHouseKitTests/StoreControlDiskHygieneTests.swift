@@ -454,8 +454,9 @@ final class StoreControlDiskHygieneTests: XCTestCase {
         }.value
         XCTAssertTrue(silentClosed, "silent client must be closed promptly by SO_RCVTIMEO")
 
-        // Saturate both reader slots (longer timeout), verify 3rd connection is immediately refused/closed.
-        server.readTimeoutForTesting = 0.25
+        // Saturate both reader slots, verify 3rd connection is refused. The slots stay taken until the
+        // clients close: with a 30 s read timeout only the cap can close the 3rd one this early.
+        server.readTimeoutForTesting = 30
         let capEnforced = try await Task.detached { () -> Bool in
             let s1 = try Self.connectRaw(sock.path)
             let s2 = try Self.connectRaw(sock.path)
@@ -464,7 +465,7 @@ final class StoreControlDiskHygieneTests: XCTestCase {
             let s3 = try Self.connectRaw(sock.path)
             defer { close(s3) }
             var pfd = pollfd(fd: s3, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pfd, 1, 150)
+            let ready = poll(&pfd, 1, 1500)
             guard ready > 0 else { return false }
             var b: UInt8 = 0
             return Darwin.read(s3, &b, 1) == 0
