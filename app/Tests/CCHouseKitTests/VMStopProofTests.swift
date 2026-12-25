@@ -285,8 +285,9 @@ final class VMStopProofTests: XCTestCase {
             rt.browserPoweroffGeneration = supported ? 2 : (peer == .stale ? 1 : nil)
             let stopped = expectation(description: "hard deadline")
             XCTAssertTrue(rt.stop { stopped.fulfill() })
-            pump(0.4)
-            XCTAssertEqual(log.requests, supported ? 0 : 1)
+            // A new guest starts flushing before the ordinary ACPI delay expires.
+            pump(0.08)
+            XCTAssertEqual(log.requests, 0)
             if supported {
                 var bytes = [UInt8](repeating: 0, count: 4096)
                 let count = recv(sockets[1], &bytes, bytes.count, MSG_DONTWAIT)
@@ -296,17 +297,22 @@ final class VMStopProofTests: XCTestCase {
                 let id = try XCTUnwrap(body["id"] as? String)
                 let success = Data(#"{"id":"\#(id)","ok":true}"#.utf8)
                 switch peer {
-                case .timeout: pump(0.42)
+                case .timeout: pump(0.74)
                 case .failure: rt.guest.handle(Data(#"{"id":"\#(id)","ok":false,"error":"busy"}"#.utf8))
                 case .disconnect: rt.guest.dropConnection()
                 case .success: rt.guest.handle(success)
                 case .forced: XCTAssertTrue(rt.stop(immediate: true))
                 case .legacy, .stale: XCTFail("unexpected capability")
                 }
-                XCTAssertEqual(log.requests, peer == .forced ? 0 : 1)
+                if peer != .timeout {
+                    XCTAssertEqual(log.requests, 0)
+                    pump(0.25)
+                }
                 rt.guest.handle(success)
-                XCTAssertEqual(log.requests, peer == .forced ? 0 : 1)
+            } else {
+                pump(0.25)
             }
+            XCTAssertEqual(log.requests, peer == .forced ? 0 : 1)
             wait(for: [stopped], timeout: 3)
             XCTAssertEqual(log.hardStops, 1)
         }

@@ -636,25 +636,24 @@ extension AccountRuntime {
         if delay <= 0 {
             target.requestStop()
         } else {
-            let prepareAt = DispatchTime.now() + delay
-            DispatchQueue.main.asyncAfter(deadline: prepareAt) { [weak self] in
-                guard let self, self.canRequestACPI(target, before: deadline) else { return }
-                // logind may end Chromium immediately on ACPI. Allow at most another 500 ms
-                // for a normal browser quit, without moving the original hard-stop deadline.
-                let limit = min(prepareAt + 0.5, deadline)
-                let now = DispatchTime.now()
-                guard self.guest.isConnected, self.browserPoweroffGeneration == self.guest.connectionGeneration,
-                      now < limit else {
-                    target.requestStop()
-                    return
-                }
+            // Overlap normal quit with the existing session-save window. Starting at
+            // its end lets logind interrupt a busy browser before cookies reach disk.
+            let earliest = DispatchTime.now() + delay
+            let limit = min(earliest + 0.5, deadline)
+            let request: @MainActor @Sendable () -> Void = { [weak self] in
+                guard self?.canRequestACPI(target, before: deadline) == true else { return }
+                target.requestStop()
+            }
+            let now = DispatchTime.now()
+            if guest.isConnected, browserPoweroffGeneration == guest.connectionGeneration, now < limit {
                 let remaining = Double(limit.uptimeNanoseconds - now.uptimeNanoseconds) / 1e9
-                self.guest.send(.chromiumPreparePoweroff, timeout: remaining, admit: { DispatchTime.now() < limit }) {
-                    [weak self] _ in
-                    // GuestChannel completes once on reply, failure, disconnect or timeout.
-                    guard self?.canRequestACPI(target, before: deadline) == true else { return }
-                    target.requestStop()
+                guest.send(.chromiumPreparePoweroff, timeout: remaining, admit: { DispatchTime.now() < limit }) { _ in
+                    // GuestChannel completes exactly once, including on failure or disconnect.
+                    if DispatchTime.now() >= earliest { request() }
+                    else { DispatchQueue.main.asyncAfter(deadline: earliest, execute: request) }
                 }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: earliest, execute: request)
             }
         }
         DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
