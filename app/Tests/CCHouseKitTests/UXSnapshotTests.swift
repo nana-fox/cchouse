@@ -2464,7 +2464,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(tabs.contains("setClipboardSync"), "No clipboard toggle plumbing in Tabs.swift")
         XCTAssertFalse(tabs.contains(".clipboardSync"), "No OverviewSpec.clipboardSync control")
         XCTAssertFalse(tabs.contains("点击页面后可粘贴"), "Issue #534 supersedes #387: no top clipboard-paused paste banner")
-        XCTAssertTrue(tabs.contains("中文输入"), "Keep browser capsule 中文输入 button")
+        XCTAssertFalse(tabs.contains("中文输入"), "Issue #662: no button floats over the guest page")
 
         let control = try source("ControlServer.swift")
         XCTAssertFalse(control.contains("presentImagePasteAlert"), "Remove focus-stealing Ctrl-V image paste modal")
