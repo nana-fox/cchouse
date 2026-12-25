@@ -16,6 +16,7 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     private var updater: SPUUpdater?
     private var host: AppUpdaterHost?
     private var appcast = AppcastRetry()
+    private var download = PackageDownloadRetry<DownloadTarget>()
     private var retryWhenReady = false
     private var scheduledReminderVersion: String?
     private var failureTracker = AppUpdateFailureTracker()
@@ -83,7 +84,9 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         }
         guard availability == .available, updater == nil else { return }
         let driver = AppcastUserDriver(hostBundle: .main, delegate: self)
-        driver.handles = { [weak self] in self?.appcast.handles($0) == true }
+        driver.handles = { [weak self] in self?.handlesNetworkError($0) == true }
+        driver.resume = { [weak self] in self?.download.resume($0) == true }
+        driver.approve = { [weak self] in self?.download.approve($0) }
         let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: self)
         do {
             try updater.start()
@@ -163,6 +166,7 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         @unknown default: kind = .informational
         }
         retryWhenReady = false
+        if kind != .manual { download = .idle }
         appcast.begin(kind)
         if failureTracker.willPerformUpdateCheck(kind) {
             publishStateChange()
@@ -182,23 +186,66 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         if failureTracker.clearOnSuccess() { publishStateChange() }
     }
 
+    func userDidCancelDownload(_ updater: SPUUpdater) {
+        download = .idle
+    }
+
     func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
+        download = .idle
         if failureTracker.clearOnSuccess() { publishStateChange() }
     }
 
     func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) {
-        let version = item.displayVersionString
+        // The cycle error retains the outer SUDownloadError. Wait for it before
+        // publishing a failure for a user-approved package that may be retried.
+        if case .downloading = download { return }
+        recordDownloadFailure(version: item.displayVersionString, error: error)
+    }
+
+    private func recordDownloadFailure(version: String, error: Error) {
         let (summary, changed) = failureTracker.recordDownloadFailure(version: version, error: error)
         Self.logger.error("Sparkle download failed version=\(version, privacy: .public) reason=\(summary.userReason, privacy: .public) detail=\(summary.logSummary, privacy: .public)")
         if changed { publishStateChange() }
     }
 
+    private func handlesNetworkError(_ error: Error) -> Bool {
+        download.handles(error) || appcast.handles(error)
+    }
+
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
-        // Defer feed network failures until we know whether this cycle will be retried.
-        if !appcast.handles(error) { recordAbort(error) }
+        guard !handlesNetworkError(error) else { return }
+        if case .downloading(let item, _) = download {
+            recordDownloadFailure(version: item.version, error: error)
+        } else {
+            recordAbort(error)
+        }
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        // This cycle has ended. Never nest an appcast retry inside a package retry.
+        switch download.finish(error) {
+        case .retry(let item):
+            appcast.endFeed()
+            download.recheck(item)
+            updater.checkForUpdates()
+            return
+        case .offerRetry(let item):
+            appcast.endFeed()
+            guard let error else { return }
+            recordDownloadFailure(version: item.version, error: error)
+            if let failure = lastDownloadFailure {
+                AppUpdateNetworkAlert.present(reason: failure.reason, downloading: true) { [weak self] in
+                    guard let self else { return }
+                    // A scheduled check can supersede an alert left open overnight.
+                    // Still honor the click, but require fresh consent in that case.
+                    if self.lastDownloadFailure == failure { self.download.recheck(item) }
+                    self.retryManualCheck()
+                }
+            }
+            return
+        case .none:
+            break
+        }
         let handled = error.map(appcast.handles) ?? false
         let action = appcast.finish(error, automaticChecks: updater.automaticallyChecksForUpdates)
         // Sparkle has released its driver and cleared sessionInProgress at this point.
@@ -283,11 +330,43 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     }
 }
 
-/// Sparkle presents errors *before* its cycle-completion callback. Acknowledge only
-/// handled feed errors here so the regular driver still owns all other interactions.
+/// Include the entire signed entry (including enclosure signature) and resolved URL.
+/// A changed offer always goes through Sparkle's normal confirmation UI.
+private struct DownloadTarget: Equatable {
+    let version: String
+    let url: URL
+    let properties: NSDictionary
+
+    init?(_ item: SUAppcastItem, state: SPUUserUpdateState) {
+        guard state.stage == .notDownloaded, !item.isInformationOnlyUpdate,
+              item.signingValidationStatus == .succeeded, let url = item.fileURL else { return nil }
+        self.version = item.displayVersionString
+        self.url = url
+        self.properties = item.propertiesDictionary as NSDictionary
+    }
+}
+
 private final class AppcastUserDriver: SPUStandardUserDriver {
     var handles: ((Error) -> Bool)?
+    var resume: ((DownloadTarget?) -> Bool)?
+    var approve: ((DownloadTarget) -> Void)?
 
+    override func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState,
+                                  reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        let target = DownloadTarget(appcastItem, state: state)
+        if resume?(target) == true {
+            // Normally super.showUpdateFound closes the cancellable checking window.
+            super.dismissUpdateInstallation()
+            reply(.install)
+            return
+        }
+        super.showUpdateFound(with: appcastItem, state: state) { [weak self] choice in
+            if choice == .install, let target { self?.approve?(target) }
+            reply(choice)
+        }
+    }
+
+    // Sparkle presents errors before the cycle-completion callback.
     override func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         if handles?(error) == true {
             acknowledgement()

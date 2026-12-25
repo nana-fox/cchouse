@@ -461,21 +461,68 @@ public struct AppcastRetry {
     }
 }
 
+/// Consent applies to one exact update. A retry rechecks the signed feed and may
+/// repeat only the download, never an extraction or an install/relaunch decision.
+public enum PackageDownloadRetry<Item: Equatable> {
+    case idle
+    case checking(Item)
+    case downloading(Item, retried: Bool)
+
+    public enum Action: Equatable {
+        case none
+        case retry(Item)
+        case offerRetry(Item)
+    }
+
+    public init() { self = .idle }
+
+    public mutating func approve(_ item: Item) { self = .downloading(item, retried: false) }
+    public mutating func recheck(_ item: Item) { self = .checking(item) }
+
+    public mutating func resume(_ item: Item?) -> Bool {
+        guard case .checking(let expected) = self, expected == item else {
+            self = .idle
+            return false
+        }
+        self = .downloading(expected, retried: true)
+        return true
+    }
+
+    public func handles(_ error: Error) -> Bool {
+        if case .idle = self { return false }
+        return AppUpdateDownloadFailure.isNetworkDownload(error, includeUnreachable: true)
+    }
+
+    public mutating func finish(_ error: Error?) -> Action {
+        defer { self = .idle }
+        guard let error, handles(error) else { return .none }
+        switch self {
+        case .downloading(let item, retried: false)
+            where AppUpdateDownloadFailure.isNetworkDownload(error, includeUnreachable: false):
+            return .retry(item)
+        case .downloading(let item, _), .checking(let item):
+            return .offerRetry(item)
+        case .idle:
+            return .none
+        }
+    }
+}
+
 @MainActor
 public enum AppUpdateNetworkAlert {
-    static func make(reason: String) -> NSAlert {
+    static func make(reason: String, downloading: Bool = false) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "无法检查更新"
+        alert.messageText = downloading ? "无法下载更新" : "无法检查更新"
         alert.informativeText = "\(reason)。请检查网络后重试。"
         alert.addButton(withTitle: "重试")
         alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
         return alert
     }
 
-    public static func present(reason: String, retry: @escaping @MainActor () -> Void) {
+    public static func present(reason: String, downloading: Bool = false, retry: @escaping @MainActor () -> Void) {
         RunLoop.main.perform(inModes: [.default, .modalPanel]) {
             MainActor.assumeIsolated {
-                if make(reason: reason).runModal() == .alertFirstButtonReturn { retry() }
+                if make(reason: reason, downloading: downloading).runModal() == .alertFirstButtonReturn { retry() }
             }
         }
     }

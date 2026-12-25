@@ -963,19 +963,84 @@ final class AppUpdateTests: XCTestCase {
     func testAppcastNetworkAlertRendersInBothAppearances() throws {
         _ = NSApplication.shared
         for name in [NSAppearance.Name.aqua, .darkAqua] {
-            let alert = AppUpdateNetworkAlert.make(reason: "无法连接更新服务器")
-            alert.window.appearance = NSAppearance(named: name)
-            alert.layout()
-            XCTAssertEqual(alert.messageText, "无法检查更新")
-            XCTAssertEqual(alert.informativeText, "无法连接更新服务器。请检查网络后重试。")
-            XCTAssertEqual(alert.buttons.map(\.title), ["重试", "取消"])
-            XCTAssertEqual(alert.buttons.last?.keyEquivalent, "\u{1b}")
-            XCTAssertLessThan(alert.window.frame.width, 940)
-            XCTAssertLessThan(alert.window.frame.height, 600)
-            let view = try XCTUnwrap(alert.window.contentView)
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.cacheDisplay(in: view.bounds, to: bitmap)
-            XCTAssertGreaterThan(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).count, 1024)
+            try verifyNetworkAlert(name, downloading: false)
+            try verifyNetworkAlert(name, downloading: true)
+        }
+    }
+
+    @MainActor
+    private func verifyNetworkAlert(_ name: NSAppearance.Name, downloading: Bool) throws {
+        let alert = AppUpdateNetworkAlert.make(reason: "无法连接更新服务器", downloading: downloading)
+        alert.window.appearance = NSAppearance(named: name)
+        alert.layout()
+        XCTAssertEqual(alert.messageText, downloading ? "无法下载更新" : "无法检查更新")
+        XCTAssertEqual(alert.informativeText, "无法连接更新服务器。请检查网络后重试。")
+        XCTAssertEqual(alert.buttons.map(\.title), ["重试", "取消"])
+        XCTAssertEqual(alert.buttons.last?.keyEquivalent, "\u{1b}")
+        XCTAssertLessThan(alert.window.frame.width, 940)
+        XCTAssertLessThan(alert.window.frame.height, 600)
+        let view = try XCTUnwrap(alert.window.contentView)
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        XCTAssertGreaterThan(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).count, 1024)
+    }
+
+    func testPackageRetryRequiresConsentAndResetsOnChangeOrCancellation() {
+        var retry = PackageDownloadRetry<String>()
+        let lost = appcastError(NSURLErrorNetworkConnectionLost)
+        XCTAssertFalse(retry.handles(lost), "No user approval for background downloads")
+        XCTAssertEqual(retry.finish(lost), .none)
+        retry.approve("original")
+        XCTAssertTrue(retry.handles(lost))
+        XCTAssertEqual(retry.finish(lost), .retry("original"))
+        retry.recheck("original")
+        XCTAssertFalse(retry.resume("changed"))
+        XCTAssertFalse(retry.handles(lost))
+        retry.approve("changed")
+        XCTAssertEqual(retry.finish(lost), .retry("changed"))
+        retry.recheck("changed")
+        XCTAssertFalse(retry.resume(nil), "Unverified or already downloaded")
+        retry.approve("original")
+        XCTAssertEqual(retry.finish(nil), .none)
+        XCTAssertFalse(retry.handles(lost))
+        retry.recheck("original")
+        XCTAssertEqual(retry.finish(appcastError(NSURLErrorCancelled)), .none)
+        XCTAssertFalse(retry.resume("original"))
+    }
+
+    func testPackageRetryDoesNotCarryConsentPastAnOfferOrCanceledCheck() {
+        var retry = PackageDownloadRetry<String>()
+        retry.approve("a")
+        XCTAssertEqual(retry.finish(appcastError(NSURLErrorNetworkConnectionLost)), .retry("a"))
+        retry.recheck("a")
+        XCTAssertEqual(retry.finish(appcastError(NSURLErrorCannotConnectToHost)), .offerRetry("a"))
+        XCTAssertFalse(retry.resume("a"), "A fresh check without an explicit retry must ask again")
+        retry.recheck("a")
+        XCTAssertEqual(retry.finish(nil), .none)
+        XCTAssertFalse(retry.resume("a"))
+    }
+
+    func testPackageRetryStopsAfterOneAndChecksTheEntireErrorChain() {
+        var retry = PackageDownloadRetry<String>()
+        let lost = appcastError(NSURLErrorNetworkConnectionLost)
+        for error in [lost, appcastError(NSURLErrorTimedOut), appcastError(NSURLErrorSecureConnectionFailed, stream: -9816)] {
+            retry.approve("a")
+            XCTAssertEqual(retry.finish(error), .retry("a"))
+            retry.recheck("a")
+            XCTAssertTrue(retry.resume("a"))
+            XCTAssertEqual(retry.finish(error), .offerRetry("a"))
+            XCTAssertFalse(retry.handles(error))
+            retry.recheck("a")
+            XCTAssertEqual(retry.finish(error), .offerRetry("a"), "No nested automatic feed retry")
+        }
+        retry.approve("a")
+        XCTAssertEqual(retry.finish(appcastError(NSURLErrorNotConnectedToInternet)), .offerRetry("a"))
+        for error in [appcastError(NSURLErrorServerCertificateUntrusted), appcastError(NSURLErrorCancelled),
+                      appcastError(NSURLErrorBadServerResponse), appcastError(NSURLErrorSecureConnectionFailed),
+                      NSError(domain: "SUSparkleErrorDomain", code: 3001, userInfo: [NSUnderlyingErrorKey: lost])] {
+            retry.approve("a")
+            XCTAssertFalse(retry.handles(error))
+            XCTAssertEqual(retry.finish(error), .none)
         }
     }
 
