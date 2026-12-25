@@ -329,6 +329,35 @@ public struct AppUpdateDownloadFailure: Equatable, Sendable {
         return result
     }
 
+    // Sparkle wraps both feed and package downloads in SUDownloadError (2001).
+    // A generic TLS failure is ambiguous. Require evidence of the peer closing the connection.
+    static func isNetworkDownload(_ error: Error, includeUnreachable: Bool) -> Bool {
+        let chain = errorChain(from: error as NSError, maxDepth: 8)
+        guard chain.first?.domain == "SUSparkleErrorDomain", chain.first?.code == 2001,
+              chain.count < 8, chain.contains(where: { $0.domain == NSURLErrorDomain }) else { return false }
+        return chain.dropFirst().allSatisfy { link in
+            switch link.domain {
+            case "SUSparkleErrorDomain": return link.code == 2001
+            case NSURLErrorDomain, "kCFErrorDomainCFNetwork":
+                switch link.code {
+                case NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost: return true
+                case NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost,
+                     NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
+                    return includeUnreachable
+                case NSURLErrorSecureConnectionFailed:
+                    return link.cfStreamDomain == 3 && [-9816, -9806, -9805].contains(link.cfStreamCode ?? 0)
+                default: return false
+                }
+            case NSPOSIXErrorDomain:
+                if includeUnreachable && [Int(ECONNREFUSED), Int(ENETUNREACH), Int(EHOSTUNREACH)].contains(link.code) {
+                    return true
+                }
+                return [Int(ETIMEDOUT), Int(ECONNRESET), Int(ECONNABORTED), Int(EPIPE)].contains(link.code)
+            default: return false
+            }
+        }
+    }
+
     private static func userReason(for chain: [ErrorLink]) -> String {
         // Prefer specific CFStream SSL peer-close codes (e.g. -9816 errSSLClosedNoNotify).
         for link in chain {
@@ -389,6 +418,67 @@ public enum AppUpdateCheckKind: Equatable, Sendable {
     case manual
     case background
     case informational
+}
+
+/// One extra Sparkle cycle per check. Only the feed phase may consume this budget.
+public struct AppcastRetry {
+    public enum Action: Equatable {
+        case retry(AppUpdateCheckKind)
+        case offerRetry
+        case none
+    }
+
+    private var fetching: AppUpdateCheckKind?
+    private var retrying: AppUpdateCheckKind?
+
+    public init() {}
+
+    public mutating func begin(_ kind: AppUpdateCheckKind) {
+        fetching = kind == .informational ? nil : kind
+    }
+
+    public mutating func endFeed() {
+        fetching = nil
+        retrying = nil
+    }
+
+    public func handles(_ error: Error) -> Bool {
+        fetching != nil && AppUpdateDownloadFailure.isNetworkDownload(error, includeUnreachable: fetching == .manual)
+    }
+
+    public mutating func finish(_ error: Error?, automaticChecks: Bool) -> Action {
+        guard let kind = fetching, let error, handles(error),
+              kind == .manual || automaticChecks else {
+            endFeed()
+            return .none
+        }
+        // Offline/DNS failures get a manual retry button, never an automatic request.
+        let shouldRetry = retrying != kind && AppUpdateDownloadFailure.isNetworkDownload(error, includeUnreachable: false)
+        endFeed()
+        if !shouldRetry { return kind == .manual ? .offerRetry : .none }
+        retrying = kind
+        return .retry(kind)
+    }
+}
+
+@MainActor
+public enum AppUpdateNetworkAlert {
+    static func make(reason: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "无法检查更新"
+        alert.informativeText = "\(reason)。请检查网络后重试。"
+        alert.addButton(withTitle: "重试")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        return alert
+    }
+
+    public static func present(reason: String, retry: @escaping @MainActor () -> Void) {
+        RunLoop.main.perform(inModes: [.default, .modalPanel]) {
+            MainActor.assumeIsolated {
+                if make(reason: reason).runModal() == .alertFirstButtonReturn { retry() }
+            }
+        }
+    }
 }
 
 /// Pure state tracker for Sparkle download/abort failure callbacks, testable without linking Sparkle.

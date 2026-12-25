@@ -930,19 +930,15 @@ final class AppUpdateTests: XCTestCase {
         let executableUpdater = appRoot.appendingPathComponent("Sources/cchouse/SparkleUpdater.swift")
         let adapterSource = try String(contentsOf: executableUpdater, encoding: .utf8)
         XCTAssertTrue(adapterSource.contains("import Sparkle"))
-        XCTAssertTrue(adapterSource.contains("private var controller: SPUStandardUpdaterController?"))
-        XCTAssertTrue(adapterSource.contains("startingUpdater: false"))
-        // Controller must only be instantiated inside startIfEligible after the availability gate passes (S4).
-        let initBody = try XCTUnwrap(adapterSource.components(separatedBy: "init(environment:").dropFirst().first?
-            .components(separatedBy: "var canCheckForUpdates").first)
-        XCTAssertFalse(initBody.contains("SPUStandardUpdaterController("),
-                       "SparkleUpdater.init must not instantiate SPUStandardUpdaterController before startIfEligible")
+        // Both objects must be created only after the availability gate passes.
         let startBody = try XCTUnwrap(adapterSource.components(separatedBy: "func startIfEligible").dropFirst().first?
             .components(separatedBy: "func checkForUpdates").first)
         let gateRange = try XCTUnwrap(startBody.range(of: "guard availability == .available"))
-        let controllerRange = try XCTUnwrap(startBody.range(of: "SPUStandardUpdaterController("))
-        XCTAssertLessThan(gateRange.lowerBound, controllerRange.lowerBound,
-                          "SPUStandardUpdaterController must only be created after passing availability gate")
+        for constructor in ["AppcastUserDriver(", "SPUUpdater("] {
+            XCTAssertEqual(adapterSource.components(separatedBy: constructor).count, 2)
+            let creation = try XCTUnwrap(startBody.range(of: constructor))
+            XCTAssertLessThan(gateRange.lowerBound, creation.lowerBound)
+        }
 
         // B1 regression guard: confirmShutdownForUpdate must never invoke runModal inside DispatchQueue.main.async.
         let delegateSource = try String(contentsOf: appRoot.appendingPathComponent("Sources/CCHouseKit/AppDelegate.swift"),
@@ -961,6 +957,113 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertTrue(adapterSource.contains(#"Logger(subsystem: "com.cchouse.app", category: "Updater")"#))
         XCTAssertFalse(adapterSource.contains("NSAlert"),
                        "SparkleUpdater must not pop a second NSAlert on download failure")
+    }
+
+    @MainActor
+    func testAppcastNetworkAlertRendersInBothAppearances() throws {
+        _ = NSApplication.shared
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let alert = AppUpdateNetworkAlert.make(reason: "无法连接更新服务器")
+            alert.window.appearance = NSAppearance(named: name)
+            alert.layout()
+            XCTAssertEqual(alert.messageText, "无法检查更新")
+            XCTAssertEqual(alert.informativeText, "无法连接更新服务器。请检查网络后重试。")
+            XCTAssertEqual(alert.buttons.map(\.title), ["重试", "取消"])
+            XCTAssertEqual(alert.buttons.last?.keyEquivalent, "\u{1b}")
+            XCTAssertLessThan(alert.window.frame.width, 940)
+            XCTAssertLessThan(alert.window.frame.height, 600)
+            let view = try XCTUnwrap(alert.window.contentView)
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            XCTAssertGreaterThan(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).count, 1024)
+        }
+    }
+
+    private func appcastError(_ code: Int, stream: Int? = nil) -> NSError {
+        var info: [String: Any] = [:]
+        if let stream {
+            info = ["_kCFStreamErrorDomainKey": 3, "_kCFStreamErrorCodeKey": stream]
+        }
+        let cause = NSError(domain: NSURLErrorDomain, code: code, userInfo: info)
+        return NSError(domain: "SUSparkleErrorDomain", code: 2001, userInfo: [NSUnderlyingErrorKey: cause])
+    }
+
+    func testAppcastRetryOnlyHandlesTransientNetworkErrorsDuringFeedFetch() {
+        var retry = AppcastRetry()
+        let timeout = appcastError(NSURLErrorTimedOut)
+        XCTAssertFalse(retry.handles(timeout))
+        retry.begin(.manual)
+        XCTAssertTrue(retry.handles(timeout))
+        XCTAssertTrue(retry.handles(appcastError(NSURLErrorNetworkConnectionLost)))
+        // Sparkle 2.10.1 wraps a real interrupted appcast response in three SUDownloadErrors.
+        var nested = NSError(domain: "kCFErrorDomainCFNetwork", code: NSURLErrorNetworkConnectionLost)
+        nested = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost,
+                         userInfo: [NSUnderlyingErrorKey: nested])
+        for _ in 0..<3 {
+            nested = NSError(domain: "SUSparkleErrorDomain", code: 2001, userInfo: [NSUnderlyingErrorKey: nested])
+        }
+        XCTAssertTrue(retry.handles(nested))
+        for code in [-9816, -9806, -9805] {
+            XCTAssertTrue(retry.handles(appcastError(NSURLErrorSecureConnectionFailed, stream: code)))
+        }
+        let mixed = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: [
+            NSMultipleUnderlyingErrorsKey: [URLError(.serverCertificateUntrusted) as NSError]
+        ])
+        for other in [appcastError(NSURLErrorCancelled), appcastError(NSURLErrorSecureConnectionFailed),
+                      appcastError(NSURLErrorSecureConnectionFailed, stream: -9813),
+                      appcastError(NSURLErrorServerCertificateUntrusted, stream: -9816),
+                      NSError(domain: "SUSparkleErrorDomain", code: 2001, userInfo: [NSUnderlyingErrorKey: mixed]),
+                      NSError(domain: "SUSparkleErrorDomain", code: 1000, userInfo: [NSUnderlyingErrorKey: timeout]),
+                      NSError(domain: "SUSparkleErrorDomain", code: 3001, userInfo: [NSUnderlyingErrorKey: timeout]),
+                      URLError(.timedOut) as NSError] {
+            XCTAssertFalse(retry.handles(other), "\(other)")
+        }
+        retry.endFeed()
+        XCTAssertFalse(retry.handles(timeout), "The same error while downloading a package must go to Sparkle")
+        retry.begin(.informational)
+        XCTAssertFalse(retry.handles(timeout))
+    }
+
+    func testAppcastNetworkChangeOffersManualRetryWithoutAnotherAutomaticRequest() {
+        for code in [NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost,
+                     NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed] {
+            let unreachable = appcastError(code)
+            var retry = AppcastRetry()
+            retry.begin(.manual)
+            XCTAssertEqual(retry.finish(appcastError(NSURLErrorNetworkConnectionLost), automaticChecks: true),
+                           .retry(.manual))
+            retry.begin(.manual)
+            XCTAssertTrue(retry.handles(unreachable))
+            XCTAssertEqual(retry.finish(unreachable, automaticChecks: true), .offerRetry)
+            retry.begin(.manual)
+            XCTAssertEqual(retry.finish(unreachable, automaticChecks: true), .offerRetry)
+            retry.begin(.background)
+            XCTAssertEqual(retry.finish(unreachable, automaticChecks: true), .none)
+        }
+    }
+
+    func testAppcastRetryPreservesKindAndBudgetAndResetsAfterCompletion() {
+        let timeout = appcastError(NSURLErrorTimedOut)
+        for kind in [AppUpdateCheckKind.manual, .background] {
+            var retry = AppcastRetry()
+            retry.begin(kind)
+            XCTAssertEqual(retry.finish(timeout, automaticChecks: true), .retry(kind))
+            retry.begin(kind)
+            XCTAssertEqual(retry.finish(timeout, automaticChecks: true), kind == .manual ? .offerRetry : .none)
+            retry.begin(kind)
+            XCTAssertEqual(retry.finish(timeout, automaticChecks: true), .retry(kind))
+            retry.begin(kind)
+            XCTAssertEqual(retry.finish(nil, automaticChecks: true), .none)
+            retry.begin(kind)
+            XCTAssertEqual(retry.finish(timeout, automaticChecks: true), .retry(kind))
+        }
+        var retry = AppcastRetry()
+        retry.begin(.background)
+        XCTAssertEqual(retry.finish(timeout, automaticChecks: false), .none)
+        retry.begin(.manual)
+        XCTAssertEqual(retry.finish(timeout, automaticChecks: false), .retry(.manual))
+        retry.begin(.manual)
+        XCTAssertEqual(retry.finish(appcastError(NSURLErrorCancelled), automaticChecks: false), .none)
     }
 
     // MARK: - Download failure classification, tracking & inline fallback (#397)

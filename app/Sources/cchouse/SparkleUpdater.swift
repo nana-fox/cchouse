@@ -13,9 +13,10 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
 
     let availability: AppUpdateAvailability
 
-    private var controller: SPUStandardUpdaterController?
+    private var updater: SPUUpdater?
     private var host: AppUpdaterHost?
-    private var started = false
+    private var appcast = AppcastRetry()
+    private var retryWhenReady = false
     private var scheduledReminderVersion: String?
     private var failureTracker = AppUpdateFailureTracker()
     private var observations: [NSKeyValueObservation] = []
@@ -29,33 +30,33 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     }
 
     var canCheckForUpdates: Bool {
-        guard availability.isAvailable, let controller else { return false }
+        guard availability.isAvailable, let updater else { return false }
         if host?.relaunchCoordinator.hasPendingRelaunch == true { return true }
-        return started && controller.updater.canCheckForUpdates
+        return updater.canCheckForUpdates
     }
 
     var automaticallyChecksForUpdates: Bool {
         get {
-            guard availability.isAvailable, let controller else { return false }
-            return controller.updater.automaticallyChecksForUpdates
+            guard availability.isAvailable, let updater else { return false }
+            return updater.automaticallyChecksForUpdates
         }
         set {
-            guard availability.isAvailable, let controller else { return }
-            guard controller.updater.automaticallyChecksForUpdates != newValue else { return }
-            controller.updater.automaticallyChecksForUpdates = newValue
+            guard availability.isAvailable, let updater else { return }
+            guard updater.automaticallyChecksForUpdates != newValue else { return }
+            updater.automaticallyChecksForUpdates = newValue
             publishStateChange()
         }
     }
 
     var automaticallyDownloadsUpdates: Bool {
         get {
-            guard availability.isAvailable, let controller else { return false }
-            return controller.updater.automaticallyDownloadsUpdates
+            guard availability.isAvailable, let updater else { return false }
+            return updater.automaticallyDownloadsUpdates
         }
         set {
-            guard availability.isAvailable, let controller else { return }
-            guard controller.updater.automaticallyDownloadsUpdates != newValue else { return }
-            controller.updater.automaticallyDownloadsUpdates = newValue
+            guard availability.isAvailable, let updater else { return }
+            guard updater.automaticallyDownloadsUpdates != newValue else { return }
+            updater.automaticallyDownloadsUpdates = newValue
             publishStateChange()
         }
     }
@@ -80,18 +81,18 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         host.relaunchCoordinator.onStateChange = { [weak self] in
             self?.publishStateChange()
         }
-        // Non-production / isolation gate: never instantiate SPUStandardUpdaterController,
-        // never call startUpdater(), never touch UserDefaults or network when suppressed.
-        guard availability == .available, !started else { return }
-        let controller = SPUStandardUpdaterController(
-            startingUpdater: false,
-            updaterDelegate: self,
-            userDriverDelegate: self
-        )
-        self.controller = controller
-        started = true
-        observeUpdater(controller.updater)
-        controller.startUpdater()
+        guard availability == .available, updater == nil else { return }
+        let driver = AppcastUserDriver(hostBundle: .main, delegate: self)
+        driver.handles = { [weak self] in self?.appcast.handles($0) == true }
+        let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: self)
+        do {
+            try updater.start()
+            self.updater = updater
+            observeUpdater(updater)
+        } catch {
+            recordAbort(error)
+            host.showNotice("无法启动应用更新，请检查是否安装了完整的正式版。")
+        }
         publishStateChange()
     }
 
@@ -103,10 +104,10 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         if host?.relaunchCoordinator.resumePendingRelaunchIfAny() == true {
             return
         }
-        guard started, let controller, controller.updater.canCheckForUpdates else { return }
+        guard let updater, updater.canCheckForUpdates else { return }
         if failureTracker.beginCheckOrClear() { publishStateChange() }
         host?.activateIfAllowed()
-        controller.checkForUpdates(nil)
+        updater.checkForUpdates()
     }
 
     func openPendingReminder() {
@@ -117,16 +118,20 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         if host?.relaunchCoordinator.resumePendingRelaunchIfAny() == true {
             return
         }
-        guard started, let controller else { return }
+        guard let updater else { return }
         if failureTracker.beginCheckOrClear() { publishStateChange() }
         host?.activateIfAllowed()
-        controller.checkForUpdates(nil)
+        updater.checkForUpdates()
     }
 
     private func observeUpdater(_ updater: SPUUpdater) {
         observations = [
             updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in self?.publishStateChange() }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.publishStateChange()
+                    if self.retryWhenReady { self.retryManualCheck() }
+                }
             },
             updater.observe(\.automaticallyChecksForUpdates, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in self?.publishStateChange() }
@@ -135,6 +140,12 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
                 Task { @MainActor [weak self] in self?.publishStateChange() }
             },
         ]
+    }
+
+    // Scheduling the next daily check can briefly disable checks after cycle completion.
+    private func retryManualCheck() {
+        retryWhenReady = !canCheckForUpdates
+        if !retryWhenReady { checkForUpdates() }
     }
 
     private func publishStateChange() {
@@ -149,14 +160,21 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         case .updates: kind = .manual
         case .updatesInBackground: kind = .background
         case .updateInformation: kind = .informational
-        @unknown default: kind = .background
+        @unknown default: kind = .informational
         }
+        retryWhenReady = false
+        appcast.begin(kind)
         if failureTracker.willPerformUpdateCheck(kind) {
             publishStateChange()
         }
     }
 
+    func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
+        self.appcast.endFeed()
+    }
+
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        appcast.endFeed() // Also covers resumed updates that bypass the feed.
         if failureTracker.clearOnSuccess() { publishStateChange() }
     }
 
@@ -176,6 +194,26 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        // Defer feed network failures until we know whether this cycle will be retried.
+        if !appcast.handles(error) { recordAbort(error) }
+    }
+
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        let handled = error.map(appcast.handles) ?? false
+        let action = appcast.finish(error, automaticChecks: updater.automaticallyChecksForUpdates)
+        // Sparkle has released its driver and cleared sessionInProgress at this point.
+        if case .retry(let kind) = action {
+            if kind == .manual { updater.checkForUpdates() }
+            else { updater.checkForUpdatesInBackground() }
+            return
+        }
+        if handled, let error { recordAbort(error) }
+        if action == .offerRetry, let reason = lastDownloadFailure?.reason {
+            AppUpdateNetworkAlert.present(reason: reason) { [weak self] in self?.retryManualCheck() }
+        }
+    }
+
+    private func recordAbort(_ error: Error) {
         let (summary, changed) = failureTracker.recordAbort(error: error)
         if !summary.isCancellationOrNoUpdate {
             Self.logger.error("Sparkle update aborted reason=\(summary.userReason, privacy: .public) detail=\(summary.logSummary, privacy: .public)")
@@ -241,6 +279,20 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
             scheduledReminderVersion = nil
             host?.relaunchCoordinator.cancelSession()
             publishStateChange()
+        }
+    }
+}
+
+/// Sparkle presents errors *before* its cycle-completion callback. Acknowledge only
+/// handled feed errors here so the regular driver still owns all other interactions.
+private final class AppcastUserDriver: SPUStandardUserDriver {
+    var handles: ((Error) -> Bool)?
+
+    override func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        if handles?(error) == true {
+            acknowledgement()
+        } else {
+            super.showUpdaterError(error, acknowledgement: acknowledgement)
         }
     }
 }
