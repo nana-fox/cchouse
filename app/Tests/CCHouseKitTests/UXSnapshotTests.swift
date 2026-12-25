@@ -85,7 +85,7 @@ final class UXSnapshotTests: XCTestCase {
         } else {
             AnyView(base)
         }
-        let host = NSHostingView(rootView: root)
+        let host = SnapshotHostingView(rootView: root)
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         host.layoutSubtreeIfNeeded()
         settle(host)
@@ -2445,14 +2445,18 @@ final class UXSnapshotTests: XCTestCase {
         defer { pendingRuntime.finishOperation(restore) }
         let restoring = try [false, true].map { dark in
             try shot("overview-restoring" + (dark ? "-dark" : ""), OverviewView(rt: pendingRuntime), model: pendingModel,
-                     canvas: Self.pageCanvas, dark: dark)
+                     canvas: Self.pageCanvas, dark: dark, untilStable: true)
         }
         try pendingModel.store.clearRestorePending(pending.id)
         pendingRuntime.refreshRestoreMarkers()
         XCTAssertFalse(pendingRuntime.restorePending)
         for (dark, png) in zip([false, true], restoring) {
-            XCTAssertEqual(try shot("overview-restoring-unmarked", OverviewView(rt: pendingRuntime), model: pendingModel,
-                                    canvas: Self.pageCanvas, dark: dark), png, "dark: \(dark)")
+            let unmarked = try shot("overview-restoring-unmarked", OverviewView(rt: pendingRuntime), model: pendingModel,
+                                    canvas: Self.pageCanvas, dark: dark, untilStable: true)
+            XCTAssertEqual(unmarked, png, "dark: \(dark)")
+            if unmarked != png {
+                try compareShot("overview-restoring-unmarked", baseline: try XCTUnwrap(NSBitmapImageRep(data: png)), renderedPNG: unmarked)
+            }
         }
     }
 
@@ -3766,6 +3770,32 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(rep.size.height, canvas.height, accuracy: 0.5)
     }
 
+    /// Issue #673: a pointer event reached an offscreen page and the capture showed a link's hover fade.
+    func testSnapshotHostIgnoresThePointer() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let size = CGSize(width: 160, height: 60)
+        let link = Button("浏览扩展") {}.buttonStyle(.ccLink).frame(width: size.width, height: size.height)
+
+        func changesUnderPointer(_ host: NSView) throws -> Bool {
+            let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            host.frame = CGRect(origin: .zero, size: size)
+            settle(host)
+            let resting = try rgba(renderBitmap(host))
+            let area = try XCTUnwrap(host.trackingAreas.first { $0.owner === host })
+            host.mouseEntered(with: PointerEnteredEvent(host: host, area: area, point: CGPoint(x: size.width / 2, y: size.height / 2)))
+            settle(host, seconds: 0.3)
+            return try rgba(renderBitmap(host)) != resting
+        }
+
+        XCTAssertTrue(try changesUnderPointer(NSHostingView(rootView: link)), "The event really hovers the link")
+        XCTAssertFalse(try changesUnderPointer(host(link, model: model)))
+    }
+
     func testShotRejectsSolidBlankRender() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
         defer { dispose(model, root) }
@@ -3776,7 +3806,8 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private func renderSnapshotBitmap<V: View>(_ view: V, model: AppModel, canvas: CGSize? = nil,
-                                               dark: Bool = false, name: String = "snapshot") throws -> NSBitmapImageRep {
+                                               dark: Bool = false, name: String = "snapshot",
+                                               untilStable: Bool = false) throws -> NSBitmapImageRep {
         let host = host(view, model: model, dark: dark, displayScale: Self.snapshotScale)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let size = canvas ?? host.fittingSize
@@ -3794,12 +3825,26 @@ final class UXSnapshotTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         host.layoutSubtreeIfNeeded()
 
-        let rep = try Self.makeSnapshotBitmapRep(for: host.bounds, scale: Self.snapshotScale)
+        func capture() throws -> NSBitmapImageRep {
+            let rep = try Self.makeSnapshotBitmapRep(for: host.bounds, scale: Self.snapshotScale)
+            appearance.performAsCurrentDrawingAppearance {
+                host.cacheDisplay(in: host.bounds, to: rep)
+            }
+            return rep
+        }
+        var rep = try capture()
+        if untilStable {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while true {
+                settle(host)
+                let next = try capture(), stable = try rgba(next) == rgba(rep)
+                rep = next
+                if stable { break }
+                if ContinuousClock.now >= deadline { XCTFail("\(name): still changing after 2 seconds"); break }
+            }
+        }
         XCTAssertEqual(rep.pixelsWide, max(1, Int((host.bounds.width * Self.snapshotScale).rounded(.up))), name)
         XCTAssertEqual(rep.pixelsHigh, max(1, Int((host.bounds.height * Self.snapshotScale).rounded(.up))), name)
-        appearance.performAsCurrentDrawingAppearance {
-            host.cacheDisplay(in: host.bounds, to: rep)
-        }
         return rep
     }
 
@@ -3809,8 +3854,8 @@ final class UXSnapshotTests: XCTestCase {
     /// temporary directory that is removed when the test finishes.
     @discardableResult
     private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
-                               dark: Bool = false) throws -> Data {
-        let rep = try renderSnapshotBitmap(view, model: model, canvas: canvas, dark: dark, name: name)
+                               dark: Bool = false, untilStable: Bool = false) throws -> Data {
+        let rep = try renderSnapshotBitmap(view, model: model, canvas: canvas, dark: dark, name: name, untilStable: untilStable)
         XCTAssertGreaterThan(rep.pixelsWide, 0, name)
         XCTAssertGreaterThan(rep.pixelsHigh, 0, name)
         let pixels = try rgba(rep)
@@ -3865,6 +3910,8 @@ final class UXSnapshotTests: XCTestCase {
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("cchux-shot-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         try renderedPNG.write(to: output.appendingPathComponent("actual.png"), options: .atomic)
+        try XCTUnwrap(baseline.representation(using: .png, properties: [:]))
+            .write(to: output.appendingPathComponent("expected.png"), options: .atomic)
         if let diff {
             let png = try XCTUnwrap(diff.representation(using: .png, properties: [:]))
             try png.write(to: output.appendingPathComponent("diff.png"), options: .atomic)
@@ -3885,4 +3932,33 @@ final class UXSnapshotTests: XCTestCase {
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         return Data(bytes: try XCTUnwrap(context.data), count: bytesPerRow * image.height)
     }
+}
+
+/// A snapshot shows the page at rest. A pointer event reaching the offscreen host starts a hover fade,
+/// and the capture then lands on one of its frames (#673).
+private final class SnapshotHostingView: NSHostingView<AnyView> {
+    override func mouseEntered(with event: NSEvent) {}
+    override func mouseMoved(with event: NSEvent) {}
+}
+
+/// `NSEvent.enterExitEvent` carries no tracking area, and NSHostingView ignores such an event.
+private final class PointerEnteredEvent: NSEvent {
+    private let host: NSView
+    private let area: NSTrackingArea
+    private let point: CGPoint
+
+    init(host: NSView, area: NSTrackingArea, point: CGPoint) {
+        (self.host, self.area, self.point) = (host, area, point)
+        super.init()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var type: NSEvent.EventType { .mouseEntered }
+    override var window: NSWindow? { host.window }
+    override var windowNumber: Int { host.window?.windowNumber ?? 0 }
+    override var trackingArea: NSTrackingArea? { area }
+    override var locationInWindow: NSPoint { point }
+    override var timestamp: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    override var modifierFlags: NSEvent.ModifierFlags { [] }
 }
