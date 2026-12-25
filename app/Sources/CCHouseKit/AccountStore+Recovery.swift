@@ -123,6 +123,14 @@ extension AccountStore {
 
     // MARK: - Settlement under the caller's account lock
 
+    /// After a downgrade, a v1 writer can omit the browser hint from its before
+    /// snapshot while leaving it in config.json. Never relax a target or a v2 check.
+    private func matchesBefore(_ current: AccountConfig, _ before: AccountConfig, in record: AccountTxn.Journal) -> Bool {
+        var expected = before
+        if record.version == 1 && before.browserVersion == nil { expected.browserVersion = current.browserVersion }
+        return current == expected
+    }
+
     func settleBinding(_ record: AccountTxn.Journal,
                        checkpoint: (BindingCheckpoint) throws -> Void = { _ in }) throws -> AccountConfig {
         let id = record.account
@@ -131,14 +139,15 @@ extension AccountStore {
         let current = try readConfig(id, checkLock: false)
         guard next.network == .fixedNode, next.proxy != nil, next.generation == (try nextGeneration(before)).generation,
               record.artifacts.credential == record.id else { throw StoreError.transactionPending(id) }
+        let unchanged = matchesBefore(current, before, in: record)
         if record.phase != .commit {
-            guard current == before, before.network == .fixedNode || !isFixedNodeLocked(id) else { throw StoreError.bindingPending(id) }
+            guard unchanged, before.network == .fixedNode || !isFixedNodeLocked(id) else { throw StoreError.bindingPending(id) }
             try secrets.discardReplacement(id)
             diskCheckpoint("node.rollbackSecret")
             try retireTxn(record)
-            return before
+            return current
         }
-        guard current == before || current == next else { throw StoreError.bindingPending(id) }
+        guard unchanged || current == next else { throw StoreError.bindingPending(id) }
         try secrets.promoteReplacement(id, transaction: record.id)
         diskCheckpoint("node.promoted")
         try writeFixedNodeLock(id)
@@ -205,7 +214,7 @@ extension AccountStore {
             return try finishMedia(replay, config: restored, committed: false)
         }
         let current = try readConfig(id)
-        guard current == original || current == target,
+        guard matchesBefore(current, original, in: record) || current == target,
               regularFile(directory.appendingPathComponent("disk.raw")),
               regularFile(directory.appendingPathComponent("efi.nvram")) else { throw StoreError.transactionPending(id) }
         if current != target { try writeSnapshot(target) }
@@ -259,7 +268,8 @@ extension AccountStore {
         let id = original.id
         let absent = try isDefinitelyAbsent(paths.configFile(id))
         let current = absent ? nil : try readConfig(id)
-        if current == original, record.rollbackGeneration == nil { return (current, original) }
+        let unchanged = current.map { matchesBefore($0, original, in: record) } ?? false
+        if let current, unchanged, record.rollbackGeneration == nil { return (current, current) }
         var restored = original
         if let generation = record.rollbackGeneration {
             restored.generation = generation
@@ -267,7 +277,7 @@ extension AccountStore {
             restored.generation = max(original.generation, target.generation, current?.generation ?? 0)
             restored = try nextGeneration(restored)
         }
-        guard current == nil || current == original || current == target || current == restored else {
+        guard current == nil || unchanged || current == target || current == restored else {
             throw StoreError.staleConfig(id)
         }
         if record.rollbackGeneration == nil {
@@ -287,14 +297,15 @@ extension AccountStore {
         // The live ID may already belong to a new account. Only the detached media is removed here.
         guard !MediaOccupancy.shared.occupies(stage) else { throw StoreError.mediaInUse(id) }
         if record.phase != .cleanup, try isDefinitelyAbsent(stage) {
-            guard try readConfig(id) == before else { throw StoreError.staleConfig(id) }
+            let current = try readConfig(id)
+            guard matchesBefore(current, before, in: record) else { throw StoreError.staleConfig(id) }
             try retireTxn(record)
-            return before
+            return current
         }
         if record.phase != .cleanup {
             try requirePrivateDirectory(stage, allowGroupAndOther: true)
             let hidden = try AccountConfig.decode(Data(contentsOf: stage.appendingPathComponent("config.json")))
-            guard hidden == before else { throw StoreError.transactionPending(id) }
+            guard matchesBefore(hidden, before, in: record) else { throw StoreError.transactionPending(id) }
             try mark(.cleanup, in: &record)
             diskCheckpoint("delete.cleanupReady")
         }
@@ -339,8 +350,9 @@ extension AccountStore {
         try requireMediaAvailable(record.account)
         let id = record.account, config = try readConfig(id)
         let (before, target, _) = try upgradeSnapshots(record)
-        guard config == before || config == target else { throw StoreError.staleConfig(id) }
-        if record.phase == .preparing, record.upgrade == nil, config == before {
+        let unchanged = matchesBefore(config, before, in: record)
+        guard unchanged || config == target else { throw StoreError.staleConfig(id) }
+        if record.phase == .preparing, record.upgrade == nil, unchanged {
             // clonefile may have failed. Maintenance could not have started.
             try retireTxn(record)
             return config
@@ -441,7 +453,8 @@ extension AccountStore {
         }
         var expected = try snapshot(settled.committed ? record.target : record.before, id: id)
         expected.generation = settled.generation
-        guard current == expected else { throw StoreError.staleConfig(id) }
+        let matches = settled.committed ? current == expected : matchesBefore(current, expected, in: record)
+        guard matches else { throw StoreError.staleConfig(id) }
         do {
             try removeMediaBackup(record)
         } catch {

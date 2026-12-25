@@ -172,6 +172,30 @@ final class AccountUpgradeTests: XCTestCase {
         }
     }
 
+    func testV1RecoveryAfterDowngradeAllowsOnlyAnOmittedBrowserHint() throws {
+        for mismatch in ["none", "name", "knownVersion"] {
+            let store = try fixture()
+            var live = try store.load(id)
+            if mismatch == "knownVersion" {
+                live.browserVersion = previous
+                try store.writeSnapshot(live)
+            }
+            _ = try begin(store)
+            // v0.1.52 omits the new field when journaling but leaves config.json intact.
+            live.browserVersion = latest
+            if mismatch == "name" { live.displayName = "改名" }
+            try store.writeSnapshot(live)
+            let reopened = relaunch(store)
+            if mismatch == "none" {
+                XCTAssertEqual(try reopened.load(id), live)
+                XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), original)
+            } else {
+                XCTAssertThrowsError(try reopened.load(id))
+                XCTAssertNotEqual(try Data(contentsOf: store.paths.disk(id)), original)
+            }
+        }
+    }
+
     func testInterruptedUpgradeRestoresBeforeBootAndRebindsOnce() throws {
         let store = try fixture(), paths = store.paths
         let before = try XCTUnwrap(DesktopAppRegistration.read(in: paths.accountDir(id)))
