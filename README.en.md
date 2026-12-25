@@ -1,6 +1,6 @@
 # cchouse
 
-**Give Claude its own space on your Mac. Secure, stable and simple.** Of the files on your Mac, Claude inside an environment can only access the project folders you share. Once you bind your own proxy link, a disconnect takes the environment offline instead of switching to your Mac’s network. The browser and Claude Code are set up on first launch, so you just sign in.
+**Give Claude its own space on your Mac. Secure, stable and simple.** You choose which project folders on your Mac to share with it. Once you bind your own proxy link, a disconnect takes the environment offline instead of switching to your Mac’s network. The browser and Claude Code are set up on first launch, so you just sign in.
 
 **[Download for Mac](https://github.com/nana-fox/cchouse/releases/latest)** · [Three steps to start](#three-steps-to-start) · [Documentation (Chinese)](https://cchouse.app/docs/) · [Website](https://cchouse.app) · [中文](README.md)
 
