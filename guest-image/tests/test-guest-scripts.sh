@@ -225,7 +225,7 @@ fi
 
     marker = chromium_home / ".cch-restore-session"
 
-    def launches(preferences, session_files, exits=(), controlled=False):
+    def launches(preferences, session_files, exits=(), controlled=False, setup=None):
         if profile_dir.exists():
             shutil.rmtree(profile_dir)
         if controlled:
@@ -238,6 +238,8 @@ fi
         for name in session_files:
             sessions.mkdir(parents=True, exist_ok=True)
             (sessions / name).write_bytes(b"SNSS")
+        if setup:
+            setup()
         plan.write_text("".join(f"{value}\n" for value in exits))
         if chrome_log.exists():
             chrome_log.unlink()
@@ -262,15 +264,19 @@ fi
     assert launches(ended, ["Session_13370000000000000", "Tabs_13370000000000000"]) == ["--restore-last-session"]
     # Spaced JSON is accepted too.
     assert launches('{"profile": {"exit_type": "SessionEnded"}}', ["Session_1"]) == ["--restore-last-session"]
-    # Closing the last tab (Normal) or a crash / forced stop (Crashed) never reopens the old tabs.
+    # A crash must not replay a page. Only request native session cookies
+    # once the browser has no old session it could possibly load.
+    fresh = "--profile-directory=Default --hide-crash-restore-bubble --restore-last-session about:blank"
     assert launches('{"profile":{"exit_type":"Normal"}}', ["Session_1"]) == ["about:blank"]
-    assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"]) == ["about:blank"]
+    assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"]) == [fresh]
+    assert not list(sessions.glob("Session_*"))
     # A controlled exit is Normal, just like a user closing the last tab. Only restore once.
     normal = '{"profile":{"exit_type":"Normal"}}'
     assert launches(normal, ["Session_1"], exits=("Normal",), controlled=True) == ["--restore-last-session", "about:blank"]
     assert not marker.exists()
     assert launches(normal, [], controlled=True) == ["about:blank"]
-    assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"], controlled=True) == ["about:blank"]
+    assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"], controlled=True) == [fresh]
+    assert not list(sessions.glob("Session_*"))
     assert launches('{"profile":{"exit_type":"Normal"},"session":{"restore_on_startup":4}}',
                     ["Session_1"], controlled=True) == [""]
     marker.mkdir()
@@ -286,17 +292,57 @@ fi
     assert launches('{"profile":{"exit_type":"SessionEnded"},"protection":{"macs":{"session":{"restore_on_startup":"AB"}}}}',
                     ["Session_1"]) == ["--restore-last-session"]
     # Restart loop: boot restore -> user closes last tab (Normal) -> blank -> backup pause SIGTERM (SessionEnded)
-    # -> restore -> crash -> blank. No restore after Normal/Crashed, so no reopened tabs and no crash loop.
+    # -> restore -> crash -> blank. No old page after Normal/Crashed, even with a saved session.
     assert launches(ended, ["Session_1"], exits=("Normal", "SessionEnded", "Crashed")) == [
         "--restore-last-session",
         "about:blank",
         "--restore-last-session",
-        "about:blank",
+        fresh,
     ]
+    assert not list(sessions.glob("Session_*"))
     # A crash before Preferences was updated must not create a restore loop.
     assert launches(ended, ["Session_1"], exits=("startup-crash",)) == ["--restore-last-session", "about:blank"]
-    # Wrapper never writes into the profile.
+    # Session files are left to Chromium.
     assert sorted(p.name for p in sessions.iterdir()) == ["Session_1"]
+    # A blank launch alone after a crash leaves Chromium waiting for the
+    # restore prompt and suspends saving new tabs (#671).
+    crashed = '{"profile":{"exit_type":"Crashed"},"other":[1.00,"Crashed"]}'
+    encrypted = prefs.parent / "Sessions_Encrypted"
+    history = prefs.parent / "History"
+
+    def mixed_files():
+        encrypted.mkdir()
+        (encrypted / "Session_3").write_bytes(b"SNSS")
+        history.write_bytes(b"history")
+
+    assert launches(crashed, ["Session_1", "Session_2", "Tabs_1"], controlled=True, setup=mixed_files) == [fresh]
+    assert list(sessions.iterdir()) == [sessions / "Tabs_1"]
+    assert not list(encrypted.iterdir())
+    assert history.read_bytes() == b"history"
+    assert prefs.read_text() == crashed
+    assert not marker.exists()
+    assert launches(ended, ["Session_1"], exits=("Crashed",)) == ["--restore-last-session", fresh]
+    assert '"exit_type":"Crashed"' in prefs.read_text()
+    assert launches(crashed, ["Session_1"], exits=("startup-crash",)) == [fresh, fresh]
+    assert not list(sessions.glob("Session_*"))
+    # Unexpected input must leave both the exit type and the session alone.
+    for unsafe in (lambda: (profile_dir / "Profile 1").mkdir(),
+                   lambda: encrypted.symlink_to(sessions),
+                   lambda: (sessions / "Session_2").symlink_to(prefs),
+                   lambda: os.link(prefs, prefs.parent / "link"),
+                   lambda: (sessions / "Session_2").write_bytes(b"custom")):
+        assert launches(crashed, ["Session_1"], setup=unsafe) == ["about:blank"]
+        assert prefs.read_text() == crashed
+        assert (sessions / "Session_1").read_bytes() == b"SNSS"
+    for extra in ('"session":{"restore_on_startup":1}', '"session":{"restore_on_startup":4}',
+                  '"session":{"restore_on_startup":5}'):
+        custom = crashed[:-1] + ',' + extra + '}'
+        assert launches(custom, ["Session_1"], controlled=True) == ["about:blank"]
+        assert prefs.read_text() == custom
+        assert (sessions / "Session_1").exists()
+    for malformed in (crashed[:-1], '{"other":{"exit_type":"Crashed"}}'):
+        assert launches(malformed, ["Session_1"]) == ["about:blank"]
+        assert prefs.read_text() == malformed
     # Live profile owner (e.g. guestd cold-started an external link) is waited out, not handed our arguments.
     assert 'readlink "$profile/SingletonLock"' in chromium_src
     assert 'readlink "/proc/$pid/exe"' in chromium_src

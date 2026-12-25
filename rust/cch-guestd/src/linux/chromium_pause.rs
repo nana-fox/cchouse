@@ -66,6 +66,9 @@ const SHUTDOWN_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
 /// Side effects on the guest user's Chromium, split out so the lease state machine is testable.
 pub(crate) trait ChromiumHost: Send + Sync + 'static {
     fn resume_wrappers(&self);
+    /// Stop wrappers and signal the main process. True means a marker is pending.
+    fn start_export_quit(&self) -> impl Future<Output = io::Result<bool>> + Send;
+    fn finish_export_quit(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn quiesce(&self, for_export: bool) -> impl Future<Output = io::Result<()>> + Send;
     fn shutdown_for_poweroff(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn read_version(&self) -> impl Future<Output = io::Result<Option<String>>> + Send;
@@ -142,7 +145,7 @@ impl ChromiumPauseController {
 }
 
 impl<H: ChromiumHost> ChromiumPauseController<H> {
-    fn with_host(host: H) -> Arc<Self> {
+    pub(super) fn with_host(host: H) -> Arc<Self> {
         Arc::new(Self {
             host,
             op_lock: AsyncMutex::new(()),
@@ -216,17 +219,29 @@ impl<H: ChromiumHost> ChromiumPauseController<H> {
         };
         // Declared after `_op`, so a failed or dropped request rolls back before the next one runs.
         let mut rollback = PauseRollback {
-            controller: self,
+            controller: Arc::clone(self),
             generation,
             armed: true,
         };
 
+        if for_export && self.host.start_export_quit().await.map_err(|_| export_refused())? {
+            // After HUP the browser may exit even if the channel disappears.
+            // Keep the rollback guard in the bounded exit/marker task. Dropping
+            // the handle then rolls back *after* that task, never issuing a lease.
+            rollback = tokio::spawn(async move {
+                rollback.controller.host.finish_export_quit().await?;
+                Ok::<_, io::Error>(rollback)
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|_| export_refused())?;
+        }
         if let Err(error) = self.host.quiesce(for_export).await {
             if for_export {
                 // Only acknowledge a refused export before a lease exists. Drop
                 // the rollback guard first so the wrapper is free to run again.
                 drop(rollback);
-                return Err(io::Error::other("chromium_export_refused"));
+                return Err(export_refused());
             }
             return Err(error);
         }
@@ -321,21 +336,27 @@ impl<H: ChromiumHost> ChromiumPauseController<H> {
                 PausePhase::Pausing { generation: pausing } if pausing == generation
             )
         {
+            // On disconnect the request's operation lock may already be gone.
+            // Keep admission closed until the wrappers have been resumed.
+            if !self.shutting_down.load(Ordering::Acquire) {
+                self.host.resume_wrappers();
+            }
             state.phase = PausePhase::Idle;
-        }
-        if !self.shutting_down.load(Ordering::Acquire) {
-            self.host.resume_wrappers();
         }
     }
 }
 
-struct PauseRollback<'a, H: ChromiumHost> {
-    controller: &'a ChromiumPauseController<H>,
+fn export_refused() -> io::Error {
+    io::Error::other("chromium_export_refused")
+}
+
+struct PauseRollback<H: ChromiumHost> {
+    controller: Arc<ChromiumPauseController<H>>,
     generation: u64,
     armed: bool,
 }
 
-impl<H: ChromiumHost> Drop for PauseRollback<'_, H> {
+impl<H: ChromiumHost> Drop for PauseRollback<H> {
     fn drop(&mut self) {
         if self.armed {
             self.controller.rollback(self.generation);
@@ -439,27 +460,34 @@ impl ChromiumHost for GuestChromium {
         resume_matching_wrappers(self.user.uid());
     }
 
-    async fn quiesce(&self, for_export: bool) -> io::Result<()> {
+    async fn start_export_quit(&self) -> io::Result<bool> {
         let uid = self.user.uid();
         stop_matching_wrappers(uid);
-        if for_export {
-            // Never seal a snapshot taken after an unverified/forced browser quit.
-            // The caller owns a reversible pause, not a poweroff. Rollback thaws
-            // the wrapper on error or cancellation, just like a normal resume.
-            if !find_chromium_processes(uid).is_empty() {
-                sleep(SESSION_FLUSH_WINDOW).await;
-                // An older wrapper can still resume after the lease. Flush
-                // cookies but never leave it a marker it cannot consume.
-                let restore = can_restore(&find_wrapper_pids(uid));
-                if signal_main(&LinuxProcessOps { uid })? {
-                    self.wait_for_exit(TERM_WAIT).await?;
-                    if restore {
-                        // A reversible export is not on the ACPI deadline.
-                        self.mark_restore(Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        } else {
+        if find_chromium_processes(uid).is_empty() {
+            return Ok(false);
+        }
+        sleep(SESSION_FLUSH_WINDOW).await;
+        let restore = can_restore(&find_wrapper_pids(uid));
+        if !signal_main(&LinuxProcessOps { uid })? {
+            return Ok(false);
+        }
+        // Older wrappers cannot consume a marker. Still require a clean exit.
+        if !restore {
+            self.wait_for_exit(TERM_WAIT).await?;
+        }
+        Ok(restore)
+    }
+
+    async fn finish_export_quit(&self) -> io::Result<()> {
+        self.wait_for_exit(TERM_WAIT).await?;
+        self.mark_restore(Duration::from_secs(1)).await;
+        Ok(())
+    }
+
+    async fn quiesce(&self, for_export: bool) -> io::Result<()> {
+        let uid = self.user.uid();
+        if !for_export {
+            stop_matching_wrappers(uid);
             terminate_chromium_processes(uid, PAUSE_TERMINATE_BUDGET).await?;
         }
 
@@ -895,6 +923,14 @@ mod tests {
     impl ChromiumHost for FakeHost {
         fn resume_wrappers(&self) {
             self.resumes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn start_export_quit(&self) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        async fn finish_export_quit(&self) -> io::Result<()> {
+            unreachable!()
         }
 
         async fn quiesce(&self, for_export: bool) -> io::Result<()> {

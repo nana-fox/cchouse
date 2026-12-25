@@ -186,11 +186,14 @@ extension AccountBackupCoordinator {
                     // guestd has rolled back and issued no lease. Normal cleanup
                     // thaws the desktop and stops only a temporary export boot.
                     try Task.checkCancellation()
+                    NSLog("cchouse: export browser pause failed (refused)")
                     throw BackupError.browserPauseRefused(error)
                 } catch {
                     // The guest may have paused without returning a lease.
                     // Keep the original failure through the mandatory stop.
-                    throw PauseFailure(error)
+                    let failure = PauseFailure(error)
+                    NSLog("cchouse: export browser pause failed (%@)", failure.description)
+                    throw failure
                 }
                 activeLeaseToken = lease.token
 
