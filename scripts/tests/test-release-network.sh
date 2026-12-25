@@ -38,7 +38,7 @@ elif event == "submit":
     Path("upload-name").write_text(Path(sys.argv[3]).name)
     if case in {"lost", "missing", "delayed", "unknown", "bad-history", "ambiguous", "resubmit-lost"} and count == 0:
         fail("connection lost")
-    if case == "bad-auth":
+    if case in {"bad-auth", "resubmit-denied"}:
         fail("HTTP status code: 401. Invalid credentials.")
     print(json.dumps({"id": os.environ["SUB_ID"]}), flush=True)
     if case == "id-before-loss":
@@ -57,7 +57,7 @@ elif event == "info":
     assert sys.argv[3] == os.environ["SUB_ID"]
     if case == "wait-lost" and count == 0:
         fail("connection lost")
-    status = "Invalid" if case == "rejected" else "In Progress" if case in {"pending", "resubmit-lost"} else "Accepted"
+    status = "Invalid" if case == "rejected" else "In Progress" if case in {"pending", "resubmit-lost", "resubmit-denied"} else "Accepted"
     print(json.dumps({"id": sys.argv[3], "status": status}))
 else:
     sys.exit(99)
@@ -97,16 +97,23 @@ run id-before-loss 0 'submit info' notarize candidate.dmg fixture
 run wait-lost 0 'submit info info' notarize candidate.dmg fixture
 run rejected 1 'submit info' notarize candidate.dmg fixture
 run pending 1 "submit$(printf ' info%.0s' {1..60})" notarize candidate.dmg fixture
-# A lost resubmission must not leave the previous ID available for another upload.
+# A lost resubmission can still wait on the original ID, but must not allow another upload.
 mkdir -m 700 notary
 printf 'fixture\n' >notary/inputs
 digest="$(shasum -a 256 <candidate.dmg | awk '{print $1}')"
 run pending 1 "submit$(printf ' info%.0s' {1..60})" notarize candidate.dmg fixture new "$digest"
 run resubmit-lost 1 'info submit history' notarize candidate.dmg fixture resubmit "$digest"
 grep -Fq 'Submission unknown' log
-[ ! -e notary/submission ]
-run ok 1 '' notarize candidate.dmg fixture resubmit "$digest"
+run resubmit-lost 1 '' notarize candidate.dmg fixture resubmit "$digest"
+run ok 0 'info' notarize candidate.dmg fixture wait "$digest"
+# An explicit authorization refusal did not start a second submission.
+mv notary accepted
+mkdir -m 700 notary
+cp accepted/inputs notary/inputs
 run pending 1 "submit$(printf ' info%.0s' {1..60})" notarize candidate.dmg fixture new "$digest"
+run resubmit-denied 1 'info submit' notarize candidate.dmg fixture resubmit "$digest"
+grep -Fq 'notary upload denied' log
+run ok 0 'info' notarize candidate.dmg fixture wait "$digest"
 # Even an explicit request cannot resubmit an already accepted image.
 run ok 0 'info' notarize candidate.dmg fixture resubmit "$digest"
 for action in staple validate; do

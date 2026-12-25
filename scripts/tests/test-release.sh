@@ -316,6 +316,8 @@ elif tool == "xcrun":
             status = "Invalid"
         print(json.dumps({"id": args[2], "status": status}))
     elif args[:2] == ["stapler", "staple"]:
+        if case == "notary-staple-fails":
+            sys.exit(68)
         with open(args[2], "ab") as image:
             image.write(b" stapled")
     else:
@@ -1650,6 +1652,9 @@ STUB_PY
     def check_notary_resume():
         origin = "notary-timeout"
         output = notary_timeout(origin)
+        failed = resume(origin, "notary-staple-fails", **notary_env)
+        refused(failed, "stapler staple failed", 0)
+        assert "Candidate retained" in failed[0].stderr and (output / name).read_bytes() == b"dmg"
         outcome = resume(origin, "notary-accepted", **notary_env)
         published(outcome, 1)
         events = outcome[1]
@@ -1676,6 +1681,7 @@ STUB_PY
         def blocked(case="notary-accepted"):
             outcome = resume(origin, case, flags=("--resubmit-notary",), **notary_env)
             refused(outcome, "", 0)
+            assert "Candidate retained" not in outcome[0].stderr
             assert not any(e[0] == "xcrun" for e in outcome[1]), outcome
 
         blocked("resume-other-commit")

@@ -455,6 +455,10 @@ cleanup() {
   if [ -z "$mnt" ] && [ -n "$work" ]; then rm -rf -- "$work" || status=1; fi
   if [ -z "$mnt" ] && [ -n "$build_work" ]; then rm -rf -- "$build_work" || status=1; fi
   if [ -n "$release_log" ]; then
+    if [ "$phase" = notarization ] && [ -f "$pending/submission" ] && grep -q '^Notary submission ID ' "$release_log" &&
+       [ -f "$dmg" ] && [ ! -L "$dmg" ] && [ "$(sha256 "$dmg")" = "$digest" ]; then
+      checkpoint_ready=yes
+    fi
     finish_phase || status=1
     local elapsed=$((SECONDS - started))
     printf '%s TOTAL %ss (%s) status=%s\n' "$(date -u +%FT%TZ)" "$elapsed" "$phase_times" "$status" >>"$release_log" || status=1
@@ -466,7 +470,6 @@ cleanup() {
     fi
     echo "Release log: $release_log"
   fi
-  if [ -n "$notary_action" ] && [ -f "$pending/submission" ]; then checkpoint_ready=yes; fi
   if [ "$status" -ne 0 ] && [ "$checkpoint_ready" = yes ] && [ "$promoted" = no ]; then
     printf 'Candidate retained. Resume with: %q %q --resume --out %q\n' "$ROOT/scripts/release.sh" "$tag" "$out" >&2
   fi
@@ -890,6 +893,7 @@ if [ "$recovery" = no ] || [ -n "$notary_action" ]; then
     write_checkpoint >"$work/release-state"
     mv "$work/release-state" "$out/release-state"
     checkpoint_ready=yes
+    mv "$pending/submission" "$work/completed-submission"
   fi
 fi
 begin_phase image-check
