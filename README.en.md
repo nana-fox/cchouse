@@ -20,7 +20,7 @@ Free and open source. No sign-up or telemetry. You need a Mac with an M-series c
 
 1. **Install**: [download the `.dmg`](https://github.com/nana-fox/cchouse/releases/latest), drag cchouse into **Applications**, open it and wait for first-time setup to finish.
 2. **Create an environment**: choose **Local Network** (本机网络) to try it out. If you have your own proxy link, choose **Dedicated network** (独立网络) and paste it.
-3. **Sign in to Claude**: use **Browser** (浏览器) for the web app, or click **Sign in to Claude** (登录 Claude) for Claude Code. To work on a project, add its folder in **Overview** (概览).
+3. **Sign in to Claude**: for the web app, close the setup window and sign in under **Browser** (浏览器). For Claude Code, click **Sign in to Claude** (登录 Claude) on the final setup screen or run `claude` in **Terminal** (终端). To work on a project, add its folder in **Overview** (概览).
 
 You can also install from the command line:
 

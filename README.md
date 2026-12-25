@@ -20,7 +20,7 @@
 
 1. **安装**：[下载 `.dmg`](https://github.com/nana-fox/cchouse/releases/latest)，把 cchouse 拖到「应用程序」，打开后等待首次准备完成。
 2. **新建环境**：先试用就选「本机网络」。有自己的线路就选「独立网络」，粘贴网络链接。
-3. **登录 Claude**：网页版在「浏览器」登录，Claude Code 点「登录 Claude」。要处理项目，再到「概览」添加文件夹。
+3. **登录 Claude**：网页版先关掉创建窗口再到「浏览器」登录，Claude Code 在创建完成页点「登录 Claude」或在「终端」运行 `claude`。要处理项目，再到「概览」添加文件夹。
 
 也可以用命令安装：
 
