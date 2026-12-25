@@ -5,6 +5,7 @@ python3 -I - "$ROOT" <<'PY'
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -208,6 +209,17 @@ printf '%s\\n' "$*" >> "{chrome_log}"
 next=$(head -n 1 "{plan}")
 tail -n +2 "{plan}" > "{plan}.rest" && mv "{plan}.rest" "{plan}"
 if [ "$next" = startup-crash ]; then exit 139; fi
+if [ "$next" = killed ]; then kill -KILL $$; fi
+if [ "$next" = poweroff ]; then
+  # No Preferences write. Kill the isolated wrapper and browser together.
+  ls -d "$HOME"/.cch-restore-session* > "{tmp}/at-launch" 2>/dev/null
+  kill -KILL 0
+fi
+if [ "$next" = new-marker ]; then
+  # guestd can mark the next session while the wrapper is still suspended.
+  mkdir "$HOME/.cch-restore-session" || exit 1
+  next=
+fi
 if [ -n "$next" ]; then
   printf '{{"profile":{{"exit_type":"%s","exited_cleanly":true}}}}' "$next" > "{prefs}"
 else
@@ -240,6 +252,9 @@ fi
             (sessions / name).write_bytes(b"SNSS")
         if setup:
             setup()
+        return run_sequence(exits)
+
+    def run_sequence(exits=()):
         plan.write_text("".join(f"{value}\n" for value in exits))
         if chrome_log.exists():
             chrome_log.unlink()
@@ -247,9 +262,10 @@ fi
         res = subprocess.run(
             ["sh", str(sequence_copy)],
             env=dict(base_env, CCH_X_SESSION_TOKEN="restore-token", CCH_IME_DIR=str(ime_dir)),
+            start_new_session=True,
             timeout=10,
         )
-        assert res.returncode == 0
+        assert res.returncode == (-signal.SIGKILL if "poweroff" in exits else 0)
         # Arguments after the fixed flag set: the restore/blank choice of each launch.
         tail_args = []
         for line in chrome_log.read_text().splitlines():
@@ -274,6 +290,30 @@ fi
     normal = '{"profile":{"exit_type":"Normal"}}'
     assert launches(normal, ["Session_1"], exits=("Normal",), controlled=True) == ["--restore-last-session", "about:blank"]
     assert not marker.exists()
+    for failure in ("startup-crash", "killed"):
+        assert launches(normal, ["Session_1"], exits=(failure,), controlled=True) == [
+            "--restore-last-session", "about:blank"]
+        assert run_sequence() == ["about:blank"]
+    assert launches(normal, ["Session_1"], exits=("poweroff",), controlled=True) == ["--restore-last-session"]
+    assert (tmp / "at-launch").read_text().splitlines() == [str(marker) + ".pending"]
+    assert prefs.read_text() == normal
+    assert run_sequence(("poweroff",)) == ["--restore-last-session"]
+    assert run_sequence() == ["--restore-last-session"]
+    assert run_sequence() == ["about:blank"]
+    # A different browser updated Preferences after the interrupted launch.
+    assert launches(normal, ["Session_1"], exits=("poweroff",), controlled=True) == ["--restore-last-session"]
+    prefs.write_text(normal)
+    assert run_sequence() == ["about:blank"]
+    assert launches(normal, ["Session_1"], exits=("new-marker",), controlled=True) == ["--restore-last-session"]
+    assert marker.is_dir()
+    assert run_sequence() == ["--restore-last-session"]
+    # Poweroff while the wrapper is stopped: the new marker supersedes the stale pending one.
+    assert launches(normal, ["Session_1"], exits=("poweroff",), controlled=True) == ["--restore-last-session"]
+    prefs.write_text(normal)
+    marker.mkdir()
+    os.utime(marker, ns=(prefs.stat().st_mtime_ns,) * 2)
+    assert run_sequence() == ["--restore-last-session"]
+    assert run_sequence() == ["about:blank"]
     assert launches(normal, [], controlled=True) == ["about:blank"]
     assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"], controlled=True) == [fresh]
     assert not list(sessions.glob("Session_*"))
@@ -346,7 +386,17 @@ fi
     # Live profile owner (e.g. guestd cold-started an external link) is waited out, not handed our arguments.
     assert 'readlink "$profile/SingletonLock"' in chromium_src
     assert 'readlink "/proc/$pid/exe"' in chromium_src
-    assert '"/usr/lib/chromium/chromium (deleted)") sleep 1; continue ;;' in chromium_src
+    readlink = stubs / "readlink"
+    readlink.write_text(f"""#!/bin/sh
+case "$1" in
+  */SingletonLock) test ! -e "{tmp}/waited" && echo guest-123 ;;
+  /proc/123/exe) touch "{tmp}/waited"; echo "{sequence_stub} (deleted)" ;;
+esac
+""")
+    readlink.chmod(0o755)
+    assert launches(normal, ["Session_1"], controlled=True) == ["about:blank"]
+    assert (tmp / "waited").exists()
+    readlink.unlink()
 
     # 4. openbox-rc.xml: Chromium browser windows fullscreen/undecorated, pop-ups decorated/floating/centered.
     import xml.etree.ElementTree as ET

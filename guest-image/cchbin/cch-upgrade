@@ -35,6 +35,7 @@ LEGACY = {
         "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650",
         "1da4851c653b26b0889ce5046f462668042725adc4cec37d812a59dfb2e233dd",
         "4d6b80b964337dd71e371449d4ab8df8d1bf65838d48da805f6a0b694e6e1ce3",
+        "0f04da4a52ba96fc168f2953403fec49984b6746642db67da595b15a08ec8029",
     ),
     "cch-desktop-session-probe": (
         "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
@@ -177,6 +178,7 @@ def pending_files(files):
         if path.name == "cch-chromium" and hashlib.sha256(current).hexdigest() in (
             "4d6b80b964337dd71e371449d4ab8df8d1bf65838d48da805f6a0b694e6e1ce3",
             "0f04da4a52ba96fc168f2953403fec49984b6746642db67da595b15a08ec8029",
+            "1c8fc82ab883db8995232ab8ec3503437931eaaa86674f31d814d8d9c66601bb",
         ):
             continue
         if current != data:
