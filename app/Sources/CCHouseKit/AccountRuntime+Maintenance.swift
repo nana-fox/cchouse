@@ -148,7 +148,17 @@ extension AccountRuntime {
             if operation == owner {
                 do {
                     let settled = try store.recoverAccount(id, owner: owner)
-                    if let settled { config = settled }
+                    if let settled {
+                        config = settled
+                        // Keep the v1 commit unchanged. Only after retirement can
+                        // a previously recorded hint follow the verified full upgrade.
+                        if system, settled.effectiveBaseDiskID == manifest.diskID, settled.browserVersion != nil,
+                           let target = upgrade.browserTarget, target != settled.browserVersion,
+                           let disk = try? ProvisioningMedia.fingerprint(paths.disk(id)),
+                           let corrected = try? store.recordInstalledBrowser(target, before: settled, disk: disk, owner: owner) {
+                            config = corrected
+                        }
+                    }
                     safeToBoot = !maintenanceStarted || settled != nil
                 } catch { failure = error }
                 desktopApps.refreshRegistration()

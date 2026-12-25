@@ -479,6 +479,22 @@ final class AccountUpgradeTests: XCTestCase {
     }
 
     @MainActor
+    func testFullCommitReconcilesExistingBrowserHintAfterJournalRetirement() async throws {
+        let store = try fixture()
+        var config = try store.load(id)
+        config.browserVersion = first
+        try FileOps.writeAtomically(config.encoded(), to: store.paths.configFile(id), mode: 0o600)
+        let rt = try runtime(store)
+        rt.runUpgradeForTesting = { _ in
+            .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+        }
+        await ordinaryBoot(rt)
+        XCTAssertFalse(store.transactionPending(id))
+        XCTAssertEqual(try store.load(id).browserVersion, latest)
+        XCTAssertEqual(try store.load(id).effectiveBaseDiskID, rt.upgradeManifest()?.diskID)
+    }
+
+    @MainActor
     func testBrowserModifiedSystemStillGetsIndependentUpdate() async throws {
         let store = try fixture(), rt = try runtime(store)
         var runs = 0

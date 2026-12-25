@@ -313,7 +313,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         let file = cacheFile(artifact)
         guard let input = try? ComponentFiles.openRegular(file, flags: O_RDONLY, privateFile: true) else { return nil }
         defer { try? input.close() }
-        guard try verify(input, artifact: artifact) else { return nil }
+        guard try Self.verify(input, artifact: artifact) else { return nil }
         try ComponentFiles.makePrivate(input)
         return file
     }
@@ -368,11 +368,26 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
             try? output.close()
             try? ComponentFiles.remove(staged)
         }
-        guard try verify(input, artifact: artifact, copyingTo: output) else { throw Failure.invalidPackagesIndex }
+        guard try Self.verify(input, artifact: artifact, copyingTo: output) else { throw Failure.invalidPackagesIndex }
         return try publish(staged, handle: output, artifact: artifact)
     }
 
-    private func verify(_ input: FileHandle, artifact: Artifact, copyingTo output: FileHandle? = nil) throws -> Bool {
+    /// Do not queue behind an in-flight transfer. Check bytes on the open
+    /// descriptor, so a concurrent cache hit reapplying mode 0600 cannot
+    /// invalidate the read. Staging verifies the private copy again.
+    static func browserPackagesCached(_ upgrade: AccountUpgrade) async -> Bool {
+        guard upgrade.browserTarget != nil else { return false }
+        for package in upgrade.packages {
+            let file = upgrade.paths.downloadsSHA256Dir.appendingPathComponent(package.sha256)
+            guard let input = try? ComponentFiles.openRegular(file, flags: O_RDONLY, privateFile: true) else { return false }
+            defer { try? input.close() }
+            let artifact = Artifact(hash: package.sha256, size: package.sizeBytes)
+            guard (try? verify(input, artifact: artifact)) == true else { return false }
+        }
+        return true
+    }
+
+    private static func verify(_ input: FileHandle, artifact: Artifact, copyingTo output: FileHandle? = nil) throws -> Bool {
         guard try ComponentFiles.size(of: input) == artifact.size else { return false }
         try input.seek(toOffset: 0)
         var digest = SHA256()
@@ -444,7 +459,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         var start = try ComponentFiles.size(of: handle)
         if start == artifact.size {
             tracker.update(index, stage: .verifying, confirmed: false)
-            if try verify(handle, artifact: artifact) {
+            if try Self.verify(handle, artifact: artifact) {
                 let result = try publish(staged, handle: handle, artifact: artifact)
                 tracker.update(index, stage: .verifying, complete: true, confirmed: true)
                 return result
@@ -461,7 +476,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                 tracker.update(index, stage: .downloading, received: bytes, payload: payloadBytes, confirmed: true)
             }
             tracker.update(index, stage: .verifying, confirmed: true)
-            guard try verify(handle, artifact: artifact) else { throw ComponentTransfer.Failure.checksum }
+            guard try Self.verify(handle, artifact: artifact) else { throw ComponentTransfer.Failure.checksum }
             let file = try publish(staged, handle: handle, artifact: artifact)
             tracker.update(index, stage: .verifying, complete: true, confirmed: true)
             return file

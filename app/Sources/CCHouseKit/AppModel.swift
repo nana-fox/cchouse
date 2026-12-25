@@ -929,7 +929,7 @@ final class AppModel: ObservableObject {
         }
         rt.browserManifest = { [weak self] in self?.baseSetup?.manifest }
         rt.browserPackagesReady = { [weak self] upgrade in
-            if await upgrade.browserPackagesCached() { return true }
+            if await ComponentDownloader.browserPackagesCached(upgrade) { return true }
             self?.baseSetup?.cacheBrowserPackages(upgrade)
             return false
         }

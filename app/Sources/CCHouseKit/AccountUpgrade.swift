@@ -181,18 +181,6 @@ struct AccountUpgrade: Sendable {
         return versions.count == 1 ? versions.first : nil
     }
 
-    /// Peek at completed artifacts only. Waiting for the downloader's permit could
-    /// hold up a cold boot for the entire duration of a background transfer.
-    func browserPackagesCached() async -> Bool {
-        guard browserTarget != nil else { return false }
-        for package in packages {
-            let file = paths.downloadsSHA256Dir.appendingPathComponent(package.sha256)
-            guard (try? ProvisioningMedia.fingerprint(file).size) == package.sizeBytes,
-                  (try? ProvisioningMedia.sha256(file)) == package.sha256 else { return false }
-        }
-        return true
-    }
-
     private struct Attempt: Codable {
         let update: AccountTxn.BrowserUpdate
         let date: Date
