@@ -35,8 +35,10 @@ final class PluginDirectory {
                 if fstatat(fd, first, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFLNK {
                     let expected = Array("private/\(first)".utf8)
                     var target = [UInt8](repeating: 0, count: expected.count + 1)
-                    let count = target.withUnsafeMutableBytes {
-                        readlinkat(fd, first, $0.bindMemory(to: CChar.self).baseAddress, $0.count)
+                    let count = target.withUnsafeMutableBytes { raw in
+                        raw.withMemoryRebound(to: CChar.self) { chars in
+                            readlinkat(fd, first, chars.baseAddress, chars.count)
+                        }
                     }
                     guard info.st_uid == 0, count == expected.count,
                           target.prefix(expected.count).elementsEqual(expected)
@@ -210,8 +212,10 @@ enum PluginFiles {
         let provenance = Array("com.apple.provenance\0".utf8)
         var attributes = [UInt8](repeating: 0, count: provenance.count)
         // Not `&attributes`: Swift 6.2.1 passes a [UInt8] variable's own address to a `char *` (#672).
-        let count = attributes.withUnsafeMutableBytes {
-            flistxattr(fd, $0.bindMemory(to: CChar.self).baseAddress, $0.count, XATTR_SHOWCOMPRESSION)
+        let count = attributes.withUnsafeMutableBytes { raw in
+            raw.withMemoryRebound(to: CChar.self) { chars in
+                flistxattr(fd, chars.baseAddress, chars.count, XATTR_SHOWCOMPRESSION)
+            }
         }
         guard count == 0 || (count == provenance.count && attributes == provenance)
         else { throw PluginStoreError.pluginInvalid }

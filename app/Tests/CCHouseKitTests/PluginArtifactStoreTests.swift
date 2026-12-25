@@ -1263,39 +1263,58 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
     }
 
-    /// Issue #672: Swift 6.2.1 passed the address of the array variable, not its bytes, to `flistxattr`.
-    func testPlainMetadataAllowsOnlyTheProvenanceAttribute() throws {
-        func attributes(_ fd: Int32) -> [String] {
-            var names = [CChar](repeating: 0, count: 4096)
-            let count = flistxattr(fd, &names, names.count, XATTR_SHOWCOMPRESSION)
-            XCTAssertGreaterThanOrEqual(count, 0)
-            return names.prefix(max(count, 0)).split(separator: 0).map { String(decoding: $0.map(UInt8.init(bitPattern:)), as: UTF8.self) }
+    private func attributeNames(_ fd: Int32) -> [String]? {
+        var names = [CChar](repeating: 0, count: 4096)
+        let count = flistxattr(fd, &names, names.count, XATTR_SHOWCOMPRESSION)
+        guard count >= 0 else { return nil }
+        return names.prefix(count).split(separator: 0).map { String(decoding: $0.map(UInt8.init(bitPattern:)), as: UTF8.self) }
+    }
+
+    private func assertMetadataRejected(_ fd: Int32, line: UInt = #line) {
+        XCTAssertThrowsError(try PluginFiles.requirePlainMetadata(fd), line: line) {
+            XCTAssertEqual($0 as? PluginStoreError, .pluginInvalid, line: line)
         }
-        func assertRejected(_ fd: Int32, line: UInt = #line) {
-            XCTAssertThrowsError(try PluginFiles.requirePlainMetadata(fd), line: line) {
-                XCTAssertEqual($0 as? PluginStoreError, .pluginInvalid, line: line)
+    }
+
+    // Issue #672: Swift 6.2.1 passed the address of the array variable, not its bytes, to `flistxattr`.
+    // macOS may add provenance to files a test creates, so the first two samples are system directories;
+    // their attributes belong to the host, and a host that differs only skips that sample.
+    func testPlainMetadataAcceptsNoAttributes() throws {
+        let directory = PluginDirectory(fd: open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        guard attributeNames(directory.fd) == [] else { throw XCTSkip("/ has extended attributes on this host") }
+        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(directory.fd))
+    }
+
+    func testPlainMetadataRejectsForeignAttributeThatFitsTheBuffer() throws {
+        let directory = PluginDirectory(fd: open("/usr", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        guard attributeNames(directory.fd) == ["com.apple.rootless"] else {
+            throw XCTSkip("/usr does not carry only com.apple.rootless on this host")
+        }
+        assertMetadataRejected(directory.fd)
+    }
+
+    func testPlainMetadataAllowsOnlyTheProvenanceAttribute() throws {
+        let provenance = "com.apple.provenance"
+        let root = try XCTUnwrap(PluginDirectory.openRoot(try paths().root, prepare: false))
+        let file = try root.createFile("created")
+        if attributeNames(file.fileDescriptor) == [] {
+            guard fsetxattr(file.fileDescriptor, provenance, "", 0, 0, 0) == 0 else {
+                throw XCTSkip("this host refuses to set \(provenance): errno \(errno)")
             }
         }
-        // System directories: macOS adds provenance to whatever a test creates, so only these show
-        // no attribute at all, and a foreign one short enough to fit the buffer.
-        let plain = PluginDirectory(fd: open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
-        XCTAssertEqual(attributes(plain.fd), [])
-        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(plain.fd))
-        let foreign = PluginDirectory(fd: open("/usr", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
-        XCTAssertEqual(attributes(foreign.fd), ["com.apple.rootless"])
-        assertRejected(foreign.fd)
+        guard attributeNames(file.fileDescriptor) == [provenance] else {
+            throw XCTSkip("no file with only \(provenance) on this host")
+        }
+        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(file.fileDescriptor))
+    }
 
+    func testPlainMetadataRejectsOtherAndOverlongAttributeNames() throws {
         let root = try XCTUnwrap(PluginDirectory.openRoot(try paths().root, prepare: false))
-        let created = try root.createFile("created")
-        _ = fsetxattr(created.fileDescriptor, "com.apple.provenance", "", 0, 0, 0)
-        XCTAssertEqual(attributes(created.fileDescriptor), ["com.apple.provenance"])
-        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(created.fileDescriptor))
-
         for name in ["x", String(repeating: "x", count: 100)] {
             let file = try root.createFile("file-\(name.count)")
             XCTAssertEqual(fsetxattr(file.fileDescriptor, name, "", 0, 0, 0), 0)
-            XCTAssertTrue(attributes(file.fileDescriptor).contains(name))
-            assertRejected(file.fileDescriptor)
+            XCTAssertEqual(attributeNames(file.fileDescriptor)?.contains(name), true)
+            assertMetadataRejected(file.fileDescriptor)
         }
     }
 
