@@ -1126,6 +1126,7 @@ final class AccountDesktopApps {
             if packageLease != nil { try await releasePackageLease() }
             return false
         }
+        var deadline = deadline
         while let remaining = Self.remaining(until: deadline) {
             try Task.checkCancellation()
             guard binding?.vm == vm, runtime.operation == owner else { throw DesktopAppError.busy }
@@ -1138,8 +1139,18 @@ final class AccountDesktopApps {
             } catch {
                 observed = nil
             }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DesktopAppError.packageFailed }
             if let observed, let job = observed.job, job.kind == pending.kind {
+                // Recovery must still be able to record what was installed while offline.
+                if installing, job.state == .succeeded, packageRevoked || !canUseNetwork {
+                    throw DesktopAppError.packageFailed
+                }
                 switch job.state {
+                case .succeeded where pending.kind != .uninstall && observed.state.entry?.install == .incomplete:
+                    // guestd persists success before clearing active_job. Poll the same job
+                    // until its version is visible, never extending either deadline.
+                    deadline = min(deadline, .now.advanced(by: .seconds(5)))
                 case .succeeded, .failed:
                     let entry = observed.state.entry
                     let apps: [DesktopAppRegistration.Installed]

@@ -556,27 +556,56 @@ final class DesktopSpaceFailureTests: XCTestCase {
     }
 
     func testUpgradeKeepsInstallPolicyWhileGuestStagesPackage() async throws {
-        try await checkUpgrade(.staging)
-        try await checkUpgrade(.stateEvent)
+        try await checkPackage(.staging)
+        try await checkPackage(.stateEvent)
     }
 
     func testUpgradeStillWithdrawsPermissionOnInvalidation() async throws {
-        for change in [UpgradeChange.notReady, .network, .revoked, .otherTask, .otherKind, .otherLease, .absent] {
-            try await checkUpgrade(change)
+        for change in [PackageChange.notReady, .network, .revoked, .otherTask, .otherKind, .otherLease, .absent] {
+            try await checkPackage(change)
         }
     }
 
-    private enum UpgradeChange { case staging, stateEvent, notReady, network, revoked, otherTask, otherKind, otherLease, absent }
+    func testInstallWaitsForCompletedJobToPublishItsVersion() async throws {
+        try await checkPackage(.publishing, upgrading: false)
+    }
 
-    private func checkUpgrade(_ change: UpgradeChange) async throws {
-        let h = try await InstallHarness.ready(upgrading: true)
+    func testUpgradeWaitsForCompletedJobToPublishItsVersion() async throws {
+        try await checkPackage(.publishing)
+    }
+
+    func testCompletedJobStillRequiresValidInstallation() async throws {
+        for interrupt in [Publication.offline, .revoked, .cancelled, .timeout, .wrongVersion] {
+            try await checkPackage(.publishing, publication: interrupt)
+        }
+    }
+
+    private enum Publication { case visible, offline, revoked, cancelled, timeout, wrongVersion }
+    private enum PackageChange {
+        case publishing, staging, stateEvent, notReady, network, revoked, otherTask, otherKind, otherLease, absent
+    }
+
+    private func checkPackage(_ change: PackageChange, upgrading: Bool = true,
+                              publication: Publication = .visible) async throws {
+        let h = try await InstallHarness.ready(upgrading: upgrading)
         defer { h.close() }
         let rt = h.rt, guest = h.guest
         rt.desktopApps.guestSpaceExec = { _, _, _ in 0 }
+        func revoke() throws {
+            let file = rt.paths.appIndexStateFile
+            var ledger = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            ledger["revoked"] = [["id": DesktopGuest.appID, "version": h.selection.app.version]]
+            try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: ledger), to: file, mode: 0o600)
+            rt.store.desktopCatalog.reload()
+            XCTAssertEqual(rt.store.desktopCatalog.revocations?.first?.version, h.selection.app.version)
+            rt.desktopApps.catalogChanged()
+        }
+        if publication == .timeout { rt.desktopApps.packageTimeout = .seconds(1) }
         let install = Task { try await rt.desktopApps.install(h.selection) }
         defer { install.cancel() }
         let status = try await guest.request("desktop_status")
-        var old = h.installedSnapshot()
+        var old = upgrading ? h.installedSnapshot() : guest.snapshot(installed: false)
+        for field in ["device", "session", "resource"] { old[field] = "ready" }
         try await guest.reply(status, old)
         let freeze = try await guest.request("desktop_quiesce")
         let lease = try XCTUnwrap(freeze["lease_id"]?.string)
@@ -592,9 +621,10 @@ final class DesktopSpaceFailureTests: XCTestCase {
         old["quiescence"] = guest.clear(lease)
         try await guest.reply(proof, old)
         let submit = try await guest.request("desktop_package")
-        XCTAssertEqual(submit["kind"]?.string, "upgrade")
+        let kind = upgrading ? "upgrade" : "install"
+        XCTAssertEqual(submit["kind"]?.string, kind)
         XCTAssertEqual(submit["job_id"]?.string, lease)
-        let job = ["job_id": lease, "app_id": DesktopGuest.appID, "kind": "upgrade", "state": "running"]
+        let job = ["job_id": lease, "app_id": DesktopGuest.appID, "kind": kind, "state": "running"]
         try await guest.reply(submit, ["job": job])
         let query = try await guest.request("desktop_status")
         var snap = guest.snapshot(incomplete: change != .absent)
@@ -612,16 +642,12 @@ final class DesktopSpaceFailureTests: XCTestCase {
         }
         snap["job"] = job
         switch change {
+        case .publishing:
+            snap["job"] = job.merging(["state": "succeeded"]) { _, new in new }
         case .notReady: snap["resource"] = "unverified"
         case .network: rt.config.network = .offline
         case .revoked:
-            let file = rt.paths.appIndexStateFile
-            var ledger = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
-            ledger["revoked"] = [["id": DesktopGuest.appID, "version": h.selection.app.version]]
-            try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: ledger), to: file, mode: 0o600)
-            rt.store.desktopCatalog.reload()
-            XCTAssertEqual(rt.store.desktopCatalog.revocations?.first?.version, h.selection.app.version)
-            rt.desktopApps.catalogChanged()
+            try revoke()
         case .otherTask:
             let dir = rt.paths.accountDir(rt.id)
             var registration = try XCTUnwrap(DesktopAppRegistration.read(in: dir))
@@ -632,12 +658,33 @@ final class DesktopSpaceFailureTests: XCTestCase {
         case .staging, .stateEvent, .otherLease, .absent: break
         }
         try await guest.reply(query, snap)
-        if change == .staging || change == .stateEvent {
+        if change == .staging || change == .stateEvent || change == .publishing {
             // A new policy before the next poll would invalidate the guest's write permit.
-            let poll = try await guest.request("desktop_status", allowPolicy: false)
+            let poll = try await guest.request("desktop_status", allowPolicy: change == .publishing)
+            XCTAssertEqual(poll["job_id"]?.string, lease)
             var done = h.installedSnapshot(version: h.selection.app.version, digest: h.selection.variant.manifestDigest)
+            switch publication {
+            case .offline: rt.config.network = .offline
+            case .revoked: try revoke()
+            case .cancelled: install.cancel()
+            case .timeout: done = snap
+            case .wrongVersion: done = h.installedSnapshot()
+            case .visible: break
+            }
             done["job"] = job.merging(["state": "succeeded"]) { _, new in new }
             try await guest.reply(poll, done)
+            if publication != .visible {
+                do {
+                    try await install.value
+                    XCTFail("Accepted invalid result: \(publication)")
+                } catch is CancellationError {
+                    XCTAssertEqual(publication, .cancelled)
+                } catch DesktopAppError.packageFailed {
+                    XCTAssertNotEqual(publication, .cancelled)
+                }
+                XCTAssertNotNil(rt.desktopApps.presentation.pending)
+                return
+            }
             try await guest.release(lease)
             try await install.value
             XCTAssertEqual(rt.desktopApps.presentation.installed?.version, h.selection.app.version)
