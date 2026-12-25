@@ -72,6 +72,7 @@ pub(crate) trait ChromiumHost: Send + Sync + 'static {
 
 pub(crate) struct GuestChromium {
     user: Arc<GuestUser>,
+    poweroff_hup_sent: AtomicBool,
 }
 
 #[derive(Default)]
@@ -103,7 +104,10 @@ pub(crate) struct ChromiumPauseController<H: ChromiumHost = GuestChromium> {
 
 impl ChromiumPauseController {
     pub(crate) fn new(user: Arc<GuestUser>) -> Arc<Self> {
-        let host = GuestChromium { user };
+        let host = GuestChromium {
+            user,
+            poweroff_hup_sent: AtomicBool::new(false),
+        };
         // If a previous guestd exited while the cch-chromium loop was SIGSTOP'd, recover it immediately.
         host.resume_wrappers();
         Self::with_host(host)
@@ -116,7 +120,13 @@ impl ChromiumPauseController {
         if self.is_paused() || self.shutting_down.swap(true, Ordering::AcqRel) {
             return Err(io::Error::other("browser busy"));
         }
-        self.host.quit_browser(Duration::from_millis(400)).await
+        if self.host.request_quit()? {
+            // ACPI can race a slow but successful quit. The shutdown inhibitor
+            // owns the final exit check and marker, even if this RPC times out.
+            self.host.poweroff_hup_sent.store(true, Ordering::Release);
+            self.host.wait_for_exit(Duration::from_millis(400)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -315,7 +325,7 @@ impl<H: ChromiumHost> Drop for PauseRollback<'_, H> {
 }
 
 impl GuestChromium {
-    async fn quit_browser(&self, wait: Duration) -> io::Result<()> {
+    fn request_quit(&self) -> io::Result<bool> {
         let uid = self.user.uid();
         let wrappers = find_wrapper_pids(uid);
         // A disk refresh does not upgrade a wrapper that was already running.
@@ -329,16 +339,28 @@ impl GuestChromium {
                 return Err(io::Error::other("chromium wrapper exited"));
             }
         }
-        if quit_main(&LinuxProcessOps { uid }, wait).await? {
-            // Create an empty one-shot marker as the guest user, outside Chromium
-            // and the logical backup. Failure costs tabs, not the cookie flush.
-            let Ok(mut mark) = self.user.command("/usr/bin/mkdir", Spawn::default()) else {
-                return Ok(());
-            };
-            mark.args(["-m", "700", ".cch-restore-session"]);
-            let _ = bounded_output(mark, 256, Duration::from_millis(50)).await;
+        signal_main(&LinuxProcessOps { uid })
+    }
+
+    async fn wait_for_exit(&self, wait: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + wait;
+        while !find_chromium_processes(self.user.uid()).is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::other("chromium quit timed out"));
+            }
+            sleep(remaining.min(Duration::from_millis(20))).await;
         }
         Ok(())
+    }
+
+    async fn mark_restore(&self) {
+        // Created unprivileged, outside Chromium and the logical backup.
+        // Missing the marker costs tabs, not the cookie flush.
+        if let Ok(mut mark) = self.user.command("/usr/bin/mkdir", Spawn::default()) {
+            mark.args(["-m", "700", ".cch-restore-session"]);
+            let _ = bounded_output(mark, 256, Duration::from_millis(150)).await;
+        }
     }
 }
 
@@ -348,8 +370,7 @@ fn supports_restore(cmdline: &[u8]) -> bool {
 
 /// A normal quit flushes NetworkService. Never send HUP to helpers, or
 /// arrange a restore when there was no browser to close.
-async fn quit_main(ops: &impl ProcessOps, wait: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + wait;
+fn signal_main(ops: &impl ProcessOps) -> io::Result<bool> {
     let procs = ops.list();
     if procs.is_empty() {
         return Ok(false);
@@ -364,16 +385,7 @@ async fn quit_main(ops: &impl ProcessOps, wait: Duration) -> io::Result<bool> {
     if !ops.signal(main.pid, libc::SIGHUP) {
         return Err(io::Error::other("chromium main already exited"));
     }
-    loop {
-        if ops.list().is_empty() {
-            return Ok(true);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::other("chromium quit timed out"));
-        }
-        sleep(remaining.min(Duration::from_millis(20))).await;
-    }
+    Ok(true)
 }
 
 impl ChromiumHost for GuestChromium {
@@ -414,8 +426,11 @@ impl ChromiumHost for GuestChromium {
     async fn shutdown_for_poweroff(&self) -> io::Result<()> {
         let uid = self.user.uid();
         stop_matching_wrappers(uid);
-        terminate_chromium_processes(uid, SHUTDOWN_TERMINATE_BUDGET).await?;
+        let exit = terminate_chromium_processes(uid, SHUTDOWN_TERMINATE_BUDGET).await?;
         stop_matching_wrappers(uid);
+        if self.poweroff_hup_sent.swap(false, Ordering::AcqRel) && exit == BrowserExit::Unforced {
+            self.mark_restore().await;
+        }
         sync_filesystem().await
     }
 
@@ -509,7 +524,13 @@ impl ProcessOps for LinuxProcessOps {
     }
 }
 
-async fn terminate_chromium_processes(uid: u32, budget: TerminateBudget) -> io::Result<()> {
+#[derive(Debug, Eq, PartialEq)]
+enum BrowserExit {
+    Unforced,
+    Killed,
+}
+
+async fn terminate_chromium_processes(uid: u32, budget: TerminateBudget) -> io::Result<BrowserExit> {
     let ops = LinuxProcessOps { uid };
     terminate_chromium_processes_with(&ops, budget).await
 }
@@ -517,10 +538,10 @@ async fn terminate_chromium_processes(uid: u32, budget: TerminateBudget) -> io::
 async fn terminate_chromium_processes_with<O: ProcessOps>(
     ops: &O,
     budget: TerminateBudget,
-) -> io::Result<()> {
+) -> io::Result<BrowserExit> {
     let mut initial = ops.list();
     if initial.is_empty() {
-        return Ok(());
+        return Ok(BrowserExit::Unforced);
     }
     let started = Instant::now();
     while !budget.session_flush.is_zero() && initial.iter().any(|proc| proc.is_main) {
@@ -532,7 +553,7 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
         // Never signal PIDs observed before the wait.
         initial = ops.list();
         if initial.is_empty() {
-            return Ok(());
+            return Ok(BrowserExit::Unforced);
         }
     }
 
@@ -545,8 +566,8 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
     let mut stragglers_termed = false;
 
     if !mains.is_empty() {
-        // Last resort on poweroff: SIGTERM ends the session, but cannot guarantee
-        // a cookie flush. Still leave teardown of helpers to the main process first.
+        // Best effort: after HUP the signal thread may already be gone.
+        // logind also requests shutdown; keep the hard kill deadline below.
         for pid in mains {
             ops.signal(pid, libc::SIGTERM);
             termed_pids.insert(pid);
@@ -565,7 +586,7 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
     loop {
         let remaining = ops.list();
         if remaining.is_empty() {
-            return Ok(());
+            return Ok(BrowserExit::Unforced);
         }
         let now = Instant::now();
         let mut has_main = false;
@@ -600,7 +621,7 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
 
     let remaining = ops.list();
     if remaining.is_empty() {
-        return Ok(());
+        return Ok(BrowserExit::Unforced);
     }
 
     // Timeout escalation: give untargeted helper stragglers a brief SIGTERM window before SIGKILL.
@@ -616,7 +637,7 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
             let straggler_deadline = Instant::now() + budget.straggler_term_wait;
             loop {
                 if ops.list().is_empty() {
-                    return Ok(());
+                    return Ok(BrowserExit::Unforced);
                 }
                 let now = Instant::now();
                 if now >= straggler_deadline {
@@ -634,7 +655,7 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
 
     let remaining = ops.list();
     if remaining.is_empty() {
-        return Ok(());
+        return Ok(BrowserExit::Unforced);
     }
     for proc in remaining {
         ops.signal(proc.pid, libc::SIGKILL);
@@ -643,7 +664,7 @@ async fn terminate_chromium_processes_with<O: ProcessOps>(
     let kill_deadline = Instant::now() + budget.kill_wait;
     loop {
         if ops.list().is_empty() {
-            return Ok(());
+            return Ok(BrowserExit::Killed);
         }
         let now = Instant::now();
         if now >= kill_deadline {
@@ -998,26 +1019,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn controlled_quit_requires_new_wrapper_and_a_single_main() {
+    #[test]
+    fn controlled_quit_requires_new_wrapper_and_a_single_main() {
         let old = b"/bin/sh\0/usr/local/bin/cch-chromium\0";
         assert!(!supports_restore(old));
         assert!(supports_restore(b"/bin/sh\0/usr/local/bin/cch-chromium\0--controlled-restore\0"));
         let main = ChromiumPid { pid: 10, is_main: true };
         let helper = ChromiumPid { pid: 11, is_main: false };
-        let wait = Duration::from_millis(30);
         let table = FakeProcessTable::new(vec![helper, main], |procs, _, _| procs.clear());
-        assert!(quit_main(&table, wait).await.unwrap());
+        assert!(signal_main(&table).unwrap());
         assert_eq!(table.signals(), [(10, libc::SIGHUP)]);
-        assert!(!quit_main(&table, wait).await.unwrap());
+        assert!(!signal_main(&table).unwrap());
         for procs in [vec![helper], vec![main, main]] {
             let ambiguous = FakeProcessTable::new(procs, |_, _, _| {});
-            assert!(quit_main(&ambiguous, wait).await.is_err());
+            assert!(signal_main(&ambiguous).is_err());
             assert!(ambiguous.signals().is_empty());
         }
-        let stuck = FakeProcessTable::new(vec![main, helper], |_, _, _| {});
-        assert!(quit_main(&stuck, wait).await.is_err());
-        assert_eq!(stuck.signals(), [(10, libc::SIGHUP)]);
     }
 
     const FAST_BUDGET: TerminateBudget = TerminateBudget {
@@ -1106,9 +1123,8 @@ mod tests {
                 }
             },
         );
-        terminate_chromium_processes_with(&table, FAST_BUDGET)
-            .await
-            .unwrap();
+        let exit = terminate_chromium_processes_with(&table, FAST_BUDGET).await.unwrap();
+        assert_eq!(exit, BrowserExit::Killed);
         assert_eq!(
             table.signals(),
             vec![
@@ -1208,7 +1224,7 @@ mod tests {
         );
         tokio::select! {
             biased;
-            result = terminate_chromium_processes_with(&table, FLUSH_BUDGET) => result.unwrap(),
+            result = terminate_chromium_processes_with(&table, FLUSH_BUDGET) => assert_eq!(result.unwrap(), BrowserExit::Unforced),
             () = std::future::ready(()) => panic!("unexpected flush wait without browser main"),
         }
         assert_eq!(table.signals(), vec![(600, libc::SIGTERM)]);
