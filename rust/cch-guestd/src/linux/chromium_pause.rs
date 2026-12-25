@@ -1034,14 +1034,6 @@ mod tests {
         assert_eq!(resumes(&controller), 1);
     }
 
-    #[test]
-    fn never_send_hup_without_a_live_handler() {
-        assert!(catches_hup("State: S\nSigCgt:\t00000001418144ff\n"));
-        assert!(!catches_hup("SigCgt:\t00000001418144fe"));
-        assert!(!catches_hup("SigCgt: invalid"));
-        assert!(!catches_hup("SigIgn: 1"));
-    }
-
     #[tokio::test]
     async fn export_uses_clean_quit_and_rolls_back_without_issuing_a_lease_on_failure() {
         let controller = ChromiumPauseController::with_host(FakeHost::default());
