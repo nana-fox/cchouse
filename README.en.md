@@ -13,8 +13,8 @@ Free and open source. No sign-up or telemetry. You need a Mac with an M-series c
 ## Who it is for
 
 - **You have several Claude accounts**: create one environment per account. Each has its own browser, terminal and sign-in state, and you can use them at the same time.
-- **You want an account to use its own network route**: bring your own proxy link and bind it to that account’s environment. If the route drops, that environment goes offline instead of switching to your Mac’s network. cchouse does not provide routes, and the exit IP depends on yours.
-- **You don’t want Claude to read every file on your Mac**: Claude running inside an environment can only access the Mac folders you authorize. Clipboard text syncs with your Mac while you use an environment.
+- **You want an account to use its own network route**: bring your own proxy link and bind it to that account’s environment. Once a disconnect is detected, that environment goes offline instead of switching to your Mac’s network. cchouse does not provide routes, and the exit IP depends on yours.
+- **You want to choose which projects to share**: you decide which Mac project folders each environment can use. Clipboard text can sync with your Mac automatically while the environment’s browser or desktop app is in focus.
 
 ## Three steps to start
 
