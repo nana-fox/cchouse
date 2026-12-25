@@ -946,6 +946,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_disconnect_finishes_restore_before_rollback_without_a_lease() {
+        use crate::linux::chromium_pause::{ChromiumHost, ChromiumPauseController};
+
+        #[derive(Default)]
+        struct Quit {
+            signalled: Notify,
+            exited: Notify,
+            resumed: Notify,
+            events: Mutex<Vec<&'static str>>,
+        }
+        impl ChromiumHost for Arc<Quit> {
+            fn resume_wrappers(&self) {
+                self.events.lock().unwrap().push("resume");
+                self.resumed.notify_one();
+            }
+
+            async fn start_export_quit(&self) -> io::Result<bool> {
+                self.signalled.notify_one();
+                Ok(true)
+            }
+
+            async fn finish_export_quit(&self, _: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+                self.exited.notified().await;
+                self.events.lock().unwrap().push("mark");
+                Ok(())
+            }
+
+            async fn quiesce(&self, _: bool) -> io::Result<()> {
+                unreachable!()
+            }
+
+            async fn shutdown_for_poweroff(&self) -> io::Result<()> {
+                unreachable!()
+            }
+
+            async fn read_version(&self) -> io::Result<Option<String>> {
+                panic!("disconnected export must not proceed to issue a lease")
+            }
+        }
+
+        let quit = Arc::new(Quit::default());
+        let controller = ChromiumPauseController::with_host(Arc::clone(&quit));
+        let pause = Arc::clone(&controller);
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            move |request| {
+                let pause = Arc::clone(&pause);
+                async move {
+                    let Operation::ChromiumPause { for_export, .. } = request.operation else {
+                        unreachable!()
+                    };
+                    pause.pause(120, for_export).await.unwrap()
+                }
+            },
+        );
+        connection.send(json!({"id":"pause","op":"chromium_pause","for_export":true})).await;
+        timeout(RESPONSE_TIMEOUT, quit.signalled.notified()).await.unwrap();
+        connection.finish().await.unwrap();
+        assert!(controller.is_paused(), "wrapper resumed before the marker");
+        assert!(controller.pause(120, true).await.is_err());
+        quit.exited.notify_one();
+        timeout(RESPONSE_TIMEOUT, quit.resumed.notified()).await.unwrap();
+        assert_eq!(*quit.events.lock().unwrap(), ["mark", "resume"]);
+        assert!(!controller.is_paused());
+    }
+
+    #[tokio::test]
     async fn desktop_policy_is_acknowledged_during_export_pause() {
         let scratch = state::tests::Scratch::new("export-policy");
         let user = Arc::new(GuestUser::current(scratch.0.clone()));

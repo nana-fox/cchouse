@@ -1613,7 +1613,7 @@ final class UXMatrixTests: XCTestCase {
                 OnboardingSpec.derive(surface: surface, slide: slide)
             }
         }
-        XCTAssertEqual(OnboardingSpec.Slide.allCases.map(\.tabTitle), ["多开不串号", "网络怎么选", "怎么开始用"])
+        XCTAssertEqual(OnboardingSpec.Slide.allCases.map(\.tabTitle), ["安全稳定", "网络怎么选", "怎么开始用"])
         for row in rows {
             switch row.surface {
             case .setup:
@@ -1692,6 +1692,13 @@ final class UXMatrixTests: XCTestCase {
             ("legacy-upgrade-failed", .init(environment: DesktopAppUX.upgradeSkippedFailed), .disabled, .hidden),
             ("legacy", .init(environment: DesktopAppUX.legacy), .disabled, .hidden),
             ("keyring", .init(environment: "登录钥匙环不可用"), .disabled, .hidden),
+            ("keyring-wait", .init(installed: true, work: .opening, progressText: DesktopAppUX.opening,
+                                   environment: DesktopAppUX.keyringUnavailable), .progress, .hidden),
+            ("keyring-guest-start", .init(installed: true, work: .opening, environment: DesktopAppUX.keyringUnavailable), .disabled, .hidden),
+            ("keyring-timeout", .init(installed: true, failure: .keyringTimeout, environment: DesktopAppUX.keyringUnavailable), .disabled, .hidden),
+            ("keyring-late-ready", .init(installed: true, failure: .keyringTimeout), .current, .hidden),
+            ("opening-unverified", .init(installed: true, work: .opening, progressText: DesktopAppUX.opening,
+                                          environment: "应用暂不可用"), .disabled, .hidden),
             ("resource-unverified", .init(environment: "应用暂不可用"), .disabled, .hidden),
             ("reconnect", .init(reconnect: true, installed: true), .reconnect, .hidden),
             ("reconnect-unknown", .init(reconnect: true, knownActive: true, failure: .stopUnverified), .reconnect, .disabled),

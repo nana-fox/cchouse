@@ -1263,6 +1263,68 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
     }
 
+    private func attributeNames(_ fd: Int32) -> [String]? {
+        var names = [CChar](repeating: 0, count: 4096)
+        let count = flistxattr(fd, &names, names.count, XATTR_SHOWCOMPRESSION)
+        guard count >= 0 else { return nil }
+        return names.prefix(count).split(separator: 0).map { String(decoding: $0.map(UInt8.init(bitPattern:)), as: UTF8.self) }
+    }
+
+    private func assertMetadataRejected(_ fd: Int32, line: UInt = #line) {
+        XCTAssertThrowsError(try PluginFiles.requirePlainMetadata(fd), line: line) {
+            XCTAssertEqual($0 as? PluginStoreError, .pluginInvalid, line: line)
+        }
+    }
+
+    // Issue #672: Swift 6.2.1 passed the address of the array variable, not its bytes, to `flistxattr`.
+    // macOS may add provenance to files a test creates, so the first two samples are system directories;
+    // their attributes belong to the host, and a host that differs only skips that sample.
+    func testPlainMetadataAcceptsNoAttributes() throws {
+        let directory = PluginDirectory(fd: open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        guard attributeNames(directory.fd) == [] else { throw XCTSkip("/ has extended attributes on this host") }
+        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(directory.fd))
+    }
+
+    func testPlainMetadataRejectsForeignAttributeThatFitsTheBuffer() throws {
+        let directory = PluginDirectory(fd: open("/usr", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        guard attributeNames(directory.fd) == ["com.apple.rootless"] else {
+            throw XCTSkip("/usr does not carry only com.apple.rootless on this host")
+        }
+        assertMetadataRejected(directory.fd)
+    }
+
+    func testPlainMetadataAllowsOnlyTheProvenanceAttribute() throws {
+        let provenance = "com.apple.provenance"
+        let root = try XCTUnwrap(PluginDirectory.openRoot(try paths().root, prepare: false))
+        let file = try root.createFile("created")
+        if attributeNames(file.fileDescriptor) == [] {
+            guard fsetxattr(file.fileDescriptor, provenance, "", 0, 0, 0) == 0 else {
+                throw XCTSkip("this host refuses to set \(provenance): errno \(errno)")
+            }
+        }
+        guard attributeNames(file.fileDescriptor) == [provenance] else {
+            throw XCTSkip("no file with only \(provenance) on this host")
+        }
+        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(file.fileDescriptor))
+    }
+
+    func testPlainMetadataRejectsOtherAndOverlongAttributeNames() throws {
+        let root = try XCTUnwrap(PluginDirectory.openRoot(try paths().root, prepare: false))
+        for name in ["x", String(repeating: "x", count: 100)] {
+            let file = try root.createFile("file-\(name.count)")
+            XCTAssertEqual(fsetxattr(file.fileDescriptor, name, "", 0, 0, 0), 0)
+            XCTAssertEqual(attributeNames(file.fileDescriptor)?.contains(name), true)
+            assertMetadataRejected(file.fileDescriptor)
+        }
+    }
+
+    /// Issue #672: `readlinkat` on the system alias had the same array conversion.
+    func testOpenRootFollowsTheSystemTemporaryAlias() throws {
+        let alias = try XCTUnwrap(PluginDirectory.openRoot(URL(fileURLWithPath: "/tmp", isDirectory: true), prepare: false))
+        let real = try XCTUnwrap(PluginDirectory.openRoot(URL(fileURLWithPath: "/private/tmp", isDirectory: true), prepare: false))
+        XCTAssertTrue(alias.matches(real))
+    }
+
     func testSettingsAcceptTrustedRootAliasButRejectAccountPathAliases() throws {
         let original = try paths()
         let aliases = try paths()
