@@ -590,7 +590,7 @@ if [ -n "${CARGO_CHILD_PID_FILE:-}" ]; then
 fi
 if [ "$platform" = aarch64-apple-darwin ]; then
   if [ "$CASE" = host-slow-guest-fail ]; then
-    trap 'exit 143' TERM
+    trap 'touch .host-terminated; exit 143' TERM
     echo "$$" >.host-pid
     sleep 10
     exit 0
@@ -602,7 +602,14 @@ else
   if [ "$CASE" = guest-rust-fails ] || [ "$CASE" = host-slow-guest-fail ]; then
     if [ "$CASE" = host-slow-guest-fail ]; then
       # A SIGTERM between bash forking and running sleep is lost, and the host would then live until SIGKILL.
-      until pgrep -x -P "$(cat .host-pid)" sleep >/dev/null; do sleep 0.05; done 2>/dev/null
+      # The limit is this build's own: it outlives the release script if the outer time limit kills that.
+      until [ -s .host-pid ] && pgrep -x -P "$(cat .host-pid)" sleep >/dev/null; do
+        if [ "$SECONDS" -ge 20 ] || { [ -s .host-pid ] && ! kill -0 "$(cat .host-pid)" 2>/dev/null; }; then
+          echo "guest never saw a live host build sleeping" >&2
+          exit 1
+        fi
+        sleep 0.05
+      done
       touch .guest-failed
     fi
     echo "guest-rust-build-failed" >&2
@@ -1500,8 +1507,12 @@ STUB_PY
     assert run("guest-rust-fails", publish=True)[0].returncode != 0
     settle()
     fast_guest = run("host-slow-guest-fail", publish=True)[0]
+    fast_tree = root / "host-slow-guest-fail/tree"
+    assert (fast_tree / ".guest-failed").exists(), fast_guest
     # From the guest failure, not from the start: the checks before the build are slow under full CPU load.
-    stop_elapsed = time.time() - (root / "host-slow-guest-fail/tree/.guest-failed").stat().st_mtime
+    stop_elapsed = time.time() - (fast_tree / ".guest-failed").stat().st_mtime
+    # Time alone proves nothing if the guest fails late in the host's sleep: the host may just have finished.
+    assert (fast_tree / ".host-terminated").exists(), (stop_elapsed, fast_guest)
     assert fast_guest.returncode != 0 and stop_elapsed < 5.0, (stop_elapsed, fast_guest)
     assert "guest-rust-build-failed" in fast_guest.stdout, fast_guest
     # SIGTERM during the parallel Rust build reaps grandchild cargo descendants promptly.
