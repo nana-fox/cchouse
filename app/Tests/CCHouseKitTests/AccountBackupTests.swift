@@ -163,6 +163,7 @@ final class AccountBackupTests: XCTestCase {
         var resumeTokens: [String] = []
         var browserFrozen = false
         var pauseError: Error?
+        var pauseRolledBack = false
         var resumeError: Error?
         var onResume: (() -> Void)?
         var pluginProofError: Error?
@@ -282,7 +283,7 @@ final class AccountBackupTests: XCTestCase {
         }
 
         func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
-            browserFrozen = true
+            browserFrozen = !pauseRolledBack
             if let pauseError { throw pauseError }
             return pauseLease
         }
@@ -544,6 +545,7 @@ final class AccountBackupTests: XCTestCase {
             let confirmed = error.kind == .remote && error.message == "chromium_export_refused"
             let host = FakeBackupHost(config: config, vmState: .running)
             host.pauseError = error
+            host.pauseRolledBack = confirmed
             do {
                 try await AccountBackupCoordinator.exportAccount(
                     host: host, store: store, passphrase: "correct horse battery staple",
