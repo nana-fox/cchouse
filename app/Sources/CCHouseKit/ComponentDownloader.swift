@@ -145,7 +145,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
             Component(artifact: Artifact(hash: manifest.packagesIndex.sha256, size: indexSize),
                       sources: [], bundledFile: index),
         ] + debComponents(manifest.debPackages, manifest: manifest)
-        let prepared = try await prepareComponents(components, progress: progress)
+        let prepared = try await prepareComponents(components, lastSourceRetry: .lastMirror, progress: progress)
         let packages = Dictionary(uniqueKeysWithValues: zip(manifest.debPackages.map(\.filename), prepared.dropFirst(2)))
         return PreparedSystemComponents(debianImage: prepared[0], packagesIndex: prepared[1], debPackages: packages)
     }
@@ -155,7 +155,9 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         try upgrade.manifest.validate()
         guard upgrade.supported else { throw ProvisioningError.invalidComponents }
         let components = debComponents(upgrade.packages, manifest: upgrade.manifest)
-        let files = try await prepareComponents(components, allowDownload: allowDownload) { _ in }
+        // AccountUpgrade already retries transport failures and rechecks pause between attempts.
+        let files = try await prepareComponents(components, allowDownload: allowDownload,
+                                                lastSourceRetry: .throttling) { _ in }
         return files.count == components.count
     }
 
@@ -170,7 +172,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
     }
 
     private func prepareComponents(
-        _ components: [Component], allowDownload: Bool = true,
+        _ components: [Component], allowDownload: Bool = true, lastSourceRetry: RetryPolicy,
         progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
     ) async throws -> [URL] {
         let sizes = components.map(\.artifact.size)
@@ -194,7 +196,8 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                 try await withThrowingTaskGroup(of: (Int, URL).self, returning: [URL].self) { group in
                     var results = files
                     for (index, component) in components.enumerated() where files[index] == nil {
-                        group.addTask { (index, try await prepare(component, tracker: tracker, index: index)) }
+                        group.addTask { (index, try await prepare(component, tracker: tracker, index: index,
+                                                                  lastSourceRetry: lastSourceRetry)) }
                     }
                     for try await (index, file) in group { results[index] = file }
                     return results.compactMap { $0 }
@@ -315,7 +318,8 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         return file
     }
 
-    private func prepare(_ component: Component, tracker: PreparationProgress, index: Int) async throws -> URL {
+    private func prepare(_ component: Component, tracker: PreparationProgress, index: Int,
+                         lastSourceRetry: RetryPolicy) async throws -> URL {
         let artifact = component.artifact
         return try await Self.coordination.withPermit(cachePermit(artifact)) {
             if let file = try verifiedCache(artifact) {
@@ -329,11 +333,12 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                 return file
             }
             var failures: [SourceFailure] = []
-            for source in component.sources {
+            for (position, source) in component.sources.enumerated() {
                 try Task.checkCancellation()
                 if !failures.isEmpty { tracker.update(index, stage: .downloading, switching: true, confirmed: false) }
                 do {
-                    return try await download(artifact, from: source, tracker: tracker, index: index)
+                    return try await download(artifact, from: source, tracker: tracker, index: index,
+                                              retry: position == component.sources.count - 1 ? lastSourceRetry : .none)
                 } catch let error as ComponentTransfer.Failure {
                     failures.append(error.diagnostic(for: source.url))
                 }
@@ -349,7 +354,8 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                 tracker.update(index, stage: .verifying, complete: true, confirmed: true)
                 return file
             }
-            return try await download(artifact, from: source, tracker: tracker, index: index)
+            // Each Claude representation has one source. Only a missing zst may select raw.
+            return try await download(artifact, from: source, tracker: tracker, index: index, retry: .lastMirror)
         }
     }
 
@@ -390,43 +396,50 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         return destination
     }
 
+    private enum RetryPolicy { case none, throttling, lastMirror }
+
     private func download(_ artifact: Artifact, from source: Source, tracker: PreparationProgress,
-                          index: Int) async throws -> URL {
-        if !artifact.canResume {
-            try ComponentFiles.remove(partialFile(artifact))
-        }
-        var throttledRetries = 0
+                          index: Int, retry: RetryPolicy) async throws -> URL {
+        // Small artifacts may resume within this source, but never leave a durable partial.
+        let staged = artifact.canResume
+            ? partialFile(artifact)
+            : ComponentFiles.stagingFile(in: paths, hash: artifact.hash)
+        if !artifact.canResume { try ComponentFiles.remove(partialFile(artifact)) }
+        defer { if !artifact.canResume { try? ComponentFiles.remove(staged) } }
+        var retries = 0
         while true {
             try Task.checkCancellation()
             do {
                 // Open the file only after admission. The locked manifest can queue hundreds
                 // of packages, and waiting for a source slot must not consume a descriptor.
                 let file = try await Self.coordination.withPermit(source.permit) {
-                    try await downloadAttempt(artifact, from: source, tracker: tracker, index: index)
+                    try await downloadAttempt(artifact, from: source, staged: staged, tracker: tracker, index: index)
                 }
                 if let file { return file }
             } catch let error as ComponentTransfer.Failure {
                 try Task.checkCancellation()
-                guard case .http(let status, let retryAfter) = error,
-                      (status == 429 || status == 503), throttledRetries < 2 else { throw error }
-                let backoff = pow(2, Double(throttledRetries)) * Double.random(in: 0.25...0.5)
+                guard retry != .none, retries < 2 else { throw error }
+                let retryAfter: TimeInterval
+                switch error {
+                case .http(let status, let delay) where status == 429 || status == 503:
+                    retryAfter = delay
+                case .transport(let code) where retry == .lastMirror &&
+                    TransientNetworkRetry.retryableURLErrorCodes.contains(URLError.Code(rawValue: code)):
+                    retryAfter = 0
+                default: throw error
+                }
+                let backoff = pow(2, Double(retries)) * Double.random(in: 0.25...0.5)
                 try await Task.sleep(for: .seconds(max(backoff, retryAfter)))
-                throttledRetries += 1
+                retries += 1
             }
         }
     }
 
     /// A nil result requests a fresh GET after the origin refused the range.
-    private func downloadAttempt(_ artifact: Artifact, from source: Source, tracker: PreparationProgress,
-                                 index: Int) async throws -> URL? {
-        let staged = artifact.canResume
-            ? partialFile(artifact)
-            : ComponentFiles.stagingFile(in: paths, hash: artifact.hash)
+    private func downloadAttempt(_ artifact: Artifact, from source: Source, staged: URL,
+                                 tracker: PreparationProgress, index: Int) async throws -> URL? {
         let handle = try ComponentFiles.openStaging(staged)
-        defer {
-            try? handle.close()
-            if !artifact.canResume { try? ComponentFiles.remove(staged) }
-        }
+        defer { try? handle.close() }
 
         var start = try ComponentFiles.size(of: handle)
         if start == artifact.size {

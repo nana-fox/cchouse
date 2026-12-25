@@ -23,7 +23,8 @@ final class ComponentDownloaderTests: XCTestCase {
     private struct Package {
         let name: String
         var archive = "debian_main"
-        var body: Data { Data("Debian package \(name)".utf8) }
+        var payload: Data? = nil
+        var body: Data { payload ?? Data("Debian package \(name)".utf8) }
         var filename: String { "\(name)_1_arm64.deb" }
         var poolPath: String { "pool/main/\(filename)" }
     }
@@ -352,6 +353,26 @@ final class ComponentDownloaderTests: XCTestCase {
         XCTAssertTrue(hops.allSatisfy { $0.headers["cookie"] == nil && $0.headers["authorization"] == nil })
     }
 
+    func testClaudeResumesInterruptedRepresentationWithoutSwitchingToRaw() async throws {
+        let offset = 1 << 20
+        let body = Data(repeating: 42, count: 20_000_001)
+        let fixture = try fixture()
+        let manifest = try manifest(fixture, compressed: body)
+        let origin = try server { request in
+            guard request.path.hasSuffix(".zst") else { return .init(body: Self.raw) }
+            if request.headers["range"] == nil {
+                return .shortBody(body.prefix(offset))
+            }
+            return .init(status: 206, headers: ["Content-Range": "bytes \(offset)-\(body.count - 1)/\(body.count)"],
+                         body: body.suffix(from: offset))
+        }
+        let prepared = try await fixture.downloader(origin).prepareClaudeCode(manifest) { _ in }
+        XCTAssertEqual(prepared, .zst(fixture.cache(body)))
+        XCTAssertEqual(origin.requests.map(\.path), Array(repeating: "/claude.test/claude.zst", count: 2))
+        XCTAssertEqual(origin.requests.map { $0.headers["range"] }, [nil, "bytes=\(offset)-"])
+        XCTAssertEqual(try Data(contentsOf: fixture.cache(body)), body)
+    }
+
     func testClaudeFallsBackToRawOnlyWhenCompressedIsMissing() async throws {
         let fixture = try fixture()
         let manifest = try manifest(fixture)
@@ -445,6 +466,87 @@ final class ComponentDownloaderTests: XCTestCase {
                        ["bytes=8-", nil])
     }
 
+    func testLastSourceResumesAfterDisconnectAndVerifiesCombinedBytes() async throws {
+        let offset = 1 << 20
+        let body = Data(repeating: 71, count: 20_000_001)
+        for corrupt in [false, true] {
+            let fixture = try fixture()
+            let package = Package(name: "large", payload: body)
+            let manifest = try manifest(fixture, packages: [package])
+            let origin = try server { request in
+                if request.path.hasPrefix("/cloud.test") { return .init(body: Self.image) }
+                guard request.path.hasPrefix("/snapshot.debian.org") else { return .init(status: 404) }
+                if request.headers["range"] == nil {
+                    // The response ends early without a declared length. URLSession delivers
+                    // the entire prefix before the downloader detects the disconnect.
+                    return .shortBody(body.prefix(offset))
+                }
+                var tail = Data(body.dropFirst(offset))
+                if corrupt { tail[0] ^= 1 }
+                return .init(status: 206, headers: ["Content-Range": "bytes \(offset)-\(body.count - 1)/\(body.count)"],
+                             body: tail)
+            }
+            do {
+                let result = try await fixture.downloader(origin).prepareSystemComponents(manifest) { _ in }
+                XCTAssertFalse(corrupt)
+                XCTAssertEqual(try Data(contentsOf: XCTUnwrap(result.debPackages[package.filename])), body)
+            } catch ComponentDownloader.Failure.sourcesExhausted(let failures) {
+                XCTAssertTrue(corrupt)
+                XCTAssertEqual(failures.last?.statusOrReason, "SHA-256 校验失败")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.cache(body).path))
+                XCTAssertEqual(try Data(contentsOf: fixture.part(body)).count, 0)
+            }
+            let requests = origin.requests.filter { !$0.path.hasPrefix("/cloud.test") }
+            XCTAssertEqual(requests.map { $0.path.split(separator: "/").first.map(String.init) },
+                           ["first.test", "second.test", "snapshot.debian.org", "snapshot.debian.org"])
+            XCTAssertEqual(requests.map { $0.headers["range"] }, [nil, nil, nil, "bytes=\(offset)-"])
+            if requests.count == 4 {
+                XCTAssertGreaterThanOrEqual(requests[3].time - requests[2].time, 0.2)
+            }
+        }
+    }
+
+    func testOnlyLastSourceRetriesDisconnectsAndStopsAfterTwoRetries() async throws {
+        let fixture = try fixture()
+        let manifest = try manifest(fixture)
+        let size = package.body.count
+        let origin = try server { request in
+            if request.path.hasPrefix("/cloud.test") { return .init(body: Self.image) }
+            if request.path.hasPrefix("/first.test") { return .init(status: 503) }
+            return .init(headers: ["Content-Length": String(size)])
+        }
+        do {
+            _ = try await fixture.downloader(origin).prepareSystemComponents(manifest) { _ in }
+            XCTFail("Persistent disconnect should exhaust retries")
+        } catch ComponentDownloader.Failure.sourcesExhausted(let failures) {
+            XCTAssertEqual(failures.count, 3)
+        }
+        let hosts = origin.requests.filter { !$0.path.hasPrefix("/cloud.test") }
+        XCTAssertEqual(hosts.map { $0.path.split(separator: "/").first.map(String.init) },
+                       ["first.test", "second.test", "snapshot.debian.org", "snapshot.debian.org", "snapshot.debian.org"])
+    }
+
+    func testCancellationDuringFinalSourceBackoff() async throws {
+        let fixture = try fixture()
+        let manifest = try manifest(fixture)
+        let origin = try server { request in
+            if request.path.hasPrefix("/cloud.test") { return .init(body: Self.image) }
+            if request.path.hasPrefix("/snapshot.debian.org") { return .init(status: 503, headers: ["Retry-After": "5"]) }
+            return .init(status: 404)
+        }
+        let task = Task { try await fixture.downloader(origin).prepareSystemComponents(manifest) { _ in } }
+        try await waitFor { origin.requests.contains { $0.path.hasPrefix("/snapshot.debian.org") } }
+        try await Task.sleep(for: .milliseconds(100))
+        let start = ContinuousClock.now
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancellation was ignored")
+        } catch is CancellationError {}
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+        XCTAssertEqual(origin.requests.filter { $0.path.hasPrefix("/snapshot.debian.org") }.count, 1)
+    }
+
     func testSmallTransferFailureAndStreamingOverflowLeaveNoPartial() async throws {
         let fixture = try fixture()
         let payload = Data(repeating: 12, count: 20_000_000)
@@ -457,8 +559,15 @@ final class ComponentDownloaderTests: XCTestCase {
                 count += 1
                 return count
             }
-            if attempt == 1 { return .init(headers: ["Content-Length": String(payload.count)], body: payload.prefix(1 << 20)) }
-            if attempt == 2 {
+            if attempt == 1 {
+                return .shortBody(payload.prefix(1 << 20))
+            }
+            if attempt <= 3 {
+                return .init(status: 206, headers: [
+                    "Content-Range": "bytes 1048576-19999999/20000000", "Content-Length": String(payload.count - (1 << 20)),
+                ])
+            }
+            if attempt == 4 {
                 // Chunked framing allows URLSession to deliver a body larger than the manifest
                 // without providing a Content-Length that the downloader could reject first.
                 let extra = payload + Data([99])
@@ -481,7 +590,7 @@ final class ComponentDownloaderTests: XCTestCase {
         }
         _ = try await downloader.prepareSystemComponents(manifest) { _ in }
         XCTAssertEqual(origin.requests.filter { $0.path.hasPrefix("/cloud.test") }.map { $0.headers["range"] },
-                       [nil, nil, nil])
+                       [nil, "bytes=1048576-", "bytes=1048576-", nil, nil])
     }
 
     func testCancellationAndGCProtectActiveSystemAndClaudeFiles() async throws {
@@ -576,6 +685,11 @@ private final class HTTPOrigin: @unchecked Sendable {
         var body = Data()
         var delay: TimeInterval = 0
         var hold = false
+
+        static func shortBody(_ bytes: Data) -> Self {
+            let chunk = Data((String(bytes.count, radix: 16) + "\r\n").utf8) + bytes + Data("\r\n0\r\n\r\n".utf8)
+            return .init(headers: ["Transfer-Encoding": "chunked"], body: chunk)
+        }
     }
 
     private struct State {

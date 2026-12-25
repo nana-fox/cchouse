@@ -206,7 +206,11 @@ require_check(macos_test && !macos_test.key?('if') &&
               'macos-verify.yml must run ci-native.sh test with CCH_CI_MAC_SHELL=1 and CCH_HOSTILE=1')
 require_check(!macos_commands.include?('soak-disk.sh'), 'the real VM disk soak reached macos-verify.yml')
 require_check(!macos_commands.match?(/verify-release-base|build-dmg|build-app/), 'heavy release work reached macos-verify.yml')
-require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch], 'weekly/manual triggers are missing')
+require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch], 'scheduled/manual triggers are missing')
+require_check(scheduled.dig('on', 'schedule').map { |entry| entry['cron'] }.sort == ['23 3 * * 0,2-6', '23 3 * * 1'] &&
+              !scheduled.dig('jobs', 'runtime-sources').key?('if') &&
+              scheduled.dig('jobs', 'latest-xcode', 'if') == "github.event_name == 'workflow_dispatch' || github.event.schedule == '23 3 * * 1'",
+              'check runtime sources daily and compile latest Xcode weekly or manually')
 require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode-27', 'latest job is not on the Xcode runner')
 scheduled_commands = scheduled.fetch('jobs').values.flat_map { |job| job.fetch('steps') }.map { |step| step['run'] }.compact.join("\n")
 scheduled_latest_steps = scheduled.fetch('jobs').fetch('latest-xcode').fetch('steps')
@@ -677,7 +681,8 @@ cat >"$work/manifest.json" <<'JSON'
   "debian_image": {"relative_path": "disk"},
   "mirrors": {
     "debian_cloud": [{"base_url": "https://cloud.test/", "allowed_hosts": ["cloud.test", "cdn.test"]}],
-    "debian_main": [{"base_url": "https://mirror.test/", "allowed_hosts": ["mirror.test"]}],
+    "debian_main": [{"base_url": "https://mirror.test/", "allowed_hosts": ["mirror.test"]},
+                    {"base_url": "https://backup.test/", "allowed_hosts": ["backup.test"]}],
     "snapshot": {"base_url": "https://snapshot.test/archive", "timestamp": "20261204T000000Z",
                  "allowed_hosts": ["snapshot.test"]}
   },
@@ -691,6 +696,7 @@ cat >"$work/curl" <<'SH'
 case "${@: -1}" in
   https://cloud.test/disk) printf '302\nhttps://cdn.test/disk' ;;
   https://cdn.test/disk|https://claude.test/raw) printf '200\n' ;;
+  https://backup.test/pool/test.deb) printf '%s\n' "${CCH_BACKUP_CODE:-404}" ;;
   https://mirror.test/pool/test.deb|https://claude.test/compressed) printf '404\n' ;;
   https://snapshot.test/archive/debian/20261204T000000Z/pool/test.deb)
     printf '%s\n' "${CCH_SNAPSHOT_CODE:-200}" ;;
@@ -699,11 +705,16 @@ esac
 SH
 chmod +x "$work/curl"
 probe=(python3 -I "$ROOT/scripts/check-runtime-sources.py" "$work/manifest.json")
-PATH="$work:$PATH" "${probe[@]}" >"$work/warning"
+PATH="$work:$PATH" CCH_BACKUP_CODE=200 "${probe[@]}" >"$work/warning"
 grep -q 'WARNING test.deb: mirror.test HTTP 404' "$work/warning"
+if PATH="$work:$PATH" "${probe[@]}" >"$work/snapshot-only"; then
+  echo 'runtime source verifier accepted a package only available from snapshot' >&2
+  exit 1
+fi
+grep -q 'ERROR test.deb: mirror.test HTTP 404; backup.test HTTP 404' "$work/snapshot-only"
 if PATH="$work:$PATH" CCH_SNAPSHOT_CODE=404 "${probe[@]}" >"$work/error"; then
   echo 'runtime source verifier accepted an exhausted component' >&2
   exit 1
 fi
-grep -q 'ERROR test.deb: mirror.test HTTP 404; snapshot.test HTTP 404' "$work/error"
-echo 'runtime sources: snapshot fallback warns and exhausted component fails'
+grep -q 'ERROR test.deb: mirror.test HTTP 404; backup.test HTTP 404; snapshot.test HTTP 404' "$work/error"
+echo 'runtime sources: one ordinary mirror suffices, snapshot alone fails'

@@ -436,7 +436,8 @@ extension AccountStore {
         guard base.disk.sizeBytes == 12 << 30 else { return false }
         switch (base.version, base.diskID) {
         case ("13.20261215.1", "b888483b5cc4f9892a2f882e149191e74cc921a5b9e9d21a4929c1ce2495106f"),
-             ("13.20261221.1", "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2"):
+             ("13.20261221.1", "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2"),
+             ("13.20261221.1", "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c"):
             return true
         default: return false
         }
