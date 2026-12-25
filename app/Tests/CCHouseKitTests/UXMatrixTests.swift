@@ -1613,7 +1613,7 @@ final class UXMatrixTests: XCTestCase {
                 OnboardingSpec.derive(surface: surface, slide: slide)
             }
         }
-        XCTAssertEqual(OnboardingSpec.Slide.allCases.map(\.tabTitle), ["多开不串号", "网络怎么选", "怎么开始用"])
+        XCTAssertEqual(OnboardingSpec.Slide.allCases.map(\.tabTitle), ["安全稳定", "网络怎么选", "怎么开始用"])
         for row in rows {
             switch row.surface {
             case .setup:

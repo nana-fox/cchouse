@@ -2,22 +2,22 @@
   {
     "bullets" : [
       {
-        "detail" : "各自保存网页与终端登录状态，切换不用重登。",
-        "icon" : "person.2.crop.square.stack",
-        "title" : "独立登录"
-      },
-      {
-        "detail" : "支持为每个环境单独设置出口，断开时自动暂停联网。",
-        "icon" : "network.badge.shield.half.filled",
-        "title" : "独立网络"
-      },
-      {
-        "detail" : "仅可读写你授权的项目文件夹。",
+        "detail" : "由你选择共享哪些 Mac 项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
+      },
+      {
+        "detail" : "绑定独立网络后，断线时自动暂停联网。",
+        "icon" : "network.badge.shield.half.filled",
+        "title" : "断线保护"
+      },
+      {
+        "detail" : "首次准备会备好浏览器和 Claude Code。",
+        "icon" : "checkmark.circle",
+        "title" : "登录就能用"
       }
     ],
-    "headline" : "多个 Claude 账号，同时在线不串号",
+    "headline" : "给 Claude 一个独立的空间",
     "lead" : "",
     "networkCards" : [
 
@@ -57,7 +57,7 @@
         "title" : "浏览器"
       },
       {
-        "detail" : "添加项目文件夹后，在「终端」输入 claude。",
+        "detail" : "点「登录 Claude」，或在命令提示符下输入 claude。",
         "icon" : "terminal",
         "title" : "终端"
       },
@@ -78,22 +78,22 @@
   {
     "bullets" : [
       {
-        "detail" : "各自保存网页与终端登录状态，切换不用重登。",
-        "icon" : "person.2.crop.square.stack",
-        "title" : "独立登录"
-      },
-      {
-        "detail" : "支持为每个环境单独设置出口，断开时自动暂停联网。",
-        "icon" : "network.badge.shield.half.filled",
-        "title" : "独立网络"
-      },
-      {
-        "detail" : "仅可读写你授权的项目文件夹。",
+        "detail" : "由你选择共享哪些 Mac 项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
+      },
+      {
+        "detail" : "绑定独立网络后，断线时自动暂停联网。",
+        "icon" : "network.badge.shield.half.filled",
+        "title" : "断线保护"
+      },
+      {
+        "detail" : "首次准备会备好浏览器和 Claude Code。",
+        "icon" : "checkmark.circle",
+        "title" : "登录就能用"
       }
     ],
-    "headline" : "多个 Claude 账号，同时在线不串号",
+    "headline" : "给 Claude 一个独立的空间",
     "lead" : "",
     "networkCards" : [
 
@@ -137,7 +137,7 @@
         "title" : "浏览器"
       },
       {
-        "detail" : "添加项目文件夹后，在「终端」输入 claude。",
+        "detail" : "点「登录 Claude」，或在命令提示符下输入 claude。",
         "icon" : "terminal",
         "title" : "终端"
       },
@@ -160,23 +160,23 @@
   {
     "bullets" : [
       {
-        "detail" : "各自保存网页与终端登录状态，切换不用重登。",
-        "icon" : "person.2.crop.square.stack",
-        "title" : "独立登录"
-      },
-      {
-        "detail" : "支持为每个环境单独设置出口，断开时自动暂停联网。",
-        "icon" : "network.badge.shield.half.filled",
-        "title" : "独立网络"
-      },
-      {
-        "detail" : "仅可读写你授权的项目文件夹。",
+        "detail" : "由你选择共享哪些 Mac 项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
+      },
+      {
+        "detail" : "绑定独立网络后，断线时自动暂停联网。",
+        "icon" : "network.badge.shield.half.filled",
+        "title" : "断线保护"
+      },
+      {
+        "detail" : "首次准备会备好浏览器和 Claude Code。",
+        "icon" : "checkmark.circle",
+        "title" : "登录就能用"
       }
     ],
     "docsLinkTitle" : "完整说明",
-    "headline" : "多个 Claude 账号，同时在线不串号",
+    "headline" : "给 Claude 一个独立的空间",
     "lead" : "",
     "networkCards" : [
 
@@ -219,7 +219,7 @@
         "title" : "浏览器"
       },
       {
-        "detail" : "添加项目文件夹后，在「终端」输入 claude。",
+        "detail" : "点「登录 Claude」，或在命令提示符下输入 claude。",
         "icon" : "terminal",
         "title" : "终端"
       },
