@@ -606,6 +606,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         app.addItem(withTitle: "设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         app.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         app.addItem(.separator())
+        let ime = app.addItem(withTitle: "中文输入条", action: #selector(toggleIME), keyEquivalent: "i")
+        ime.target = self
+        ime.keyEquivalentModifierMask = [.command, .shift]
+        app.addItem(.separator())
         app.addItem(withTitle: "隐藏 cchouse", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = app.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
@@ -698,6 +702,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard model?.presentGlobalSheet(.extensions) == true else { return }
         showMainWindow()
     }
+    /// ⌘⇧I lands here only while the guest view is not first responder (it handles the key itself).
+    @objc private func toggleIME() {
+        // Opening the bar takes the focus off the guest view: the held key's repeats must not close it again.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        guard model?.canUseIME == true else { return }
+        showMainWindow()
+        model.toggleIME()
+    }
     @objc private func newAccount() {
         guard model?.canShowAccountEntry(.new) == true else { return }
         showMainWindow()
@@ -763,6 +775,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             || item.action == #selector(exportDiagnostics)
             || item.action == #selector(openAccount(_:)) {
             return model?.canPresentGlobalSheet == true
+        }
+        if item.action == #selector(toggleIME) {
+            item.state = model?.imeVisible == true ? .on : .off
+            return model?.canUseIME == true
         }
         if item.action == #selector(selectTab(_:)) {
             guard let model, let tab = (item.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return false }

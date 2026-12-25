@@ -88,7 +88,6 @@ enum Palette {
     static let sidebar = Color(red: 236 / 255, green: 241 / 255, blue: 249 / 255).opacity(0.68)
     static let toastSurface = Color(hex: 0x18181B).opacity(0.9)
     static let displayVeil = Color(hex: 0x14161B).opacity(0.78)
-    static let workspaceControlShadow = Color(hex: 0x0F172A).opacity(0.10)
     static let imeShadow = Color(hex: 0x0F1D38).opacity(0.24)
 
     static let warn = Color.dynamic(light: 0xD97706, dark: 0xFBBF24)
