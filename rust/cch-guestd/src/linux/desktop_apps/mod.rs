@@ -583,6 +583,11 @@ impl Runtime {
     pub(crate) fn test_lock(&self) -> impl Drop + '_ {
         self.inner.lock().unwrap()
     }
+    #[cfg(test)]
+    pub(crate) fn stub_revocation_store(&self) {
+        self.hooks.lock().unwrap().revoked_store = Some(Arc::new(|_| Ok(())));
+    }
+
     pub fn new(
         user: Arc<GuestUser>,
         boot: String,
