@@ -585,6 +585,7 @@ fi
 if [ "$platform" = aarch64-apple-darwin ]; then
   if [ "$CASE" = host-slow-guest-fail ]; then
     trap 'exit 143' TERM
+    echo "$$" >.host-pid
     sleep 10
     exit 0
   fi
@@ -592,7 +593,15 @@ if [ "$platform" = aarch64-apple-darwin ]; then
   chmod +x "$artifacts/cch-nethelper"
   echo built-rust
 else
-  if [ "$CASE" = guest-rust-fails ] || [ "$CASE" = host-slow-guest-fail ]; then echo "guest-rust-build-failed" >&2; exit 1; fi
+  if [ "$CASE" = guest-rust-fails ] || [ "$CASE" = host-slow-guest-fail ]; then
+    if [ "$CASE" = host-slow-guest-fail ]; then
+      # A SIGTERM between bash forking and running sleep is lost, and the host would then live until SIGKILL.
+      until pgrep -x -P "$(cat .host-pid)" sleep >/dev/null; do sleep 0.05; done 2>/dev/null
+      touch .guest-failed
+    fi
+    echo "guest-rust-build-failed" >&2
+    exit 1
+  fi
   [ "$CCH_GUESTD_BUILD" = "$EXPECTED_GUEST_BUILD" ]
   [[ "$CARGO_ENCODED_RUSTFLAGS" == *"-Clinker=rust-lld"* && "$CARGO_ENCODED_RUSTFLAGS" == *"=/src"* ]] || exit 1
   [[ "$*" == *"--package cch-guestd --bins"* ]] || exit 1
@@ -1484,9 +1493,10 @@ STUB_PY
     assert json.loads((output / "release-acceptance.json").read_text())["tier_reason"] == "display-only change"
     assert run("guest-rust-fails", publish=True)[0].returncode != 0
     settle()
-    t0 = time.monotonic()
     fast_guest = run("host-slow-guest-fail", publish=True)[0]
-    assert fast_guest.returncode != 0 and time.monotonic() - t0 < 5.0, fast_guest
+    # From the guest failure, not from the start: the checks before the build are slow under full CPU load.
+    stop_elapsed = time.time() - (root / "host-slow-guest-fail/tree/.guest-failed").stat().st_mtime
+    assert fast_guest.returncode != 0 and stop_elapsed < 5.0, (stop_elapsed, fast_guest)
     assert "guest-rust-build-failed" in fast_guest.stdout, fast_guest
     # SIGTERM during the parallel Rust build reaps grandchild cargo descendants promptly.
     term_pid_file = root / "cargo-children.pids"
