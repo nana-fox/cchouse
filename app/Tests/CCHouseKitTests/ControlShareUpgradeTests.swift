@@ -491,7 +491,8 @@ final class ControlShareUpgradeTests: XCTestCase {
         try server.start()
         defer { server.stop() }
 
-        rt.start { _ in }
+        // A Desktop launch requires the upgrade. Ordinary boots can defer a cache failure.
+        rt.start(bootPurpose: .desktopApp) { _ in }
         XCTAssertTrue(rt.isUpgrading, "upgrade task should be active")
 
         let session = AttachV2(cols: 80, rows: 24, tty: true, stdin: nil, cwd: .guestHome, exec: ["claude"])

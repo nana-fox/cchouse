@@ -678,7 +678,8 @@ final class AccountSafetyTests: XCTestCase {
             throw ComponentDownloader.Failure.invalidCacheEntry
         }
         var failure: String?
-        rt.start { if case .failure(let error) = $0 { failure = String(describing: error) } }
+        // A Desktop launch requires the upgrade. Ordinary boots can defer a cache failure.
+        rt.start(bootPurpose: .desktopApp) { if case .failure(let error) = $0 { failure = String(describing: error) } }
         let socket = store.paths.controlSocket.path
         let stop = try await Self.control(.stop(id), socket: socket)
         XCTAssertEqual(stop.code, "busy")
