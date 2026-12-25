@@ -235,9 +235,10 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
             recordDownloadFailure(version: item.version, error: error)
             if let failure = lastDownloadFailure {
                 AppUpdateNetworkAlert.present(reason: failure.reason, downloading: true) { [weak self] in
-                    // Scheduling the next daily check can temporarily set sessionInProgress.
-                    guard let self, self.lastDownloadFailure == failure else { return }
-                    self.download.recheck(item)
+                    guard let self else { return }
+                    // A scheduled check can supersede an alert left open overnight.
+                    // Still honor the click, but require fresh consent in that case.
+                    if self.lastDownloadFailure == failure { self.download.recheck(item) }
                     self.retryManualCheck()
                 }
             }

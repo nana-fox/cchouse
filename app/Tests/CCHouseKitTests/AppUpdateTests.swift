@@ -1008,6 +1008,18 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertFalse(retry.resume("original"))
     }
 
+    func testPackageRetryDoesNotCarryConsentPastAnOfferOrCanceledCheck() {
+        var retry = PackageDownloadRetry<String>()
+        retry.approve("a")
+        XCTAssertEqual(retry.finish(appcastError(NSURLErrorNetworkConnectionLost)), .retry("a"))
+        retry.recheck("a")
+        XCTAssertEqual(retry.finish(appcastError(NSURLErrorCannotConnectToHost)), .offerRetry("a"))
+        XCTAssertFalse(retry.resume("a"), "A fresh check without an explicit retry must ask again")
+        retry.recheck("a")
+        XCTAssertEqual(retry.finish(nil), .none)
+        XCTAssertFalse(retry.resume("a"))
+    }
+
     func testPackageRetryStopsAfterOneAndChecksTheEntireErrorChain() {
         var retry = PackageDownloadRetry<String>()
         let lost = appcastError(NSURLErrorNetworkConnectionLost)
