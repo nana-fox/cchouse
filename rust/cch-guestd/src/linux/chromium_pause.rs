@@ -27,6 +27,7 @@ use crate::{
 
 pub const DEFAULT_PAUSE_TTL_SECS: u64 = 120;
 
+const POWEROFF_MARK_WAIT: Duration = Duration::from_millis(150);
 const TERM_WAIT: Duration = Duration::from_secs(10);
 const STRAGGLER_TERM_WAIT: Duration = Duration::from_millis(500);
 const KILL_WAIT: Duration = Duration::from_secs(2);
@@ -130,7 +131,7 @@ impl ChromiumPauseController {
             // Keep room for the marker and reply inside its 2.6 + 0.5 s limit.
             self.host.wait_for_exit(Duration::from_millis(2800)).await?;
             if take_restore(&self.host.poweroff_restore_pending, Ok(BrowserExit::Unforced))? {
-                self.host.mark_restore().await;
+                self.host.mark_restore(POWEROFF_MARK_WAIT).await;
             }
         }
         Ok(())
@@ -367,13 +368,16 @@ impl GuestChromium {
         Ok(())
     }
 
-    async fn mark_restore(&self) {
+    async fn mark_restore(&self, wait: Duration) {
         // Created unprivileged, outside Chromium and the logical backup.
         // Missing the marker costs tabs, not the cookie flush.
         if let Ok(mut mark) = self.user.command("/usr/bin/mkdir", Spawn::default()) {
             mark.args(["-m", "700", ".cch-restore-session"]);
-            let _ = bounded_output(mark, 256, Duration::from_millis(150)).await;
+            if bounded_output(mark, 256, wait).await.is_ok_and(|(status, _)| status.success()) {
+                return;
+            }
         }
+        eprintln!("cch-guestd: could not mark Chromium session for restore");
     }
 }
 
@@ -434,7 +438,8 @@ impl ChromiumHost for GuestChromium {
                 if signal_main(&LinuxProcessOps { uid })? {
                     self.wait_for_exit(TERM_WAIT).await?;
                     if restore {
-                        self.mark_restore().await;
+                        // A reversible export is not on the ACPI deadline.
+                        self.mark_restore(Duration::from_secs(1)).await;
                     }
                 }
             }
@@ -473,7 +478,7 @@ impl ChromiumHost for GuestChromium {
         let exit = terminate_chromium_processes(uid, SHUTDOWN_TERMINATE_BUDGET).await;
         stop_matching_wrappers(uid);
         if take_restore(&self.poweroff_restore_pending, exit)? {
-            self.mark_restore().await;
+            self.mark_restore(POWEROFF_MARK_WAIT).await;
         }
         sync_filesystem().await
     }
