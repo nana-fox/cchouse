@@ -61,15 +61,22 @@ struct PluginHTTPS: Sendable {
     }
 
     func desktop(url: URL, limit: Int, file: FileHandle? = nil, offset: Int = 0,
-                 deadline: ContinuousClock.Instant, report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
-        let duration = ContinuousClock.now.duration(to: deadline).components
-        let remaining = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
-        guard remaining > 0 else { throw DesktopArtifactStore.DownloadTimeout() }
+                 deadline: ContinuousClock.Instant?, report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
+        let remaining: TimeInterval?
+        if let deadline {
+            let duration = ContinuousClock.now.duration(to: deadline).components
+            let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+            guard seconds > 0 else { throw DesktopArtifactStore.DownloadTimeout() }
+            remaining = seconds
+        } else {
+            guard file != nil else { throw DesktopArtifactStore.DownloadTimeout() }
+            remaining = nil
+        }
         return try await fetch(url: url, limit: limit, file: file, offset: offset,
                                desktop: true, timeout: remaining, expectedURL: url, report: report)
     }
 
-    func configuration(desktop: Bool, timeout: TimeInterval, requestTimeout: TimeInterval? = nil) -> URLSessionConfiguration {
+    func configuration(desktop: Bool, timeout: TimeInterval?, requestTimeout: TimeInterval? = nil) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -77,18 +84,18 @@ struct PluginHTTPS: Sendable {
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForResource = timeout
+        if let timeout { config.timeoutIntervalForResource = timeout }
         if let requestTimeout {
-            config.timeoutIntervalForRequest = min(timeout, requestTimeout)
+            config.timeoutIntervalForRequest = min(config.timeoutIntervalForResource, requestTimeout)
         } else if desktop {
-            config.timeoutIntervalForRequest = min(timeout, desktopRequestTimeout)
+            config.timeoutIntervalForRequest = min(config.timeoutIntervalForResource, desktopRequestTimeout)
         }
         if let testProtocol { config.protocolClasses = [testProtocol] }
         return config
     }
 
     private func fetch(url: URL, limit: Int, file: FileHandle?, offset: Int,
-                       desktop: Bool = false, timeout: TimeInterval = 10 * 60,
+                       desktop: Bool = false, timeout: TimeInterval? = 10 * 60,
                        requestTimeout: TimeInterval? = nil, expectedURL: URL? = nil,
                        fallbackFile: (@Sendable () throws -> FileHandle)? = nil,
                        report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
