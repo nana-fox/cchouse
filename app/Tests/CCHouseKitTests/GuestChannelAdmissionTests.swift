@@ -135,6 +135,27 @@ final class GuestChannelAdmissionTests: XCTestCase {
         XCTAssertEqual(rt.vmState, .stopped)
     }
 
+    func testOnlyExportRequestsControlledChromiumQuit() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { peer.close(); guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        for kind in [AccountTxn.Kind.exportBackup, .restore] {
+            let permit = try XCTUnwrap(rt.beginOperation(kind))
+            defer { rt.finishOperation(permit) }
+            let pause = Task { try await rt.chromiumPause(ttlSecs: 180) }
+            defer { pause.cancel() }
+            let request = try await pluginRequest(from: peer)
+            XCTAssertEqual(request["op"] as? String, "chromium_pause")
+            XCTAssertEqual(request["for_export"] as? Bool, kind == .exportBackup ? true : nil)
+            guest.handle(try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(request["id"]), "ok": true, "lease_token": "test-lease"
+            ]))
+            let lease = try await pause.value
+            XCTAssertEqual(lease.token, "test-lease")
+        }
+    }
+
     func testLegacyOnlineExportCanProceedWhenBootNeverAdmittedAnExtension() async throws {
         let (guest, peer, guestFD) = try pluginGuest()
         defer { peer.close(); guest.close(); close(guestFD) }

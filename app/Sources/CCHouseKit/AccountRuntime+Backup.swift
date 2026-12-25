@@ -65,7 +65,8 @@ extension AccountRuntime: BackupAccountHost {
     }
 
     func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
-        let body = try await guest.sendAsync(.chromiumPause(ttlSecs: ttlSecs), timeout: 30)
+        let request = GuestProtocol.Request.chromiumPause(ttlSecs: ttlSecs, forExport: operation?.kind == .exportBackup)
+        let body = try await guest.sendAsync(request, timeout: 30)
         guard let token = body["lease_token"]?.string, !token.isEmpty else {
             throw AccountBackupCoordinator.BackupError.guestFailed("未能确认浏览器已暂停。")
         }

@@ -345,11 +345,11 @@ impl Control {
             Operation::ChromiumPreparePoweroff => {
                 self.desktop.chromium_pause.prepare_poweroff().await?;
             }
-            Operation::ChromiumPause { ttl_secs } => {
+            Operation::ChromiumPause { ttl_secs, for_export } => {
                 return self
                     .desktop
                     .chromium_pause
-                    .pause(ttl_secs.unwrap_or(DEFAULT_PAUSE_TTL_SECS))
+                    .pause(ttl_secs.unwrap_or(DEFAULT_PAUSE_TTL_SECS), for_export)
                     .await;
             }
             Operation::ChromiumResume { lease_token } => {

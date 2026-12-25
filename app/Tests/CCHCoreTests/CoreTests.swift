@@ -392,6 +392,11 @@ final class GuestProtocolTests: XCTestCase {
         let pauseObj = try XCTUnwrap(JSONSerialization.jsonObject(with: pauseLine.dropLast()) as? [String: Any])
         XCTAssertEqual(pauseObj["op"] as? String, "chromium_pause")
         XCTAssertEqual(pauseObj["ttl_secs"] as? Int, 180)
+        XCTAssertNil(pauseObj["for_export"])
+        let line = try GuestProtocol.Request.chromiumPause(ttlSecs: 180, forExport: true).line(id: "export")
+        let export = try XCTUnwrap(JSONSerialization.jsonObject(with: line.dropLast()) as? [String: Any])
+        XCTAssertEqual(export["op"] as? String, "chromium_pause")
+        XCTAssertEqual(export["for_export"] as? Bool, true)
 
         let resumeLine = try GuestProtocol.Request.chromiumResume(leaseToken: "deadbeef").line(id: "r1")
         let resumeObj = try XCTUnwrap(JSONSerialization.jsonObject(with: resumeLine.dropLast()) as? [String: Any])
