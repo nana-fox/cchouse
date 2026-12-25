@@ -573,13 +573,13 @@ final class AccountBackupTests: XCTestCase {
         let config = try store.create(id: AccountID("refusal")!, displayName: "Refusal",
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let destination = root.appendingPathComponent("refusal.cchbackup")
-        for error in [GuestChannelError(message: "chromium_export_refused"),
+        for cause in [GuestChannelError(message: "chromium_export_refused"),
                       GuestChannelError(kind: .timedOut, message: "chromium_export_refused"),
                       GuestChannelError(kind: .disconnected, message: "lost"),
                       GuestChannelError(message: "browser_already_paused")] {
-            let confirmed = error.kind == .remote && error.message == "chromium_export_refused"
+            let confirmed = cause.kind == .remote && cause.message == "chromium_export_refused"
             let host = FakeBackupHost(config: config, vmState: .running)
-            host.pauseError = error
+            host.pauseError = cause
             host.pauseRolledBack = confirmed
             do {
                 try await AccountBackupCoordinator.exportAccount(
@@ -588,6 +588,16 @@ final class AccountBackupTests: XCTestCase {
                 )
                 XCTFail("A failed quit must never publish a backup")
             } catch {
+                if confirmed {
+                    XCTAssertEqual(error as? AccountBackupCoordinator.BackupError, .browserPauseRefused(cause))
+                } else {
+                    guard case .exportCleanupFailed(.pauseBrowser, true, let failure) = error as? AccountBackupCoordinator.BackupError
+                    else { return XCTFail("Expected an unconfirmed pause") }
+                    XCTAssertEqual(failure?.channel, cause)
+                    XCTAssertEqual(failure?.typeName, String(reflecting: GuestChannelError.self))
+                    XCTAssertEqual(failure?.message, cause.message)
+                }
+                XCTAssertFalse(error.localizedDescription.contains(cause.message))
                 XCTAssertEqual(host.stopCount, confirmed ? 0 : 1)
                 XCTAssertEqual(host.desktopReleased, confirmed)
                 XCTAssertTrue(host.attachedShares.isEmpty)

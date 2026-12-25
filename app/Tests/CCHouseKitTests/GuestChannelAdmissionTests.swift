@@ -164,6 +164,56 @@ final class GuestChannelAdmissionTests: XCTestCase {
         _ = try await pause.value
     }
 
+    func testTemporaryPauseRejectsExpiredOwnerBeforeSending() async throws {
+        let (guest, peer, fd) = try pluginGuest()
+        defer { peer.close(); guest.close(); close(fd) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        let vm = rt.beginStartAttempt(mode: .offline, bootLabel: nil, networkOverride: .offline, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: vm, desktopReady: false)
+        let pause = Task { try await rt.chromiumPause(ttlSecs: 180) }
+        try await Task.sleep(for: .milliseconds(150))
+        rt.finishOperation(permit)
+        do {
+            _ = try await pause.value
+            XCTFail("A stale owner must not pause Chromium")
+        } catch is CancellationError {}
+        XCTAssertFalse(guest.hasPendingRequests)
+    }
+
+    func testPauseDistinguishesDisconnectFromMissingLease() async throws {
+        for disconnect in [false, true] {
+            let (guest, peer, fd) = try pluginGuest()
+            defer { peer.close(); guest.close(); close(fd) }
+            let rt = try pluginRuntime(guest: guest)
+            defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+            let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+            defer { rt.finishOperation(permit) }
+            let pause = Task { try await rt.chromiumPause(ttlSecs: 180) }
+            let request = try await pluginRequest(from: peer)
+            XCTAssertEqual(request["op"] as? String, "chromium_pause")
+            if disconnect {
+                guest.dropConnection()
+            } else {
+                guest.handle(try JSONSerialization.data(withJSONObject: [
+                    "id": try XCTUnwrap(request["id"]), "ok": true
+                ]))
+            }
+            do {
+                _ = try await pause.value
+                XCTFail("An unproven pause cannot yield a lease")
+            } catch {
+                if disconnect {
+                    XCTAssertEqual((error as? GuestChannelError)?.kind, .disconnected)
+                } else {
+                    XCTAssertEqual(error as? AccountBackupCoordinator.BackupError, .guestFailed("未能确认浏览器已暂停。"))
+                }
+            }
+        }
+    }
+
     func testOnlyExportRequestsControlledChromiumQuit() async throws {
         let (guest, peer, guestFD) = try pluginGuest()
         defer { peer.close(); guest.close(); close(guestFD) }

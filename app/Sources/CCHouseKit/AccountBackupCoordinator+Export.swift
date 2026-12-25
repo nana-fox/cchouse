@@ -186,9 +186,12 @@ extension AccountBackupCoordinator {
                     // guestd has rolled back and issued no lease. Normal cleanup
                     // thaws the desktop and stops only a temporary export boot.
                     try Task.checkCancellation()
-                    throw BackupError.guestFailed("浏览器未能正常退出，已中止导出。请先保存网页、完成下载并关闭其他浏览器进程。若仍无法导出，请关闭并重新打开内置浏览器后重试。")
+                    throw BackupError.browserPauseRefused(error)
+                } catch {
+                    // The guest may have paused without returning a lease.
+                    // Keep the original failure through the mandatory stop.
+                    throw PauseFailure(error)
                 }
-                catch { throw ExportCleanupStep.pauseBrowser } // The guest may have paused without returning a lease.
                 activeLeaseToken = lease.token
 
                 try Task.checkCancellation()
@@ -292,6 +295,10 @@ extension AccountBackupCoordinator {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
             } catch {
+                if let failure = error as? PauseFailure {
+                    await stopVM()
+                    throw BackupError.exportCleanupFailed(step: .pauseBrowser, stopped: stopConfirmed, pause: failure)
+                }
                 do {
                     // Once a guest acknowledgement is missing, keep admission closed and stop.
                     if let failedStep = error as? ExportCleanupStep { throw failedStep }

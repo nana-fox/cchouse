@@ -289,6 +289,28 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         try await eventually { f.runtime.desktopApps.presentation.hasControl }
     }
 
+    func testUnacknowledgedDesktopPolicyDisconnectsPendingPause() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let rt = f.runtime
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        defer { rt.finishOperation(permit) }
+        try await f.serve { try await $0.handshake() }.value
+        _ = try await f.guest.request("desktop_policy")
+        let pause = Task { try await rt.chromiumPause(ttlSecs: 180) }
+        defer { pause.cancel() }
+        _ = try await f.guest.request("chromium_pause")
+        rt.desktopApps.permissionChanged()
+        _ = try await f.guest.request("desktop_policy", acknowledgePolicy: false)
+        try await eventually(timeout: .seconds(5)) { !f.channel.isConnected }
+        do {
+            _ = try await pause.value
+            XCTFail("The channel cannot admit an unacknowledged policy")
+        } catch {
+            XCTAssertEqual((error as? GuestChannelError)?.kind, .disconnected)
+        }
+    }
+
     func testSharedChannelNotRedialedDuringExportOrUnsettledShare() async throws {
         let f = try Fixture()
         defer { f.close() }
@@ -1354,14 +1376,14 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             }
         }
 
-        func request(_ op: String, timeout: Duration = .seconds(2)) async throws -> [String: SendableJSON] {
+        func request(_ op: String, timeout: Duration = .seconds(2), acknowledgePolicy: Bool = true) async throws -> [String: SendableJSON] {
             let deadline = ContinuousClock.now.advanced(by: timeout)
             while true {
                 let bytes = try reader.line(limit: DesktopGuest.maxFrame, by: deadline, exact: true)
                 let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
                 let actual = object["op"] as? String
                 let request = object.mapValues(SendableJSON.init)
-                if actual == "desktop_policy" {
+                if actual == "desktop_policy", acknowledgePolicy {
                     try await reply(request, ["policy_generation": try XCTUnwrap(request["policy_generation"]?.uint64)])
                     if op == actual { return request }
                     continue
