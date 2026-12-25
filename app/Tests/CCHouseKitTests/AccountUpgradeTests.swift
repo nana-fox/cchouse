@@ -368,6 +368,165 @@ final class AccountUpgradeTests: XCTestCase {
         return rt
     }
 
+    func testInstalledPairRequiresTwoUnambiguousHealthyArm64Records() {
+        func record(_ name: String, _ version: String) -> String {
+            "Package: \(name)\nStatus: install ok installed\nArchitecture: arm64\nVersion: \(version)\n\n"
+        }
+        let a = record("chromium", previous), b = record("chromium-common", previous)
+        func read(_ text: String) -> String? { AccountUpgrade.installedPair(Data(text.utf8)) }
+        XCTAssertEqual(read(a + record("chromium-sandbox", latest) + b), previous)
+        XCTAssertEqual(read(b + a), previous)
+        for invalid in [a, b, a + b + a, a + record("chromium-common", latest),
+                        a + b.replacingOccurrences(of: "arm64", with: "amd64"),
+                        a + b.replacingOccurrences(of: "installed", with: "unpacked")] {
+            XCTAssertNil(read(invalid))
+        }
+    }
+
+    private func upgradedFixture() throws -> AccountStore {
+        let store = try fixture()
+        let owner = try begin(store)
+        try store.commitUpgrade(owner, target: target)
+        _ = try store.recoverAccount(id, owner: owner)
+        store.release(owner)
+        return store
+    }
+
+    @MainActor
+    private func ordinaryBoot(_ rt: AccountRuntime, allowed: Bool = true) async {
+        var boots = 0
+        rt.onStartVMForTesting = { _, _, completion in
+            boots += 1
+            completion?(.success(()))
+            return true
+        }
+        let done = expectation(description: "cold start")
+        rt.start { result in
+            if case .failure(let error) = result { XCTAssertFalse(allowed, "\(error)") }
+            else { XCTAssertTrue(allowed) }
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(boots, allowed ? 1 : 0)
+    }
+
+    @MainActor
+    func testBrowserBackoffExpiresAndDoesNotBlockANewTarget() throws {
+        let store = try upgradedFixture(), rt = try runtime(store)
+        let upgrade = AccountUpgrade(manifest: try XCTUnwrap(rt.upgradeManifest()), paths: store.paths, id: id)
+        let pair = AccountTxn.BrowserUpdate(source: previous, target: latest)
+        let now = Date()
+        XCTAssertTrue(try upgrade.browserAttempt(pair, record: true, now: now))
+        XCTAssertFalse(try upgrade.browserAttempt(pair, record: false, now: now.addingTimeInterval(86399)))
+        XCTAssertTrue(try upgrade.browserAttempt(pair, record: false, now: now.addingTimeInterval(86400)))
+        XCTAssertTrue(try upgrade.browserAttempt(.init(source: previous, target: newer), record: false, now: now))
+    }
+
+    @MainActor
+    func testBrowserActualPairOverridesMissingStaleAndHigherHints() async throws {
+        let store = try upgradedFixture()
+        for actual in [latest, newer, "1.0", nil, latest, previous, latest] {
+            let rt = try runtime(store)
+            rt.readBrowserVersion = { _ in actual }
+            rt.browserPackagesReady = { _ in
+                XCTAssertEqual(actual, self.previous)
+                return true
+            }
+            var runs = 0
+            rt.runUpgradeForTesting = { _ in
+                runs += 1
+                XCTAssertEqual(actual, self.previous)
+                return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+            }
+            await ordinaryBoot(rt)
+            XCTAssertEqual(runs, actual == previous ? 1 : 0)
+            let current = try store.load(id)
+            XCTAssertEqual(current.browserVersion, actual == previous ? latest : actual)
+            XCTAssertEqual(current.effectiveBaseDiskID, target)
+        }
+    }
+
+    @MainActor
+    func testBrowserMissRollsForwardOnNextColdBootAndFailureRestoresBeforeBoot() async throws {
+        let store = try upgradedFixture()
+        let disk = store.paths.disk(id)
+        let clean = try Data(contentsOf: disk)
+        var runs = 0, probes = 0
+        for attempt in 1...4 {
+            let rt = try runtime(store)
+            rt.readBrowserVersion = { _ in self.previous }
+            rt.browserPackagesReady = { _ in
+                probes += 1
+                XCTAssertFalse(store.transactionPending(self.id))
+                if attempt == 2 { throw ComponentDownloader.Failure.insufficientDiskSpace(required: 2, available: 1) }
+                return attempt > 1
+            }
+            rt.runUpgradeForTesting = { _ in
+                XCTAssertTrue(store.transactionPending(self.id))
+                runs += 1
+                let handle = try FileHandle(forWritingTo: disk)
+                try handle.write(contentsOf: Data("partial".utf8))
+                try handle.close()
+                throw ProvisioningError.timedOut
+            }
+            await ordinaryBoot(rt)
+            XCTAssertEqual(try Data(contentsOf: disk), clean)
+            XCTAssertFalse(store.transactionPending(id))
+            XCTAssertNil(rt.systemUpgradeSkip)
+            XCTAssertEqual(runs, attempt >= 3 ? 1 : 0)
+        }
+        XCTAssertEqual(probes, 3)
+    }
+
+    @MainActor
+    func testBrowserModifiedSystemStillGetsIndependentUpdate() async throws {
+        let store = try fixture(), rt = try runtime(store)
+        var runs = 0
+        rt.readBrowserVersion = { _ in self.first }
+        rt.browserPackagesReady = { _ in true }
+        rt.runUpgradeForTesting = { step in
+            runs += 1
+            if runs == 1 {
+                step("path-1")
+                return .init(sawCompletionMarker: false, scriptExitCode: 78, didShutDownCleanly: true)
+            }
+            return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+        }
+        await ordinaryBoot(rt)
+        XCTAssertEqual(runs, 2)
+        XCTAssertEqual(rt.systemUpgradeSkip, .modified)
+        XCTAssertNil(try store.load(id).effectiveBaseDiskID)
+        XCTAssertEqual(try store.load(id).browserVersion, latest)
+    }
+
+    @MainActor
+    func testBrowserUnconfirmedStopAndFailedRecoveryNeverBoot() async throws {
+        final class Machine { var stopped = false }
+        for claimed in [false, true] {
+            let store = try upgradedFixture(), rt = try runtime(store)
+            let machine = Machine()
+            rt.readBrowserVersion = { _ in self.previous }
+            rt.browserPackagesReady = { _ in true }
+            rt.runUpgradeForTesting = { _ in
+                if claimed {
+                    MediaOccupancy.shared.hold(instance: ObjectIdentifier(machine), media: [store.paths.disk(self.id)],
+                                               permit: rt.operation, retaining: [machine], isTerminal: { machine.stopped })
+                } else {
+                    try Data("unknown".utf8).write(to: store.paths.disk(self.id), options: .atomic)
+                }
+                throw ProvisioningError.timedOut
+            }
+            await ordinaryBoot(rt, allowed: false)
+            XCTAssertTrue(store.transactionPending(id))
+            if claimed {
+                XCTAssertTrue(rt.stopWedged)
+                machine.stopped = true
+                MediaOccupancy.shared.refresh()
+                XCTAssertFalse(store.transactionPending(id))
+            }
+        }
+    }
+
     @MainActor
     func testMismatchedRegistrationSkipsUpgradeWithoutLockingOrFailingBoot() async throws {
         let store = try fixture(), rt = try runtime(store)

@@ -153,7 +153,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
     /// Account maintenance needs neither the base image nor its full staging space.
     func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
         try upgrade.manifest.validate()
-        guard upgrade.supported else { throw ProvisioningError.invalidComponents }
+        guard upgrade.browserTarget != nil else { throw ProvisioningError.invalidComponents }
         let components = debComponents(upgrade.packages, manifest: upgrade.manifest)
         // AccountUpgrade already retries transport failures and rechecks pause between attempts.
         let files = try await prepareComponents(components, allowDownload: allowDownload,

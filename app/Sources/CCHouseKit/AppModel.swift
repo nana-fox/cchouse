@@ -927,6 +927,12 @@ final class AppModel: ObservableObject {
                   AccountUpgrade.supports(manifest) else { return nil }
             return manifest
         }
+        rt.browserManifest = { [weak self] in self?.baseSetup?.manifest }
+        rt.browserPackagesReady = { [weak self] upgrade in
+            if await upgrade.browserPackagesCached() { return true }
+            self?.baseSetup?.cacheBrowserPackages(upgrade)
+            return false
+        }
         rt.prepareUpgradePackages = { [weak self] upgrade in
             guard let setup = self?.baseSetup else { throw CancellationError() }
             return try await setup.prepareUpgradePackages(upgrade)

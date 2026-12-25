@@ -234,18 +234,41 @@ def isolation():
             pass
 
 
+def browser_plan():
+    try:
+        return json.loads((ROOT / "browser-update.json").read_bytes())
+    except FileNotFoundError:
+        return None
+
+
 def packages(api):
     manifest = json.loads((ROOT / "runtime-manifest.json").read_bytes())
     before = api["installed"]()
     required, changes = set(), []
-    for item in manifest["deb_packages"]:
+    plan = browser_plan()
+    items = manifest["deb_packages"]
+    source = "156.0.8078.114-1~deb13u1"
+    if plan is not None:
+        # The host selects the exact allowlisted pair on the read-only share.
+        # Recheck the live database after journal replay, before any apt action.
+        source, target = plan["source"], plan["target"]
+        names = {"chromium", "chromium-common"}
+        items = [item for item in items if item["name"] in names]
+        require(len(items) == 2 and {item["name"] for item in items} == names)
+        require(all(item["version"] == target and item["arch"] == "arm64" for item in items))
+        if (subprocess.run(["dpkg", "--compare-versions", source, "lt", target]).returncode
+                or any(arch != "arm64" for name, arch in before if name in names)
+                or not all(api["exact"](before, (name, source, "arm64")) for name in names)
+                or output("dpkg", "--verify", *sorted(names))):
+            sys.exit(78)
+    for item in items:
         key = item["name"], item["version"], item["arch"]
         required.add(key)
         if not api["exact"](before, key):
             if key[0] not in ("chromium", "chromium-common") or key[2] != "arm64":
                 sys.exit(78)
             step(key[0])
-            if not api["exact"](before, (key[0], "156.0.8078.114-1~deb13u1", "arm64")):
+            if not api["exact"](before, (key[0], source, "arm64")):
                 sys.exit(78)
             changes.append(dict(item, architecture=item["arch"], size=item["size_bytes"]))
     if output("dpkg", "--audit"):
@@ -264,6 +287,8 @@ def packages(api):
             step("apt-plan")
             api["make_repository"](stage, changes, work)
             run(apt + ["update", "--error-on=any"], env=env)
+            if plan is not None:
+                run(apt + ["check"], env=env)
             action = ["install", "--no-install-recommends", "--no-remove"]
             action += [p["name"] + ":arm64=" + p["version"] for p in changes]
             expected = {api["identity"](p): p["sha256"] for p in changes}
@@ -291,20 +316,25 @@ def update(api):
     missing = (1 << 30) - shutil.disk_usage("/").free
     if missing > 0:
         raise DiskShortfall(missing)
-    step("paths")
-    files = managed_files(pwd.getpwnam("claude"))
-    try:
-        pending = pending_paths(files, step)
-    except (ValueError, OSError, RuntimeError):
-        # User changes: no mutation, no capability claim. The host restores
-        # the booted disk and proceeds with the requested ordinary start.
-        return False
+    browser = browser_plan() is not None
+    if not browser:
+        step("paths")
+        files = managed_files(pwd.getpwnam("claude"))
+        try:
+            pending = pending_paths(files, step)
+        except (ValueError, OSError, RuntimeError):
+            # User changes: no mutation, no capability claim.
+            return False
     step("packages")
     result = subprocess.run(["/usr/bin/unshare", "--net", "--", sys.argv[0], "--packages"])
     if result.returncode == 78:
         return False
     result.check_returncode()
     isolation()
+    if browser:
+        step("sync")
+        os.sync()
+        return True
     step("files")
     require(pending_paths(files, step) == pending)
     for path in pending:
@@ -331,6 +361,9 @@ def update(api):
 
 def main():
     api = runpy.run_path(str(ROOT / "files/cch-desktop-package"))
+    # A missing plan must never turn a browser boot into a full upgrade.
+    browser = "cch.browser_update=1" in Path("/proc/cmdline").read_text().split()
+    require(browser == (browser_plan() is not None))
     if "CCH_SYSTEM_PLAN" in os.environ:
         work = Path(os.environ["CCH_SYSTEM_PLAN"])
         changes = json.loads((work / "changes").read_bytes())

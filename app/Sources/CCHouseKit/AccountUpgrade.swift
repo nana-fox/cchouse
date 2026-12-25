@@ -150,6 +150,69 @@ struct AccountUpgrade: Sendable {
 
     var packages: [DebPackage] { Self.packages(in: manifest) }
 
+    var browserTarget: String? {
+        let pair = packages
+        guard pair.count == 2, Set(pair.map(\.name)) == ["chromium", "chromium-common"],
+              pair.allSatisfy({ $0.arch == "arm64" && $0.version == pair[0].version }) else { return nil }
+        return pair[0].version
+    }
+
+    /// dpkg writes Package first. Only decode the two matching paragraphs.
+    static func installedPair(_ status: Data) -> String? {
+        let separator = Data("\n\n".utf8)
+        var versions = Set<String>()
+        for name in ["chromium", "chromium-common"] {
+            let header = Data("Package: \(name)\n".utf8)
+            guard let match = status.range(of: header),
+                  match.lowerBound == 0 || status[..<match.lowerBound].suffix(2) == separator,
+                  status.range(of: header, in: match.upperBound..<status.endIndex) == nil else { return nil }
+            let end = status.range(of: separator, in: match.upperBound..<status.endIndex)?.lowerBound ?? status.endIndex
+            guard end - match.upperBound < 64 << 10,
+                  let text = String(data: status[match.upperBound..<end], encoding: .utf8) else { return nil }
+            let fields = text.split(separator: "\n")
+            let values = fields.filter { $0.hasPrefix("Version: ") }
+            guard fields.contains("Status: install ok installed"), fields.contains("Architecture: arm64"),
+                  values.count == 1 else { return nil }
+            let version = values[0].dropFirst("Version: ".count)
+            guard (1...128).contains(version.utf8.count),
+                  version.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-+:~".contains($0)) }) else { return nil }
+            versions.insert(String(version))
+        }
+        return versions.count == 1 ? versions.first : nil
+    }
+
+    /// Peek at completed artifacts only. Waiting for the downloader's permit could
+    /// hold up a cold boot for the entire duration of a background transfer.
+    func browserPackagesCached() async -> Bool {
+        guard browserTarget != nil else { return false }
+        for package in packages {
+            let file = paths.downloadsSHA256Dir.appendingPathComponent(package.sha256)
+            guard (try? ProvisioningMedia.fingerprint(file).size) == package.sizeBytes,
+                  (try? ProvisioningMedia.sha256(file)) == package.sha256 else { return false }
+        }
+        return true
+    }
+
+    private struct Attempt: Codable {
+        let update: AccountTxn.BrowserUpdate
+        let date: Date
+    }
+
+    /// Arm before maintenance so interruption also backs off across app launches.
+    func browserAttempt(_ update: AccountTxn.BrowserUpdate, record: Bool, now: Date = Date()) throws -> Bool {
+        guard let root = try PluginDirectory.openTrustedRoot(paths.root),
+              let accounts = try root.openDirectory(paths.accountsDir.lastPathComponent),
+              let account = try accounts.openDirectory(id.rawValue) else { return false }
+        let name = "browser-attempt.json"
+        if let data = try account.readPrivate(name, limit: 1024),
+           let last = try? JSONDecoder().decode(Attempt.self, from: data), last.update == update,
+           (0..<86400).contains(now.timeIntervalSince(last.date)) { return false }
+        if record {
+            try account.writePrivate(JSONEncoder().encode(Attempt(update: update, date: now)), to: name)
+        }
+        return true
+    }
+
     var supported: Bool { Self.supports(manifest) }
 
     static let foregroundRetryDelays: [Duration] = [.seconds(2), .seconds(5)]
@@ -178,7 +241,7 @@ struct AccountUpgrade: Sendable {
         }
     }
 
-    func stage(in directory: URL) async throws -> Boot {
+    func stage(in directory: URL, browser: AccountTxn.BrowserUpdate? = nil) async throws -> Boot {
         try Task.checkCancellation()
         try manifest.validate()
         let fm = FileManager.default
@@ -188,18 +251,23 @@ struct AccountUpgrade: Sendable {
         try fm.copyItem(at: resources.appendingPathComponent("cch-upgrade"), to: bin.appendingPathComponent("cch-guestd"))
         try fm.copyItem(at: resources.appendingPathComponent("guest-files"), to: bin.appendingPathComponent("files"))
         try FileOps.writeAtomically(JSONEncoder().encode(manifest), to: bin.appendingPathComponent("runtime-manifest.json"))
+        if let browser {
+            guard browser.supported, browser.target == browserTarget else { throw ProvisioningError.invalidComponents }
+            try FileOps.writeAtomically(JSONEncoder().encode(browser), to: bin.appendingPathComponent("browser-update.json"))
+        }
         for package in packages {
             try LocalProvisioner.stage(paths.downloadsSHA256Dir.appendingPathComponent(package.sha256),
                                        at: bin.appendingPathComponent(package.sha256 + ".deb"),
                                        size: package.sizeBytes, sha256: package.sha256, mode: 0o644)
         }
-        return try Boot(files: LinuxBootFiles.extract(from: paths.disk(id), to: directory), bin: bin)
+        return try Boot(files: LinuxBootFiles.extract(from: paths.disk(id), to: directory), bin: bin, browserOnly: browser != nil)
     }
 
     struct Boot: Sendable {
         let files: LinuxBootFiles
         let bin: URL
         let pipe = Pipe()
+        var browserOnly = false
 
         func loader() -> VZLinuxBootLoader {
             let boot = VZLinuxBootLoader(kernelURL: files.kernel)
@@ -207,6 +275,7 @@ struct AccountUpgrade: Sendable {
             let masks = ["systemd-networkd-wait-online", "serial-getty@hvc0", "getty@tty1", "ssh", "cch-ssh-hostkeys"]
             boot.commandLine = "root=PARTUUID=\(files.partitionID.uuidString.lowercased()) ro console=hvc0 "
                 + masks.map { "systemd.mask=\($0).service" }.joined(separator: " ")
+            if browserOnly { boot.commandLine += " cch.browser_update=1" }
             return boot
         }
 

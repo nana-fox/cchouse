@@ -326,6 +326,24 @@ struct LinuxBootFiles: Sendable {
     let kernel: URL
     let initrd: URL
 
+    /// Read the stopped disk without mounting it or starting a second VM.
+    /// The guest checks dpkg again after boot (including any journal replay).
+    static func browserVersion(on disk: URL) async throws -> String? {
+        let image = try DiskImageReader(disk)
+        let fs = try Ext4BootReader(image: image, partition: image.rootPartition())
+        var directory: UInt32 = 2
+        for name in ["var", "lib", "dpkg"] {
+            guard let child = try fs.entries(of: directory)[name] else { throw ProvisioningError.invalidImage }
+            directory = child
+        }
+        let db = try fs.entries(of: directory)
+        guard let status = db["status"], let updates = db["updates"],
+              try fs.entries(of: updates).keys.allSatisfy({ $0 == "." || $0 == ".." }) else {
+            throw ProvisioningError.invalidImage
+        }
+        return try AccountUpgrade.installedPair(fs.packageStatus(status))
+    }
+
     static func extract(from disk: URL, to directory: URL) throws -> Self {
         let image = try DiskImageReader(disk)
         let partition = try image.rootPartition()
@@ -529,6 +547,12 @@ private struct Ext4BootReader {
             offset += length
         }
         return entries
+    }
+
+    func packageStatus(_ number: UInt32) throws -> Data {
+        var bytes = Data()
+        try data(inode(number), type: 0x8000, limit: 16 << 20) { bytes.append($0) }
+        return bytes
     }
 
     func extractFile(_ number: UInt32, to url: URL) throws {

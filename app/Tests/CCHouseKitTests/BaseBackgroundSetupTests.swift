@@ -288,6 +288,29 @@ final class BaseBackgroundSetupTests: XCTestCase {
         }
     }
 
+    func testBrowserMissCoalescesWithoutHoldingStartAndDrainsOnQuit() async throws {
+        let diskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: diskID)
+        let worker = ControlledBackgroundWorker(newDiskID: diskID, suspendDownload: true)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: diskID)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+        )) { _ in }
+        let plan = AccountUpgrade(manifest: manifest, paths: store.paths, id: AccountID("browser")!)
+        setup.cacheBrowserPackages(plan)
+        setup.cacheBrowserPackages(plan)
+        XCTAssertTrue(setup.hasActiveWork)
+        XCTAssertFalse(setup.needsYieldForAccountStart)
+        try await waitUntil { await worker.downloadCalls == 1 }
+        setup.stop()
+        await setup.waitUntilStopped()
+        setup.cacheBrowserPackages(plan)
+        XCTAssertFalse(setup.hasActiveWork)
+        let calls = await worker.downloadCalls
+        XCTAssertEqual(calls, 1)
+    }
+
     func testPrepareUpgradePackagesUsesShortForegroundBackoffByDefaultAndPreservesCustomDelays() async throws {
         let diskID = String(repeating: "2", count: 64)
         let manifest = try makeManifest(diskID: diskID)

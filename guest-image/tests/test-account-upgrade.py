@@ -735,6 +735,103 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pending({})
 
+    def test_browser_only_skips_managed_files_and_requires_isolation(self):
+        update = upgrade["update"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "browser-update.json").write_text("{}")
+            with patch.dict(update.__globals__, ROOT=root, step=lambda _: None,
+                            managed_files=lambda _: self.fail("browser update touched managed files")), \
+                    patch("shutil.disk_usage", return_value=SimpleNamespace(free=2 << 30)), \
+                    patch("os.sync") as sync, patch.dict(update.__globals__, isolation=lambda: None), \
+                    patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                with patch.dict(update.__globals__, isolation=lambda: upgrade["require"](False)), self.assertRaises(ValueError):
+                    update({})
+                run.assert_not_called()
+                checks = []
+                with patch.dict(update.__globals__, isolation=lambda: checks.append(True)):
+                    self.assertTrue(update({}))
+                self.assertEqual(checks, [True, True])
+                self.assertEqual(run.call_args.args[0][:3], ["/usr/bin/unshare", "--net", "--"])
+                sync.assert_called_once()
+                run.return_value = subprocess.CompletedProcess([], 78)
+                self.assertFalse(update({}))
+
+    def test_browser_only_exact_pair_plan_and_whole_disk_diff(self):
+        packages = upgrade["packages"]
+        helper = runpy.run_path(str(GUEST_IMAGE / "files/cch-desktop-package"))
+        names = ["chromium", "chromium-common"]
+        target = "156.0.8078.159-1~deb13u1"
+        source = "156.0.8078.149-1~deb13u1"
+        first = "156.0.8078.114-1~deb13u1"
+        items = [dict(name=name, arch="arm64", version=target, size_bytes=4, sha256=str(i) * 64)
+                 for i, name in enumerate(names)]
+        manifest = dict(deb_packages=items + [dict(name="unrelated", arch="arm64", version="old")])
+        for mode in ("ok", "old", "mixed", "higher", "stale", "dirty", "audit", "edited", "third",
+                     "bad-plan", "no-proof", "post-drift", "bad-hash"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "runtime-manifest.json").write_text(json.dumps(manifest))
+                start = first if mode == "old" else source
+                (root / "browser-update.json").write_text(json.dumps(dict(source=start, target=target)))
+                db = {(name, "arm64"): (start, "install ok installed") for name in names}
+                db["unrelated", "arm64"] = ("custom", "install ok installed")
+                if mode == "mixed":
+                    db["chromium", "arm64"] = (first, "install ok installed")
+                if mode in ("higher", "stale"):
+                    db.update({(name, "arm64"): ("200" if mode == "higher" else first, "install ok installed") for name in names})
+                if mode == "dirty":
+                    db["chromium", "arm64"] = (start, "install ok unpacked")
+                for item in items:
+                    (root / (item["sha256"] + ".deb")).write_bytes(b"test")
+                events = []
+
+                def command(args, *, capture=False, env=None):
+                    if "-s" in args:
+                        events.append("plan")
+                        plan = "".join(f"Inst {name} ({target} local [arm64])\n" for name in names)
+                        if mode == "bad-plan":
+                            plan += "Inst unrelated (2 local [arm64])\n"
+                        return SimpleNamespace(stdout=plan.encode())
+                    if "-y" in args:
+                        events.append("install")
+                        self.assertEqual(args[-2:], [f"{name}:arm64={target}" for name in names])
+                        if mode != "no-proof":
+                            (Path(env["CCH_SYSTEM_PLAN"]) / "verified").touch()
+                        if mode != "post-drift":
+                            db.update({(name, "arm64"): (target, "install ok installed") for name in names})
+                        if mode == "third":
+                            db["unrelated", "arm64"] = ("new", "install ok installed")
+
+                def repository(_stage, changes, _work):
+                    events.append("verify")
+                    self.assertEqual([p["name"] for p in changes], names)
+                    if mode == "bad-hash":
+                        raise helper["Unverified"]()
+
+                def output(*args):
+                    return "dirty" if ("--audit" in args and mode == "audit") or ("--verify" in args and mode == "edited") else ""
+
+                api = dict(helper, installed=lambda: dict(db), command=command, make_repository=repository)
+                with patch.dict(packages.__globals__, ROOT=root, output=output, step=lambda _: None), \
+                        patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+                    if mode in ("ok", "old"):
+                        packages(api)
+                        self.assertEqual(events, ["verify", "plan", "install"])
+                    elif mode in ("third", "post-drift", "no-proof"):
+                        with self.assertRaises(ValueError):
+                            packages(api)
+                        self.assertIn("install", events)
+                    elif mode in ("bad-plan", "bad-hash"):
+                        with self.assertRaises(helper["Unverified"]):
+                            packages(api)
+                        self.assertNotIn("install", events)
+                    else:
+                        with self.assertRaises(SystemExit) as caught:
+                            packages(api)
+                        self.assertEqual(caught.exception.code, 78)
+                        self.assertFalse(events)
+
     def test_packages_prewrite_drift_and_dirty_audit_exit_78(self):
         packages = upgrade["packages"]
 

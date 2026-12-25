@@ -818,6 +818,23 @@ extension AccountStore {
         return (before, target, plan)
     }
 
+    /// Only the holder of the stopped disk can reconcile the optional hint.
+    func recordInstalledBrowser(_ version: String?, before: AccountConfig, disk: ProvisioningMedia.Fingerprint,
+                                owner: AccountTxn.Permit) throws -> AccountConfig {
+        try withAccountLock {
+            let id = before.id
+            try requireOwner(id, owner, kind: .desktopApps)
+            try requireMediaAvailable(id)
+            guard !isRestorePending(id), try load(id) == before,
+                  try ProvisioningMedia.fingerprint(paths.disk(id)) == disk else { throw StoreError.staleConfig(id) }
+            guard before.browserVersion != version else { return before }
+            var next = try nextGeneration(before)
+            next.browserVersion = version
+            try writeSnapshot(next)
+            return next
+        }
+    }
+
     @discardableResult
     func beginUpgrade(_ permit: AccountTxn.Permit, target: String) throws -> URL {
         try beginUpgrade(permit, plan: .system(target))
