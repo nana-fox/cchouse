@@ -87,6 +87,25 @@ printf 'scratch image
 hdiutil create -quiet -volname 'M1 stale fixture' -srcfolder "$T/payload" -format UDZO "$T/stale.dmg" || exit 1
 mounted="$(cd "$stale/volume" && pwd -P)"
 hdiutil attach "$T/stale.dmg" -readonly -nobrowse -noautoopen -mountpoint "$mounted" -quiet || exit 1
+# Start with a known orphan: the gate only detaches images whose volumes it
+# can account for. Wait for the fixture, never retry the cleanup under test.
+python3 -I - "$T/stale.dmg" "$mounted" <<'PY' || exit 1
+import os, plistlib, subprocess, sys, time
+
+image, target = map(os.path.realpath, sys.argv[1:])
+deadline = time.monotonic() + 15
+while True:
+    info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"], timeout=15))
+    for disk in info["images"]:
+        if os.path.realpath(disk.get("image-path", "")) != image:
+            continue
+        volumes = {os.path.realpath(v["mount-point"]) for v in disk["system-entities"] if "mount-point" in v}
+        if volumes == {target} and os.path.ismount(target):
+            sys.exit(0)
+    if time.monotonic() >= deadline:
+        sys.exit("FAIL: stale fixture mount was not visible to hdiutil and the filesystem")
+    time.sleep(0.2)
+PY
 (cd "$live" && exec sleep 30) &
 live_pid=$!
 while ! lsof -a -p "$live_pid" -d cwd -Fn 2>/dev/null | grep -Fq "$(cd "$live" && pwd -P)"; do

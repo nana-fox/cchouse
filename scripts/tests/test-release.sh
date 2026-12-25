@@ -1801,6 +1801,7 @@ STUB_PY
         publish=True,
         extra_flags=("--auto-l2",),
         auto_writer=False,
+        evidence_timeout=10,  # Allow a cold Python start. The hung-stub case tests the deadline.
         CCH_GATE_NODES=str(gate_nodes),
         CCHOUSE_HOME=str(root / "leaked-home"),
         CCH_GATEWAY_LIB_DIR=str(root / "leaked-gw"),
