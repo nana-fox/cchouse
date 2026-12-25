@@ -36,7 +36,11 @@ struct DesktopArtifactStore: Sendable {
     var hostSpaceOverride: (@Sendable (DesktopSpaceFailure.HostTarget, UInt64) throws -> Void)?
 
     var downloadRetryDelays: [Duration] = [.seconds(1), .seconds(3)]
-    var downloadTimeout: Duration = .seconds(15 * 60)
+    // Each manifest fetch (including retries) and local verification gets its own budget.
+    // Package transfers use the request idle timeout instead.
+    var operationTimeout: Duration = .seconds(15 * 60)
+    private var operationDeadline: ContinuousClock.Instant { .now.advanced(by: operationTimeout) }
+
     private static let logger = Logger(subsystem: "com.cchouse.app", category: "DesktopDownload")
     var logDownloadFailure: @Sendable (String) -> Void = { message in
         logger.error("\(message, privacy: .public)")
@@ -458,7 +462,6 @@ struct DesktopArtifactStore: Sendable {
                progress: (@Sendable (DownloadProgress) -> Void)? = nil) async throws {
         let total = selection.downloadBytes
         progress?(.init(receivedBytes: 0, totalBytes: total))
-        let deadline = ContinuousClock.now.advanced(by: downloadTimeout)
         let prepared = try locked { apps -> (part: PluginDirectory?, shareRoot: PluginDirectory?,
                                              preferredDigests: [String], previous: BundleLease?, cached: BundleLease?) in
             let library = try requireCurrent(selection, in: apps)
@@ -471,7 +474,7 @@ struct DesktopArtifactStore: Sendable {
             return (try apps.ensureDirectory("part", mode: 0o700), shareRoot, preferredDigests, previous, nil)
         }
         if let cached = prepared.cached {
-            guard try Self.verifyTree(cached.directory, selection: selection, deadline: deadline)
+            guard try Self.verifyTree(cached.directory, selection: selection, deadline: operationDeadline)
             else { throw DesktopAppError.invalidArtifact }
             _ = try locked { try requireCurrent(selection, in: $0) }
             progress?(.init(receivedBytes: total, totalBytes: total))
@@ -506,7 +509,7 @@ struct DesktopArtifactStore: Sendable {
         }
         let manifestURL = URL(string: "https://cchouse.app/apps/manifests/\(digest).json")!
         let (manifest, verified) = try await downloadVerified(url: manifestURL, size: variant.manifestSize,
-                                                               digest: digest, deadline: deadline) { data, actualDigest in
+                                                               digest: digest) { data, actualDigest in
             do {
                 return (data, try DesktopAppManifest.verify(data, app: selection.app, variant: variant))
             } catch {
@@ -522,7 +525,7 @@ struct DesktopArtifactStore: Sendable {
             let name = artifact.sha256 + ".deb"
             if let existing = try staging.openRegular(name, mode: 0o600),
                try PluginFiles.stat(existing.fileDescriptor).st_size == artifact.size,
-               try Self.verify(file: existing, digest: artifact.sha256, size: artifact.size, deadline: deadline) {
+               try Self.verify(file: existing, digest: artifact.sha256, size: artifact.size, deadline: operationDeadline) {
                 verifiedInStaging.insert(artifact.sha256)
                 continue
             }
@@ -533,7 +536,7 @@ struct DesktopArtifactStore: Sendable {
                 excluding: digest,
                 preferredDigests: prepared.preferredDigests,
                 allowCopyFallback: false,
-                deadline: deadline
+                deadline: operationDeadline
             ) {
                 verifiedInStaging.insert(artifact.sha256)
             }
@@ -577,7 +580,7 @@ struct DesktopArtifactStore: Sendable {
                     excluding: digest,
                     preferredDigests: prepared.preferredDigests,
                     allowCopyFallback: true,
-                    deadline: deadline
+                    deadline: operationDeadline
                 )
                 if !reused {
                     let previous = received
@@ -587,7 +590,7 @@ struct DesktopArtifactStore: Sendable {
                     } else {
                         report = nil
                     }
-                    try await download(artifact, in: staging, deadline: deadline, progress: report)
+                    try await download(artifact, in: staging, progress: report)
                 }
             }
             received += artifact.size
@@ -597,7 +600,6 @@ struct DesktopArtifactStore: Sendable {
         try Task.checkCancellation()
 
         try locked { apps in
-            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
             var library = try requireCurrent(selection, in: apps)
             guard let currentPart = try apps.openDirectory("part", mode: 0o700), part.matches(currentPart)
             else { throw DesktopAppError.unavailable }
@@ -608,7 +610,7 @@ struct DesktopArtifactStore: Sendable {
                 // A crash between rename, seal and registration leaves a recoverable orphan.
                 let info = try PluginFiles.stat(existing.fd)
                 guard info.st_uid == geteuid(), [0o555, 0o700].contains(info.st_mode & 0o7777),
-                      try Self.verifyTree(existing, selection: selection, deadline: deadline)
+                      try Self.verifyTree(existing, selection: selection, deadline: operationDeadline)
                 else { throw DesktopAppError.invalidArtifact }
                 installed = existing
                 needsSeal = info.st_mode & 0o7777 == 0o700
@@ -642,7 +644,7 @@ struct DesktopArtifactStore: Sendable {
                   fsync(installed.fd) == 0,
                   fsync(root.fd) == 0, fsync(part.fd) == 0 else { throw DesktopAppError.unavailable }
             _ = try bundle(digest, in: apps, matching: selection)
-            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+            try Task.checkCancellation()
             guard DesktopAppRules.date(selection.authorization.expiresAt).map({ now() < $0 }) == true
             else { throw DesktopAppError.expired }
             var entry = library.entries.first ?? .init(app: selection.app)
@@ -788,32 +790,35 @@ struct DesktopArtifactStore: Sendable {
     }
 
     private func download(_ artifact: DesktopAppIndex.Artifact, in staging: PluginDirectory,
-                          deadline: ContinuousClock.Instant, progress: (@Sendable (UInt64) -> Void)?) async throws {
+                          progress: (@Sendable (UInt64) -> Void)?) async throws {
         let name = artifact.sha256 + ".deb"
         let file = try VerifiedDownload.openPartial(name, in: staging)
         let size = try PluginFiles.stat(file.fileDescriptor).st_size
         if size == artifact.size,
-           try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline) { return }
+           try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: operationDeadline) { return }
 
         try await downloadVerified(url: artifact.url, size: artifact.size, digest: artifact.sha256,
-                                   file: file, deadline: deadline, progress: progress) { _, actualDigest in
+                                   file: file, progress: progress) { _, actualDigest in
             let valid = try Self.verify(file: file, digest: artifact.sha256, size: artifact.size,
-                                        deadline: deadline) { actualDigest = $0 }
+                                        deadline: operationDeadline) { actualDigest = $0 }
             guard valid else { throw DesktopAppError.invalidArtifact }
             try file.synchronize()
         }
     }
 
     private func downloadVerified<T>(url: URL, size: UInt64, digest: String, file: FileHandle? = nil,
-                                     deadline: ContinuousClock.Instant, progress: (@Sendable (UInt64) -> Void)? = nil,
+                                     progress: (@Sendable (UInt64) -> Void)? = nil,
                                      verify: (Data, inout String?) throws -> T) async throws -> T {
+        let deadline = file == nil ? operationDeadline : nil
+        var highWater = 0
         let attempts = downloadRetryDelays.count + 1
         var attempt = 1
         while true {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+            if let deadline, ContinuousClock.now >= deadline { throw DownloadTimeout() }
             let staged = try file.map { try PluginFiles.stat($0.fileDescriptor).st_size } ?? 0
             let offset = VerifiedDownload.resumeOffset(staged: staged, size: size)
+            highWater = max(highWater, offset)
             var info = PluginHTTPS.Diagnostics()
             var actualDigest: String?
             do {
@@ -834,7 +839,7 @@ struct DesktopArtifactStore: Sendable {
                                                    deadline: deadline) { info = $0 }
                 }
                 try Task.checkCancellation()
-                guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+                if let deadline, ContinuousClock.now >= deadline { throw DownloadTimeout() }
                 info.reason = "verification"
                 return try verify(data, &actualDigest)
             } catch {
@@ -842,9 +847,15 @@ struct DesktopArtifactStore: Sendable {
                 let invalidResponse = error as? PluginStoreError == .invalidDownload
                 let invalidArtifact = error as? DesktopAppError == .invalidArtifact
                 let retryable = error is URLError || invalidResponse || (file != nil && invalidArtifact)
-                let now = ContinuousClock.now
-                let retryAt = retryable && attempt < attempts ? now.advanced(by: downloadRetryDelays[attempt - 1]) : nil
-                let retry = retryAt.map { $0 < deadline } ?? false
+                // A 200 response to a Range request can replay old bytes. Only a new
+                // resumable prefix earns a fresh retry budget, never a rejected body.
+                if file != nil, error is URLError, info.received > highWater, info.received < size {
+                    highWater = info.received
+                    attempt = 1
+                }
+                let canRetry = retryable && attempt < attempts
+                let retryAt = canRetry ? ContinuousClock.now.advanced(by: downloadRetryDelays[attempt - 1]) : .now
+                let retry = canRetry && (deadline.map { retryAt < $0 } ?? true)
                 var hashes = ""
                 if let actualDigest, actualDigest != digest {
                     info.reason = "checksum"
@@ -856,9 +867,15 @@ struct DesktopArtifactStore: Sendable {
                     "error=\(Self.errorCode(error)) retry=\(retry)")
                 if invalidResponse || invalidArtifact { try file?.truncate(atOffset: 0) }
                 try Task.checkCancellation()
-                guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
-                guard let retryAt else { throw error }
-                try await Task.sleep(until: min(deadline, retryAt), clock: .continuous)
+                if let deadline, ContinuousClock.now >= deadline { throw DownloadTimeout() }
+                guard canRetry else {
+                    if file != nil, let transport = error as? URLError,
+                       transport.code == .timedOut || transport.code == .networkConnectionLost {
+                        throw DownloadTimeout()
+                    }
+                    throw error
+                }
+                try await Task.sleep(until: deadline.map { min($0, retryAt) } ?? retryAt, clock: .continuous)
                 attempt += 1
             }
         }

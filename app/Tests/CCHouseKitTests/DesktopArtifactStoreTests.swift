@@ -256,6 +256,98 @@ final class DesktopArtifactStoreTests: XCTestCase {
         }
     }
 
+    func testSlowPackagesOutliveManifestDeadlineAndDownloadInOrder() async throws {
+        var store = try makeStore()
+        store.operationTimeout = .milliseconds(400)
+        store.https.desktopRequestTimeout = 1
+        let dependency = Data("dependency".utf8)
+        let digest = DesktopAppRules.digest(dependency)
+        let url = "https://deb.debian.org/debian/pool/main/d/dependency.deb"
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Self.manifest) as? [String: Any])
+        var packages = try XCTUnwrap(json["packages"] as? [[String: Any]])
+        packages.append(["name": "dependency", "architecture": "arm64", "version": "1",
+                         "size": dependency.count, "sha256": digest])
+        json["packages"] = packages
+        let manifest = try JSONSerialization.data(withJSONObject: json)
+        let index = try signed(serial: 1, apps: true, manifest: manifest,
+                               dependencies: [["url": url, "size": dependency.count, "sha256": digest]])
+        let selected = try store.selection(index: store.accept(index), baseDiskID: Self.base, hostVersion: "0.1.21")
+        let calls = OSAllocatedUnfairLock(initialState: [String]())
+        Origin.stream { origin in
+            let request = origin.request
+            if request.url?.pathExtension == "json" { return try origin.respond(manifest) }
+            let address = try XCTUnwrap(request.url?.absoluteString)
+            calls.withLock { $0.append(address) }
+            XCTAssertEqual(request.timeoutInterval, 1, accuracy: 0.01)
+            try origin.respond(address == Self.url ? Self.artifact : dependency, interval: 0.08)
+        }
+        try await store.cache(selected)
+        XCTAssertEqual(calls.withLock { $0 }, [Self.url, url])
+        XCTAssertEqual(try store.library().entries.first?.state, .cached)
+    }
+
+    func testInterruptedDownloadsResetRetriesOnlyPastPreviousHighWaterMark() async throws {
+        for stalled in [false, true] {
+            let store = try makeStore()
+            let ranges = OSAllocatedUnfairLock(initialState: [String]())
+            Origin.stream { origin in
+                if origin.request.url?.pathExtension == "json" { return try origin.respond(Self.manifest) }
+                let attempt = ranges.withLock { calls in
+                    calls.append(origin.request.value(forHTTPHeaderField: "Range") ?? "-")
+                    return calls.count
+                }
+                if attempt == 1 { throw URLError(.timedOut) }
+                if attempt == 2 || (stalled && attempt <= 4) {
+                    // A server ignoring Range and replaying the same prefix must not earn retries.
+                    try origin.respond(Self.artifact.prefix(3), length: 9)
+                    throw URLError(.networkConnectionLost)
+                }
+                if attempt == 3 {
+                    try origin.respond(Self.artifact.subdata(in: 3..<6), offset: 3, length: 9)
+                    throw URLError(.networkConnectionLost)
+                }
+                try origin.respond(Self.artifact.suffix(3), offset: 6, length: 9)
+            }
+            let selected = try selection(store)
+            if stalled {
+                do {
+                    try await store.cache(selected)
+                    XCTFail("Repeated bytes cannot renew retries")
+                } catch {
+                    XCTAssertEqual(DesktopAppUX.actionError(error), "下载超时，请重试")
+                }
+                XCTAssertEqual(ranges.withLock { $0 }, ["-", "-", "bytes=3-", "bytes=3-"])
+                let part = store.paths.appPartDir.appendingPathComponent(Self.manifestDigest + "/" + Self.pkg + ".deb")
+                XCTAssertEqual(try Data(contentsOf: part), Self.artifact.prefix(3))
+                XCTAssertTrue(try store.library().entries.isEmpty)
+            } else {
+                try await store.cache(selected)
+                XCTAssertEqual(ranges.withLock { $0 }, ["-", "-", "bytes=3-", "bytes=6-"])
+            }
+        }
+    }
+
+    func testCorruptionAfterResumeIsClearedAndNeverRegistered() async throws {
+        var store = try makeStore()
+        store.downloadRetryDelays = [.zero]
+        Origin.stream { origin in
+            if origin.request.url?.pathExtension == "json" { return try origin.respond(Self.manifest) }
+            if origin.request.value(forHTTPHeaderField: "Range") == nil {
+                try origin.respond(Self.artifact.prefix(5), length: 9)
+                throw URLError(.networkConnectionLost)
+            }
+            XCTAssertEqual(origin.request.value(forHTTPHeaderField: "Range"), "bytes=5-")
+            try origin.respond(Data(count: 4), offset: 5, length: 9)
+        }
+        do {
+            try await store.cache(selection(store))
+            XCTFail("Corrupt package registered")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .invalidArtifact) }
+        let part = store.paths.appPartDir.appendingPathComponent(Self.manifestDigest + "/" + Self.pkg + ".deb")
+        XCTAssertTrue(try Data(contentsOf: part).isEmpty)
+        XCTAssertTrue(try store.library().entries.isEmpty)
+    }
+
     func testRetryManifestAndArtifactIndependently() async throws {
         let store = try makeStore()
         let calls = OSAllocatedUnfairLock(initialState: [String]())
@@ -323,7 +415,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
     }
 
     func testExhaustionPreservesErrorsAndOnlyLogsSafeFields() async throws {
-        for kind in ["network", "status", "checksum"] {
+        for kind in ["network", "status", "size", "checksum"] {
             var store = try makeStore()
             let logs = OSAllocatedUnfairLock(initialState: [String]())
             store.logDownloadFailure = { line in logs.withLock { $0.append(line) } }
@@ -333,6 +425,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
                 switch kind {
                 case "network": throw URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "ignored-detail"])
                 case "status": return (503, ["X-Detail": "ignored-detail"], Data())
+                case "size": return (200, [:], Self.artifact.dropLast())
                 default: return (200, [:], corrupt)
                 }
             }
@@ -341,8 +434,8 @@ final class DesktopArtifactStoreTests: XCTestCase {
                 XCTFail("Unexpected publication")
             } catch {
                 switch kind {
-                case "network": XCTAssertEqual((error as? URLError)?.code, .timedOut)
-                case "status": XCTAssertEqual(error as? PluginStoreError, .invalidDownload)
+                case "network": XCTAssertEqual(DesktopAppUX.actionError(error), "下载超时，请重试")
+                case "status", "size": XCTAssertEqual(error as? PluginStoreError, .invalidDownload)
                 default: XCTAssertEqual(error as? DesktopAppError, .invalidArtifact)
                 }
             }
@@ -358,6 +451,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
                 switch kind {
                 case "network": XCTAssertTrue(line.contains("URLError(-1001)"))
                 case "status": XCTAssertTrue(line.contains("status=503"))
+                case "size": XCTAssertTrue(line.contains("declaredLength=8 reason=length"))
                 default:
                     XCTAssertTrue(line.contains("status=200"))
                     XCTAssertTrue(line.contains("actual=9"))
@@ -377,12 +471,13 @@ final class DesktopArtifactStoreTests: XCTestCase {
             let failed = expectation(description: "First failure")
             let calls = OSAllocatedUnfairLock(initialState: 0)
             Origin.set { request in
-                if request.url?.pathExtension == "json" { return (200, [:], Self.manifest) }
+                // Only the manifest still has an overall deadline. Cancel during a package retry.
+                if cancel && request.url?.pathExtension == "json" { return (200, [:], Self.manifest) }
                 calls.withLock { $0 += 1 }
                 throw URLError(.timedOut)
             }
             store.downloadRetryDelays = [.seconds(10)]
-            store.downloadTimeout = cancel ? .seconds(5) : .milliseconds(500)
+            store.operationTimeout = cancel ? .seconds(5) : .milliseconds(500)
             store.logDownloadFailure = { _ in failed.fulfill() }
             let start = ContinuousClock.now
             let task = Task { [store] in try await store.cache(selected) }
@@ -551,6 +646,23 @@ final class DesktopArtifactStoreTests: XCTestCase {
         private var samples: [DesktopArtifactStore.DownloadProgress] = []
         var values: [DesktopArtifactStore.DownloadProgress] { lock.withLock { samples } }
         func add(_ sample: DesktopArtifactStore.DownloadProgress) { lock.withLock { samples.append(sample) } }
+    }
+
+    func testExpiryDuringPackageDownloadRefusesPublication() async throws {
+        var store = try makeStore()
+        let clock = OSAllocatedUnfairLock(initialState: Self.now)
+        store.now = { clock.withLock { $0 } }
+        let selected = try selection(store)
+        Origin.set { request in
+            if request.url?.pathExtension == "json" { return (200, [:], Self.manifest) }
+            clock.withLock { $0.addTimeInterval(86_400) }
+            return (200, [:], Self.artifact)
+        }
+        do {
+            try await store.cache(selected)
+            XCTFail("Expired selection published")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .expired) }
+        XCTAssertTrue(try store.library().entries.isEmpty)
     }
 
     func testAdvanceDuringDownloadRefusesPublicationAndLeavesResumableBytes() async throws {
@@ -861,12 +973,14 @@ final class DesktopArtifactStoreTests: XCTestCase {
                      keys: [signer.publicKey], now: { Self.now }, downloadRetryDelays: [.zero, .zero])
     }
 
-    private func signed(serial: Int, revoked: [String] = [], apps: Bool = false) throws -> Data {
+    private func signed(serial: Int, revoked: [String] = [], apps: Bool = false,
+                        manifest: Data = DesktopArtifactStoreTests.manifest,
+                        dependencies: [[String: Any]] = []) throws -> Data {
         let app: [String: Any] = [
             "id": DesktopGuest.appID, "name": "Desktop", "version": "1:2.0~rc1-1", "min_app_version": "0.1.21",
-            "variants": [["base_disk_id": Self.base, "architecture": "arm64", "manifest_sha256": Self.manifestDigest,
-                          "manifest_size": Self.manifest.count,
-                          "artifacts": [["sha256": Self.pkg, "size": Self.artifact.count, "url": Self.url]]]]
+            "variants": [["base_disk_id": Self.base, "architecture": "arm64", "manifest_sha256": DesktopAppRules.digest(manifest),
+                          "manifest_size": manifest.count,
+                          "artifacts": [["sha256": Self.pkg, "size": Self.artifact.count, "url": Self.url]] + dependencies]]
         ]
         let payload = try JSONSerialization.data(withJSONObject: [
             "format": "cchouse-desktop-app-index", "version": 1, "serial": serial,
@@ -883,23 +997,45 @@ final class DesktopArtifactStoreTests: XCTestCase {
     private final class Origin: URLProtocol, @unchecked Sendable {
         typealias Handler = (URLRequest) throws -> (Int, [String: String], Data)
         private static let lock = NSLock()
-        private static var handle: Handler?
-        static func set(_ handler: Handler?) { lock.withLock { handle = handler } }
+        private static var handle: ((Origin) throws -> Void)?
+        static func stream(_ handler: @escaping (Origin) throws -> Void) { lock.withLock { handle = handler } }
+        static func set(_ handler: Handler?) {
+            guard let handler else { lock.withLock { handle = nil }; return }
+            stream { origin in
+                let (status, headers, bytes) = try handler(origin.request)
+                try origin.respond(bytes, status: status, headers: headers)
+            }
+        }
+        func respond(_ bytes: Data, status: Int = 200, headers: [String: String] = [:],
+                     offset: Int = 0, length: Int? = nil, interval: TimeInterval = 0) throws {
+            let total = length ?? bytes.count
+            var fields = headers
+            fields["Content-Type"] = "application/octet-stream"
+            fields["Content-Length"] = String(total - offset)
+            if offset > 0 { fields["Content-Range"] = "bytes \(offset)-\(total - 1)/\(total)" }
+            let response = try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: offset > 0 ? 206 : status,
+                                                         httpVersion: "HTTP/1.1", headerFields: fields))
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if interval == 0 { client?.urlProtocol(self, didLoad: bytes); return }
+            for byte in bytes {
+                Thread.sleep(forTimeInterval: interval)
+                client?.urlProtocol(self, didLoad: Data([byte]))
+            }
+        }
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func stopLoading() {}
         override func startLoading() {
             do {
                 let handler = try XCTUnwrap(Self.lock.withLock { Self.handle })
-                let (status, supplied, bytes) = try handler(request)
-                var headers = supplied
-                headers["Content-Length"] = String(bytes.count)
-                let response = try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: status,
-                                                             httpVersion: "HTTP/1.1", headerFields: headers))
-                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                client?.urlProtocol(self, didLoad: bytes)
+                try handler(self)
                 client?.urlProtocolDidFinishLoading(self)
-            } catch { client?.urlProtocol(self, didFailWithError: error) }
+            } catch {
+                // Let URLSession deliver any prefix to the data delegate before the connection drops.
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [self] in
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
         }
     }
 }
