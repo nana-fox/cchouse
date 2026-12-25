@@ -92,6 +92,26 @@ enum AccountTxn {
         }
     }
 
+    struct BrowserUpdate: Codable, Equatable {
+        let source: String
+        let target: String
+
+        // Keep historical pairs readable for interrupted updates across app releases.
+        var supported: Bool {
+            switch (source, target) {
+            case ("156.0.8078.114-1~deb13u1", "156.0.8078.159-1~deb13u1"),
+                 ("156.0.8078.149-1~deb13u1", "156.0.8078.159-1~deb13u1"):
+                return true
+            default: return false
+            }
+        }
+    }
+
+    enum UpgradePlan: Equatable {
+        case system(String)
+        case browser(BrowserUpdate)
+    }
+
     struct Journal: Codable {
         var version = 1
         let account: AccountID
@@ -104,6 +124,7 @@ enum AccountTxn {
         var rollbackGeneration: UInt64? = nil
         var settlement: Settlement? = nil
         var upgrade: Upgrade? = nil
+        var browser: BrowserUpdate? = nil
 
         struct Artifacts: Codable {
             let hadEFI: Bool?
@@ -118,7 +139,7 @@ enum AccountTxn {
 
         enum CodingKeys: String, CodingKey {
             case version, account = "account_id", id = "op_id", kind, phase, before, target, artifacts
-            case rollbackGeneration = "rollback_generation", settlement, upgrade
+            case rollbackGeneration = "rollback_generation", settlement, upgrade, browser
         }
     }
 }

@@ -338,11 +338,8 @@ extension AccountStore {
     private func settleUpgrade(_ record: AccountTxn.Journal) throws -> AccountConfig {
         try requireMediaAvailable(record.account)
         let id = record.account, config = try readConfig(id)
-        let before = try snapshot(record.before, id: id), target = try snapshot(record.target, id: id)
-        var expected = try nextGeneration(before)
-        expected.effectiveBaseDiskID = target.effectiveBaseDiskID
-        guard let digest = target.effectiveBaseDiskID, before.needsSystemUpgrade(to: digest), target == expected,
-              config == before || config == target else { throw StoreError.staleConfig(id) }
+        let (before, target, _) = try upgradeSnapshots(record)
+        guard config == before || config == target else { throw StoreError.staleConfig(id) }
         if record.phase == .preparing, record.upgrade == nil, config == before {
             // clonefile may have failed. Maintenance could not have started.
             try retireTxn(record)
@@ -380,6 +377,7 @@ extension AccountStore {
             if registration != rebound {
                 try requireWritesOpen()
                 try rebound?.write(in: directory, root: paths.root)
+                diskCheckpoint("upgrade.rebound")
             }
         }
         try retireTxn(record)
