@@ -11,7 +11,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 
 source = Path(sys.argv[1])
 dispatcher = r'''#!/usr/bin/env python3
@@ -200,9 +199,10 @@ with tempfile.TemporaryDirectory() as directory:
     # confirm Sparkle.framework loads without SIGABRT / Team ID mismatch and AppDelegate runs.
     built_app = source / 'app/build/cchouse.app'
     built_bin = built_app / 'Contents/MacOS/cchouse'
-    if built_bin.is_file():
+
+    def check_launch(built_bin):
         old_home = temp / 'layout2-home'
-        old_home.mkdir()
+        old_home.mkdir(exist_ok=True)
         (old_home / 'layout-version').write_text('2\n')
         (old_home / 'sentinel').write_text('preserve me\n')
         log_path = temp / 'launch.log'
@@ -216,35 +216,39 @@ with tempfile.TemporaryDirectory() as directory:
                 stderr=stream,
                 start_new_session=True,
             )
-            reached = False
+            # The background layout guard exits on its own. On macOS signalling its
+            # already empty group can report EPERM and hide the actual launch log.
             try:
-                deadline = time.monotonic() + 15.0
-                while time.monotonic() < deadline:
-                    if 'refusing data root' in log_path.read_text(errors='replace'):
-                        reached = True
-                        break
-                    if proc.poll() is not None:
-                        break
-                    time.sleep(0.1)
-            finally:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.wait(timeout=5)
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    if proc.poll() is None:
+                        raise
+                proc.wait(timeout=5)
+                raise AssertionError(f'built app did not exit: {log_path.read_text(errors="replace")}')
         launch_log = log_path.read_text(errors='replace')
-        assert reached, (
+        assert proc.returncode == 1 and 'refusing data root' in launch_log, (
             f'built cchouse.app failed to load Sparkle.framework and reach AppDelegate '
             f'(rc={proc.returncode}): {launch_log}'
         )
         assert 'different Team IDs' not in launch_log and 'Library Validation' not in launch_log, launch_log
         assert (old_home / 'sentinel').read_text() == 'preserve me\n'
+
+    # The layout guard can log and exit immediately. A failed startup must still show its log.
+    probe = temp / 'probe'
+    probe.write_text('#!/bin/sh\necho "refusing data root" >&2\nexit 1\n')
+    probe.chmod(0o700)
+    check_launch(probe)
+    probe.write_text('#!/bin/sh\necho "dyld: launch failed" >&2\nexit 1\n')
+    try:
+        check_launch(probe)
+    except AssertionError as error:
+        assert 'dyld: launch failed' in str(error), error
+    else:
+        raise AssertionError('launch failure was ignored')
+    if built_bin.is_file():
+        check_launch(built_bin)
 print('PASS standalone DMG suffix, checksum isolation, privacy and signing gates')
 PY

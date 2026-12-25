@@ -84,11 +84,15 @@ def history_id(notary, name):
     return None
 
 
-def notarize(dmg, profile):
-    def notary(operation, *args, timeout=30):
-        return call(["xcrun", "notarytool", operation, *args, "--keychain-profile", profile,
-                     "--output-format", "json"], timeout)
+def dmg_digest(dmg):
+    digest = hashlib.sha256()
+    with dmg.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
+
+def submit(dmg, notary):
     # The unique upload name identifies this invocation in history. A hard link preserves the exact signed bytes.
     with tempfile.TemporaryDirectory(prefix=".cch-notary.", dir=dmg.parent) as temp:
         upload = Path(temp) / f"{dmg.stem}-{uuid.uuid4().hex}.dmg"
@@ -104,13 +108,44 @@ def notarize(dmg, profile):
             except RuntimeError as recovery_error:
                 print(str(recovery_error), file=sys.stderr)
             if not identifier:
-                with dmg.open("rb") as stream:
-                    digest = hashlib.sha256()
-                    for block in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(block)
-                print(f"Submission unknown for {upload.name}, DMG SHA-256 {digest.hexdigest()}", flush=True)
+                print(f"Submission unknown for {upload.name}, DMG SHA-256 {dmg_digest(dmg)}", flush=True)
                 raise RuntimeError("check notarytool history before any manual upload")
 
+    return identifier
+
+
+def submission_record(identifier, inputs):
+    checksum = hashlib.sha256(identifier.encode() + inputs).hexdigest()
+    return f"{identifier}\n{checksum}\n"
+
+
+def notarize(dmg, profile, action=None, digest=None):
+    def notary(operation, *args, timeout=30):
+        return call(["xcrun", "notarytool", operation, *args, "--keychain-profile", profile,
+                     "--output-format", "json"], timeout)
+
+    record = None
+    if action:
+        pending = dmg.parent / "notary"
+        record = pending / "submission"
+        if pending.is_symlink() or record.is_symlink() or (pending / "inputs").is_symlink():
+            raise RuntimeError("unsafe notary submission file")
+        inputs = (pending / "inputs").read_bytes()
+    if action in ("wait", "resubmit"):
+        saved = record.read_bytes().decode("ascii")
+        identifier = saved.partition("\n")[0]
+        if submission_id({"id": identifier}) != identifier or saved != submission_record(identifier, inputs):
+            raise RuntimeError("invalid notary submission checkpoint")
+    else:
+        if action not in (None, "new") or (record and record.exists()):
+            raise RuntimeError("unexpected notary submission")
+        if digest and (dmg.is_symlink() or dmg_digest(dmg) != digest):
+            raise RuntimeError("DMG changed before notary submission")
+        identifier = submit(dmg, notary)
+        if record:
+            with tempfile.NamedTemporaryFile(mode="w", dir=pending, delete=False) as temp:
+                temp.write(submission_record(identifier, inputs))
+            os.replace(temp.name, record)
     print(f"Notary submission ID {identifier}", flush=True)
     for attempt in range(60):
         ok, output, error = notary("info", identifier)
@@ -119,10 +154,16 @@ def notarize(dmg, profile):
             status = data.get("status")
             if submission_id(data) != identifier or status not in {"Accepted", "In Progress", "Invalid", "Rejected"}:
                 raise RuntimeError(f"invalid notary status response for {identifier}")
-            if status == "Accepted":
-                return
-            if status in {"Invalid", "Rejected"}:
+            if status != "In Progress":
+                if record:
+                    record.unlink()
+                if status == "Accepted":
+                    return
                 raise RuntimeError(f"notary status {status} for {identifier}")
+            if action == "resubmit":
+                # Retire the old ID before sending anything. An unknown result cannot be retried.
+                record.unlink()
+                return notarize(dmg, profile, "new", digest)
         elif not TRANSIENT.search(error):
             raise RuntimeError(f"notary status lookup failed for {identifier}: {error}")
         if attempt < 59:
@@ -161,6 +202,6 @@ if __name__ == "__main__":
         elif sys.argv[1] in ("staple", "validate"):
             ticket(sys.argv[1], sys.argv[2])
         else:
-            notarize(Path(sys.argv[2]), sys.argv[3])
-    except (OSError, RuntimeError) as error:
+            notarize(Path(sys.argv[2]), *sys.argv[3:])
+    except (OSError, RuntimeError, UnicodeError) as error:
         sys.exit(f"release: {error}")

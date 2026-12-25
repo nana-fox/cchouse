@@ -304,9 +304,17 @@ elif tool == "xcrun":
     if args[:2] == ["notarytool", "submit"]:
         assert args[3:] == ["--keychain-profile", "fixture-notary", "--output-format", "json"]
         assert Path(args[2]).read_bytes() == b"dmg"
-        print(json.dumps({"id": "12345678-1234-1234-1234-123456789abc"}))
+        identifier = "12345678-1234-1234-1234-123456789abc"
+        if case == "notary-resubmit":
+            identifier = "87654321-1234-1234-1234-123456789abc"
+        print(json.dumps({"id": identifier}))
     elif args[:2] == ["notarytool", "info"]:
-        print(json.dumps({"id": args[2], "status": "Accepted"}))
+        status = "Accepted"
+        if case.startswith("notary-timeout") or (case == "notary-resubmit" and args[2].startswith("12345678")):
+            status = "In Progress"
+        if case == "notary-reject":
+            status = "Invalid"
+        print(json.dumps({"id": args[2], "status": status}))
     elif args[:2] == ["stapler", "staple"]:
         with open(args[2], "ab") as image:
             image.write(b" stapled")
@@ -843,6 +851,10 @@ STUB_PY
         area = root / case
         area.mkdir()
         tree = checkout(area)
+        if case.startswith("notary-timeout"):
+            # Keep the real retry loop, without half an hour of backoff in the fixture.
+            network = tree / "scripts/release-network.py"
+            network.write_text(network.read_text().replace("import time\n", "import time\ntime.sleep = lambda _: None\n"))
         state = area / "state.json"
         state.write_text(json.dumps(dict(local=case == "local", remote=case == "remote", draft=False, public=False)))
         events = area / "events.jsonl"
@@ -1584,7 +1596,7 @@ STUB_PY
     passed("PASS annotated tag, CI provenance, private receipts, and stable/prerelease promotion")
 
     # Every failure after notarization keeps the candidate. A resume runs what has no result yet and builds nothing.
-    def resume(origin, case, version_tag=tag, **overrides):
+    def resume(origin, case, version_tag=tag, flags=(), action="--resume", **overrides):
         area = root / origin
         light = origin.startswith("light-")
         prior = len((area / "events.jsonl").read_text().splitlines())
@@ -1604,12 +1616,15 @@ STUB_PY
         # A formal release runs this test with its own signing key in the environment.
         if "SPARKLE_ED_KEY_FILE" not in overrides:
             env.pop("SPARKLE_ED_KEY_FILE", None)
-        result = subprocess.run(["bash", area / "tree/scripts/release.sh", version_tag, "--resume", "--out", area / "output",
+        result = subprocess.run(["bash", area / "tree/scripts/release.sh", version_tag, action, *flags, "--out", area / "output",
                                  "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env, text=True,
                                 capture_output=True, timeout=70)
         events = [json.loads(line) for line in (area / "events.jsonl").read_text().splitlines()[prior:]]
         assert "built-rust" not in result.stdout and "reached-tests" not in result.stdout, result
-        assert not any(e[:3] == ["xcrun", "notarytool", "submit"] or e[:2] == ["hdiutil", "create"]
+        assert "reached-app-build" not in result.stdout
+        if "--resubmit-notary" not in flags:
+            assert not any(e[:3] == ["xcrun", "notarytool", "submit"] for e in events), events
+        assert not any(e[:2] == ["hdiutil", "create"]
                        or e[:2] == ["codesign", "--force"] for e in events), events
         count = len(smokes.read_text().splitlines()) if smokes.exists() else 0
         return result, events, json.loads((area / "state.json").read_text()), count
@@ -1623,6 +1638,106 @@ STUB_PY
     def published(outcome, smokes):
         result, _, state, count = outcome
         assert result.returncode == 0 and state["public"] and count == smokes, (result, state, count)
+
+    def notary_timeout(origin):
+        result, output, events, state = run(origin, publish=True)
+        refused((result, events, state, 0), "notary status timed out", 0)
+        assert (output / name).read_bytes() == b"dmg"
+        assert not (output / "release-state").exists() and not (output / "release-tests.json").exists()
+        assert sum(e[:3] == ["xcrun", "notarytool", "submit"] for e in events) == 1
+        return output
+
+    def check_notary_resume():
+        origin = "notary-timeout"
+        output = notary_timeout(origin)
+        outcome = resume(origin, "notary-accepted", **notary_env)
+        published(outcome, 1)
+        events = outcome[1]
+        assert [e[3] for e in events if e[:3] == ["xcrun", "notarytool", "info"]] == ["12345678-1234-1234-1234-123456789abc"]
+        for prefix in (["xcrun", "stapler", "staple"], ["xcrun", "stapler", "validate"], ["spctl"], ["codesign", "--verify"],
+                       ["gh", "run", "list"], ["gh", "release", "create"]):
+            assert any(e[:len(prefix)] == prefix for e in events), prefix
+        assert (output / "appcast.xml").is_file() and (output / name).read_bytes() == b"dmg stapled"
+        assert (output / "release-state").read_text().splitlines()[2] == digest
+        assert json.loads((output / "release-tests.json").read_bytes())["dmg_sha256"] == digest
+        assert json.loads((output / "release-acceptance.json").read_bytes())["m1_gate"]["verdict"] == "PASS"
+        print("PASS notary timeout resumes the original submission and completes final gates")
+
+    notary_env = dict(NOTARY_PROFILE="fixture-notary", SPARKLE_ED_KEY_FILE=str(ed_key))
+
+    def check_notary_guards():
+        origin = "notary-timeout-guards"
+        output = notary_timeout(origin)
+        pending = output / "notary"
+        inputs, receipt, submission = (pending / n for n in ("inputs", "release-tests.json", "submission"))
+        assert stat.S_IMODE(pending.stat().st_mode) == 0o700
+        assert json.loads(receipt.read_bytes())["dmg_sha256"] == hashlib.sha256(b"dmg").hexdigest()
+
+        def blocked(case="notary-accepted"):
+            outcome = resume(origin, case, flags=("--resubmit-notary",), **notary_env)
+            refused(outcome, "", 0)
+            assert not any(e[0] == "xcrun" for e in outcome[1]), outcome
+
+        blocked("resume-other-commit")
+        for path in (inputs, receipt, submission):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            path.chmod(0o644)
+            blocked()
+            path.chmod(0o600)
+            real = path.rename(pending / "real")
+            path.symlink_to(real)
+            blocked()
+            path.unlink()
+            real.rename(path)
+        original = inputs.read_bytes()
+        for path, bad in (
+            (output / name, b"dmX"),
+            (output / "release-notes.md", b"edited\n" + (output / "release-notes.md").read_bytes()),
+            (inputs, original.replace(tag.encode(), b"v0.1.8")),
+            (inputs, original.replace(commit.encode(), b"3" * 40)),
+            (inputs, original.replace(b"heavy", b"light")),
+            (inputs, b"\n".join(original.splitlines()[:-1]) + b"\n"),
+            (receipt, receipt.read_bytes().replace(b"pass", b"fail")),
+            (submission, submission.read_bytes().replace(b"12345678-", b"87654321-", 1)),
+            (submission, submission.read_bytes().splitlines()[0] + b"\n"),
+        ):
+            saved = path.read_bytes()
+            assert saved != bad
+            path.write_bytes(bad)
+            blocked()
+            path.write_bytes(saved)
+        outcome = resume(origin, "notary-abort", action="--abort")
+        assert outcome[0].returncode == 0 and not git_mutations(outcome[1]), outcome
+        assert not any(e[0] in ("xcrun", "gh") for e in outcome[1])
+        assert (output / "release-aborted").exists() and not submission.exists() and (output / name).read_bytes() == b"dmg"
+        blocked()
+        print("PASS notary inputs, ID, permissions, test receipt, DMG and abort guards")
+
+    def check_notary_resubmit():
+        origin = "notary-timeout-resubmit"
+        notary_timeout(origin)
+        outcome = resume(origin, "notary-resubmit", flags=("--resubmit-notary",), **notary_env)
+        published(outcome, 1)
+        calls = [e for e in outcome[1] if e[:2] == ["xcrun", "notarytool"]]
+        assert [e[2] for e in calls] == ["info", "submit", "info"], calls
+        assert calls[0][3].startswith("12345678") and calls[2][3].startswith("87654321")
+        print("PASS explicit resubmission sends the same signed bytes once and polls the new ID")
+
+    def check_notary_rejected():
+        origin = "notary-timeout-reject"
+        output = notary_timeout(origin)
+        outcome = resume(origin, "notary-reject", flags=("--resubmit-notary",), **notary_env)
+        refused(outcome, "notary status Invalid", 0)
+        assert [e[2] for e in outcome[1] if e[0] == "xcrun"] == ["info"]
+        assert not (output / "notary/submission").exists()
+        outcome = resume(origin, "notary-accepted", **notary_env)
+        refused(outcome, "notary checkpoint", 0)
+        assert not any(e[0] == "xcrun" for e in outcome[1])
+        print("PASS rejected notarization cannot be resumed or resubmitted")
+
+    notary_checks = (check_notary_resume, check_notary_guards, check_notary_resubmit, check_notary_rejected)
+    for check in notary_checks:
+        later(check.__name__, check)
 
     def stopped(case, smokes, **kwargs):
         result, output, events, state = run(case, publish=True, SKIP_SLEEP="1", **kwargs)
