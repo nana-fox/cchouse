@@ -963,11 +963,11 @@ final class AppUpdateTests: XCTestCase {
     func testAppcastNetworkAlertRendersInBothAppearances() throws {
         _ = NSApplication.shared
         for name in [NSAppearance.Name.aqua, .darkAqua] {
-            let alert = AppUpdateNetworkAlert.make()
+            let alert = AppUpdateNetworkAlert.make(reason: "无法连接更新服务器")
             alert.window.appearance = NSAppearance(named: name)
             alert.layout()
             XCTAssertEqual(alert.messageText, "无法检查更新")
-            XCTAssertEqual(alert.informativeText, "网络超时或连接中断，自动重试未成功。请检查网络后再试。")
+            XCTAssertEqual(alert.informativeText, "无法连接更新服务器。请检查网络后重试。")
             XCTAssertEqual(alert.buttons.map(\.title), ["重试", "取消"])
             XCTAssertEqual(alert.buttons.last?.keyEquivalent, "\u{1b}")
             XCTAssertLessThan(alert.window.frame.width, 940)
@@ -1022,6 +1022,24 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertFalse(retry.handles(timeout), "The same error while downloading a package must go to Sparkle")
         retry.begin(.informational)
         XCTAssertFalse(retry.handles(timeout))
+    }
+
+    func testAppcastNetworkChangeOffersManualRetryWithoutAnotherAutomaticRequest() {
+        for code in [NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost,
+                     NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed] {
+            let unreachable = appcastError(code)
+            var retry = AppcastRetry()
+            retry.begin(.manual)
+            XCTAssertEqual(retry.finish(appcastError(NSURLErrorNetworkConnectionLost), automaticChecks: true),
+                           .retry(.manual))
+            retry.begin(.manual)
+            XCTAssertTrue(retry.handles(unreachable))
+            XCTAssertEqual(retry.finish(unreachable, automaticChecks: true), .offerRetry)
+            retry.begin(.manual)
+            XCTAssertEqual(retry.finish(unreachable, automaticChecks: true), .offerRetry)
+            retry.begin(.background)
+            XCTAssertEqual(retry.finish(unreachable, automaticChecks: true), .none)
+        }
     }
 
     func testAppcastRetryPreservesKindAndBudgetAndResetsAfterCompletion() {

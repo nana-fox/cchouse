@@ -16,6 +16,7 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     private var updater: SPUUpdater?
     private var host: AppUpdaterHost?
     private var appcast = AppcastRetry()
+    private var retryWhenReady = false
     private var scheduledReminderVersion: String?
     private var failureTracker = AppUpdateFailureTracker()
     private var observations: [NSKeyValueObservation] = []
@@ -126,7 +127,11 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     private func observeUpdater(_ updater: SPUUpdater) {
         observations = [
             updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in self?.publishStateChange() }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.publishStateChange()
+                    if self.retryWhenReady { self.retryManualCheck() }
+                }
             },
             updater.observe(\.automaticallyChecksForUpdates, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in self?.publishStateChange() }
@@ -135,6 +140,12 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
                 Task { @MainActor [weak self] in self?.publishStateChange() }
             },
         ]
+    }
+
+    // Scheduling the next daily check can briefly disable checks after cycle completion.
+    private func retryManualCheck() {
+        retryWhenReady = !canCheckForUpdates
+        if !retryWhenReady { checkForUpdates() }
     }
 
     private func publishStateChange() {
@@ -151,6 +162,7 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
         case .updateInformation: kind = .informational
         @unknown default: kind = .informational
         }
+        retryWhenReady = false
         appcast.begin(kind)
         if failureTracker.willPerformUpdateCheck(kind) {
             publishStateChange()
@@ -182,7 +194,7 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
-        // Defer transient failures until we know whether this cycle will be retried.
+        // Defer feed network failures until we know whether this cycle will be retried.
         if !appcast.handles(error) { recordAbort(error) }
     }
 
@@ -196,8 +208,8 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
             return
         }
         if handled, let error { recordAbort(error) }
-        if action == .offerRetry {
-            AppUpdateNetworkAlert.present { [weak self] in self?.checkForUpdates() }
+        if action == .offerRetry, let reason = lastDownloadFailure?.reason {
+            AppUpdateNetworkAlert.present(reason: reason) { [weak self] in self?.retryManualCheck() }
         }
     }
 
@@ -272,7 +284,7 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate, SPUStanda
 }
 
 /// Sparkle presents errors *before* its cycle-completion callback. Acknowledge only
-/// transient feed errors here so the regular driver still owns all other interactions.
+/// handled feed errors here so the regular driver still owns all other interactions.
 private final class AppcastUserDriver: SPUStandardUserDriver {
     var handles: ((Error) -> Bool)?
 

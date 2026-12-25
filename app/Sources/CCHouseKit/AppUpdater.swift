@@ -331,7 +331,7 @@ public struct AppUpdateDownloadFailure: Equatable, Sendable {
 
     // Sparkle wraps both feed and package downloads in SUDownloadError (2001).
     // A generic TLS failure is ambiguous. Require evidence of the peer closing the connection.
-    static func isTransientDownload(_ error: Error) -> Bool {
+    static func isNetworkDownload(_ error: Error, includeUnreachable: Bool) -> Bool {
         let chain = errorChain(from: error as NSError, maxDepth: 8)
         guard chain.first?.domain == "SUSparkleErrorDomain", chain.first?.code == 2001,
               chain.count < 8, chain.contains(where: { $0.domain == NSURLErrorDomain }) else { return false }
@@ -341,11 +341,17 @@ public struct AppUpdateDownloadFailure: Equatable, Sendable {
             case NSURLErrorDomain, "kCFErrorDomainCFNetwork":
                 switch link.code {
                 case NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost: return true
+                case NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost,
+                     NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
+                    return includeUnreachable
                 case NSURLErrorSecureConnectionFailed:
                     return link.cfStreamDomain == 3 && [-9816, -9806, -9805].contains(link.cfStreamCode ?? 0)
                 default: return false
                 }
             case NSPOSIXErrorDomain:
+                if includeUnreachable && [Int(ECONNREFUSED), Int(ENETUNREACH), Int(EHOSTUNREACH)].contains(link.code) {
+                    return true
+                }
                 return [Int(ETIMEDOUT), Int(ECONNRESET), Int(ECONNABORTED), Int(EPIPE)].contains(link.code)
             default: return false
             }
@@ -437,7 +443,7 @@ public struct AppcastRetry {
     }
 
     public func handles(_ error: Error) -> Bool {
-        fetching != nil && AppUpdateDownloadFailure.isTransientDownload(error)
+        fetching != nil && AppUpdateDownloadFailure.isNetworkDownload(error, includeUnreachable: fetching == .manual)
     }
 
     public mutating func finish(_ error: Error?, automaticChecks: Bool) -> Action {
@@ -446,9 +452,10 @@ public struct AppcastRetry {
             endFeed()
             return .none
         }
-        let exhausted = retrying == kind
+        // Offline/DNS failures get a manual retry button, never an automatic request.
+        let shouldRetry = retrying != kind && AppUpdateDownloadFailure.isNetworkDownload(error, includeUnreachable: false)
         endFeed()
-        if exhausted { return kind == .manual ? .offerRetry : .none }
+        if !shouldRetry { return kind == .manual ? .offerRetry : .none }
         retrying = kind
         return .retry(kind)
     }
@@ -456,19 +463,19 @@ public struct AppcastRetry {
 
 @MainActor
 public enum AppUpdateNetworkAlert {
-    static func make() -> NSAlert {
+    static func make(reason: String) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "无法检查更新"
-        alert.informativeText = "网络超时或连接中断，自动重试未成功。请检查网络后再试。"
+        alert.informativeText = "\(reason)。请检查网络后重试。"
         alert.addButton(withTitle: "重试")
         alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
         return alert
     }
 
-    public static func present(retry: @escaping @MainActor () -> Void) {
+    public static func present(reason: String, retry: @escaping @MainActor () -> Void) {
         RunLoop.main.perform(inModes: [.default, .modalPanel]) {
             MainActor.assumeIsolated {
-                if make().runModal() == .alertFirstButtonReturn { retry() }
+                if make(reason: reason).runModal() == .alertFirstButtonReturn { retry() }
             }
         }
     }
