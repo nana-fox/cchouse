@@ -75,6 +75,7 @@ pub enum Operation {
     ImeReset {
         generation: u64,
     },
+    ChromiumPreparePoweroff,
     ChromiumPause {
         #[serde(default, deserialize_with = "pause_ttl")]
         ttl_secs: Option<u64>,
@@ -1040,6 +1041,8 @@ mod tests {
 
     #[test]
     fn chromium_pause_and_resume_validate_arguments() {
+        let power: Request = serde_json::from_str(r#"{"id":"s","op":"chromium_prepare_poweroff"}"#).unwrap();
+        assert!(power.operation.validate().is_ok());
         let default_pause: Request =
             serde_json::from_str(r#"{"id":"p1","op":"chromium_pause"}"#).unwrap();
         assert!(matches!(

@@ -54,7 +54,7 @@ cat "$2" >> "$TEST_LOG"
     assert log.read_text().splitlines() == ['--output Virtual-2 --auto', '--output Virtual-1 --auto']
     cch_chromium_test = root / 'cch-chromium-test'
     cch_chromium_test.write_text(
-        (files / 'cch-chromium').read_text()
+        (files.parent.parent / 'rust/cch-guestd/src/linux/cch-chromium').read_text()
         .replace('/usr/lib/chromium/chromium', str(root / 'chromium'))
         .replace('/etc/chromium.d/apikeys', str(root / 'missing-apikeys'))
     )

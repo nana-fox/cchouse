@@ -291,6 +291,7 @@ impl Control {
                     self.started.elapsed().as_millis() as u64,
                     &self.state,
                 );
+                value["chromium_prepare_poweroff"] = json!(true);
                 self.apps.ping(&mut value);
                 return Ok(value);
             }
@@ -340,6 +341,9 @@ impl Control {
             }
             Operation::ImeReset { generation } => {
                 self.ime.reset(generation).await?;
+            }
+            Operation::ChromiumPreparePoweroff => {
+                self.desktop.prepare_poweroff().await?;
             }
             Operation::ChromiumPause { ttl_secs } => {
                 return self

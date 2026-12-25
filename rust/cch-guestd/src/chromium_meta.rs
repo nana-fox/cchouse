@@ -156,10 +156,16 @@ pub fn is_wrapper_cmdline(raw: &[u8]) -> bool {
 /// so `NetworkService` flushes `Cookies` and `Login Data` cleanly.
 pub fn is_chromium_main_cmdline(raw: &[u8]) -> bool {
     let mut args = raw.split(|&b| b == 0).filter(|arg| !arg.is_empty());
-    let Some(_argv0) = args.next() else {
+    let Some(title) = args.next() else {
         return false;
     };
-    !args.any(|arg| arg == b"--type" || arg.starts_with(b"--type="))
+    let is_type = |arg: &[u8]| arg == b"--type" || arg.starts_with(b"--type=");
+    // Chromium can overwrite argv with a single space-separated process title.
+    // Never split an individual argument in the normal NUL-separated form.
+    if let Some(first) = args.next() {
+        return !is_type(first) && !args.any(is_type);
+    }
+    !title.split(u8::is_ascii_whitespace).skip(1).any(is_type)
 }
 
 pub fn is_chromium_exe(path: &Path) -> bool {
@@ -249,6 +255,13 @@ mod tests {
         assert!(!is_chromium_main_cmdline(
             b"/usr/lib/chromium/chromium\0--type\0utility\0"
         ));
+        // Linux Chromium rewrites argv into one process title, with only the final NUL left.
+        assert!(!is_chromium_main_cmdline(
+            b"/usr/lib/chromium/chromium --type=utility --utility-sub-type=network.mojom.NetworkService\0"
+        ));
+        assert!(!is_chromium_main_cmdline(b"chromium --type renderer\0"));
+        assert!(is_chromium_main_cmdline(b"chromium --no-first-run https://example.org/?x=--type=utility\0"));
+        assert!(is_chromium_main_cmdline(b"chromium\0--title=a --type=utility\0"));
         assert!(!is_chromium_main_cmdline(b""));
         assert!(!is_chromium_main_cmdline(b"\0\0"));
     }
@@ -260,8 +273,8 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap();
-        let script = std::fs::read_to_string(repo_root.join("guest-image/files/cch-chromium"))
-            .expect("read guest-image/files/cch-chromium");
+        let script = std::fs::read_to_string(repo_root.join("rust/cch-guestd/src/linux/cch-chromium"))
+            .expect("read rust/cch-guestd/src/linux/cch-chromium");
 
         // Must export Debian desktop identity (preserving WM_CLASS=chromium/Chromium), source only
         // /etc/chromium.d/apikeys, and never override TMPDIR or execute /usr/bin/chromium.
@@ -303,7 +316,7 @@ mod tests {
         let script_flags = &tokens[1..tokens.len() - 1];
         assert_eq!(
             script_flags, CHROMIUM_FALLBACK_ARGS,
-            "CHROMIUM_FALLBACK_ARGS drifted from guest-image/files/cch-chromium"
+            "CHROMIUM_FALLBACK_ARGS drifted from rust/cch-guestd/src/linux/cch-chromium"
         );
         assert!(script.contains("set -- about:blank"));
         assert!(script.contains("set -- --restore-last-session"));

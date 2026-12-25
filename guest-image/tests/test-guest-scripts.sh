@@ -13,7 +13,7 @@ root = Path(sys.argv[1])
 files = root / "files"
 
 netmode = files / "cch-netmode"
-chromium = files / "cch-chromium"
+chromium = root.parent / "rust/cch-guestd/src/linux/cch-chromium"
 xsession = files / "cch-x-session"
 
 for script in (netmode, chromium, xsession):
@@ -223,12 +223,18 @@ fi
     )
     sequence_copy.chmod(0o755)
 
-    def launches(preferences, session_files, exits=()):
+    marker = chromium_home / ".cch-restore-session"
+
+    def launches(preferences, session_files, exits=(), controlled=False):
         if profile_dir.exists():
             shutil.rmtree(profile_dir)
+        if controlled:
+            marker.mkdir()
         if preferences is not None:
             prefs.parent.mkdir(parents=True)
             prefs.write_text(preferences)
+            if controlled:
+                os.utime(prefs, (1, 1))
         for name in session_files:
             sessions.mkdir(parents=True, exist_ok=True)
             (sessions / name).write_bytes(b"SNSS")
@@ -259,6 +265,18 @@ fi
     # Closing the last tab (Normal) or a crash / forced stop (Crashed) never reopens the old tabs.
     assert launches('{"profile":{"exit_type":"Normal"}}', ["Session_1"]) == ["about:blank"]
     assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"]) == ["about:blank"]
+    # A controlled exit is Normal, just like a user closing the last tab. Only restore once.
+    normal = '{"profile":{"exit_type":"Normal"}}'
+    assert launches(normal, ["Session_1"], exits=("Normal",), controlled=True) == ["--restore-last-session", "about:blank"]
+    assert not marker.exists()
+    assert launches(normal, [], controlled=True) == ["about:blank"]
+    assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"], controlled=True) == ["about:blank"]
+    assert launches('{"profile":{"exit_type":"Normal"},"session":{"restore_on_startup":4}}',
+                    ["Session_1"], controlled=True) == [""]
+    marker.mkdir()
+    os.utime(marker, (1, 1))
+    assert launches(normal, ["Session_1"]) == ["about:blank"]
+    assert not marker.exists()
     # Signal exit without any saved session file (e.g. only Tabs_ or nothing) stays blank.
     assert launches(ended, []) == ["about:blank"]
     assert launches(ended, ["Tabs_1"]) == ["about:blank"]

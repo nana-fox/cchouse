@@ -329,6 +329,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var onGuestEvent: ((AccountRuntime, GuestProtocol.Event) -> Void)?
     var onExternalSessionsRevoked: (() -> Void)?
     @Published var guestBuild: String?
+    // A new connection can be running an older daemon, even on the same VM.
+    var browserPoweroffGeneration: Int?
     @Published var guestSpace: GuestSpace?
     @Published var claude: ClaudeStatus?
     /// `claude_status` could not be read after retries (guestd slow / claude missing).
