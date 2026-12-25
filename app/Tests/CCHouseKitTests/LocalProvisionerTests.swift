@@ -54,7 +54,16 @@ final class LocalProvisionerTests: XCTestCase {
         let canonical = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys, .withoutEscapingSlashes])
         XCTAssertEqual(digest(canonical), manifest.diskID, "Recompute disk_id using generate-manifest.py's canonical JSON formula.")
         XCTAssertTrue(AccountUpgrade.supports(manifest), "The bundled recipe must support existing account upgrades.")
-        XCTAssertEqual(manifest.diskID, "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2")
+        XCTAssertEqual(manifest.diskID, "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c")
+        let previous = BaseManifest(version: manifest.manifestVersion, diskID: "05a029e7e12c55b6b8fb55da68fdd43c817ac1b857d1f4e4af3a8759ea4dfcb2",
+                                    diskSHA256: manifest.debianImage.sha256, diskSize: 12 << 30,
+                                    efiSHA256: manifest.debianImage.sha256)
+        XCTAssertTrue(RuntimeFreshness.canAutoUpgrade(installed: previous, to: manifest))
+        XCTAssertTrue(AccountStore.shouldExpandFreshClone(previous))
+        let current = BaseManifest(version: manifest.manifestVersion, diskID: manifest.diskID,
+                                   diskSHA256: manifest.debianImage.sha256, diskSize: 12 << 30,
+                                   efiSHA256: manifest.debianImage.sha256)
+        XCTAssertTrue(AccountStore.shouldExpandFreshClone(current))
         XCTAssertTrue(
             manifest.supersedesDiskIDs?.contains("f29b3106e70b60f1b02d6365f69be269e91f2266d3f40ecaf64503fdd97e3943") == true,
             "supersedes_disk_ids must include the previous v0.1.35 disk_id"
