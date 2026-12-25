@@ -65,12 +65,6 @@ extension AccountRuntime {
         return operation?.kind.status
     }
 
-    private static func canDeferUpgradeDownload(_ error: Error) -> Bool {
-        if case ComponentDownloader.Failure.insufficientDiskSpace = error { return true }
-        if (error as? URLError)?.code == .cancelled { return false }
-        return BaseSetup.isRetryableBackgroundDownloadError(error)
-    }
-
     private func browserPlan(_ upgrade: AccountUpgrade, owner: OperationPermit) async throws -> AccountTxn.BrowserUpdate? {
         guard let target = upgrade.browserTarget, let browserPackagesReady else { return nil }
         let disk = paths.disk(id)
@@ -159,9 +153,11 @@ extension AccountRuntime {
                 blocked = true
                 inode = number
             } catch let error where system && !beganTransaction && bootPurpose == .standard
-                && original.proxy?.isPendingBinding != true && Self.canDeferUpgradeDownload(error) {
-                // Defer until the next cold start. The ordinary boot below still
-                // requires recovery, ownership and cancellation checks to pass.
+                && original.proxy?.isPendingBinding != true
+                && !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                // Before the transaction, even a permanent download or cache
+                // failure only prevents maintenance. Boot the untouched disk
+                // after the usual recovery, ownership and cancellation checks.
             } catch {
                 failure = error
             }

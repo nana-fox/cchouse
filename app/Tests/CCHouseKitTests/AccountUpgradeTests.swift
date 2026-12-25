@@ -767,7 +767,9 @@ final class AccountUpgradeTests: XCTestCase {
 
     @MainActor
     func testLegacyOrdinaryBootSurvivesUnavailableUpgradePackages() async throws {
-        let failures: [Error] = [
+        var failures: [Error] = [
+            ComponentDownloader.Failure.invalidCacheEntry,
+            POSIXError(.ENOSPC),
             URLError(.notConnectedToInternet),
             URLError(.networkConnectionLost),
             ComponentDownloader.Failure.sourcesExhausted([
@@ -775,6 +777,12 @@ final class AccountUpgradeTests: XCTestCase {
             ]),
             ComponentDownloader.Failure.insufficientDiskSpace(required: 2, available: 1)
         ]
+        for reason in ["HTTP 403", "HTTP 404", "SHA-256 校验失败", "重定向未通过安全检查"] {
+            let sources = ["deb.debian.org", "snapshot.debian.org"].map {
+                ComponentDownloader.SourceFailure(host: $0, statusOrReason: reason)
+            }
+            failures.append(ComponentDownloader.Failure.sourcesExhausted(sources))
+        }
         for failure in failures {
             let store = try fixture(), rt = try runtime(store)
             rt.prepareUpgradePackages = { _ in throw failure }
@@ -791,10 +799,10 @@ final class AccountUpgradeTests: XCTestCase {
     }
 
     @MainActor
-    func testLegacyBootDoesNotIgnoreCancellationInvalidCacheOrRequiredDesktopUpgrade() async throws {
+    func testLegacyBootDoesNotIgnoreCancellationOrRequiredDesktopUpgrade() async throws {
         let failures: [(VMBootPurpose, Error)] = [
             (.standard, URLError(.cancelled)),
-            (.standard, ComponentDownloader.Failure.invalidCacheEntry),
+            (.standard, CancellationError()),
             (.desktopApp, URLError(.networkConnectionLost))
         ]
         for (purpose, failure) in failures {
