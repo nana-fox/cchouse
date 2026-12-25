@@ -1256,6 +1256,8 @@ final class AppModel: ObservableObject {
         if !tabs.contains(tab) || (tab == .application && (selected?.isResetting == true || selected?.vmState == .stopping)) {
             tab = .overview
         }
+        // The guest page went away without a tab click (shutdown, an account operation): its input bar goes too.
+        if imeVisible, visibleTab == .overview || selected?.vmState != .running { imeVisible = false }
         if selected?.lifecycleRefusal != nil { desktopCoordinator.cancelFocusRequest() }
         hostHooks.updateWorkspaceMenu()
     }

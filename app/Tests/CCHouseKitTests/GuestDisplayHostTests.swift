@@ -604,6 +604,30 @@ final class GuestDisplayHostTests: XCTestCase {
         XCTAssertTrue(model.imeVisible)
     }
 
+    /// Shutting down leaves the guest page without a tab click: the bar must not stay open (menu ticked) behind it.
+    func testShutdownClosesTheIMEBarOnBothGuestPages() async throws {
+        let model = try makeModel()
+        let rt = try XCTUnwrap(model.runtime(AccountID("cc01")!))
+        let item = NSMenuItem(title: "", action: NSSelectorFromString("toggleIME"), keyEquivalent: "")
+        let delegate = AppDelegate(model: model) { _ in }
+        for tab in [AppModel.Tab.browser, .application] {
+            makeOnline(rt)
+            if tab == .application { _ = try configureDesktopAppWindow(rt, model: model) }
+            model.tab = tab
+            model.toggleIME()
+            // Let the changes above settle: a usable page keeps its bar.
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertTrue(model.imeVisible, "\(tab)")
+
+            rt.vmState = .stopping
+            try await eventually { !model.imeVisible }
+            XCTAssertEqual(model.visibleTab, tab == .application ? .overview : tab)
+            XCTAssertFalse(delegate.validateMenuItem(item))
+            XCTAssertEqual(item.state, .off, "\(tab)")
+            rt.teardown(error: nil)
+        }
+    }
+
     func testLeavingValidPageReleasesHeldKeysAndClearsComposition() throws {
         let model = try makeModel()
         let rt = try XCTUnwrap(model.runtime(AccountID("cc01")!))
