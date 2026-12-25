@@ -115,7 +115,7 @@ impl ChromiumPauseController {
 
     /// Must run before ACPI. Once logind signals SessionEnding, Chromium can exit
     /// without waiting for the network process to commit pending cookies.
-    pub(crate) async fn prepare_poweroff(&self, browser_visible: bool) -> io::Result<()> {
+    pub(crate) async fn prepare_poweroff(&self, window_open: bool) -> io::Result<()> {
         let _op = self.op_lock.try_lock().map_err(|_| io::Error::other("browser busy"))?;
         if self.is_paused() || self.shutting_down.swap(true, Ordering::AcqRel) {
             return Err(io::Error::other("browser busy"));
@@ -125,7 +125,7 @@ impl ChromiumPauseController {
             // leaving only slow exits to the inhibitor on newer disks.
             // Never turn a user-initiated last-window close or a wrapper
             // restart in progress into a request to reopen the old session.
-            self.host.poweroff_restore_pending.store(browser_visible, Ordering::Release);
+            self.host.poweroff_restore_pending.store(window_open, Ordering::Release);
             // The host starts this request when it revokes network access.
             // Keep room for the marker and reply inside its 2.6 + 0.5 s limit.
             self.host.wait_for_exit(Duration::from_millis(2800)).await?;

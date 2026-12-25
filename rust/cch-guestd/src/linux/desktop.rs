@@ -77,11 +77,11 @@ impl Desktop {
     pub(crate) async fn prepare_poweroff(&self) -> io::Result<()> {
         // The 400 ms readiness cache may still describe a window the user
         // already closed. Probe now, without holding up the cookie flush.
-        let visible = matches!(
-            timeout(Duration::from_millis(120), self.clipboard.geometry()).await,
-            Ok(Ok(_))
+        let window_open = matches!(
+            timeout(Duration::from_millis(120), self.clipboard.has_browser_window()).await,
+            Ok(Ok(true))
         );
-        self.chromium_pause.prepare_poweroff(visible).await
+        self.chromium_pause.prepare_poweroff(window_open).await
     }
 
     pub(crate) async fn set(&self, text: String) -> io::Result<()> {
