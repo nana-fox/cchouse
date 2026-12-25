@@ -1,6 +1,6 @@
 # cchouse
 
-Apple Silicon Mac 多账号 Claude 隔离客户端。
+Apple Silicon Mac 上的 Claude 独立环境客户端。对外介绍主打安全、稳定、简单，单个账号也要成立，不以多账号为主线。
 
 ## 底线
 
