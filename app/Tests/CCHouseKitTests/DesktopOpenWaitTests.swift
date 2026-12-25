@@ -60,6 +60,51 @@ final class DesktopOpenWaitTests: XCTestCase {
         try await expectFailure(f)
     }
 
+    func testUpgradeWaitsForKeyringReadinessOrDeadline() async throws {
+        for recovers in [true, false] {
+            let f = try Fixture(installed: true, withModel: true)
+            defer { f.close() }
+            let model = try XCTUnwrap(f.model), rt = f.runtime, vm = try XCTUnwrap(rt.readyVM)
+            f.ping(capabilities: capabilities, build: nil)
+            let hello = try await f.guest.request("desktop_hello")
+            try await f.guest.reply(hello, ["events": ["desktop_state"]])
+            let query = try await f.guest.request("desktop_status")
+            var state = f.guest.snapshot(installed: true)
+            state["device"] = "ready"
+            state["resource"] = "ready"
+            state["session"] = "keyring_unavailable"
+            try await f.guest.reply(query, state)
+            let policy = try await f.guest.request("desktop_policy")
+            XCTAssertEqual(rt.desktopAppProjection.guest?.session, .keyringUnavailable)
+            XCTAssertEqual(rt.desktopAppProjection.admission, .unavailable)
+
+            let action = DesktopAppAction(work: .upgrading)
+            model.desktopActions[ObjectIdentifier(rt)] = action
+            let client = try XCTUnwrap(hello["client_session_id"]?.string)
+            let generation = try XCTUnwrap(policy["policy_generation"]?.uint64)
+            var event = state
+            event.removeValue(forKey: "focus")
+            event["event"] = "desktop_state"
+            event["guestd_boot_id"] = f.boot
+            event["client_session_id"] = client
+            event["session_generation"] = 1
+            event["policy_generation"] = generation
+            event["session"] = "ready"
+            let ready = try JSONSerialization.data(withJSONObject: event)
+            do {
+                try await model.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(3)) {
+                    guard recovers else { return } // Fire the deadline without a readiness signal.
+                    rt.guest.handle(ready)
+                    try? await Task.sleep(until: $0, clock: .continuous)
+                }
+                XCTAssertTrue(recovers)
+                XCTAssertEqual(rt.desktopAppProjection.admission, .available)
+            } catch DesktopGuest.Code.notAllowed {
+                XCTAssertFalse(recovers)
+            }
+        }
+    }
+
     func testReadyBeforeAndAfterSubscriptionWithoutCatalogRefresh() async throws {
         let f = try Fixture(installed: true, withModel: true)
         defer { f.close() }

@@ -850,7 +850,11 @@ final class DesktopAppCoordinator {
             let projection = rt.desktopAppProjection
             switch projection.admission {
             case .available, .revoked, .memoryRequired, .restartRequired: return true
-            default: return rt.desktopApps.legacy || projection.guest?.session == .keyringUnavailable
+            default:
+                // On boot the keyring can lag behind the guest handshake. Keep package
+                // work within the existing readiness wait instead of starting it early.
+                return rt.desktopApps.legacy ||
+                    (projection.guest?.session == .keyringUnavailable && model.desktopActions[key]?.work == .opening)
             }
         }
 
