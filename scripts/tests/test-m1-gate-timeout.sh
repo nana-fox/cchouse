@@ -169,8 +169,11 @@ timeout_run() {
   return "$rc"
 }
 '''
+# On an idle machine an instant command can finish before the watchdog starts its timer, leaving no orphan.
+held = pipeline.replace(r"printf 'a\nb\n'", r"""/bin/bash -c '/bin/sleep 0.2; printf "a\nb\n"'""")
+assert held != pipeline
 try:
-    run_fixture("pipeline held by an unfixed watchdog", pipeline, limit=SINGLE_LIMIT, deadline=SINGLE_LIMIT,
+    run_fixture("pipeline held by an unfixed watchdog", held, limit=SINGLE_LIMIT, deadline=SINGLE_LIMIT,
                 function=unfixed.replace("@REDIRECT@", ""))
 except SystemExit as error:
     assert "did not complete within" in str(error), error
