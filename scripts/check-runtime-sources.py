@@ -16,7 +16,7 @@ def mirror_sources(mirrors, path):
 def components(manifest):
     mirrors = manifest["mirrors"]
     image = manifest["debian_image"]
-    yield "Debian cloud image", mirror_sources(mirrors["debian_cloud"], image["relative_path"])
+    yield "Debian cloud image", mirror_sources(mirrors["debian_cloud"], image["relative_path"]), None
     for package in manifest["deb_packages"]:
         snapshot = mirrors["snapshot"]
         archive = "debian" if package["archive"] == "debian_main" else "debian-security"
@@ -24,10 +24,10 @@ def components(manifest):
         if urlsplit(base).hostname == "snapshot.debian.org" and not urlsplit(base).path:
             base += "/archive"
         sources = mirror_sources(mirrors[package["archive"]], package["pool_path"])
-        sources.append((f'{base}/{archive}/{snapshot["timestamp"]}/{package["pool_path"]}', snapshot["allowed_hosts"]))
-        yield package["filename"], sources
+        fallback = (f'{base}/{archive}/{snapshot["timestamp"]}/{package["pool_path"]}', snapshot["allowed_hosts"])
+        yield package["filename"], sources, fallback
     claude = manifest["claude_code"]
-    yield "Claude Code", [(claude[key], claude["allowed_hosts"]) for key in ("zst_url", "raw_url")]
+    yield "Claude Code", [(claude[key], claude["allowed_hosts"]) for key in ("zst_url", "raw_url")], None
 
 
 def probe(source):
@@ -56,7 +56,7 @@ def probe(source):
 
 
 def check(item):
-    name, sources = item
+    name, sources, fallback = item
     reachable = False
     misses = []
     for source in sources:
@@ -64,6 +64,11 @@ def check(item):
         reachable |= available
         if not available:
             misses.append(f"{urlsplit(source[0]).hostname} {status}")
+    # Still diagnose snapshot outages, but require at least one ordinary mirror.
+    if fallback:
+        available, status = probe(fallback)
+        if not available or not reachable:
+            misses.append(f"{urlsplit(fallback[0]).hostname} {status} (fallback)")
     return name, reachable, misses
 
 
@@ -79,7 +84,7 @@ def main():
             failures += not available
             if misses:
                 print(f"{'WARNING' if available else 'ERROR'} {name}: {'; '.join(misses)}", flush=True)
-    print(f"runtime sources: {failures} components without a reachable source")
+    print(f"runtime sources: {failures} components without a reachable regular source")
     return int(failures > 0)
 
 
