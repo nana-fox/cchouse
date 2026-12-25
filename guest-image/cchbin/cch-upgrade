@@ -33,6 +33,7 @@ LEGACY = {
         "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
         "5c0f796263415e89905df3cec0b581a8ac17342b7308a129b214d30647d2bbee",
         "2f6d4dd5cc57300fbaaa982990a6bda914a1275d2f55f9302ff95537bfede650",
+        "1da4851c653b26b0889ce5046f462668042725adc4cec37d812a59dfb2e233dd",
     ),
     "cch-desktop-session-probe": (
         "a5f74e12de248e02f47b47147a990503f4dc97cfef543c81ca0bf15221c31780",
@@ -170,6 +171,12 @@ def pending_files(files):
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024)
         require((stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) == (mode, uid, gid))
         current = path.read_bytes()
+        # The frozen seed predates controlled restore. A normal boot may
+        # already have installed this stock wrapper before maintenance.
+        if path.name == "cch-chromium" and hashlib.sha256(current).hexdigest() == (
+            "4d6b80b964337dd71e371449d4ab8df8d1bf65838d48da805f6a0b694e6e1ce3"
+        ):
+            continue
         if current != data:
             require(legacy is not None and hashlib.sha256(current).hexdigest() in legacy)
             pending.append(path)

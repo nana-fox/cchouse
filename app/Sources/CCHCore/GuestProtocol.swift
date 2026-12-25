@@ -198,6 +198,7 @@ public enum GuestProtocol {
         case imeReset(generation: UInt64)
         /// Quiesces Chromium (`cch-chromium` wrapper SIGSTOP + Chromium terminate) and returns a TTL lease.
         case chromiumPause(ttlSecs: Int)
+        case chromiumPreparePoweroff
         /// Releases a pause lease (`lease_token`) and resumes the `cch-chromium` wrapper via SIGCONT.
         case chromiumResume(leaseToken: String)
 
@@ -230,6 +231,7 @@ public enum GuestProtocol {
             case .imeCommit: return "ime_commit"
             case .imeReset: return "ime_reset"
             case .chromiumPause: return "chromium_pause"
+            case .chromiumPreparePoweroff: return "chromium_prepare_poweroff"
             case .chromiumResume: return "chromium_resume"
             }
         }

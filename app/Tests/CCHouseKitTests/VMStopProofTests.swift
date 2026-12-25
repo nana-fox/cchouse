@@ -273,6 +273,51 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertEqual(rt.vmState, .stopped)
     }
 
+    func testPoweroffWaitsOnlyForCurrentGuestAndOnlyOnce() throws {
+        enum Peer: CaseIterable { case legacy, stale, timeout, failure, disconnect, success, forced }
+        for peer in Peer.allCases {
+            let supported = peer != .legacy && peer != .stale
+            let (rt, log) = try acpiRuntime(guiReady: true)
+            var sockets: [Int32] = [-1, -1]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
+            defer { rt.guest.close(); close(sockets[0]); close(sockets[1]) }
+            rt.guest.adopt(writer: SerialFDWriter(fd: sockets[0], generation: 2))
+            rt.browserPoweroffGeneration = supported ? 2 : (peer == .stale ? 1 : nil)
+            let stopped = expectation(description: "hard deadline")
+            XCTAssertTrue(rt.stop { stopped.fulfill() })
+            // A new guest starts flushing before the ordinary ACPI delay expires.
+            pump(0.08)
+            XCTAssertEqual(log.requests, 0)
+            if supported {
+                var bytes = [UInt8](repeating: 0, count: 4096)
+                let count = recv(sockets[1], &bytes, bytes.count, MSG_DONTWAIT)
+                let request = try XCTUnwrap(String(decoding: bytes.prefix(max(0, count)), as: UTF8.self)
+                    .split(separator: "\n").first { $0.contains("chromium_prepare_poweroff") })
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(request.utf8)) as? [String: Any])
+                let id = try XCTUnwrap(body["id"] as? String)
+                let success = Data(#"{"id":"\#(id)","ok":true}"#.utf8)
+                switch peer {
+                case .timeout: pump(0.74)
+                case .failure: rt.guest.handle(Data(#"{"id":"\#(id)","ok":false,"error":"busy"}"#.utf8))
+                case .disconnect: rt.guest.dropConnection()
+                case .success: rt.guest.handle(success)
+                case .forced: XCTAssertTrue(rt.stop(immediate: true))
+                case .legacy, .stale: XCTFail("unexpected capability")
+                }
+                if peer != .timeout {
+                    XCTAssertEqual(log.requests, 0)
+                    pump(0.25)
+                }
+                rt.guest.handle(success)
+            } else {
+                pump(0.25)
+            }
+            XCTAssertEqual(log.requests, peer == .forced ? 0 : 1)
+            wait(for: [stopped], timeout: 3)
+            XCTAssertEqual(log.hardStops, 1)
+        }
+    }
+
     func testACPIImmediateWhenGUINotReady() throws {
         let (rt, log) = try acpiRuntime(guiReady: false)
         let stopped = expectation(description: "stopped")

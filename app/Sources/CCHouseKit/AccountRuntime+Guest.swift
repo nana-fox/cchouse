@@ -100,6 +100,7 @@ extension AccountRuntime {
             }
         }
         guestBuild = body["build"]?.string
+        browserPoweroffGeneration = body["chromium_prepare_poweroff"]?.bool == true ? guest.connectionGeneration : nil
         plugins.receivePing(body)
         desktopApps.receivePing(body, vm: instance)
         let peer = ShareFenceCoordinator.Peer(body)
