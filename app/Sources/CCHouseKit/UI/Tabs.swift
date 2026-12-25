@@ -1124,7 +1124,7 @@ private struct StoppedPageAction: ViewModifier {
 }
 
 /// Shared overlay for guest display workspaces (`BrowserView` and `DesktopAppWorkspace`):
-/// disconnect scrim, floating IME bar, and bottom-trailing 中文输入 pill.
+/// disconnect scrim and floating IME bar (「cchouse」 menu or ⌘⇧I; nothing else floats over the page).
 struct GuestSurfaceOverlay<Content: View>: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -1152,28 +1152,6 @@ struct GuestSurfaceOverlay<Content: View>: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if showsDegradedBanner {
                 BrowserDegradedBanner(rt: rt)
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            // The pill sits above the ZStack, so it must go away with the guest network scrim (UX-1):
-            // nothing on the blocked page may stay clickable except the workspace banner actions.
-            // Placed at bottom-trailing (14pt inset) to stay clear of Chromium's top tab bar & window buttons.
-            if showsInteractiveChrome,
-               BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsGuestNetworkScrim) {
-                Button { model.toggleIME() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "keyboard").font(.cc(.control))
-                        Text("中文输入").fixedSize(horizontal: true, vertical: false)
-                    }
-                    .font(.cc(.caption))
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-                .buttonStyle(.ccLink)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("页面内可直接输入中文；⌘⇧I 可打开独立输入条")
-                .padding(.horizontal, 12).padding(.vertical, 5)
-                .modifier(BrowserControlsPillModifier())
-                .padding(.bottom, 14).padding(.trailing, 14)
             }
         }
     }
@@ -1291,9 +1269,6 @@ enum BrowserChrome {
         }
     }
 
-    /// 中文输入 pill: only on a running VM whose page is not under the guest network scrim.
-    static func showsControls(vmRunning: Bool, disconnected: Bool) -> Bool { vmRunning && !disconnected }
-
     /// Lowest-priority browser amber banner: active high-frequency upstream failure on a running, online
     /// bound environment, never overriding disconnect/startup/stopped overlays or higher-priority banners.
     static func showsDegradedBanner(
@@ -1321,19 +1296,6 @@ enum BrowserChrome {
             return false
         }
         return true
-    }
-}
-
-private struct BrowserControlsPillModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(.regular, in: .capsule)
-        } else {
-            content
-                .background(Capsule().fill(.regularMaterial))
-                .hairlineBorder(Capsule(), Palette.hairline2)
-                .shadow(color: Palette.workspaceControlShadow, radius: 8, x: 0, y: 2)
-        }
     }
 }
 

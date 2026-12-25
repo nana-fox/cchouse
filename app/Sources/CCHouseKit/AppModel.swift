@@ -2029,14 +2029,19 @@ final class AppModel: ObservableObject {
 
     // MARK: IME bar (⌘⇧I)
 
+    /// The bar needs a guest page (浏览器 or a desktop app) that nothing covers: no boot overlay, network scrim or sheet.
+    var canUseIME: Bool {
+        guard let rt = selected, canPresentGlobalSheet, rt.vmState == .running, !rt.showsGuestNetworkScrim else { return false }
+        return rt.workspaceBootOverlay(for: visibleTab) == nil
+            && GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: visibleTab)
+    }
+
     func toggleIME() {
         if imeVisible {
             closeIME()
             return
         }
-        guard let rt = selected, rt.vmState == .running,
-              visibleTab == .browser || visibleTab == .application,
-              GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: visibleTab) else { return }
+        guard canUseIME else { return }
         imeVisible = true
     }
 

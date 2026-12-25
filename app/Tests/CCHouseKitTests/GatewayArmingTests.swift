@@ -395,31 +395,19 @@ final class GatewayEpochFFITests: XCTestCase {
     }
 }
 
-/// UX-1: the 剪贴板同步 / 中文输入 pill must not float (clickable) over the guest network scrim
-/// across wake verification, initial connect, and real disconnect.
+/// UX-1: the guest network scrim covers the page across wake verification, initial connect, and real disconnect.
 final class BrowserChromeTests: XCTestCase {
-    func testPillHiddenUnderGuestNetworkScrimAcrossAllBlockedStates() throws {
-        XCTAssertTrue(BrowserChrome.showsControls(vmRunning: true, disconnected: false))
-        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: true))
-        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: false, disconnected: false))
-
+    func testGuestNetworkScrimCoversAllBlockedStates() throws {
         XCTAssertNil(BrowserChrome.networkScrimTitle(for: .none))
         XCTAssertFalse(AccountRuntime.FixedNetworkDisplayState.none.blocksGuestSurface)
 
         XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .wakeVerifying), WakeVerifyingBanner.message)
         XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.wakeVerifying.blocksGuestSurface)
-        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: AccountRuntime.FixedNetworkDisplayState.wakeVerifying.blocksGuestSurface))
 
         XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .connecting), ConnectingBanner.message)
         XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.connecting.blocksGuestSurface)
-        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: AccountRuntime.FixedNetworkDisplayState.connecting.blocksGuestSurface))
 
         XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .disconnected), AccountPhase.pausedDisconnected.label)
         XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.disconnected.blocksGuestSurface)
-        XCTAssertFalse(BrowserChrome.showsControls(vmRunning: true, disconnected: AccountRuntime.FixedNetworkDisplayState.disconnected.blocksGuestSurface))
-
-        let src = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/CCHouseKit/UI/Tabs.swift").standardizedFileURL, encoding: .utf8)
-        XCTAssertTrue(src.contains("BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsGuestNetworkScrim)"))
     }
 }
