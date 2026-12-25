@@ -124,7 +124,9 @@ impl ChromiumPauseController {
             // Older disks have no logind inhibitor. Finish here whenever possible,
             // leaving only slow exits to the inhibitor on newer disks.
             self.host.poweroff_hup_sent.store(true, Ordering::Release);
-            self.host.wait_for_exit(Duration::from_millis(400)).await?;
+            // The host starts this request when it revokes network access.
+            // Keep room for the marker and reply inside its 2.6 + 0.5 s limit.
+            self.host.wait_for_exit(Duration::from_millis(2800)).await?;
             if take_restore(&self.host.poweroff_hup_sent, Ok(BrowserExit::Unforced))? {
                 self.host.mark_restore().await;
             }
@@ -362,7 +364,7 @@ impl GuestChromium {
         // Missing the marker costs tabs, not the cookie flush.
         if let Ok(mut mark) = self.user.command("/usr/bin/mkdir", Spawn::default()) {
             mark.args(["-m", "700", ".cch-restore-session"]);
-            let _ = bounded_output(mark, 256, Duration::from_millis(50)).await;
+            let _ = bounded_output(mark, 256, Duration::from_millis(150)).await;
         }
     }
 }
