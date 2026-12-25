@@ -79,6 +79,8 @@ pub enum Operation {
     ChromiumPause {
         #[serde(default, deserialize_with = "pause_ttl")]
         ttl_secs: Option<u64>,
+        #[serde(default)]
+        for_export: bool,
     },
     ChromiumResume {
         #[serde(deserialize_with = "lease_token")]
@@ -1047,15 +1049,15 @@ mod tests {
             serde_json::from_str(r#"{"id":"p1","op":"chromium_pause"}"#).unwrap();
         assert!(matches!(
             default_pause.operation,
-            Operation::ChromiumPause { ttl_secs: None }
+            Operation::ChromiumPause { ttl_secs: None, for_export: false }
         ));
 
         let bounded_pause: Request =
-            serde_json::from_str(r#"{"id":"p2","op":"chromium_pause","ttl_secs":120}"#).unwrap();
+            serde_json::from_str(r#"{"id":"p2","op":"chromium_pause","ttl_secs":120,"for_export":true}"#).unwrap();
         assert!(matches!(
             bounded_pause.operation,
             Operation::ChromiumPause {
-                ttl_secs: Some(120)
+                ttl_secs: Some(120), for_export: true
             }
         ));
 
@@ -1064,7 +1066,7 @@ mod tests {
         assert!(matches!(
             longest_pause.operation,
             Operation::ChromiumPause {
-                ttl_secs: Some(900)
+                ttl_secs: Some(900), for_export: false
             }
         ));
 

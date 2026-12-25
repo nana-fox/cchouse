@@ -171,8 +171,27 @@ extension AccountBackupCoordinator {
 
                 onProgress(.init(stage: .quiescingBrowser))
                 let lease: ChromiumPauseLease
-                do { lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs) }
-                catch { throw ExportCleanupStep.pauseBrowser } // The guest may have paused without returning a lease.
+                try Task.checkCancellation()
+                do {
+                    if wasStopped {
+                        lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs)
+                    } else {
+                        // Cancelling a live export must not discard the bounded
+                        // pause reply. Cleanup needs the lease or proof of rollback.
+                        lease = try await Task { @MainActor in
+                            try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs)
+                        }.value
+                    }
+                } catch let error as GuestChannelError where error.kind == .remote && error.message == "chromium_export_refused" {
+                    // guestd has rolled back and issued no lease. Normal cleanup
+                    // thaws the desktop and stops only a temporary export boot.
+                    try Task.checkCancellation()
+                    throw BackupError.browserPauseRefused(error)
+                } catch {
+                    // The guest may have paused without returning a lease.
+                    // Keep the original failure through the mandatory stop.
+                    throw PauseFailure(error)
+                }
                 activeLeaseToken = lease.token
 
                 try Task.checkCancellation()
@@ -276,6 +295,10 @@ extension AccountBackupCoordinator {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
             } catch {
+                if let failure = error as? PauseFailure {
+                    await stopVM()
+                    throw BackupError.exportCleanupFailed(step: .pauseBrowser, stopped: stopConfirmed, pause: failure)
+                }
                 do {
                     // Once a guest acknowledgement is missing, keep admission closed and stop.
                     if let failedStep = error as? ExportCleanupStep { throw failedStep }

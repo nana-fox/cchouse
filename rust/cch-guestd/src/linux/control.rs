@@ -132,6 +132,7 @@ impl Control {
         let mut bytes = Vec::new();
         // Dropping the connection's tasks cancels both running and queued status requests.
         let mut status_tasks = JoinSet::new();
+        let mut export_pause = JoinSet::new();
         let mut scale_reply: Option<(String, std::pin::Pin<Box<Response>>)> = None;
         let desktop = desktop.map(|connection| {
             let (sender, mut inbox) = mpsc::channel::<DesktopRequest>(4);
@@ -251,6 +252,23 @@ impl Control {
                     }
                     json!({"id": id, "ok": false, "error": "claude_status busy"})
                 }
+                // A controlled quit can outlast the host's desktop policy deadline.
+                // Keep reading frames so a session change can close the launch gate.
+                // One pause per connection, cancelled on disconnect (PauseRollback).
+                Ok(request)
+                    if matches!(request.operation, Operation::ChromiumPause { for_export: true, .. }) =>
+                {
+                    while export_pause.try_join_next().is_some() {}
+                    if export_pause.is_empty() {
+                        let responses = responses.clone();
+                        let response = respond(request);
+                        export_pause.spawn(async move {
+                            let _ = responses.send(line(&response.await, MAX_LINE)).await;
+                        });
+                        continue;
+                    }
+                    json!({"id": id, "ok": false, "error": "browser_already_paused"})
+                }
                 Ok(request) if matches!(request.operation, Operation::DisplayScale { .. }) => {
                     let next = (id, Box::pin(respond(request)));
                     let Some((previous, _)) = scale_reply.replace(next) else {
@@ -345,11 +363,11 @@ impl Control {
             Operation::ChromiumPreparePoweroff => {
                 self.desktop.prepare_poweroff().await?;
             }
-            Operation::ChromiumPause { ttl_secs } => {
+            Operation::ChromiumPause { ttl_secs, for_export } => {
                 return self
                     .desktop
                     .chromium_pause
-                    .pause(ttl_secs.unwrap_or(DEFAULT_PAUSE_TTL_SECS))
+                    .pause(ttl_secs.unwrap_or(DEFAULT_PAUSE_TTL_SECS), for_export)
                     .await;
             }
             Operation::ChromiumResume { lease_token } => {
@@ -924,6 +942,62 @@ mod tests {
             connection.send(json!({"id":"ping","op":"ping"})).await;
             connection.expect_ok("ping").await;
         }
+        connection.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_policy_is_acknowledged_during_export_pause() {
+        let scratch = state::tests::Scratch::new("export-policy");
+        let user = Arc::new(GuestUser::current(scratch.0.clone()));
+        let boot = state::tests::BOOT;
+        let plugins = Arc::new(Supervisor::new(boot.into(), None));
+        let chromium =
+            crate::linux::chromium_pause::ChromiumPauseController::new(Arc::clone(&user));
+        let runtime = desktop_apps::Runtime::new(user, boot.into(), true, plugins, chromium);
+        runtime.stub_revocation_store();
+        let desktop = desktop_apps::Connection::new(runtime).unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (entered, resume) = (Arc::clone(&started), Arc::clone(&release));
+        let mut connection = Connection::with_desktop(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            Some(desktop),
+            move |request| {
+                let (entered, resume) = (Arc::clone(&entered), Arc::clone(&resume));
+                async move {
+                    assert!(matches!(
+                        request.operation,
+                        Operation::ChromiumPause { for_export: true, .. }
+                    ));
+                    entered.notify_one();
+                    resume.notified().await;
+                    json!({"id": request.id, "ok": true})
+                }
+            },
+        );
+        let client = "1".repeat(32);
+        connection.send(json!({"id":"hello","op":"desktop_hello","guestd_boot_id":boot,
+            "client_session_id":client,"events":[]})).await;
+        let hello = connection.receive().await;
+        assert_eq!(hello["ok"], true);
+        let pause = |id: &str| json!({"id":id,"op":"chromium_pause","for_export":true});
+        connection.send(pause("pause")).await;
+        timeout(RESPONSE_TIMEOUT, started.notified()).await.unwrap();
+        connection.send(json!({"id":"policy","op":"desktop_policy","guestd_boot_id":boot,
+            "client_session_id":client,"session_generation":hello["session_generation"],
+            "policy_generation":1,"allow_launch":false,"allow_install":false,"revoked":[]})).await;
+        let policy = connection.receive().await;
+        assert_eq!(policy["id"], "policy");
+        assert_eq!(policy["ok"], true, "{policy}");
+        assert_eq!(policy["policy_generation"], 1);
+        connection.send(pause("second")).await;
+        assert_eq!(
+            connection.receive().await,
+            json!({"id":"second","ok":false,"error":"browser_already_paused"})
+        );
+        release.notify_one();
+        connection.expect_ok("pause").await;
         connection.finish().await.unwrap();
     }
 

@@ -27,6 +27,7 @@ use crate::{
 
 pub const DEFAULT_PAUSE_TTL_SECS: u64 = 120;
 
+const POWEROFF_MARK_WAIT: Duration = Duration::from_millis(150);
 const TERM_WAIT: Duration = Duration::from_secs(10);
 const STRAGGLER_TERM_WAIT: Duration = Duration::from_millis(500);
 const KILL_WAIT: Duration = Duration::from_secs(2);
@@ -40,7 +41,7 @@ const POLL_STEP: Duration = Duration::from_millis(100);
 const QUIET_CHECKS: usize = 4;
 const QUIET_STEP: Duration = Duration::from_millis(400);
 /// Chromium's CommandStorageManager batches session commands every 2500ms; give a live browser
-/// main one batch to persist recently opened or closed tabs before backup SIGTERM.
+/// main one batch to persist recently opened or closed tabs before a pause.
 const SESSION_FLUSH_WINDOW: Duration = Duration::from_millis(2600);
 
 const PAUSE_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
@@ -65,7 +66,7 @@ const SHUTDOWN_TERMINATE_BUDGET: TerminateBudget = TerminateBudget {
 /// Side effects on the guest user's Chromium, split out so the lease state machine is testable.
 pub(crate) trait ChromiumHost: Send + Sync + 'static {
     fn resume_wrappers(&self);
-    fn quiesce(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn quiesce(&self, for_export: bool) -> impl Future<Output = io::Result<()>> + Send;
     fn shutdown_for_poweroff(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn read_version(&self) -> impl Future<Output = io::Result<Option<String>>> + Send;
 }
@@ -133,7 +134,7 @@ impl ChromiumPauseController {
             // Keep room for the marker and reply inside its 2.6 + 0.5 s limit.
             self.host.wait_for_exit(deadline.saturating_duration_since(Instant::now())).await?;
             if take_restore(&self.host.poweroff_restore_pending, Ok(BrowserExit::Unforced))? {
-                self.host.mark_restore().await;
+                self.host.mark_restore(POWEROFF_MARK_WAIT).await;
             }
         }
         Ok(())
@@ -183,17 +184,17 @@ impl<H: ChromiumHost> ChromiumPauseController<H> {
         self.state.lock().map(|guard| guard.next_gen).unwrap_or(0)
     }
 
-    pub(crate) async fn pause(self: &Arc<Self>, ttl_secs: u64) -> io::Result<Value> {
+    pub(crate) async fn pause(self: &Arc<Self>, ttl_secs: u64, for_export: bool) -> io::Result<Value> {
         if !(MIN_PAUSE_TTL_SECS..=MAX_PAUSE_TTL_SECS).contains(&ttl_secs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid chromium_pause ttl_secs",
             ));
         }
-        self.pause_for(Duration::from_secs(ttl_secs)).await
+        self.pause_for(Duration::from_secs(ttl_secs), for_export).await
     }
 
-    async fn pause_for(self: &Arc<Self>, ttl: Duration) -> io::Result<Value> {
+    async fn pause_for(self: &Arc<Self>, ttl: Duration, for_export: bool) -> io::Result<Value> {
         // Refuse while another pause is quiescing or shutdown is underway instead of queueing.
         if self.is_paused() {
             return Err(io::Error::other("browser_already_paused"));
@@ -220,7 +221,15 @@ impl<H: ChromiumHost> ChromiumPauseController<H> {
             armed: true,
         };
 
-        self.host.quiesce().await?;
+        if let Err(error) = self.host.quiesce(for_export).await {
+            if for_export {
+                // Only acknowledge a refused export before a lease exists. Drop
+                // the rollback guard first so the wrapper is free to run again.
+                drop(rollback);
+                return Err(io::Error::other("chromium_export_refused"));
+            }
+            return Err(error);
+        }
         let version = self.host.read_version().await?;
         let major = version.as_deref().and_then(parse_chromium_major);
 
@@ -339,9 +348,7 @@ impl GuestChromium {
         let uid = self.user.uid();
         let wrappers = find_wrapper_pids(uid);
         // A disk refresh does not upgrade a wrapper that was already running.
-        if wrappers.is_empty() || !wrappers.iter().all(|pid| {
-            fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| supports_restore(&cmd))
-        }) {
+        if !can_restore(&wrappers) {
             return Err(io::Error::other("controlled browser restore unavailable"));
         }
         for pid in wrappers {
@@ -364,13 +371,16 @@ impl GuestChromium {
         Ok(())
     }
 
-    async fn mark_restore(&self) {
+    async fn mark_restore(&self, wait: Duration) {
         // Created unprivileged, outside Chromium and the logical backup.
         // Missing the marker costs tabs, not the cookie flush.
         if let Ok(mut mark) = self.user.command("/usr/bin/mkdir", Spawn::default()) {
             mark.args(["-m", "700", ".cch-restore-session"]);
-            let _ = bounded_output(mark, 256, Duration::from_millis(150)).await;
+            if bounded_output(mark, 256, wait).await.is_ok_and(|(status, _)| status.success()) {
+                return;
+            }
         }
+        eprintln!("cch-guestd: could not mark Chromium session for restore");
     }
 }
 
@@ -379,6 +389,12 @@ impl GuestChromium {
 fn take_restore(pending: &AtomicBool, exit: io::Result<BrowserExit>) -> io::Result<bool> {
     let requested = pending.swap(false, Ordering::AcqRel);
     Ok(exit? == BrowserExit::Unforced && requested)
+}
+
+fn can_restore(wrappers: &[i32]) -> bool {
+    !wrappers.is_empty() && wrappers.iter().all(|pid| {
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| supports_restore(&cmd))
+    })
 }
 
 fn supports_restore(cmdline: &[u8]) -> bool {
@@ -423,10 +439,29 @@ impl ChromiumHost for GuestChromium {
         resume_matching_wrappers(self.user.uid());
     }
 
-    async fn quiesce(&self) -> io::Result<()> {
+    async fn quiesce(&self, for_export: bool) -> io::Result<()> {
         let uid = self.user.uid();
         stop_matching_wrappers(uid);
-        terminate_chromium_processes(uid, PAUSE_TERMINATE_BUDGET).await?;
+        if for_export {
+            // Never seal a snapshot taken after an unverified/forced browser quit.
+            // The caller owns a reversible pause, not a poweroff. Rollback thaws
+            // the wrapper on error or cancellation, just like a normal resume.
+            if !find_chromium_processes(uid).is_empty() {
+                sleep(SESSION_FLUSH_WINDOW).await;
+                // An older wrapper can still resume after the lease. Flush
+                // cookies but never leave it a marker it cannot consume.
+                let restore = can_restore(&find_wrapper_pids(uid));
+                if signal_main(&LinuxProcessOps { uid })? {
+                    self.wait_for_exit(TERM_WAIT).await?;
+                    if restore {
+                        // A reversible export is not on the ACPI deadline.
+                        self.mark_restore(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        } else {
+            terminate_chromium_processes(uid, PAUSE_TERMINATE_BUDGET).await?;
+        }
 
         for _ in 0..QUIET_CHECKS {
             sleep(QUIET_STEP).await;
@@ -459,7 +494,7 @@ impl ChromiumHost for GuestChromium {
         let exit = terminate_chromium_processes(uid, SHUTDOWN_TERMINATE_BUDGET).await;
         stop_matching_wrappers(uid);
         if take_restore(&self.poweroff_restore_pending, exit)? {
-            self.mark_restore().await;
+            self.mark_restore(POWEROFF_MARK_WAIT).await;
         }
         sync_filesystem().await
     }
@@ -848,6 +883,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        exporting: AtomicBool,
         resumes: AtomicUsize,
         shutdowns: AtomicUsize,
         quiesce_delay: Duration,
@@ -861,7 +897,8 @@ mod tests {
             self.resumes.fetch_add(1, Ordering::SeqCst);
         }
 
-        async fn quiesce(&self) -> io::Result<()> {
+        async fn quiesce(&self, for_export: bool) -> io::Result<()> {
+            self.exporting.store(for_export, Ordering::SeqCst);
             if let Some(gate) = &self.gate {
                 gate.entered.notify_one();
                 gate.release.notified().await;
@@ -897,7 +934,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_token_resume_keeps_lease_and_does_not_resume_chromium() {
         let controller = ChromiumPauseController::with_host(FakeHost::default());
-        let lease = controller.pause_for(Duration::from_secs(60)).await.unwrap();
+        let lease = controller.pause_for(Duration::from_secs(60), false).await.unwrap();
         assert_eq!(lease["chromium_version"], "146.0.7680.164-1~deb13u1");
         assert_eq!(lease["chromium_major"], 146);
 
@@ -925,7 +962,7 @@ mod tests {
         });
         let first = tokio::spawn({
             let controller = Arc::clone(&controller);
-            async move { controller.pause_for(Duration::from_secs(60)).await }
+            async move { controller.pause_for(Duration::from_secs(60), false).await }
         });
         gate.entered.notified().await;
         assert!(
@@ -935,7 +972,7 @@ mod tests {
 
         let second = timeout(
             Duration::from_secs(1),
-            controller.pause_for(Duration::from_secs(60)),
+            controller.pause_for(Duration::from_secs(60), false),
         )
         .await
         .expect("a concurrent pause must fail instead of queueing behind quiesce");
@@ -961,7 +998,7 @@ mod tests {
             ..FakeHost::default()
         });
         let lease = controller
-            .pause_for(Duration::from_millis(250))
+            .pause_for(Duration::from_millis(250), false)
             .await
             .unwrap();
         assert!(
@@ -985,13 +1022,13 @@ mod tests {
             host.fail_version.store(!fail_quiesce, Ordering::SeqCst);
             let controller = ChromiumPauseController::with_host(host);
 
-            assert!(controller.pause_for(Duration::from_secs(60)).await.is_err());
+            assert!(controller.pause_for(Duration::from_secs(60), false).await.is_err());
             assert!(!controller.is_paused());
             assert_eq!(resumes(&controller), 1);
 
             controller.host.fail_quiesce.store(false, Ordering::SeqCst);
             controller.host.fail_version.store(false, Ordering::SeqCst);
-            let lease = controller.pause_for(Duration::from_secs(60)).await.unwrap();
+            let lease = controller.pause_for(Duration::from_secs(60), false).await.unwrap();
             controller.resume(&token(&lease)).await.unwrap();
         }
     }
@@ -1005,7 +1042,7 @@ mod tests {
         });
         let pause = tokio::spawn({
             let controller = Arc::clone(&controller);
-            async move { controller.pause_for(Duration::from_secs(60)).await }
+            async move { controller.pause_for(Duration::from_secs(60), false).await }
         });
         gate.entered.notified().await;
         pause.abort();
@@ -1019,15 +1056,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_uses_clean_quit_and_rolls_back_without_issuing_a_lease_on_failure() {
+        let controller = ChromiumPauseController::with_host(FakeHost::default());
+        controller.host.fail_quiesce.store(true, Ordering::SeqCst);
+        let error = controller.pause(120, true).await.unwrap_err();
+        assert_eq!(error.to_string(), "chromium_export_refused");
+        assert!(controller.host.exporting.load(Ordering::SeqCst));
+        assert!(!controller.is_paused());
+        assert_eq!(resumes(&controller), 1);
+
+        controller.host.fail_quiesce.store(false, Ordering::SeqCst);
+        let lease = controller.pause(120, false).await.unwrap();
+        assert!(!controller.host.exporting.load(Ordering::SeqCst));
+        controller.resume(&token(&lease)).await.unwrap();
+        assert_eq!(resumes(&controller), 2);
+    }
+
+    #[tokio::test]
     async fn pause_ttl_bounds() {
         assert_eq!(MAX_PAUSE_TTL_SECS, 900);
         let controller = ChromiumPauseController::with_host(FakeHost::default());
         for ttl in [MIN_PAUSE_TTL_SECS - 1, MAX_PAUSE_TTL_SECS + 1] {
-            let error = controller.pause(ttl).await.unwrap_err();
+            let error = controller.pause(ttl, false).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
         assert!(!controller.is_paused());
-        let lease = controller.pause(MAX_PAUSE_TTL_SECS).await.unwrap();
+        let lease = controller.pause(MAX_PAUSE_TTL_SECS, false).await.unwrap();
         controller.resume(&token(&lease)).await.unwrap();
     }
 
@@ -1035,13 +1089,13 @@ mod tests {
     async fn poweroff_shutdown_keeps_paused_blocks_new_leases_and_never_resumes_wrappers() {
         let controller = ChromiumPauseController::with_host(FakeHost::default());
         let lease = controller
-            .pause_for(Duration::from_millis(80))
+            .pause_for(Duration::from_millis(80), false)
             .await
             .unwrap();
         controller.shutdown_for_poweroff().await.unwrap();
         assert_eq!(controller.host.shutdowns.load(Ordering::SeqCst), 1);
         assert!(controller.is_paused());
-        assert!(controller.pause_for(Duration::from_secs(60)).await.is_err());
+        assert!(controller.pause_for(Duration::from_secs(60), false).await.is_err());
         assert!(controller.resume(&token(&lease)).await.is_err());
         sleep(Duration::from_millis(150)).await;
         assert_eq!(

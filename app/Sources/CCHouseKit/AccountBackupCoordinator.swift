@@ -148,13 +148,27 @@ enum AccountBackupCoordinator {
         case releaseDesktop = "解除桌面应用冻结"
     }
 
+    /// Retained in memory for diagnostics only. A guest reply is not safe UI or log text.
+    struct PauseFailure: Error, Equatable {
+        let typeName: String
+        let message: String
+        let channel: GuestChannelError?
+
+        init(_ error: Error) {
+            typeName = String(reflecting: type(of: error))
+            message = String(describing: error)
+            channel = error as? GuestChannelError
+        }
+    }
+
     enum BackupError: Error, LocalizedError, Equatable, CustomStringConvertible {
         case passphraseTooShort
         case busy(String)
         case staleGuestService
         case desktopNotQuiescent
         case leaseInvalidated
-        case exportCleanupFailed(step: ExportCleanupStep, stopped: Bool)
+        case browserPauseRefused(GuestChannelError)
+        case exportCleanupFailed(step: ExportCleanupStep, stopped: Bool, pause: PauseFailure? = nil)
         case exportStopUnconfirmed
         case chromiumDowngrade(sourceMajor: Int, targetMajor: Int)
         case invalidAccountID
@@ -176,7 +190,9 @@ enum AccountBackupCoordinator {
                 return "无法确认桌面应用已退出并暂停启动。请先退出桌面应用，或关机后导出备份。"
             case .leaseInvalidated:
                 return "内置浏览器暂停已超时或环境中途重启，导出已中止，未生成备份文件。"
-            case .exportCleanupFailed(let step, let stopped):
+            case .browserPauseRefused:
+                return "浏览器未能正常退出，已中止导出。请先保存网页、完成下载并关闭其他浏览器进程。若仍无法导出，请关闭并重新打开内置浏览器后重试。"
+            case .exportCleanupFailed(let step, let stopped, _):
                 if step == .pauseBrowser && stopped {
                     return "导出已中止，环境已关机。未能确认浏览器已暂停，请重试导出。"
                 }

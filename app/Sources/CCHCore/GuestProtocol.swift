@@ -197,7 +197,7 @@ public enum GuestProtocol {
         case imeCommit(String, generation: UInt64)
         case imeReset(generation: UInt64)
         /// Quiesces Chromium (`cch-chromium` wrapper SIGSTOP + Chromium terminate) and returns a TTL lease.
-        case chromiumPause(ttlSecs: Int)
+        case chromiumPause(ttlSecs: Int, forExport: Bool = false)
         case chromiumPreparePoweroff
         /// Releases a pause lease (`lease_token`) and resumes the `cch-chromium` wrapper via SIGCONT.
         case chromiumResume(leaseToken: String)
@@ -262,7 +262,7 @@ public enum GuestProtocol {
                 if t.contains("\0") { return "输入含有空字符" }
                 return nil
             case .imeReset(let g) where g == 0: return "输入焦点无效"
-            case .chromiumPause(let ttl) where ttl < 10 || ttl > 900: return "浏览器暂停租约时间必须在 10 到 900 秒之间"
+            case .chromiumPause(let ttl, _) where ttl < 10 || ttl > 900: return "浏览器暂停租约时间必须在 10 到 900 秒之间"
             case .chromiumResume(let token) where token.isEmpty || token.utf8.count > 128: return "浏览器恢复令牌无效"
             case .clipboardImageBegin(let id, let bytes, let digest, let ttl):
                 guard Self.validImageID(id), (1...clipboardImageMax).contains(bytes), (1_000...60_000).contains(ttl),
@@ -334,7 +334,9 @@ public enum GuestProtocol {
                 obj["text"] = t
                 obj["generation"] = g
             case .imeReset(let g): obj["generation"] = g
-            case .chromiumPause(let ttl): obj["ttl_secs"] = ttl
+            case .chromiumPause(let ttl, let forExport):
+                obj["ttl_secs"] = ttl
+                if forExport { obj["for_export"] = true }
             case .chromiumResume(let token): obj["lease_token"] = token
             case .clipboardImageBegin(let transferID, let bytes, let sha256, let ttl):
                 obj["transfer_id"] = transferID

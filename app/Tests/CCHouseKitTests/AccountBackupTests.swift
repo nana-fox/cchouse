@@ -163,6 +163,8 @@ final class AccountBackupTests: XCTestCase {
         var resumeTokens: [String] = []
         var browserFrozen = false
         var pauseError: Error?
+        var pauseRolledBack = false
+        var cancelDuringPause = false
         var resumeError: Error?
         var onResume: (() -> Void)?
         var pluginProofError: Error?
@@ -282,7 +284,11 @@ final class AccountBackupTests: XCTestCase {
         }
 
         func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
-            browserFrozen = true
+            if cancelDuringPause {
+                cancelHandler?()
+                try Task.checkCancellation()
+            }
+            browserFrozen = !pauseRolledBack
             if let pauseError { throw pauseError }
             return pauseLease
         }
@@ -528,6 +534,74 @@ final class AccountBackupTests: XCTestCase {
             case .detach: return ["prove", "attach", "detach"]
             case .resume: return ["prove", "attach", "detach", "resume"]
             case .releaseDesktop: return ["prove", "attach", "detach", "resume", "release-desktop"]
+            }
+        }
+    }
+
+    @MainActor
+    func testCancelOnlineExportSettlesOutstandingPauseBeforeCleanup() async throws {
+        let config = try store.create(id: AccountID("cancelpause")!, displayName: "Cancel",
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let destination = root.appendingPathComponent("cancel.cchbackup")
+        for refused in [false, true] {
+            let host = FakeBackupHost(config: config, vmState: .running)
+            host.cancelDuringPause = true
+            if refused {
+                host.pauseRolledBack = true
+                host.pauseError = GuestChannelError(message: "chromium_export_refused")
+            }
+            do {
+                try await AccountBackupCoordinator.exportAccount(
+                    host: host, store: store, passphrase: "correct horse battery staple",
+                    includeProxySecret: false, destinationURL: destination, expectedGuestBuild: "deadbeef"
+                )
+                XCTFail("Cancelled export must not publish a backup")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+                XCTAssertEqual(host.stopCount, 0)
+                XCTAssertEqual(host.resumeTokens, refused ? [] : [host.pauseLease.token])
+                XCTAssertTrue(host.desktopReleased)
+                XCTAssertFalse(host.browserFrozen)
+                XCTAssertTrue(host.attachedShares.isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            }
+        }
+    }
+
+    @MainActor
+    func testOnlyConfirmedBrowserRefusalKeepsOnlineExportRunning() async throws {
+        let config = try store.create(id: AccountID("refusal")!, displayName: "Refusal",
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let destination = root.appendingPathComponent("refusal.cchbackup")
+        for cause in [GuestChannelError(message: "chromium_export_refused"),
+                      GuestChannelError(kind: .timedOut, message: "chromium_export_refused"),
+                      GuestChannelError(kind: .disconnected, message: "lost"),
+                      GuestChannelError(message: "browser_already_paused")] {
+            let confirmed = cause.kind == .remote && cause.message == "chromium_export_refused"
+            let host = FakeBackupHost(config: config, vmState: .running)
+            host.pauseError = cause
+            host.pauseRolledBack = confirmed
+            do {
+                try await AccountBackupCoordinator.exportAccount(
+                    host: host, store: store, passphrase: "correct horse battery staple",
+                    includeProxySecret: false, destinationURL: destination, expectedGuestBuild: "deadbeef"
+                )
+                XCTFail("A failed quit must never publish a backup")
+            } catch {
+                if confirmed {
+                    XCTAssertEqual(error as? AccountBackupCoordinator.BackupError, .browserPauseRefused(cause))
+                } else {
+                    guard case .exportCleanupFailed(.pauseBrowser, true, let failure) = error as? AccountBackupCoordinator.BackupError
+                    else { return XCTFail("Expected an unconfirmed pause") }
+                    XCTAssertEqual(failure?.channel, cause)
+                    XCTAssertEqual(failure?.typeName, String(reflecting: GuestChannelError.self))
+                    XCTAssertEqual(failure?.message, cause.message)
+                }
+                XCTAssertFalse(error.localizedDescription.contains(cause.message))
+                XCTAssertEqual(host.stopCount, confirmed ? 0 : 1)
+                XCTAssertEqual(host.desktopReleased, confirmed)
+                XCTAssertTrue(host.attachedShares.isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
             }
         }
     }
