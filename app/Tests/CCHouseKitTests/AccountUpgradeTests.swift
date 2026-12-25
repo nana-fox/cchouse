@@ -411,6 +411,26 @@ final class AccountUpgradeTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserDeterministicSkipPersistsUntilTheConditionOrTargetChanges() throws {
+        XCTAssertEqual(ProvisioningVM.systemTimeout, .seconds(600))
+        XCTAssertLessThanOrEqual(ProvisioningVM.browserTimeout + ProvisioningVM.stopTimeout, .seconds(120))
+        let store = try upgradedFixture(), rt = try runtime(store)
+        let upgrade = AccountUpgrade(manifest: try XCTUnwrap(rt.upgradeManifest()), paths: store.paths, id: id)
+        let pair = AccountTxn.BrowserUpdate(source: previous, target: latest)
+        let old = Date().addingTimeInterval(-172800)
+        XCTAssertTrue(try upgrade.browserAttempt(pair, record: true, now: old))
+        let block = AccountUpgrade.Block(inode: 42, condition: Data([1]))
+        XCTAssertTrue(try upgrade.browserAttempt(pair, record: true, now: old, block: block))
+        XCTAssertFalse(try upgrade.browserAttempt(pair, record: false) { inode in
+            XCTAssertEqual(inode, 42)
+            return Data([1])
+        })
+        XCTAssertTrue(try upgrade.browserAttempt(.init(source: previous, target: newer), record: false))
+        XCTAssertTrue(try upgrade.browserAttempt(pair, record: true) { _ in Data([2]) })
+        XCTAssertFalse(try upgrade.browserAttempt(pair, record: false))
+    }
+
+    @MainActor
     func testBrowserBackoffExpiresAndDoesNotBlockANewTarget() throws {
         let store = try upgradedFixture(), rt = try runtime(store)
         let upgrade = AccountUpgrade(manifest: try XCTUnwrap(rt.upgradeManifest()), paths: store.paths, id: id)
@@ -513,6 +533,50 @@ final class AccountUpgradeTests: XCTestCase {
         XCTAssertEqual(rt.systemUpgradeSkip, .modified)
         XCTAssertNil(try store.load(id).effectiveBaseDiskID)
         XCTAssertEqual(try store.load(id).browserVersion, latest)
+    }
+
+    @MainActor
+    func testBrowserShutdownRestoresDiskAndConfigurationWithoutBooting() async throws {
+        for hint in [nil, latest, previous] {
+            try await cancelledMaintenance(hint: hint)
+        }
+    }
+
+    @MainActor
+    private func cancelledMaintenance(hint: String?) async throws {
+        let store = try upgradedFixture()
+        var initial = try store.load(id)
+        initial.browserVersion = hint
+        try store.writeSnapshot(initial)
+        let rt = try runtime(store)
+        let disk = store.paths.disk(id), original = try Data(contentsOf: disk)
+        let config = try store.load(id)
+        rt.readBrowserVersion = { _ in self.previous }
+        rt.browserPackagesReady = { _ in true }
+        let stopped = expectation(description: "cancelled and settled")
+        rt.runUpgradeForTesting = { _ in
+            let handle = try FileHandle(forWritingTo: disk)
+            try handle.write(contentsOf: Data("partial".utf8))
+            try handle.close()
+            XCTAssertNil(rt.powerControl.toggleRefusal)
+            XCTAssertFalse(rt.powerControl.switchBusy)
+            XCTAssertNotNil(rt.powerControl.restartRefusal)
+            if !rt.stop(completion: { stopped.fulfill() }) {
+                XCTFail("ordinary shutdown refused")
+                _ = rt.stop(force: true) { stopped.fulfill() }
+            }
+            try Task.checkCancellation()
+            XCTFail("maintenance continued")
+            throw ProvisioningError.timedOut
+        }
+        await ordinaryBoot(rt, allowed: false)
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertNil(rt.operation)
+        XCTAssertEqual(try store.load(id), config)
+        XCTAssertEqual(try Data(contentsOf: disk), original)
+        XCTAssertFalse(store.transactionPending(id))
+        await ordinaryBoot(rt)
     }
 
     @MainActor
@@ -1295,6 +1359,31 @@ final class AccountUpgradeTests: XCTestCase {
             throw error
         }
         await fixture.dispose()
+    }
+
+    @MainActor
+    func testBrowserPowerSwitchCancelsOnlyOptionalMaintenance() async throws {
+        let manifest = try bundledRuntimeManifest()
+        try await withOverviewRowFixture(accountEffectiveBaseDiskID: manifest.diskID) { fixture in
+            let rt = fixture.runtime
+            let owner = try XCTUnwrap(rt.beginOperation(.desktopApps))
+            rt.vmState = .starting
+            let task = Task<Void, Never> { try? await Task.sleep(for: .seconds(5)) }
+            rt.upgradeTask = task
+            defer {
+                task.cancel()
+                rt.upgradeTask = nil
+                rt.vmState = .stopped
+                rt.finishOperation(owner)
+            }
+            fixture.model.powerSwitch(rt)
+            XCTAssertFalse(task.isCancelled)
+            rt.browserMaintenance = true
+            fixture.model.powerSwitch(rt)
+            XCTAssertTrue(task.isCancelled)
+            XCTAssertEqual(rt.vmState, .stopping)
+            XCTAssertTrue(rt.powerControl.switchBusy)
+        }
     }
 
     @MainActor

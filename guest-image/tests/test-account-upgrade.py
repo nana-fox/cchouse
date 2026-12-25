@@ -767,7 +767,7 @@ class UpgradeTests(unittest.TestCase):
         items = [dict(name=name, arch="arm64", version=target, size_bytes=4, sha256=str(i) * 64)
                  for i, name in enumerate(names)]
         manifest = dict(deb_packages=items + [dict(name="unrelated", arch="arm64", version="old")])
-        for mode in ("ok", "old", "mixed", "higher", "stale", "dirty", "audit", "edited", "third",
+        for mode in ("ok", "old", "mixed", "higher", "stale", "dirty", "audit", "edited", "config", "fake", "overwrite", "restore", "third",
                      "bad-plan", "no-proof", "post-drift", "bad-hash"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -786,6 +786,9 @@ class UpgradeTests(unittest.TestCase):
                     (root / (item["sha256"] + ".deb")).write_bytes(b"test")
                 events = []
 
+                edited, deleted = root / "edited", root / "deleted"
+                edited.write_bytes(b"user")
+
                 def command(args, *, capture=False, env=None):
                     if "-s" in args:
                         events.append("plan")
@@ -795,6 +798,12 @@ class UpgradeTests(unittest.TestCase):
                         return SimpleNamespace(stdout=plan.encode())
                     if "-y" in args:
                         events.append("install")
+                        if mode in ("config", "overwrite", "restore"):
+                            self.assertIn("Dpkg::Options::=--force-confold", args)
+                        if mode == "overwrite":
+                            edited.write_bytes(b"default")
+                        if mode == "restore":
+                            deleted.touch()
                         self.assertEqual(args[-2:], [f"{name}:arm64={target}" for name in names])
                         if mode != "no-proof":
                             (Path(env["CCH_SYSTEM_PLAN"]) / "verified").touch()
@@ -810,19 +819,26 @@ class UpgradeTests(unittest.TestCase):
                         raise helper["Unverified"]()
 
                 def output(*args):
+                    if mode in ("config", "fake", "overwrite", "restore"):
+                        if args[0] == "dpkg-query":
+                            return f" {edited} {'0' * 32}\n {deleted} {'0' * 32}"
+                        if "--verify" in args:
+                            if mode == "fake":
+                                return f"??5?????? c {root / 'unregistered'}"
+                            return f"??5?????? c {edited}\nmissing   c {deleted}"
                     return "dirty" if ("--audit" in args and mode == "audit") or ("--verify" in args and mode == "edited") else ""
 
                 api = dict(helper, installed=lambda: dict(db), command=command, make_repository=repository)
                 with patch.dict(packages.__globals__, ROOT=root, output=output, step=lambda _: None), \
                         patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
-                    if mode in ("ok", "old"):
+                    if mode in ("ok", "old", "config"):
                         packages(api)
                         self.assertEqual(events, ["verify", "plan", "install"])
-                    elif mode in ("third", "post-drift", "no-proof"):
+                    elif mode in ("third", "post-drift", "no-proof", "overwrite", "restore"):
                         with self.assertRaises(ValueError):
                             packages(api)
                         self.assertIn("install", events)
-                    elif mode in ("bad-plan", "bad-hash"):
+                    elif mode == "bad-hash":
                         with self.assertRaises(helper["Unverified"]):
                             packages(api)
                         self.assertNotIn("install", events)
@@ -830,7 +846,7 @@ class UpgradeTests(unittest.TestCase):
                         with self.assertRaises(SystemExit) as caught:
                             packages(api)
                         self.assertEqual(caught.exception.code, 78)
-                        self.assertFalse(events)
+                        self.assertEqual(events, ["verify", "plan"] if mode == "bad-plan" else [])
 
     def test_packages_prewrite_drift_and_dirty_audit_exit_78(self):
         packages = upgrade["packages"]

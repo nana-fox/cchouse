@@ -377,8 +377,10 @@ final class ControlServer {
             case .attachV2(_, let session): !session.isVersionProbe
             default: false
             }
-            let routesWedgedStop: Bool = if case .stop = req { rt.stopWedged && !rt.isAdmissionClosed } else { false }
-            guard (waitsForStart && rt.canJoinUpgrade) || routesWedgedStop else {
+            let routesStop: Bool = if case .stop = req {
+                rt.canCancelBrowser || (rt.stopWedged && !rt.isAdmissionClosed)
+            } else { false }
+            guard (waitsForStart && rt.canJoinUpgrade) || routesStop else {
                 finish(fd, ControlResponse.error(refusal, code: "busy"))
                 return
             }

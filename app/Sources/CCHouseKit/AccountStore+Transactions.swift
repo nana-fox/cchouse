@@ -835,6 +835,23 @@ extension AccountStore {
         }
     }
 
+    /// Undo only this permit's temporary hint correction on explicit cancellation.
+    /// The v2 journal must already have returned the exact pre-install snapshot.
+    func cancelBrowserCorrection(_ original: AccountConfig, source: String, owner: AccountTxn.Permit) throws {
+        try withAccountLock {
+            let id = original.id
+            try requireOwner(id, owner, kind: .desktopApps)
+            try requireMediaAvailable(id)
+            var expected = try nextGeneration(original)
+            expected.browserVersion = source
+            guard original.browserVersion != nil, original.browserVersion != source,
+                  !isRestorePending(id), !transactionPending(id), try load(id) == expected else {
+                throw StoreError.staleConfig(id)
+            }
+            try writeSnapshot(original)
+        }
+    }
+
     @discardableResult
     func beginUpgrade(_ permit: AccountTxn.Permit, target: String) throws -> URL {
         try beginUpgrade(permit, plan: .system(target))

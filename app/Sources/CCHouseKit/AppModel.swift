@@ -1396,7 +1396,7 @@ final class AppModel: ObservableObject {
 
     /// The switch beside the environment name: `powerToggle`, except that an unbound environment goes straight to binding.
     func powerSwitch(_ rt: AccountRuntime) {
-        guard canPresentGlobalSheet, runtime(rt.id) === rt, rt.powerControl.transition == nil else { return }
+        guard canPresentGlobalSheet, runtime(rt.id) === rt, !rt.powerControl.switchBusy else { return }
         if rt.vmState == .stopped, NodeWizard.needsBinding(rt), rt.overview.isEnabled(.network) {
             sheet = .replaceNode(rt)
             return
@@ -1467,7 +1467,7 @@ final class AppModel: ObservableObject {
             case .success: if announce { showToast("\(rt.config.displayName) 已就绪") }
             case .failure(let error):
                 // Startup errors and guest timeouts already have a persistent workspace banner.
-                if rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {
+                if !(error is CancellationError), rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {
                     showToast(UserErrorFormatter.message(error))
                 }
             }
@@ -1485,6 +1485,10 @@ final class AppModel: ObservableObject {
     private func requestPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime) {
         guard canPresentGlobalSheet, runtime(rt.id) === rt else { return }
         if let reason = rt.powerControl.refusal(for: action) { showToast(reason); return }
+        if action == .shutdown, rt.canCancelBrowser {
+            rt.stop()
+            return
+        }
         guard let vm = rt.readyVM else { showToast("环境状态已变化，请重试"); return }
         if rt.hasActiveTerminal { dialog = .activeTerminal(rt, action, vm: vm) }
         else { performPowerAction(action, for: rt, vm: vm) }

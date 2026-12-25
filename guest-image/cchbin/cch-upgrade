@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import runpy
 import shutil
 import stat
@@ -241,6 +242,55 @@ def browser_plan():
         return None
 
 
+def block_browser(path=None):
+    # Only an inode number crosses the console. For a missing file watch
+    # its parent so recreating it allows another attempt.
+    if path is not None:
+        for candidate in (path, *path.parents):
+            try:
+                step(f"browser-inode-{candidate.lstat().st_ino}")
+                break
+            except FileNotFoundError:
+                continue
+    sys.exit(78)
+
+
+def config_state(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        block_browser(path)
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return info.st_mode, info.st_uid, info.st_gid, digest.digest()
+
+
+def browser_configs(names):
+    registered = set()
+    for line in output("dpkg-query", "-W", "-f=${Conffiles}\n", *names).splitlines():
+        if not line.strip():
+            continue
+        entry = re.fullmatch(r"\s*(/.*?) [0-9a-f]{32}( obsolete)?", line)
+        if not entry:
+            block_browser()
+        if not entry[2]:
+            registered.add(entry[1])
+    keep = {}
+    for line in output("dpkg", "--verify", *names).splitlines():
+        change = re.fullmatch(r"(?:\?\?5\?{6}|missing  ) ([c ]) (/.*)", line)
+        if not change:
+            block_browser()
+        path = Path(change[2])
+        if change[1] != "c" or change[2] not in registered:
+            block_browser(path)
+        keep[path] = config_state(path)
+    return keep
+
+
 def packages(api):
     manifest = json.loads((ROOT / "runtime-manifest.json").read_bytes())
     before = api["installed"]()
@@ -258,9 +308,9 @@ def packages(api):
         require(all(item["version"] == target and item["arch"] == "arm64" for item in items))
         if (subprocess.run(["dpkg", "--compare-versions", source, "lt", target]).returncode
                 or any(arch != "arm64" for name, arch in before if name in names)
-                or not all(api["exact"](before, (name, source, "arm64")) for name in names)
-                or output("dpkg", "--verify", *sorted(names))):
+                or not all(api["exact"](before, (name, source, "arm64")) for name in names)):
             sys.exit(78)
+        keep = browser_configs(sorted(names))
     for item in items:
         key = item["name"], item["version"], item["arch"]
         required.add(key)
@@ -288,12 +338,21 @@ def packages(api):
             api["make_repository"](stage, changes, work)
             run(apt + ["update", "--error-on=any"], env=env)
             if plan is not None:
-                run(apt + ["check"], env=env)
+                apt += ["-o", "Dpkg::Options::=--force-confold"]
+                try:
+                    run(apt + ["check"], env=env)
+                except subprocess.CalledProcessError:
+                    block_browser()
             action = ["install", "--no-install-recommends", "--no-remove"]
             action += [p["name"] + ":arm64=" + p["version"] for p in changes]
             expected = {api["identity"](p): p["sha256"] for p in changes}
-            simulation = run(apt + ["-s"] + action, capture=True, env=env)
-            api["verify_plan"](simulation.stdout.decode(), set(expected), set())
+            try:
+                simulation = run(apt + ["-s"] + action, capture=True, env=env)
+                api["verify_plan"](simulation.stdout.decode(), set(expected), set())
+            except (subprocess.CalledProcessError, api["Unverified"]):
+                if plan is not None:
+                    block_browser()
+                raise
             hook = str(ROOT / "cch-guestd")
             with (work / "apt.conf").open("a") as config:
                 config.write(f'DPkg::Pre-Install-Pkgs {{ "{hook}"; }};\n'
@@ -309,6 +368,8 @@ def packages(api):
         after = api["installed"]()
         require(before == after and all(api["exact"](after, key) for key in required))
         require(not output("dpkg", "--audit"))
+        if plan is not None:
+            require(all(config_state(path) == original for path, original in keep.items()))
 
 
 def update(api):
