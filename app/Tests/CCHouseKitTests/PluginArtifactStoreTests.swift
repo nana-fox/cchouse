@@ -1263,6 +1263,49 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
     }
 
+    /// Issue #672: Swift 6.2.1 passed the address of the array variable, not its bytes, to `flistxattr`.
+    func testPlainMetadataAllowsOnlyTheProvenanceAttribute() throws {
+        func attributes(_ fd: Int32) -> [String] {
+            var names = [CChar](repeating: 0, count: 4096)
+            let count = flistxattr(fd, &names, names.count, XATTR_SHOWCOMPRESSION)
+            XCTAssertGreaterThanOrEqual(count, 0)
+            return names.prefix(max(count, 0)).split(separator: 0).map { String(decoding: $0.map(UInt8.init(bitPattern:)), as: UTF8.self) }
+        }
+        func assertRejected(_ fd: Int32, line: UInt = #line) {
+            XCTAssertThrowsError(try PluginFiles.requirePlainMetadata(fd), line: line) {
+                XCTAssertEqual($0 as? PluginStoreError, .pluginInvalid, line: line)
+            }
+        }
+        // System directories: macOS adds provenance to whatever a test creates, so only these show
+        // no attribute at all, and a foreign one short enough to fit the buffer.
+        let plain = PluginDirectory(fd: open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        XCTAssertEqual(attributes(plain.fd), [])
+        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(plain.fd))
+        let foreign = PluginDirectory(fd: open("/usr", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        XCTAssertEqual(attributes(foreign.fd), ["com.apple.rootless"])
+        assertRejected(foreign.fd)
+
+        let root = try XCTUnwrap(PluginDirectory.openRoot(try paths().root, prepare: false))
+        let created = try root.createFile("created")
+        _ = fsetxattr(created.fileDescriptor, "com.apple.provenance", "", 0, 0, 0)
+        XCTAssertEqual(attributes(created.fileDescriptor), ["com.apple.provenance"])
+        XCTAssertNoThrow(try PluginFiles.requirePlainMetadata(created.fileDescriptor))
+
+        for name in ["x", String(repeating: "x", count: 100)] {
+            let file = try root.createFile("file-\(name.count)")
+            XCTAssertEqual(fsetxattr(file.fileDescriptor, name, "", 0, 0, 0), 0)
+            XCTAssertTrue(attributes(file.fileDescriptor).contains(name))
+            assertRejected(file.fileDescriptor)
+        }
+    }
+
+    /// Issue #672: `readlinkat` on the system alias had the same array conversion.
+    func testOpenRootFollowsTheSystemTemporaryAlias() throws {
+        let alias = try XCTUnwrap(PluginDirectory.openRoot(URL(fileURLWithPath: "/tmp", isDirectory: true), prepare: false))
+        let real = try XCTUnwrap(PluginDirectory.openRoot(URL(fileURLWithPath: "/private/tmp", isDirectory: true), prepare: false))
+        XCTAssertTrue(alias.matches(real))
+    }
+
     func testSettingsAcceptTrustedRootAliasButRejectAccountPathAliases() throws {
         let original = try paths()
         let aliases = try paths()

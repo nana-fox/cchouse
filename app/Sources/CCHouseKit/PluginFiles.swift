@@ -35,7 +35,10 @@ final class PluginDirectory {
                 if fstatat(fd, first, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFLNK {
                     let expected = Array("private/\(first)".utf8)
                     var target = [UInt8](repeating: 0, count: expected.count + 1)
-                    guard info.st_uid == 0, readlinkat(fd, first, &target, target.count) == expected.count,
+                    let count = target.withUnsafeMutableBytes {
+                        readlinkat(fd, first, $0.bindMemory(to: CChar.self).baseAddress, $0.count)
+                    }
+                    guard info.st_uid == 0, count == expected.count,
                           target.prefix(expected.count).elementsEqual(expected)
                     else { throw PluginStoreError.storeUnavailable }
                     components.insert("private", at: 0)
@@ -206,7 +209,10 @@ enum PluginFiles {
         // macOS may add its own provenance attribute on creation. The archive has no way to set it.
         let provenance = Array("com.apple.provenance\0".utf8)
         var attributes = [UInt8](repeating: 0, count: provenance.count)
-        let count = flistxattr(fd, &attributes, attributes.count, XATTR_SHOWCOMPRESSION)
+        // Not `&attributes`: Swift 6.2.1 passes a [UInt8] variable's own address to a `char *` (#672).
+        let count = attributes.withUnsafeMutableBytes {
+            flistxattr(fd, $0.bindMemory(to: CChar.self).baseAddress, $0.count, XATTR_SHOWCOMPRESSION)
+        }
         guard count == 0 || (count == provenance.count && attributes == provenance)
         else { throw PluginStoreError.pluginInvalid }
         if let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
