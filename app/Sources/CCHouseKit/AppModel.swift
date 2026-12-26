@@ -153,8 +153,11 @@ final class AppModel: ObservableObject {
     /// Written by DesktopAppCoordinator; read through `capacityWarning(for:)` and the desktop row.
     @Published var desktopCapacity: [ObjectIdentifier: DesktopSpaceFailure] = [:]
     @Published var desktopReinstallAccounts: Set<AccountID> = []
+    /// The sheet may already be locked (e.g. creating a new account) before a runtime exists.
+    var sheetDismissDisabled = false
     @Published var sheet: Sheet? {
         didSet {
+            if sheet?.id != oldValue?.id { sheetDismissDisabled = false }
             navigationGeneration &+= 1
             if oldValue == nil, sheet != nil {
                 pendingAfterSheetDismiss = nil

@@ -24,6 +24,65 @@ private final class AvailableStubUpdater: AppUpdating {
 
 @MainActor
 final class GlobalSheetOAuthTests: XCTestCase {
+    func testQuitMenusRouteThroughDelegateAndRespectBackup() throws {
+        _ = NSApplication.shared
+        try withModel(ready: true) { model in
+            let account = try addAccount("cc01", to: model)
+            let delegate = AppDelegate(model: model) { _ in }
+            let main = delegate.buildMainMenu()
+            let status = NSMenu()
+            delegate.menuNeedsUpdate(status)
+            let app = try XCTUnwrap(main.items.first?.submenu)
+            let quit = try XCTUnwrap(app.item(withTitle: "退出 cchouse"))
+            let statusQuit = try XCTUnwrap(status.item(withTitle: "退出 cchouse"))
+            XCTAssertEqual(quit.keyEquivalent, "q")
+            XCTAssertEqual(quit.keyEquivalentModifierMask, .command)
+            XCTAssertEqual(quit.action, statusQuit.action)
+            for item in [quit, statusQuit] {
+                XCTAssertTrue(item.target === delegate)
+                XCTAssertNotEqual(item.action, #selector(NSApplication.terminate(_:)))
+                model.sheet = .exportBackup(account)
+                let permit = try XCTUnwrap(account.beginOperation(.exportBackup))
+                XCTAssertFalse(delegate.validateMenuItem(item))
+                // Bypass validation as a previously enabled item may already be dispatched.
+                delegate.requestMenuQuit { XCTFail("Quit interrupted an export") }
+                XCTAssertEqual(account.operation, permit)
+                XCTAssertFalse(model.isQuitting)
+                XCTAssertNotNil(model.sheet)
+                account.finishOperation(permit)
+                let token = model.beginBackupTransfer(.uploading)
+                XCTAssertFalse(delegate.validateMenuItem(item))
+                model.endBackupTransfer(token)
+                model.sheetDismissDisabled = true
+                XCTAssertFalse(delegate.validateMenuItem(item))
+                delegate.requestMenuQuit { XCTFail("Quit dismissed a locked sheet") }
+                XCTAssertNotNil(model.sheet)
+                model.sheet = nil
+                XCTAssertTrue(delegate.validateMenuItem(item))
+            }
+        }
+    }
+
+    func testQuitPreparationCancelsDialogAndSheetWithoutConfirming() throws {
+        _ = NSApplication.shared
+        try withModel(ready: true) { model in
+            let account = try addAccount("cc01", to: model)
+            let delegate = AppDelegate(model: model) { _ in }
+            for sheet in [AppModel.Sheet.extensions, .accountEntry(.new, prefill: "draft"), .preferences] {
+                model.sheet = sheet
+                model.dialog = .delete(account)
+                var requested = false
+                delegate.requestMenuQuit {
+                    XCTAssertNil(model.sheet)
+                    XCTAssertNil(model.dialog)
+                    requested = true
+                }
+                XCTAssertTrue(requested)
+                XCTAssertTrue(model.runtime(account.id) === account)
+            }
+        }
+    }
+
     func testAccountShortcutsCannotReplaceExportOrDialogAndRestoreKeepsWizardDraft() throws {
         _ = NSApplication.shared
         try withModel(ready: true) { model in

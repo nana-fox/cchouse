@@ -173,6 +173,7 @@ struct ExportBackupSheet: View {
         } footer: {
             footer
         }
+        .onChange(of: spec.isWorking, initial: true) { model.sheetDismissDisabled = spec.isWorking }
         .onAppear { loadPreviousLink() }
         .onChange(of: phase == .form) { _, isForm in
             if isForm { loadPreviousLink() }

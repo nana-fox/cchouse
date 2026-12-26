@@ -746,6 +746,29 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testMenuQuitMatrix() throws {
+        struct Row: Encodable {
+            let state: String
+            let refusal: String?
+        }
+        func row(_ state: String, _ activity: AppUpdateActivitySnapshot = .init(),
+                 locked: Bool = false, cliBusy: Bool = false) -> Row {
+            Row(state: state, refusal: AppDelegate.quitRefusal(activity, sheetLocked: locked, cliBusy: cliBusy))
+        }
+        let rows = [
+            row("普通弹窗或确认框"), row("有环境在运行", .init(runningAccountCount: 1)),
+            row("弹窗禁止关闭", locked: true), row("命令行工具操作中", cliBusy: true),
+            row("导出", .init(accountOperation: "导出备份")), row("备份链接", .init(backupTransferActivity: "上传备份链接")),
+            row("环境升级", .init(accountUpgrading: true, runningAccountCount: 1)),
+            row("安装应用", .init(desktopAppActivity: "安装桌面应用")), row("安装扩展", .init(pluginActivity: "安装扩展")),
+            row("前台准备", .init(baseSetupWorking: true)), row("下载 Claude Code", .init(claudeCacheWorking: true)),
+        ]
+        try assertSheetMatrix("menu-quit", title: "菜单退出与 ⌘Q", rows: rows, headers: ["状态", "退出项", "禁用原因"]) {
+            [$0.state, $0.refusal == nil ? "可用" : "禁用", $0.refusal ?? "—"]
+        }
+    }
+
     func testMoreMenuMatrix() throws {
         struct Row: Encodable {
             let id: String

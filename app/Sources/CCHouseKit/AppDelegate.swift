@@ -415,13 +415,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         signals = s
     }
 
-    /// Never `NSApp.terminate` with VMs running from here: this runs inside a main-queue block, and
-    /// `.terminateLater` would spin AppKit's nested run loop *inside* that block — the serial main
-    /// queue could then never drain again (stop timeouts, guestDidStop, the stopAll completion all
-    /// starve), which is exactly the SIGTERM hang. Stop first; terminate once nothing is running.
-    /// Dismisses modal sheets attached to the main window (innermost first) and clears `model.sheet`
-    /// so AppKit does not swallow `NSApp.terminate` during signal shutdown or updater relaunch.
+    /// Cancel, never confirm, before asking AppKit to terminate with a sheet attached.
     public func prepareForTermination() {
+        model?.dialog = nil
         model?.sheet = nil
         Self.dismissAttachedSheets(on: window)
     }
@@ -439,6 +435,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
     }
 
+    private var menuQuitRefusal: String? {
+        guard let model else { return nil }
+        var activity = model.updateActivitySnapshot()
+        // stopAll cancels and drains silent background work, including waits for idle VMs.
+        activity.baseSetupWorking = model.baseSetup.isWorking
+        return Self.quitRefusal(activity, sheetLocked: model.sheetDismissDisabled, cliBusy: model.cliBusy)
+    }
+
+    static func quitRefusal(_ activity: AppUpdateActivitySnapshot, sheetLocked: Bool, cliBusy: Bool) -> String? {
+        if case .deferUntilIdle(let reason) = AppUpdateRelaunchGate.evaluate(activity) {
+            return "正在\(reason)，请稍后退出"
+        }
+        if sheetLocked || cliBusy { return "请等待当前操作完成后再退出" }
+        return nil
+    }
+
+    @objc private func quitFromMenu() {
+        // Stay on the menu event, outside a main-queue block: .terminateLater must drain it.
+        requestMenuQuit { NSApp.terminate(nil) }
+    }
+
+    func requestMenuQuit(terminate: () -> Void) {
+        guard !quitting, menuQuitRefusal == nil else { return }
+        prepareForTermination()
+        terminate()
+    }
+
+    /// Never `NSApp.terminate` with VMs running from here: this runs inside a main-queue block, and
+    /// `.terminateLater` would spin AppKit's nested run loop *inside* that block — the serial main
+    /// queue could then never drain again (stop timeouts, guestDidStop, the stopAll completion all
+    /// starve), which is exactly the SIGTERM hang. Stop first; terminate once nothing is running.
     func quitFromSignal() {
         guard !quitting else { return }
         quitting = true
@@ -615,7 +642,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         app.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "退出 cchouse", action: #selector(quitFromMenu), keyEquivalent: "q").target = self
         appItem.submenu = app
         main.addItem(appItem)
 
@@ -761,6 +788,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// ⌘N stays off until a runtime environment is installed (P0-2).
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(quitFromMenu) {
+            let refusal = menuQuitRefusal
+            item.toolTip = refusal
+            return !quitting && refusal == nil
+        }
         if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
             return model?.canShowAccountEntry(item.action == #selector(newAccount) ? .new : .restore) == true
         }
@@ -869,7 +901,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         menu.addItem(withTitle: "设置…", action: #selector(preferences), keyEquivalent: "").target = self
         menu.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "退出 cchouse", action: #selector(quitFromMenu), keyEquivalent: "").target = self
         if let version = model.updater.pendingReminderVersion {
             menu.addItem(.separator())
             menu.addItem(withTitle: "有新版本 \(version)…", action: #selector(openUpdateReminder), keyEquivalent: "").target = self

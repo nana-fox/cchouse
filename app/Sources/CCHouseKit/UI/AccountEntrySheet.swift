@@ -54,6 +54,7 @@ struct AccountEntrySheet: View {
         } trailingAccessory: {
             EmptyView()
         }
+        .onChange(of: isWorking, initial: true) { model.sheetDismissDisabled = isWorking }
         .onChange(of: model.accountEntryRestoreRequest) {
             // ⇧⌘R while the sheet is open: only the 新建 edit page (the one showing 恢复备份) switches.
             if spec.restoreLink != nil { switchMode(to: .restore) }
