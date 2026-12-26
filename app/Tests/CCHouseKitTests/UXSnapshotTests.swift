@@ -3892,12 +3892,17 @@ final class UXSnapshotTests: XCTestCase {
             if hasDiff { XCTAssertEqual(try changedPixels(directory), changed, reason) }
         }
 
-        let clock = TimelineView(.periodic(from: .now, by: 0.01)) { context in
-            Text("\(context.date.timeIntervalSince1970)").frame(width: 240, height: 60)
-        }
+        // Alternate two real renders on every capture, independent of display ticks.
+        let two = try text("Two")
+        var showOne = false
         var last = Data()
         let directory = try evidence("still changing") {
-            last = try png(renderSnapshotBitmap(clock, model: model, dark: true, name: "changing-dark", stableWithin: .milliseconds(200)))
+            last = try png(renderSnapshotBitmap(Text("One").frame(width: 120, height: 60),
+                                                model: model, dark: true, name: "changing-dark",
+                                                stableWithin: .milliseconds(200)) {
+                showOne.toggle()
+                return showOne ? one : two
+            })
         }
         XCTAssertTrue(directory.lastPathComponent.contains("changing-dark"))
         XCTAssertEqual(try file(directory, "previous"), last)
@@ -3916,7 +3921,8 @@ final class UXSnapshotTests: XCTestCase {
 
     private func renderSnapshotBitmap<V: View>(_ view: V, model: AppModel, canvas: CGSize? = nil,
                                                dark: Bool = false, name: String = "snapshot",
-                                               stableWithin limit: Duration? = nil) throws -> NSBitmapImageRep {
+                                               stableWithin limit: Duration? = nil,
+                                               captureFrame: (() -> NSBitmapImageRep)? = nil) throws -> NSBitmapImageRep {
         let host = host(view, model: model, dark: dark, displayScale: Self.snapshotScale)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let size = canvas ?? host.fittingSize
@@ -3935,6 +3941,7 @@ final class UXSnapshotTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
 
         func capture() throws -> NSBitmapImageRep {
+            if let captureFrame { return captureFrame() }
             let rep = try Self.makeSnapshotBitmapRep(for: host.bounds, scale: Self.snapshotScale)
             appearance.performAsCurrentDrawingAppearance {
                 host.cacheDisplay(in: host.bounds, to: rep)
