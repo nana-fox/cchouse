@@ -77,7 +77,8 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     /// Runs after a revoke request arrives and before it is answered.
     var revokeHook: (() -> Void)?
     var force403OnPayloadCount = 0
-    var delayPayloadMs: Int = 0
+    /// Runs when a payload request arrives. The response waits until the hook calls its argument.
+    var payloadHook: ((@escaping () -> Void) -> Void)?
     var putUploadActions: [(status: Int, code: String?, uploadedBytes: UInt64?, retryAfter: Int?, location: String?, advanceChunk: Bool)] = []
     var getUploadActions: [(status: Int, code: String?, location: String?)] = []
     var getUploadOverrideUploadedBytes: [UInt64] = []
@@ -636,10 +637,9 @@ final class LocalBackupLinkServer: @unchecked Sendable {
 
     private func handleGetPayload(conn: NWConnection, linkID: String, headers: [String: String]) {
         lock.withLock { payloadRequestCount += 1 }
-        let delay = lock.withLock { delayPayloadMs }
-        if delay > 0 {
-            queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
-                self?.sendPayloadResponse(conn: conn, linkID: linkID, headers: headers)
+        if let hook = lock.withLock({ payloadHook }) {
+            hook { [self] in
+                queue.async { self.sendPayloadResponse(conn: conn, linkID: linkID, headers: headers) }
             }
             return
         }
@@ -1679,12 +1679,19 @@ final class BackupLinkClientTests: XCTestCase {
         // P2-4: Cancellation returns CancellationError, never downloadInterrupted.
         let idCancel = "CancelLink1234567890"
         server.seedActiveLink(linkID: idCancel, payload: data)
-        server.delayPayloadMs = 500
+        let payloadRequested = DispatchSemaphore(value: 0)
+        var answerPayload: (() -> Void)?
+        server.payloadHook = { answer in
+            answerPayload = answer
+            payloadRequested.signal()
+        }
         let task = Task {
             try await client.downloadAndVerify(linkID: idCancel, passphrase: "ua-pass-12345", paths: paths, onPhase: { _ in })
         }
-        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(payloadRequested.wait(timeout: .now() + 5), .success)
         task.cancel()
+        // Answer only after the cancel: a client that ignores it completes the download and fails here.
+        answerPayload?()
         do {
             _ = try await task.value
             XCTFail("expected CancellationError")
@@ -1693,7 +1700,7 @@ final class BackupLinkClientTests: XCTestCase {
         } catch {
             XCTFail("expected CancellationError, got \(error)")
         }
-        server.delayPayloadMs = 0
+        server.payloadHook = nil
 
         // P2-3: Disk full hook preserves breakpoint and reports .diskFull.
         let idDisk = "DiskFullLink12345678"

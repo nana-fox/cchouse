@@ -225,6 +225,8 @@ final class VMStopProofTests: XCTestCase {
     final class StopLog {
         var requests = 0
         var hardStops = 0
+        var requestedAt: DispatchTime?
+        var hardStoppedAt: DispatchTime?
     }
 
     private func acpiRuntime(guiReady: Bool) throws -> (AccountRuntime, StopLog) {
@@ -237,10 +239,14 @@ final class VMStopProofTests: XCTestCase {
             canStop: { true },
             stop: { completion in
                 log.hardStops += 1
+                log.hardStoppedAt = .now()
                 machine.stopped = true
                 completion(nil)
             },
-            requestStop: { log.requests += 1 }
+            requestStop: {
+                log.requests += 1
+                log.requestedAt = .now()
+            }
         )
         rt.setVMStateForTesting(.running)
         rt.guiReady = guiReady
@@ -260,6 +266,7 @@ final class VMStopProofTests: XCTestCase {
         let stopped = expectation(description: "stopped")
         let generation = rt.netGate.open()
         XCTAssertTrue(rt.netGate.acceptsTraffic)
+        let begun = DispatchTime.now()
         XCTAssertTrue(rt.stop { stopped.fulfill() })
         XCTAssertEqual(rt.vmState, .stopping)
         XCTAssertThrowsError(try rt.netGate.admit(generation))
@@ -267,9 +274,11 @@ final class VMStopProofTests: XCTestCase {
         XCTAssertEqual(log.requests, 0, "ACPI waits for the browser's batched write")
         pump(0.4)
         XCTAssertEqual(log.requests, 1)
-        XCTAssertEqual(log.hardStops, 0)
         wait(for: [stopped], timeout: 3)
         XCTAssertEqual(log.hardStops, 1, "the grace deadline still hard-stops")
+        // Compare recorded times: a stalled main thread may run both timers before `pump` returns.
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(log.requestedAt), begun + 0.2)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(log.hardStoppedAt), begun + 1)
         XCTAssertEqual(rt.vmState, .stopped)
     }
 
@@ -283,12 +292,17 @@ final class VMStopProofTests: XCTestCase {
             defer { rt.guest.close(); close(sockets[0]); close(sockets[1]) }
             rt.guest.adopt(writer: SerialFDWriter(fd: sockets[0], generation: 2))
             rt.browserPoweroffGeneration = supported ? 2 : (peer == .stale ? 1 : nil)
+            // The browser's window ends at 0.7 s; keep the hard deadline clear of it on a slow machine.
+            if peer == .timeout { rt.stopGraceForTesting = 2 }
             let stopped = expectation(description: "hard deadline")
+            let begun = DispatchTime.now()
             XCTAssertTrue(rt.stop { stopped.fulfill() })
-            // A new guest starts flushing before the ordinary ACPI delay expires.
-            pump(0.08)
+            // The main queue has not run since `stop`, so no deferred request can hide here.
             XCTAssertEqual(log.requests, 0)
             if supported {
+                // Main stays blocked: the flush must not wait for the ordinary ACPI delay.
+                var ready = pollfd(fd: sockets[1], events: Int16(POLLIN), revents: 0)
+                XCTAssertEqual(poll(&ready, 1, 2000), 1)
                 var bytes = [UInt8](repeating: 0, count: 4096)
                 let count = recv(sockets[1], &bytes, bytes.count, MSG_DONTWAIT)
                 let request = try XCTUnwrap(String(decoding: bytes.prefix(max(0, count)), as: UTF8.self)
@@ -297,22 +311,23 @@ final class VMStopProofTests: XCTestCase {
                 let id = try XCTUnwrap(body["id"] as? String)
                 let success = Data(#"{"id":"\#(id)","ok":true}"#.utf8)
                 switch peer {
-                case .timeout: pump(0.74)
+                case .timeout: pump(0.82)
                 case .failure: rt.guest.handle(Data(#"{"id":"\#(id)","ok":false,"error":"busy"}"#.utf8))
                 case .disconnect: rt.guest.dropConnection()
                 case .success: rt.guest.handle(success)
                 case .forced: XCTAssertTrue(rt.stop(immediate: true))
                 case .legacy, .stale: XCTFail("unexpected capability")
                 }
-                if peer != .timeout {
-                    XCTAssertEqual(log.requests, 0)
-                    pump(0.25)
-                }
+                if peer != .timeout { pump(0.25) }
                 rt.guest.handle(success)
             } else {
                 pump(0.25)
             }
             XCTAssertEqual(log.requests, peer == .forced ? 0 : 1)
+            // An early answer never beats the ordinary delay; silence holds the request until 0.7 s.
+            if peer != .forced {
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(log.requestedAt), begun + (peer == .timeout ? 0.7 : 0.2), "\(peer)")
+            }
             wait(for: [stopped], timeout: 3)
             XCTAssertEqual(log.hardStops, 1)
         }

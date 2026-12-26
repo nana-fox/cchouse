@@ -637,11 +637,9 @@ final class SocksAuthRuntimePolicyTests: XCTestCase {
             defer { rt.teardown(error: nil) }
 
             let childAlive = AtomicBox(true)
-            let probeDone = root.appendingPathComponent("probe-done")
             rt.probeHelperOverrideForTesting = try writeHelper(in: root, script: """
             #!/bin/sh
             cat >/dev/null
-            : > '\(probeDone.path)'
             printf '%s' '{"error_code":"upstream_connect_failed","message":"fail"}' >&2
             exit 1
             """)
@@ -651,14 +649,16 @@ final class SocksAuthRuntimePolicyTests: XCTestCase {
                 return XraySupervisor.LaunchSession(
                     endpoint: UpstreamEndpoint(ipv4: "127.0.0.1", port: 18520),
                     diagnostics: log,
-                    isCurrent: { childAlive.current }
+                    // Current when the drain window opens, replaced at the next check.
+                    isCurrent: {
+                        defer { childAlive.current = false }
+                        return childAlive.current
+                    }
                 )
             }
 
             rt.connectNetwork(secret: secret, userInitiated: false)
-            XCTAssertTrue(waitUntil(timeout: 2.0) { FileManager.default.fileExists(atPath: probeDone.path) })
-            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-            childAlive.current = false
+            XCTAssertTrue(waitUntil(timeout: 2.0) { !childAlive.current })
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))
             XCTAssertNil(rt.lastSocksAuthRejection)
             XCTAssertNil(rt.networkError)

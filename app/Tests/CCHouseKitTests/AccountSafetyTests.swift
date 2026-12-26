@@ -670,8 +670,11 @@ final class AccountSafetyTests: XCTestCase {
             .appendingPathComponent("../../Resources/runtime-manifest.json")
         let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: file))
         rt.upgradeManifest = { manifest }
+        // The upgrade stays in progress until the test has sent every request that must meet it.
+        let (upgrading, finishUpgrade) = AsyncStream<Void>.makeStream()
+        defer { finishUpgrade.finish() }
         rt.prepareUpgradePackages = { _ in
-            try await Task.sleep(for: .milliseconds(500))
+            for await _ in upgrading {}
             throw ComponentDownloader.Failure.invalidCacheEntry
         }
         var failure: String?
@@ -684,6 +687,9 @@ final class AccountSafetyTests: XCTestCase {
         let account = id
         async let start = Self.control(.start(account), socket: socket)
         async let attach = Self.control(.attachV2(account, session), socket: socket)
+        for _ in 0..<150 where rt.upgradeWaiters.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(rt.upgradeWaiters.count, 3, "both control requests join the upgrade already in progress")
+        finishUpgrade.finish()
         for joined in try await [start, attach] {
             XCTAssertEqual(joined.code, "start_failed")
             XCTAssertEqual(joined.error, failure)
