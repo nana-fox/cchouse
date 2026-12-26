@@ -820,6 +820,7 @@ struct NodeSheet: View {
         } footer: {
             footer
         }
+        .onChange(of: page.isBuilding, initial: true) { wizard.model.sheetDismissDisabled = page.isBuilding }
         .onDisappear { wizard.cancelCheck() }
     }
 }

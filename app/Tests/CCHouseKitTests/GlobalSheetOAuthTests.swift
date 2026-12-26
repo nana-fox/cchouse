@@ -24,6 +24,105 @@ private final class AvailableStubUpdater: AppUpdating {
 
 @MainActor
 final class GlobalSheetOAuthTests: XCTestCase {
+    func testQuitMenusRouteThroughDelegateAndRespectBackup() throws {
+        _ = NSApplication.shared
+        try withModel(ready: true) { model in
+            let account = try addAccount("cc01", to: model)
+            let delegate = AppDelegate(model: model) { _ in }
+            let main = delegate.buildMainMenu()
+            let status = NSMenu()
+            delegate.menuNeedsUpdate(status)
+            let app = try XCTUnwrap(main.items.first?.submenu)
+            let quit = try XCTUnwrap(app.item(withTitle: "退出 cchouse"))
+            let statusQuit = try XCTUnwrap(status.item(withTitle: "退出 cchouse"))
+            XCTAssertEqual(quit.keyEquivalent, "q")
+            XCTAssertEqual(quit.keyEquivalentModifierMask, .command)
+            XCTAssertEqual(quit.action, statusQuit.action)
+            for item in [quit, statusQuit] {
+                XCTAssertTrue(item.target === delegate)
+                XCTAssertNotEqual(item.action, #selector(NSApplication.terminate(_:)))
+                model.sheet = .exportBackup(account)
+                let permit = try XCTUnwrap(account.beginOperation(.exportBackup))
+                XCTAssertTrue(delegate.validateMenuItem(item), "⌘Q must be able to explain why quit is blocked")
+                delegate.requestMenuQuit { XCTFail("Quit interrupted an export") }
+                XCTAssertEqual(model.toast?.message, "正在导出备份，请稍后退出")
+                XCTAssertEqual(account.operation, permit)
+                XCTAssertFalse(model.isQuitting)
+                XCTAssertNotNil(model.sheet)
+                account.finishOperation(permit)
+                let token = model.beginBackupTransfer(.uploading)
+                delegate.requestMenuQuit { XCTFail("Quit interrupted an upload") }
+                XCTAssertEqual(model.toast?.message, "正在上传备份链接，请稍后退出")
+                model.endBackupTransfer(token)
+                model.sheetDismissDisabled = true
+                delegate.requestMenuQuit { XCTFail("Quit dismissed a locked sheet") }
+                XCTAssertNotNil(model.sheet)
+                model.sheet = nil
+                XCTAssertTrue(delegate.validateMenuItem(item))
+            }
+        }
+    }
+
+    func testMenuQuitAllowsRecoveryAfterStopTimeoutButStillProtectsOtherAccounts() throws {
+        _ = NSApplication.shared
+        try withModel(ready: true) { model in
+            let stuck = try addAccount("cc01", to: model)
+            let other = try addAccount("cc02", to: model)
+            let delegate = AppDelegate(model: model) { _ in }
+            let reset = try XCTUnwrap(stuck.beginOperation(.reset))
+            stuck.setVMStateForTesting(.stopping)
+            stuck.stopWedged = true
+            stuck.finishOperation(reset)
+            XCTAssertEqual(stuck.operation, reset)
+            XCTAssertNotNil(model.updateActivitySnapshot().accountOperation, "Update must still wait")
+            let export = try XCTUnwrap(other.beginOperation(.exportBackup))
+            delegate.requestMenuQuit { XCTFail("Another account is still exporting") }
+            other.finishOperation(export)
+            let menu = delegate.buildMainMenu()
+            let item = try XCTUnwrap(menu.items.first?.submenu?.item(withTitle: "退出 cchouse"))
+            XCTAssertTrue(delegate.validateMenuItem(item))
+            var requested = false
+            delegate.requestMenuQuit { requested = true }
+            XCTAssertTrue(requested, "The recovery instructions require restarting cchouse")
+            XCTAssertEqual(stuck.operation, reset, "Only stopAll may revoke the retained permit")
+        }
+    }
+
+    func testMenuQuitAllowsCancellableDownloadButNotInstallation() throws {
+        _ = NSApplication.shared
+        try withModel(ready: true) { model in
+            let delegate = AppDelegate(model: model) { _ in }
+            model.claudeCache.setStateForTesting(.working(title: "下载", detail: nil, fraction: 0.5))
+            XCTAssertTrue(model.updateActivitySnapshot().claudeCacheWorking)
+            var requested = false
+            delegate.requestMenuQuit { requested = true }
+            XCTAssertTrue(requested)
+            model.baseSetup.setStateForTesting(.working(title: "安装", detail: nil, fraction: 0.5))
+            delegate.requestMenuQuit { XCTFail("Quit interrupted installation") }
+            XCTAssertEqual(model.toast?.message, "正在准备系统组件，请稍后退出")
+        }
+    }
+
+    func testQuitPreparationCancelsDialogAndSheetWithoutConfirming() throws {
+        _ = NSApplication.shared
+        try withModel(ready: true) { model in
+            let account = try addAccount("cc01", to: model)
+            let delegate = AppDelegate(model: model) { _ in }
+            for sheet in [AppModel.Sheet.extensions, .accountEntry(.new, prefill: "draft"), .preferences] {
+                model.sheet = sheet
+                model.dialog = .delete(account)
+                var requested = false
+                delegate.requestMenuQuit {
+                    XCTAssertNil(model.sheet)
+                    XCTAssertNil(model.dialog)
+                    requested = true
+                }
+                XCTAssertTrue(requested)
+                XCTAssertTrue(model.runtime(account.id) === account)
+            }
+        }
+    }
+
     func testAccountShortcutsCannotReplaceExportOrDialogAndRestoreKeepsWizardDraft() throws {
         _ = NSApplication.shared
         try withModel(ready: true) { model in

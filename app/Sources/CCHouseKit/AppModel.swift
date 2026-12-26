@@ -153,8 +153,11 @@ final class AppModel: ObservableObject {
     /// Written by DesktopAppCoordinator; read through `capacityWarning(for:)` and the desktop row.
     @Published var desktopCapacity: [ObjectIdentifier: DesktopSpaceFailure] = [:]
     @Published var desktopReinstallAccounts: Set<AccountID> = []
+    /// The sheet may already be locked (e.g. creating a new account) before a runtime exists.
+    var sheetDismissDisabled = false
     @Published var sheet: Sheet? {
         didSet {
+            if sheet?.id != oldValue?.id { sheetDismissDisabled = false }
             navigationGeneration &+= 1
             if oldValue == nil, sheet != nil {
                 pendingAfterSheetDismiss = nil
@@ -797,8 +800,11 @@ final class AppModel: ObservableObject {
         anyChange.send()
     }
 
-    func updateActivitySnapshot() -> AppUpdateActivitySnapshot {
-        let accountOp = runtimes.compactMap(\.operation?.kind.relaunchActivityDescription).first
+    func updateActivitySnapshot(forMenuQuit: Bool = false) -> AppUpdateActivitySnapshot {
+        // After a stop timeout the permit protects the disk until restart. Only a user quit
+        // may ignore it. Still check the other accounts, and keep updater relaunch conservative.
+        let accountOp = runtimes.first { $0.operation != nil && (!forMenuQuit || !$0.stopWedged) }?
+            .operation?.kind.relaunchActivityDescription
         let upgrading = runtimes.contains { $0.isUpgrading }
         let backupTransfer = activeBackupTransfers.values.first?.description
         let desktopActivity = desktopCoordinator.activityDescription
@@ -807,8 +813,9 @@ final class AppModel: ObservableObject {
         return AppUpdateActivitySnapshot(
             accountOperation: accountOp,
             accountUpgrading: upgrading,
-            baseSetupWorking: baseSetup.hasActiveWork,
-            claudeCacheWorking: claudeCache.isWorking,
+            // stopAll cancels downloads and drains background work. Protect foreground installation.
+            baseSetupWorking: forMenuQuit ? baseSetup.isWorking && !baseSetup.downloading : baseSetup.hasActiveWork,
+            claudeCacheWorking: !forMenuQuit && claudeCache.isWorking,
             backupTransferActivity: backupTransfer,
             desktopAppActivity: desktopActivity,
             pluginActivity: pluginActivity,
