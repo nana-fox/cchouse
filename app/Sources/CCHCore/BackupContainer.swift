@@ -307,6 +307,7 @@ public enum BackupContainer {
         case unsupportedVersion(Int)
         case corruptOrWrongPassphrase
         case sizeLimitExceeded
+        case configurationTooLarge
         case digestMismatch(String)
         case invalidManifest(String)
         case ioError(String)
@@ -317,7 +318,10 @@ public enum BackupContainer {
             case .invalidFormat(let msg): return "备份文件格式无效：\(msg)"
             case .unsupportedVersion(let v): return "不支持的备份格式版本（\(v)）"
             case .corruptOrWrongPassphrase: return "密码错误或备份文件已损坏"
-            case .sizeLimitExceeded: return "备份文件超出允许的大小上限"
+            case .configurationTooLarge:
+                return "环境配置或网络凭据超过 \(maxJSONMemberBytes >> 20) MiB。请检查原环境的共享文件夹列表和网络配置，精简后重新导出。"
+            case .sizeLimitExceeded:
+                return "备份过大。Claude Code 和浏览器资料压缩后各限 \(defaultMaxEntryBytes >> 30) GiB，含配置合计限 \(defaultMaxPlaintextBytes >> 30) GiB。请精简资料后重新导出。"
             case .digestMismatch(let what): return "备份内容校验失败（\(what)摘要不匹配）"
             case .invalidManifest(let msg): return "备份清单无效：\(msg)"
             case .ioError(let msg): return "备份文件读写失败：\(msg)"
@@ -422,8 +426,10 @@ public enum BackupContainer {
         let manifestData = try jsonEncoder().encode(manifest)
         let secretData = try secret.map { try jsonEncoder().encode($0) }
         guard manifestData.count <= maxJSONMemberBytes,
-              (secretData?.count ?? 0) <= maxJSONMemberBytes,
-              (claudeInput?.size ?? 0) <= limits.maxEntryBytes,
+              (secretData?.count ?? 0) <= maxJSONMemberBytes else {
+            throw Error.configurationTooLarge
+        }
+        guard (claudeInput?.size ?? 0) <= limits.maxEntryBytes,
               (browserInput?.size ?? 0) <= limits.maxEntryBytes,
               (claudeInput?.size ?? 0) <= UInt64(UInt32.max),
               (browserInput?.size ?? 0) <= UInt64(UInt32.max)
@@ -1239,7 +1245,7 @@ public enum BackupContainer {
             switch tag {
             case .manifest, .secret:
                 guard len <= UInt64(BackupContainer.maxJSONMemberBytes) else {
-                    throw Error.sizeLimitExceeded
+                    throw Error.configurationTooLarge
                 }
                 activeMemory = Data()
                 activeMemory.reserveCapacity(Int(len))
