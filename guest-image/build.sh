@@ -22,8 +22,8 @@ while [ $# -gt 0 ]; do
 done
 [ "$(uname -m)" = arm64 ] || { echo "needs Apple Silicon" >&2; exit 1; }
 # Pinned inputs. Bump deliberately (and re-test the golden image) — never track `latest`.
-DEBIAN_BUILD="20261130-2678"
-DEBIAN_SHA512="0f2ed164c87601f9682a43fc286ba1e0687d959c61ebe17b225ce635936be8e15a348bd4647b26c2efd84c9ba75aced8e8bea92d960b218267dc4d665a125779"
+DEBIAN_BUILD="20261217-2695"
+DEBIAN_SHA512="4e95f6b1aef793c79ebb51151c85fe7f2c110a064fed3ebc8a717288d9a56e0a19a792a53475dc2d93ebf1d7c0ba2fc9b19095fd229a04f24babb545eabb2207"
 CLAUDE_CODE_VERSION="2.1.334"
 INCLUDE_HOST_KEYS="${CCH_INCLUDE_HOST_SSH_KEY:-0}"
 BAKE_CLAUDE="${CCH_BAKE_CLAUDE:-0}"

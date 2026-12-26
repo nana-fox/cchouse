@@ -511,7 +511,7 @@ extension AccountRuntime {
         // quit proceeds: its write permits are already revoked and the claim outlives teardown.
         if stopWedged, !admissionClosed { return false }
         if let upgradeTask {
-            guard force || owner == operation else { return false }
+            guard force || owner == operation || (owner == nil && canCancelBrowser) else { return false }
             upgradeTask.cancel()
             vmState = .stopping
             if let completion { Task { await upgradeTask.value; completion() } }

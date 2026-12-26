@@ -30,7 +30,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     }
 
     /// Candidate disk IDs for catalog selection and background refresh: real accounts' current disk IDs
-    /// first, followed by upgrade target disk IDs (`upgradeManifest()?.diskID` and `baseInfo?.diskID`)
+    /// first, followed by upgrade target disk IDs (`systemUpgradeTarget` and `baseInfo?.diskID`)
     /// when at least one account can auto-upgrade.
     var selectableDiskIDs: [String] {
         Self.selectableDiskIDs(selected: model.selected, runtimes: model.runtimes, baseDiskID: model.baseInfo?.diskID)
@@ -56,7 +56,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 upgradeable.contains(where: { $0 === candidate }) ? candidate : nil
             }
             for rt in ([selectedUpgradeable].compactMap { $0 } + upgradeable) {
-                if let target = rt.upgradeManifest()?.diskID, seen.insert(target).inserted {
+                if let target = rt.systemUpgradeTarget, seen.insert(target).inserted {
                     ids.append(target)
                 }
             }
@@ -267,7 +267,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
         } else if let target, let index = catalog.index {
             let resolvedVersion = hostVersion ?? model.desktopHostVersion()
             let candidates = [target.config.desktopDiskID,
-                              target.canAutoUpgradeSystem ? target.upgradeManifest()?.diskID : nil].compactMap { $0 }
+                              target.canAutoUpgradeSystem ? target.systemUpgradeTarget : nil].compactMap { $0 }
             targetSelection = candidates.lazy.compactMap { diskID in
                 try? self.catalog.artifacts.selection(index: index, baseDiskID: diskID, hostVersion: resolvedVersion)
             }.first ?? selection

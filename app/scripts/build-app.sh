@@ -139,7 +139,7 @@ fi
 /usr/bin/plutil -replace CCHXrayVersion -string "$XRAY_VERSION" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHXraySHA256 -string "$XRAY_SHA256" "$OUT/Contents/Info.plist"
 cp "$APP_DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
-for resource in runtime-manifest.json Packages.gz; do
+for resource in runtime-manifest.json Packages.gz legacy-runtime.json; do
   [ -f "$APP_DIR/Resources/$resource" ] || die "missing runtime resource: $resource"
   install -m 0644 "$APP_DIR/Resources/$resource" "$OUT/Contents/Resources/$resource"
 done

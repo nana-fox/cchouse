@@ -2584,6 +2584,7 @@ STUB_PY
     shutil.copy2(source / "app/Resources/cchouse.entitlements", sign_repo / "app/Resources/cchouse.entitlements")
     shutil.copy2(source / "app/Resources/Packages.gz", sign_repo / "app/Resources/Packages.gz")
     (sign_repo / "app/Resources/runtime-manifest.json").write_text("{}")
+    (sign_repo / "app/Resources/legacy-runtime.json").write_text('{"fixture":"legacy"}')
     (sign_repo / "app/Resources/AppIcon.icns").write_bytes(b"icns")
     (sign_repo / "rust/cch-gateway/include/cch_gateway.h").write_text("/* h */\n")
     (sign_repo / "app/Sources/CCHGatewayC/include/cch_gateway.h").write_text("/* h */\n")
@@ -2737,6 +2738,8 @@ elif tool == "codesign":
 
     # 1. Default build (ad-hoc): never passes --options runtime.
     adhoc_calls = run_build_app("adhoc", [])
+    legacy = sign_repo / "app/build/cchouse.app/Contents/Resources/legacy-runtime.json"
+    assert legacy.read_bytes() == (sign_repo / "app/Resources/legacy-runtime.json").read_bytes()
     assert len(adhoc_calls) == 7, adhoc_calls
     assert all("--options" not in c and "runtime" not in c for c in adhoc_calls), adhoc_calls
 
