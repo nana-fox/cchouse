@@ -187,12 +187,82 @@ final class AccountCrashTests: XCTestCase {
         }
     }
 
+    private let browser = AccountTxn.BrowserUpdate(source: "156.0.8078.149-1~deb13u1", target: "156.0.8078.159-1~deb13u1")
+
+    func testBrowserUpdateSurvivesProcessDeathAndRepeatedRecovery() throws {
+        for point in ["upgrade.intent", "upgrade.cloned", "prepared", "modified", "committed", "journal.retired"] {
+            try withRoot { root in
+                let store = makeStore(root)
+                try store.prepareDirectories()
+                try installMedia(store, version: "13.20261221.1")
+                try create(store, mode: .offline)
+                let paths = store.paths, disk = paths.disk(id), directory = paths.accountDir(id)
+                var expected = try store.load(id)
+                var registration = try XCTUnwrap(DesktopAppRegistration.read(in: directory))
+                let original = try Data(contentsOf: disk)
+                try assertKill(child(root, mode: "browser", point: point), point)
+                let preparing = point == "upgrade.intent" || point == "upgrade.cloned"
+                let committed = point == "committed" || point == "journal.retired"
+                if point != "journal.retired" {
+                    let record = try store.journal(id)
+                    XCTAssertEqual(record.version, 2)
+                    XCTAssertEqual(record.browser, browser)
+                    XCTAssertEqual(record.phase, preparing ? .preparing : .prepared)
+                    let backup = store.journalDirectory(record).appendingPathComponent("backup.raw")
+                    XCTAssertEqual(FileManager.default.fileExists(atPath: backup.path), point != "upgrade.intent")
+                    if !preparing && !committed { registration.disk = try DesktopDiskIdentity(disk: backup) }
+                }
+                if point == "modified" {
+                    for cut in ["upgrade.swapped", "upgrade.rebound"] {
+                        try assertKill(child(root, mode: "browserRecovery", point: cut), cut)
+                        XCTAssertEqual(try DesktopDiskIdentity(disk: disk), registration.disk)
+                        XCTAssertTrue(store.transactionPending(id))
+                    }
+                }
+                var bytes = original
+                if committed {
+                    expected.generation += 1
+                    expected.browserVersion = browser.target
+                    bytes[0] = 0
+                }
+                for _ in 0..<2 {
+                    let fresh = makeStore(root)
+                    XCTAssertTrue(fresh.recoverInterruptedTransactions().failed.isEmpty, point)
+                    XCTAssertEqual(try fresh.load(id), expected, point)
+                    XCTAssertEqual(try Data(contentsOf: disk), bytes, point)
+                    XCTAssertEqual(try DesktopDiskIdentity(disk: disk), registration.disk, point)
+                    XCTAssertEqual(try DesktopAppRegistration.read(in: directory), registration, point)
+                }
+            }
+        }
+    }
+
     /// The normal test runner calls this without worker arguments.
     func testCrashWorker() throws {
         let env = ProcessInfo.processInfo.environment
         guard let mode = env["CCH_CRASH_WORKER"] else { return }
         let root = URL(fileURLWithPath: try XCTUnwrap(env["CCHOUSE_HOME"]), isDirectory: true)
         let store = makeStore(root)
+        if mode == "browser" || mode == "browserRecovery" {
+            let point = try XCTUnwrap(env["CCH_CRASH_POINT"])
+            store.diskCheckpoint = { if $0 == point { kill(getpid(), SIGKILL) } }
+            if mode == "browser" {
+                let owner = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+                try store.beginUpgrade(owner, plan: .browser(browser))
+                store.diskCheckpoint("prepared")
+                _ = try store.upgradeConfig(owner)
+                let file = try FileHandle(forWritingTo: store.paths.disk(id))
+                try file.write(contentsOf: Data([0]))
+                try file.close()
+                store.diskCheckpoint("modified")
+                try store.commitUpgrade(owner, plan: .browser(browser))
+                store.diskCheckpoint("committed")
+                _ = try store.recoverAccount(id, owner: owner)
+            } else {
+                _ = store.recoverInterruptedTransactions()
+            }
+            return XCTFail("checkpoint was not reached")
+        }
         if mode == "grant" {
             let point = try XCTUnwrap(env["CCH_CRASH_POINT"])
             let live = try DesktopDiskIdentity(disk: store.paths.disk(id))

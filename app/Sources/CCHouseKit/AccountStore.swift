@@ -286,7 +286,8 @@ final class AccountStore {
             if current.network != .fixedNode, config.network == .fixedNode { throw StoreError.bindingRequired }
             guard current.generation == config.generation else { throw StoreError.staleConfig(id) }
             guard current.baseDiskID == config.baseDiskID,
-                  current.effectiveBaseDiskID == config.effectiveBaseDiskID else { throw StoreError.staleConfig(id) }
+                  current.effectiveBaseDiskID == config.effectiveBaseDiskID,
+                  current.browserVersion == config.browserVersion else { throw StoreError.staleConfig(id) }
             if try current.encoded() == config.encoded() { return current }
             next = try nextGeneration(config)
         }

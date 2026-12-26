@@ -27,7 +27,7 @@ assert list(module.SCRIPT_TESTS) == tests
 # Every tracked checkout path the two tests name must be a compared input or a fixture they write themselves.
 fixtures = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "app/Resources/AppIcon.icns", "app/Resources/runtime-manifest.json",
-    "app/Sources/CCHGatewayC/include/cch_gateway.h", "rust/Cargo.lock", "rust/Cargo.toml",
+    "app/Resources/legacy-runtime.json", "app/Sources/CCHGatewayC/include/cch_gateway.h", "rust/Cargo.lock", "rust/Cargo.toml",
     "rust/cch-gateway/include/cch_gateway.h", "scripts/check-release-test-hooks.sh", "scripts/m1-gate.sh",
     "scripts/privacy-audit.sh", "scripts/release-smoke.sh", "scripts/tests/test-run-shell-tests.sh",
     "scripts/with-case-sensitive-apfs.sh",

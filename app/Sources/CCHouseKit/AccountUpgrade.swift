@@ -6,7 +6,7 @@ import Virtualization
 /// A delta is tied to a specific signed recipe. A future recipe needs its own
 /// package/file audit before it can claim a new effective ID.
 struct AccountUpgrade: Sendable {
-    enum Outcome: Error { case modified, guestSpace(Int) }
+    enum Outcome: Error { case modified, blocked(UInt32?), guestSpace(Int) }
 
     static func failureMessage(_ error: Error) -> String {
         switch error {
@@ -140,17 +140,94 @@ struct AccountUpgrade: Sendable {
         manifest.debPackages.filter { ["chromium", "chromium-common"].contains($0.name) }
     }
 
+    // The original .114 disk keeps its kernel and system libraries. Its full
+    // maintenance transaction can only earn the last compatible Desktop ID.
+    static let legacyDiskID = "ce0c2ad221ee120f23f0e4724d2acf943a8a060c97456d43e8d63fbb2fe06c0c"
+    static let december26DiskID = "d7d1fd718847538db8720e9dd029fd47b54961b349f83d7e8500d6806afdf80e"
+
+    static func systemTarget(for config: AccountConfig, manifest: RuntimeManifest) -> String? {
+        guard config.needsSystemUpgrade(to: manifest.diskID), supports(manifest) else { return nil }
+        return manifest.diskID == december26DiskID ? legacyDiskID : manifest.diskID
+    }
+
     static func supports(_ manifest: RuntimeManifest) -> Bool {
         // These recipes share the same desktop delta. Existing accounts keep their initrd.
         let packages = packages(in: manifest)
-        return ["13.20261211.1", "13.20261213.1", "13.20261215.1", "13.20261221.1"].contains(manifest.manifestVersion) && packages.count == 2
+        if manifest.manifestVersion == "13.20261226.1" {
+            guard manifest.diskID == december26DiskID,
+                  packages.allSatisfy({ $0.version == "156.0.8078.159-1~deb13u1" }) else { return false }
+        } else {
+            guard ["13.20261211.1", "13.20261213.1", "13.20261215.1", "13.20261221.1"].contains(manifest.manifestVersion),
+                  manifest.diskID != december26DiskID else { return false }
+        }
+        return packages.count == 2
             && Set(packages.map(\.name)) == ["chromium", "chromium-common"]
             && packages.allSatisfy { $0.arch == "arm64" }
     }
 
     var packages: [DebPackage] { Self.packages(in: manifest) }
 
-    var supported: Bool { Self.supports(manifest) }
+    var browserTarget: String? {
+        let pair = packages
+        guard pair.count == 2, Set(pair.map(\.name)) == ["chromium", "chromium-common"],
+              pair.allSatisfy({ $0.arch == "arm64" && $0.version == pair[0].version }) else { return nil }
+        return pair[0].version
+    }
+
+    /// dpkg writes Package first. Only decode the two matching paragraphs.
+    static func installedPair(_ status: Data) -> String? {
+        let separator = Data("\n\n".utf8)
+        var versions = Set<String>()
+        for name in ["chromium", "chromium-common"] {
+            let header = Data("Package: \(name)\n".utf8)
+            guard let match = status.range(of: header),
+                  match.lowerBound == 0 || status[..<match.lowerBound].suffix(2) == separator,
+                  status.range(of: header, in: match.upperBound..<status.endIndex) == nil else { return nil }
+            let end = status.range(of: separator, in: match.upperBound..<status.endIndex)?.lowerBound ?? status.endIndex
+            guard end - match.upperBound < 64 << 10,
+                  let text = String(data: status[match.upperBound..<end], encoding: .utf8) else { return nil }
+            let fields = text.split(separator: "\n")
+            let values = fields.filter { $0.hasPrefix("Version: ") }
+            guard fields.contains("Status: install ok installed"), fields.contains("Architecture: arm64"),
+                  values.count == 1 else { return nil }
+            let version = values[0].dropFirst("Version: ".count)
+            guard (1...128).contains(version.utf8.count),
+                  version.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-+:~".contains($0)) }) else { return nil }
+            versions.insert(String(version))
+        }
+        return versions.count == 1 ? versions.first : nil
+    }
+
+    struct Block: Codable {
+        let inode: UInt32?
+        let condition: Data
+    }
+
+    private struct Attempt: Codable {
+        let update: AccountTxn.BrowserUpdate
+        let date: Date
+        let block: Block?
+    }
+
+    /// Arm before maintenance so interruption also backs off across app launches.
+    func browserAttempt(_ update: AccountTxn.BrowserUpdate, record: Bool, now: Date = Date(),
+                        block: Block? = nil, condition: ((UInt32?) throws -> Data)? = nil) throws -> Bool {
+        guard let root = try PluginDirectory.openTrustedRoot(paths.root),
+              let accounts = try root.openDirectory(paths.accountsDir.lastPathComponent),
+              let account = try accounts.openDirectory(id.rawValue) else { return false }
+        let name = "browser-attempt.json"
+        if block == nil, let data = try account.readPrivate(name, limit: 1024),
+           let last = try? JSONDecoder().decode(Attempt.self, from: data), last.update == update {
+            if let reason = last.block {
+                let current = try condition?(reason.inode) ?? LinuxBootFiles.browserCondition(on: paths.disk(id), inode: reason.inode)
+                if current == reason.condition { return false }
+            } else if (0..<86400).contains(now.timeIntervalSince(last.date)) { return false }
+        }
+        if record {
+            try account.writePrivate(JSONEncoder().encode(Attempt(update: update, date: now, block: block)), to: name)
+        }
+        return true
+    }
 
     static let foregroundRetryDelays: [Duration] = [.seconds(2), .seconds(5)]
 
@@ -178,7 +255,23 @@ struct AccountUpgrade: Sendable {
         }
     }
 
-    func stage(in directory: URL) async throws -> Boot {
+    // cch-upgrade checks every non-browser package during full maintenance.
+    // Never substitute the new template's package table or skip that check.
+    func maintenanceManifest(resources: URL, browserOnly: Bool) throws -> RuntimeManifest {
+        guard !browserOnly, manifest.diskID == Self.december26DiskID else { return manifest }
+        let bytes = try Data(contentsOf: resources.appendingPathComponent("legacy-runtime.json"))
+        guard DesktopAppRules.digest(bytes) == "a7b44f495239d7dab1d3f09e107a2e78c2d4d6446d89e462c4cfb5eb00b17d8c" else {
+            throw ProvisioningError.invalidComponents
+        }
+        let legacy = try JSONDecoder().decode(RuntimeManifest.self, from: bytes)
+        try legacy.validate()
+        guard legacy.diskID == Self.legacyDiskID, Self.packages(in: legacy) == packages else {
+            throw ProvisioningError.invalidComponents
+        }
+        return legacy
+    }
+
+    func stage(in directory: URL, browser: AccountTxn.BrowserUpdate? = nil) async throws -> Boot {
         try Task.checkCancellation()
         try manifest.validate()
         let fm = FileManager.default
@@ -187,19 +280,25 @@ struct AccountUpgrade: Sendable {
         try fm.createDirectory(at: bin, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
         try fm.copyItem(at: resources.appendingPathComponent("cch-upgrade"), to: bin.appendingPathComponent("cch-guestd"))
         try fm.copyItem(at: resources.appendingPathComponent("guest-files"), to: bin.appendingPathComponent("files"))
-        try FileOps.writeAtomically(JSONEncoder().encode(manifest), to: bin.appendingPathComponent("runtime-manifest.json"))
+        let recipe = try maintenanceManifest(resources: resources, browserOnly: browser != nil)
+        try FileOps.writeAtomically(JSONEncoder().encode(recipe), to: bin.appendingPathComponent("runtime-manifest.json"))
+        if let browser {
+            guard browser.supported, browser.target == browserTarget else { throw ProvisioningError.invalidComponents }
+            try FileOps.writeAtomically(JSONEncoder().encode(browser), to: bin.appendingPathComponent("browser-update.json"))
+        }
         for package in packages {
             try LocalProvisioner.stage(paths.downloadsSHA256Dir.appendingPathComponent(package.sha256),
                                        at: bin.appendingPathComponent(package.sha256 + ".deb"),
                                        size: package.sizeBytes, sha256: package.sha256, mode: 0o644)
         }
-        return try Boot(files: LinuxBootFiles.extract(from: paths.disk(id), to: directory), bin: bin)
+        return try Boot(files: LinuxBootFiles.extract(from: paths.disk(id), to: directory), bin: bin, browserOnly: browser != nil)
     }
 
     struct Boot: Sendable {
         let files: LinuxBootFiles
         let bin: URL
         let pipe = Pipe()
+        var browserOnly = false
 
         func loader() -> VZLinuxBootLoader {
             let boot = VZLinuxBootLoader(kernelURL: files.kernel)
@@ -207,6 +306,7 @@ struct AccountUpgrade: Sendable {
             let masks = ["systemd-networkd-wait-online", "serial-getty@hvc0", "getty@tty1", "ssh", "cch-ssh-hostkeys"]
             boot.commandLine = "root=PARTUUID=\(files.partitionID.uuidString.lowercased()) ro console=hvc0 "
                 + masks.map { "systemd.mask=\($0).service" }.joined(separator: " ")
+            if browserOnly { boot.commandLine += " cch.browser_update=1" }
             return boot
         }
 

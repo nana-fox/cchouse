@@ -137,6 +137,8 @@ struct PowerControlSpec {
     var awaitingGuest = false
     /// The stop timed out: `lifecycleRefusal` says what to do, nothing is in progress any more.
     var stopFailed = false
+    var canCancelBrowser = false
+    var switchBusy: Bool { transition != nil && !canCancelBrowser }
 
     static let stopFailedRefusal = "环境未能停止，请重启 cchouse"
     static func title(_ vmState: AccountRuntime.VMState) -> String { vmState == .stopped ? "启动" : "关机" }
@@ -149,7 +151,7 @@ struct PowerControlSpec {
     /// `progress`, plus what to do about a stop that timed out.
     var progressDetail: String? { transition ?? progress.map { $0 + "，请重启 cchouse" } }
 
-    /// Powering on or off. The switch shows progress and ignores clicks, the menus keep `toggleRefusal`.
+    /// Powering on or off. Only optional browser maintenance accepts switch clicks in transition.
     var transition: String? {
         switch vmState {
         case .starting: "正在启动…"
@@ -172,6 +174,7 @@ struct PowerControlSpec {
     }
 
     var shutdownRefusal: String? {
+        if canCancelBrowser { return nil }
         if let conflict { return conflict }
         switch vmState {
         case .stopped: return "已关机"
@@ -201,6 +204,6 @@ extension AccountRuntime {
     var powerControl: PowerControlSpec {
         .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal, editingPlugin: pluginBeingEdited != nil,
               needsBinding: NodeWizard.needsBinding(self), preparing: preparationBlocksStart(),
-              awaitingGuest: awaitingGuestStartup, stopFailed: stopWedged)
+              awaitingGuest: awaitingGuestStartup, stopFailed: stopWedged, canCancelBrowser: canCancelBrowser)
     }
 }

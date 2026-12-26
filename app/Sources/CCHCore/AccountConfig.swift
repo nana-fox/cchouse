@@ -186,6 +186,8 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public var baseDiskID: String?
     /// Set only after an offline upgrade has verified the existing disk.
     public var effectiveBaseDiskID: String?
+    /// Last verified browser-only update. Older apps can drop this hint when saving.
+    public var browserVersion: String?
     public var desktopDiskID: String? { effectiveBaseDiskID ?? baseDiskID }
 
     /// Assigned by the account store. Old configs start at generation zero.
@@ -218,6 +220,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         case createdAt = "created_at", machineIdB64 = "machine_id_b64"
         case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256", baseDiskID = "base_disk_id", generation
         case effectiveBaseDiskID = "effective_base_disk_id"
+        case browserVersion = "browser_version"
     }
 
     public init(from decoder: Decoder) throws {
@@ -247,6 +250,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         baseDiskSHA256 = try? c.decodeIfPresent(String.self, forKey: .baseDiskSHA256)
         baseDiskID = try? c.decodeIfPresent(String.self, forKey: .baseDiskID)
         effectiveBaseDiskID = try c.decodeIfPresent(String.self, forKey: .effectiveBaseDiskID)
+        browserVersion = try c.decodeIfPresent(String.self, forKey: .browserVersion)
         if let effectiveBaseDiskID, !PluginRules.validDigest(effectiveBaseDiskID) {
             throw DecodingError.dataCorruptedError(forKey: .effectiveBaseDiskID, in: c, debugDescription: "Invalid disk ID")
         }
@@ -276,6 +280,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         try c.encodeIfPresent(baseDiskSHA256, forKey: .baseDiskSHA256)
         try c.encodeIfPresent(baseDiskID, forKey: .baseDiskID)
         try c.encodeIfPresent(effectiveBaseDiskID, forKey: .effectiveBaseDiskID)
+        try c.encodeIfPresent(browserVersion, forKey: .browserVersion)
         if generation != 0 { try c.encode(generation, forKey: .generation) }
     }
 

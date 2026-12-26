@@ -653,7 +653,7 @@ struct WorkspacePowerSwitch: View {
 
     var body: some View {
         let power = rt.powerControl
-        let hint = power.transition ?? power.toggleRefusal ?? PowerControlSpec.title(rt.vmState)
+        let hint = power.canCancelBrowser ? "关机" : power.transition ?? power.toggleRefusal ?? PowerControlSpec.title(rt.vmState)
         Button { model.powerSwitch(rt) } label: {
             Toggle("环境开关", isOn: .constant(power.isOn))
                 .toggleStyle(.switch)
@@ -674,7 +674,7 @@ struct WorkspacePowerSwitch: View {
                 .accessibilityHint(hint)
                 .accessibilityIdentifier("environment.power")
         }
-        .disabled(power.transition != nil || !model.canPresentGlobalSheet)
+        .disabled(power.switchBusy || !model.canPresentGlobalSheet)
         .help(hint)
     }
 }
