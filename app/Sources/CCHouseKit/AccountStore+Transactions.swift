@@ -45,13 +45,18 @@ extension AccountStore {
         let file = directory.appendingPathComponent("op.json")
         guard regularFile(file) else { throw RuntimeError("无法读取环境操作记录") }
         let record = try JSONDecoder().decode(AccountTxn.Journal.self, from: Data(contentsOf: file))
-        guard record.version == 1 else { throw StoreError.transactionPending(record.account) }
+        switch (record.version, record.browser) {
+        case (1, nil): break
+        case (2, .some(let update)) where record.kind == .desktopApps && update.supported: break
+        default: throw StoreError.transactionPending(record.account)
+        }
         return record
     }
 
     private func beginJournal(_ kind: AccountTxn.Kind, id: AccountID, owner: AccountTxn.Permit?,
                               before: AccountConfig?, target: AccountConfig?, hadEFI: Bool? = nil,
-                              credential: UUID? = nil, pluginInstance: UUID? = nil) throws -> AccountTxn.Journal {
+                              credential: UUID? = nil, pluginInstance: UUID? = nil,
+                              browser: AccountTxn.BrowserUpdate? = nil) throws -> AccountTxn.Journal {
         try ensureLayout()
         try requireOwner(id, owner, kind: kind)
         guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
@@ -59,9 +64,10 @@ extension AccountStore {
         if kind == .reset || kind == .desktopApps { try requireMediaAvailable(id) }
         let nonce = owner?.id ?? UUID()
         let credential = kind == .bind || (target?.network == .fixedNode && target?.proxy?.isPendingBinding != true && kind == .create) ? nonce : credential
-        let record = AccountTxn.Journal(account: id, id: nonce, kind: kind, before: try before?.encoded(),
-                                        target: try target?.encoded(), artifacts: .init(hadEFI: hadEFI, credential: credential,
-                                                                                       pluginInstance: pluginInstance))
+        let artifacts = AccountTxn.Journal.Artifacts(hadEFI: hadEFI, credential: credential, pluginInstance: pluginInstance)
+        let record = AccountTxn.Journal(version: browser == nil ? 1 : 2, account: id, id: nonce, kind: kind,
+                                        before: try before?.encoded(), target: try target?.encoded(),
+                                        artifacts: artifacts, browser: browser)
         let fm = FileManager.default
         try requirePrivateDirectory(paths.accountsDir, allowGroupAndOther: true)
         if try isDefinitelyAbsent(transactionsDir) {
@@ -145,7 +151,9 @@ extension AccountStore {
         try withAccountLock {
             let id = target.id
             let current = try load(id)
-            guard target.generation == current.generation else { throw StoreError.staleConfig(id) }
+            guard target.generation == current.generation, target.browserVersion == current.browserVersion else {
+                throw StoreError.staleConfig(id)
+            }
             guard target.network == .fixedNode, target.proxy != nil else {
                 throw StoreError.illegalTransition(from: current.network, to: target.network)
             }
@@ -509,6 +517,7 @@ extension AccountStore {
         target.baseDiskSHA256 = base.disk.sha256
         target.baseDiskID = base.diskID
         target.effectiveBaseDiskID = nil
+        target.browserVersion = nil
         target.sharedFolders = target.sharedFolders.map { $0.rooted(at: target.shareRoot) }
         return target
     }
@@ -777,16 +786,53 @@ extension AccountStore {
         }
     }
 
+    private func upgradedConfig(_ before: AccountConfig, plan: AccountTxn.UpgradePlan) throws -> AccountConfig {
+        var after = try nextGeneration(before)
+        switch plan {
+        case .system(let target):
+            guard before.needsSystemUpgrade(to: target) else { throw StoreError.staleConfig(before.id) }
+            after.effectiveBaseDiskID = target
+        case .browser(let update):
+            // A missing hint is not evidence of the installed packages. The guest must
+            // independently verify both packages against the exact source before writing.
+            guard update.supported, before.browserVersion == nil || before.browserVersion == update.source else {
+                throw StoreError.staleConfig(before.id)
+            }
+            after.browserVersion = update.target
+        }
+        return after
+    }
+
+    /// Maintenance, commit and crash recovery must agree on the only legal config change.
+    func upgradeSnapshots(_ record: AccountTxn.Journal) throws
+        -> (before: AccountConfig, target: AccountConfig, plan: AccountTxn.UpgradePlan) {
+        let id = record.account
+        let before = try snapshot(record.before, id: id), target = try snapshot(record.target, id: id)
+        let plan: AccountTxn.UpgradePlan
+        if let browser = record.browser {
+            plan = .browser(browser)
+        } else if let digest = target.effectiveBaseDiskID {
+            plan = .system(digest)
+        } else { throw StoreError.staleConfig(id) }
+        guard try upgradedConfig(before, plan: plan) == target else { throw StoreError.staleConfig(id) }
+        return (before, target, plan)
+    }
+
+    @discardableResult
+    func beginUpgrade(_ permit: AccountTxn.Permit, target: String) throws -> URL {
+        try beginUpgrade(permit, plan: .system(target))
+    }
+
     /// The same exclusive permit covers the backup, maintenance boot and settlement.
     /// Nothing may boot the writable disk until the prepared journal is durable.
     @discardableResult
-    func beginUpgrade(_ permit: AccountTxn.Permit, target: String) throws -> URL {
+    func beginUpgrade(_ permit: AccountTxn.Permit, plan: AccountTxn.UpgradePlan) throws -> URL {
         try withAccountLock {
             let id = permit.account
             try requireOwner(id, permit, kind: .desktopApps)
             let before = try load(id)
-            guard before.needsSystemUpgrade(to: target), !isRestorePending(id),
-                  !before.machineIdB64.isEmpty else { throw StoreError.staleConfig(id) }
+            let after = try upgradedConfig(before, plan: plan)
+            guard !isRestorePending(id), !before.machineIdB64.isEmpty else { throw StoreError.staleConfig(id) }
             let disk = try DesktopDiskIdentity(disk: paths.disk(id))
             // Settling after a restart compares the registration with the journal; both need the volume.
             try DesktopAppRegistration.recordVolume(in: paths.accountDir(id), root: paths.root)
@@ -794,12 +840,14 @@ extension AccountStore {
             guard registration?.pending == nil, registration == nil || registration?.disk == disk else {
                 throw DesktopAppError.busy
             }
-            var after = try nextGeneration(before)
-            after.effectiveBaseDiskID = target
-            var record = try beginJournal(.desktopApps, id: id, owner: permit, before: before, target: after)
+            var browser: AccountTxn.BrowserUpdate?
+            if case .browser(let update) = plan { browser = update }
+            var record = try beginJournal(.desktopApps, id: id, owner: permit, before: before, target: after, browser: browser)
+            diskCheckpoint("upgrade.intent")
             let directory = journalDirectory(record)
             let backup = directory.appendingPathComponent("backup.raw")
             try clonePrivate(paths.disk(id), to: backup)
+            diskCheckpoint("upgrade.cloned")
             record.upgrade = try .init(original: disk, backup: DesktopDiskIdentity(disk: backup), registration: registration,
                                        volume: disk.volume)
             try mark(.prepared, in: &record)
@@ -808,34 +856,38 @@ extension AccountStore {
     }
 
     func upgradeConfig(_ permit: AccountTxn.Permit) throws -> AccountConfig {
-        try withAccountLock {
-            let id = permit.account
-            try requireOwner(id, permit, kind: .desktopApps)
-            let record = try journal(id), live = try DesktopDiskIdentity(disk: paths.disk(id))
-            guard record.id == permit.id, record.kind == .desktopApps, record.phase == .prepared,
-                  let media = record.upgrade?.rebased(onto: live), try readConfig(id) == snapshot(record.before, id: id),
-                  live == media.original,
-                  try DesktopDiskIdentity(disk: journalDirectory(record).appendingPathComponent("backup.raw")) == media.backup,
-                  try DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root) == media.registration
-            else { throw StoreError.transactionPending(id) }
-            return try snapshot(record.before, id: id)
-        }
+        try withAccountLock { try preparedUpgrade(permit).before }
+    }
+
+    private func preparedUpgrade(_ permit: AccountTxn.Permit) throws
+        -> (before: AccountConfig, target: AccountConfig, plan: AccountTxn.UpgradePlan) {
+        let id = permit.account
+        try requireOwner(id, permit, kind: .desktopApps)
+        let record = try journal(id), live = try DesktopDiskIdentity(disk: paths.disk(id))
+        let snapshots = try upgradeSnapshots(record)
+        guard record.id == permit.id, record.kind == .desktopApps, record.phase == .prepared,
+              let media = record.upgrade?.rebased(onto: live), try readConfig(id) == snapshots.before,
+              live == media.original, media.original != media.backup,
+              media.registration == nil || media.registration?.disk == live,
+              try DesktopDiskIdentity(disk: journalDirectory(record).appendingPathComponent("backup.raw")) == media.backup,
+              try DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root) == media.registration
+        else { throw StoreError.transactionPending(id) }
+        return snapshots
+    }
+
+    func commitUpgrade(_ permit: AccountTxn.Permit, target: String) throws {
+        try commitUpgrade(permit, plan: .system(target))
     }
 
     /// Only after the guest verification marker AND a normal VZ shutdown. A crash
     /// after this atomic write leaves cleanup only, even with phase still prepared.
-    func commitUpgrade(_ permit: AccountTxn.Permit, target: String) throws {
+    func commitUpgrade(_ permit: AccountTxn.Permit, plan: AccountTxn.UpgradePlan) throws {
         try withAccountLock {
             try ensureLayout()
-            let before = try upgradeConfig(permit)
+            let snapshots = try preparedUpgrade(permit)
             try requireMediaAvailable(permit.account)
-            var after = try nextGeneration(before)
-            after.effectiveBaseDiskID = target
-            guard before.needsSystemUpgrade(to: target),
-                  try snapshot(journal(permit.account).target, id: permit.account) == after else {
-                throw StoreError.staleConfig(permit.account)
-            }
-            try writeSnapshot(after)
+            guard snapshots.plan == plan else { throw StoreError.staleConfig(permit.account) }
+            try writeSnapshot(snapshots.target)
         }
     }
 }

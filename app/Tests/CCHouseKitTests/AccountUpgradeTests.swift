@@ -43,6 +43,159 @@ final class AccountUpgradeTests: XCTestCase {
         return fresh
     }
 
+    func testBrowserVersionSurvivesConfigRoundTripAndIsAbsentOnLegacyDisks() throws {
+        let config = try fixture().load(id)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: config.encoded()) as? [String: Any])
+        XCTAssertNil(json["browser_version"])
+        json["browser_version"] = "156.0.8078.159-1~deb13u1"
+        let restored = try AccountConfig.decode(JSONSerialization.data(withJSONObject: json))
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: restored.encoded()) as? [String: Any])
+        XCTAssertEqual(result["browser_version"] as? String, "156.0.8078.159-1~deb13u1")
+    }
+
+    private let first = "156.0.8078.114-1~deb13u1"
+    private let previous = "156.0.8078.149-1~deb13u1"
+    private let latest = "156.0.8078.159-1~deb13u1"
+    private let newer = "156.0.8078.160-1~deb13u1"
+
+    func testBrowserCommitPreservesBaseIdentityAndCannotRepeatOrBeForged() throws {
+        for source in [first, previous] {
+            let store = try fixture()
+            if source == previous {
+                let owner = try begin(store)
+                try store.commitUpgrade(owner, target: target)
+                _ = try store.recoverAccount(id, owner: owner)
+                store.release(owner)
+            }
+            let before = try store.load(id)
+            let permit = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+            let plan = AccountTxn.UpgradePlan.browser(.init(source: source, target: latest))
+            try store.beginUpgrade(permit, plan: plan)
+            XCTAssertEqual(try store.upgradeConfig(permit), before)
+            XCTAssertThrowsError(try store.commitUpgrade(permit, target: target))
+            let other = AccountTxn.BrowserUpdate(source: source == first ? previous : first, target: latest)
+            XCTAssertThrowsError(try store.commitUpgrade(permit, plan: .browser(other)))
+            try store.commitUpgrade(permit, plan: plan)
+            XCTAssertThrowsError(try store.commitUpgrade(permit, plan: plan))
+            let fresh = relaunch(store)
+            var expected = before
+            expected.generation += 1
+            expected.browserVersion = latest
+            XCTAssertEqual(try fresh.load(id), expected)
+            XCTAssertEqual(expected.effectiveBaseDiskID, source == first ? nil : target)
+            expected.browserVersion = nil
+            XCTAssertThrowsError(try fresh.save(expected))
+            let retry = try XCTUnwrap(fresh.reserve(.desktopApps, for: id))
+            XCTAssertThrowsError(try fresh.beginUpgrade(retry, plan: plan))
+            XCTAssertFalse(fresh.transactionPending(id))
+            fresh.release(retry)
+            XCTAssertNil(try fresh.reset(id).browserVersion)
+        }
+    }
+
+    func testBrowserRequiresExactPairAndMatchingKnownSource() throws {
+        let store = try fixture()
+        let owner = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+        for (source, destination) in [(latest, latest), (newer, latest), (first, previous), (previous, newer),
+                                      ("156.0.8078.149-2~deb13u1", latest), ("", latest)] {
+            let plan = AccountTxn.UpgradePlan.browser(.init(source: source, target: destination))
+            XCTAssertThrowsError(try store.beginUpgrade(owner, plan: plan))
+            XCTAssertFalse(store.transactionPending(id))
+        }
+        var config = try store.load(id)
+        let plan = AccountTxn.UpgradePlan.browser(.init(source: previous, target: latest))
+        for hint in [newer, first] {
+            config.browserVersion = hint
+            try store.writeSnapshot(config)
+            XCTAssertThrowsError(try store.beginUpgrade(owner, plan: plan))
+            XCTAssertFalse(store.transactionPending(id))
+        }
+        config.browserVersion = previous
+        config.generation = .max
+        try store.writeSnapshot(config)
+        XCTAssertThrowsError(try store.beginUpgrade(owner, plan: plan))
+        XCTAssertFalse(store.transactionPending(id))
+        config.generation = 9
+        try store.writeSnapshot(config)
+        try store.beginUpgrade(owner, plan: plan)
+        try store.commitUpgrade(owner, plan: plan)
+        XCTAssertEqual(try relaunch(store).load(id).generation, 10)
+    }
+
+    func testBrowserRejectsInconsistentJournalsBeforeWritingOrSwapping() throws {
+        let store = try fixture()
+        let owner = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+        let plan = AccountTxn.UpgradePlan.browser(.init(source: previous, target: latest))
+        let directory = try store.beginUpgrade(owner, plan: plan)
+        let journal = directory.appendingPathComponent("op.json")
+        let disk = try DesktopDiskIdentity(disk: store.paths.disk(id))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+        let record = try store.journal(id)
+        var forged = try store.snapshot(record.target, id: id)
+        forged.effectiveBaseDiskID = target
+        let changes: [[String: Any]] = [
+            ["version": 3], ["version": 1], ["browser": NSNull()], ["kind": "reset"], ["phase": "preparing"],
+            ["browser": ["source": newer, "target": latest]], ["target": try forged.encoded().base64EncodedString()]
+        ]
+        for change in changes {
+            let data = try JSONSerialization.data(withJSONObject: fields.merging(change) { _, new in new })
+            try data.write(to: journal)
+            XCTAssertThrowsError(try store.upgradeConfig(owner))
+            XCTAssertThrowsError(try store.commitUpgrade(owner, plan: plan))
+            XCTAssertThrowsError(try relaunch(store).load(id))
+            XCTAssertEqual(try DesktopDiskIdentity(disk: store.paths.disk(id)), disk)
+            XCTAssertEqual(try Data(contentsOf: journal), data)
+        }
+    }
+
+    func testBrowserRechecksConfigMediaAndRegistrationBeforeCommit() throws {
+        for changed in ["config", "disk", "backup", "registration"] {
+            let store = try fixture(), paths = store.paths
+            var config = try store.load(id)
+            let owner = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+            let plan = AccountTxn.UpgradePlan.browser(.init(source: previous, target: latest))
+            let directory = try store.beginUpgrade(owner, plan: plan)
+            _ = try store.upgradeConfig(owner)
+            switch changed {
+            case "config":
+                config.displayName = "改名"
+                try store.writeSnapshot(config)
+            case "registration": try DesktopAppRegistration.recordFreshClone(in: paths.accountDir(id))
+            default:
+                let file = changed == "disk" ? paths.disk(id) : directory.appendingPathComponent("backup.raw")
+                try FileOps.writeAtomically(original, to: file)
+            }
+            XCTAssertThrowsError(try store.upgradeConfig(owner), changed)
+            XCTAssertThrowsError(try store.commitUpgrade(owner, plan: plan), changed)
+            XCTAssertThrowsError(try relaunch(store).load(id), changed)
+            XCTAssertEqual(try store.readConfig(id), config, changed)
+        }
+    }
+
+    func testV1RecoveryAfterDowngradeAllowsOnlyAnOmittedBrowserHint() throws {
+        for mismatch in ["none", "name", "knownVersion"] {
+            let store = try fixture()
+            var live = try store.load(id)
+            if mismatch == "knownVersion" {
+                live.browserVersion = previous
+                try store.writeSnapshot(live)
+            }
+            _ = try begin(store)
+            // v0.1.52 omits the new field when journaling but leaves config.json intact.
+            live.browserVersion = latest
+            if mismatch == "name" { live.displayName = "改名" }
+            try store.writeSnapshot(live)
+            let reopened = relaunch(store)
+            if mismatch == "none" {
+                XCTAssertEqual(try reopened.load(id), live)
+                XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), original)
+            } else {
+                XCTAssertThrowsError(try reopened.load(id))
+                XCTAssertNotEqual(try Data(contentsOf: store.paths.disk(id)), original)
+            }
+        }
+    }
+
     func testInterruptedUpgradeRestoresBeforeBootAndRebindsOnce() throws {
         let store = try fixture(), paths = store.paths
         let before = try XCTUnwrap(DesktopAppRegistration.read(in: paths.accountDir(id)))
