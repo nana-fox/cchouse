@@ -96,6 +96,29 @@ class UploadDenied(RuntimeError):
     """The service explicitly refused the upload before issuing an ID."""
 
 
+class MissingProfile(UploadDenied):
+    """notarytool stopped locally before it could authenticate."""
+
+
+def notarytool(profile, operation, *args, timeout=30):
+    ok, output, error = call(["xcrun", "notarytool", operation, *args, "--keychain-profile", profile,
+                              "--output-format", "json"], timeout)
+    # Only the standalone local diagnostic is proof. Never infer this from an absent ID.
+    missing = f"Error: No Keychain password item found for profile: {profile}"
+    hint = "Run 'notarytool store-credentials' to create another credential profile."
+    if not ok and not output.strip() and error in (missing, missing + "\n\n" + hint):
+        if operation == "submit":
+            raise MissingProfile("notary credentials unavailable; unlock or check the keychain profile")
+        error = "notary credentials unavailable"
+    return ok, output, error
+
+
+def preflight(profile):
+    ok, output, error = notarytool(profile, "history")
+    if not ok or not isinstance(document(output).get("history"), list):
+        raise RuntimeError("notary preflight failed; check the keychain profile and network before building")
+
+
 def submit(dmg, notary):
     # The unique upload name identifies this invocation in history. A hard link preserves the exact signed bytes.
     with tempfile.TemporaryDirectory(prefix=".cch-notary.", dir=dmg.parent) as temp:
@@ -151,8 +174,7 @@ def poll(notary, identifier, record, resubmit=False):
 
 def notarize(dmg, profile, action=None, digest=None):
     def notary(operation, *args, timeout=30):
-        return call(["xcrun", "notarytool", operation, *args, "--keychain-profile", profile,
-                     "--output-format", "json"], timeout)
+        return notarytool(profile, operation, *args, timeout=timeout)
 
     def save(identifier, wait_only=False):
         with tempfile.NamedTemporaryFile(mode="w", dir=record.parent, delete=False) as temp:
@@ -169,14 +191,18 @@ def notarize(dmg, profile, action=None, digest=None):
         inputs = (pending / "inputs").read_bytes()
     if action in ("wait", "resubmit"):
         saved = record.read_bytes().decode("ascii")
-        original = saved.partition("\n")[0]
-        wait_only = saved == submission_record(original, inputs, wait_only=True)
-        if submission_id({"id": original}) != original or not (wait_only or saved == submission_record(original, inputs)):
-            raise RuntimeError("invalid notary submission checkpoint")
-        if wait_only and action == "resubmit":
-            raise RuntimeError("previous upload unconfirmed; use --resume without --resubmit-notary")
-        if poll(notary, original, record, resubmit=action == "resubmit") == "Accepted":
-            return
+        if saved == submission_record("not-submitted", inputs):
+            if action == "resubmit":
+                raise RuntimeError("no submission ID; use --resume without --resubmit-notary")
+        else:
+            original = saved.partition("\n")[0]
+            wait_only = saved == submission_record(original, inputs, wait_only=True)
+            if submission_id({"id": original}) != original or not (wait_only or saved == submission_record(original, inputs)):
+                raise RuntimeError("invalid notary submission checkpoint")
+            if wait_only and action == "resubmit":
+                raise RuntimeError("previous upload unconfirmed; use --resume without --resubmit-notary")
+            if poll(notary, original, record, resubmit=action == "resubmit") == "Accepted":
+                return
     elif action not in (None, "new") or (record and record.exists()):
         raise RuntimeError("unexpected notary submission")
 
@@ -185,11 +211,17 @@ def notarize(dmg, profile, action=None, digest=None):
     if original:
         # A crash or an ambiguous upload must still allow polling, never a second upload.
         save(original, wait_only=True)
+    elif action == "wait":
+        # Consume permission before upload. A crash or lost reply must never authorize a retry.
+        record.unlink()
     try:
         identifier = submit(dmg, notary)
-    except UploadDenied:
+    except UploadDenied as error:
         if original:
             save(original)
+        elif record and isinstance(error, MissingProfile):
+            save("not-submitted")
+            print("Notary upload not submitted", flush=True)
         raise
     if record:
         save(identifier)
@@ -224,6 +256,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "sign":
             sign(sys.argv[2:])
+        elif sys.argv[1] == "notary-preflight":
+            preflight(sys.argv[2])
         elif sys.argv[1] in ("staple", "validate"):
             ticket(sys.argv[1], sys.argv[2])
         else:
