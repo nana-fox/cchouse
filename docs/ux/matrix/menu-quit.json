@@ -35,10 +35,9 @@
   },
   {
     "refusal" : "正在准备系统组件，请稍后退出",
-    "state" : "前台准备"
+    "state" : "安装系统组件"
   },
   {
-    "refusal" : "正在下载 Claude Code，请稍后退出",
-    "state" : "下载 Claude Code"
+    "state" : "仅下载系统组件或 Claude Code"
   }
 ]

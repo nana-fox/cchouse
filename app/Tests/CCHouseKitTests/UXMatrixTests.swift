@@ -762,10 +762,10 @@ final class UXMatrixTests: XCTestCase {
             row("导出", .init(accountOperation: "导出备份")), row("备份链接", .init(backupTransferActivity: "上传备份链接")),
             row("环境升级", .init(accountUpgrading: true, runningAccountCount: 1)),
             row("安装应用", .init(desktopAppActivity: "安装桌面应用")), row("安装扩展", .init(pluginActivity: "安装扩展")),
-            row("前台准备", .init(baseSetupWorking: true)), row("下载 Claude Code", .init(claudeCacheWorking: true)),
+            row("安装系统组件", .init(baseSetupWorking: true)), row("仅下载系统组件或 Claude Code"),
         ]
-        try assertSheetMatrix("menu-quit", title: "菜单退出与 ⌘Q", rows: rows, headers: ["状态", "退出项", "禁用原因"]) {
-            [$0.state, $0.refusal == nil ? "可用" : "禁用", $0.refusal ?? "—"]
+        try assertSheetMatrix("menu-quit", title: "菜单退出与 ⌘Q", rows: rows, headers: ["状态", "尝试退出", "提示"]) {
+            [$0.state, $0.refusal == nil ? "正常退出" : "保留任务", $0.refusal ?? "—"]
         }
     }
 

@@ -435,14 +435,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
     }
 
-    private var menuQuitRefusal: String? {
-        guard let model else { return nil }
-        var activity = model.updateActivitySnapshot()
-        // stopAll cancels and drains silent background work, including waits for idle VMs.
-        activity.baseSetupWorking = model.baseSetup.isWorking
-        return Self.quitRefusal(activity, sheetLocked: model.sheetDismissDisabled, cliBusy: model.cliBusy)
-    }
-
     static func quitRefusal(_ activity: AppUpdateActivitySnapshot, sheetLocked: Bool, cliBusy: Bool) -> String? {
         if case .deferUntilIdle(let reason) = AppUpdateRelaunchGate.evaluate(activity) {
             return "正在\(reason)，请稍后退出"
@@ -457,7 +449,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     func requestMenuQuit(terminate: () -> Void) {
-        guard !quitting, menuQuitRefusal == nil else { return }
+        guard !quitting else { return }
+        if let model, let reason = Self.quitRefusal(model.updateActivitySnapshot(forMenuQuit: true),
+                                                   sheetLocked: model.sheetDismissDisabled, cliBusy: model.cliBusy) {
+            showMainWindow()
+            model.showToast(reason, duration: 5)
+            return
+        }
         prepareForTermination()
         terminate()
     }
@@ -788,11 +786,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// ⌘N stays off until a runtime environment is installed (P0-2).
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(quitFromMenu) {
-            let refusal = menuQuitRefusal
-            item.toolTip = refusal
-            return !quitting && refusal == nil
-        }
+        if item.action == #selector(quitFromMenu) { return !quitting }
         if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
             return model?.canShowAccountEntry(item.action == #selector(newAccount) ? .new : .restore) == true
         }
