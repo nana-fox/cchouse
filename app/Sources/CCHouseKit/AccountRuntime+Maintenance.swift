@@ -65,24 +65,47 @@ extension AccountRuntime {
         return operation?.kind.status
     }
 
-    /// Independent of base image provisioning: requires only a supported bundled manifest.
-    /// Verify or fetch the delta before opening a journal or giving maintenance access to the disk.
-    /// Pre-boot failures remain retryable; guest disk shortages allow one ordinary
-    /// boot before retrying; deterministic skips or crashes lock for this app run.
+    private func browserPlan(_ upgrade: AccountUpgrade, owner: OperationPermit) async throws -> AccountTxn.BrowserUpdate? {
+        guard let target = upgrade.browserTarget, let browserPackagesReady else { return nil }
+        let disk = paths.disk(id)
+        let before = config, identity = try ProvisioningMedia.fingerprint(disk)
+        let actual = try await readBrowserVersion(disk)
+        try Task.checkCancellation()
+        let pair = actual.map { AccountTxn.BrowserUpdate(source: $0, target: target) }
+        guard let pair, pair.supported,
+              try await Task.detached(priority: .utility, operation: {
+                  try upgrade.browserAttempt(pair, record: false)
+              }).value, try await browserPackagesReady(upgrade) else {
+            try Task.checkCancellation()
+            config = try store.recordInstalledBrowser(actual, before: before, disk: identity, owner: owner)
+            return nil
+        }
+        try Task.checkCancellation()
+        guard operation == owner, !admissionClosed, try ProvisioningMedia.fingerprint(disk) == identity,
+              try upgrade.browserAttempt(pair, record: true) else { return nil }
+        // An absent hint needs no write before the transaction. Reconcile
+        // conflicting hints only after the stopped disk and cache checks.
+        if before.browserVersion != nil {
+            config = try store.recordInstalledBrowser(actual, before: before, disk: identity, owner: owner)
+        }
+        return pair
+    }
+
+    /// Full upgrades retain their original download and failure policy. Browser
+    /// maintenance is optional and can only consume already verified local files.
     func beginUpgradeIfReady(registration: DesktopAppRegistration.Inspection,
                              displayPixels: CGSize?, bootLabel: String?,
                              bootPurpose: VMBootPurpose,
                              completion: ((Result<Void, Error>) -> Void)?) -> Bool {
-        guard let manifest = upgradeManifest(), !isUpgradeLocked(for: manifest.diskID),
-              config.needsSystemUpgrade(to: manifest.diskID), !restorePending,
-              registration.permitsDevice, registration.matchedRecord?.pending == nil else { return false }
+        guard !restorePending, registration.permitsDevice, registration.matchedRecord?.pending == nil,
+              let manifest = upgradeManifest() ?? browserManifest() else { return false }
         let upgrade = AccountUpgrade(manifest: manifest, paths: paths, id: id)
-        guard upgrade.supported, let owner = beginOperation(.desktopApps) else { return false }
-        if upgradeRetryLock != nil {
-            upgradeRetryLock = nil
-            systemUpgradeSkip = nil
-        }
-        upgradeModifiedPaths = []
+        let system = upgrade.supported && config.needsSystemUpgrade(to: manifest.diskID)
+            && !isUpgradeLocked(for: manifest.diskID)
+        guard system || (browserPackagesReady != nil && upgrade.browserTarget != nil
+                          && (!isUpgradeLocked(for: manifest.diskID) || systemUpgradeSkip == .modified)),
+              let owner = beginOperation(.desktopApps) else { return false }
+        if system { clearUpgradeSkipForRetry() }
         if let completion { upgradeWaiters.append(completion) }
         bootText = "正在启动…"
         vmState = .starting
@@ -92,41 +115,87 @@ extension AccountRuntime {
             var modified = false
             var beganTransaction = false
             var maintenanceStarted = false
+            let original = config
+            var browser: AccountTxn.BrowserUpdate?
+            var blocked = false
+            var inode: UInt32?
             do {
                 try Task.checkCancellation()
                 try upgrade.checkSpace()
-                if try await prepareUpgradePackages(upgrade) {
+                if system {
+                    browser = nil
+                    paused = try await !prepareUpgradePackages(upgrade)
+                } else {
+                    browser = try await browserPlan(upgrade, owner: owner)
+                    paused = browser == nil
+                }
+                if !paused {
                     try Task.checkCancellation()
                     guard operation == owner else { throw CancellationError() }
                     try upgrade.checkSpace()
+                    let plan = browser.map(AccountTxn.UpgradePlan.browser) ?? .system(manifest.diskID)
                     beganTransaction = true
-                    let directory = try store.beginUpgrade(owner, target: manifest.diskID)
-                    try await runUpgrade(upgrade, in: directory, owner: owner) {
+                    let directory = try store.beginUpgrade(owner, plan: plan)
+                    try await runUpgrade(upgrade, in: directory, owner: owner, browser: browser) {
                         maintenanceStarted = true
+                        // Keep the switch busy during ordinary startup probes and staging.
+                        browserMaintenance = browser != nil
                     }
                     try Task.checkCancellation()
                     guard operation == owner else { throw CancellationError() }
-                    try store.commitUpgrade(owner, target: manifest.diskID)
-                } else {
-                    paused = true
+                    try store.commitUpgrade(owner, plan: plan)
                 }
             } catch AccountUpgrade.Outcome.modified {
                 // An unknown default is a skip, never a successful upgrade.
                 modified = true
+            } catch AccountUpgrade.Outcome.blocked(let number) {
+                blocked = true
+                inode = number
             } catch {
                 failure = error
             }
+            browserMaintenance = false
             // runOffline awaits terminal VZ state, bounded. A stop it could not confirm leaves the
             // maintenance VM claimed: keep the disk, the journal and (outside quit) the permit.
             if MediaOccupancy.shared.occupies(paths.accountDir(id)) {
-                holdUnstoppedUpgrade(owner: owner, target: manifest.diskID)
+                holdUnstoppedUpgrade(owner: owner, target: system ? manifest.diskID : nil)
                 return
             }
             // During quit the store is sealed; launch recovery owns the journal.
+            var safeToBoot = false
             if operation == owner {
                 do {
-                    if let settled = try store.recoverAccount(id, owner: owner) { config = settled }
-                } catch { failure = error }
+                    let settled = try store.recoverAccount(id, owner: owner)
+                    if let settled {
+                        config = settled
+                        // Keep the v1 commit unchanged. Only after retirement can
+                        // a previously recorded hint follow the verified full upgrade.
+                        if system, settled.effectiveBaseDiskID == manifest.diskID, settled.browserVersion != nil,
+                           let target = upgrade.browserTarget, target != settled.browserVersion,
+                           let disk = try? ProvisioningMedia.fingerprint(paths.disk(id)),
+                           let corrected = try? store.recordInstalledBrowser(target, before: settled, disk: disk, owner: owner) {
+                            config = corrected
+                        }
+                    }
+                    safeToBoot = !maintenanceStarted || settled != nil
+                    if blocked, let browser, settled != nil, !Task.isCancelled {
+                        let disk = paths.disk(id), number = inode
+                        let condition = try? await Task.detached(priority: .utility) {
+                            try LinuxBootFiles.browserCondition(on: disk, inode: number)
+                        }.value
+                        if let condition, operation == owner, !admissionClosed {
+                            _ = try? upgrade.browserAttempt(browser, record: true, block: .init(inode: number, condition: condition))
+                        }
+                    }
+                    if Task.isCancelled, safeToBoot, let browser, original.browserVersion != nil,
+                       original.browserVersion != browser.source, config.browserVersion == browser.source {
+                        try store.cancelBrowserCorrection(original, source: browser.source, owner: owner)
+                        config = original
+                    }
+                } catch {
+                    safeToBoot = false
+                    failure = error
+                }
                 desktopApps.refreshRegistration()
             }
             let waiters = upgradeWaiters
@@ -137,17 +206,19 @@ extension AccountRuntime {
             bootText = nil
             finishOperation(owner)
             if Task.isCancelled || admissionClosed {
-                if maintenanceStarted {
+                if system && maintenanceStarted {
                     upgradeRetryLock = .lockedForSession(target: manifest.diskID)
                 }
                 complete(.failure(CancellationError()))
-            } else if store.transactionPending(id) {
-                upgradeRetryLock = .lockedForSession(target: manifest.diskID)
-                systemUpgradeSkip = .failed
+            } else if !safeToBoot || store.transactionPending(id) {
+                if system {
+                    upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                    systemUpgradeSkip = .failed
+                }
                 let error = AccountStore.StoreError.transactionPending(id)
                 lastError = error.description
                 complete(.failure(error))
-            } else if let failure {
+            } else if system, let failure {
                 switch failure {
                 case AccountUpgrade.Outcome.guestSpace:
                     upgradeRetryLock = .skipNextOrdinaryBoot(target: manifest.diskID, ordinaryBootActive: false)
@@ -163,24 +234,17 @@ extension AccountRuntime {
                 let message = AccountUpgrade.failureMessage(failure)
                 lastError = message
                 complete(.failure(RuntimeError(message)))
-            } else if modified {
-                upgradeRetryLock = .lockedForSession(target: manifest.diskID)
-                systemUpgradeSkip = .modified
-                startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
-                          bootNetworkOverride: nil, desktopMaintenance: false,
-                          bootPurpose: bootPurpose, skipUpgrade: true, completion: complete)
-            } else if paused {
-                // Category 1: a paused cache miss boots normally now and stays eligible next start.
-                startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
-                          bootNetworkOverride: nil, desktopMaintenance: false,
-                          bootPurpose: bootPurpose, skipUpgrade: true, completion: complete)
             } else {
-                upgradeRetryLock = nil
-                systemUpgradeSkip = nil
-                upgradeModifiedPaths = []
+                // A modified system file only rules out the full upgrade. After
+                // rollback, re-enter once with that path locked for this session.
+                let tryBrowser = system && modified
+                if tryBrowser {
+                    upgradeRetryLock = .lockedForSession(target: manifest.diskID)
+                    systemUpgradeSkip = .modified
+                }
                 startImpl(displayPixels: displayPixels, bootText: bootLabel, owner: nil,
                           bootNetworkOverride: nil, desktopMaintenance: false,
-                          bootPurpose: bootPurpose, skipUpgrade: true, completion: complete)
+                          bootPurpose: bootPurpose, skipUpgrade: !tryBrowser, completion: complete)
             }
         }
         upgradeTask = task
@@ -191,15 +255,17 @@ extension AccountRuntime {
     /// Fails every joined start once and waits, independently of any task, for VZ to confirm the
     /// maintenance VM stopped. Only a late stop seen while writes stay open and this operation still
     /// owns the account may recover; otherwise the journal waits for the next launch.
-    private func holdUnstoppedUpgrade(owner: OperationPermit, target: String) {
+    private func holdUnstoppedUpgrade(owner: OperationPermit, target: String?) {
         let waiters = upgradeWaiters
         upgradeWaiters.removeAll()
         upgradeTask = nil
         stopWedged = true
         vmState = .stopping
         bootText = nil
-        upgradeRetryLock = .lockedForSession(target: target)
-        systemUpgradeSkip = .failed
+        if let target {
+            upgradeRetryLock = .lockedForSession(target: target)
+            systemUpgradeSkip = .failed
+        }
         let error = RuntimeError("环境未能停止，请重启 cchouse")
         lastError = error.description
         let result: Error = Task.isCancelled || admissionClosed ? CancellationError() : error
@@ -221,7 +287,7 @@ extension AccountRuntime {
     }
 
     private func runUpgrade(_ plan: AccountUpgrade, in directory: URL, owner: OperationPermit,
-                            onMaintenanceBoot: () -> Void) async throws {
+                            browser: AccountTxn.BrowserUpdate?, onMaintenanceBoot: () -> Void) async throws {
         let log = AccountUpgrade.Log()
         let recordedSteps = OSAllocatedUnfairLock(initialState: [String]())
         var result: ProvisioningResult?
@@ -237,7 +303,7 @@ extension AccountRuntime {
                 return try await runUpgradeForTesting(step)
             }
             #endif
-            let upgrade = try await plan.stage(in: directory)
+            let upgrade = try await plan.stage(in: directory, browser: browser)
             try Task.checkCancellation()
             try plan.checkSpace()
             guard owner == operation, !admissionClosed, vm == nil, vmState == .starting else { throw CancellationError() }
@@ -249,13 +315,19 @@ extension AccountRuntime {
             onMaintenanceBoot()
             return try await ProvisioningVM().runOffline(built.config, pipe: upgrade.pipe,
                                                          media: [paths.accountDir(id), directory],
-                                                         permit: owner, onStep: step)
+                                                         permit: owner, browser: browser != nil, onStep: step)
         }
         let outcome = try await boot()
         result = outcome
         if outcome.didShutDownCleanly, !outcome.sawCompletionMarker {
             if outcome.scriptExitCode == 78 {
-                upgradeModifiedPaths = Self.modifiedUpgradePaths(from: recordedSteps.withLock { $0 })
+                let steps = recordedSteps.withLock { $0 }
+                if browser != nil {
+                    let prefix = "browser-inode-"
+                    let stamp = steps.last { $0.hasPrefix(prefix) }.flatMap { UInt32($0.dropFirst(prefix.count)) }
+                    throw AccountUpgrade.Outcome.blocked(stamp)
+                }
+                upgradeModifiedPaths = Self.modifiedUpgradePaths(from: steps)
                 throw AccountUpgrade.Outcome.modified
             }
             if outcome.scriptExitCode == 73, let gb = log.shortfall { throw AccountUpgrade.Outcome.guestSpace(gb) }

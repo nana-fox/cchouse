@@ -186,7 +186,18 @@ final class BaseSetup: ObservableObject {
     }
     /// Any live task (foreground or background) that quit must cancel and drain, and that
     /// `discardResume()` must not race against.
-    var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil || accountDownloads > 0 }
+    var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil || browserDownload != nil || accountDownloads > 0 }
+    private var browserDownload: Task<Void, Never>?
+
+    /// One shared cache fill. No account lease, provisioning VM or start waiter.
+    func cacheBrowserPackages(_ upgrade: AccountUpgrade) {
+        guard !stopped, !downloadPaused, work == nil, browserDownload == nil else { return }
+        browserDownload = Task(priority: .utility) {
+            defer { browserDownload = nil }
+            _ = try? await prepareUpgradePackages(upgrade)
+        }
+    }
+
     @Published private var accountDownloads = 0
 
     var upgradePackageRetryDelays: [Duration] {
@@ -197,7 +208,7 @@ final class BaseSetup: ObservableObject {
     /// Protect its partial files from discard without starting base provisioning.
     func prepareUpgradePackages(_ upgrade: AccountUpgrade) async throws -> Bool {
         guard !stopped, let inputs, upgrade.manifest.diskID == inputs.manifest.diskID else { throw CancellationError() }
-        guard upgrade.supported else { throw ProvisioningError.invalidComponents }
+        guard upgrade.browserTarget != nil else { throw ProvisioningError.invalidComponents }
         accountDownloads += 1
         defer {
             accountDownloads -= 1
@@ -889,13 +900,14 @@ final class BaseSetup: ObservableObject {
 
     func stop() {
         stopped = true
+        browserDownload?.cancel()
         cancelling = true
         work?.cancel()
         _ = cancelBackgroundTask()
     }
 
     func waitUntilStopped() async {
-        while let task = work ?? backgroundTask ?? idleGraceTask {
+        while let task = work ?? backgroundTask ?? idleGraceTask ?? browserDownload {
             await task.value
         }
     }
@@ -948,6 +960,7 @@ final class BaseSetup: ObservableObject {
             try FileManager.default.removeItem(at: pauseFile)
         }
         downloadPaused = value
+        if value { browserDownload?.cancel() }
     }
 
     nonisolated static func cleanStaging(in paths: CCHPaths) {

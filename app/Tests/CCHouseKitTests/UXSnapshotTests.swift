@@ -1940,6 +1940,31 @@ final class UXSnapshotTests: XCTestCase {
         try shot("workspace-startup-unconfirmed", RootView(), model: model, canvas: CGSize(width: 940, height: 600))
     }
 
+    func testRenderBrowserMaintenancePowerSwitch() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let owner = try XCTUnwrap(rt.beginOperation(.desktopApps))
+        defer {
+            rt.upgradeTask = nil
+            rt.vmState = .stopped
+            rt.finishOperation(owner)
+            rt.teardown(error: nil)
+        }
+        model.tab = .overview
+        rt.browserMaintenance = true
+        rt.upgradeTask = Task {}
+        rt.vmState = .starting
+        rt.bootText = "正在启动…"
+        XCTAssertEqual(rt.workspaceSidebarStatus, "正在启动…")
+        XCTAssertFalse(rt.powerControl.switchBusy)
+        for dark in [false, true] {
+            let suffix = dark ? "-dark" : ""
+            try shot("browser-start\(suffix)", RootView(), model: model, canvas: CGSize(width: 1180, height: 700), dark: dark)
+            try shot("browser-minimum\(suffix)", RootView(), model: model, canvas: CGSize(width: 940, height: 600), dark: dark)
+        }
+    }
+
     /// The environment name, switch and Claude card agree through start, stop and a stop that timed out.
     func testRenderPowerTransitions() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))

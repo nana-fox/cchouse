@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Virtualization
@@ -28,6 +29,9 @@ enum ProvisioningError: LocalizedError {
 @MainActor
 final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
     private var stopped: Result<Void, Error>?
+    private var starting = false
+    static let browserTimeout: Duration = .seconds(60)
+    static let systemTimeout: Duration = .seconds(600)
 
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         MainActor.assumeIsolated {
@@ -114,7 +118,7 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
     /// Caller validates the device set (seed + repository or single account disk).
     /// `media` lists every writable path this VM may hold; `permit` is the owning account operation.
     func runOffline(_ cfg: VZVirtualMachineConfiguration, pipe: Pipe, media: [URL], permit: AccountTxn.Permit?,
-                    onStep: @escaping @Sendable (String) -> Void) async throws -> ProvisioningResult {
+                    browser: Bool = false, onStep: @escaping @Sendable (String) -> Void) async throws -> ProvisioningResult {
         try Task.checkCancellation()
         try cfg.validate()
         let vm = VZVirtualMachine(configuration: cfg)
@@ -126,9 +130,20 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
 
         let outcome: Result<Void, Error>
         do {
-            try await vm.start()
             let clock = ContinuousClock()
-            let deadline = clock.now + .seconds(600)
+            let deadline: ContinuousClock.Instant
+            if browser {
+                deadline = clock.now + Self.browserTimeout
+                starting = true
+                vm.start { result in
+                    self.starting = false
+                    if case .failure = result { self.stopped = result }
+                    MediaOccupancy.shared.refresh()
+                }
+            } else {
+                try await vm.start()
+                deadline = clock.now + Self.systemTimeout
+            }
             while stopped == nil {
                 if clock.now >= deadline { throw ProvisioningError.timedOut }
                 try await Task.sleep(for: .milliseconds(50))
@@ -141,7 +156,7 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
         // Cancellation must still wait for Virtualization.framework to release writable storage,
         // but stay bounded so a wedged VM cannot loop forever.
         let reachedTerminal = await Self.awaitStop(
-            isTerminal: { vm.state == .stopped || vm.state == .error },
+            isTerminal: { !self.starting && (vm.state == .stopped || vm.state == .error) },
             canStop: { vm.canStop },
             stop: { try await vm.stop() }
         )
@@ -150,7 +165,7 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
             // release the disk, only the last proof that it is still in use.
             MediaOccupancy.shared.hold(instance: ObjectIdentifier(vm), media: media, permit: permit,
                                        retaining: [vm, self],
-                                       isTerminal: { vm.state == .stopped || vm.state == .error })
+                                       isTerminal: { !self.starting && (vm.state == .stopped || vm.state == .error) })
         }
         try? pipe.fileHandleForWriting.close()
         drain.begin()
@@ -325,6 +340,38 @@ struct LinuxBootFiles: Sendable {
     let partitionID: UUID
     let kernel: URL
     let initrd: URL
+
+    /// Read the stopped disk without mounting it or starting a second VM.
+    /// The guest checks dpkg again after boot (including any journal replay).
+    static func browserVersion(on disk: URL) async throws -> String? {
+        try AccountUpgrade.installedPair(browserDatabase(on: disk).status)
+    }
+
+    // Only needed after a deterministic refusal. Ordinary boots change disk
+    // timestamps and file access times even if the blocker hasn't changed.
+    static func browserCondition(on disk: URL, inode: UInt32?) throws -> Data {
+        let (fs, status) = try browserDatabase(on: disk)
+        var hash = SHA256()
+        hash.update(data: status)
+        if let inode, let stamp = try? fs.changeStamp(inode) { hash.update(data: stamp) }
+        return Data(hash.finalize())
+    }
+
+    private static func browserDatabase(on disk: URL) throws -> (fs: Ext4BootReader, status: Data) {
+        let image = try DiskImageReader(disk)
+        let fs = try Ext4BootReader(image: image, partition: image.rootPartition())
+        var directory: UInt32 = 2
+        for name in ["var", "lib", "dpkg"] {
+            guard let child = try fs.entries(of: directory)[name] else { throw ProvisioningError.invalidImage }
+            directory = child
+        }
+        let db = try fs.entries(of: directory)
+        guard let status = db["status"], let updates = db["updates"],
+              try fs.entries(of: updates).keys.allSatisfy({ $0 == "." || $0 == ".." }) else {
+            throw ProvisioningError.invalidImage
+        }
+        return (fs, try fs.packageStatus(status))
+    }
 
     static func extract(from disk: URL, to directory: URL) throws -> Self {
         let image = try DiskImageReader(disk)
@@ -529,6 +576,20 @@ private struct Ext4BootReader {
             offset += length
         }
         return entries
+    }
+
+    func changeStamp(_ number: UInt32) throws -> Data {
+        let node = try inode(number)
+        // ext4 ctime, mtime, deletion time, inode generation and extra ctime.
+        var stamp = node.subdata(in: 12..<24) + node.subdata(in: 100..<104)
+        if node.count >= 136, node.u16(128) >= 8 { stamp.append(node[132..<136]) }
+        return stamp
+    }
+
+    func packageStatus(_ number: UInt32) throws -> Data {
+        var bytes = Data()
+        try data(inode(number), type: 0x8000, limit: 16 << 20) { bytes.append($0) }
+        return bytes
     }
 
     func extractFile(_ number: UInt32, to url: URL) throws {
