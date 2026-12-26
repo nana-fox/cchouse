@@ -305,13 +305,12 @@ extension AccountBackupCoordinator {
                 try await host.attachTransferShare(nil, readOnly: true)
                 shareAttached = false
 
+                if let error = archiveLimitError(exitCode) { throw error }
                 switch exitCode {
                 case 0:
                     break
                 case LogicalStateScripts.unsafeArchive:
                     throw BackupError.guestFailed("备份归档路径或文件类型校验未通过，已拒绝写入。")
-                case LogicalStateScripts.archiveTooLarge:
-                    throw BackupError.guestFailed("备份归档超出安全大小或文件数量上限。")
                 case LogicalStateScripts.verifyFailed:
                     throw BackupError.guestFailed("恢复后登录态完整性校验失败。")
                 default:

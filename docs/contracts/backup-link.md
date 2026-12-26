@@ -264,7 +264,7 @@ Authorization: Bearer <revoke_token>
 
 ## 7. 大小上限表达
 
-- 客户端不硬编码服务端的上传大小上限（本机容器自身仍遵守 `CCHBK01` 的 2 GiB 明文上限）。
+- 客户端不硬编码服务端的上传大小上限。上传前与本地文件共用[导出与恢复上限](backup-container.md#导出与恢复上限)，超限不创建上传会话。
 - 服务端通过两种方式向客户端表达上限：
   1. §4.1 创建上传会话成功时返回 `max_size_bytes`（uint64）；
   2. §4.1 提交的 `size` 超过上限时返回 HTTP `413 Payload Too Large` 且错误体包含 `code: "payload_too_large"` 与 `max_size_bytes`。

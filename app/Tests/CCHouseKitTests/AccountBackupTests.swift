@@ -329,6 +329,53 @@ final class AccountBackupTests: XCTestCase {
     }
 
     @MainActor
+    func testArchiveLimitsStopFileAndLinkBeforePublishing() async throws {
+        let config = try store.create(id: AccountID("limited")!, displayName: "Limited",
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let destination = root.appendingPathComponent("existing.cchbackup")
+        let original = Data("keep".utf8)
+        try original.write(to: destination)
+        for (code, category, limit) in [
+            (LogicalStateScripts.claudeTooLarge, "Claude Code", "4 GiB"),
+            (LogicalStateScripts.browserTooLarge, "浏览器", "4 GiB"),
+            (LogicalStateScripts.claudeTooMany, "Claude Code", "10 万"),
+            (LogicalStateScripts.browserTooMany, "浏览器", "10 万"),
+            (LogicalStateScripts.claudeCompressedTooLarge, "Claude Code", "压缩后超过 1 GiB"),
+            (LogicalStateScripts.browserCompressedTooLarge, "浏览器", "压缩后超过 1 GiB"),
+        ] {
+            for link in [false, true] {
+                let host = FakeBackupHost(config: config, vmState: .running)
+                host.execHandler = { _, share in
+                    let dir = try XCTUnwrap(share)
+                    try Data("partial".utf8).write(to: dir.appendingPathComponent("claude-home.tgz.part"))
+                    return code
+                }
+                do {
+                    if link {
+                        _ = try await AccountBackupCoordinator.exportAccountToLink(
+                            host: host, store: store, passphrase: UUID().uuidString, includeProxySecret: false
+                        ) { progress in
+                            if case .uploading = progress.stage { XCTFail("Unexpected upload") }
+                        }
+                    } else {
+                        try await AccountBackupCoordinator.exportAccount(
+                            host: host, store: store, passphrase: UUID().uuidString,
+                            includeProxySecret: false, destinationURL: destination)
+                    }
+                    XCTFail("Published an oversized archive")
+                } catch {
+                    let message = UserErrorFormatter.message(error)
+                    XCTAssertTrue(message.contains(category) && message.contains(limit) && message.contains("重新导出"), message)
+                }
+                XCTAssertEqual(try Data(contentsOf: destination), original)
+                XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "resume", "release-desktop", "finish"])
+                let files = try FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)
+                XCTAssertFalse(files.contains { $0.hasPrefix("backup-") })
+            }
+        }
+    }
+
+    @MainActor
     func testPartialExportNeverReplacesExistingDestination() async throws {
         enum Fault: CaseIterable {
             case none, truncatedBrowser, truncatedClaude, corruptClaude, corruptBrowser
