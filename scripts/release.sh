@@ -455,7 +455,8 @@ cleanup() {
   if [ -z "$mnt" ] && [ -n "$work" ]; then rm -rf -- "$work" || status=1; fi
   if [ -z "$mnt" ] && [ -n "$build_work" ]; then rm -rf -- "$build_work" || status=1; fi
   if [ -n "$release_log" ]; then
-    if [ "$phase" = notarization ] && [ -f "$pending/submission" ] && grep -q '^Notary submission ID ' "$release_log" &&
+    if [ "$phase" = notarization ] && [ -f "$pending/submission" ] &&
+       grep -Eq '^Notary (submission ID |upload not submitted$)' "$release_log" &&
        [ -f "$dmg" ] && [ ! -L "$dmg" ] && [ "$(sha256 "$dmg")" = "$digest" ]; then
       checkpoint_ready=yes
     fi
@@ -731,6 +732,7 @@ if [ "$recovery" = no ]; then
     printf '\n\n<!-- %s -->\n' "$marker" >>"$draft_notes"
   fi
   if [ "$publish" = yes ]; then
+    python3 -I "$ROOT/scripts/release-network.py" notary-preflight "$profile"
     mkdir "$out" || die 'another release is using the output directory'
     lock_candidate
     artifacts="$out"

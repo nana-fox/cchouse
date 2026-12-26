@@ -81,23 +81,27 @@ CCH_GATE_NODES="$NODES" scripts/release.sh "$VERSION" --publish --wait-for-m1 \
 
 ## 中断恢复
 
-### 等待公证超时
+### 公证预检和续发
 
-候选仍须等于 `origin/main`。保留原输出目录和证据目录，在原提交上设置 `NOTARY_PROFILE` 和 `SPARKLE_ED_KEY_FILE`。拿到公证提交 ID 后，脚本会在私有目录 `$OUT/notary/` 保存该 ID 和装订前的检查点。等待超时后任选下列一条命令。heavy 需要自动跑 L2 时仍加 `--auto-l2`。
+`--publish` 在编译前用 `notarytool history` 只读预检一次。凭据不可用、断网或响应异常时立即停止。断网时无法确认凭据有效，恢复后重新运行发布命令即可，避免花时间构建一个可能无法上传的包。
+
+若预检后钥匙串又锁定，首次上传时工具明确报告本地找不到指定凭据，脚本会在私有目录 `$OUT/notary/` 记录未提交状态。恢复凭据后用普通 `--resume` 提交原包。脚本在上传前先消耗这条记录，中断或丢失响应后不会凭旧记录再次上传。只有输入和测试回执、缺少提交记录的旧目录不能据此续发。
+
+候选仍须等于 `origin/main`。保留原输出目录和证据目录，在原提交上设置 `NOTARY_PROFILE` 和 `SPARKLE_ED_KEY_FILE`。拿到公证提交 ID 后，脚本会保存该 ID 和装订前的检查点。heavy 需要自动跑 L2 时仍加 `--auto-l2`。
 
 ```bash
-# 继续查询原提交，不重复上传公证文件
+# 已有 ID 就继续查询，明确记录未提交时才首次上传
 scripts/release.sh "$VERSION" --resume --out "$OUT"
 
 # 原提交长时间没结果时，明确要求再提交一次
 scripts/release.sh "$VERSION" --resume --resubmit-notary --out "$OUT"
 ```
 
-两条命令都会核对原版本、提交、档位、发布说明、装订前的 DMG 摘要、测试回执和公证 ID，无需重新编译或重跑构建前测试。只有显式要求重提且 Apple 确认原提交仍为 `In Progress` 时，脚本才会把同一个已签名 DMG 上传一次，改查新 ID。原提交已通过就直接装订。Apple 明确返回 `Invalid` 或 `Rejected` 时停止，不能续等或重提该记录。
+两条命令都会核对原版本、提交、档位、发布说明、装订前的 DMG 摘要、测试回执和公证记录，无需重新编译或重跑构建前测试。只有显式要求重提且 Apple 确认原提交仍为 `In Progress` 时，脚本才会把同一个已签名 DMG 再上传一次，改查新 ID。原提交已通过就直接装订。Apple 明确返回 `Invalid` 或 `Rejected` 时停止，不能续等或重提该记录。
 
 上传结果不明且无法从历史中唯一确认 ID 时，脚本停止。按日志中的上传文件名和 SHA-256 核对候选，用 `notarytool history` 和 `notarytool info` 对账。脚本不接受手填 ID。
 
-- 首次上传没有拿到 ID，无法续发，查明结果后需重新构建。
+- 首次上传结果不明且没有拿到 ID，无法续发，查明结果后需重新构建。
 - 重提前会先把原 ID 标为只能续等。若重提中断或结果不明，用普通 `--resume` 仍可查原 ID，脚本拒绝再次上传。若上传被明确拒绝授权（HTTP 401 或 403），原 ID 仍可续等，修复授权后也可再次明确要求重提。
 
 要放弃本轮，运行 `scripts/release.sh "$VERSION" --abort --out "$OUT"`，保留本地 DMG，不取消 Apple 已收到的提交。

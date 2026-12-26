@@ -301,9 +301,21 @@ elif tool == "codesign":
             if case == "bad-chain":
                 sys.exit(1)
 elif tool == "xcrun":
-    if args[:2] == ["notarytool", "submit"]:
+    missing = "Error: No Keychain password item found for profile: fixture-notary"
+    if args[:2] == ["notarytool", "history"]:
+        assert args[2:] == ["--keychain-profile", "fixture-notary", "--output-format", "json"]
+        if case == "preflight-locked":
+            sys.exit(missing)
+        if case == "preflight-offline":
+            sys.exit("connection lost")
+        print('{"history":[]}')
+    elif args[:2] == ["notarytool", "submit"]:
         assert args[3:] == ["--keychain-profile", "fixture-notary", "--output-format", "json"]
         assert Path(args[2]).read_bytes() == b"dmg"
+        if case.startswith("notary-locked"):
+            sys.exit(missing + "\n\nRun 'notarytool store-credentials' to create another credential profile.")
+        if case == "notary-lost":
+            sys.exit("connection lost")
         identifier = "12345678-1234-1234-1234-123456789abc"
         if case == "notary-resubmit":
             identifier = "87654321-1234-1234-1234-123456789abc"
@@ -1195,6 +1207,8 @@ STUB_PY
         ("adhoc", "CCH_ALLOW_ADHOC is forbidden", {"CCH_ALLOW_ADHOC": "1"}),
         ("no-identity", "must select a Developer ID", {"CODESIGN_IDENTITY": "-"}),
         ("no-profile", "NOTARY_PROFILE is required", {"NOTARY_PROFILE": ""}),
+        ("preflight-locked", "notary preflight failed", {}),
+        ("preflight-offline", "notary preflight failed", {}),
         ("missing-sparkle-key", "SPARKLE_ED_KEY_FILE is required for --publish", {"SPARKLE_ED_KEY_FILE": ""}),
         ("wide-sparkle-key", "SPARKLE_ED_KEY_FILE must have mode 0600", {"SPARKLE_ED_KEY_FILE": str(wide_key)}),
         ("symlink-sparkle-key", "SPARKLE_ED_KEY_FILE must be an existing regular file", {"SPARKLE_ED_KEY_FILE": str(sym_key)}),
@@ -1598,7 +1612,7 @@ STUB_PY
     passed("PASS annotated tag, CI provenance, private receipts, and stable/prerelease promotion")
 
     # Every failure after notarization keeps the candidate. A resume runs what has no result yet and builds nothing.
-    def resume(origin, case, version_tag=tag, flags=(), action="--resume", **overrides):
+    def resume(origin, case, version_tag=tag, flags=(), action="--resume", first_upload=False, **overrides):
         area = root / origin
         light = origin.startswith("light-")
         prior = len((area / "events.jsonl").read_text().splitlines())
@@ -1625,7 +1639,7 @@ STUB_PY
         assert "built-rust" not in result.stdout and "reached-tests" not in result.stdout, result
         assert "reached-app-build" not in result.stdout
         if "--resubmit-notary" not in flags:
-            assert not any(e[:3] == ["xcrun", "notarytool", "submit"] for e in events), events
+            assert sum(e[:3] == ["xcrun", "notarytool", "submit"] for e in events) == int(first_upload), events
         assert not any(e[:2] == ["hdiutil", "create"]
                        or e[:2] == ["codesign", "--force"] for e in events), events
         count = len(smokes.read_text().splitlines()) if smokes.exists() else 0
@@ -1669,6 +1683,37 @@ STUB_PY
         print("PASS notary timeout resumes the original submission and completes final gates")
 
     notary_env = dict(NOTARY_PROFILE="fixture-notary", SPARKLE_ED_KEY_FILE=str(ed_key))
+
+    def check_notary_locked():
+        origin = "notary-locked"
+        result, output, events, state = run(origin, publish=True)
+        refused((result, events, state, 0), "Candidate retained", 0)
+        assert [e[2] for e in events if e[:2] == ["xcrun", "notarytool"]] == ["history", "submit"]
+        for path in (output / name, output / "release-notes.md", output / "notary/release-tests.json",
+                     output / "notary/inputs", output / "notary/submission"):
+            saved = path.read_bytes()
+            path.write_bytes(saved + b"\n")
+            refused(resume(origin, "notary-accepted", **notary_env), "", 0)
+            path.write_bytes(saved)
+        refused(resume(origin, "resume-other-commit", **notary_env), "original version and commit", 0)
+        refused(resume(origin, "notary-accepted", flags=("--resubmit-notary",), **notary_env), "--resume", 0)
+        refused(resume(origin, "notary-locked", first_upload=True, **notary_env), "Candidate retained", 0)
+        published(resume(origin, "notary-accepted", first_upload=True, **notary_env), 1)
+        assert (output / name).read_bytes() == b"dmg stapled"
+        assert (output / "release-state").read_text().splitlines()[2] == digest
+        print("PASS unreadable credentials allow one verified first upload without rebuilding")
+
+    def check_notary_lost():
+        origin = "notary-locked-lost"
+        result, output, events, state = run(origin, publish=True)
+        refused((result, events, state, 0), "Candidate retained", 0)
+        lost = resume(origin, "notary-lost", first_upload=True, **notary_env)
+        refused(lost, "Submission unknown", 0)
+        assert [e[2] for e in lost[1] if e[0] == "xcrun"] == ["submit", "history", "history", "history"]
+        assert not (output / "notary/submission").exists()
+        for flags in ((), ("--resubmit-notary",)):
+            refused(resume(origin, "notary-accepted", flags=flags, **notary_env), "notary checkpoint", 0)
+        print("PASS lost first upload consumes retry permission before contacting Apple")
 
     def check_notary_guards():
         origin = "notary-timeout-guards"
@@ -1741,7 +1786,8 @@ STUB_PY
         assert not any(e[0] == "xcrun" for e in outcome[1])
         print("PASS rejected notarization cannot be resumed or resubmitted")
 
-    notary_checks = (check_notary_resume, check_notary_guards, check_notary_resubmit, check_notary_rejected)
+    notary_checks = (check_notary_resume, check_notary_guards, check_notary_resubmit, check_notary_rejected,
+                     check_notary_locked, check_notary_lost)
     for check in notary_checks:
         later(check.__name__, check)
 

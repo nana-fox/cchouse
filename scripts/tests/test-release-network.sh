@@ -36,6 +36,15 @@ elif event in {"staple", "validate"}:
         sys.exit(65 if case == "ticket-invalid" else 77)
 elif event == "submit":
     Path("upload-name").write_text(Path(sys.argv[3]).name)
+    if case.startswith("locked"):
+        error = "Error: No Keychain password item found for profile: fixture"
+        if case == "locked-with-output":
+            print("partial reply")
+        if case == "locked-with-id":
+            print(json.dumps({"id": os.environ["SUB_ID"]}))
+        if case == "locked-mixed":
+            fail(error + "\nconnection lost")
+        fail(error)
     if case in {"lost", "missing", "delayed", "unknown", "bad-history", "ambiguous", "resubmit-lost"} and count == 0:
         fail("connection lost")
     if case in {"bad-auth", "resubmit-denied"}:
@@ -44,7 +53,7 @@ elif event == "submit":
     if case == "id-before-loss":
         fail("connection lost")
 elif event == "history":
-    if case == "unknown":
+    if case in {"unknown", "locked-mixed"}:
         fail("connection timed out")
     if case == "bad-history":
         print("{}")
@@ -116,6 +125,18 @@ grep -Fq 'notary upload denied' log
 run ok 0 'info' notarize candidate.dmg fixture wait "$digest"
 # Even an explicit request cannot resubmit an already accepted image.
 run ok 0 'info' notarize candidate.dmg fixture resubmit "$digest"
+# Only an unambiguous local error can permit the first upload. Partial output, a
+# conflicting transport error, or a missing record must never grant permission.
+mv notary previous
+mkdir -m 700 notary
+cp previous/inputs notary/inputs
+run locked-with-output 1 'submit' notarize candidate.dmg fixture new "$digest"
+run locked-mixed 1 'submit history history history' notarize candidate.dmg fixture new "$digest"
+run ok 1 '' notarize candidate.dmg fixture wait "$digest"
+run locked 1 'submit' notarize candidate.dmg fixture new "$digest"
+run locked-with-id 0 'submit info' notarize candidate.dmg fixture wait "$digest"
+run ok 0 'info' notarize candidate.dmg fixture wait "$digest"
+echo 'PASS local credential failure permits first upload only without conflicting evidence'
 for action in staple validate; do
   run ok 0 "$action" "$action" candidate.dmg
   run ticket-lost 0 "$action $action $action" "$action" candidate.dmg
