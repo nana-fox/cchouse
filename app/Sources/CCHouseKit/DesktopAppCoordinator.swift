@@ -558,9 +558,9 @@ final class DesktopAppCoordinator {
                 let refusal = rt.powerControl.startRefusal {
             facts.operation = refusal
         }
-        let upgradeManifest = rt.upgradeManifest()
+        let upgradeTarget = rt.systemUpgradeTarget
         let canAutoUpgrade = rt.canAutoUpgradeSystem
-        let targetUpgradeSelection = canAutoUpgrade ? desktopSelection(forDiskID: upgradeManifest?.diskID) : nil
+        let targetUpgradeSelection = canAutoUpgrade ? desktopSelection(forDiskID: upgradeTarget) : nil
         let oneClickUpgradeInstall = installed == nil && !active && canAutoUpgrade && targetUpgradeSelection != nil
         let baseBackgroundStatus: String? = {
             guard let manifest = model.baseSetup.manifest,
@@ -606,7 +606,7 @@ final class DesktopAppCoordinator {
                app.variants.contains(where: { $0.baseDiskID == currentDisk }) {
                 return false
             }
-            if let target = upgradeManifest?.diskID,
+            if let target = upgradeTarget,
                canAutoUpgrade || rt.systemUpgradeSkip != nil,
                app.variants.contains(where: { $0.baseDiskID == target }),
                rt.config.desktopDiskID != target {
@@ -687,7 +687,7 @@ final class DesktopAppCoordinator {
         guard !model.isQuitting else { return }
         var targets = Set(model.extensionsCatalog.applications.accountDiskIDs)
         if let disk = rt.config.desktopDiskID { targets.insert(disk) }
-        if let upgradeDisk = rt.upgradeManifest()?.diskID { targets.insert(upgradeDisk) }
+        if let upgradeDisk = rt.systemUpgradeTarget { targets.insert(upgradeDisk) }
         _ = model.extensionsCatalog.applications.scheduleBackgroundRefresh(forDiskIDs: targets, force: true)
     }
 
@@ -698,7 +698,7 @@ final class DesktopAppCoordinator {
            desktopPresentation(for: rt).installed == nil,
            !NodeWizard.needsBinding(rt), rt.mode != .offline, rt.lifecycleRefusal == nil,
            rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
-           let selection = desktopSelection(forDiskID: rt.upgradeManifest()?.diskID) {
+           let selection = desktopSelection(forDiskID: rt.systemUpgradeTarget) {
             let name = desktopRow(for: rt)?.name ?? DesktopAppUX.name
             let needsRestartForMemory = rt.needsRestartForDesktopResources
             let needsRestartForOther = rt.vmState == .running &&
@@ -749,7 +749,7 @@ final class DesktopAppCoordinator {
         }
         let needsSystemUpgrade = rt.canAutoUpgradeSystem && desktopSelection(for: rt) == nil
         let selection = needsSystemUpgrade
-            ? desktopSelection(forDiskID: rt.upgradeManifest()?.diskID)
+            ? desktopSelection(forDiskID: rt.systemUpgradeTarget)
             : desktopSelection(for: rt)
         guard let selection else { return nil }
         return DesktopFirstInstallTarget(name: row.name, selection: selection, needsSystemUpgrade: needsSystemUpgrade)
@@ -812,7 +812,7 @@ final class DesktopAppCoordinator {
             if prompt.needsSystemUpgrade {
                 let upgradeEligible = prompt.clearsUpgradeSkip ? rt.isUpgradeEligibleIgnoringSkip : rt.canAutoUpgradeSystem
                 guard upgradeEligible,
-                      desktopSelection(forDiskID: rt.upgradeManifest()?.diskID) == prompt.selection else {
+                      desktopSelection(forDiskID: rt.systemUpgradeTarget) == prompt.selection else {
                     model.showToast("应用列表已更新")
                     return
                 }
@@ -1036,7 +1036,7 @@ final class DesktopAppCoordinator {
                         if model.desktopActions[key]?.id == action.id { model.desktopActions[key] = nil }
                         return
                     }
-                    if let target = rt.upgradeManifest()?.diskID, rt.config.needsSystemUpgrade(to: target) {
+                    if rt.systemUpgradeTarget != nil {
                         throw DesktopAppError.unavailable
                     }
                 }

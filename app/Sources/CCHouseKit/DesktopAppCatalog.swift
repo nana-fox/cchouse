@@ -106,7 +106,7 @@ final class DesktopAppCatalog: ObservableObject {
         for rt in accounts.allObjects where rt.isUpgradeEligibleIgnoringSkip {
             let configPath = artifacts.paths.accountDir(rt.id).appendingPathComponent("config.json").path
             guard fm.fileExists(atPath: configPath) else { continue }
-            if let target = rt.upgradeManifest()?.diskID {
+            if let target = rt.systemUpgradeTarget {
                 ids.insert(target)
             }
         }
@@ -139,15 +139,16 @@ final class DesktopAppCatalog: ObservableObject {
            PluginRules.validDigest(base.diskID) {
             candidates.insert(base.diskID)
         }
+        var bundled: RuntimeManifest?
         if let bundledURL = Bundle.main.url(forResource: "runtime-manifest", withExtension: "json"),
            let data = try? Data(contentsOf: bundledURL),
            let manifest = try? JSONDecoder().decode(RuntimeManifest.self, from: data),
            (try? manifest.validate()) != nil,
            AccountUpgrade.supports(manifest),
            PluginRules.validDigest(manifest.diskID) {
-            candidates.insert(manifest.diskID)
+            bundled = manifest
         }
-        guard !candidates.isEmpty else { return [] }
+        guard bundled != nil || !candidates.isEmpty else { return [] }
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(at: paths.accountsDir, includingPropertiesForKeys: nil) else {
             return []
@@ -157,6 +158,9 @@ final class DesktopAppCatalog: ObservableObject {
             let configURL = dir.appendingPathComponent("config.json")
             guard let data = try? Data(contentsOf: configURL),
                   let config = try? AccountConfig.decode(data) else { continue }
+            if let bundled, let target = AccountUpgrade.systemTarget(for: config, manifest: bundled) {
+                retained.insert(target)
+            }
             for target in candidates where config.needsSystemUpgrade(to: target) {
                 retained.insert(target)
             }

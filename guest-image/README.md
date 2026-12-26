@@ -22,6 +22,10 @@ CCHOUSE_HOME=/tmp/x guest-image/build.sh
 
 App 按 `app/Resources/runtime-manifest.json` 下载和校验组件，使用本目录 `files/` 制作种子盘，在无网卡的临时客机安装。App 与 guestd 一同发布。维护者更新清单使用 `scripts/generate-manifest.py`，候选验收见 [发布手册](../docs/releases/README.md)。
 
+选用 Debian 官方云镜像时，维护者手工从官方 HTTPS 获取镜像、JSON 和 SHA512SUMS，核对长度与 SHA-512，再从同一文件计算 SHA-256。镜像来源依赖 Debian 官方 TLS，云镜像没有 Debian 独立签名。正式 App 的签名保护内置清单，下载后按清单校验再解包。离线安装包的长度与 SHA-256 来自验签通过的 Debian 软件源索引。
+
+新系统组件准备完成后，新建和重置才使用新模板。在此之前，两者仍使用本机原有模板。已有环境保留独立磁盘，升级 App 不会替换内核和系统库。重置会清空原环境。最早一代环境补齐桌面功能时仍按旧清单核对原有系统包，只更新受管文件和 Chromium 两包，继续匹配旧版系统库对应的 Claude Desktop 安装清单。
+
 本目录的 `build.sh` 用于单独调试客机。指定隔离的 `--out`。构建脚本的 SSH 公钥与 Claude Code 预置开关只用于本地调试。
 
 

@@ -892,6 +892,18 @@ final class DesktopArtifactStoreTests: XCTestCase {
         var reg = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: diskURL), neverAdmitted: false)
         try reg.write(in: acctDir, root: store.paths.root)
 
+        // A second environment with a different effective base still needs its own bundle.
+        let oldID = try XCTUnwrap(AccountID("legacy"))
+        var legacy = AccountConfig(id: oldID, displayName: "Legacy", macAddress: "02:11:22:33:44:56",
+                                   cpus: 2, memoryMiB: 4096, network: .offline, proxy: nil,
+                                   machineIdB64: "AAAA", baseDiskID: Self.base)
+        legacy.effectiveBaseDiskID = secondBase
+        try accountStore.save(legacy)
+        XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty)
+        XCTAssertEqual(Set(try store.library().entries.first?.bundles.map(\.digest) ?? []),
+                       [Self.manifestDigest, secondDigest])
+        try FileManager.default.removeItem(at: store.paths.accountDir(oldID))
+
         // 1. Reclaim removes unreferenced secondDigest while keeping Self.base's bundle.
         let reclaimed1 = try store.reclaimOrphanBundles()
         XCTAssertEqual(reclaimed1, [secondDigest])
