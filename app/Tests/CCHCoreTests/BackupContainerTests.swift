@@ -317,6 +317,26 @@ final class BackupContainerTests: XCTestCase {
         ))
     }
 
+    func testConfigurationAndCombinedLimitsRejectBeforeWriting() throws {
+        let destination = try makeFile("keep.cchbackup", data: Data("original".utf8))
+        var manifest = sampleManifest(network: .offline, fixedLocked: false)
+        let archive = try makeFile("state.tgz", data: Data(count: 1024))
+        func seal(total: UInt64) throws {
+            try BackupContainer.seal(
+                manifest: manifest, secret: nil, claudeArchiveURL: archive, browserArchiveURL: archive,
+                passphrase: UUID().uuidString, to: destination, limits: .init(maxPlaintextBytes: total))
+        }
+        // Both entries fit separately. The manifest and TLV overhead must still count.
+        XCTAssertThrowsError(try seal(total: 2048)) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .sizeLimitExceeded)
+        }
+        manifest.account.sharedFolderNames = [String(repeating: "x", count: BackupContainer.maxJSONMemberBytes)]
+        XCTAssertThrowsError(try seal(total: BackupContainer.defaultMaxPlaintextBytes)) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .configurationTooLarge)
+        }
+        XCTAssertEqual(try Data(contentsOf: destination), Data("original".utf8))
+    }
+
     func testSealEnforcesPerEntrySizeLimit() throws {
         let oversized = try makeFile("oversized.tgz", data: Data(repeating: 0x5A, count: 12_000))
         let outURL = tmpRoot.appendingPathComponent("rejected.cchbackup")

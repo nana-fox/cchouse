@@ -38,6 +38,28 @@ enum AccountBackupCoordinator {
     // Leave time for transfer setup and lease release on either side of execGuest.
     static let chromiumPauseTTLSecs = guestCommandTimeoutSecs + 60
 
+    static func archiveLimitError(_ code: Int32) -> BackupError? {
+        let limit: String
+        switch code {
+        case LogicalStateScripts.claudeTooLarge, LogicalStateScripts.browserTooLarge:
+            limit = "解压后超过 \(LogicalStateScripts.defaultMaxArchiveBytes >> 30) GiB"
+        case LogicalStateScripts.claudeTooMany, LogicalStateScripts.browserTooMany:
+            limit = "中的文件和文件夹合计超过 \(LogicalStateScripts.defaultMaxArchiveEntries / 10000) 万个"
+        case LogicalStateScripts.claudeCompressedTooLarge, LogicalStateScripts.browserCompressedTooLarge:
+            limit = "压缩后超过 \(BackupContainer.defaultMaxEntryBytes >> 30) GiB"
+        case LogicalStateScripts.insufficientSpace:
+            return .guestFailed("新环境的磁盘空间不足。请在原环境中精简资料后重新导出备份。")
+        default:
+            return nil
+        }
+        switch code {
+        case LogicalStateScripts.claudeTooLarge, LogicalStateScripts.claudeTooMany, LogicalStateScripts.claudeCompressedTooLarge:
+            return .guestFailed("Claude Code 资料\(limit)。请在原环境中另存并清理旧会话后重新导出。")
+        default:
+            return .guestFailed("浏览器资料\(limit)。请在原环境中清理不需要的网站数据或扩展后重新导出。")
+        }
+    }
+
     struct ExportProgress: Equatable, Sendable {
         enum Stage: Equatable, Sendable {
             case preparingVM

@@ -255,7 +255,7 @@ final class LogicalStateScriptsTests: XCTestCase {
             LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false, maxBytes: 1024, maxEntries: 100),
             home: maliciousTargets
         )
-        XCTAssertEqual(r4.code, LogicalStateScripts.archiveTooLarge)
+        XCTAssertEqual(r4.code, LogicalStateScripts.claudeTooLarge)
         XCTAssertFalse(FileManager.default.fileExists(atPath: maliciousTargets.appendingPathComponent(".claude.json").path))
 
         // 5. Entry count cap
@@ -263,7 +263,7 @@ final class LogicalStateScriptsTests: XCTestCase {
             LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false, maxBytes: 1_000_000, maxEntries: 0),
             home: maliciousTargets
         )
-        XCTAssertEqual(r5.code, LogicalStateScripts.archiveTooLarge)
+        XCTAssertEqual(r5.code, LogicalStateScripts.claudeTooMany)
     }
 
     func testExistingDestinationSymlinksAreRejectedBeforeExtractingClaudeState() throws {
@@ -333,7 +333,7 @@ final class LogicalStateScriptsTests: XCTestCase {
             LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false, maxBytes: 1_000_000, maxEntries: 50),
             home: destHome
         )
-        XCTAssertEqual(res.code, LogicalStateScripts.archiveTooLarge)
+        XCTAssertEqual(res.code, LogicalStateScripts.claudeTooMany)
         XCTAssertFalse(FileManager.default.fileExists(atPath: destHome.appendingPathComponent(".claude").path))
     }
 
@@ -388,6 +388,97 @@ final class LogicalStateScriptsTests: XCTestCase {
         let leftoverStaging = try FileManager.default.contentsOfDirectory(atPath: existingHome.path)
             .filter { $0.hasPrefix(".cch-restore.") }
         XCTAssertEqual(leftoverStaging, [])
+    }
+
+    func testArchiveLimitsMatchBothWays() throws {
+        for browser in [false, true] {
+            let path = browser ? ".config/chromium/Default/IndexedDB" : ".claude"
+            let folder = guestHome.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let payload = Data(repeating: 65, count: 32)
+            let file = folder.appendingPathComponent("data")
+            try payload.write(to: file)
+            let entries = browser ? 3 : 2 // includes each directory, excludes the staging root
+            let restored = tmpRoot.appendingPathComponent("restored-\(browser)")
+            try FileManager.default.createDirectory(at: restored, withIntermediateDirectories: true)
+            func backup(_ bytes: UInt64, _ count: Int, compressed: UInt64 = 4096) throws -> Int32 {
+                try runShell(LogicalStateScripts.backup(dir: shareDir.path, maxBytes: bytes,
+                                                       maxEntries: count, maxCompressedBytes: compressed)).code
+            }
+            func restore(_ bytes: UInt64, _ count: Int) throws -> Int32 {
+                try runShell(LogicalStateScripts.restore(dir: shareDir.path, maxBytes: bytes, maxEntries: count),
+                             home: restored).code
+            }
+            XCTAssertEqual(try backup(32, entries), 0)
+            try checkManifest(claude: !browser, browser: browser)
+            let byteError: Int32 = browser ? 10 : 8
+            let countError: Int32 = browser ? 11 : 9
+            XCTAssertEqual(try restore(31, entries), byteError)
+            XCTAssertEqual(try restore(32, entries - 1), countError)
+            XCTAssertEqual(try restore(32, entries), 0)
+            XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent(path + "/data")), payload)
+            for url in try FileManager.default.contentsOfDirectory(at: shareDir, includingPropertiesForKeys: nil) {
+                try FileManager.default.removeItem(at: url)
+            }
+            XCTAssertEqual(try backup(31, entries), byteError)
+            try Data().write(to: folder.appendingPathComponent("extra"))
+            XCTAssertEqual(try backup(32, entries), countError)
+            XCTAssertEqual(try backup(32, entries + 1, compressed: 32), browser ? 13 : 12)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [])
+            XCTAssertEqual(try Data(contentsOf: file), payload)
+            try FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    func testLargeMemberWithLongNameAndDamagedGzipTrailer() throws {
+        let name = ".claude/" + String(repeating: "a", count: 180)
+        let file = guestHome.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = Data(repeating: 0, count: 2 * 1024 * 1024 + 1)
+        try data.write(to: file)
+        XCTAssertEqual(try runShell(LogicalStateScripts.backup(dir: shareDir.path)).code, 0)
+        let fresh = tmpRoot.appendingPathComponent("fresh")
+        try FileManager.default.createDirectory(at: fresh, withIntermediateDirectories: true)
+        let restore = LogicalStateScripts.restore(dir: shareDir.path)
+        XCTAssertEqual(try runShell(restore, home: fresh).code, 0)
+        XCTAssertEqual(try Data(contentsOf: fresh.appendingPathComponent(name)), data)
+        let archive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
+        try Data(contentsOf: archive).dropLast().write(to: archive)
+        try Data("original".utf8).write(to: file)
+        XCTAssertEqual(try runShell(restore).code, LogicalStateScripts.unsafeArchive)
+        XCTAssertEqual(try Data(contentsOf: file), Data("original".utf8))
+    }
+
+    func testTruncatedMemberBombAndEmptyFilesNeverInstall() throws {
+        let archive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
+        let original = guestHome.appendingPathComponent(".claude.json")
+        try Data("{}".utf8).write(to: original)
+        for (kind, code) in [("short", 6), ("excess", 6), ("bomb", 8), ("empty", 9), ("device", 6)] {
+            try runPython("""
+            import gzip, io, sys, tarfile
+            path, kind = sys.argv[1:]
+            entry = tarfile.TarInfo(".claude/data")
+            if kind in ("short", "excess"):
+                entry.size = 16 if kind == "short" else 1
+                with gzip.open(path, "wb") as f:
+                    f.write(entry.tobuf() + (b"x" if kind == "short" else b"x"*1024))
+            else:
+                with tarfile.open(path, "w:gz") as tf:
+                    if kind == "bomb":
+                        entry.size = 8 * 1024 * 1024
+                        tf.addfile(entry, io.BytesIO(bytes(entry.size)))
+                    elif kind == "device":
+                        entry.type = tarfile.CHRTYPE
+                        tf.addfile(entry)
+                    else:
+                        for i in range(10000):
+                            tf.addfile(tarfile.TarInfo(f".claude/{i}"))
+            """, args: [archive.path, kind])
+            let result = try runShell(LogicalStateScripts.restore(dir: shareDir.path, maxBytes: 1024, maxEntries: 20))
+            XCTAssertEqual(result.code, Int32(code), kind)
+            XCTAssertEqual(try Data(contentsOf: original), Data("{}".utf8))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: guestHome.path), [".claude.json"])
+        }
     }
 
     func testParseChromiumMajor() {

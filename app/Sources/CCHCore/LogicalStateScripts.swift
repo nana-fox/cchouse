@@ -19,11 +19,33 @@ public enum LogicalStateScripts {
     public static let unsafeArchive: Int32 = 6
     /// Chromium Cookies / Login Data uses unportable `v11` keyring encryption.
     public static let unportableKeyring: Int32 = 7
-    /// Archive exceeded uncompressed byte count or member count limits.
-    public static let archiveTooLarge: Int32 = 8
+    public static let claudeTooLarge: Int32 = 8
+    public static let claudeTooMany: Int32 = 9
+    public static let browserTooLarge: Int32 = 10
+    public static let browserTooMany: Int32 = 11
+    public static let claudeCompressedTooLarge: Int32 = 12
+    public static let browserCompressedTooLarge: Int32 = 13
+    public static let insufficientSpace: Int32 = 14
 
-    public static let defaultMaxArchiveBytes: UInt64 = 2 * 1024 * 1024 * 1024
-    public static let defaultMaxArchiveEntries = 50_000
+    public static let defaultMaxArchiveBytes: UInt64 = 4 << 30
+    public static let defaultMaxArchiveEntries = 100_000
+
+    // Count the same members on the copy path, at tar emission and on extraction.
+    private static func budget(maxBytes: UInt64, maxEntries: Int) -> String {
+        """
+        count = total = 0
+        size_error = \(claudeTooLarge) if mode == "claude" else \(browserTooLarge)
+        count_error = \(claudeTooMany) if mode == "claude" else \(browserTooMany)
+        def charge(size):
+            global count, total
+            count += 1
+            total += size
+            if count > \(maxEntries):
+                sys.exit(count_error)
+            if size < 0 or total > \(maxBytes):
+                sys.exit(size_error)
+        """
+    }
 
     public static let claudeCredentialFiles = [".claude.json", ".claude/.credentials.json"]
     public static let chromiumSQLiteRelativePaths = [
@@ -65,7 +87,13 @@ public enum LogicalStateScripts {
 
     /// Exports Claude Code (`claude-home.tgz`) and/or Chromium (`chromium-profile.tgz`) state
     /// into `dir`, using `VACUUM INTO` + `PRAGMA quick_check` for SQLite and retrying JSON checks once.
-    public static func backup(dir: String, includeBrowser: Bool = true) -> [String] {
+    public static func backup(
+        dir: String,
+        includeBrowser: Bool = true,
+        maxBytes: UInt64 = defaultMaxArchiveBytes,
+        maxEntries: Int = defaultMaxArchiveEntries,
+        maxCompressedBytes: UInt64 = BackupContainer.defaultMaxEntryBytes
+    ) -> [String] {
         let includeBrowserFlag = includeBrowser ? "1" : "0"
         return ["/bin/sh", "-c", """
         set -eu
@@ -74,13 +102,23 @@ public enum LogicalStateScripts {
         INC_BROWSER=\(includeBrowserFlag)
         STAGE=$(mktemp -d "$HOME/.cch-backup.XXXXXX")
         chmod 0700 "$STAGE"
-        trap 'rm -rf "$STAGE"' EXIT
+        cleanup() {
+          rm -rf "$STAGE"
+          rm -f "$DEST/\(claudeArchiveName).part" "$DEST/\(browserArchiveName).part"
+        }
+        trap cleanup EXIT
 
         cd "$HOME"
         pack_tgz() {
-          python3 -I - "$1" "$2" <<'PY'
+          python3 -I - "$1" "$2" "$3" <<'PY'
         import hashlib, io, os, sys, tarfile
-        src_dir, out_tgz = sys.argv[1], sys.argv[2]
+        src_dir, out_tgz, mode = sys.argv[1:]
+        \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
+        def checked(member):
+            if not (member.isreg() or member.isdir()):
+                sys.exit(\(unsafeSource))
+            charge(member.size)
+            return member
         def _fail(_err):
             sys.exit(\(verifyFailed))
         # Hash the compressed stream, including the gzip trailer, before publishing the file.
@@ -91,6 +129,8 @@ public enum LogicalStateScripts {
                 self.size = 0
 
             def write(self, data):
+                if self.size + len(data) > \(maxCompressedBytes):
+                    sys.exit(\(claudeCompressedTooLarge) if mode == "claude" else \(browserCompressedTooLarge))
                 n = super().write(data)
                 if n != len(data):
                     sys.exit(\(verifyFailed))
@@ -105,13 +145,15 @@ public enum LogicalStateScripts {
                 dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
                 rel = os.path.relpath(root, src_dir)
                 if rel != ".":
-                    tf.add(root, arcname=rel, recursive=False)
+                    tf.add(root, arcname=rel, recursive=False, filter=checked)
+                tf.members.clear()
                 for name in files:
                     fp = os.path.join(root, name)
                     if os.path.islink(fp) or not os.path.isfile(fp):
                         continue
                     arc = name if rel == "." else os.path.join(rel, name)
-                    tf.add(fp, arcname=arc, recursive=False)
+                    tf.add(fp, arcname=arc, recursive=False, filter=checked)
+                    tf.members.clear()
         print(output.size, output.digest.hexdigest())
         PY
         }
@@ -132,12 +174,18 @@ public enum LogicalStateScripts {
             rm -rf "$CLAUDE_STAGE"
             mkdir -p "$CLAUDE_STAGE"
             if [ -f "$HOME/.claude.json" ]; then
+              [ "$(wc -c < "$HOME/.claude.json")" -le \(maxBytes) ] || exit \(claudeTooLarge)
               cp -p "$HOME/.claude.json" "$CLAUDE_STAGE/.claude.json"
             fi
             if [ -d "$HOME/.claude" ]; then
               python3 -I - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY'
         import os, shutil, sys
         src, dst = sys.argv[1], sys.argv[2]
+        mode = "claude"
+        \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
+        config = os.path.join(os.path.dirname(dst), ".claude.json")
+        if os.path.isfile(config):
+            charge(os.stat(config).st_size)
         def _fail(err):
             if isinstance(err, FileNotFoundError) and getattr(err, "filename", None) != src:
                 return
@@ -146,6 +194,7 @@ public enum LogicalStateScripts {
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             rel = os.path.relpath(root, src)
             target_dir = dst if rel == "." else os.path.join(dst, rel)
+            charge(0)
             os.makedirs(target_dir, mode=0o700, exist_ok=True)
             for name in files:
                 sp = os.path.join(root, name)
@@ -153,8 +202,15 @@ public enum LogicalStateScripts {
                     continue
                 dp = os.path.join(target_dir, name)
                 try:
+                    size = os.stat(sp).st_size
+                except FileNotFoundError:
+                    continue
+                charge(size)
+                try:
                     shutil.copy2(sp, dp)
                 except FileNotFoundError:
+                    count -= 1
+                    total -= size
                     try:
                         os.unlink(dp)
                     except FileNotFoundError:
@@ -178,8 +234,7 @@ public enum LogicalStateScripts {
             pack_claude_stage
             verify_claude_json || exit \(verifyFailed)
           fi
-          CLAUDE_RECORD=$(pack_tgz "$CLAUDE_STAGE" "$DEST/\(claudeArchiveName).part")
-          mv -f "$DEST/\(claudeArchiveName).part" "$DEST/\(claudeArchiveName)"
+          CLAUDE_RECORD=$(pack_tgz "$CLAUDE_STAGE" "$DEST/\(claudeArchiveName).part" claude)
         fi
 
         if [ "$INC_BROWSER" = "1" ] && [ -e "$HOME/.config/chromium" ]; then
@@ -235,6 +290,19 @@ public enum LogicalStateScripts {
           python3 -I - "$PROF" "$BSTAGE" <<'PY'
         import os, shutil, sys
         src_root, dst_root = sys.argv[1], sys.argv[2]
+        mode = "browser"
+        \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
+        # SQLite is counted after VACUUM, never by the source database or WAL size.
+        for root, dirs, files in os.walk(dst_root):
+            for name in dirs:
+                charge(0)
+            for name in files:
+                charge(os.stat(os.path.join(root, name)).st_size)
+        def ensure_dir(path):
+            if not os.path.isdir(path):
+                ensure_dir(os.path.dirname(path))
+                charge(0)
+                os.mkdir(path, 0o700)
         plain_files = [
             "Local State",
             "Default/Preferences",
@@ -259,7 +327,8 @@ public enum LogicalStateScripts {
                 sys.exit(\(unsafeSource))
             if os.path.isfile(sp):
                 dp = os.path.join(dst_root, rel)
-                os.makedirs(os.path.dirname(dp), mode=0o700, exist_ok=True)
+                ensure_dir(os.path.dirname(dp))
+                charge(os.stat(sp).st_size)
                 shutil.copy2(sp, dp)
                 copied = True
         for rel in plain_dirs:
@@ -272,13 +341,14 @@ public enum LogicalStateScripts {
                     dirs[:] = [d for d in dirs if d not in forbidden_names and not os.path.islink(os.path.join(root, d))]
                     r = os.path.relpath(root, sp)
                     td = dp if r == "." else os.path.join(dp, r)
-                    os.makedirs(td, mode=0o700, exist_ok=True)
+                    ensure_dir(td)
                     for name in files:
                         if name in forbidden_names:
                             continue
                         fp = os.path.join(root, name)
                         if os.path.islink(fp) or not os.path.isfile(fp):
                             continue
+                        charge(os.stat(fp).st_size)
                         shutil.copy2(fp, os.path.join(td, name))
                         copied = True
         if copied:
@@ -287,11 +357,12 @@ public enum LogicalStateScripts {
 
           if [ "$FOUND_BROWSER" = "1" ] || [ -f "$BSTAGE/.has_items" ]; then
             rm -f "$BSTAGE/.has_items"
-            BROWSER_RECORD=$(pack_tgz "$BSTAGE" "$DEST/\(browserArchiveName).part")
-            mv -f "$DEST/\(browserArchiveName).part" "$DEST/\(browserArchiveName)"
+            BROWSER_RECORD=$(pack_tgz "$BSTAGE" "$DEST/\(browserArchiveName).part" browser)
           fi
         fi
 
+        if [ "$CLAUDE_RECORD" != - ]; then mv -f "$DEST/\(claudeArchiveName).part" "$DEST/\(claudeArchiveName)"; fi
+        if [ "$BROWSER_RECORD" != - ]; then mv -f "$DEST/\(browserArchiveName).part" "$DEST/\(browserArchiveName)"; fi
         printf '%s\\n' "$CLAUDE_RECORD" "$BROWSER_RECORD" > "$DEST/\(archiveManifestName)"
         sync
         [ "$CLAUDE_RECORD$BROWSER_RECORD" != "--" ] || exit \(nothingToKeep)
@@ -320,12 +391,11 @@ public enum LogicalStateScripts {
         trap 'rm -rf "$RSTAGE"' EXIT
 
         inspect_and_extract() {
-          python3 -I - "$1" "$2" "$3" "\(maxBytes)" "\(maxEntries)" <<'PY'
-        import os, posixpath, stat, sys, tarfile
+          python3 -I - "$1" "$2" "$3" <<'PY'
+        import errno, gzip, os, posixpath, sys, tarfile
 
-        archive_path, target_dir, mode, max_bytes, max_entries = (
-            sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-        )
+        archive_path, target_dir, mode = sys.argv[1:]
+        \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
         if os.path.islink(archive_path) or not os.path.isfile(archive_path):
             sys.exit(\(unsafeArchive))
 
@@ -379,18 +449,42 @@ public enum LogicalStateScripts {
                 return True
             return any(rel.startswith(p + "/") for p in browser_dir_prefixes[2:])
 
-        try:
-            tf = tarfile.open(archive_path, "r|gz")
-        except Exception:
-            sys.exit(\(unsafeArchive))
+        # tarfile can otherwise treat a bad next header as EOF or allocate a
+        # whole extended header based on an unchecked length. v1 emits PAX tar.
+        class Reader(gzip.GzipFile):
+            # Only forward reads. Limit the sum of chained metadata records too.
+            boundary = 131072
 
-        total_bytes = 0
-        count = 0
+            def tell(self):
+                return super().seek(0, os.SEEK_CUR)
+
+            def seek(self, offset, whence=0):
+                if whence or offset != self.tell():
+                    sys.exit(\(unsafeArchive))
+                return offset
+
+            def read(self, size=-1):
+                if not 0 <= size <= 131072 or self.tell() + size > self.boundary:
+                    sys.exit(\(unsafeArchive))
+                block = super().read(size)
+                if size == 512:
+                    self.header = block
+                return block
+
         os.makedirs(target_dir, mode=0o700, exist_ok=True)
         try:
-            with tf:
-                for m in tf:
-                    if not (m.isreg() or m.isdir()):
+            with Reader(archive_path, "rb") as stream, tarfile.open(fileobj=stream, mode="r:") as tf:
+                while True:
+                    stream.boundary = stream.tell() + 131072
+                    m = tf.next()
+                    if m is None:
+                        # Check tar termination, gzip trailer and CRC with a bounded read.
+                        tail = stream.read(10241)
+                        if stream.header != bytes(512) or len(tail) > 10240 or any(tail):
+                            sys.exit(\(unsafeArchive))
+                        break
+                    tf.members.clear()
+                    if not (m.isreg() or m.isdir()) or m.sparse is not None or (m.isdir() and m.size):
                         sys.exit(\(unsafeArchive))
                     rel = norm_rel(m.name)
                     if rel is None:
@@ -398,13 +492,8 @@ public enum LogicalStateScripts {
                     ok = allowed_claude(rel, m.isdir()) if mode == "claude" else allowed_browser(rel, m.isdir())
                     if not ok:
                         sys.exit(\(unsafeArchive))
-                    count += 1
-                    if count > max_entries:
-                        sys.exit(\(archiveTooLarge))
-                    if m.isreg():
-                        declared = int(m.size)
-                        if declared < 0 or total_bytes + declared > max_bytes:
-                            sys.exit(\(archiveTooLarge))
+                    charge(m.size)
+                    stream.boundary = stream.tell() + m.size + (-m.size % 512)
                     if rel == ".":
                         continue
                     out_path = os.path.join(target_dir, rel)
@@ -415,18 +504,21 @@ public enum LogicalStateScripts {
                         src_f = tf.extractfile(m)
                         if src_f is None:
                             sys.exit(\(unsafeArchive))
+                        remaining = m.size
                         with src_f, open(out_path, "wb") as dst_f:
                             while True:
                                 buf = src_f.read(131072)
                                 if not buf:
                                     break
-                                total_bytes += len(buf)
-                                if total_bytes > max_bytes:
-                                    sys.exit(\(archiveTooLarge))
-                                dst_f.write(buf)
+                                remaining -= len(buf)
+                                if remaining < 0 or dst_f.write(buf) != len(buf):
+                                    sys.exit(\(unsafeArchive))
+                        padding = -m.size % 512
+                        if remaining or stream.read(padding) != bytes(padding):
+                            sys.exit(\(unsafeArchive))
                         os.chmod(out_path, 0o700 if (m.mode & 0o111) else 0o600)
-        except SystemExit:
-            raise
+        except OSError as error:
+            sys.exit(\(insufficientSpace) if error.errno == errno.ENOSPC else \(unsafeArchive))
         except Exception:
             sys.exit(\(unsafeArchive))
         PY
@@ -440,6 +532,8 @@ public enum LogicalStateScripts {
         def _fail(_err):
             sys.exit(\(verifyFailed))
 
+        space = os.statvfs(dst_root)
+        required = 0
         def check_dest_no_symlink(rel):
             cur = dst_root
             if os.path.islink(cur):
@@ -462,9 +556,14 @@ public enum LogicalStateScripts {
             for name in files:
                 rel_file = name if rel_dir == "." else os.path.join(rel_dir, name)
                 check_dest_no_symlink(rel_file)
+                required += os.stat(os.path.join(root, name)).st_blocks * 512
                 target_file = os.path.join(dst_root, rel_file)
                 if os.path.isdir(target_file):
                     sys.exit(\(unsafeSource))
+
+        # Claude is copied while both staged trees are still on the same filesystem.
+        if required > space.f_bavail * space.f_frsize:
+            sys.exit(\(insufficientSpace))
 
         for root, dirs, files in os.walk(src_root, followlinks=False, onerror=_fail):
             rel_dir = os.path.relpath(root, src_root)
