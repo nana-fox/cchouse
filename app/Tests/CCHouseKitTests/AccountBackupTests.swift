@@ -301,8 +301,19 @@ final class AccountBackupTests: XCTestCase {
             browserFrozen = false
         }
 
+        /// The sweep after an interrupted script, recorded as an export step.
+        var onSweep: () async throws -> Int32 = { 0 }
+
         func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32 {
-            try await execHandler(cmd, currentShareDir)
+            if cmd == LogicalStateScripts.sweepLeftovers {
+                XCTAssertNotNil(currentPermit, "sweep must finish before the permit is handed back")
+                XCTAssertFalse(Task.isCancelled, "sweep must survive the cancelled operation")
+                XCTAssertNil(currentShareDir)
+                XCTAssertLessThanOrEqual(timeout, 10)
+                exportSteps.append("sweep")
+                return try await onSweep()
+            }
+            return try await execHandler(cmd, currentShareDir)
         }
     }
 
@@ -342,6 +353,8 @@ final class AccountBackupTests: XCTestCase {
             (LogicalStateScripts.browserTooMany, "浏览器", "10 万"),
             (LogicalStateScripts.claudeCompressedTooLarge, "Claude Code", "压缩后超过 1 GiB"),
             (LogicalStateScripts.browserCompressedTooLarge, "浏览器", "压缩后超过 1 GiB"),
+            (LogicalStateScripts.claudePathTooLong, "Claude Code", "路径过长"),
+            (LogicalStateScripts.browserPathTooLong, "浏览器", "路径过长"),
         ] {
             for link in [false, true] {
                 let host = FakeBackupHost(config: config, vmState: .running)
@@ -1080,6 +1093,7 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertEqual(restoreHost?.vmState, .stopped)
         XCTAssertGreaterThanOrEqual(restoreHost?.stopCount ?? 0, 1)
         XCTAssertNil(restoreHost?.currentPermit)
+        XCTAssertEqual(restoreHost?.exportSteps, ["attach", "detach", "sweep", "resume", "stop", "finish"])
     }
 
     /// Issue #651: the 概览 warning stays away while the restore is running and shows for every unfinished one.
@@ -1363,6 +1377,85 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path))
     }
 
+    /// The sweep neither hides the original failure nor runs without a guest to run it in.
+    @MainActor
+    func testInterruptedOnlineExportSweepsOnceAndKeepsOriginalError() async throws {
+        struct Lost: Error {}
+        let config = try store.create(id: AccountID("sweeponline")!, displayName: "SweepOnline",
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        for stopped in [false, true] {
+            let host = FakeBackupHost(config: config, vmState: .running)
+            host.execHandler = { [unowned host] _, _ in
+                if stopped { host.vmState = .stopped }
+                throw Lost()
+            }
+            host.onSweep = { throw GuestExec.ExecError("sweep failed") }
+            do {
+                try await AccountBackupCoordinator.exportAccount(
+                    host: host, store: store, passphrase: UUID().uuidString, includeProxySecret: false,
+                    destinationURL: root.appendingPathComponent("lost.cchbackup"))
+                XCTFail("expected the original error")
+            } catch {
+                XCTAssertTrue(error is Lost, "\(error)")
+            }
+            XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "resume", "release-desktop"]
+                + (stopped ? [] : ["sweep"]) + ["finish"])
+        }
+    }
+
+    /// The guest learns which archives must be there. Losing one keeps the environment marked as unfinished.
+    @MainActor
+    func testRestoreRequiresEveryChosenArchive() async throws {
+        for (index, (hasBrowser, wantsBrowser)) in [(true, true), (true, false), (false, true)].enumerated() {
+            let inspected = try await makeClaudeOnlyInspectedBackup(source: "need\(index)", includeBrowser: hasBrowser)
+            let targetID = AccountID("need-target-\(index)")!
+            var command: [String]?
+            do {
+                _ = try await AccountBackupCoordinator.restoreAccount(
+                    inspected: inspected,
+                    options: .init(displayName: "Need \(index)", targetID: targetID, allowHostDirect: false,
+                                   restoreBrowserState: wantsBrowser),
+                    store: store, expectedGuestBuild: "deadbeef",
+                    makeRuntime: { cfg in
+                        let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                        rt.execHandler = { cmd, _ in
+                            command = cmd
+                            return LogicalStateScripts.unsafeArchive
+                        }
+                        return rt
+                    })
+                XCTFail("expected a failure")
+            } catch {}
+            let browser = hasBrowser && wantsBrowser
+            XCTAssertEqual(command, LogicalStateScripts.restore(
+                dir: AccountBackupCoordinator.guestTransferDir, restoreBrowser: browser,
+                requireClaude: true, requireBrowser: browser))
+            XCTAssertTrue(store.isRestorePending(targetID))
+        }
+    }
+
+    @MainActor
+    func testFullDiskOnRestoreExplainsTheNextStep() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "fullsrc")
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Full", targetID: AccountID("full-target")!, allowHostDirect: false, restoreBrowserState: true),
+                store: store, expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.execHandler = { _, _ in LogicalStateScripts.insufficientSpace }
+                    return rt
+                })
+            XCTFail("expected a failure")
+        } catch {
+            let message = UserErrorFormatter.message(error)
+            for part in ["磁盘空间不足", "同一份备份", "精简资料并重新导出", "删除该环境"] {
+                XCTAssertTrue(message.contains(part), message)
+            }
+        }
+    }
+
     @MainActor
     func testExportCancellationStopsTempVMAndCleansStagingWithoutDestination() async throws {
         let srcID = AccountID("cancelexp")!
@@ -1403,6 +1496,7 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertEqual(host.vmState, .stopped)
         XCTAssertGreaterThanOrEqual(host.stopCount, 1)
         XCTAssertNil(host.currentPermit)
+        XCTAssertEqual(host.exportSteps, ["attach", "detach", "resume", "sweep", "stop", "finish"])
         let runItems = (try? FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)) ?? []
         XCTAssertFalse(runItems.contains { $0.hasPrefix(AccountStore.backupStagingPrefix) })
     }

@@ -38,6 +38,17 @@ enum AccountBackupCoordinator {
     // Leave time for transfer setup and lease release on either side of execGuest.
     static let chromiumPauseTTLSecs = guestCommandTimeoutSecs + 60
 
+    /// guestd kills a cancelled script outright, so its own cleanup never runs. Bounded, unaffected by the
+    /// caller's cancellation, and never replaces the original failure: the next boot or backup sweeps again.
+    @MainActor
+    static func sweepGuestLeftovers(_ host: any BackupAccountHost) async {
+        guard host.vmState == .running else { return }
+        await Task { @MainActor in
+            let code = try? await host.execGuest(LogicalStateScripts.sweepLeftovers, timeout: 10)
+            if code == LogicalStateScripts.leftoversKept { NSLog("cchouse: kept a backup leftover that changed later") }
+        }.value
+    }
+
     static func archiveLimitError(_ code: Int32) -> BackupError? {
         let limit: String
         switch code {
@@ -48,7 +59,11 @@ enum AccountBackupCoordinator {
         case LogicalStateScripts.claudeCompressedTooLarge, LogicalStateScripts.browserCompressedTooLarge:
             limit = "压缩后超过 \(BackupContainer.defaultMaxEntryBytes >> 30) GiB"
         case LogicalStateScripts.insufficientSpace:
-            return .guestFailed("新环境的磁盘空间不足。请在原环境中精简资料后重新导出备份。")
+            return .guestFailed("新环境的磁盘空间不足，用同一份备份重试通常仍会失败。请先在原环境中精简资料并重新导出，再用新的备份恢复。")
+        case LogicalStateScripts.claudePathTooLong:
+            return .guestFailed("Claude Code 资料中有文件或文件夹的路径过长，无法恢复到其他环境。请在原环境中缩短名称或减少文件夹层级后重新导出。")
+        case LogicalStateScripts.browserPathTooLong:
+            return .guestFailed("浏览器资料中有文件或文件夹的路径过长，无法恢复到其他环境。请在原环境中清理不需要的网站数据或扩展后重新导出。")
         default:
             return nil
         }
