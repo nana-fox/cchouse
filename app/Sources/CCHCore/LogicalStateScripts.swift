@@ -66,11 +66,13 @@ public enum LogicalStateScripts {
         return birth
     def touched(path, root, resumed):
         # A script runs for at most 600 seconds. ctime, unlike mtime, is not copied from the source.
-        # An interrupted sweep refreshed the ctime of directories it deleted from, never that of files.
+        # An interrupted sweep refreshed the ctime of directories it deleted from, never that of anything else.
         limit = created(path, root) + 900
         for parent, dirs, files in os.walk(path, onerror=fail):
-            for name in files if resumed else dirs + files:
-                if os.lstat(os.path.join(parent, name)).st_ctime > limit:
+            for name in dirs + files:
+                # `dirs` also lists links to directories.
+                info = os.lstat(os.path.join(parent, name))
+                if info.st_ctime > limit and not (resumed and stat.S_ISDIR(info.st_mode)):
                     return True
         return False
     layouts = {

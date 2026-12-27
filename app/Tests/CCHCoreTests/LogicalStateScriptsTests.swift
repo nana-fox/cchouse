@@ -603,7 +603,7 @@ final class LogicalStateScriptsTests: XCTestCase {
         for name in ["Plain1", "Added1", "Edited", "Tidied"] {
             stages[name] = try makeStage(".cch-backup." + name, in: guestHome, entries: [deep, "chromium"])
         }
-        for name in ["Swaps1", "Resume", "Resum2"] {
+        for name in ["Swaps1", "Resume", "Resum2", "Resum3"] {
             stages[name] = try makeStage(".cch-backup." + name, in: guestHome, entries: ["claude", "chromium"])
         }
         let added = stages["Added1"]!.appendingPathComponent(deep + "/draft.md")
@@ -623,16 +623,17 @@ final class LogicalStateScriptsTests: XCTestCase {
         let replaced = stages["Swaps1"]!
         try Data("mine".utf8).write(to: replaced.appendingPathComponent("claude/data"), options: .atomic)
         try FileManager.default.moveItem(at: replaced.appendingPathComponent("chromium"), to: tmpRoot.appendingPathComponent("moved-2"))
-        // Marked by an interrupted sweep. Refreshed directories are its own doing, a new file is not.
-        for name in ["Resume", "Resum2"] {
+        // Marked by an interrupted sweep. Refreshed directories are its own doing, a new file or link is not.
+        for name in ["Resume", "Resum2", "Resum3"] {
             try FileManager.default.removeItem(at: stages[name]!.appendingPathComponent("claude/data"))
             XCTAssertEqual(chmod(stages[name]!.path, 0o1700), 0)
         }
         try Data("mine".utf8).write(to: stages["Resum2"]!.appendingPathComponent("claude/draft.md"))
+        try FileManager.default.createSymbolicLink(at: stages["Resum3"]!.appendingPathComponent("claude/project"), withDestinationURL: tmpRoot)
 
         // ctime cannot be set, so judge with a two-second window instead of waiting 15 minutes.
         XCTAssertEqual(try runShell(sweep).code, LogicalStateScripts.leftoversKept)
-        XCTAssertEqual(try self.stages(in: guestHome), [".cch-backup.Added1", ".cch-backup.Edited", ".cch-backup.Resum2", ".cch-backup.Swaps1", ".cch-backup.Tidied"])
+        XCTAssertEqual(try self.stages(in: guestHome), [".cch-backup.Added1", ".cch-backup.Edited", ".cch-backup.Resum2", ".cch-backup.Resum3", ".cch-backup.Swaps1", ".cch-backup.Tidied"])
         XCTAssertEqual(try String(contentsOf: added, encoding: .utf8), "new draft")
         XCTAssertEqual(try String(contentsOf: edited, encoding: .utf8), "edit")
         XCTAssertTrue(FileManager.default.fileExists(atPath: stages["Added1"]!.appendingPathComponent(deep + "/data").path))
