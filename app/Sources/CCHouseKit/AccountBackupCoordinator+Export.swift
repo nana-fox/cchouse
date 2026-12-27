@@ -301,7 +301,7 @@ extension AccountBackupCoordinator {
                 guard rename(sealedURL.path, destinationURL.path) == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-                await Task.detached { BackupContainer.syncFolder(of: destinationURL) }.value
+                try await Task.detached { try BackupContainer.syncFolder(of: destinationURL) }.value
             } catch {
                 if let failure = error as? PauseFailure {
                     await stopVM()

@@ -369,7 +369,12 @@ final class BackupContainerTests: XCTestCase {
         for (code, expected) in [(ENOTSUP, 0), (EINVAL, 0), (ENOTTY, 0), (EIO, -1), (ENOSPC, -1), (EDQUOT, -1)] as [(Int32, Int32)] {
             XCTAssertEqual(BackupContainer.syncToDisk(fd) { _ in errno = code; return -1 }, expected, "\(code)")
         }
-        BackupContainer.syncFolder(of: tmpRoot.appendingPathComponent("missing/file"))
+        try BackupContainer.syncFolder(of: tmpRoot.appendingPathComponent("sync"))
+        try BackupContainer.syncFolder(of: tmpRoot.appendingPathComponent("missing/file"))
+        try BackupContainer.syncFolder(of: tmpRoot.appendingPathComponent("sync")) { _ in errno = ENOTSUP; return -1 }
+        XCTAssertThrowsError(try BackupContainer.syncFolder(of: tmpRoot.appendingPathComponent("sync")) { _ in errno = EIO; return -1 }) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .unconfirmedSave)
+        }
     }
 
     func testManifestInvariants() throws {

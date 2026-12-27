@@ -397,7 +397,11 @@ public enum LogicalStateScripts {
             if isinstance(err, FileNotFoundError) and getattr(err, "filename", None) != src:
                 return
             source_error(err)
+        staged = {}
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
+            here = probe(root)
+            if here:
+                staged[root] = (here.st_dev, here.st_ino)
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             rel = os.path.relpath(root, src)
             target_dir = dst if rel == "." else os.path.join(dst, rel)
@@ -415,6 +419,7 @@ public enum LogicalStateScripts {
                 charge(size)
                 try:
                     shutil.copy2(sp, dp)
+                    staged[sp] = (info.st_dev, info.st_ino)
                 except FileNotFoundError:
                     count -= 1
                     total -= size
@@ -425,15 +430,16 @@ public enum LogicalStateScripts {
                     continue
 
         \(createdFunction)
-        # A rename during the copy can hide a file under both its names. Whatever is older than the copy
-        # and still there must have been staged. Files created meanwhile, or deleted, do not count.
+        # A rename during the copy can hide a file under both its names, or put it over one already copied.
+        # Whatever is older than the copy and still there must itself have been staged under this name.
+        # Files created meanwhile, or deleted, do not count.
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             for name in dirs + files:
                 sp = os.path.join(root, name)
                 info = probe(sp)
                 if info is None or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                     continue
-                if os.path.lexists(os.path.join(dst, os.path.relpath(sp, src))):
+                if staged.get(sp) == (info.st_dev, info.st_ino):
                     continue
                 try:
                     if created(sp, info) > started:
@@ -595,9 +601,17 @@ public enum LogicalStateScripts {
           fi
         fi
 
-        if [ "$CLAUDE_RECORD" != - ]; then mv -f "$DEST/\(claudeArchiveName).part" "$DEST/\(claudeArchiveName)"; fi
-        if [ "$BROWSER_RECORD" != - ]; then mv -f "$DEST/\(browserArchiveName).part" "$DEST/\(browserArchiveName)"; fi
-        printf '%s\\n' "$CLAUDE_RECORD" "$BROWSER_RECORD" > "$DEST/\(archiveManifestName)"
+        # The share is on the Mac's disk, not the environment's.
+        on_share() {
+          on_target "$@" && return 0
+          [ "$FAILED" != \(sourceDiskFull) ] || FAILED=\(hostDiskFull)
+          exit $FAILED
+        }
+        # Not the shell's own printf, which reports a full disk as a plain I/O error.
+        write_manifest() { /usr/bin/printf '%s\\n' "$CLAUDE_RECORD" "$BROWSER_RECORD" > "$DEST/\(archiveManifestName)"; }
+        if [ "$CLAUDE_RECORD" != - ]; then on_share mv -f "$DEST/\(claudeArchiveName).part" "$DEST/\(claudeArchiveName)"; fi
+        if [ "$BROWSER_RECORD" != - ]; then on_share mv -f "$DEST/\(browserArchiveName).part" "$DEST/\(browserArchiveName)"; fi
+        on_share write_manifest
         sync
         [ "$CLAUDE_RECORD$BROWSER_RECORD" != "--" ] || exit \(nothingToKeep)
         """]

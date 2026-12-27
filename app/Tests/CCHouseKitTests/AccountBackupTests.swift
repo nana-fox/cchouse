@@ -1442,7 +1442,7 @@ final class AccountBackupTests: XCTestCase {
     func testLinkCopyGoesOnlyAfterEverythingWasRestored() async throws {
         let dlStore = BackupLinkDownloadStore(paths: store.paths)
         let linkID = "GuestLink12345678901"
-        for (index, (browser, code)) in [(true, 0), (false, 0), (true, LogicalStateScripts.verifyFailed)].enumerated() {
+        for (index, (browser, code)) in [(true, 0), (false, 0), (true, LogicalStateScripts.verifyFailed), (true, 0)].enumerated() {
             try dlStore.ensureDirectory(for: linkID)
             try Data("copy".utf8).write(to: dlStore.completeURL(for: linkID))
             let inspected = try await makeClaudeOnlyInspectedBackup(source: "copy\(index)", includeBrowser: true)
@@ -1454,6 +1454,8 @@ final class AccountBackupTests: XCTestCase {
                 makeRuntime: { cfg in
                     let rt = FakeBackupHost(config: cfg, vmState: .stopped)
                     rt.execHandler = { _, _ in code }
+                    // The last run is cancelled when only shutting down the temporary boot is left.
+                    if index == 3 { rt.onStop = { rt.cancelHandler?() } }
                     return rt
                 })
             XCTAssertEqual(store.isRestorePending(AccountID("copy-target-\(index)")!), code != 0)

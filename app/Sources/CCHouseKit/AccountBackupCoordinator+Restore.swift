@@ -349,7 +349,8 @@ extension AccountBackupCoordinator {
                 try store.clearRestorePending(config.id)
                 await cleanupGuestPhase()
                 inspected.cleanup()
-                if let finishedLinkID { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
+                // Cancelled while the environment was shutting down: it is complete, but the copy stays.
+                if let finishedLinkID, !Task.isCancelled { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
                 return config
             } catch {
                 await cleanupGuestPhase()

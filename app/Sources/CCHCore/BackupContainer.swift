@@ -314,6 +314,8 @@ public enum BackupContainer {
         case invalidManifest(String)
         /// No room where the backup is being saved, or on the Mac disk it is being unpacked to.
         case destinationFull, stagingFull
+        /// The backup is in place, but the disk failed while recording its name.
+        case unconfirmedSave
         case ioError(String)
 
         public var description: String {
@@ -330,6 +332,7 @@ public enum BackupContainer {
             case .digestMismatch(let what): return "备份内容校验失败（\(what)摘要不匹配）"
             case .invalidManifest(let msg): return "备份清单无效：\(msg)"
             case .destinationFull: return "存放备份的磁盘空间不足。请清理空间，或把备份保存到其他磁盘。"
+            case .unconfirmedSave: return "备份文件已写入，但磁盘报错，无法确认是否保存妥当。请检查磁盘，把备份另存到其他磁盘，核对前不要删除原环境。"
             case .stagingFull: return "Mac 磁盘空间不足，无法展开备份。请清理空间后重试。"
             case .ioError(let msg): return "备份文件读写失败：\(msg)"
             }
@@ -593,7 +596,6 @@ public enum BackupContainer {
             throw writeError("落盘备份文件失败", full: .destinationFull)
         }
         committed = true
-        syncFolder(of: destinationURL)
     }
 
     // MARK: - Open (Verify + Decrypt in Single Pass)
@@ -1037,16 +1039,20 @@ public enum BackupContainer {
     /// support a full sync fall back to `fsync`; a full sync that really failed does not.
     static func syncToDisk(_ fd: Int32, full: (Int32) -> Int32 = { fcntl($0, F_FULLFSYNC) }) -> Int32 {
         if full(fd) == 0 { return 0 }
-        return [EIO, ENOSPC, EDQUOT].contains(errno) ? -1 : fsync(fd)
+        return diskFailures.contains(errno) ? -1 : fsync(fd)
     }
 
-    /// Makes a rename survive a power cut. The file is complete under its new name either way, so a
-    /// volume that cannot sync folders is not a failure.
-    public static func syncFolder(of url: URL) {
+    private static let diskFailures: Set<Int32> = [EIO, ENOSPC, EDQUOT]
+
+    /// Makes a rename survive a power cut. Volumes that cannot open or sync folders are not a failure.
+    public static func syncFolder(of url: URL) throws { try syncFolder(of: url, sync: { syncToDisk($0) }) }
+
+    static func syncFolder(of url: URL, sync: (Int32) -> Int32) throws {
         let fd = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        _ = syncToDisk(fd)
+        let result = fd >= 0 ? sync(fd) : -1
+        let code = errno
+        if fd >= 0 { close(fd) }
+        if result != 0, diskFailures.contains(code) { throw Error.unconfirmedSave }
     }
 
     private static func writeError(_ what: String, full: Error) -> Error {

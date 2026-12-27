@@ -1053,6 +1053,48 @@ final class LogicalStateScriptsTests: XCTestCase {
         }
     }
 
+    /// The same, onto the name of a file already copied: only the older content would be in the backup.
+    func testBackupCopiesAgainWhenAFileMovesOntoACopiedOne() throws {
+        let projects = guestHome.appendingPathComponent(".claude/projects")
+        for folder in ["one", "two"] {
+            let url = projects.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(folder.utf8).write(to: url.appendingPathComponent("session.jsonl"))
+        }
+        let log = tmpRoot.appendingPathComponent("attempts")
+        try Data().write(to: log)
+        Thread.sleep(forTimeInterval: 0.05)
+        let command = try inject("""
+        import os, shutil, sys
+        projects, log = sys.argv[1] + "/projects/", "\(log.path)"
+        moves = [] if os.path.getsize(log) else ["pending"]
+        with open(log, "a") as f:
+            f.write("x")
+        real_copy2 = shutil.copy2
+        def copy2(source, target, *args, **kwargs):
+            result = real_copy2(source, target, *args, **kwargs)
+            if moves:
+                moves.clear()
+                there = "two" if source.endswith("one/session.jsonl") else "one"
+                os.rename(projects + there + "/session.jsonl", source)
+            return result
+        shutil.copy2 = copy2
+        """, after: stageMarker, in: LogicalStateScripts.backup(dir: shareDir.path))
+        XCTAssertEqual(try runShell(command).code, 0)
+        XCTAssertEqual(try Data(contentsOf: log).count, 2)
+        let restored = tmpRoot.appendingPathComponent("restored", isDirectory: true)
+        try FileManager.default.createDirectory(at: restored, withIntermediateDirectories: true)
+        XCTAssertEqual(try runShell(LogicalStateScripts.restore(dir: shareDir.path), home: restored).code, 0)
+        var found = 0
+        for folder in ["one", "two"] {
+            let path = ".claude/projects/\(folder)/session.jsonl"
+            guard let kept = try? Data(contentsOf: guestHome.appendingPathComponent(path)) else { continue }
+            found += 1
+            XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent(path)), kept)
+        }
+        XCTAssertEqual(found, 1)
+    }
+
     /// An error while looking at a login database used to read as "empty", leaving only the bookmarks.
     func testBackupFailsWhenADatabaseCannotBeExamined() throws {
         let profile = guestHome.appendingPathComponent(".config/chromium/Default")
@@ -1115,6 +1157,16 @@ final class LogicalStateScriptsTests: XCTestCase {
                 command[2] = "\(tool)() { echo '\(tool): \(text)' >&2; return 1; }\n" + command[2]
                 try check(command, expected, "\(tool): \(text)")
             }
+        }
+        for (text, expected) in [("No space left on device", LogicalStateScripts.hostDiskFull), ("Input/output error", failed)] {
+            var command = original
+            command[2] = "mv() { echo 'mv: \(text)' >&2; return 1; }\n" + command[2]
+            XCTAssertEqual(try runShell(command).code, expected, "mv: \(text)")
+            command = original
+            command[2] = "broken() { echo 'printf: \(text)' >&2; return 1; }\n"
+                + command[2].replacingOccurrences(of: "/usr/bin/printf", with: "broken")
+            XCTAssertNotEqual(command[2].range(of: "broken '"), nil)
+            XCTAssertEqual(try runShell(command).code, expected, "manifest: \(text)")
         }
         XCTAssertEqual(try runShell(original).code, 0)
     }
