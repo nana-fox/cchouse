@@ -323,6 +323,98 @@ final class VMResourcePlanTests: XCTestCase {
         }
     }
 
+    /// `cch start` / `cch stop` can change the environment while the install alert is open.
+    func testInstallConfirmationFollowsAnEnvironmentThatChangedWhileItWasOpen() async throws {
+        func withPrompt(running: Bool, _ body: (AppModel, AccountRuntime, DesktopOpenPrompt, () -> [VMBootPurpose]) async throws -> Void) async throws {
+            let fixture = try makeDesktopAppModelFixture(cpus: 2, memoryMiB: 3072)
+            defer { fixture.dispose() }
+            let model = fixture.model, rt = fixture.runtime
+            let old = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: rt.paths.disk(rt.id)), neverAdmitted: true)
+            try old.writeRenumberedLegacy(to: rt.paths.accountDesktopAppsFile(rt.id))
+            rt.desktopApps.refreshRegistration()
+            var purposes = [VMBootPurpose]()
+            rt.hostMemoryPressure = { .normal }
+            rt.onStartVMForTesting = { _, purpose, completion in
+                purposes.append(purpose)
+                completion?(.failure(CancellationError()))
+                return true
+            }
+            rt.onStopForTesting = { $0() }
+            if running { boot(rt) }
+            model.requestDesktopOpen(rt)
+            guard case .desktopOpen(let prompt)? = model.dialog else { return XCTFail("missing installation confirmation") }
+            XCTAssertNotNil(prompt.grant)
+            XCTAssertEqual(prompt.needsRestart, running)
+            try await body(model, rt, prompt) { purposes }
+        }
+        func boot(_ rt: AccountRuntime) {
+            rt.vmState = .running
+            rt.readyVM = UUID()
+            rt.bootedMode = .hostDirect
+        }
+        /// SwiftUI runs the button action first and clears the alert binding afterwards.
+        func press(_ prompt: DesktopOpenPrompt, _ model: AppModel) async throws {
+            model.acceptDesktopOpen(prompt, install: true)
+            model.dialog = nil
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        // Stopped, then started elsewhere: ask again, now mentioning the restart, and install after that.
+        try await withPrompt(running: false) { model, rt, prompt, purposes in
+            boot(rt)
+            try await press(prompt, model)
+            XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)]?.failure)
+            XCTAssertEqual(purposes(), [], "a restart needs its own consent")
+            guard case .desktopOpen(let next)? = model.dialog else { return XCTFail("expected a new confirmation") }
+            XCTAssertTrue(next.needsRestart)
+            XCTAssertEqual(next.sourceVM, rt.readyVM)
+            XCTAssertTrue(next.message.contains("需要重启"), next.message)
+            try await press(next, model)
+            XCTAssertEqual(purposes(), [.desktopApp])
+        }
+        // Running, then restarted elsewhere: the consent was for the previous boot.
+        try await withPrompt(running: true) { model, rt, prompt, purposes in
+            boot(rt)
+            try await press(prompt, model)
+            XCTAssertEqual(purposes(), [])
+            guard case .desktopOpen(let next)? = model.dialog else { return XCTFail("expected a new confirmation") }
+            XCTAssertEqual(next.sourceVM, rt.readyVM)
+        }
+        // Running, then stopped elsewhere: no restart is needed any more.
+        try await withPrompt(running: true) { model, rt, prompt, purposes in
+            rt.vmState = .stopped
+            rt.readyVM = nil
+            try await press(prompt, model)
+            guard case .desktopOpen(let next)? = model.dialog else { return XCTFail("expected a new confirmation") }
+            XCTAssertFalse(next.needsRestart)
+            try await press(next, model)
+            XCTAssertEqual(purposes(), [.desktopApp])
+        }
+        // The network paused meanwhile, in the same boot or after one started elsewhere: name the reason.
+        for running in [true, false] {
+            try await withPrompt(running: running) { model, rt, prompt, purposes in
+                if !running { boot(rt) }
+                rt.holdForUser = true
+                XCTAssertTrue(rt.pluginNetworkPaused)
+                try await press(prompt, model)
+                XCTAssertNil(model.dialog)
+                XCTAssertEqual(model.toast?.message, "暂时不能安装：已暂停联网。请处理后重试")
+                XCTAssertEqual(purposes(), [])
+            }
+        }
+        // Still starting or stopping: say what to do instead of closing silently.
+        for state in [AccountRuntime.VMState.starting, .stopping] {
+            try await withPrompt(running: false) { model, rt, prompt, purposes in
+                rt.vmState = state
+                try await press(prompt, model)
+                XCTAssertNil(model.dialog)
+                XCTAssertEqual(model.toast?.message, "环境状态已变化，请等启动或关机完成后重试")
+                XCTAssertEqual(purposes(), [])
+                rt.vmState = .stopped
+            }
+        }
+    }
+
     func testStoppedLightAccountFirstInstallBootsDirectlyWithDesktopResources() async throws {
         let fixture = try makeDesktopAppModelFixture(cpus: 2, memoryMiB: 3072)
         defer { fixture.dispose() }

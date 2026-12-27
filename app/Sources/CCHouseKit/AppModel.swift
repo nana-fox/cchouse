@@ -1438,7 +1438,7 @@ final class AppModel: ObservableObject {
     }
 
     /// SwiftUI clears the alert binding after the button action returns.
-    func presentSpaceDialog(_ next: Dialog, for rt: AccountRuntime) {
+    func presentFollowUpDialog(_ next: Dialog, for rt: AccountRuntime) {
         guard dialog != nil else { dialog = next; return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isQuitting, self.canPresentGlobalSheet, self.runtime(rt.id) === rt else { return }
@@ -1449,7 +1449,7 @@ final class AppModel: ObservableObject {
 
     private func startFromInterface(_ rt: AccountRuntime, announce: Bool) {
         if rt.vmState == .stopped, case .critical(let bytes) = refreshHostDiskSpace() {
-            presentSpaceDialog(.lowDiskSpaceStart(rt, bytes, .environment(announce: announce)), for: rt)
+            presentFollowUpDialog(.lowDiskSpaceStart(rt, bytes, .environment(announce: announce)), for: rt)
             return
         }
         bootFromInterface(rt, announce: announce, confirmed: false)
@@ -1778,7 +1778,7 @@ final class AppModel: ObservableObject {
 
     func reset(_ rt: AccountRuntime) {
         if case .critical = refreshHostDiskSpace() {
-            presentSpaceDialog(.error(HostDiskSpaceGuard.cloneRefusal), for: rt)
+            presentFollowUpDialog(.error(HostDiskSpaceGuard.cloneRefusal), for: rt)
             return
         }
         guard lifecycleAllowed(rt), baseAvailable, !baseBlocksAccountActions else { return }
@@ -1906,6 +1906,17 @@ final class AppModel: ObservableObject {
         if !rt.config.samePath,
            rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.approves(snap) }) {
             showToast("已在列表中"); return false
+        }
+        // A second record would come with a new name and read-write access. Reauthorizing keeps the record.
+        let recorded = rt.config.sharedFolders.filter { $0.hostPath == snap.realPath }
+        if let replaced = recorded.first, !recorded.contains(where: { $0.approves(snap) }) {
+            let name = (replaced.hostPath as NSString).lastPathComponent
+            // Earlier versions did add a second record. Neither can be reauthorized while the other exists.
+            dialog = .error(recorded.count > 1
+                ? "「\(name)」在列表中有多条记录。请对照终端路径移除多余的，再点保留那条右侧的「重新授权」。"
+                : "「\(name)」已在列表中，需要重新授权。请点它右侧的「重新授权」，名称和读写权限不变。")
+            Task { await rt.refreshFolderIdentities() }
+            return false
         }
         let sensitive = FolderPolicy.warning(for: snap, dataRoot: store.paths.root.path)
         if let sensitive, sensitive.isBlocking { dialog = .error(sensitive.message); return false }

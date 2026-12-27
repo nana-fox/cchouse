@@ -76,7 +76,7 @@ struct OverviewView: View {
         }
     }
 
-    static let restorePendingNote = "备份恢复未完成，登录状态可能不完整。需要重新恢复时，从环境菜单删除后再恢复。"
+    static let restorePendingNote = "备份恢复未完成，资料可能不完整。可以用原备份另建环境重试，核对资料后再决定是否删除这个环境。"
 }
 
 extension AccountRuntime {

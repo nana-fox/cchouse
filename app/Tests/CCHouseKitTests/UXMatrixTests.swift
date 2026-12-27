@@ -1885,7 +1885,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["apps-failed-none-installed"]?.serviceRetry, true)
         XCTAssertEqual(byID["apps-failed-none-installed"]?.applicationStatus, "无法连接")
         XCTAssertEqual(byID["apps-failed-cached"]?.applicationStatus, "无法连接")
-        XCTAssertEqual(byID["apps-unreadable"]?.applicationStatus, "无法读取已安装的应用")
+        XCTAssertEqual(byID["apps-unreadable"]?.applicationStatus, "无法读取已安装的应用，请检查数据目录和上级目录的权限")
         for id in ["apps-unsupported", "apps-outdated"] {
             let item = try XCTUnwrap(byID[id]?.application.first)
             XCTAssertTrue(item.actionTitle.isEmpty)

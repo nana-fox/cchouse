@@ -22,7 +22,7 @@
 | disk-mismatch-running | 1 | 环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。 | 关机 | disabled | hidden | 1 |
 | disk-mismatch-stopped | 1 | 环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。 | 导出备份… | disabled | hidden | 1 |
 | disk-mismatch-exporting | 1 | 正在导出备份 | — | disabled | hidden | 0 |
-| library-unreadable | 1 | 无法读取已安装的应用 | 重试 | disabled | available | 1 |
+| library-unreadable | 1 | 无法读取已安装的应用，请检查数据目录和上级目录的权限 | 重试 | disabled | available | 1 |
 | record-unreadable | 1 | 应用状态无法读取 | — | disabled | disabled | 1 |
 | revoked | 1 | 此版本已停用 | — | disabled | available | 0 |
 | revoked-replacement | 1 | 此版本已停用 | — | chooseUpdate | hidden | 0 |

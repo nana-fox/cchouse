@@ -189,7 +189,7 @@
 
     ],
     "applicationRetry" : true,
-    "applicationStatus" : "无法读取已安装的应用",
+    "applicationStatus" : "无法读取已安装的应用，请检查数据目录和上级目录的权限",
     "applicationStatusIsError" : true,
     "applicationVisible" : true,
     "id" : "apps-unreadable",

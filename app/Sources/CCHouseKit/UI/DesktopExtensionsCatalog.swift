@@ -426,7 +426,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                      progress: DesktopArtifactStore.DownloadProgress? = nil,
                      account: AccountContext? = nil) -> ExtensionsSheetSpec {
         guard let library else {
-            return .init(status: "无法读取已安装的应用", statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
+            return .init(status: DesktopAppUX.libraryUnreadable, statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
         }
         let installing = progress.map {
             [DesktopGuest.appID: ExtensionsSheetSpec.progress(received: Int64($0.receivedBytes), total: Int64($0.totalBytes))]

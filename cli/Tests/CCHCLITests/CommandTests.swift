@@ -190,6 +190,15 @@ final class CommandTests: XCTestCase {
         XCTAssertFalse(Command.usage.contains("宿主"))
         XCTAssertFalse(Command.usage.contains("--require-cgroup-reap"))
         XCTAssertTrue(Command.usage.contains("共享并在这里运行？[Y/n]"))
+        // `cch p` alone shows help. Only `ls` lists the extensions.
+        XCTAssertEqual(try? Command.parse(["p"]).get(), .plugin(.help))
+        XCTAssertEqual(try? Command.parse(["plugin"]).get(), .plugin(.help))
+        XCTAssertEqual(try? Command.parse(["p", "ls"]).get(), .plugin(.list))
+        XCTAssertEqual(try? Command.parse(["plugin", "ls"]).get(), .plugin(.list))
+        for usage in [Command.usage, PluginCommand.usage] {
+            XCTAssertTrue(usage.contains("（也可用 cch p ls）"), usage)
+            XCTAssertFalse(usage.contains("别名 cch p"), usage)
+        }
         XCTAssertFalse(PluginCommand.usage.contains("宿主"))
         XCTAssertTrue(Command.ParseError.missingAccount("use").description.contains("环境 ID"))
         XCTAssertTrue(Command.ParseError.missingAccount("use").description.contains("cch list"))
@@ -495,6 +504,11 @@ final class CommandTests: XCTestCase {
                        "尚未设置默认环境。用 cch use <环境 ID> 设置（运行 cch list 查看）。")
         XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: nil),
                        "尚未设置默认环境：先运行 cch use <环境 ID>（运行 cch list 查看），或在 cchouse 环境菜单点「设为命令行默认环境」。")
+    }
+
+    func testEmptyListAsksToFinishSetupBeforeCreating() {
+        // The app cannot create an environment until its components are ready.
+        XCTAssertEqual(ListFormat.render([]), "还没有环境。请先打开 cchouse 完成准备并创建第一个环境。")
     }
 
     func testStartFormatReflectsOfflineState() throws {
