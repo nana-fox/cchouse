@@ -136,6 +136,19 @@ run_case(
     stderr=b"child stderr\n",
     status=7,
 )
+# A timer forked by the watchdog is orphaned whenever cleanup runs before that fork, which a loaded
+# machine does often enough to fail a release. The watchdog must be the timer itself.
+run_case(
+    "watchdog has no timer child",
+    r"""
+timeout_run 8 /bin/bash -c '
+  /bin/sleep 0.3
+  group=$(/bin/ps -o pgid= -p $$ | tr -d " ")
+  /bin/ps -axo pgid=,comm= | awk -v group="$group" "\$1 == group && \$2 ~ /sleep\$/ {print \"timer child\"}"
+'
+""",
+    stdout=b"",
+)
 run_case(
     "200 immediate exits racing watchdog startup",
     r'''
