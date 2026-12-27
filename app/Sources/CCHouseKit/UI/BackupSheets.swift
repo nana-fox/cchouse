@@ -988,7 +988,7 @@ final class RestoreFlow: ObservableObject {
     @Published var selectedURL: URL? {
         didSet {
             if let url = selectedURL {
-                activeLinkID = nil
+                activeCopy = nil
                 sourceInput = url.lastPathComponent
                 sourceError = nil
             }
@@ -1009,8 +1009,8 @@ final class RestoreFlow: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
     private var isDismissed = false
-    /// The link the current backup came from, nil for a local file.
-    private var activeLinkID: String?
+    /// The downloaded copy the current backup is read from, nil for a local file.
+    private var activeCopy: BackupLinkDownloadStore.LocalCopy?
 
     init(model: AppModel, phase: Phase = .pickFile, probeState: ProbeState = .idle,
          probeNode: @escaping ProbeNode = AccountBackupCoordinator.probeRestoreNode,
@@ -1098,7 +1098,7 @@ final class RestoreFlow: ObservableObject {
                 phase = .pickFile
                 return
             }
-            activeLinkID = parsed.linkID
+            activeCopy = nil
             phase = .verifyingLink
             let client = linkClient
             let transferToken = model.beginBackupTransfer(.downloading)
@@ -1130,6 +1130,8 @@ final class RestoreFlow: ObservableObject {
                         return
                     }
                     phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
+                    // Taken before reading, so a file swapped in later is never mistaken for the restored one.
+                    activeCopy = BackupLinkDownloadStore(paths: store.paths).localCopy(for: parsed.linkID)
                     let inspected = try await AccountBackupCoordinator.inspectBackup(
                         archiveURL: localArchive, passphrase: inputPassphrase, store: store
                     ) { [self] progress in
@@ -1174,7 +1176,7 @@ final class RestoreFlow: ObservableObject {
             return
         }
 
-        activeLinkID = nil
+        activeCopy = nil
         let fileURL = selectedURL ?? URL(fileURLWithPath: trimmedSource)
         phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
         model.beginBackupRead()
@@ -1263,7 +1265,7 @@ final class RestoreFlow: ObservableObject {
         let probe = probeState.probe
         let store = model.store
         let targetMajor = model.localChromiumMajor
-        let linkID = activeLinkID
+        let copy = activeCopy
         cancelProbe()
         phase = .restoring(inspected, .init(stage: .creatingAccount))
         model.beginBackupRead()
@@ -1276,7 +1278,7 @@ final class RestoreFlow: ObservableObject {
             do {
                 let config = try await AccountBackupCoordinator.restoreAccount(
                     inspected: inspected, options: opts, store: store, skipBackupNode: skipNode, probe: probe,
-                    targetBaseChromiumMajor: targetMajor, restoredLinkID: linkID,
+                    targetBaseChromiumMajor: targetMajor, restoredCopy: copy,
                     makeRuntime: { [model] config in model.added(config) },
                     onProgress: { [self] progress in
                         if !isDismissed { phase = .restoring(inspected, progress) }

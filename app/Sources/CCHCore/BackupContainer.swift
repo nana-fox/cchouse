@@ -822,6 +822,32 @@ public enum BackupContainer {
         )
     }
 
+    /// Whether the file can be the beginning of a longer backup. Only the last chunk is shorter than
+    /// `chunk_size`, so a file ending right after a short chunk is a whole backup of its own.
+    public static func isUnfinishedPrefix(_ url: URL) throws -> Bool {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        func read(_ count: Int, at offset: UInt64) throws -> Data {
+            try file.seek(toOffset: offset)
+            return try file.read(upToCount: count) ?? Data()
+        }
+        let start = try read(magic.count + 4, at: 0)
+        guard start.prefix(magic.count) == magic.prefix(start.count) else { return false }
+        guard start.count == magic.count + 4 else { return true }
+        let headerLen = Int(readBigEndianUInt32(Data(start.suffix(4))))
+        guard headerLen > 0, headerLen <= maxHeaderBytes else { return false }
+        let body = UInt64(start.count + headerLen)
+        guard size > body else { return true }
+        guard let header = try? jsonDecoder().decode(Header.self, from: read(headerLen, at: UInt64(start.count))),
+              (minChunkSize...maxChunkSize).contains(header.chunkSize) else { return false }
+        let frameOverhead = UInt64(4 + aeadTagByteCount)
+        let rest = (size - body) % (UInt64(header.chunkSize) + frameOverhead)
+        guard rest >= frameOverhead else { return true }
+        let length = UInt64(readBigEndianUInt32(try read(4, at: size - rest)))
+        return length + frameOverhead != rest
+    }
+
     /// Verifies the backup passphrase using only the container header and chunk 0.
     public static func verifyPassphrase(
         prefixData: Data,
