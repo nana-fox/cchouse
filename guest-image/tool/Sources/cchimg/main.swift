@@ -6,7 +6,7 @@ import Virtualization
 //   Boots the cloud image with a builder-only NAT NIC + NoCloud seed; succeeds when the guest prints
 //   CCH-PROVISIONED on hvc0 and powers off. (cchouse.app itself never has NAT.)
 // cchimg soak --disk D --efi E --serial-log L --write-secs N --kill-after M [--tag T]
-//   Boots a clone with NO network device, runs a fsync'd write workload through cch-guestd's PTY (vsock 1025),
+//   Boots a clone with an isolated NIC, runs a fsync'd write workload through cch-guestd's PTY (vsock 1025),
 //   force-stops the VM mid-write, boots again and verifies every fsync-acknowledged file plus the kernel log.
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -215,16 +215,31 @@ echo "SOAK-VERIFY files=$total checksum_rc=$bad kernel_errors=$( [ -n "$errs" ] 
 [ "$bad" -eq 0 ] && [ -z "$errs" ] && exit 0 || exit 1
 """#
 
+/// Without a NIC guestd enters maintenance mode and never listens on PTY port 1025.
+/// Keep the other end open until this boot stops. Nothing reads or forwards packets.
+func configureSoakNetwork(_ config: VZVirtualMachineConfiguration) throws -> FileHandle {
+    var pair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    let nic = VZVirtioNetworkDeviceConfiguration()
+    nic.attachment = VZFileHandleNetworkDeviceAttachment(
+        fileHandle: FileHandle(fileDescriptor: pair[0], closeOnDealloc: true))
+    config.networkDevices = [nic]
+    return FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+}
+
 func soak(_ a: Args) {
     let tag = a.map["tag"] ?? "vm"
     let serial = try! SerialTap(url: URL(fileURLWithPath: a.req("serial-log")))
     let writeSecs = a.int("write-secs", 120), killAfter = a.int("kill-after", 45)
-    func makeVM() -> VZVirtualMachine {
+    func makeVM() -> (VZVirtualMachine, FileHandle) {
         do {
             let c = try baseConfig(disk: a.req("disk"), efi: a.req("efi"), createEFI: false,
                                    cpus: a.int("cpus", 2), memMiB: a.int("mem-mib", 2048), serial: serial)
+            let peer = try configureSoakNetwork(c)
             try c.validate()
-            return VZVirtualMachine(configuration: c)
+            return (VZVirtualMachine(configuration: c), peer)
         } catch { die("config: \(error)") }
     }
     let d = Delegate()
@@ -235,7 +250,8 @@ func soak(_ a: Args) {
     }
 
     // Phase 1: boot, start writer, cut power after kill-after seconds.
-    let vm1 = makeVM(); vm1.delegate = d
+    let (vm1, writePeer) = makeVM()
+    vm1.delegate = d
     d.stopped = { _ in log("[\(tag)] vm stopped unexpectedly in write phase"); exit(1) }
     vm1.start { r in
         if case .failure(let e) = r { die("start: \(e)") }
@@ -249,8 +265,10 @@ func soak(_ a: Args) {
             d.stopped = nil
             vm1.stop { err in
                 if let err { die("force stop: \(err)") }
+                try? writePeer.close()
                 // Phase 2: boot again and verify.
-                let vm2 = makeVM(); vm2.delegate = d
+                let (vm2, verifyPeer) = makeVM()
+                vm2.delegate = d
                 d.stopped = { _ in log("[\(tag)] vm stopped unexpectedly in verify phase"); exit(1) }
                 vm2.start { r in
                     if case .failure(let e) = r { die("restart: \(e)") }
@@ -259,7 +277,10 @@ func soak(_ a: Args) {
                         let code: Int32 = { if case .success(let c) = r { return Int32(c) }; return 9 }()
                         log("[\(tag)] verify exit=\(code)")
                         // Clean shutdown so the next round starts from a consistent disk.
-                        d.stopped = { _ in exit(code) }
+                        d.stopped = { _ in
+                            try? verifyPeer.close()
+                            exit(code)
+                        }
                         try? vm2.requestStop()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { vm2.stop { _ in exit(code) } }
                     }

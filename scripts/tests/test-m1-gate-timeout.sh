@@ -7,6 +7,8 @@ timeout_function="$(awk '/^timeout_run\(\) \{/ {copy=1} copy {print} copy && /^\
 [ -n "$timeout_function" ]
 
 python3 -I - "$timeout_function" <<'PY'
+import contextlib
+import io
 import os
 import signal
 import subprocess
@@ -51,6 +53,23 @@ def kill_fixture_group(pid, *, grace=REAP_GRACE_SECONDS):
     return True
 
 
+def dump_fixture_group(pgid):
+    # PPID preserves the tree, PGID includes reparented timers. Never request argv.
+    print(f"Fixture {pgid} — PID PPID PGID STAT ELAPSED", file=sys.stderr, flush=True)
+    try:
+        rows = subprocess.check_output(
+            ["/bin/ps", "-axo", "pid=,ppid=,pgid=,stat=,etime="],
+            stderr=subprocess.DEVNULL, timeout=2, text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("process snapshot unavailable", file=sys.stderr, flush=True)
+        return
+    for row in rows.splitlines():
+        fields = row.split()
+        if len(fields) == 5 and fields[2] == str(pgid):
+            print(*fields, file=sys.stderr, flush=True)
+
+
 def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=sys.argv[1]):
     started = time.monotonic()
     timed_out = False
@@ -66,6 +85,7 @@ def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=
         elapsed = time.monotonic() - started
     except subprocess.TimeoutExpired:
         timed_out = True
+        dump_fixture_group(child.pid)
         raise SystemExit(f"FAIL: {name} did not complete within {deadline}s")
     finally:
         leaked = kill_fixture_group(child.pid, grace=0 if timed_out else REAP_GRACE_SECONDS)
@@ -172,13 +192,21 @@ timeout_run() {
 # On an idle machine an instant command can finish before the watchdog starts its timer, leaving no orphan.
 held = pipeline.replace(r"printf 'a\nb\n'", r"""/bin/bash -c '/bin/sleep 0.2; printf "a\nb\n"'""")
 assert held != pipeline
+diagnostics = io.StringIO()
 try:
-    run_fixture("pipeline held by an unfixed watchdog", held, limit=SINGLE_LIMIT, deadline=SINGLE_LIMIT,
-                function=unfixed.replace("@REDIRECT@", ""))
+    with contextlib.redirect_stderr(diagnostics):
+        run_fixture("pipeline held by an unfixed watchdog", held, limit=SINGLE_LIMIT, deadline=SINGLE_LIMIT,
+                    function=unfixed.replace("@REDIRECT@", ""))
 except SystemExit as error:
     assert "did not complete within" in str(error), error
 else:
     raise SystemExit("FAIL: the limits no longer catch a pipeline held until the timer")
+snapshot = diagnostics.getvalue().splitlines()
+assert snapshot and "PID PPID PGID STAT ELAPSED" in snapshot[0], snapshot
+assert len(snapshot) > 1, "no live fixture processes captured"
+for line in snapshot[1:]:
+    pid, ppid, pgid, state, elapsed = line.split()
+    assert pid.isdigit() and ppid.isdigit() and pgid == snapshot[0].split()[1], line
 print(f"PASS: a pipeline held by the unfixed watchdog exceeds {SINGLE_LIMIT}s")
 run_fixture(
     "leak detector catches a timer orphaned by an unfixed watchdog",
