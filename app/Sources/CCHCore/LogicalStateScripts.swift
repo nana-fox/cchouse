@@ -42,7 +42,7 @@ public enum LogicalStateScripts {
     public static let sweepLeftovers = ["/usr/bin/python3", "-I", "-c", sweepScript, "3"]
 
     private static let sweepScript = """
-    import fcntl, os, re, shutil, stat, sys, time
+    import fcntl, os, re, shutil, stat, subprocess, sys, time
     home = os.environ["HOME"]
     fd = int(sys.argv[2]) if len(sys.argv) > 2 else os.open(home, os.O_RDONLY)
     deadline = time.monotonic() + float(sys.argv[1])
@@ -56,19 +56,23 @@ public enum LogicalStateScripts {
             time.sleep(0.05)
     def fail(error):
         raise error
-    def touched(path, root):
+    def created(path, root):
+        # Unlike mtime and ctime, nothing the user does inside the stage moves its creation time.
+        birth = getattr(root, "st_birthtime", None)
+        if birth is None:
+            birth = int(subprocess.check_output(["/usr/bin/stat", "-c", "%W", path]))
+        if birth <= 0:
+            raise OSError("no creation time")
+        return birth
+    def touched(path, root, resumed):
         # A script runs for at most 600 seconds. ctime, unlike mtime, is not copied from the source.
-        # Tidying the top level moves the root's mtime, so the oldest copy limits the window as well.
-        # The displaced profile predates the script.
-        first, last = root.st_mtime, 0
+        # An interrupted sweep refreshed the ctime of directories it deleted from, never that of files.
+        limit = created(path, root) + 900
         for parent, dirs, files in os.walk(path, onerror=fail):
-            displaced = os.path.relpath(parent, path).split(os.sep)[0] == "old-chromium"
-            for name in dirs + files:
-                changed = os.lstat(os.path.join(parent, name)).st_ctime
-                last = max(last, changed)
-                if not displaced:
-                    first = min(first, changed)
-        return last > first + 900
+            for name in files if resumed else dirs + files:
+                if os.lstat(os.path.join(parent, name)).st_ctime > limit:
+                    return True
+        return False
     layouts = {
         "backup": [{"claude", "chromium"}],
         # Up to 0.1.54, and since.
@@ -90,11 +94,12 @@ public enum LogicalStateScripts {
             if (not any(entries <= layout for layout in layouts[match[1]])
                     or not all(stat.S_ISDIR(os.lstat(os.path.join(path, e)).st_mode) for e in entries)):
                 continue
-            # Deleting updates ctimes, so a stage already judged by an interrupted sweep carries a mark.
-            if stat.S_IMODE(root.st_mode) != doomed:
-                if touched(path, root):
-                    kept = True
-                    continue
+            # A stage already judged by an interrupted sweep carries a mark.
+            resumed = stat.S_IMODE(root.st_mode) == doomed
+            if touched(path, root, resumed):
+                kept = True
+                continue
+            if not resumed:
                 if "old-chromium" in entries:
                     # Killed between the two renames, the stage holds the only copy of the previous profile.
                     if not os.path.lexists(profile):
@@ -106,7 +111,7 @@ public enum LogicalStateScripts {
                         kept = True
                         continue
                 os.chmod(path, doomed)
-        except OSError:
+        except (OSError, ValueError, subprocess.SubprocessError):
             kept = True
             continue
         shutil.rmtree(path, ignore_errors=True)
@@ -223,23 +228,24 @@ public enum LogicalStateScripts {
         }
         trap cleanup EXIT
 
-        # The shell tests below read any error as "absent" and would leave a whole category out.
-        python3 -I - "$HOME" "$INC_BROWSER" <<'PY'
+        # `test -e` and `test -f` read any error as "absent" and would silently leave data out.
+        present() {
+          RC=0
+          python3 -I - "$1" <<'PY' || RC=$?
         import os, sys
-        home, browser = sys.argv[1:]
-        paths = [".claude.json", ".claude/.credentials.json"]
-        if browser == "1":
-            paths += [".config/chromium/" + p for p in (
-                "Default/Network/Cookies", "Default/Cookies", "Default/Login Data",
-                "Default/Login Data For Account", "Default/Web Data")]
-        for path in paths:
-            try:
-                os.lstat(os.path.join(home, path))
-            except (FileNotFoundError, NotADirectoryError):
-                pass
-            except OSError:
-                sys.exit(\(verifyFailed))
+        try:
+            os.lstat(sys.argv[1])
+        except (FileNotFoundError, NotADirectoryError):
+            sys.exit(3)
+        except OSError:
+            sys.exit(\(verifyFailed))
         PY
+          case "$RC" in
+            0) return 0 ;;
+            3) return 1 ;;
+            *) exit \(verifyFailed) ;;
+          esac
+        }
 
         cd "$HOME"
         pack_tgz() {
@@ -298,17 +304,17 @@ public enum LogicalStateScripts {
 
         CLAUDE_RECORD=-
         BROWSER_RECORD=-
-        if [ -f .claude.json ] || [ -d .claude ]; then
+        if present .claude.json || present .claude; then
           CLAUDE_STAGE="$STAGE/claude"
           mkdir -p "$CLAUDE_STAGE"
           pack_claude_stage() {
             rm -rf "$CLAUDE_STAGE"
             mkdir -p "$CLAUDE_STAGE"
-            if [ -f "$HOME/.claude.json" ]; then
+            if present "$HOME/.claude.json"; then
               [ "$(wc -c < "$HOME/.claude.json")" -le \(maxBytes) ] || exit \(claudeTooLarge)
               cp -p "$HOME/.claude.json" "$CLAUDE_STAGE/.claude.json"
             fi
-            if [ -d "$HOME/.claude" ]; then
+            if present "$HOME/.claude"; then
               python3 -I - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY'
         import os, shutil, sys
         src, dst = sys.argv[1], sys.argv[2]
@@ -369,7 +375,7 @@ public enum LogicalStateScripts {
           CLAUDE_RECORD=$(pack_tgz "$CLAUDE_STAGE" "$DEST/\(claudeArchiveName).part" claude)
         fi
 
-        if [ "$INC_BROWSER" = "1" ] && [ -e "$HOME/.config/chromium" ]; then
+        if [ "$INC_BROWSER" = "1" ] && present "$HOME/.config/chromium"; then
           if [ -L "$HOME/.config/chromium" ] || [ ! -d "$HOME/.config/chromium" ]; then exit \(unsafeSource); fi
           if [ -L "$HOME/.config/chromium/Default" ]; then exit \(unsafeSource); fi
           if [ -e "$HOME/.config/chromium/Default" ] && [ ! -d "$HOME/.config/chromium/Default" ]; then exit \(unsafeSource); fi
@@ -381,9 +387,10 @@ public enum LogicalStateScripts {
 
           for rel in "Default/Network/Cookies" "Default/Cookies" "Default/Login Data" "Default/Login Data For Account" "Default/Web Data"; do
             src_db="$PROF/$rel"
+            present "$src_db" || continue
             if [ -L "$src_db" ]; then exit \(unsafeSource); fi
-            if [ -e "$src_db" ] && [ ! -f "$src_db" ]; then exit \(unsafeSource); fi
-            if [ -f "$src_db" ] && [ -s "$src_db" ]; then
+            if [ ! -f "$src_db" ]; then exit \(unsafeSource); fi
+            if [ -s "$src_db" ]; then
               FOUND_BROWSER=1
               dst_db="$BSTAGE/$rel"
               mkdir -p "$(dirname "$dst_db")"
@@ -840,14 +847,16 @@ public enum LogicalStateScripts {
           if [ -e "$PROF" ]; then
             on_target mv "$PROF" "$RSTAGE/old-chromium" || exit $FAILED
             HAD_OLD_PROF=1
+            # From here the stage holds the only copy. Delete it only once a profile is back in place.
+            trap - EXIT
           fi
           if ! on_target mv "$BROWSER_STAGE" "$PROF"; then
             if [ "$HAD_OLD_PROF" = "1" ] && [ -e "$RSTAGE/old-chromium" ] && [ ! -e "$PROF" ]; then
-              # If it cannot go back now, keep the stage: it holds the only copy.
-              mv "$RSTAGE/old-chromium" "$PROF" || trap - EXIT
+              if mv "$RSTAGE/old-chromium" "$PROF"; then trap 'rm -rf "$RSTAGE"' EXIT; fi
             fi
             exit $FAILED
           fi
+          trap 'rm -rf "$RSTAGE"' EXIT
           on_target chmod 0700 "$PROF" || exit $FAILED
         fi
         sync

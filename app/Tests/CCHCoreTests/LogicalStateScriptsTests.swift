@@ -569,7 +569,6 @@ final class LogicalStateScriptsTests: XCTestCase {
         _ = try makeStage(".cch-restore.New55n", in: guestHome, entries: ["state", "browser"])
         // An interrupted sweep: judged before, half deleted, ctimes refreshed.
         let half = try makeStage(".cch-backup.Half00", in: guestHome, entries: ["claude"])
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-5000)], ofItemAtPath: half.path)
         XCTAssertEqual(chmod(half.path, 0o1700), 0)
         try FileManager.default.createDirectory(at: guestHome.appendingPathComponent(".config/chromium"), withIntermediateDirectories: true)
 
@@ -604,6 +603,9 @@ final class LogicalStateScriptsTests: XCTestCase {
         for name in ["Plain1", "Added1", "Edited", "Tidied"] {
             stages[name] = try makeStage(".cch-backup." + name, in: guestHome, entries: [deep, "chromium"])
         }
+        for name in ["Swaps1", "Resume", "Resum2"] {
+            stages[name] = try makeStage(".cch-backup." + name, in: guestHome, entries: ["claude", "chromium"])
+        }
         let added = stages["Added1"]!.appendingPathComponent(deep + "/draft.md")
         let edited = stages["Edited"]!.appendingPathComponent(deep + "/data")
         Thread.sleep(forTimeInterval: 3)
@@ -615,11 +617,22 @@ final class LogicalStateScriptsTests: XCTestCase {
         try Data("draft".utf8).write(to: stages["Tidied"]!.appendingPathComponent(deep + "/draft.md"))
         try FileManager.default.moveItem(at: stages["Tidied"]!.appendingPathComponent("chromium"),
                                          to: tmpRoot.appendingPathComponent("moved"))
-        let sweep = LogicalStateScripts.sweepLeftovers.map { $0.replacingOccurrences(of: "first + 900", with: "first + 2") }
+        let sweep = LogicalStateScripts.sweepLeftovers.map { $0.replacingOccurrences(of: "root) + 900", with: "root) + 2") }
+        XCTAssertNotEqual(sweep, LogicalStateScripts.sweepLeftovers)
+        // Every remaining ctime is late here: the file was replaced, then its only sibling moved away.
+        let replaced = stages["Swaps1"]!
+        try Data("mine".utf8).write(to: replaced.appendingPathComponent("claude/data"), options: .atomic)
+        try FileManager.default.moveItem(at: replaced.appendingPathComponent("chromium"), to: tmpRoot.appendingPathComponent("moved-2"))
+        // Marked by an interrupted sweep. Refreshed directories are its own doing, a new file is not.
+        for name in ["Resume", "Resum2"] {
+            try FileManager.default.removeItem(at: stages[name]!.appendingPathComponent("claude/data"))
+            XCTAssertEqual(chmod(stages[name]!.path, 0o1700), 0)
+        }
+        try Data("mine".utf8).write(to: stages["Resum2"]!.appendingPathComponent("claude/draft.md"))
 
         // ctime cannot be set, so judge with a two-second window instead of waiting 15 minutes.
         XCTAssertEqual(try runShell(sweep).code, LogicalStateScripts.leftoversKept)
-        XCTAssertEqual(try self.stages(in: guestHome), [".cch-backup.Added1", ".cch-backup.Edited", ".cch-backup.Tidied"])
+        XCTAssertEqual(try self.stages(in: guestHome), [".cch-backup.Added1", ".cch-backup.Edited", ".cch-backup.Resum2", ".cch-backup.Swaps1", ".cch-backup.Tidied"])
         XCTAssertEqual(try String(contentsOf: added, encoding: .utf8), "new draft")
         XCTAssertEqual(try String(contentsOf: edited, encoding: .utf8), "edit")
         XCTAssertTrue(FileManager.default.fileExists(atPath: stages["Added1"]!.appendingPathComponent(deep + "/data").path))
@@ -718,6 +731,40 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, 0)
         XCTAssertEqual(try stages(in: guestHome), [])
         XCTAssertEqual(try String(contentsOf: profile.appendingPathComponent("Local State"), encoding: .utf8), "previous")
+
+        // Something else took the place meanwhile, so putting it back is not even tried.
+        command[2] = command[2].replacingOccurrences(of: "echo \"mv: No space", with: "mkdir -p \"$2\"; echo \"mv: No space")
+        XCTAssertEqual(try runShell(command).code, LogicalStateScripts.insufficientSpace)
+        let stage = try XCTUnwrap(stages(in: guestHome).first)
+        XCTAssertEqual(try String(contentsOf: guestHome.appendingPathComponent(stage + "/old-chromium/Local State"), encoding: .utf8), "previous")
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, LogicalStateScripts.leftoversKept)
+        XCTAssertEqual(try stages(in: guestHome), [stage])
+    }
+
+    /// Access lost while the Claude archive is being packed must not leave browser data out.
+    func testBackupFailsWhenBrowserDataBecomesUnreadableMidway() throws {
+        try Data("{}".utf8).write(to: guestHome.appendingPathComponent(".claude.json"))
+        let profile = guestHome.appendingPathComponent(".config/chromium", isDirectory: true)
+        let network = profile.appendingPathComponent("Default/Network", isDirectory: true)
+        try FileManager.default.createDirectory(at: network, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: profile.appendingPathComponent("Local State"))
+        try runPython("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE cookies (encrypted_value BLOB)'); c.commit()",
+                      args: [network.appendingPathComponent("Cookies").path])
+        XCTAssertEqual(try runShell(LogicalStateScripts.backup(dir: shareDir.path)).code, 0)
+        for locked in [network, guestHome.appendingPathComponent(".config")] {
+            for url in try FileManager.default.contentsOfDirectory(at: shareDir, includingPropertiesForKeys: nil) {
+                try FileManager.default.removeItem(at: url)
+            }
+            var command = LogicalStateScripts.backup(dir: shareDir.path)
+            command[2] = """
+            python3() { case "$*" in *claude-home.tgz.part*) chmod 0600 '\(locked.path)';; esac; command python3 "$@"; }
+
+            """ + command[2]
+            let code = try runShell(command).code
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            XCTAssertEqual(code, LogicalStateScripts.verifyFailed, locked.lastPathComponent)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [])
+        }
     }
 
     /// The shell's `-e` reads EACCES as "absent", which used to drop a whole category.
