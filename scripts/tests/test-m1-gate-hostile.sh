@@ -115,7 +115,7 @@ mkdir "$work_area/guest"
 cat >"$work_area/guest/timeout" <<'SH'
 #!/bin/sh
 case "$*" in
-  "5 bash -c exec 3<>/dev/tcp/$FAKE_ODD" | "20 getent hosts $FAKE_ODD") exit "$FAKE_STATUS" ;;
+  "5 bash -c exec 3<>/dev/tcp/$FAKE_ODD" | "20 getent ahostsv4 $FAKE_ODD") exit "$FAKE_STATUS" ;;
   "5 bash -c exec 3<>/dev/tcp/"*) exit 124 ;;
 esac
 exit 99
@@ -128,6 +128,11 @@ for sample in 'tcp none 0 PASS closed' 'tcp 1.1.1.1/443 1 PASS closed' 'tcp 8.8.
     guest_cut_off fixture "$probe" closed open)"
   [[ "$got" == "$expected"* ]] || { echo "guest_cut_off $sample: $got" >&2; exit 1; }
 done
+# Without a control from the host, a guest that fails to connect proves nothing.
+got="$(timeout_run() { return 1; }; guest_on() { echo probe=1; }; guest_cut_off fixture tcp closed open)"
+[[ "$got" == 'BLOCKED closed'* ]]
+got="$(timeout_run() { [[ "$*" == *8.8.8.8/443 ]]; }; guest_on() { echo probe=1; }; guest_cut_off fixture tcp closed open)"
+[ "$got" = 'PASS closed' ]
 
 if [ "${CCH_HOSTILE:-0}" = 1 ]; then
   # Invoke the developer image's output guard directly. It must not write to this volume.

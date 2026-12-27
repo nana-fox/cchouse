@@ -437,16 +437,21 @@ guest_on() { # guest_on ACCT cmd… (run in the shared folder so cwd maps withou
 guest() { guest_on "$ACCT" "$@"; }
 # A failing cch or a crashed probe does not show that the guest is cut off, only a probe that ran to its end inside the guest.
 guest_cut_off() { # guest_cut_off ACCT tcp|dns PASS_TEXT FAIL_TEXT
-  local probe expected out
+  local probe expected out peer reachable="" peers='208.67.222.222/53 1.1.1.1/443 8.8.8.8/443'
   case "$2" in
     # Whoever completes a TCP connection got out, even if the peer then keeps silent. No DNS involved.
-    # The first address must be one that the release Mac reaches without a proxy, or a leak would go unnoticed.
-    tcp) probe='(for peer in 208.67.222.222/53 1.1.1.1/443 8.8.8.8/443; do
+    # An address that this Mac cannot reach either would hide a leak.
+    tcp)
+      for peer in $peers; do
+        if timeout_run 5 /bin/bash -c "exec 3<>/dev/tcp/$peer" 2>/dev/null; then reachable=1; break; fi
+      done
+      if [ -z "$reachable" ]; then blocked "$3：宿主也连不上探测地址，不能验证"; return; fi
+      probe='(for peer in '"$peers"'; do
       timeout 5 bash -c "exec 3<>/dev/tcp/$peer"; rc=$?
       case "$rc" in 1 | 124) ;; *) exit "$rc" ;; esac
     done; exit 1)' expected=' 1 ' ;;
-    # The gateway drops queries while it is not connected. The guest then retries for minutes.
-    dns) probe='timeout 20 getent hosts www.gstatic.com' expected=' 2 124 ' ;;
+    # The gateway drops queries while it is not connected. The guest then retries for minutes. It has IPv4 only.
+    dns) probe='timeout 20 getent ahostsv4 www.gstatic.com' expected=' 2 124 ' ;;
   esac
   if ! out="$(guest_on "$1" sh -c "$probe"' >/dev/null 2>&1; echo "probe=$?"')"; then
     fail "$3：客机里的探测没有正常完成"; return
