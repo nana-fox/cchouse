@@ -1095,6 +1095,227 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertEqual(found, 1)
     }
 
+    /// Runs one export while `events` changes the source, with folders and files visited in name order.
+    /// An event is named after the file just copied ("copied one/a"), the folder about to be looked at by
+    /// the second pass ("check three"), or "start" and "checked", before the first and after the second.
+    private func exportWhileMoving(_ files: [String], _ events: String) throws -> (attempts: Int, backup: [String: String], source: [String: String]) {
+        let projects = guestHome.appendingPathComponent(".claude/projects")
+        let log = tmpRoot.appendingPathComponent("attempts")
+        let unpacked = tmpRoot.appendingPathComponent("unpacked")
+        for url in [projects, log, unpacked, shareDir!] where FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+        for file in files {
+            let url = projects.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(file.utf8).write(to: url)
+        }
+        try Data().write(to: log)
+        Thread.sleep(forTimeInterval: 0.05)
+        let command = try inject("""
+        import os, shutil, sys, time
+        projects = sys.argv[1] + "/projects"
+        os.chdir(projects)
+        def write(path, text):
+            with open(path, "w") as f:
+                f.write(text)
+        events = {}
+        \(events)
+        if os.path.getsize("\(log.path)"):
+            events = {}
+        with open("\(log.path)", "a") as f:
+            f.write("x")
+        def fire(event):
+            events.pop(event, lambda: None)()
+        def short(path):
+            return os.path.relpath(path, projects)
+        real_copy2, real_walk, passes = shutil.copy2, os.walk, []
+        def copy2(source, target, *args, **kwargs):
+            result = real_copy2(source, target, *args, **kwargs)
+            fire("copied " + short(source))
+            return result
+        def walk(top, **kwargs):
+            passes.append(top)
+            if len(passes) == 1:
+                time.sleep(0.02)
+                fire("start")
+            for root, dirs, files in real_walk(top, **kwargs):
+                dirs.sort()
+                files.sort()
+                yield root, dirs, files
+            if len(passes) == 2:
+                fire("checked")
+        real_scandir = os.scandir
+        def scandir(path):
+            if len(passes) == 2:
+                fire("check " + short(path))
+            return real_scandir(path)
+        shutil.copy2, os.walk, os.scandir = copy2, walk, scandir
+        """, after: stageMarker, in: LogicalStateScripts.backup(dir: shareDir.path))
+        let result = try runShell(command)
+        XCTAssertEqual(result.code, 0, result.stderr)
+        XCTAssertEqual(try stages(in: guestHome), [])
+        try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
+        let archive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName).path
+        XCTAssertEqual(try runShell(["/usr/bin/tar", "-xzf", archive, "-C", unpacked.path]).code, 0)
+        /// Links are not exported, so they are left out here too.
+        func tree(_ root: URL) throws -> [String: String] {
+            var found: [String: String] = [:]
+            for path in try FileManager.default.subpathsOfDirectory(atPath: root.path) {
+                let url = root.appendingPathComponent(path)
+                switch try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType {
+                case .typeDirectory?: found[path] = "folder"
+                case .typeRegular?: found[path] = try String(contentsOf: url, encoding: .utf8)
+                default: break
+                }
+            }
+            return found
+        }
+        return (try Data(contentsOf: log).count, try tree(unpacked.appendingPathComponent(".claude/projects")), try tree(projects))
+    }
+
+    /// Something moved after it was copied, to a place copied later, used to be in the backup under both names.
+    func testBackupKeepsOnlyTheCurrentNameOfWhatMoved() throws {
+        let files = ["one/a", "one/d/child", "one/d/sub/child", "one/stay", "two/m", "three/z"]
+        for (label, attempts, events) in [
+            ("to a folder copied later", 1, """
+            def move():
+                os.rename("one/a", "two/a")
+                os.rename("one/d", "two/d")
+            events["copied three/z"] = move
+            """),
+            ("to a folder copied already", 2, """
+            def move():
+                os.rename("two/m", "one/m")
+            events["copied three/z"] = move
+            """),
+            ("one by one, then the empty folder is removed", 1, """
+            def move():
+                os.mkdir("two/d")
+                os.rename("one/d/child", "two/d/child")
+                os.rename("one/d/sub/child", "two/d/child2")
+                os.rmdir("one/d/sub")
+                os.rmdir("one/d")
+            events["copied three/z"] = move
+            """),
+            ("some files stay in the old folder", 1, """
+            events["copied three/z"] = lambda: os.rename("one/d/sub/child", "two/child")
+            """),
+            ("a link is left at the old place", 1, """
+            def move():
+                os.rename("one/d", "two/d")
+                os.symlink("../two/d", "one/d")
+            events["copied three/z"] = move
+            """),
+            ("again, while the second pass runs", 1, """
+            events["copied three/z"] = lambda: os.rename("one/a", "two/a")
+            events["copied two/a"] = lambda: os.rename("two/a", "one/a")
+            events["check two"] = lambda: os.rename("one/a", "two/a")
+            """),
+        ] {
+            let result = try exportWhileMoving(files, events)
+            XCTAssertEqual(result.attempts, attempts, label)
+            XCTAssertEqual(result.backup, result.source, label)
+        }
+    }
+
+    /// Whatever happens after the names were looked up, one copy of everything stays.
+    func testBackupNeverDropsBothNames() throws {
+        let files = ["one/a", "two/m", "three/z"]
+        for (label, events) in [
+            ("moved back after the check", """
+            events["copied three/z"] = lambda: os.rename("one/a", "two/a")
+            events["checked"] = lambda: os.rename("two/a", "one/a")
+            """),
+            ("moved on after the check", """
+            events["copied three/z"] = lambda: os.rename("one/a", "two/a")
+            events["checked"] = lambda: os.rename("two/a", "three/a")
+            """),
+            ("moved past the check", """
+            events["copied three/z"] = lambda: os.rename("one/a", "two/a")
+            events["check two"] = lambda: os.rename("two/a", "one/a")
+            """),
+        ] {
+            let result = try exportWhileMoving(files, events)
+            XCTAssertEqual(result.attempts, 1, label)
+            XCTAssertTrue(result.backup.values.contains("one/a"), label)
+        }
+    }
+
+    /// Claude Code writes a temporary file and renames it over the real one.
+    func testBackupLeavesOutTheTemporaryNameOfASavedFile() throws {
+        for (label, temporary, moment, saved) in [
+            ("renamed before the real one is copied", "one/.s.tmp", "copied one/.s.tmp", "new"),
+            ("renamed after the real one was copied", "one/s.tmp", "copied one/s.tmp", "one/s"),
+        ] {
+            for whole in [true, false] {
+                let result = try exportWhileMoving(["one/s", "two/m"], """
+                def save():
+                    if not \(whole ? "True" : "False"):
+                        with open("\(temporary)", "a") as f:
+                            f.write("w")
+                    os.rename("\(temporary)", "one/s")
+                events["start"] = lambda: write("\(temporary)", "\(whole ? "new" : "ne")")
+                events["\(moment)"] = save
+                """)
+                XCTAssertEqual(result.attempts, 1, label)
+                XCTAssertEqual(Set(result.backup.keys), Set(result.source.keys), label)
+                XCTAssertEqual(result.backup["one/s"], saved, label)
+            }
+        }
+        // The previous version is kept under another name, and the name itself is taken by a new file.
+        let result = try exportWhileMoving(["one/s", "two/m"], """
+        def save():
+            os.rename("one/s", "two/s.old")
+            write("one/s", "new")
+        events["copied one/s"] = save
+        """)
+        XCTAssertEqual(result.attempts, 1)
+        XCTAssertEqual(Set(result.backup.keys), Set(result.source.keys))
+        XCTAssertEqual(result.backup["two/s.old"], "one/s")
+    }
+
+    /// Several names of one file are all real, until one is removed or renamed.
+    func testBackupKeepsEveryHardLinkThatIsStillThere() throws {
+        for (label, change) in [
+            ("both stay", "None"),
+            ("one is removed", "os.unlink('one/a')"),
+            ("one is renamed", "os.rename('one/a', 'two/b')"),
+        ] {
+            let result = try exportWhileMoving(["one/a", "one/z", "three/z"], """
+            events["start"] = lambda: (os.mkdir("two"), os.link("one/a", "two/a"))
+            events["copied one/z"] = lambda: \(change)
+            """)
+            XCTAssertEqual(result.attempts, 1, label)
+            XCTAssertEqual(result.backup, result.source, label)
+        }
+    }
+
+    /// A number freed by deleting a file goes to the next new one, which does not make them the same file.
+    func testBackupDoesNotMistakeAReusedInodeForAMove() throws {
+        let result = try exportWhileMoving(["one/a", "two/m"], """
+        old = os.lstat("one/a")
+        class Reused:
+            def __init__(self, info):
+                self.info = info
+            def __getattr__(self, name):
+                return old.st_ino if name == "st_ino" else getattr(self.info, name)
+        real_lstat = os.lstat
+        def lstat(path, **kwargs):
+            info = real_lstat(path, **kwargs)
+            return Reused(info) if str(path).endswith("/two/b") else info
+        os.lstat = lstat
+        def replace():
+            os.unlink("one/a")
+            write("two/b", "unrelated")
+        events["copied one/a"] = replace
+        """)
+        XCTAssertEqual(result.attempts, 1)
+        XCTAssertEqual(result.backup["one/a"], "one/a")
+        XCTAssertEqual(result.backup["two/b"], "unrelated")
+    }
+
     /// An error while looking at a login database used to read as "empty", leaving only the bookmarks.
     func testBackupFailsWhenADatabaseCannotBeExamined() throws {
         let profile = guestHome.appendingPathComponent(".config/chromium/Default")
