@@ -400,7 +400,7 @@ public enum LogicalStateScripts {
         staged = {}
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             here = probe(root)
-            if here is None:
+            if here is None or not stat.S_ISDIR(here.st_mode):
                 dirs[:] = []
                 continue
             staged[root] = here
@@ -435,6 +435,32 @@ public enum LogicalStateScripts {
         # A rename during the copy can hide a file under both its names, or put it over one already copied.
         # Whatever is older than the copy and still there must itself have been staged under this name.
         # Files created meanwhile, or deleted, do not count.
+        def copy_of(sp):
+            return os.path.join(dst, os.path.relpath(sp, src))
+        def same(old, info):
+            return os.path.samestat(old, info) and stat.S_IFMT(old.st_mode) == stat.S_IFMT(info.st_mode)
+        def saved_over(sp, info, birth):
+            # A file written under a temporary name, copied under it, then renamed over one already copied.
+            # Take the new version, not a second attempt: programs save like this all the time.
+            global count, total
+            old, temporary = staged.get(sp), files_staged.get((info.st_dev, info.st_ino))
+            if (old is None or temporary is None or birth > temporary.st_ctime
+                    or not stat.S_ISREG(old.st_mode) or not stat.S_ISREG(info.st_mode)):
+                return False
+            count -= 1
+            total -= old.st_size
+            charge(info.st_size)
+            fresh = dst + ".fresh"
+            try:
+                shutil.copy2(sp, fresh)
+            except FileNotFoundError:
+                if os.path.lexists(fresh):
+                    os.unlink(fresh)
+                return False
+            os.replace(fresh, copy_of(sp))
+            staged[sp] = info
+            return True
+        files_staged = {(i.st_dev, i.st_ino): i for i in staged.values() if stat.S_ISREG(i.st_mode)}
         present, current = {src}, {}
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             for name in dirs + files:
@@ -443,25 +469,26 @@ public enum LogicalStateScripts {
                 if info is None or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                     continue
                 present.add(sp)
-                if sp not in staged or not os.path.samestat(staged[sp], info):
+                if sp not in staged or not same(staged[sp], info):
                     try:
-                        if created(sp, info) <= started:
-                            sys.exit(\(claudeKeepsChanging))
+                        birth = created(sp, info)
                     except (OSError, ValueError, subprocess.SubprocessError):
                         if probe(sp) is None:
                             continue
                         sys.exit(\(claudeKeepsChanging))
-                    if sp not in staged:
+                    if birth <= started:
+                        sys.exit(\(claudeKeepsChanging))
+                    if not saved_over(sp, info, birth):
                         continue
-                # Every staged name the object has now. With a single link, a name seen earlier is already stale.
+                # Every name this object has now and was staged under. With a single link, one seen earlier is stale.
                 names = current.setdefault((info.st_dev, info.st_ino), {})
                 if stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
                     names.clear()
                 names[sp] = info
 
         # The reverse: something moved after it was copied is also staged under a name it no longer has.
-        # That name goes only if a current one is staged too, and a current one is never removed, so whatever
-        # moves from here on, one copy stays. Deleted files stay as they were copied.
+        # That name goes only if the copy under a current one has all of its content, and a current one is
+        # never removed, so whatever moves from here on, nothing is lost. Deleted files stay as they were copied.
         def same_file(old, sp, info):
             if (old.st_size, old.st_mtime_ns) == (info.st_size, info.st_mtime_ns):
                 return True
@@ -470,25 +497,35 @@ public enum LogicalStateScripts {
                 return created(sp, info) <= old.st_ctime
             except (OSError, ValueError, subprocess.SubprocessError):
                 return False
+        def starts_with(path, other):
+            # Files still being written grow at the end.
+            with open(path, "rb") as whole, open(other, "rb") as part:
+                while True:
+                    block = part.read(1 << 20)
+                    if not block:
+                        return True
+                    if whole.read(len(block)) != block:
+                        return False
         keep = {sp for names in current.values() for sp in names}
         emptied = set()
         for sp, old in reversed(staged.items()):
             if sp in keep or (sp in present and os.path.lexists(sp)):
                 continue
             names = current.get((old.st_dev, old.st_ino), {})
-            copy = os.path.join(dst, os.path.relpath(sp, src))
             if stat.S_ISDIR(old.st_mode):
                 # Folders are listed before what is in them, so by now an old one is empty unless something stayed.
                 if not names and sp not in emptied:
                     continue
                 try:
-                    os.rmdir(copy)
+                    os.rmdir(copy_of(sp))
                 except OSError:
                     continue
-            elif names and same_file(old, *next(iter(names.items()))):
-                os.unlink(copy)
             else:
-                continue
+                now, info = next(iter(names.items()), (None, None))
+                if (now is None or not stat.S_ISREG(info.st_mode) or not same_file(old, now, info)
+                        or not starts_with(copy_of(now), copy_of(sp))):
+                    continue
+                os.unlink(copy_of(sp))
             emptied.add(os.path.dirname(sp))
         PY
             fi
