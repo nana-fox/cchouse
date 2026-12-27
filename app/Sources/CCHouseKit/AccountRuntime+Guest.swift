@@ -140,6 +140,10 @@ extension AccountRuntime {
         }
         guard guestStartup != .ready else { return }
         guestStartup = .ready
+        // Backups and restores sweep for themselves. This covers leftovers no later backup would reach.
+        if operation == nil, vm != nil {
+            Task { await AccountBackupCoordinator.sweepGuestLeftovers(self) }
+        }
         flushStartWaiters(for: instance, .success(()))
     }
 

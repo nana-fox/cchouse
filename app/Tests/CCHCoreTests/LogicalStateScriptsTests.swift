@@ -546,6 +546,288 @@ final class LogicalStateScriptsTests: XCTestCase {
         }
     }
 
+    // MARK: - Leftover stages, unreadable paths and destination errors
+
+    private func makeStage(_ name: String, in home: URL, entries: [String]) throws -> URL {
+        let stage = home.appendingPathComponent(name, isDirectory: true)
+        for entry in entries {
+            try FileManager.default.createDirectory(at: stage.appendingPathComponent(entry), withIntermediateDirectories: true)
+            try Data("copy".utf8).write(to: stage.appendingPathComponent(entry + "/data"))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stage.path)
+        return stage
+    }
+
+    private func stages(in home: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: home.path)
+            .filter { $0.hasPrefix(".cch-backup.") || $0.hasPrefix(".cch-restore.") }.sorted()
+    }
+
+    func testLeftoverSweepOnlyRemovesOwnStages() throws {
+        _ = try makeStage(".cch-backup.Ab12Cd", in: guestHome, entries: ["claude", "chromium"])
+        _ = try makeStage(".cch-restore.Zz99xY", in: guestHome, entries: ["claude", "chromium", "old-chromium"])
+        try FileManager.default.createDirectory(at: guestHome.appendingPathComponent(".config/chromium"), withIntermediateDirectories: true)
+
+        let outside = tmpRoot.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside.appendingPathComponent("claude"), withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: outside.path)
+        try FileManager.default.createSymbolicLink(at: guestHome.appendingPathComponent(".cch-backup.Link00"), withDestinationURL: outside)
+        // Same name and mode, but not a layout the scripts create.
+        _ = try makeStage(".cch-backup.Notes1", in: guestHome, entries: ["claude", "my-notes"])
+        let shared = try makeStage(".cch-backup.Open01", in: guestHome, entries: ["claude"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shared.path)
+        try Data("file".utf8).write(to: guestHome.appendingPathComponent(".cch-restore.File01"))
+        for name in [".cch-restore-session", ".cch-restore-session.pending", ".cch-backup.Ab12Cd7", ".cch-backup.Ab12C", "x.cch-backup.Ab12Cd"] {
+            _ = try makeStage(name, in: guestHome, entries: ["claude"])
+        }
+        let before = Set(try FileManager.default.contentsOfDirectory(atPath: guestHome.path))
+
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, 0)
+
+        let after = Set(try FileManager.default.contentsOfDirectory(atPath: guestHome.path))
+        XCTAssertEqual(before.subtracting(after), [".cch-backup.Ab12Cd", ".cch-restore.Zz99xY"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.appendingPathComponent("claude").path))
+    }
+
+    /// Files saved into an old stage long after its script ended belong to the user.
+    func testLeftoverSweepKeepsStagesTouchedLater() throws {
+        let deep = "claude/.claude/skills/weekly"
+        var stages: [String: URL] = [:]
+        for name in ["Plain1", "Added1", "Edited"] {
+            stages[name] = try makeStage(".cch-backup." + name, in: guestHome, entries: [deep])
+        }
+        // ctime cannot be set, so move the roots back until the limit is two seconds away.
+        for stage in stages.values {
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-898)], ofItemAtPath: stage.path)
+        }
+        let added = stages["Added1"]!.appendingPathComponent(deep + "/draft.md")
+        let edited = stages["Edited"]!.appendingPathComponent(deep + "/data")
+        Thread.sleep(forTimeInterval: 3)
+        try Data("new draft".utf8).write(to: added)
+        let handle = try FileHandle(forWritingTo: edited)
+        try handle.write(contentsOf: Data("edit".utf8))
+        try handle.close()
+
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, LogicalStateScripts.leftoversKept)
+        XCTAssertEqual(try self.stages(in: guestHome), [".cch-backup.Added1", ".cch-backup.Edited"])
+        XCTAssertEqual(try String(contentsOf: added, encoding: .utf8), "new draft")
+        XCTAssertEqual(try String(contentsOf: edited, encoding: .utf8), "edit")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stages["Added1"]!.appendingPathComponent(deep + "/data").path))
+    }
+
+    /// Killed between the two renames, the stage holds the only copy of the browser profile.
+    func testLeftoverSweepPutsBackDisplacedBrowserProfile() throws {
+        try FileManager.default.createDirectory(at: guestHome.appendingPathComponent(".config"), withIntermediateDirectories: true)
+        _ = try makeStage(".cch-restore.Aa11Bb", in: guestHome, entries: ["old-chromium", "chromium"])
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, 0)
+        XCTAssertEqual(try String(contentsOf: guestHome.appendingPathComponent(".config/chromium/data"), encoding: .utf8), "copy")
+        XCTAssertEqual(try stages(in: guestHome), [])
+
+        // Nowhere to put it back: keep the whole stage.
+        let other = tmpRoot.appendingPathComponent("other", isDirectory: true)
+        _ = try makeStage(".cch-restore.Cc22Dd", in: other, entries: ["old-chromium"])
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers, home: other).code, LogicalStateScripts.leftoversKept)
+        XCTAssertEqual(try stages(in: other), [".cch-restore.Cc22Dd"])
+    }
+
+    /// Runs `cmd` in its own process group with a `python3` that stalls in the given step, and SIGKILLs the
+    /// group the way guestd does on disconnect. `during` runs while the script is still alive.
+    private func killMidway(_ cmd: [String], home: URL, stallOn: String, during: () throws -> Void) throws {
+        let bin = tmpRoot.appendingPathComponent("bin-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let ready = bin.appendingPathComponent("ready")
+        let wrapper = bin.appendingPathComponent("python3")
+        try Data("""
+        #!/bin/sh
+        case "$*" in *\(stallOn)*) : > '\(ready.path)'; exec sleep 60;; esac
+        exec /usr/bin/python3 "$@"
+        """.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-I", "-c", "import os, sys; os.getpgrp() == os.getpid() or os.setsid(); os.execv(sys.argv[1], sys.argv[1:])"] + cmd
+        p.environment = ProcessInfo.processInfo.environment.merging(
+            ["HOME": home.path, "PATH": bin.path + ":/usr/bin:/bin"]) { _, new in new }
+        try p.run()
+        let deadline = Date().addingTimeInterval(20)
+        while !FileManager.default.fileExists(atPath: ready.path), p.isRunning, Date() < deadline { usleep(20_000) }
+        defer { kill(-p.processIdentifier, SIGKILL); p.waitUntilExit() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path), "script never reached \(stallOn)")
+        try during()
+    }
+
+    func testKilledBackupAndRestoreAreSweptButRunningOnesAreNot() throws {
+        let claude = guestHome.appendingPathComponent(".claude", isDirectory: true)
+        try FileManager.default.createDirectory(at: claude, withIntermediateDirectories: true)
+        try Data("payload".utf8).write(to: claude.appendingPathComponent("data"))
+        let restored = tmpRoot.appendingPathComponent("restored", isDirectory: true)
+        try FileManager.default.createDirectory(at: restored, withIntermediateDirectories: true)
+
+        let backup = LogicalStateScripts.backup(dir: shareDir.path)
+        try killMidway(backup, home: guestHome, stallOn: "claude-home.tgz.part") {
+            XCTAssertEqual(try stages(in: guestHome).count, 1)
+            XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, 0)
+            XCTAssertEqual(try stages(in: guestHome).count, 1, "a running backup must keep its stage")
+        }
+        XCTAssertEqual(try stages(in: guestHome).count, 1, "SIGKILL skips the EXIT trap")
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, 0)
+        XCTAssertEqual(try stages(in: guestHome), [])
+
+        // Without the follow-up sweep, the next run clears what an earlier one left.
+        try killMidway(backup, home: guestHome, stallOn: "claude-home.tgz.part") {}
+        XCTAssertEqual(try stages(in: guestHome).count, 1)
+        XCTAssertEqual(try runShell(backup).code, 0)
+        XCTAssertEqual(try stages(in: guestHome), [])
+
+        let restore = LogicalStateScripts.restore(dir: shareDir.path)
+        try killMidway(restore, home: restored, stallOn: "claude-home.tgz") {}
+        XCTAssertEqual(try stages(in: restored).count, 1)
+        XCTAssertEqual(try runShell(restore, home: restored).code, 0)
+        XCTAssertEqual(try stages(in: restored), [])
+        XCTAssertEqual(try String(contentsOf: restored.appendingPathComponent(".claude/data"), encoding: .utf8), "payload")
+    }
+
+    /// Everything a successful export contains must fit the restore stage of this version and of 0.1.54.
+    func testBackupRejectsPathsThatCannotBeRestored() throws {
+        for browser in [false, true] {
+            let folder = guestHome.appendingPathComponent(browser ? ".config/chromium/Default/IndexedDB" : ".claude")
+            for directory in [false, true] {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data("x".utf8).write(to: folder.appendingPathComponent("k"))
+                let item = folder.appendingPathComponent("资料-long")
+                if directory { try FileManager.default.createDirectory(at: item, withIntermediateDirectories: false) }
+                else { try Data("x".utf8).write(to: item) }
+                let inside = browser ? "chromium/Default/IndexedDB/资料-long" : "claude/.claude/资料-long"
+                let limit = (guestHome.path + "/.cch-restore.XXXXXX/" + inside).utf8.count
+                XCTAssertEqual(try runShell(LogicalStateScripts.backup(dir: shareDir.path, maxPathBytes: limit)).code, 0)
+                for url in try FileManager.default.contentsOfDirectory(at: shareDir, includingPropertiesForKeys: nil) {
+                    try FileManager.default.removeItem(at: url)
+                }
+                XCTAssertEqual(try runShell(LogicalStateScripts.backup(dir: shareDir.path, maxPathBytes: limit - 1)).code,
+                               browser ? LogicalStateScripts.browserPathTooLong : LogicalStateScripts.claudePathTooLong)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [])
+                try FileManager.default.removeItem(at: folder)
+            }
+        }
+    }
+
+    /// `isfile` hides every lstat error, so an unreadable name used to vanish from a "successful" export.
+    func testBackupFailsInsteadOfDroppingFilesItCannotExamine() throws {
+        for browser in [false, true] {
+            let folder = guestHome.appendingPathComponent(browser ? ".config/chromium/Default/IndexedDB" : ".claude")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("kept".utf8).write(to: folder.appendingPathComponent("kept"))
+            // A name whose absolute path exceeds PATH_MAX, created relative to its parent.
+            try runPython("""
+            import os, sys
+            limit = os.pathconf("/", "PC_PATH_MAX")
+            os.chdir(sys.argv[1])
+            path = os.getcwd()
+            while limit - len(os.fsencode(path)) > 260:
+                os.mkdir("d" * 200); os.chdir("d" * 200); path += "/" + "d" * 200
+            room = limit - len(os.fsencode(path))
+            open("f" * min(255, room + 5), "w").close()
+            """, args: [folder.path])
+            let result = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
+            XCTAssertEqual(result.code, browser ? LogicalStateScripts.browserPathTooLong : LogicalStateScripts.claudePathTooLong, result.stderr)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [])
+            XCTAssertEqual(try runShell(["/bin/rm", "-rf", folder.path]).code, 0)
+
+            // Listable but not searchable: names are visible, lstat fails with EACCES.
+            let locked = folder.appendingPathComponent("locked")
+            try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+            try Data("lost".utf8).write(to: locked.appendingPathComponent("lost"))
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: locked.path)
+            let denied = try runShell(LogicalStateScripts.backup(dir: shareDir.path)).code
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            XCTAssertEqual(denied, LogicalStateScripts.verifyFailed)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [])
+            try FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    func testRestoreClassifiesErrorsOutsideTheWriteLoop() throws {
+        try runPython("""
+        import io, sys, tarfile
+        with tarfile.open(sys.argv[1], "w:gz") as tar:
+            entry = tarfile.TarInfo(".claude/sub/fixture")
+            entry.size = 8192
+            tar.addfile(entry, io.BytesIO(b"x" * entry.size))
+        with tarfile.open(sys.argv[2], "w:gz") as tar:
+            entry = tarfile.TarInfo("Local State")
+            entry.size = 2
+            tar.addfile(entry, io.BytesIO(b"{}"))
+        """, args: [LogicalStateScripts.claudeArchiveName, LogicalStateScripts.browserArchiveName]
+            .map { shareDir.appendingPathComponent($0).path })
+        let original = LogicalStateScripts.restore(dir: shareDir.path)
+        let install = "install_staged_claude() {\n  python3 -I - \"$1\" \"$2\" <<'PY'\n"
+        let extract = "inspect_and_extract() {\n  python3 -I - \"$1\" \"$2\" \"$3\" <<'PY'\n"
+        // The hook raises `code` when `target` is called on a path or descriptor matching the step.
+        func hook(_ target: String, _ code: String) -> String {
+            """
+            import builtins, errno, gzip, os, sys
+            def boom(*a, **k):
+                raise OSError(errno.\(code), "simulated")
+            real_mkdir, real_open, real_bopen = os.mkdir, os.open, builtins.open
+            if "\(target)" == "mkdir":
+                os.mkdir = boom
+            elif "\(target)" == "open":
+                os.open = lambda p, flags, *a, **k: boom() if flags & os.O_CREAT else real_open(p, flags, *a, **k)
+            elif "\(target)" == "fchmod":
+                os.fchmod = boom
+            elif "\(target)" == "create":
+                builtins.open = lambda p, mode="r", *a, **k: boom() if "w" in mode else real_bopen(p, mode, *a, **k)
+            elif "\(target)" == "source":
+                builtins.open = lambda p, mode="r", *a, **k: boom() if mode == "rb" else real_bopen(p, mode, *a, **k)
+            elif "\(target)" == "archive":
+                gzip.GzipFile.read = boom
+
+            """
+        }
+        let full = LogicalStateScripts.insufficientSpace, failed = LogicalStateScripts.verifyFailed
+        let unsafe = LogicalStateScripts.unsafeArchive
+        let cases: [(String, String, String, Int32)] = [
+            (install, "mkdir", "ENOSPC", full), (install, "mkdir", "EIO", failed),
+            (install, "open", "ENOSPC", full), (install, "open", "EIO", failed),
+            (install, "fchmod", "ENOSPC", full), (install, "fchmod", "EIO", failed),
+            (install, "source", "ENOSPC", failed), (install, "source", "EIO", failed),
+            (extract, "mkdir", "ENOSPC", full), (extract, "create", "ENOSPC", full),
+            (extract, "create", "EIO", unsafe),
+            (extract, "archive", "ENOSPC", unsafe), (extract, "archive", "EIO", unsafe),
+        ]
+        for (index, (marker, target, code, expected)) in cases.enumerated() {
+            let parts = original[2].components(separatedBy: marker)
+            guard parts.count == 2 else { return XCTFail("Expected one block for \(marker)") }
+            let dest = tmpRoot.appendingPathComponent("dest-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            var command = original
+            command[2] = parts[0] + marker + hook(target, code) + parts[1]
+            let result = try runShell(command, home: dest)
+            XCTAssertEqual(result.code, expected, "\(target)/\(code): \(result.stderr)")
+            XCTAssertEqual(try stages(in: dest), [])
+        }
+        // Shell steps that touch the destination.
+        for (tool, match) in [("mktemp", "*"), ("mkdir", "*/.config"), ("mv", "*/.config/chromium")] {
+            for (message, expected) in [("No space left on device", full), ("Input/output error", failed)] {
+                let bin = tmpRoot.appendingPathComponent("bin-\(tool)-\(expected)", isDirectory: true)
+                let dest = tmpRoot.appendingPathComponent("dest-\(tool)-\(expected)", isDirectory: true)
+                for url in [bin, dest] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+                let stub = bin.appendingPathComponent(tool)
+                try Data("""
+                #!/bin/sh
+                for last; do :; done
+                case "$last" in \(match)) echo "\(tool): $last: \(message)" >&2; exit 1;; esac
+                PATH=/usr/bin:/bin; exec \(tool) "$@"
+                """.utf8).write(to: stub)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+                var command = original
+                command[2] = "PATH='\(bin.path)':$PATH\n" + command[2]
+                XCTAssertEqual(try runShell(command, home: dest).code, expected, "\(tool): \(message)")
+                XCTAssertEqual(try stages(in: dest), [])
+            }
+        }
+    }
+
     func testInstallStagedClaudeHandlesShortOsWritesWithoutTruncation() throws {
         let restoreScript = LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false)[2]
         let marker = "install_staged_claude() {\n  python3 -I - \"$1\" \"$2\" <<'PY'\n"

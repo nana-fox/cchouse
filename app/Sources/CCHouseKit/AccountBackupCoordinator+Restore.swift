@@ -236,6 +236,7 @@ extension AccountBackupCoordinator {
             var activeLeaseToken: String?
             var bootStarted = false
             var shareAttached = false
+            var guestScriptPending = false
 
             @MainActor func cleanupGuestPhase() async {
                 if shareAttached {
@@ -243,6 +244,8 @@ extension AccountBackupCoordinator {
                     catch { bootStarted = true }
                     shareAttached = false
                 }
+                // Before the browser resumes: the sweep may have to put its previous profile back.
+                if guestScriptPending { await sweepGuestLeftovers(host) }
                 if let token = activeLeaseToken {
                     activeLeaseToken = nil
                     try? await host.chromiumResume(leaseToken: token)
@@ -298,10 +301,12 @@ extension AccountBackupCoordinator {
                 shareAttached = true
                 try await host.attachTransferShare(inspected.stagingDir, readOnly: true)
 
+                guestScriptPending = true
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.restore(dir: guestTransferDir, restoreBrowser: restoreBrowser),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
+                guestScriptPending = false
                 try await host.attachTransferShare(nil, readOnly: true)
                 shareAttached = false
 

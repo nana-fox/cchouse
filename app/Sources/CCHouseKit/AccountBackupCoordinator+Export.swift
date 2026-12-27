@@ -77,6 +77,7 @@ extension AccountBackupCoordinator {
             var shareAttached = false
             var desktopFreezeRequested = false
             var stopConfirmed = true
+            var guestScriptPending = false
             let sealedURL = destinationURL.deletingLastPathComponent()
                 .appendingPathComponent(".cch-backup-\(opID.uuidString).tmp")
 
@@ -208,10 +209,12 @@ extension AccountBackupCoordinator {
                 shareAttached = true
                 try await host.attachTransferShare(createdStaging, readOnly: false)
 
+                guestScriptPending = true
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
+                guestScriptPending = false
                 if !wasStopped { try await host.revalidateDesktopForExport(owner: permit) }
                 try Task.checkCancellation()
                 try await detachTransferShare()
@@ -317,6 +320,7 @@ extension AccountBackupCoordinator {
                     await stopVM()
                     throw BackupError.exportCleanupFailed(step: failedStep, stopped: stopConfirmed)
                 }
+                if guestScriptPending { await sweepGuestLeftovers(host) }
                 if bootStarted {
                     await stopVM()
                     guard stopConfirmed else { throw BackupError.exportStopUnconfirmed }

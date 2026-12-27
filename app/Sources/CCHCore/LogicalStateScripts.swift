@@ -26,9 +26,102 @@ public enum LogicalStateScripts {
     public static let claudeCompressedTooLarge: Int32 = 12
     public static let browserCompressedTooLarge: Int32 = 13
     public static let insufficientSpace: Int32 = 14
+    /// A path would not fit the longer staging prefix used on restore.
+    public static let claudePathTooLong: Int32 = 15
+    public static let browserPathTooLong: Int32 = 16
+    /// The sweep kept a stage because something in it changed after the script that made it.
+    public static let leftoversKept: Int32 = 20
 
     public static let defaultMaxArchiveBytes: UInt64 = 4 << 30
     public static let defaultMaxArchiveEntries = 100_000
+    /// Linux PATH_MAX without the trailing NUL.
+    public static let defaultMaxPathBytes = 4095
+
+    /// Removes stages whose script was killed. Every backup and restore holds a lock on `$HOME` until
+    /// its last process is gone, so a stage is only ever judged once nobody can be writing to it.
+    public static let sweepLeftovers = ["/usr/bin/python3", "-I", "-c", sweepScript, "3"]
+
+    private static let sweepScript = """
+    import fcntl, os, re, shutil, stat, sys, time
+    home = os.environ["HOME"]
+    fd = int(sys.argv[2]) if len(sys.argv) > 2 else os.open(home, os.O_RDONLY)
+    deadline = time.monotonic() + float(sys.argv[1])
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                sys.exit(0)
+            time.sleep(0.05)
+    def fail(error):
+        raise error
+    def touched(path, root):
+        # A script runs for at most 600 seconds. ctime, unlike mtime, is not copied from the source.
+        limit = root.st_mtime + 900
+        for parent, dirs, files in os.walk(path, onerror=fail):
+            for name in dirs + files:
+                if os.lstat(os.path.join(parent, name)).st_ctime > limit:
+                    return True
+        return False
+    kept = False
+    profile = os.path.join(home, ".config/chromium")
+    for name in os.listdir(home):
+        if not re.fullmatch("[.]cch-(backup|restore)[.][A-Za-z0-9]{6}", name):
+            continue
+        path = os.path.join(home, name)
+        try:
+            root = os.lstat(path)
+            if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid() or root.st_mode & 0o077:
+                continue
+            entries = os.listdir(path)
+            if any(e not in ("claude", "chromium", "state", "browser", "old-chromium")
+                   or not stat.S_ISDIR(os.lstat(os.path.join(path, e)).st_mode) for e in entries):
+                continue
+            if touched(path, root):
+                kept = True
+                continue
+            # Killed between the two renames, the stage holds the only copy of the previous profile.
+            if "old-chromium" in entries and not os.path.lexists(profile):
+                os.rename(os.path.join(path, "old-chromium"), profile)
+            # Deleting updates ctimes. An interrupted sweep must still recognize the rest as its own.
+            os.utime(path)
+        except OSError:
+            kept = True
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+    sys.exit(\(leftoversKept) if kept else 0)
+    """
+
+    /// Takes the `$HOME` lock on fd 9, which every child inherits, then clears earlier leftovers.
+    /// If something else holds the lock, carry on without sweeping instead of blocking the backup.
+    private static let lockAndSweep = """
+    exec 9<"$HOME"
+    python3 -I - 30 9 <<'PY' || :
+    \(sweepScript)
+    PY
+    """
+
+    // Look at source entries without losing errno: `isfile` turns every error into "not a file".
+    private static func sourceChecks(maxPathBytes: Int) -> String {
+        """
+        import errno, stat
+        path_error = \(claudePathTooLong) if mode == "claude" else \(browserPathTooLong)
+        def source_error(error):
+            sys.exit(path_error if error.errno == errno.ENAMETOOLONG else \(verifyFailed))
+        def probe(path):
+            try:
+                return os.lstat(path)
+            except FileNotFoundError:
+                return None
+            except OSError as error:
+                source_error(error)
+        def check_fits(staged):
+            # 0.1.54 and earlier unpack below ".cch-restore.", one byte longer than this stage.
+            if len(os.fsencode(staged)) + 1 > \(maxPathBytes):
+                sys.exit(path_error)
+        """
+    }
 
     // Count the same members on the copy path, at tar emission and on extraction.
     private static func budget(maxBytes: UInt64, maxEntries: Int) -> String {
@@ -92,7 +185,8 @@ public enum LogicalStateScripts {
         includeBrowser: Bool = true,
         maxBytes: UInt64 = defaultMaxArchiveBytes,
         maxEntries: Int = defaultMaxArchiveEntries,
-        maxCompressedBytes: UInt64 = BackupContainer.defaultMaxEntryBytes
+        maxCompressedBytes: UInt64 = BackupContainer.defaultMaxEntryBytes,
+        maxPathBytes: Int = defaultMaxPathBytes
     ) -> [String] {
         let includeBrowserFlag = includeBrowser ? "1" : "0"
         return ["/bin/sh", "-c", """
@@ -100,6 +194,7 @@ public enum LogicalStateScripts {
         umask 077
         DEST=\(shellQuote(dir))
         INC_BROWSER=\(includeBrowserFlag)
+        \(lockAndSweep)
         STAGE=$(mktemp -d "$HOME/.cch-backup.XXXXXX")
         chmod 0700 "$STAGE"
         cleanup() {
@@ -149,8 +244,6 @@ public enum LogicalStateScripts {
                 tf.members.clear()
                 for name in files:
                     fp = os.path.join(root, name)
-                    if os.path.islink(fp) or not os.path.isfile(fp):
-                        continue
                     arc = name if rel == "." else os.path.join(rel, name)
                     tf.add(fp, arcname=arc, recursive=False, filter=checked)
                     tf.members.clear()
@@ -183,28 +276,29 @@ public enum LogicalStateScripts {
         src, dst = sys.argv[1], sys.argv[2]
         mode = "claude"
         \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
+        \(sourceChecks(maxPathBytes: maxPathBytes))
         config = os.path.join(os.path.dirname(dst), ".claude.json")
         if os.path.isfile(config):
             charge(os.stat(config).st_size)
         def _fail(err):
             if isinstance(err, FileNotFoundError) and getattr(err, "filename", None) != src:
                 return
-            sys.exit(\(verifyFailed))
+            source_error(err)
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             rel = os.path.relpath(root, src)
             target_dir = dst if rel == "." else os.path.join(dst, rel)
+            check_fits(target_dir)
             charge(0)
             os.makedirs(target_dir, mode=0o700, exist_ok=True)
             for name in files:
                 sp = os.path.join(root, name)
-                if os.path.islink(sp) or not os.path.isfile(sp):
+                info = probe(sp)
+                if info is None or not stat.S_ISREG(info.st_mode):
                     continue
                 dp = os.path.join(target_dir, name)
-                try:
-                    size = os.stat(sp).st_size
-                except FileNotFoundError:
-                    continue
+                check_fits(dp)
+                size = info.st_size
                 charge(size)
                 try:
                     shutil.copy2(sp, dp)
@@ -292,6 +386,7 @@ public enum LogicalStateScripts {
         src_root, dst_root = sys.argv[1], sys.argv[2]
         mode = "browser"
         \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
+        \(sourceChecks(maxPathBytes: maxPathBytes))
         # SQLite is counted after VACUUM, never by the source database or WAL size.
         for root, dirs, files in os.walk(dst_root):
             for name in dirs:
@@ -301,6 +396,7 @@ public enum LogicalStateScripts {
         def ensure_dir(path):
             if not os.path.isdir(path):
                 ensure_dir(os.path.dirname(path))
+                check_fits(path)
                 charge(0)
                 os.mkdir(path, 0o700)
         plain_files = [
@@ -319,25 +415,27 @@ public enum LogicalStateScripts {
         ]
         forbidden_names = {"SingletonLock", "SingletonSocket", "SingletonCookie", "RunningChromeVersion", "lockfile"}
         copied = False
-        def _fail(_err):
-            sys.exit(\(verifyFailed))
+        # The shell skips databases it cannot see. An unreadable directory is not an absent one.
+        probe(os.path.join(src_root, "Default/Network/Cookies"))
         for rel in plain_files:
             sp = os.path.join(src_root, rel)
-            if os.path.islink(sp):
+            info = probe(sp)
+            if info and stat.S_ISLNK(info.st_mode):
                 sys.exit(\(unsafeSource))
-            if os.path.isfile(sp):
+            if info and stat.S_ISREG(info.st_mode):
                 dp = os.path.join(dst_root, rel)
                 ensure_dir(os.path.dirname(dp))
-                charge(os.stat(sp).st_size)
+                charge(info.st_size)
                 shutil.copy2(sp, dp)
                 copied = True
         for rel in plain_dirs:
             sp = os.path.join(src_root, rel)
-            if os.path.islink(sp):
+            info = probe(sp)
+            if info and stat.S_ISLNK(info.st_mode):
                 sys.exit(\(unsafeSource))
-            if os.path.isdir(sp):
+            if info and stat.S_ISDIR(info.st_mode):
                 dp = os.path.join(dst_root, rel)
-                for root, dirs, files in os.walk(sp, followlinks=False, onerror=_fail):
+                for root, dirs, files in os.walk(sp, followlinks=False, onerror=source_error):
                     dirs[:] = [d for d in dirs if d not in forbidden_names and not os.path.islink(os.path.join(root, d))]
                     r = os.path.relpath(root, sp)
                     td = dp if r == "." else os.path.join(dp, r)
@@ -346,10 +444,13 @@ public enum LogicalStateScripts {
                         if name in forbidden_names:
                             continue
                         fp = os.path.join(root, name)
-                        if os.path.islink(fp) or not os.path.isfile(fp):
+                        info = probe(fp)
+                        if info is None or not stat.S_ISREG(info.st_mode):
                             continue
-                        charge(os.stat(fp).st_size)
-                        shutil.copy2(fp, os.path.join(td, name))
+                        dp_file = os.path.join(td, name)
+                        check_fits(dp_file)
+                        charge(info.st_size)
+                        shutil.copy2(fp, dp_file)
                         copied = True
         if copied:
             open(os.path.join(dst_root, ".has_items"), "w").close()
@@ -386,9 +487,21 @@ public enum LogicalStateScripts {
         DO_BROWSER=\(restoreBrowserFlag)
         CLAUDE_TGZ="$SRC/\(claudeArchiveName)"
         BROWSER_TGZ="$SRC/\(browserArchiveName)"
-        RSTAGE=$(mktemp -d "$HOME/.cch-restore.XXXXXX")
-        chmod 0700 "$RSTAGE"
+        \(lockAndSweep)
+        # Runs a command that writes to the new environment. FAILED tells a full disk from other errors.
+        on_target() {
+          FAILED=0
+          OUT=$(LC_ALL=C "$@" 2>&1) && return 0
+          case "$OUT" in
+            *"No space left on device"*) FAILED=\(insufficientSpace) ;;
+            *) FAILED=\(verifyFailed) ;;
+          esac
+          return 1
+        }
+        on_target mktemp -d "$HOME/.cch-restore.XXXXXX" || exit $FAILED
+        RSTAGE=$OUT
         trap 'rm -rf "$RSTAGE"' EXIT
+        chmod 0700 "$RSTAGE"
 
         inspect_and_extract() {
           python3 -I - "$1" "$2" "$3" <<'PY'
@@ -466,13 +579,17 @@ public enum LogicalStateScripts {
             def read(self, size=-1):
                 if not 0 <= size <= 131072 or self.tell() + size > self.boundary:
                     sys.exit(\(unsafeArchive))
-                block = super().read(size)
+                try:
+                    block = super().read(size)
+                except OSError:
+                    # Not the new environment's disk, whatever the errno says.
+                    sys.exit(\(unsafeArchive))
                 if size == 512:
                     self.header = block
                 return block
 
-        os.makedirs(target_dir, mode=0o700, exist_ok=True)
         try:
+            os.makedirs(target_dir, mode=0o700, exist_ok=True)
             with Reader(archive_path, "rb") as stream, tarfile.open(fileobj=stream, mode="r:") as tf:
                 while True:
                     stream.boundary = stream.tell() + 131072
@@ -568,50 +685,64 @@ public enum LogicalStateScripts {
         if required > space.f_bavail * space.f_frsize:
             sys.exit(\(insufficientSpace))
 
-        for root, dirs, files in os.walk(src_root, followlinks=False, onerror=_fail):
-            rel_dir = os.path.relpath(root, src_root)
-            target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
-            os.makedirs(target_dir, mode=0o700, exist_ok=True)
-            for name in files:
-                sp = os.path.join(root, name)
-                dp = os.path.join(target_dir, name)
-                mode = 0o700 if (os.stat(sp).st_mode & 0o111) else 0o600
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                fd = os.open(dp, flags, mode)
+        try:
+            for root, dirs, files in os.walk(src_root, followlinks=False, onerror=_fail):
+                rel_dir = os.path.relpath(root, src_root)
+                target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
                 try:
-                    os.fchmod(fd, mode)
-                    with open(sp, "rb") as sf:
-                        while True:
-                            buf = sf.read(131072)
-                            if not buf:
-                                break
-                            view = memoryview(buf)
-                            while view:
-                                try:
-                                    written = os.write(fd, view)
-                                except OSError as error:
-                                    fail_write(error)
-                                if written <= 0:
-                                    sys.exit(\(verifyFailed))
-                                view = view[written:]
-                finally:
-                    # A delayed write error on close must not replace the original failure.
-                    failed = sys.exc_info()[0] is not None
+                    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+                except OSError as error:
+                    fail_write(error)
+                for name in files:
+                    sp = os.path.join(root, name)
+                    dp = os.path.join(target_dir, name)
+                    mode = 0o700 if (os.stat(sp).st_mode & 0o111) else 0o600
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
                     try:
-                        os.close(fd)
+                        fd = os.open(dp, flags, mode)
                     except OSError as error:
-                        if not failed:
+                        fail_write(error)
+                    try:
+                        try:
+                            os.fchmod(fd, mode)
+                        except OSError as error:
                             fail_write(error)
+                        with open(sp, "rb") as sf:
+                            while True:
+                                buf = sf.read(131072)
+                                if not buf:
+                                    break
+                                view = memoryview(buf)
+                                while view:
+                                    try:
+                                        written = os.write(fd, view)
+                                    except OSError as error:
+                                        fail_write(error)
+                                    if written <= 0:
+                                        sys.exit(\(verifyFailed))
+                                    view = view[written:]
+                    finally:
+                        # A delayed write error on close must not replace the original failure.
+                        failed = sys.exc_info()[0] is not None
+                        try:
+                            os.close(fd)
+                        except OSError as error:
+                            if not failed:
+                                fail_write(error)
+        except OSError:
+            # Errors on the new environment have exited above. What is left is reading the stage.
+            sys.exit(\(verifyFailed))
         PY
         }
 
         DID_WORK=0
         HAVE_CLAUDE_STAGE=0
         HAVE_BROWSER_STAGE=0
-        CLAUDE_STAGE="$RSTAGE/claude"
-        BROWSER_STAGE="$RSTAGE/chromium"
+        # Shorter than the names used on export, so 4069-byte paths exported by 0.1.54 unpack too.
+        CLAUDE_STAGE="$RSTAGE/state"
+        BROWSER_STAGE="$RSTAGE/browser"
         PROF="$HOME/.config/chromium"
 
         if [ -e "$CLAUDE_TGZ" ]; then
@@ -654,18 +785,18 @@ public enum LogicalStateScripts {
 
         if [ "$HAVE_BROWSER_STAGE" = "1" ]; then
           if [ -L "$HOME/.config" ] || [ -L "$PROF" ]; then exit \(unsafeSource); fi
-          mkdir -p "$HOME/.config"
+          on_target mkdir -p "$HOME/.config" || exit $FAILED
           chmod 0700 "$HOME/.config"
           HAD_OLD_PROF=0
           if [ -e "$PROF" ]; then
-            mv "$PROF" "$RSTAGE/old-chromium"
+            on_target mv "$PROF" "$RSTAGE/old-chromium" || exit $FAILED
             HAD_OLD_PROF=1
           fi
-          if ! mv "$BROWSER_STAGE" "$PROF"; then
+          if ! on_target mv "$BROWSER_STAGE" "$PROF"; then
             if [ "$HAD_OLD_PROF" = "1" ] && [ -e "$RSTAGE/old-chromium" ] && [ ! -e "$PROF" ]; then
               mv "$RSTAGE/old-chromium" "$PROF" || true
             fi
-            exit \(verifyFailed)
+            exit $FAILED
           fi
           chmod 0700 "$PROF"
         fi
