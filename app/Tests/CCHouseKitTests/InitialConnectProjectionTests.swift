@@ -22,6 +22,8 @@ private final class InitialConnectLoopbackSocksDNSServer: @unchecked Sendable {
         guard fd >= 0 else { throw POSIXError(.EMFILE) }
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        // Accepted sockets inherit this. Once a probe has reset the connection, it can no longer be set on them.
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -109,8 +111,6 @@ private final class InitialConnectLoopbackSocksDNSServer: @unchecked Sendable {
             lock.withLock { acceptedFDs.removeAll { $0 == fd } }
             close(fd)
         }
-        var nosig: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
         guard let head = readExact(fd, count: 2), head[0] == 0x05 else { return }
         guard readExact(fd, count: Int(head[1])) != nil else { return }
         guard sendAll(fd, bytes: [0x05, 0x00]) else { return }

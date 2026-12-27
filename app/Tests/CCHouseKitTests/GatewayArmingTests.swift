@@ -233,6 +233,8 @@ final class GatewayEpochFFITests: XCTestCase {
         defer { close(serverFD) }
         var yes: Int32 = 1
         setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        // Accepted sockets inherit this. Once a sibling probe has reset the connection, it can no longer be set on them.
+        XCTAssertEqual(setsockopt(serverFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)), 0)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
@@ -254,12 +256,6 @@ final class GatewayEpochFFITests: XCTestCase {
                 if client < 0 { break }
                 acceptQueue.async {
                     defer { close(client) }
-                    // A sibling probe may already have finished and closed this connection.
-                    var one: Int32 = 1
-                    guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-                        XCTFail("could not protect the test socket from SIGPIPE")
-                        return
-                    }
                     func readExact(_ count: Int) -> [UInt8]? {
                         var buf = [UInt8](repeating: 0, count: count)
                         var off = 0
@@ -334,6 +330,8 @@ final class GatewayEpochFFITests: XCTestCase {
         defer { close(serverFD) }
         var yes: Int32 = 1
         setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        // Accepted sockets inherit this. Once a sibling probe has reset the connection, it can no longer be set on them.
+        XCTAssertEqual(setsockopt(serverFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)), 0)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
@@ -355,12 +353,6 @@ final class GatewayEpochFFITests: XCTestCase {
                 if client < 0 { break }
                 acceptQueue.async {
                     defer { close(client) }
-                    // A sibling probe may already have finished and closed this connection.
-                    var one: Int32 = 1
-                    guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-                        XCTFail("could not protect the test socket from SIGPIPE")
-                        return
-                    }
                     var buf = [UInt8](repeating: 0, count: 3)
                     let n = buf.withUnsafeMutableBytes { Darwin.recv(client, $0.baseAddress!, 3, 0) }
                     guard n == 3 else { return }
