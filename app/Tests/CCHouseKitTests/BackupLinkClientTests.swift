@@ -1434,10 +1434,11 @@ final class BackupLinkClientTests: XCTestCase {
         let model = try makeReadyModel()
         defer { model.shutdownControl() }
         let dlStore = BackupLinkDownloadStore(paths: paths), files = FileManager.default
+        let backup = try makeBackupData(payloadSize: 1024)
         func seed(_ id: String, _ name: String, bytes: Int, size: UInt64) throws {
             try dlStore.saveState(.init(linkID: id, claimID: "claim", size: size))
             let url = dlStore.directoryURL(for: id).appendingPathComponent(name)
-            try Data(count: bytes).write(to: url)
+            try backup.prefix(bytes).write(to: url)
             XCTAssertEqual(chmod(url.path, 0o600), 0)
         }
         func copy(_ id: String) throws -> BackupLinkDownloadStore.LocalCopy {
@@ -1556,6 +1557,7 @@ final class BackupLinkClientTests: XCTestCase {
         for (label, sweep) in sweeps {
             for part in [0, 5, 40, 70_000, backup.count - 1, nil] {
                 let id = "\(label)Clean\(part ?? 9)234567890", dir = try seed(id, part: part.map { backup.prefix($0) })
+                XCTAssertEqual(dlStore.localCopy(for: id)?.progress, part.map { _ in .partial(total: size) }, id)
                 sweep(id)
                 XCTAssertFalse(files.fileExists(atPath: dir.path), id)
             }
@@ -1564,6 +1566,8 @@ final class BackupLinkClientTests: XCTestCase {
             for (index, part) in ([backup.prefix(40)] + others + [Data("mine".utf8), backup + backup]).enumerated() {
                 let id = "\(label)Other\(index)234567890"
                 let dir = try seed(id, part: part, extra: index == 0 ? "mine.cchbackup" : nil), before = try contents(dir)
+                // Settings must not offer it as the unfinished download of this link. The last one is listed as damaged.
+                XCTAssertEqual(dlStore.localCopy(for: id)?.progress, index == 4 ? .mismatched : nil, id)
                 sweep(id)
                 XCTAssertEqual(try contents(dir), before, id)
             }

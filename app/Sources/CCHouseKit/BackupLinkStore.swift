@@ -585,8 +585,8 @@ struct BackupLinkDownloadStore: Sendable {
         let files: [String: Stamp]
     }
 
-    /// Lists without changing anything. A directory with unknown files, two backups, an unreadable state or a
-    /// name that does not belong to its link is left out, so it can never be deleted from here.
+    /// Lists without changing anything. A directory with unknown files, two backups, another whole backup in place of
+    /// the download, an unreadable state or a name that does not belong to its link is left out, so it can never be deleted from here.
     func localCopies() -> [LocalCopy] {
         guard DataLayout.check(paths.root) == nil, let run = try? openRunDirectory(), let names = try? run.entries() else { return [] }
         return names.filter { $0.hasPrefix(Self.dirPrefix) }
@@ -657,6 +657,9 @@ struct BackupLinkDownloadStore: Sendable {
         } else {
             progress = complete ? .downloaded : state.size == bytes ? .unchecked : .partial(total: state.size)
         }
+        // Never offer another whole backup as the unfinished part of this one.
+        if case .partial = progress,
+           (try? BackupContainer.isUnfinishedPrefix(partURL(for: state.linkID))) != true { return nil }
         return (LocalCopy(id: name, linkTail: String(state.linkID.suffix(6)), progress: progress, bytes: bytes,
                           modified: Date(timeIntervalSince1970: TimeInterval(payload.modifiedSecs)),
                           directoryInode: UInt64(st.st_ino), files: files), dir)
