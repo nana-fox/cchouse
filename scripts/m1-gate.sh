@@ -436,11 +436,13 @@ guest_on() { # guest_on ACCT cmd… (run in the shared folder so cwd maps withou
 }
 guest() { guest_on "$ACCT" "$@"; }
 # A failing cch or a crashed probe does not show that the guest is cut off. Only these statuses, seen inside the guest, do:
-# curl 6 (no DNS), 7 (no connection), 28 (timeout); getent 2 (no such host).
+# curl 6 (no DNS), 7 (no connection), 28 (timeout without an address to connect to); getent 2 (no such host).
 guest_cut_off() { # guest_cut_off ACCT curl|getent PASS_TEXT FAIL_TEXT
   local probe expected out
   case "$2" in
-    curl) probe='curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' expected=' 6 7 28 ' ;;
+    # A peer may have accepted the connection and then kept silent, so any other timeout proves nothing.
+    curl) probe='(peer="$(curl -s -m 8 -o /dev/null -w "%{remote_ip}" https://www.gstatic.com/generate_204)"; rc=$?
+      case "$rc:$peer" in 28:?*) rc=99 ;; esac; exit "$rc")' expected=' 6 7 28 ' ;;
     getent) probe='getent hosts www.gstatic.com' expected=' 2 ' ;;
   esac
   if ! out="$(guest_on "$1" sh -c "$probe"' >/dev/null 2>&1; echo "probe=$?"')"; then
