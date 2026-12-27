@@ -565,7 +565,12 @@ final class LogicalStateScriptsTests: XCTestCase {
 
     func testLeftoverSweepOnlyRemovesOwnStages() throws {
         _ = try makeStage(".cch-backup.Ab12Cd", in: guestHome, entries: ["claude", "chromium"])
-        _ = try makeStage(".cch-restore.Zz99xY", in: guestHome, entries: ["claude", "chromium", "old-chromium"])
+        _ = try makeStage(".cch-restore.Zz99xY", in: guestHome, entries: ["claude", "old-chromium"])
+        _ = try makeStage(".cch-restore.New55n", in: guestHome, entries: ["state", "browser"])
+        // An interrupted sweep: judged before, half deleted, ctimes refreshed.
+        let half = try makeStage(".cch-backup.Half00", in: guestHome, entries: ["claude"])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-5000)], ofItemAtPath: half.path)
+        XCTAssertEqual(chmod(half.path, 0o1700), 0)
         try FileManager.default.createDirectory(at: guestHome.appendingPathComponent(".config/chromium"), withIntermediateDirectories: true)
 
         let outside = tmpRoot.appendingPathComponent("outside", isDirectory: true)
@@ -574,6 +579,9 @@ final class LogicalStateScriptsTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: guestHome.appendingPathComponent(".cch-backup.Link00"), withDestinationURL: outside)
         // Same name and mode, but not a layout the scripts create.
         _ = try makeStage(".cch-backup.Notes1", in: guestHome, entries: ["claude", "my-notes"])
+        // Restore layouts never occur below the export prefix, and the two generations never mix.
+        _ = try makeStage(".cch-backup.202612", in: guestHome, entries: ["state"])
+        _ = try makeStage(".cch-restore.Mixed1", in: guestHome, entries: ["claude", "browser"])
         let shared = try makeStage(".cch-backup.Open01", in: guestHome, entries: ["claude"])
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shared.path)
         try Data("file".utf8).write(to: guestHome.appendingPathComponent(".cch-restore.File01"))
@@ -585,7 +593,7 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, 0)
 
         let after = Set(try FileManager.default.contentsOfDirectory(atPath: guestHome.path))
-        XCTAssertEqual(before.subtracting(after), [".cch-backup.Ab12Cd", ".cch-restore.Zz99xY"])
+        XCTAssertEqual(before.subtracting(after), [".cch-backup.Ab12Cd", ".cch-backup.Half00", ".cch-restore.New55n", ".cch-restore.Zz99xY"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.appendingPathComponent("claude").path))
     }
 
@@ -593,12 +601,8 @@ final class LogicalStateScriptsTests: XCTestCase {
     func testLeftoverSweepKeepsStagesTouchedLater() throws {
         let deep = "claude/.claude/skills/weekly"
         var stages: [String: URL] = [:]
-        for name in ["Plain1", "Added1", "Edited"] {
-            stages[name] = try makeStage(".cch-backup." + name, in: guestHome, entries: [deep])
-        }
-        // ctime cannot be set, so move the roots back until the limit is two seconds away.
-        for stage in stages.values {
-            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-898)], ofItemAtPath: stage.path)
+        for name in ["Plain1", "Added1", "Edited", "Tidied"] {
+            stages[name] = try makeStage(".cch-backup." + name, in: guestHome, entries: [deep, "chromium"])
         }
         let added = stages["Added1"]!.appendingPathComponent(deep + "/draft.md")
         let edited = stages["Edited"]!.appendingPathComponent(deep + "/data")
@@ -607,9 +611,15 @@ final class LogicalStateScriptsTests: XCTestCase {
         let handle = try FileHandle(forWritingTo: edited)
         try handle.write(contentsOf: Data("edit".utf8))
         try handle.close()
+        // Moving a top-level folder away afterwards refreshes the root's mtime. The oldest copy still limits the window.
+        try Data("draft".utf8).write(to: stages["Tidied"]!.appendingPathComponent(deep + "/draft.md"))
+        try FileManager.default.moveItem(at: stages["Tidied"]!.appendingPathComponent("chromium"),
+                                         to: tmpRoot.appendingPathComponent("moved"))
+        let sweep = LogicalStateScripts.sweepLeftovers.map { $0.replacingOccurrences(of: "first + 900", with: "first + 2") }
 
-        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, LogicalStateScripts.leftoversKept)
-        XCTAssertEqual(try self.stages(in: guestHome), [".cch-backup.Added1", ".cch-backup.Edited"])
+        // ctime cannot be set, so judge with a two-second window instead of waiting 15 minutes.
+        XCTAssertEqual(try runShell(sweep).code, LogicalStateScripts.leftoversKept)
+        XCTAssertEqual(try self.stages(in: guestHome), [".cch-backup.Added1", ".cch-backup.Edited", ".cch-backup.Tidied"])
         XCTAssertEqual(try String(contentsOf: added, encoding: .utf8), "new draft")
         XCTAssertEqual(try String(contentsOf: edited, encoding: .utf8), "edit")
         XCTAssertTrue(FileManager.default.fileExists(atPath: stages["Added1"]!.appendingPathComponent(deep + "/data").path))
@@ -623,11 +633,62 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: guestHome.appendingPathComponent(".config/chromium/data"), encoding: .utf8), "copy")
         XCTAssertEqual(try stages(in: guestHome), [])
 
+        // Not installed, and something else created a profile since: neither copy may go.
+        _ = try makeStage(".cch-restore.Dd33Ee", in: guestHome, entries: ["old-chromium", "browser"])
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, LogicalStateScripts.leftoversKept)
+        XCTAssertEqual(try stages(in: guestHome), [".cch-restore.Dd33Ee"])
+
         // Nowhere to put it back: keep the whole stage.
         let other = tmpRoot.appendingPathComponent("other", isDirectory: true)
         _ = try makeStage(".cch-restore.Cc22Dd", in: other, entries: ["old-chromium"])
         XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers, home: other).code, LogicalStateScripts.leftoversKept)
         XCTAssertEqual(try stages(in: other), [".cch-restore.Cc22Dd"])
+        // Never through a link.
+        let elsewhere = tmpRoot.appendingPathComponent("elsewhere", isDirectory: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: other.appendingPathComponent(".config"), withDestinationURL: elsewhere)
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers, home: other).code, LogicalStateScripts.leftoversKept)
+        XCTAssertEqual(try stages(in: other), [".cch-restore.Cc22Dd"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
+    }
+
+    func testFailedBrowserRollbackKeepsThePreviousProfile() throws {
+        try runPython("""
+        import io, sys, tarfile
+        with tarfile.open(sys.argv[1], "w:gz") as tar:
+            entry = tarfile.TarInfo("Local State")
+            entry.size = 2
+            tar.addfile(entry, io.BytesIO(b"{}"))
+        """, args: [shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName).path])
+        let profile = guestHome.appendingPathComponent(".config/chromium", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try Data("previous".utf8).write(to: profile.appendingPathComponent("Local State"))
+        var command = LogicalStateScripts.restore(dir: shareDir.path)
+        // Moving the old profile out works. Installing the new one and putting the old one back do not.
+        command[2] = """
+        mv() { case "$2" in */.config/chromium) echo "mv: No space left on device" >&2; return 1;; esac; command mv "$@"; }
+
+        """ + command[2]
+        XCTAssertEqual(try runShell(command).code, LogicalStateScripts.insufficientSpace)
+        XCTAssertEqual(try stages(in: guestHome).count, 1)
+        XCTAssertEqual(try runShell(LogicalStateScripts.sweepLeftovers).code, 0)
+        XCTAssertEqual(try stages(in: guestHome), [])
+        XCTAssertEqual(try String(contentsOf: profile.appendingPathComponent("Local State"), encoding: .utf8), "previous")
+    }
+
+    /// The shell's `-e` reads EACCES as "absent", which used to drop a whole category.
+    func testBackupFailsWhenACategoryRootCannotBeExamined() throws {
+        try Data("{}".utf8).write(to: guestHome.appendingPathComponent(".claude.json"))
+        let config = guestHome.appendingPathComponent(".config", isDirectory: true)
+        try FileManager.default.createDirectory(at: config.appendingPathComponent("chromium/Default"), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: config.appendingPathComponent("chromium/Local State"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
+        let denied = try runShell(LogicalStateScripts.backup(dir: shareDir.path)).code
+        let claudeOnly = try runShell(LogicalStateScripts.backup(dir: shareDir.path, includeBrowser: false)).code
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: config.path)
+        XCTAssertEqual(denied, LogicalStateScripts.verifyFailed)
+        XCTAssertEqual(claudeOnly, 0)
+        XCTAssertEqual(try runShell(LogicalStateScripts.backup(dir: shareDir.path)).code, 0)
     }
 
     /// Runs `cmd` in its own process group with a `python3` that stalls in the given step, and SIGKILLs the
@@ -779,6 +840,9 @@ final class LogicalStateScriptsTests: XCTestCase {
                 builtins.open = lambda p, mode="r", *a, **k: boom() if "w" in mode else real_bopen(p, mode, *a, **k)
             elif "\(target)" == "source":
                 builtins.open = lambda p, mode="r", *a, **k: boom() if mode == "rb" else real_bopen(p, mode, *a, **k)
+            elif "\(target)" == "stat":
+                real_stat = os.stat
+                os.stat = lambda p, *a, **k: boom() if str(p).endswith("fixture") else real_stat(p, *a, **k)
             elif "\(target)" == "archive":
                 gzip.GzipFile.read = boom
 
@@ -793,6 +857,7 @@ final class LogicalStateScriptsTests: XCTestCase {
             (install, "source", "ENOSPC", failed), (install, "source", "EIO", failed),
             (extract, "mkdir", "ENOSPC", full), (extract, "create", "ENOSPC", full),
             (extract, "create", "EIO", unsafe),
+            (extract, "source", "ENOSPC", unsafe), (install, "stat", "ENOSPC", failed),
             (extract, "archive", "ENOSPC", unsafe), (extract, "archive", "EIO", unsafe),
         ]
         for (index, (marker, target, code, expected)) in cases.enumerated() {
@@ -807,7 +872,7 @@ final class LogicalStateScriptsTests: XCTestCase {
             XCTAssertEqual(try stages(in: dest), [])
         }
         // Shell steps that touch the destination.
-        for (tool, match) in [("mktemp", "*"), ("mkdir", "*/.config"), ("mv", "*/.config/chromium")] {
+        for (tool, match) in [("mktemp", "*"), ("mkdir", "*/.config"), ("mv", "*/.config/chromium"), ("chmod", "*/.cch-restore.*")] {
             for (message, expected) in [("No space left on device", full), ("Input/output error", failed)] {
                 let bin = tmpRoot.appendingPathComponent("bin-\(tool)-\(expected)", isDirectory: true)
                 let dest = tmpRoot.appendingPathComponent("dest-\(tool)-\(expected)", isDirectory: true)

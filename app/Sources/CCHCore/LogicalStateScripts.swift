@@ -58,34 +58,54 @@ public enum LogicalStateScripts {
         raise error
     def touched(path, root):
         # A script runs for at most 600 seconds. ctime, unlike mtime, is not copied from the source.
-        limit = root.st_mtime + 900
+        # Tidying the top level moves the root's mtime, so the oldest copy limits the window as well.
+        # The displaced profile predates the script.
+        first, last = root.st_mtime, 0
         for parent, dirs, files in os.walk(path, onerror=fail):
+            displaced = os.path.relpath(parent, path).split(os.sep)[0] == "old-chromium"
             for name in dirs + files:
-                if os.lstat(os.path.join(parent, name)).st_ctime > limit:
-                    return True
-        return False
+                changed = os.lstat(os.path.join(parent, name)).st_ctime
+                last = max(last, changed)
+                if not displaced:
+                    first = min(first, changed)
+        return last > first + 900
+    layouts = {
+        "backup": [{"claude", "chromium"}],
+        # Up to 0.1.54, and since.
+        "restore": [{"claude", "chromium", "old-chromium"}, {"state", "browser", "old-chromium"}],
+    }
+    doomed = 0o1700
     kept = False
     profile = os.path.join(home, ".config/chromium")
     for name in os.listdir(home):
-        if not re.fullmatch("[.]cch-(backup|restore)[.][A-Za-z0-9]{6}", name):
+        match = re.fullmatch("[.]cch-(backup|restore)[.][A-Za-z0-9]{6}", name)
+        if not match:
             continue
         path = os.path.join(home, name)
         try:
             root = os.lstat(path)
             if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid() or root.st_mode & 0o077:
                 continue
-            entries = os.listdir(path)
-            if any(e not in ("claude", "chromium", "state", "browser", "old-chromium")
-                   or not stat.S_ISDIR(os.lstat(os.path.join(path, e)).st_mode) for e in entries):
+            entries = set(os.listdir(path))
+            if (not any(entries <= layout for layout in layouts[match[1]])
+                    or not all(stat.S_ISDIR(os.lstat(os.path.join(path, e)).st_mode) for e in entries)):
                 continue
-            if touched(path, root):
-                kept = True
-                continue
-            # Killed between the two renames, the stage holds the only copy of the previous profile.
-            if "old-chromium" in entries and not os.path.lexists(profile):
-                os.rename(os.path.join(path, "old-chromium"), profile)
-            # Deleting updates ctimes. An interrupted sweep must still recognize the rest as its own.
-            os.utime(path)
+            # Deleting updates ctimes, so a stage already judged by an interrupted sweep carries a mark.
+            if stat.S_IMODE(root.st_mode) != doomed:
+                if touched(path, root):
+                    kept = True
+                    continue
+                if "old-chromium" in entries:
+                    # Killed between the two renames, the stage holds the only copy of the previous profile.
+                    if not os.path.lexists(profile):
+                        if not stat.S_ISDIR(os.lstat(os.path.dirname(profile)).st_mode):
+                            raise NotADirectoryError(profile)
+                        os.rename(os.path.join(path, "old-chromium"), profile)
+                    elif entries & {"chromium", "browser"}:
+                        # Never installed, so whatever is there now did not come from this restore.
+                        kept = True
+                        continue
+                os.chmod(path, doomed)
         except OSError:
             kept = True
             continue
@@ -202,6 +222,24 @@ public enum LogicalStateScripts {
           rm -f "$DEST/\(claudeArchiveName).part" "$DEST/\(browserArchiveName).part"
         }
         trap cleanup EXIT
+
+        # The shell tests below read any error as "absent" and would leave a whole category out.
+        python3 -I - "$HOME" "$INC_BROWSER" <<'PY'
+        import os, sys
+        home, browser = sys.argv[1:]
+        paths = [".claude.json", ".claude/.credentials.json"]
+        if browser == "1":
+            paths += [".config/chromium/" + p for p in (
+                "Default/Network/Cookies", "Default/Cookies", "Default/Login Data",
+                "Default/Login Data For Account", "Default/Web Data")]
+        for path in paths:
+            try:
+                os.lstat(os.path.join(home, path))
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                sys.exit(\(verifyFailed))
+        PY
 
         cd "$HOME"
         pack_tgz() {
@@ -415,8 +453,6 @@ public enum LogicalStateScripts {
         ]
         forbidden_names = {"SingletonLock", "SingletonSocket", "SingletonCookie", "RunningChromeVersion", "lockfile"}
         copied = False
-        # The shell skips databases it cannot see. An unreadable directory is not an absent one.
-        probe(os.path.join(src_root, "Default/Network/Cookies"))
         for rel in plain_files:
             sp = os.path.join(src_root, rel)
             info = probe(sp)
@@ -501,7 +537,7 @@ public enum LogicalStateScripts {
         on_target mktemp -d "$HOME/.cch-restore.XXXXXX" || exit $FAILED
         RSTAGE=$OUT
         trap 'rm -rf "$RSTAGE"' EXIT
-        chmod 0700 "$RSTAGE"
+        on_target chmod 0700 "$RSTAGE" || exit $FAILED
 
         inspect_and_extract() {
           python3 -I - "$1" "$2" "$3" <<'PY'
@@ -510,6 +546,10 @@ public enum LogicalStateScripts {
         archive_path, target_dir, mode = sys.argv[1:]
         \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
         if os.path.islink(archive_path) or not os.path.isfile(archive_path):
+            sys.exit(\(unsafeArchive))
+        try:
+            archive = open(archive_path, "rb")
+        except OSError:
             sys.exit(\(unsafeArchive))
 
         browser_file_exact = {
@@ -590,7 +630,7 @@ public enum LogicalStateScripts {
 
         try:
             os.makedirs(target_dir, mode=0o700, exist_ok=True)
-            with Reader(archive_path, "rb") as stream, tarfile.open(fileobj=stream, mode="r:") as tf:
+            with Reader(None, "rb", fileobj=archive) as stream, tarfile.open(fileobj=stream, mode="r:") as tf:
                 while True:
                     stream.boundary = stream.tell() + 131072
                     m = tf.next()
@@ -676,7 +716,10 @@ public enum LogicalStateScripts {
             for name in files:
                 rel_file = name if rel_dir == "." else os.path.join(rel_dir, name)
                 check_dest_no_symlink(rel_file)
-                required += os.stat(os.path.join(root, name)).st_blocks * 512
+                try:
+                    required += os.stat(os.path.join(root, name)).st_blocks * 512
+                except OSError as error:
+                    _fail(error)
                 target_file = os.path.join(dst_root, rel_file)
                 if os.path.isdir(target_file):
                     sys.exit(\(unsafeSource))
@@ -786,7 +829,7 @@ public enum LogicalStateScripts {
         if [ "$HAVE_BROWSER_STAGE" = "1" ]; then
           if [ -L "$HOME/.config" ] || [ -L "$PROF" ]; then exit \(unsafeSource); fi
           on_target mkdir -p "$HOME/.config" || exit $FAILED
-          chmod 0700 "$HOME/.config"
+          on_target chmod 0700 "$HOME/.config" || exit $FAILED
           HAD_OLD_PROF=0
           if [ -e "$PROF" ]; then
             on_target mv "$PROF" "$RSTAGE/old-chromium" || exit $FAILED
@@ -794,11 +837,12 @@ public enum LogicalStateScripts {
           fi
           if ! on_target mv "$BROWSER_STAGE" "$PROF"; then
             if [ "$HAD_OLD_PROF" = "1" ] && [ -e "$RSTAGE/old-chromium" ] && [ ! -e "$PROF" ]; then
-              mv "$RSTAGE/old-chromium" "$PROF" || true
+              # If it cannot go back now, keep the stage: it holds the only copy.
+              mv "$RSTAGE/old-chromium" "$PROF" || trap - EXIT
             fi
             exit $FAILED
           fi
-          chmod 0700 "$PROF"
+          on_target chmod 0700 "$PROF" || exit $FAILED
         fi
         sync
         """]
