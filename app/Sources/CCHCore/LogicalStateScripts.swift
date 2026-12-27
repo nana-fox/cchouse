@@ -400,8 +400,10 @@ public enum LogicalStateScripts {
         staged = {}
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             here = probe(root)
-            if here:
-                staged[root] = (here.st_dev, here.st_ino)
+            if here is None:
+                dirs[:] = []
+                continue
+            staged[root] = here
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             rel = os.path.relpath(root, src)
             target_dir = dst if rel == "." else os.path.join(dst, rel)
@@ -419,7 +421,7 @@ public enum LogicalStateScripts {
                 charge(size)
                 try:
                     shutil.copy2(sp, dp)
-                    staged[sp] = (info.st_dev, info.st_ino)
+                    staged[sp] = info
                 except FileNotFoundError:
                     count -= 1
                     total -= size
@@ -433,21 +435,61 @@ public enum LogicalStateScripts {
         # A rename during the copy can hide a file under both its names, or put it over one already copied.
         # Whatever is older than the copy and still there must itself have been staged under this name.
         # Files created meanwhile, or deleted, do not count.
+        present, current = {src}, {}
         for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             for name in dirs + files:
                 sp = os.path.join(root, name)
                 info = probe(sp)
                 if info is None or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                     continue
-                if staged.get(sp) == (info.st_dev, info.st_ino):
+                present.add(sp)
+                if sp not in staged or not os.path.samestat(staged[sp], info):
+                    try:
+                        if created(sp, info) <= started:
+                            sys.exit(\(claudeKeepsChanging))
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        if probe(sp) is None:
+                            continue
+                        sys.exit(\(claudeKeepsChanging))
+                    if sp not in staged:
+                        continue
+                # Every staged name the object has now. With a single link, a name seen earlier is already stale.
+                names = current.setdefault((info.st_dev, info.st_ino), {})
+                if stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+                    names.clear()
+                names[sp] = info
+
+        # The reverse: something moved after it was copied is also staged under a name it no longer has.
+        # That name goes only if a current one is staged too, and a current one is never removed, so whatever
+        # moves from here on, one copy stays. Deleted files stay as they were copied.
+        def same_file(old, sp, info):
+            if (old.st_size, old.st_mtime_ns) == (info.st_size, info.st_mtime_ns):
+                return True
+            # Or a new file that was given the number of a deleted one.
+            try:
+                return created(sp, info) <= old.st_ctime
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return False
+        keep = {sp for names in current.values() for sp in names}
+        emptied = set()
+        for sp, old in reversed(staged.items()):
+            if sp in keep or (sp in present and os.path.lexists(sp)):
+                continue
+            names = current.get((old.st_dev, old.st_ino), {})
+            copy = os.path.join(dst, os.path.relpath(sp, src))
+            if stat.S_ISDIR(old.st_mode):
+                # Folders are listed before what is in them, so by now an old one is empty unless something stayed.
+                if not names and sp not in emptied:
                     continue
                 try:
-                    if created(sp, info) > started:
-                        continue
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    if probe(sp) is None:
-                        continue
-                sys.exit(\(claudeKeepsChanging))
+                    os.rmdir(copy)
+                except OSError:
+                    continue
+            elif names and same_file(old, *next(iter(names.items()))):
+                os.unlink(copy)
+            else:
+                continue
+            emptied.add(os.path.dirname(sp))
         PY
             fi
             case "$STATUS" in
