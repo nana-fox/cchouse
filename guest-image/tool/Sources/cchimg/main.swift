@@ -185,7 +185,7 @@ func runInGuest(_ vm: VZVirtualMachine, cmd: [String], timeout: TimeInterval, ou
 let writerScript = #"""
 set -eu
 D=/home/claude/soak; mkdir -p "$D/data"; cd "$D"
-L=ledger.txt; touch "$L"
+L=ledger.txt; touch "$L"; rm -f finished
 n=$(wc -l < "$L"); end=$(( $(date +%s) + WRITE_SECS ))
 echo SOAK-WRITER-START n=$n
 while [ "$(date +%s)" -lt "$end" ]; do
@@ -198,6 +198,9 @@ while [ "$(date +%s)" -lt "$end" ]; do
   python3 -c 'import os; fd=os.open("ledger.txt",os.O_RDONLY); os.fsync(fd)'
   [ $((n % 25)) -eq 0 ] && echo SOAK-WRITER n=$n
 done
+# The cut can swallow the last line on its way to the host. This file tells the next boot.
+: > finished
+python3 -c 'import os; [os.fsync(os.open(p,os.O_RDONLY)) for p in ("finished",".")]'
 echo SOAK-WRITER-DONE n=$n
 """#
 
@@ -206,6 +209,7 @@ set -u
 D=/home/claude/soak; cd "$D" 2>/dev/null || { echo SOAK-VERIFY-NODIR; exit 3; }
 # The last ledger line may be torn by the cut (append not atomic): ignore an incomplete final line only.
 total=$(wc -l < ledger.txt); bad=0
+[ ! -e finished ] || echo "SOAK-WRITER-DONE n=$total (before the power cut)"
 head -n "$total" ledger.txt | sha256sum --quiet -c - 2>&1 | head -20; bad=${PIPESTATUS[1]}
 # Kernel filesystem / block-layer errors only. journald's "journal corrupted or uncleanly shut down" after a
 # power cut is expected userspace noise, and ext4 "recovery complete" is the journal replay working as designed.
@@ -243,24 +247,30 @@ func soak(_ a: Args) {
         } catch { die("config: \(error)") }
     }
     let d = Delegate()
-    let out: (Data) -> Void = { data in
-        for l in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) where l.hasPrefix("SOAK") || l.contains("FAILED") || l.contains(": ") {
-            log("[\(tag)] \(l)")
+    /// Whole lines only: a marker can be split between two frames.
+    func lines(_ onLine: @escaping (String) -> Void = { _ in }) -> (Data) -> Void {
+        var pending = Data()
+        return { data in
+            pending.append(data)
+            while let end = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                let l = String(decoding: pending[..<end], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                pending = Data(pending[pending.index(after: end)...])
+                if l.hasPrefix("SOAK") || l.contains("FAILED") || l.contains(": ") { log("[\(tag)] \(l)") }
+                onLine(l)
+            }
         }
     }
 
-    // Phase 1: boot, start writer, cut power after kill-after seconds.
+    // Phase 1: boot, start writer, cut power kill-after seconds into the writing.
     let (vm1, writePeer) = makeVM()
     vm1.delegate = d
     d.stopped = { _ in log("[\(tag)] vm stopped unexpectedly in write phase"); exit(1) }
     vm1.start { r in
         if case .failure(let e) = r { die("start: \(e)") }
         log("[\(tag)] boot 1 (write)")
-        runInGuest(vm1, cmd: ["bash", "-c", "WRITE_SECS=\(writeSecs); " + writerScript], timeout: 180, output: out) { r in
-            if case .failure(let e) = r { log("[\(tag)] writer: \(e)") }
-        }
-        // Count from when the guest daemon answers, approximated by boot + 20 s.
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(killAfter + 20)) {
+        var cut = false
+        func cutPower() {
+            cut = true
             log("[\(tag)] FORCED POWER-OFF")
             d.stopped = nil
             vm1.stop { err in
@@ -273,7 +283,7 @@ func soak(_ a: Args) {
                 vm2.start { r in
                     if case .failure(let e) = r { die("restart: \(e)") }
                     log("[\(tag)] boot 2 (verify)")
-                    runInGuest(vm2, cmd: ["bash", "-c", verifyScript], timeout: 180, output: out) { r in
+                    runInGuest(vm2, cmd: ["bash", "-c", verifyScript], timeout: 180, output: lines()) { r in
                         let code: Int32 = { if case .success(let c) = r { return Int32(c) }; return 9 }()
                         log("[\(tag)] verify exit=\(code)")
                         // Clean shutdown so the next round starts from a consistent disk.
@@ -286,6 +296,16 @@ func soak(_ a: Args) {
                     }
                 }
             }
+        }
+        let output = lines { l in
+            guard l.hasPrefix("SOAK-WRITER-START") else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(killAfter)) { cutPower() }
+        }
+        runInGuest(vm1, cmd: ["bash", "-c", "WRITE_SECS=\(writeSecs); " + writerScript], timeout: 180, output: output) { r in
+            // The cut itself ends the writer. Before that, there is no write left to interrupt.
+            guard !cut else { return }
+            log("[\(tag)] writer ended before the power cut: \(r)")
+            exit(1)
         }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(killAfter + writeSecs + 600)) { log("[\(tag)] soak timeout"); exit(1) }

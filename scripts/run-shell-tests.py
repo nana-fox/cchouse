@@ -39,6 +39,7 @@ LINUX_LANE_TESTS = frozenset({
     "guest-image/tests/test-guest-scripts.sh",
     "guest-image/tests/test-ime-bridge.sh",
     "guest-image/tests/test-initramfs-fsck.sh",
+    "guest-image/tests/test-soak-disk.sh",
 })
 HEAVY_TESTS = {
     "test-release.sh": 0,

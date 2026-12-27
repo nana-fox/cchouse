@@ -13,12 +13,14 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
 REAP_GRACE_SECONDS = 3
 REAP_POLL_INTERVAL_SECONDS = 0.01
 SNAPSHOT_UNAVAILABLE = "process snapshot unavailable"
+timeout_function = sys.argv[1]
 
 
 def wait_for_group_exit(pid, *, grace=REAP_GRACE_SECONDS, interval=REAP_POLL_INTERVAL_SECONDS):
@@ -54,6 +56,41 @@ def kill_fixture_group(pid, *, grace=REAP_GRACE_SECONDS):
     return True
 
 
+def session_members(sid):
+    # timeout_run gives the command a process group of its own; only the session covers all of them.
+    # A failing ps must fail the test: an empty answer would look like a clean result.
+    try:
+        listing = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, errors="replace", timeout=30, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"FAIL: {SNAPSHOT_UNAVAILABLE}: {error}")
+    rows = [line.split(None, 4) for line in listing.splitlines()]
+    if not any(row and row[0] == str(os.getpid()) for row in rows):
+        raise SystemExit(f"FAIL: {SNAPSHOT_UNAVAILABLE}: ps did not list this test")
+    members = []
+    for row in rows:
+        try:
+            if len(row) == 5 and not row[3].startswith("Z") and os.getsid(int(row[0])) == sid:
+                members.append((int(row[0]), int(row[1]), int(row[2]), os.path.basename(row[4])))
+        except (ProcessLookupError, PermissionError):
+            pass
+    return members
+
+
+def kill_fixture_session(sid, *, grace=REAP_GRACE_SECONDS):
+    deadline = time.monotonic() + grace
+    while True:
+        members = session_members(sid)
+        if not members:
+            return False
+        if time.monotonic() >= deadline:
+            for pid, *_ in members:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            return True
+        time.sleep(0.1)
+
+
 def dump_fixture_group(pgid):
     # PPID preserves the tree, PGID includes reparented timers. Never request argv.
     print(f"Fixture {pgid} — PID PPID PGID STAT ELAPSED", file=sys.stderr, flush=True)
@@ -71,7 +108,7 @@ def dump_fixture_group(pgid):
             print(*fields, file=sys.stderr, flush=True)
 
 
-def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=sys.argv[1]):
+def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=sys.argv[1], preexec_fn=None):
     started = time.monotonic()
     timed_out = False
     child = subprocess.Popen(
@@ -80,6 +117,7 @@ def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
+        preexec_fn=preexec_fn,
     )
     try:
         output, errors = child.communicate(timeout=deadline)
@@ -89,8 +127,10 @@ def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=
         dump_fixture_group(child.pid)
         raise SystemExit(f"FAIL: {name} did not complete within {deadline}s")
     finally:
-        leaked = kill_fixture_group(child.pid, grace=0 if timed_out else REAP_GRACE_SECONDS)
+        grace = 0 if timed_out else REAP_GRACE_SECONDS
+        leaked = kill_fixture_group(child.pid, grace=grace)
         child.wait()
+        leaked = kill_fixture_session(child.pid, grace=grace) or leaked
 
     if elapsed >= limit:
         raise SystemExit(f"FAIL: {name} took {elapsed:.3f}s (expected < {limit}s)")
@@ -103,8 +143,8 @@ def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=
     return output, errors, child.returncode, elapsed
 
 
-def run_case(name, commands, *, stdout, status=0, stderr=None, limit=2, deadline=12):
-    output, errors, returncode, elapsed = run_fixture(name, commands, limit=limit, deadline=deadline)
+def run_case(name, commands, *, stdout, status=0, stderr=None, limit=2, deadline=12, preexec_fn=None):
+    output, errors, returncode, elapsed = run_fixture(name, commands, limit=limit, deadline=deadline, preexec_fn=preexec_fn)
     if output != stdout or returncode != status or (stderr is not None and errors != stderr):
         raise SystemExit(
             f"FAIL: {name} returned {returncode}, stdout={output!r}, stderr={errors!r}"
@@ -123,10 +163,10 @@ out=$(timeout_run 8 /bin/bash -c '/bin/sleep 0.1; printf "ok\n"') &&
 )
 run_case(
     "timeout terminates the child",
-    r"""timeout_run 1 /bin/bash -c 'printf "started\n"; exec /bin/sleep 30'""",
+    r"""timeout_run 3 /bin/bash -c 'printf "started\n"; exec /bin/sleep 30'""",
     stdout=b"started\n",
-    status=143,
-    limit=3,
+    status=124,
+    limit=8,
 )
 run_case("stdin passthrough", 'printf "hello\\n" | timeout_run 10 cat', stdout=b"hello\n")
 run_case(
@@ -136,19 +176,148 @@ run_case(
     stderr=b"child stderr\n",
     status=7,
 )
-# A timer forked by the watchdog is orphaned whenever cleanup runs before that fork, which a loaded
-# machine does often enough to fail a release. The watchdog must be the timer itself.
+run_case("missing command", "timeout_run 8 /nonexistent/command 2>/dev/null", stdout=b"", status=127)
+run_case("command killed by a signal", "timeout_run 8 /bin/bash -c 'kill -KILL $$'", stdout=b"", status=137)
 run_case(
-    "watchdog has no timer child",
-    r"""
-timeout_run 8 /bin/bash -c '
-  /bin/sleep 0.3
-  group=$(/bin/ps -o pgid= -p $$ | tr -d " ")
-  /bin/ps -axo pgid=,comm= | awk -v group="$group" "\$1 == group && \$2 ~ /sleep\$/ {print \"timer child\"}"
-'
-""",
-    stdout=b"",
+    "environment reaches the command",
+    r"""export KEPT=yes; unset PERL_BADLANG
+timeout_run 8 /bin/bash -c 'printf "%s %s\n" "$KEPT" "${PERL_BADLANG-unset}"'""",
+    stdout=b"yes unset\n",
 )
+# The timer must not depend on the caller's settings: -T makes kill refuse the PID, a missing module aborts.
+for setting in ("PERL5OPT=-T", "PERL5OPT=-MCCHNoSuchModule", "PERL_SIGNALS=unsafe", "LC_ALL=no_SUCH.locale"):
+    run_case(
+        f"timeout with {setting}",
+        f"export {setting} 2>/dev/null; timeout_run 1 /bin/sleep 30 2>/dev/null",
+        stdout=b"",
+        status=124,
+        limit=6,
+    )
+run_case(
+    "timeout with SIGALRM blocked by the caller",
+    "timeout_run 1 /bin/sleep 30",
+    stdout=b"",
+    status=124,
+    limit=6,
+    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM]),
+)
+
+# The real delay before KILL leaves cch time to detach. Two seconds show the same thing here.
+assert timeout_function.count("$left <= -15") == 1
+quick = timeout_function.replace("$left <= -15", "$left <= -2")
+
+
+# The commands below get three seconds to install their traps, which a loaded machine may need.
+def run_quick(name, commands, *, stdout, status, limit):
+    output, errors, returncode, elapsed = run_fixture(name, commands, limit=limit, deadline=limit + 8, function=quick)
+    if output != stdout or returncode != status:
+        raise SystemExit(f"FAIL: {name} returned {returncode}, stdout={output!r}, stderr={errors!r}")
+    print(f"PASS: {name} ({elapsed:.3f}s, status {returncode}, no residual processes)")
+
+
+run_quick(
+    "a command that ignores TERM is killed",
+    r"""timeout_run 3 /bin/bash -c 'trap "" TERM; printf "started\n"; while :; do /bin/sleep 1; done'""",
+    stdout=b"started\n",
+    status=124,
+    limit=12,
+)
+run_quick(
+    "a command that cleans up and succeeds after TERM still timed out",
+    r"""timeout_run 3 /bin/bash -c 'trap "printf cleaned; exit 0" TERM; while :; do /bin/sleep 0.1; done'""",
+    stdout=b"cleaned",
+    status=124,
+    limit=12,
+)
+# Neither descendant reacts to TERM, and both keep the pipe of the command substitution open.
+stubborn = r"""/bin/bash -c "trap \"\" TERM; printf held; : >\"\$READY\"; exec /bin/sleep 60" &"""
+run_quick(
+    "a descendant holding the output is killed after a timeout",
+    f"""export READY=/dev/null; out=$(timeout_run 3 /bin/bash -c '{stubborn} wait'); rc=$?; printf '%s' "$out"; exit "$rc" """,
+    stdout=b"held",
+    status=124,
+    limit=12,
+)
+with tempfile.TemporaryDirectory(prefix="cch-timeout-test-") as directory:
+    run_quick(
+        "a descendant holding the output ends with its command",
+        f"""export READY='{directory}/ready'
+out=$(timeout_run 30 /bin/bash -c '{stubborn} until [ -e "$READY" ]; do /bin/sleep 0.1; done; exit 7'); rc=$?
+printf '%s' "$out"; exit "$rc" """,
+        stdout=b"held",
+        status=7,
+        limit=12,
+    )
+# Ending one command must not touch the caller's other processes, in its own group or in another one.
+run_quick(
+    "other processes of the caller survive a timeout",
+    r"""
+/bin/sleep 60 & same=$!
+set -m; /bin/sleep 60 & other=$!; set +m
+timeout_run 30 /bin/sleep 9 & running=$!
+timeout_run 3 /bin/bash -c 'trap "" TERM; while :; do /bin/sleep 1; done'; rc=$?
+kill -0 "$same" && kill -0 "$other" && kill -0 "$running" && wait "$running" && printf 'alive\n'
+kill "$same" "$other"
+exit "$rc"
+""",
+    stdout=b"alive\n",
+    status=124,
+    limit=20,
+)
+
+
+def start_fixture(commands, *, function=timeout_function):
+    child = subprocess.Popen(["/bin/bash", "-c", "set -uo pipefail\n" + function + "\n" + commands],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    deadline = time.monotonic() + 10
+    try:
+        while time.monotonic() < deadline:
+            members = session_members(child.pid)
+            if any(name == "sleep" for *_, name in members):
+                return child, members
+            time.sleep(0.05)
+    except SystemExit:
+        # Without ps only the first group is known. The command's own group ends with its supervisor.
+        kill_fixture_group(child.pid, grace=0)
+        child.wait()
+        raise
+    kill_fixture_session(child.pid, grace=0)
+    raise SystemExit("FAIL: the command did not start")
+
+
+# Nothing may survive the caller, however it ends.
+for name, stop, signum in (("KILL to its group", os.killpg, signal.SIGKILL), ("KILL to the shell", os.kill, signal.SIGKILL),
+                           ("TERM to its group", os.killpg, signal.SIGTERM)):
+    child, members = start_fixture("timeout_run 60 /bin/sleep 60; :")
+    # A separate timer process could be orphaned whenever cleanup runs before its fork, which a loaded machine
+    # does often enough to fail a release. Only the supervisor and the leader of the command's group may exist.
+    names = sorted("perl" if member[3].startswith("perl") else member[3] for member in members)
+    groups = {member[3]: member[2] for member in members}
+    stop(child.pid, signum)
+    child.wait()
+    if kill_fixture_session(child.pid, grace=5):
+        raise SystemExit(f"FAIL: processes survived their caller ({name})")
+    if names != ["bash", "perl", "perl", "sleep"] or groups["bash"] != child.pid or groups["sleep"] == child.pid:
+        raise SystemExit(f"FAIL: unexpected processes or groups around the command: {members}")
+    print(f"PASS: nothing survives the caller ({name}), no separate timer process")
+# The gate also calls timeout_run in subshells, which survive it, and may end before the timer has even started.
+for name, function, commands in (
+    ("a caller inside a subshell", timeout_function, "(timeout_run 60 /bin/sleep 60; :); :"),
+    ("a timer that starts too late", timeout_function.replace("    exec /usr/bin/perl", "    /bin/sleep 1; exec /usr/bin/perl"),
+     "timeout_run 60 /bin/sleep 60; :"),
+):
+    child, members = start_fixture(commands, function=function)
+    os.kill(child.pid, signal.SIGKILL)
+    # Whoever started the gate may read its output to the end before reaping it. Linux, where the gate
+    # never runs, cannot tell such a process from a live one.
+    if sys.platform != "darwin":
+        child.wait()
+    leaked = kill_fixture_session(child.pid, grace=8)
+    child.wait()
+    if leaked:
+        raise SystemExit(f"FAIL: processes survived the gate ({name}): {members}")
+    print(f"PASS: nothing survives the gate ({name})")
 run_case(
     "200 immediate exits racing watchdog startup",
     r'''

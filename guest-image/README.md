@@ -57,8 +57,9 @@ guest-image/tests/soak-disk.sh -n 4 -r 10 -w 180 -k 60
 每轮用 `clonefile` 克隆底包，磁盘模式与 cchouse 相同（`.cached` + `.fsync`），仅接入无出口的隔离测试网卡。流程如下：
 
 1. 经 guestd 的 vsock 1025 PTY 启动写入任务：随机大小文件，文件与目录 fsync 后才记入同样 fsync 过的账本。
-2. 写入中途强制断电（`VZVirtualMachine.stop`）。
+2. 看到写入开始后计时，中途强制断电（`VZVirtualMachine.stop`）。写入提前结束算失败。
 3. 重启后逐个校验账本里的 SHA256，并检查内核日志中的 ext4/I/O 错误。
+4. 从日志核对写入、断电、校验的先后，并确认本轮写入了新文件。对不上算失败。
 
 全部通过时删除克隆盘。失败时保留在 `guest-image/.cache/soak-*` 供排查。
 
