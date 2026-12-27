@@ -165,6 +165,47 @@ final class Stage2HostTests: XCTestCase {
         }
     }
 
+    /// The folder was moved away (and kept) and another one was created under the same name.
+    func testAddingAReplacedFolderPointsToReauthorizationAndKeepsTheRecord() async throws {
+        let (root, model, rt) = try makeModel()
+        defer {
+            model.shutdownControl()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let fm = FileManager.default
+        let parent = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: parent) }
+        let project = parent.appendingPathComponent("project")
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        let original = FolderPolicy.makeFolder(try FolderPolicy.inspect(project.path), existing: [],
+                                               readOnly: true, alias: "custom", root: rt.config.shareRoot)
+        try rt.setFolders([original])
+        try fm.moveItem(at: project, to: parent.appendingPathComponent("moved"))
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        let picked = try FolderPolicy.inspect(project.path)
+        XCTAssertFalse(rt.config.samePath)
+
+        XCTAssertFalse(model.confirmFolder(picked, alias: "project", to: rt))
+        XCTAssertEqual(rt.config.sharedFolders, [original], "no second record, and nothing re-approved by itself")
+        guard case .error(let message)? = model.dialog else { return XCTFail("expected guidance") }
+        XCTAssertEqual(message, "「project」已在列表中，需要重新授权。请点它右侧的「重新授权」，名称和读写权限不变。")
+        for _ in 0..<100 where rt.changedFolderIDs.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(rt.folderUnavailable(original)?.reauthorizationTitle, "重新授权")
+
+        // The existing action keeps the record, its name and read-only.
+        guard case .replace(let folders, let updated) = FolderPolicy.planReauthorization(
+            existing: original, picked: picked, in: rt.config.sharedFolders, shareRoot: rt.config.shareRoot,
+            samePath: false, dataRoot: rt.paths.root.path) else { return XCTFail("expected a replacement") }
+        try rt.setFolders(folders, reauthorizing: original.id)
+        XCTAssertEqual(rt.config.sharedFolders.map(\.id), [original.id])
+        XCTAssertEqual(updated.shareName, "custom")
+        XCTAssertTrue(updated.readOnly)
+        model.dialog = nil
+        XCTAssertFalse(model.confirmFolder(picked, alias: "project", to: rt))
+        XCTAssertNil(model.dialog)
+        XCTAssertEqual(model.toast?.message, "已在列表中")
+    }
+
     func testOverviewNoTerminalSharesImmediatelyAndConnectedConfirmationRevalidates() throws {
         try withModel(folders: []) { model, rt in
             let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

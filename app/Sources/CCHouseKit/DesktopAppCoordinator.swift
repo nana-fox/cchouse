@@ -694,24 +694,8 @@ final class DesktopAppCoordinator {
     func retryAccountUpgrade(for rt: AccountRuntime) {
         guard !model.isQuitting, model.runtime(rt.id) === rt else { return }
         if model.selected === rt, model.sheet == nil, model.dialog == nil,
-           rt.isUpgradeEligibleIgnoringSkip,
-           desktopPresentation(for: rt).installed == nil,
-           !NodeWizard.needsBinding(rt), rt.mode != .offline, rt.lifecycleRefusal == nil,
-           rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
-           let selection = desktopSelection(forDiskID: rt.systemUpgradeTarget) {
-            let name = desktopRow(for: rt)?.name ?? DesktopAppUX.name
-            let needsRestartForMemory = rt.needsRestartForDesktopResources
-            let needsRestartForOther = rt.vmState == .running &&
-                (rt.desktopApps.presentation.grant != nil || rt.desktopAppProjection.admission == .restartRequired ||
-                 (rt.bootedMode == .offline && rt.mode != .offline))
-            model.dialog = .desktopOpen(.init(runtime: rt, name: name, selection: selection,
-                                        kind: .firstInstall, currentVersion: nil, allowCurrent: false,
-                                        needsRestartForMemory: needsRestartForMemory,
-                                        needsSystemUpgrade: true,
-                                        needsRestartForOther: needsRestartForOther,
-                                        clearsUpgradeSkip: true,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil,
-                                        grant: rt.desktopApps.presentation.grant))
+           let prompt = desktopOpenPrompt(for: rt, clearsUpgradeSkip: true) {
+            model.dialog = .desktopOpen(prompt)
             return
         }
         rt.clearUpgradeSkipForRetry()
@@ -742,8 +726,12 @@ final class DesktopAppCoordinator {
     /// Read-only precondition check shared by `requestDesktopOpen` and `DesktopExtensionsCatalog.handoffFirstInstall`.
     /// Does not check `sheet == nil` so the extensions sheet can validate before closing itself.
     func desktopFirstInstallTarget(for rt: AccountRuntime) -> DesktopFirstInstallTarget? {
-        guard model.selected === rt, model.dialog == nil, !model.isQuitting,
-              let row = desktopRow(for: rt), row.spec.open == .firstInstall else { return nil }
+        guard model.selected === rt, model.dialog == nil, !model.isQuitting else { return nil }
+        return currentFirstInstallTarget(for: rt)
+    }
+
+    private func currentFirstInstallTarget(for rt: AccountRuntime) -> DesktopFirstInstallTarget? {
+        guard let row = desktopRow(for: rt), row.spec.open == .firstInstall else { return nil }
         if rt.vmState != .running {
             guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return nil }
         }
@@ -768,40 +756,72 @@ final class DesktopAppCoordinator {
             if model.desktopActions[key]?.work == .opening { model.desktopActions[key] = nil }
             rt.desktopApps.retryHandshake()
         case .current: openDesktop(rt, replacing: nil)
-        case .firstInstall:
-            guard let target = desktopFirstInstallTarget(for: rt) else { return }
-            let version = desktopPresentation(for: rt).installed?.version
-            let allowCurrent = version.map { version in
-                model.store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
-            } ?? false
-            let needsRestartForMemory = rt.needsRestartForDesktopResources
-            let needsRestartForOther = rt.vmState == .running &&
-                (rt.desktopApps.presentation.grant != nil || rt.desktopAppProjection.admission == .restartRequired ||
-                 (rt.bootedMode == .offline && rt.mode != .offline))
-            model.dialog = .desktopOpen(.init(runtime: rt, name: target.name, selection: target.selection,
-                                        kind: .firstInstall, currentVersion: version, allowCurrent: allowCurrent,
-                                        needsRestartForMemory: needsRestartForMemory,
-                                        needsSystemUpgrade: target.needsSystemUpgrade,
-                                        needsRestartForOther: needsRestartForOther,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil,
-                                        grant: rt.desktopApps.presentation.grant))
-        case .chooseUpdate:
-            guard let selection = desktopSelection(for: rt) else { return }
-            let version = desktopPresentation(for: rt).installed?.version
-            let allowCurrent = version.map { version in
-                model.store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
-            } ?? false
-            model.dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
-                                        kind: .chooseUpdate, currentVersion: version, allowCurrent: allowCurrent,
-                                        needsRestartForMemory: false,
-                                        needsSystemUpgrade: false,
-                                        needsRestartForOther: false,
-                                        sourceVM: rt.vmState == .running ? rt.readyVM : nil))
+        case .firstInstall, .chooseUpdate:
+            guard let prompt = desktopOpenPrompt(for: rt) else { return }
+            model.dialog = .desktopOpen(prompt)
         }
+    }
+
+    /// The confirmation that the current state calls for, whether or not an alert is still open.
+    private func desktopOpenPrompt(for rt: AccountRuntime, clearsUpgradeSkip: Bool = false) -> DesktopOpenPrompt? {
+        func firstInstall(_ target: DesktopFirstInstallTarget, currentVersion: String?, allowCurrent: Bool) -> DesktopOpenPrompt {
+            let grant = rt.desktopApps.presentation.grant
+            let needsRestartForOther = rt.vmState == .running &&
+                (grant != nil || rt.desktopAppProjection.admission == .restartRequired ||
+                 (rt.bootedMode == .offline && rt.mode != .offline))
+            return .init(runtime: rt, name: target.name, selection: target.selection,
+                         kind: .firstInstall, currentVersion: currentVersion, allowCurrent: allowCurrent,
+                         needsRestartForMemory: rt.needsRestartForDesktopResources,
+                         needsSystemUpgrade: target.needsSystemUpgrade,
+                         needsRestartForOther: needsRestartForOther,
+                         clearsUpgradeSkip: clearsUpgradeSkip,
+                         sourceVM: rt.vmState == .running ? rt.readyVM : nil,
+                         grant: grant)
+        }
+        let version = desktopPresentation(for: rt).installed?.version
+        if clearsUpgradeSkip {
+            guard rt.isUpgradeEligibleIgnoringSkip, version == nil,
+                  !NodeWizard.needsBinding(rt), rt.mode != .offline, rt.lifecycleRefusal == nil,
+                  rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
+                  let selection = desktopSelection(forDiskID: rt.systemUpgradeTarget) else { return nil }
+            return firstInstall(.init(name: desktopRow(for: rt)?.name ?? DesktopAppUX.name, selection: selection,
+                                      needsSystemUpgrade: true), currentVersion: nil, allowCurrent: false)
+        }
+        let allowCurrent = version.map { version in
+            model.store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
+        } ?? false
+        if let target = currentFirstInstallTarget(for: rt) {
+            return firstInstall(target, currentVersion: version, allowCurrent: allowCurrent)
+        }
+        guard let row = desktopRow(for: rt), row.spec.open == .chooseUpdate,
+              let selection = desktopSelection(for: rt) else { return nil }
+        return .init(runtime: rt, name: row.name, selection: selection,
+                     kind: .chooseUpdate, currentVersion: version, allowCurrent: allowCurrent,
+                     sourceVM: rt.vmState == .running ? rt.readyVM : nil)
+    }
+
+    /// `cch` can start, stop or restart the environment while the alert is open. Returns false when the
+    /// alert no longer describes what would happen: the current one replaces it, or a toast says what to do.
+    private func stillDescribesCurrentState(_ prompt: DesktopOpenPrompt) -> Bool {
+        let rt = prompt.runtime
+        if rt.vmState == .running || rt.vmState == .stopped {
+            guard prompt.sourceVM != (rt.vmState == .running ? rt.readyVM : nil) else { return true }
+            if let current = desktopOpenPrompt(for: rt, clearsUpgradeSkip: prompt.clearsUpgradeSkip) {
+                guard current.needsRestart || prompt.needsRestart || current.message != prompt.message ||
+                        current.title != prompt.title || current.grant != prompt.grant else { return true }
+                model.presentFollowUpDialog(.desktopOpen(current), for: rt)
+                return false
+            }
+        }
+        model.showToast("环境状态已变化，请等启动或关机完成后重试", duration: 5)
+        return false
     }
 
     func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
         let rt = prompt.runtime
+        if install, model.selected === rt, model.sheet == nil, !model.isQuitting, model.runtime(rt.id) === rt {
+            guard stillDescribesCurrentState(prompt) else { return }
+        }
         let row = desktopRow(for: rt)
         let rowMatches = prompt.clearsUpgradeSkip ? row?.spec.remedy == .retryUpgrade : row?.spec.open == prompt.kind
         guard model.selected === rt, model.sheet == nil, !model.isQuitting,
@@ -818,12 +838,6 @@ final class DesktopAppCoordinator {
                 }
             } else {
                 guard desktopSelection(for: rt) == prompt.selection else { model.showToast("应用列表已更新"); return }
-            }
-            if prompt.needsRestart {
-                guard rt.vmState == .running, rt.readyVM == prompt.sourceVM else {
-                    model.showToast("环境状态已变化，请重试")
-                    return
-                }
             }
             if prompt.clearsUpgradeSkip {
                 rt.clearUpgradeSkipForRetry()
@@ -934,7 +948,7 @@ final class DesktopAppCoordinator {
                     return
                 }
             } else if case .critical(let bytes) = level {
-                model.presentSpaceDialog(.lowDiskSpaceStart(rt, bytes, .desktop), for: rt)
+                model.presentFollowUpDialog(.lowDiskSpaceStart(rt, bytes, .desktop), for: rt)
                 return
             }
         }
