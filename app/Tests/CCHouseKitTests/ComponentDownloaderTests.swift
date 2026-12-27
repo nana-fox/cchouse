@@ -229,6 +229,38 @@ final class ComponentDownloaderTests: XCTestCase {
         XCTAssertEqual(origin.requests.count, 0)
     }
 
+    func testZeroImportantUsageIsMeasuredAgainOnTheSameVolume() throws {
+        let root = try fixture().paths.root
+        // The data directory may not exist yet; both readings use its nearest existing parent.
+        let absent = root.appendingPathComponent("absent/home")
+        func available(important: Int64?, volume: UInt64?) throws -> (bytes: UInt64, measured: [String]) {
+            var measured: [String] = []
+            let bytes = try ComponentFiles.availableBytes(at: absent, importantUsage: { measured.append($0.path); return important }) {
+                measured.append($0.path)
+                guard let volume else { throw POSIXError(.EACCES) }
+                return volume
+            }
+            return (bytes, measured)
+        }
+        // Volumes mounted with nobrowse and network shares report zero although they have room.
+        let hidden = try available(important: 0, volume: 79_000_000_000)
+        XCTAssertEqual(hidden.bytes, 79_000_000_000)
+        XCTAssertEqual(hidden.measured, [root.path, root.path])
+        // A full volume stays full.
+        XCTAssertEqual(try available(important: 0, volume: 0).bytes, 0)
+        XCTAssertEqual(try available(important: 0, volume: 4096).bytes, 4096)
+        // A normal volume keeps the first reading, purgeable space included.
+        let normal = try available(important: 5_000, volume: 1_000)
+        XCTAssertEqual(normal.bytes, 5_000)
+        XCTAssertEqual(normal.measured, [root.path])
+        XCTAssertEqual(try available(important: nil, volume: 1_000).bytes, 1_000)
+        for important in [Int64(0), nil] {
+            XCTAssertThrowsError(try available(important: important, volume: nil)) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES)
+            }
+        }
+    }
+
     func testMirrorOrderWithMissingDirtyAndThrottledSourcesReportsSafeDiagnosis() async throws {
         let fixture = try fixture()
         let manifest = try manifest(fixture)

@@ -605,19 +605,29 @@ private actor DownloadCoordination {
     }
 }
 
-private enum ComponentFiles {
+enum ComponentFiles {
     static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 
-    static func availableBytes(at root: URL) throws -> UInt64 {
+    static func availableBytes(at root: URL, importantUsage: (URL) -> Int64? = importantUsageBytes,
+                               volumeFree: (URL) throws -> UInt64 = volumeFreeBytes) throws -> UInt64 {
         // A first run can preflight an absent root using the nearest existing parent.
         var directory = root
         while !FileManager.default.fileExists(atPath: directory.path), directory.path != "/" {
             directory.deleteLastPathComponent()
         }
-        if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-           let bytes = values.volumeAvailableCapacityForImportantUsage, bytes >= 0 {
+        // Volumes mounted with nobrowse and network shares report zero even when they have room.
+        if let bytes = importantUsage(directory), bytes > 0 {
             return UInt64(bytes)
         }
+        return try volumeFree(directory)
+    }
+
+    static func importantUsageBytes(_ directory: URL) -> Int64? {
+        (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+    }
+
+    static func volumeFreeBytes(_ directory: URL) throws -> UInt64 {
         var info = statfs()
         guard statfs(directory.path, &info) == 0 else { throw posixError() }
         let (bytes, overflow) = UInt64(info.f_bavail).multipliedReportingOverflow(by: UInt64(info.f_bsize))
