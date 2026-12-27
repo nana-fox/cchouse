@@ -1096,8 +1096,9 @@ final class LogicalStateScriptsTests: XCTestCase {
     }
 
     /// Runs one export while `events` changes the source, with folders and files visited in name order.
-    /// An event is named after the file just copied ("copied one/a"), the folder about to be looked at by
-    /// the second pass ("check three"), or "start" and "checked", before the first and after the second.
+    /// An event is named after the file just copied ("copied one/a"), the folder whose names were just read
+    /// ("listed one") or are about to be read again by the second pass ("check one"), or "start" and
+    /// "checked", before the first pass and after the second.
     private func exportWhileMoving(_ files: [String], _ events: String) throws -> (attempts: Int, backup: [String: String], source: [String: String]) {
         let projects = guestHome.appendingPathComponent(".claude/projects")
         let log = tmpRoot.appendingPathComponent("attempts")
@@ -1143,6 +1144,8 @@ final class LogicalStateScriptsTests: XCTestCase {
             for root, dirs, files in real_walk(top, **kwargs):
                 dirs.sort()
                 files.sort()
+                if len(passes) == 1:
+                    fire("listed " + short(root))
                 yield root, dirs, files
             if len(passes) == 2:
                 fire("checked")
@@ -1208,6 +1211,13 @@ final class LogicalStateScriptsTests: XCTestCase {
                 os.symlink("../two/d", "one/d")
             events["copied three/z"] = move
             """),
+            ("onto an empty folder already listed", 2, """
+            events["start"] = lambda: os.mkdir("two/d")
+            def replace():
+                os.rmdir("two/d")
+                os.rename("one/a", "two/d")
+            events["listed two/d"] = replace
+            """),
             ("again, while the second pass runs", 1, """
             events["copied three/z"] = lambda: os.rename("one/a", "two/a")
             events["copied two/a"] = lambda: os.rename("two/a", "one/a")
@@ -1243,11 +1253,53 @@ final class LogicalStateScriptsTests: XCTestCase {
         }
     }
 
+    /// The copy under the current name can be cut short, or not be a copy of that file at all.
+    func testBackupDropsAnOldNameOnlyIfTheOtherCopyHasItsContent() throws {
+        for (label, content, events) in [
+            ("rewritten in place while it was copied again", "one/a", """
+            def move():
+                os.rename("one/a", "two/a")
+                write("two/a", "")
+            events["copied one/a"] = move
+            events["copied two/a"] = lambda: write("two/a", "one/a")
+            """),
+            ("swapped for another file while it was copied again", "one/a", """
+            def move():
+                os.rename("one/a", "two/a")
+            def swap(source):
+                if source.endswith("/two/a"):
+                    os.rename("two/a", "aside")
+                    write("two/a", "other")
+            def back():
+                os.rename("aside", "two/a")
+            opened, inner = [], shutil.copy2
+            def copy(source, target, **kwargs):
+                swap(source)
+                return inner(source, target, **kwargs)
+            shutil.copy2 = copy
+            events["copied one/a"] = move
+            events["copied two/a"] = back
+            """),
+            ("a new file takes the name of a copied folder", "new", """
+            events["start"] = lambda: (os.mkdir("one/b"), write("three/new", "new"))
+            def move():
+                os.rmdir("one/b")
+                os.rename("three/new", "one/b")
+            events["copied three/new"] = move
+            """),
+        ] {
+            let result = try exportWhileMoving(["one/a", "three/z", "two/m"], events)
+            XCTAssertEqual(result.attempts, 1, label)
+            XCTAssertTrue(result.source.values.contains(content), label)
+            XCTAssertTrue(result.backup.values.contains(content), label)
+        }
+    }
+
     /// Claude Code writes a temporary file and renames it over the real one.
     func testBackupLeavesOutTheTemporaryNameOfASavedFile() throws {
-        for (label, temporary, moment, saved) in [
-            ("renamed before the real one is copied", "one/.s.tmp", "copied one/.s.tmp", "new"),
-            ("renamed after the real one was copied", "one/s.tmp", "copied one/s.tmp", "one/s"),
+        for (label, temporary, moment) in [
+            ("renamed before the real one is copied", "one/.s.tmp", "copied one/.s.tmp"),
+            ("renamed after the real one was copied", "one/s.tmp", "copied one/s.tmp"),
         ] {
             for whole in [true, false] {
                 let result = try exportWhileMoving(["one/s", "two/m"], """
@@ -1260,8 +1312,8 @@ final class LogicalStateScriptsTests: XCTestCase {
                 events["\(moment)"] = save
                 """)
                 XCTAssertEqual(result.attempts, 1, label)
-                XCTAssertEqual(Set(result.backup.keys), Set(result.source.keys), label)
-                XCTAssertEqual(result.backup["one/s"], saved, label)
+                XCTAssertEqual(result.backup, result.source, label)
+                XCTAssertEqual(result.backup["one/s"], "new", label)
             }
         }
         // The previous version is kept under another name, and the name itself is taken by a new file.
@@ -1294,26 +1346,29 @@ final class LogicalStateScriptsTests: XCTestCase {
 
     /// A number freed by deleting a file goes to the next new one, which does not make them the same file.
     func testBackupDoesNotMistakeAReusedInodeForAMove() throws {
-        let result = try exportWhileMoving(["one/a", "two/m"], """
-        old = os.lstat("one/a")
-        class Reused:
-            def __init__(self, info):
-                self.info = info
-            def __getattr__(self, name):
-                return old.st_ino if name == "st_ino" else getattr(self.info, name)
-        real_lstat = os.lstat
-        def lstat(path, **kwargs):
-            info = real_lstat(path, **kwargs)
-            return Reused(info) if str(path).endswith("/two/b") else info
-        os.lstat = lstat
-        def replace():
-            os.unlink("one/a")
-            write("two/b", "unrelated")
-        events["copied one/a"] = replace
-        """)
-        XCTAssertEqual(result.attempts, 1)
-        XCTAssertEqual(result.backup["one/a"], "one/a")
-        XCTAssertEqual(result.backup["two/b"], "unrelated")
+        for content in ["unrelated", "two/b"] {
+            let result = try exportWhileMoving(["one/a", "two/m"], """
+            old = os.lstat("one/a")
+            class Reused:
+                def __init__(self, info):
+                    self.info = info
+                def __getattr__(self, name):
+                    return old.st_ino if name == "st_ino" else getattr(self.info, name)
+            real_lstat = os.lstat
+            def lstat(path, **kwargs):
+                info = real_lstat(path, **kwargs)
+                return Reused(info) if str(path).endswith("/two/b") else info
+            os.lstat = lstat
+            def replace():
+                os.unlink("one/a")
+                write("two/b", "\(content)")
+                os.utime("two/b", ns=(old.st_atime_ns, old.st_mtime_ns))
+            events["copied one/a"] = replace
+            """)
+            XCTAssertEqual(result.attempts, 1)
+            XCTAssertEqual(result.backup["one/a"], "one/a")
+            XCTAssertEqual(result.backup["two/b"], content)
+        }
     }
 
     /// An error while looking at a login database used to read as "empty", leaving only the bookmarks.
