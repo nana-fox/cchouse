@@ -218,7 +218,8 @@ timeout_run() { # timeout_run seconds cmd... (an external command, whole seconds
       my ($gate, $left) = splice @ARGV, 0, 2;
       my $parent = getppid;
       my $late = 0;
-      kill 0, $gate or exit 124;
+      # Unlike kill 0, getpgrp fails for an exited gate that nobody has reaped yet (macOS).
+      exit 124 if getpgrp($gate) < 0;
       pipe(my $gone, my $alive) or exit 124;
       # The group leader only waits for this process to end, however that happens, then kills the group.
       # Until it is reaped below, the group ID cannot be reused by anyone else.
@@ -251,7 +252,7 @@ timeout_run() { # timeout_run seconds cmd... (an external command, whole seconds
       $SIG{ALRM} = sub {
         alarm 1;
         # The caller may be a subshell that outlives the gate.
-        exit 124 if getppid != $parent or !kill 0, $gate;
+        exit 124 if getppid != $parent or getpgrp($gate) < 0;
         $left--;
         $late = kill "TERM", -$group if $left == 0;
         kill "KILL", -$group if $left <= -15;
@@ -434,16 +435,21 @@ guest_on() { # guest_on ACCT cmd… (run in the shared folder so cwd maps withou
   (cd "$SHARE" && timeout_run 45 "$BIN/cch" "$a" -- "$@" </dev/null 2>>"$WORK/cch.err")
 }
 guest() { guest_on "$ACCT" "$@"; }
-# A failing cch does not show that the guest is cut off. Only the exit status seen inside the guest counts.
-guest_cut_off() { # guest_cut_off ACCT 'shell snippet' PASS_TEXT FAIL_TEXT
-  local out
-  out="$(guest_on "$1" sh -c "$2"' >/dev/null 2>&1; echo "probe=$?"' | tr -d '\r' | tail -n 1)"
-  case "$out" in
-    probe=0) fail "$4" ;;
-    probe=126 | probe=127 | probe=) fail "$3：客机里的探测没有执行" ;;
-    probe=*) pass "$3" ;;
-    *) fail "$3：没有拿到客机里的探测结果" ;;
+# A failing cch or a crashed probe does not show that the guest is cut off. Only these statuses, seen inside the guest, do:
+# curl 6 (no DNS), 7 (no connection), 28 (timeout); getent 2 (no such host).
+guest_cut_off() { # guest_cut_off ACCT curl|getent PASS_TEXT FAIL_TEXT
+  local probe expected out
+  case "$2" in
+    curl) probe='curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' expected=' 6 7 28 ' ;;
+    getent) probe='getent hosts www.gstatic.com' expected=' 2 ' ;;
   esac
+  if ! out="$(guest_on "$1" sh -c "$probe"' >/dev/null 2>&1; echo "probe=$?"')"; then
+    fail "$3：客机里的探测没有正常完成"; return
+  fi
+  out="$(tr -d '\r' <<<"$out" | tail -n 1)"
+  if [ "$out" = probe=0 ]; then fail "$4"
+  elif [[ "$out" =~ ^probe=[0-9]+$ && "$expected" == *" ${out#probe=} "* ]]; then pass "$3"
+  else fail "$3：客机里的探测结果不能说明问题（${out:-无输出}）"; fi
 }
 # Check the control protocol enum, independently of localized CLI rendering.
 list_state() {
@@ -877,8 +883,7 @@ run_l2_vm() {
   hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
   if [ "$NODES" = none ]; then
     blocked "未提供真实节点：客机出口无法验证（当前为不可达占位节点，网关应 fail-closed）"
-    guest_cut_off "$ACCT" 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' \
-      "占位节点下客机无法出网（零直连）" "占位节点下客机仍能出网（不应直连）"
+    guest_cut_off "$ACCT" curl "占位节点下客机无法出网（零直连）" "占位节点下客机仍能出网（不应直连）"
   else
     local expect gip=""
     expect="$(kit nodes-expect-ip)"
@@ -930,9 +935,8 @@ run_l2_offline() {
   for ((i = 0; i < 6; i++)); do guest_on "$ACCT_OFF" true >/dev/null && { ok=1; break; }; sleep 3; done
   if [ -z "$ok" ]; then fail "cch $ACCT_OFF -- true 不通"
   else
-    guest_cut_off "$ACCT_OFF" 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' \
-      "offline 账号无法出网" "offline 账号仍能出网"
-    guest_cut_off "$ACCT_OFF" 'getent hosts www.gstatic.com' "offline 账号无 DNS" "offline 账号仍能解析 DNS"
+    guest_cut_off "$ACCT_OFF" curl "offline 账号无法出网" "offline 账号仍能出网"
+    guest_cut_off "$ACCT_OFF" getent "offline 账号无 DNS" "offline 账号仍能解析 DNS"
   fi
   if timeout_run 60 "$BIN/cch" stop "$ACCT_OFF" >/dev/null 2>&1; then pass "cch stop $ACCT_OFF"; else fail "cch stop $ACCT_OFF 失败"; fi
 }

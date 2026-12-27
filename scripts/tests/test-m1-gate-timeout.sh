@@ -309,8 +309,13 @@ for name, function, commands in (
 ):
     child, members = start_fixture(commands, function=function)
     os.kill(child.pid, signal.SIGKILL)
+    # Whoever started the gate may read its output to the end before reaping it. Linux, where the gate
+    # never runs, cannot tell such a process from a live one.
+    if sys.platform != "darwin":
+        child.wait()
+    leaked = kill_fixture_session(child.pid, grace=8)
     child.wait()
-    if kill_fixture_session(child.pid, grace=8):
+    if leaked:
         raise SystemExit(f"FAIL: processes survived the gate ({name}): {members}")
     print(f"PASS: nothing survives the gate ({name})")
 run_case(

@@ -91,21 +91,30 @@ result="$(FAKE_GUEST_EXIT='' run_l2_host_direct '')"
 grep -q '^BLOCKED .*不可比' <<<"$result"
 ! grep -q '^FAIL' <<<"$result"
 
-# A guest without network passes only when the probe really ran inside it.
-cut_off() { # cut_off EXPECTED GUEST_SNIPPET [CCH_STATUS]
+# A guest without network passes only when the probe itself says so, and cch ends normally.
+cut_off() { # cut_off EXPECTED curl|getent PROBE_STATUS [CCH_STATUS] [OUTPUT]
   local got
   got="$(
-    guest_on() { shift; [ -z "$status" ] || return "$status"; "$@" | sed $'s/$/\r/'; }
-    status="${3-}"
+    guest_on() { printf '%b' "$output"; return "$status"; }
+    status="${4:-0}" output="${5-noise\\r\\nprobe=$3\\r\\n}"
     guest_cut_off fixture "$2" closed open
   )"
-  case "$got" in "$1"*) ;; *) echo "guest_cut_off '$2' ${3-}: $got" >&2; exit 1 ;; esac
+  case "$got" in "$1"*) ;; *) echo "guest_cut_off $*: $got" >&2; exit 1 ;; esac
 }
-cut_off 'PASS closed' 'exit_with() { return "$1"; }; echo noise; exit_with 7'
-cut_off 'PASS closed' 'false'
-cut_off 'FAIL open' 'true'
-cut_off 'FAIL closed' '/nonexistent/curl'
-for status in 1 124 137; do cut_off 'FAIL closed' 'false' "$status"; done
+for status in 6 7 28; do cut_off 'PASS closed' curl "$status"; done
+cut_off 'PASS closed' getent 2
+for probe in curl getent; do
+  cut_off 'FAIL open' "$probe" 0
+  # Crashes, TLS errors and missing tools prove nothing.
+  for status in 1 35 126 127 137 '' '6 7'; do cut_off 'FAIL closed' "$probe" "$status"; done
+  cut_off 'FAIL closed' "$probe" 0 0 ''
+done
+for status in 1 124 137; do cut_off 'FAIL closed' curl 7 "$status"; done
+# The command that reaches the guest must run there and report its own status.
+got="$(guest_on() { shift; PATH="$work_area/none:/bin:/usr/bin" "$@"; }; mkdir "$work_area/none"
+  printf '#!/bin/sh\nexit 2\n' >"$work_area/none/getent"; chmod +x "$work_area/none/getent"
+  guest_cut_off fixture getent closed open)"
+[ "$got" = 'PASS closed' ]
 
 if [ "${CCH_HOSTILE:-0}" = 1 ]; then
   # Invoke the developer image's output guard directly. It must not write to this volume.
