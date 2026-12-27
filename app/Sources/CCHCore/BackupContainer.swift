@@ -306,10 +306,14 @@ public enum BackupContainer {
         case invalidFormat(String)
         case unsupportedVersion(Int)
         case corruptOrWrongPassphrase
+        /// The first chunk decrypted, so the password is right and a later part is broken.
+        case damaged
         case sizeLimitExceeded
         case configurationTooLarge
         case digestMismatch(String)
         case invalidManifest(String)
+        /// No room where the backup is being saved, or on the Mac disk it is being unpacked to.
+        case destinationFull, stagingFull
         case ioError(String)
 
         public var description: String {
@@ -317,13 +321,16 @@ public enum BackupContainer {
             case .passphraseTooShort(let min): return "备份密码至少需要 \(min) 个字符"
             case .invalidFormat(let msg): return "备份文件格式无效：\(msg)"
             case .unsupportedVersion(let v): return "不支持的备份格式版本（\(v)）"
-            case .corruptOrWrongPassphrase: return "密码错误或备份文件已损坏"
+            case .corruptOrWrongPassphrase: return "密码错误或备份文件已损坏。请核对密码，仍打不开时换一份备份。"
+            case .damaged: return "备份文件已损坏。请换一份备份，或在原环境重新导出。"
             case .configurationTooLarge:
                 return "环境配置或网络凭据超过 \(maxJSONMemberBytes >> 20) MiB。请检查原环境的共享文件夹列表和网络配置，精简后重新导出。"
             case .sizeLimitExceeded:
                 return "备份过大。Claude Code 和浏览器资料压缩后各限 \(defaultMaxEntryBytes >> 30) GiB，含配置合计限 \(defaultMaxPlaintextBytes >> 30) GiB。请精简资料后重新导出。"
             case .digestMismatch(let what): return "备份内容校验失败（\(what)摘要不匹配）"
             case .invalidManifest(let msg): return "备份清单无效：\(msg)"
+            case .destinationFull: return "存放备份的磁盘空间不足。请清理空间，或把备份保存到其他磁盘。"
+            case .stagingFull: return "Mac 磁盘空间不足，无法展开备份。请清理空间后重试。"
             case .ioError(let msg): return "备份文件读写失败：\(msg)"
             }
         }
@@ -489,7 +496,7 @@ public enum BackupContainer {
         )
         let outFD = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard outFD >= 0 else {
-            throw Error.ioError("无法创建备份临时文件：\(String(cString: strerror(errno)))")
+            throw writeError("无法创建备份临时文件", full: .destinationFull)
         }
         var committed = false
         defer {
@@ -498,7 +505,7 @@ public enum BackupContainer {
         }
         fchmod(outFD, 0o600)
 
-        try writeAll(headerPrefix, to: outFD)
+        try writeAll(headerPrefix, to: outFD, full: .destinationFull)
 
         var chunkIndex: UInt64 = 0
         var writtenPlaintext: UInt64 = 0
@@ -517,7 +524,7 @@ public enum BackupContainer {
                     key: contentKey,
                     headerHash: headerHash
                 )
-                try writeAll(frame, to: outFD)
+                try writeAll(frame, to: outFD, full: .destinationFull)
                 chunkIndex += 1
                 writtenPlaintext += UInt64(slice.count)
                 onProgress?(writtenPlaintext, totalPlaintextBytes)
@@ -575,15 +582,15 @@ public enum BackupContainer {
             key: contentKey,
             headerHash: headerHash
         )
-        try writeAll(finalFrame, to: outFD)
+        try writeAll(finalFrame, to: outFD, full: .destinationFull)
         writtenPlaintext += UInt64(pending.count)
         onProgress?(writtenPlaintext, totalPlaintextBytes)
 
         guard fsync(outFD) == 0 else {
-            throw Error.ioError("同步备份文件失败：\(String(cString: strerror(errno)))")
+            throw writeError("同步备份文件失败", full: .destinationFull)
         }
         guard rename(tempURL.path, destinationURL.path) == 0 else {
-            throw Error.ioError("落盘备份文件失败：\(String(cString: strerror(errno)))")
+            throw writeError("落盘备份文件失败", full: .destinationFull)
         }
         committed = true
     }
@@ -710,7 +717,7 @@ public enum BackupContainer {
                 let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
                 plaintext = try AES.GCM.open(box, using: contentKey, authenticating: aad)
             } catch {
-                throw Error.corruptOrWrongPassphrase
+                throw chunkIndex == 0 ? Error.corruptOrWrongPassphrase : Error.damaged
             }
 
             totalPlaintext += UInt64(plaintext.count)
@@ -1025,14 +1032,19 @@ public enum BackupContainer {
         return b0 | b1 | b2 | b3
     }
 
-    private static func writeAll(_ data: Data, to fd: Int32) throws {
+    private static func writeError(_ what: String, full: Error) -> Error {
+        let code = errno
+        return code == ENOSPC || code == EDQUOT ? full : .ioError("\(what)：\(String(cString: strerror(code)))")
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32, full: Error) throws {
         try data.withUnsafeBytes { raw in
             var off = 0
             while off < raw.count {
                 let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 {
-                    throw Error.ioError("写入备份文件失败：\(String(cString: strerror(errno)))")
+                    throw writeError("写入备份文件失败", full: full)
                 }
                 off += n
             }
@@ -1254,7 +1266,7 @@ public enum BackupContainer {
                 let url = stagingDirectory.appendingPathComponent(fileName)
                 let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
                 guard fd >= 0 else {
-                    throw Error.ioError("无法创建暂存归档 \(fileName)：\(String(cString: strerror(errno)))")
+                    throw BackupContainer.writeError("无法创建暂存归档 \(fileName)", full: .stagingFull)
                 }
                 fchmod(fd, 0o600)
                 createdFiles.append(url)
@@ -1278,7 +1290,7 @@ public enum BackupContainer {
             case .claudeArchive, .browserArchive:
                 let data = Data(bytes)
                 activeHasher.update(data: data)
-                try BackupContainer.writeAll(data, to: activeFileFD)
+                try BackupContainer.writeAll(data, to: activeFileFD, full: .stagingFull)
             }
         }
 
@@ -1292,7 +1304,7 @@ public enum BackupContainer {
                 activeMemory = Data()
             case .claudeArchive:
                 guard fsync(activeFileFD) == 0 else {
-                    throw Error.ioError("同步 Claude 归档失败")
+                    throw BackupContainer.writeError("同步 Claude 归档失败", full: .stagingFull)
                 }
                 closeHandles()
                 claudeURL = activeFileURL
@@ -1300,7 +1312,7 @@ public enum BackupContainer {
                 claudeHash = activeHasher.finalize().map { String(format: "%02x", $0) }.joined()
             case .browserArchive:
                 guard fsync(activeFileFD) == 0 else {
-                    throw Error.ioError("同步浏览器归档失败")
+                    throw BackupContainer.writeError("同步浏览器归档失败", full: .stagingFull)
                 }
                 closeHandles()
                 browserURL = activeFileURL

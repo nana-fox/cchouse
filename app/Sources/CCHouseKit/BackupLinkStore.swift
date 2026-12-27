@@ -473,7 +473,7 @@ struct BackupLinkDownloadStore: Sendable {
                     return .complete(complete)
                 }
                 // Corrupt complete copy on disk -> keep untouched unless explicitly replaced (P0-2).
-                throw POSIXError(.EIO)
+                throw BackupLinkError.corruptDownloadUnrecoverable
             } else {
                 return .complete(complete)
             }

@@ -301,6 +301,65 @@ final class BackupContainerTests: XCTestCase {
         XCTAssertThrowsError(try BackupContainer.open(at: forgedURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s8")))
     }
 
+    /// A later chunk only opens after the first one did, so the password cannot be the reason.
+    func testDamageAfterTheFirstChunkIsNotBlamedOnThePassword() throws {
+        let url = tmpRoot.appendingPathComponent("later.cchbackup")
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false), secret: nil,
+            claudeArchiveURL: makeFile("later.tgz", data: Data(count: 150_000)), browserArchiveURL: nil,
+            passphrase: "later-passphrase-1", to: url, chunkSize: BackupContainer.minChunkSize)
+        var data = try Data(contentsOf: url)
+        data[data.count - 1] ^= 1
+        try data.write(to: url)
+        let stage = tmpRoot.appendingPathComponent("later-stage", isDirectory: true)
+        XCTAssertThrowsError(try BackupContainer.open(at: url, passphrase: "later-passphrase-1", stagingDirectory: stage)) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .damaged)
+        }
+        XCTAssertThrowsError(try BackupContainer.open(at: url, passphrase: "other-passphrase-1", stagingDirectory: stage)) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .corruptOrWrongPassphrase)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stage.path), [])
+    }
+
+    func testSizeLimitsAcceptTheExactByteAndRejectOneMore() throws {
+        let limit = 100_000
+        let plenty = BackupContainer.Limits()
+        for extra in [0, 1] {
+            let archive = try makeFile("limit-\(extra).tgz", data: Data(count: limit + extra))
+            let whole = tmpRoot.appendingPathComponent("limit-\(extra).cchbackup")
+            var total: UInt64 = 0
+            func seal(_ limits: BackupContainer.Limits, to url: URL) throws {
+                try BackupContainer.seal(
+                    manifest: sampleManifest(network: .offline, fixedLocked: false), secret: nil,
+                    claudeArchiveURL: archive, browserArchiveURL: nil, passphrase: "limit-passphrase-1",
+                    to: url, chunkSize: BackupContainer.minChunkSize, limits: limits, onProgress: { total = $1 })
+            }
+            try seal(plenty, to: whole)
+            XCTAssertGreaterThan(total, UInt64(limit + extra))
+            for (index, limits) in [BackupContainer.Limits(maxEntryBytes: UInt64(limit)),
+                                    BackupContainer.Limits(maxPlaintextBytes: total - UInt64(extra))].enumerated() {
+                let copy = tmpRoot.appendingPathComponent("limited-\(extra)-\(index).cchbackup")
+                let stage = tmpRoot.appendingPathComponent("limit-stage-\(extra)-\(index)", isDirectory: true)
+                if extra == 0 {
+                    try seal(limits, to: copy)
+                    let opened = try BackupContainer.open(at: copy, passphrase: "limit-passphrase-1",
+                                                          stagingDirectory: stage, limits: limits)
+                    XCTAssertEqual(try Data(contentsOf: XCTUnwrap(opened.claudeArchiveURL)).count, limit)
+                } else {
+                    XCTAssertThrowsError(try seal(limits, to: copy)) {
+                        XCTAssertEqual($0 as? BackupContainer.Error, .sizeLimitExceeded)
+                    }
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+                    XCTAssertThrowsError(try BackupContainer.open(at: whole, passphrase: "limit-passphrase-1",
+                                                                  stagingDirectory: stage, limits: limits)) {
+                        XCTAssertEqual($0 as? BackupContainer.Error, .sizeLimitExceeded)
+                    }
+                    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stage.path), [])
+                }
+            }
+        }
+    }
+
     func testManifestInvariants() throws {
         // fixedNodeLocked without .fixedNode must fail
         XCTAssertThrowsError(try sampleManifest(network: .hostDirect, fixedLocked: true).validate(

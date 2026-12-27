@@ -218,7 +218,7 @@ extension AccountBackupCoordinator {
         case .leaseInvalidated?:
             return "内置浏览器暂停已超时或环境中途重启，无法确认登录状态已完整写入。"
         default:
-            return "\(error)"
+            return UserErrorFormatter.message(error)
         }
     }
 
@@ -314,15 +314,21 @@ extension AccountBackupCoordinator {
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
                 guestScriptPending = false
-                try await host.attachTransferShare(nil, readOnly: true)
-                shareAttached = false
+                do {
+                    try await host.attachTransferShare(nil, readOnly: true)
+                    shareAttached = false
+                } catch {
+                    // Why the script failed matters more. The cleanup detaches again or stops the VM.
+                    guard exitCode != 0 else { throw error }
+                    NSLog("cchouse: restore share detach failed after script exit %d", exitCode)
+                }
 
-                if let error = archiveLimitError(exitCode) { throw error }
+                if let error = scriptError(exitCode) { throw error }
                 switch exitCode {
                 case 0:
                     break
                 case LogicalStateScripts.unsafeArchive:
-                    throw BackupError.guestFailed("备份归档路径或文件类型校验未通过，已拒绝写入。")
+                    throw BackupError.guestFailed("备份中有不允许的文件路径或类型，已拒绝写入。请换一份备份，或在原环境重新导出。")
                 case LogicalStateScripts.verifyFailed:
                     throw BackupError.guestFailed("恢复后登录态完整性校验失败。")
                 default:

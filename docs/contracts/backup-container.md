@@ -10,7 +10,7 @@
 - `kdf.alg` 为 `pbkdf2-hmac-sha256`。`kdf.salt_b64` 是每份备份独立生成的 32 字节随机盐的 Base64 编码。`kdf.iterations` 默认 600,000，允许 600,000 至 10,000,000。PBKDF2 输出 32 字节主密钥。
 - `headerHash` 为魔数、头部长度与原始 JSON 字节拼接后的 SHA-256。HKDF-SHA256 以主密钥为输入、`headerHash` 为盐、UTF-8 `cchouse-backup-v1` 为 `info`，派生 32 字节内容密钥。
 - `cipher` 为 `aes-256-gcm-chunked`。每帧为 4 字节大端明文长度、等长密文、16 字节认证标签。`chunk_size` 默认 1 MiB，允许 64 KiB 至 4 MiB。每个非末帧的明文恰为 `chunk_size`，末帧较短。明文总长恰为整块倍数时，写入一个长度为零的认证末帧。
-- 块序号从 0 开始。每帧 nonce 是 4 字节零值接 8 字节大端块序号。AAD 依次为 `headerHash`、8 字节大端块序号和 1 字节末帧标记（`0` 或 `1`）。读取端根据文件是否还有后续字节确定末帧，用认证和帧长度检查拒绝截断、重排与尾随数据。认证失败统一报 `corruptOrWrongPassphrase`。
+- 块序号从 0 开始。每帧 nonce 是 4 字节零值接 8 字节大端块序号。AAD 依次为 `headerHash`、8 字节大端块序号和 1 字节末帧标记（`0` 或 `1`）。读取端根据文件是否还有后续字节确定末帧，用认证和帧长度检查拒绝截断、重排与尾随数据。首块认证失败时分不清密码错误和文件损坏，报 `corruptOrWrongPassphrase`，提示同时写明两种可能。首块通过说明密码正确，后续块认证失败报 `damaged`。
 
 导出将加密流写入权限为 `0600` 的同目录临时文件，完成后 `fsync` 并原子换名。默认明文总量上限为 2 GiB，包含 TLV 开销。单条记录上限为 1 GiB，JSON 记录另限 1 MiB。
 
@@ -29,7 +29,9 @@
 
 ## 客机白名单与一致性
 
-**Claude Code**以客机用户家目录为根，导出 `.claude.json` 和 `.claude/` 中的普通文件及目录，包括 `.claude/.credentials.json`。复制时跳过树内符号链接和特殊文件，无法查看的条目使导出失败，不会静默漏掉，检查关键根路径及凭据文件的类型。两份凭据相关 JSON 存在时必须非空且可解析，导出检查失败后重新复制并重试一次，恢复在安装前再次校验。
+**Claude Code**以客机用户家目录为根，导出 `.claude.json` 和 `.claude/` 中的普通文件及目录，包括 `.claude/.credentials.json`。复制时跳过树内符号链接和特殊文件，无法查看的条目使导出失败，不会静默漏掉，检查关键根路径及凭据文件的类型。两份凭据相关 JSON 存在时必须非空且可解析，恢复在安装前再次校验。
+
+在线导出时资料可能正被改名或移动，一次遍历可能两处都看不到同一个文件。复制后再遍历一次源目录：创建时间不晚于复制开始、现在仍在源目录、却不在暂存里的文件或目录，说明这次复制有遗漏。期间新建或删除的临时文件不算。有遗漏或 JSON 检查失败时整份重新复制，最多三次，仍有遗漏返回 `17`，JSON 仍不完整返回 `5`，都不生成备份。
 
 **Chromium**以 `~/.config/chromium/` 为根，导出下列项目。
 
@@ -39,9 +41,9 @@
 | 独立文件 | `Local State`、`Default/Preferences`、`Default/Secure Preferences`、`Default/Bookmarks` |
 | 目录及内容 | `Default/Local Storage`、`Default/Session Storage`、`Default/IndexedDB`、`Default/Extension State`、`Default/Local Extension Settings`、`Default/Extensions` |
 
-Chromium 暂停租约覆盖客机导出或恢复阶段。导出对非空 SQLite 库执行 `VACUUM INTO` 并对副本执行 `PRAGMA quick_check`。Cookies 的 `encrypted_value` 或 Login Data 的 `password_value` 以 `v11` 开头时拒绝导出。客机 Chromium 使用 `--password-store=basic`。恢复安装前对暂存的 SQLite 库再次执行 `PRAGMA quick_check`。浏览器恢复会比对备份来源和已知的目标底包或运行中客机的 Chromium 主版本，目标主版本较低时可只恢复 Claude Code 与配置。
+Chromium 暂停租约覆盖客机导出或恢复阶段。导出用一次查询同时确认数据库的类型和大小，查询出错即导出失败，不当作空库跳过。对非空 SQLite 库执行 `VACUUM INTO` 并对副本执行 `PRAGMA quick_check`。Cookies 的 `encrypted_value` 或 Login Data 的 `password_value` 以 `v11` 开头时拒绝导出。客机 Chromium 使用 `--password-store=basic`。恢复安装前对暂存的 SQLite 库再次执行 `PRAGMA quick_check`。浏览器恢复会比对备份来源和已知的目标底包或运行中客机的 Chromium 主版本，目标主版本较低时可只恢复 Claude Code 与配置。
 
-宿主把备份中实际包含且用户选择恢复的类别传给客机脚本。应有的归档缺失或无法读取时，脚本返回 `6`，不改动环境，也不会只恢复另一类。恢复按白名单提取到客机私有目录，仅接受普通文件和目录，拒绝绝对路径、`..` 路径段、链接和设备等特殊类型。Chromium 可接受 `Default`、`Default/Network` 及其子目录结构，其中普通文件仍须匹配表中路径。`SingletonLock`、`SingletonSocket`、`SingletonCookie`、`RunningChromeVersion` 和 `lockfile` 这些名称一律拒绝。修改白名单时应同步调整导出与恢复两端及其放行和拒绝测试。
+宿主把备份中实际包含且用户选择恢复的类别传给客机脚本。应有的归档缺失或读取出错时返回 `21` 或 `22`，归档内容损坏时返回 `23` 或 `24`。这些情况都不改动环境，也不会只恢复另一类。恢复按白名单提取到客机私有目录，仅接受普通文件和目录，拒绝绝对路径、`..` 路径段、链接和设备等特殊类型。Chromium 可接受 `Default`、`Default/Network` 及其子目录结构，其中普通文件仍须匹配表中路径。`SingletonLock`、`SingletonSocket`、`SingletonCookie`、`RunningChromeVersion` 和 `lockfile` 这些名称一律拒绝。修改白名单时应同步调整导出与恢复两端及其放行和拒绝测试。
 
 ## 客机暂存与清理
 
@@ -69,23 +71,27 @@ Chromium 暂停租约覆盖客机导出或恢复阶段。导出对非空 SQLite 
 | `0` | 客机脚本成功 |
 | `3` | 导出未找到逻辑态。宿主可继续生成仅含配置及可选代理凭据的备份 |
 | `4` | 源路径或安装目标存在符号链接或异常类型 |
-| `5` | 复制、JSON、凭据文件或 SQLite 完整性校验失败，或 Chromium 安装失败 |
-| `6` | 恢复归档不可读、应有的归档缺失、包含非白名单路径或类型，或没有可恢复的归档 |
+| `5` | 查询、复制或写入出错，JSON、凭据文件或 SQLite 完整性校验失败，或 Chromium 安装失败 |
+| `6` | 恢复归档包含非白名单路径或类型，或没有可恢复的归档 |
 | `7` | 导出发现不可迁移的 Chromium `v11` 密钥环数据 |
 | `8` / `9` | Claude Code 资料超出解压大小 / 成员数上限 |
 | `10` / `11` | 浏览器资料超出解压大小 / 成员数上限 |
 | `12` / `13` | 导出时 Claude Code / 浏览器资料压缩后过大 |
 | `14` | 恢复时新环境磁盘空间不足 |
 | `15` / `16` | 导出时 Claude Code / 浏览器资料的路径过长 |
+| `17` | 导出时 Claude Code 资料一直在改名或移动，三次复制都有遗漏 |
+| `18` / `19` | 导出时原环境 / Mac 磁盘空间不足 |
 | `20` | 仅用于清理：有残留在脚本结束后被改动过或无法判断，已保留 |
+| `21` / `22` | 恢复时 Claude Code / 浏览器归档缺失或读取出错，归档本身不一定损坏 |
+| `23` / `24` | 恢复时 Claude Code / 浏览器归档的 gzip 或 tar 内容损坏 |
 
-恢复时，建立暂存、解包、建目录、打开、写入或关闭目标文件，以及安装浏览器资料遇到 `ENOSPC` 均返回 `14`。其他目标错误（含 `EDQUOT`）在解包阶段返回 `6`，其余阶段返回 `5`。读取归档出错返回 `6`，读取暂存出错返回 `5`，不按 `ENOSPC` 归类。若复制已经失败，关闭文件时的错误不覆盖原错误。
+恢复时，建立暂存、解包、建目录、打开、写入或关闭目标文件，以及安装浏览器资料遇到 `ENOSPC` 均返回 `14`。其他目标错误（含 `EDQUOT`）返回 `5`。读取归档出错返回 `21` 或 `22`，读取暂存出错返回 `5`，不按 `ENOSPC` 归类。若复制已经失败，关闭文件时的错误不覆盖原错误。脚本失败后移除传输共享又失败时，仍报告脚本的原因，清理步骤会再次移除或停机。
 
 ## 隐私与隔离
 
 - 明文头部只含容器参数和创建时间。Manifest 位于密文中，不包含宿主绝对路径、设备或 inode、MAC、machine ID、探活 IP 或地区、代理凭据。恢复生成新虚拟硬件身份，共享目录需在目标机重新授权。Manifest 可保存账号的 `same_path` 开关，旧归档缺少该字段时按关闭恢复。
 - 导出从宿主凭据存储读取代理凭据。恢复前，解密后的凭据仅在宿主内存中传递，建号时可写入宿主凭据存储。客机传输挂载只包含逻辑态归档，恢复时以只读挂载供离线临时客机读取。导出未运行的账号时也以离线模式临时启动。暂存的权限与生命周期见 [存储布局](storage-layout.md)。
-- 节点预览按配置 `endpoint_label` 使用协议和 `host:port`。完整链接、用户名、密码、UUID 和私钥禁止进入预览、日志或客机。恢复预览通过宿主临时 Xray 探活，成功后将结果作为已绑定账号的 `last_probe` 写入本机配置。检测失败时默认勾选跳过备份节点，用户可以更改选项。跳过后创建保留 `.fixed-node-locked` 的待绑定账号，正常开机在绑定前拒绝执行。
+- 节点预览按配置 `endpoint_label` 使用协议和 `host:port`。完整链接、用户名、密码、UUID 和私钥禁止进入预览、日志或客机。恢复预览通过宿主临时 Xray 探活，成功后将结果作为已绑定账号的 `last_probe` 写入本机配置。检测失败时自动跳过备份节点，没有改用该节点的选项，恢复后需重新绑定节点。此时创建保留 `.fixed-node-locked` 的待绑定账号，正常开机在绑定前拒绝执行。
 - **扩展不入备份**：v1 不包含扩展制品、扩展库状态、启用意图（`plugins.json`）、稳定端口、令牌（`secrets/plugins/`）与客机扩展数据目录（`/var/lib/cch-plugins/`），不为此新增 TLV 标签或 manifest 键。恢复出的账号扩展全部为停用，需在目标机重新安装并启动。离线临时启动的导出/恢复 VM 不附加 `cchplugins`、不运行扩展。在线导出时，导出的账号独占操作许可同时持有该账号的**扩展启动禁令**：取得许可后、把 `__cchouse_transfer__` 加入 `cchshare` 之前设置禁令并撤流（扩展代理返回 `503`），取消许可前尚未发出的对账与排队重试，下发 `plugins: []`（不带 `stop_ids`）的 `plugin_sync`，响应须为 `plugin_sweep_state == "clean"` 且完整停止账本每项为 `stopped`（零实例证明），否则中止导出。从取得许可起不启动新实例，从取得零实例证明起至清理完成保证零实例。禁令持有期间普通对账、控制通道重连、guestd 重启后的对账与排队重试都只下发空期望集合，不启动任何扩展。传输共享从 `cchshare` 移除且对应 `share_fence_commit` 成功后才清除禁令并恢复扩展；移除或提交失败时沿用 `AccountBackupCoordinator.cleanupResources` 的 `stopForBackup` 停机退路，VM 确认停止后才清除禁令。因此导出挂载期间不存在扩展实例；扩展进程的私有挂载命名空间另外遮蔽 `/mnt/share`，作为纵深防御，由隔离探针单独验证。见 [扩展契约 §3.5、§7.5](plugin.md#75-停机重置换节点与备份)。
 - 备份口令不持久化。复制时写入 `org.nspasteboard.TransientType` 和 `com.cchouse.backup-passphrase`，同步至客机时跳过带私有标记的剪贴板条目。默认 60 秒到期后仅清理仍持有原标记且 `changeCount` 等于写入时记录值的剪贴板。
 

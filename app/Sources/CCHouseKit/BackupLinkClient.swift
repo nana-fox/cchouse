@@ -146,11 +146,11 @@ enum BackupLinkError: Error, Equatable, Sendable {
         case .invalidLink:
             return "链接不完整或有误，请重新复制。"
         case .linkExpiredOrUsed:
-            return "链接已被使用或已过期，请在原设备上重新生成。"
+            return "链接已被使用、已过期或已撤销，请在原设备上重新生成。"
         case .linkInUse:
             return "这个链接正在其他设备上下载，请稍后再试。"
         case .wrongPassword:
-            return "密码不正确"
+            return BackupContainer.Error.corruptOrWrongPassphrase.description
         case .corruptDownloadRetryable:
             return "下载的备份已损坏，请重新下载。"
         case .corruptDownloadUnrecoverable:
@@ -170,7 +170,7 @@ enum BackupLinkError: Error, Equatable, Sendable {
         case .revokeFailed:
             return "撤销失败，请连上网后再试。"
         case .diskFull:
-            return "磁盘空间不足，请清理空间后重试。"
+            return "Mac 磁盘空间不足，请清理空间后重试。"
         }
     }
 

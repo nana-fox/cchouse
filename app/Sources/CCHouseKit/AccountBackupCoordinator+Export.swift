@@ -219,7 +219,7 @@ extension AccountBackupCoordinator {
                 try Task.checkCancellation()
                 try await detachTransferShare()
 
-                if let error = archiveLimitError(exitCode) { throw error }
+                if let error = scriptError(exitCode) { throw error }
                 switch exitCode {
                 case 0, LogicalStateScripts.nothingToKeep:
                     break

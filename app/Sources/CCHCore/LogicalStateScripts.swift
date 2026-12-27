@@ -29,8 +29,20 @@ public enum LogicalStateScripts {
     /// A path would not fit the longer staging prefix used on restore.
     public static let claudePathTooLong: Int32 = 15
     public static let browserPathTooLong: Int32 = 16
+    /// Files that existed before the copy kept moving, so some could be missing from every attempt.
+    public static let claudeKeepsChanging: Int32 = 17
+    /// The environment being exported has no room for the staged copy.
+    public static let sourceDiskFull: Int32 = 18
+    /// The Mac has no room for the archives in the transfer share.
+    public static let hostDiskFull: Int32 = 19
     /// The sweep kept a stage because something in it changed after the script that made it.
     public static let leftoversKept: Int32 = 20
+    /// An archive is missing or the disk it is on returned an error. The archive itself may be fine.
+    public static let claudeUnreadable: Int32 = 21
+    public static let browserUnreadable: Int32 = 22
+    /// The archive was read, but it is not a complete gzip and tar stream.
+    public static let claudeDamaged: Int32 = 23
+    public static let browserDamaged: Int32 = 24
 
     public static let defaultMaxArchiveBytes: UInt64 = 4 << 30
     public static let defaultMaxArchiveEntries = 100_000
@@ -40,6 +52,17 @@ public enum LogicalStateScripts {
     /// Removes stages whose script was killed. Every backup and restore holds a lock on `$HOME` until
     /// its last process is gone, so a stage is only ever judged once nobody can be writing to it.
     public static let sweepLeftovers = ["/usr/bin/python3", "-I", "-c", sweepScript, "3"]
+
+    // Neither a rename nor anything the user writes moves the creation time, unlike mtime and ctime.
+    private static let createdFunction = """
+    def created(path, info):
+        birth = getattr(info, "st_birthtime", None)
+        if birth is None:
+            birth = float(subprocess.check_output(["/usr/bin/stat", "-c", "%.6W", path]))
+        if birth <= 0:
+            raise OSError("no creation time")
+        return birth
+    """
 
     private static let sweepScript = """
     import fcntl, os, re, shutil, stat, subprocess, sys, time
@@ -56,14 +79,7 @@ public enum LogicalStateScripts {
             time.sleep(0.05)
     def fail(error):
         raise error
-    def created(path, root):
-        # Unlike mtime and ctime, nothing the user does inside the stage moves its creation time.
-        birth = getattr(root, "st_birthtime", None)
-        if birth is None:
-            birth = int(subprocess.check_output(["/usr/bin/stat", "-c", "%W", path]))
-        if birth <= 0:
-            raise OSError("no creation time")
-        return birth
+    \(createdFunction)
     def touched(path, root, resumed):
         # A script runs for at most 600 seconds. ctime, unlike mtime, is not copied from the source.
         # An interrupted sweep refreshed the ctime of directories it deleted from, never that of anything else.
@@ -135,7 +151,12 @@ public enum LogicalStateScripts {
         import errno, stat
         path_error = \(claudePathTooLong) if mode == "claude" else \(browserPathTooLong)
         def source_error(error):
-            sys.exit(path_error if error.errno == errno.ENAMETOOLONG else \(verifyFailed))
+            sys.exit({errno.ENAMETOOLONG: path_error, errno.ENOSPC: \(sourceDiskFull)}.get(error.errno, \(verifyFailed)))
+        def uncaught(kind, error, trace):
+            if isinstance(error, OSError):
+                source_error(error)
+            sys.exit(\(verifyFailed))
+        sys.excepthook = uncaught
         def probe(path):
             try:
                 return os.lstat(path)
@@ -147,6 +168,21 @@ public enum LogicalStateScripts {
             # 0.1.54 and earlier unpack below ".cch-restore.", one byte longer than this stage.
             if len(os.fsencode(staged)) + 1 > \(maxPathBytes):
                 sys.exit(path_error)
+        """
+    }
+
+    /// `on_target` runs a command that writes to the environment. FAILED tells a full disk from other errors.
+    private static func onTarget(full: Int32) -> String {
+        """
+        on_target() {
+          FAILED=0
+          OUT=$(LC_ALL=C "$@" 2>&1) && return 0
+          case "$OUT" in
+            *"No space left on device"*|*"disk is full"*) FAILED=\(full) ;;
+            *) FAILED=\(verifyFailed) ;;
+          esac
+          return 1
+        }
         """
     }
 
@@ -206,7 +242,8 @@ public enum LogicalStateScripts {
     }
 
     /// Exports Claude Code (`claude-home.tgz`) and/or Chromium (`chromium-profile.tgz`) state
-    /// into `dir`, using `VACUUM INTO` + `PRAGMA quick_check` for SQLite and retrying JSON checks once.
+    /// into `dir`, using `VACUUM INTO` + `PRAGMA quick_check` for SQLite. The Claude stage is
+    /// copied again if its JSON was caught half-written or existing files moved meanwhile.
     public static func backup(
         dir: String,
         includeBrowser: Bool = true,
@@ -222,7 +259,9 @@ public enum LogicalStateScripts {
         DEST=\(shellQuote(dir))
         INC_BROWSER=\(includeBrowserFlag)
         \(lockAndSweep)
-        STAGE=$(mktemp -d "$HOME/.cch-backup.XXXXXX")
+        \(onTarget(full: sourceDiskFull))
+        on_target mktemp -d "$HOME/.cch-backup.XXXXXX" || exit $FAILED
+        STAGE=$OUT
         chmod 0700 "$STAGE"
         cleanup() {
           rm -rf "$STAGE"
@@ -249,11 +288,38 @@ public enum LogicalStateScripts {
           esac
         }
 
+        # Existence, type and size of a database come from one look, so an error is never taken for "empty".
+        has_data() {
+          RC=0
+          python3 -I - "$1" <<'PY' || RC=$?
+        import os, stat, sys
+        try:
+            info = os.lstat(sys.argv[1])
+        except (FileNotFoundError, NotADirectoryError):
+            sys.exit(3)
+        except OSError:
+            sys.exit(\(verifyFailed))
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(\(unsafeSource))
+        sys.exit(0 if info.st_size else 3)
+        PY
+          case "$RC" in
+            0) return 0 ;;
+            3) return 1 ;;
+            \(unsafeSource)) exit \(unsafeSource) ;;
+            *) exit \(verifyFailed) ;;
+          esac
+        }
+
         cd "$HOME"
         pack_tgz() {
           python3 -I - "$1" "$2" "$3" <<'PY'
-        import hashlib, io, os, sys, tarfile
+        import errno, hashlib, io, os, sys, tarfile
         src_dir, out_tgz, mode = sys.argv[1:]
+        def uncaught(kind, error, trace):
+            full = isinstance(error, OSError) and error.errno == errno.ENOSPC
+            sys.exit(\(hostDiskFull) if full else \(verifyFailed))
+        sys.excepthook = uncaught
         \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
         def checked(member):
             if not (member.isreg() or member.isdir()):
@@ -308,17 +374,18 @@ public enum LogicalStateScripts {
         BROWSER_RECORD=-
         if present .claude.json || present .claude; then
           CLAUDE_STAGE="$STAGE/claude"
-          mkdir -p "$CLAUDE_STAGE"
           pack_claude_stage() {
+            STATUS=0
             rm -rf "$CLAUDE_STAGE"
-            mkdir -p "$CLAUDE_STAGE"
+            on_target mkdir -p "$CLAUDE_STAGE" || exit $FAILED
             if present "$HOME/.claude.json"; then
               [ "$(wc -c < "$HOME/.claude.json")" -le \(maxBytes) ] || exit \(claudeTooLarge)
-              cp -p "$HOME/.claude.json" "$CLAUDE_STAGE/.claude.json"
+              on_target cp -p "$HOME/.claude.json" "$CLAUDE_STAGE/.claude.json" || exit $FAILED
             fi
             if present "$HOME/.claude"; then
-              python3 -I - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY'
-        import os, shutil, sys
+              python3 -I - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY' || STATUS=$?
+        import os, shutil, subprocess, sys, time
+        started = time.time()
         src, dst = sys.argv[1], sys.argv[2]
         mode = "claude"
         \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
@@ -356,8 +423,31 @@ public enum LogicalStateScripts {
                     except FileNotFoundError:
                         pass
                     continue
+
+        \(createdFunction)
+        # A rename during the copy can hide a file under both its names. Whatever is older than the copy
+        # and still there must have been staged. Files created meanwhile, or deleted, do not count.
+        for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
+            for name in dirs + files:
+                sp = os.path.join(root, name)
+                info = probe(sp)
+                if info is None or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                    continue
+                if os.path.lexists(os.path.join(dst, os.path.relpath(sp, src))):
+                    continue
+                try:
+                    if created(sp, info) > started:
+                        continue
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    if probe(sp) is None:
+                        continue
+                sys.exit(\(claudeKeepsChanging))
         PY
             fi
+            case "$STATUS" in
+              0|\(claudeKeepsChanging)) ;;
+              *) exit "$STATUS" ;;
+            esac
           }
           verify_claude_json() {
             for jf in "$CLAUDE_STAGE/.claude.json" "$CLAUDE_STAGE/.claude/.credentials.json"; do
@@ -368,12 +458,14 @@ public enum LogicalStateScripts {
             done
             return 0
           }
-          pack_claude_stage
-          if ! verify_claude_json; then
-            sleep 0.2
+          for ATTEMPT in 1 2 3; do
+            [ "$ATTEMPT" = 1 ] || sleep 0.2
             pack_claude_stage
-            verify_claude_json || exit \(verifyFailed)
-          fi
+            [ "$STATUS" = 0 ] || continue
+            verify_claude_json || STATUS=\(verifyFailed)
+            [ "$STATUS" != 0 ] || break
+          done
+          [ "$STATUS" = 0 ] || exit "$STATUS"
           CLAUDE_RECORD=$(pack_tgz "$CLAUDE_STAGE" "$DEST/\(claudeArchiveName).part" claude)
         fi
 
@@ -384,22 +476,18 @@ public enum LogicalStateScripts {
 
           PROF="$HOME/.config/chromium"
           BSTAGE="$STAGE/chromium"
-          mkdir -p "$BSTAGE"
+          on_target mkdir -p "$BSTAGE" || exit $FAILED
           FOUND_BROWSER=0
 
           for rel in "Default/Network/Cookies" "Default/Cookies" "Default/Login Data" "Default/Login Data For Account" "Default/Web Data"; do
             src_db="$PROF/$rel"
-            present "$src_db" || continue
-            if [ -L "$src_db" ]; then exit \(unsafeSource); fi
-            if [ ! -f "$src_db" ]; then exit \(unsafeSource); fi
-            if [ -s "$src_db" ]; then
-              FOUND_BROWSER=1
-              dst_db="$BSTAGE/$rel"
-              mkdir -p "$(dirname "$dst_db")"
-              sqlite3 "$src_db" "VACUUM INTO '$dst_db';" || exit \(verifyFailed)
-              qc=$(sqlite3 "$dst_db" "PRAGMA quick_check;" | tr -d '\\r\\n')
-              [ "$qc" = "ok" ] || exit \(verifyFailed)
-            fi
+            has_data "$src_db" || continue
+            FOUND_BROWSER=1
+            dst_db="$BSTAGE/$rel"
+            on_target mkdir -p "$(dirname "$dst_db")" || exit $FAILED
+            on_target sqlite3 "$src_db" "VACUUM INTO '$dst_db';" || exit $FAILED
+            qc=$(sqlite3 "$dst_db" "PRAGMA quick_check;" | tr -d '\\r\\n')
+            [ "$qc" = "ok" ] || exit \(verifyFailed)
           done
 
           python3 -I - "$BSTAGE" <<'PY'
@@ -538,16 +626,7 @@ public enum LogicalStateScripts {
         CLAUDE_TGZ="$SRC/\(claudeArchiveName)"
         BROWSER_TGZ="$SRC/\(browserArchiveName)"
         \(lockAndSweep)
-        # Runs a command that writes to the new environment. FAILED tells a full disk from other errors.
-        on_target() {
-          FAILED=0
-          OUT=$(LC_ALL=C "$@" 2>&1) && return 0
-          case "$OUT" in
-            *"No space left on device"*) FAILED=\(insufficientSpace) ;;
-            *) FAILED=\(verifyFailed) ;;
-          esac
-          return 1
-        }
+        \(onTarget(full: insufficientSpace))
         on_target mktemp -d "$HOME/.cch-restore.XXXXXX" || exit $FAILED
         RSTAGE=$OUT
         trap 'rm -rf "$RSTAGE"' EXIT
@@ -555,16 +634,18 @@ public enum LogicalStateScripts {
 
         inspect_and_extract() {
           python3 -I - "$1" "$2" "$3" <<'PY'
-        import errno, gzip, os, posixpath, sys, tarfile
+        import errno, gzip, os, posixpath, stat, sys, tarfile
 
         archive_path, target_dir, mode = sys.argv[1:]
         \(budget(maxBytes: maxBytes, maxEntries: maxEntries))
-        if os.path.islink(archive_path) or not os.path.isfile(archive_path):
-            sys.exit(\(unsafeArchive))
+        unreadable = \(claudeUnreadable) if mode == "claude" else \(browserUnreadable)
+        damaged = \(claudeDamaged) if mode == "claude" else \(browserDamaged)
         try:
+            if not stat.S_ISREG(os.lstat(archive_path).st_mode):
+                sys.exit(\(unsafeArchive))
             archive = open(archive_path, "rb")
         except OSError:
-            sys.exit(\(unsafeArchive))
+            sys.exit(unreadable)
 
         browser_file_exact = {
             "Local State",
@@ -627,17 +708,19 @@ public enum LogicalStateScripts {
 
             def seek(self, offset, whence=0):
                 if whence or offset != self.tell():
-                    sys.exit(\(unsafeArchive))
+                    sys.exit(damaged)
                 return offset
 
             def read(self, size=-1):
                 if not 0 <= size <= 131072 or self.tell() + size > self.boundary:
-                    sys.exit(\(unsafeArchive))
+                    sys.exit(damaged)
                 try:
                     block = super().read(size)
+                except gzip.BadGzipFile:
+                    sys.exit(damaged)
                 except OSError:
                     # Not the new environment's disk, whatever the errno says.
-                    sys.exit(\(unsafeArchive))
+                    sys.exit(unreadable)
                 if size == 512:
                     self.header = block
                 return block
@@ -652,7 +735,7 @@ public enum LogicalStateScripts {
                         # Check tar termination, gzip trailer and CRC with a bounded read.
                         tail = stream.read(10241)
                         if stream.header != bytes(512) or len(tail) > 10240 or any(tail):
-                            sys.exit(\(unsafeArchive))
+                            sys.exit(damaged)
                         break
                     tf.members.clear()
                     if not (m.isreg() or m.isdir()) or m.sparse is not None or (m.isdir() and m.size):
@@ -674,7 +757,7 @@ public enum LogicalStateScripts {
                         os.makedirs(os.path.dirname(out_path), mode=0o700, exist_ok=True)
                         src_f = tf.extractfile(m)
                         if src_f is None:
-                            sys.exit(\(unsafeArchive))
+                            sys.exit(damaged)
                         remaining = m.size
                         with src_f, open(out_path, "wb") as dst_f:
                             while True:
@@ -683,15 +766,16 @@ public enum LogicalStateScripts {
                                     break
                                 remaining -= len(buf)
                                 if remaining < 0 or dst_f.write(buf) != len(buf):
-                                    sys.exit(\(unsafeArchive))
+                                    sys.exit(damaged)
                         padding = -m.size % 512
                         if remaining or stream.read(padding) != bytes(padding):
-                            sys.exit(\(unsafeArchive))
+                            sys.exit(damaged)
                         os.chmod(out_path, 0o700 if (m.mode & 0o111) else 0o600)
         except OSError as error:
-            sys.exit(\(insufficientSpace) if error.errno == errno.ENOSPC else \(unsafeArchive))
+            # Reading the archive has exited above. What is left is writing to the new environment.
+            sys.exit(\(insufficientSpace) if error.errno == errno.ENOSPC else \(verifyFailed))
         except Exception:
-            sys.exit(\(unsafeArchive))
+            sys.exit(damaged)
         PY
         }
 

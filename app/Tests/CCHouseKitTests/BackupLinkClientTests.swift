@@ -60,6 +60,9 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     var extraUploadHeader: (String, String)?
     var forceWeakETag = false
     var dropPayloadAfterBytes: Int?
+    /// Leaves the connection open after `dropPayloadAfterBytes`, so only the client can end the download.
+    var stallInsteadOfDropping = false
+    private var stalledConnections: [NWConnection] = []
     var corruptDownloadedPayload = false
     var forceWrongRangeStart = false
     var forceContentRangeExceedsEnd = false
@@ -766,12 +769,17 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             var out = Data(header.utf8)
             if let dropAfter {
                 out.append(data.prefix(dropAfter))
-                lock.withLock { dropPayloadAfterBytes = nil }
+                let stall = lock.withLock {
+                    dropPayloadAfterBytes = nil
+                    if stallInsteadOfDropping { stalledConnections.append(conn) }
+                    return stallInsteadOfDropping
+                }
                 // Send headers + partial payload first with isComplete: false so CFNetwork delivers
                 // didReceive response -> didReceive data before observing the premature FIN;
                 // sending FIN/RST in the same packet burst can cause URLSession to abort with
                 // NSURLErrorNetworkConnectionLost before delivering any body chunks.
                 conn.send(content: out, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] _ in
+                    guard !stall else { return }
                     self?.queue.asyncAfter(deadline: .now() + .milliseconds(150)) {
                         conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                             conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
@@ -1082,7 +1090,7 @@ final class BackupLinkClientTests: XCTestCase {
             XCTFail("expected wrong password")
         } catch let err as BackupLinkError {
             XCTAssertEqual(err, .wrongPassword)
-            XCTAssertEqual(err.userMessage, "密码不正确")
+            XCTAssertEqual(err.userMessage, "密码错误或备份文件已损坏。请核对密码，仍打不开时换一份备份。")
         }
         XCTAssertLessThan(server.totalPayloadBytesSent, 2 * 1024 * 1024)
         let claimsAfterWrongPw = server.claimRequestCount
@@ -1471,6 +1479,105 @@ final class BackupLinkClientTests: XCTestCase {
             XCTAssertEqual(server.observedRequests.count, requests, other.rawValue)
             XCTAssertFalse(hasCopy(linkA), other.rawValue)
         }
+    }
+
+    /// Cancelling with part of the body on disk keeps the breakpoint and creates nothing.
+    @MainActor
+    func testCancelAfterBodyArrivedResumesWithoutCreatingAnEnvironment() async throws {
+        let model = try makeReadyModel()
+        defer { model.shutdownControl() }
+        let linkID = "CancelBody1234567890"
+        server.seedActiveLink(linkID: linkID, payload: try makeBackupData(payloadSize: 3_000_000, passphrase: "cancel-body-1"))
+        server.stallInsteadOfDropping = true
+        var requests = 0
+        server.payloadHook = { [server] answer in
+            requests += 1
+            if requests == 2 { server?.dropPayloadAfterBytes = 700_000 }
+            answer()
+        }
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        let part = dlStore.partURL(for: linkID)
+        let flow = RestoreFlow(model: model, linkClient: makeClient())
+        flow.setSourceInput(server.baseURL.appendingPathComponent("b/\(linkID)").absoluteString)
+        flow.passphrase = "cancel-body-1"
+        flow.inspectSelected()
+        let deadline = ContinuousClock.now + .seconds(20)
+        while dlStore.fileSize(at: part) ?? 0 <= UInt64(BackupContainer.defaultProbeByteCount), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        flow.cancelActive()
+        try await waitForPhase(flow) { if case .pickFile = $0 { true } else { false } }
+        XCTAssertNil(flow.sourceError)
+        XCTAssertNil(flow.passphraseError)
+        let kept = try XCTUnwrap(dlStore.fileSize(at: part))
+        XCTAssertGreaterThan(kept, UInt64(BackupContainer.defaultProbeByteCount))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dlStore.completeURL(for: linkID).path))
+        XCTAssertTrue(store.loadAll().isEmpty)
+
+        server.payloadHook = nil
+        let before = server.observedRequests.count
+        let inspected = try await openPreview(flow, link: linkID, passphrase: "cancel-body-1")
+        let ranges = server.observedRequests.dropFirst(before).compactMap { $0.headers["range"] }
+        XCTAssertTrue(ranges.first?.hasPrefix("bytes=\(kept)-") == true, "\(ranges)")
+        XCTAssertNotNil(inspected.claudeArchiveURL)
+        XCTAssertTrue(store.loadAll().isEmpty)
+        flow.dismiss()
+    }
+
+    /// The first chunk cannot tell a wrong password from damage. A later one can.
+    @MainActor
+    func testDamagedBackupsAreNotBlamedOnThePasswordAlone() async throws {
+        let model = try makeReadyModel()
+        defer { model.shutdownControl() }
+        let good = try makeBackupData(payloadSize: 200_000, passphrase: "damage-pass-1", chunkSize: BackupContainer.minChunkSize)
+        let header = good[8..<12].reduce(0) { $0 << 8 | Int($1) }
+        var linkFlow: RestoreFlow!
+        for (index, offset) in [12 + header + 100, good.count - 1].enumerated() {
+            var bad = good
+            bad[offset] ^= 1
+            let file = tmpRoot.appendingPathComponent("damaged-\(index).cchbackup")
+            try bad.write(to: file)
+            let linkID = "Damaged\(index)234567890123"
+            server.seedActiveLink(linkID: linkID, payload: bad)
+            for viaLink in [false, true] {
+                let flow = RestoreFlow(model: model, linkClient: makeClient())
+                if viaLink {
+                    flow.setSourceInput(server.baseURL.appendingPathComponent("b/\(linkID)").absoluteString)
+                } else {
+                    flow.selectedURL = file
+                }
+                flow.passphrase = "damage-pass-1"
+                flow.inspectSelected()
+                if index == 0 {
+                    try await waitForPhase(flow) { if case .pickFile = $0 { true } else { false } }
+                    let message = try XCTUnwrap(flow.passphraseError)
+                    XCTAssertTrue(message.contains("密码错误或备份文件已损坏"), message)
+                } else {
+                    try await waitForPhase(flow) { if case .failed = $0 { true } else { false } }
+                    guard case .failed(let message, _) = flow.phase else { return }
+                    XCTAssertTrue(message.contains("备份文件已损坏") && !message.contains("密码"), message)
+                }
+                linkFlow = flow
+            }
+        }
+        linkFlow.dismiss()
+
+        // A finished download that went bad on the Mac's disk names the backup, not a system error.
+        let linkID = "LocalCopyDamaged1234"
+        server.seedActiveLink(linkID: linkID, payload: good)
+        let first = RestoreFlow(model: model, linkClient: makeClient())
+        _ = try await openPreview(first, link: linkID, passphrase: "damage-pass-1")
+        first.dismiss()
+        let copy = BackupLinkDownloadStore(paths: paths).completeURL(for: linkID)
+        var bytes = try Data(contentsOf: copy)
+        bytes[bytes.count - 1] ^= 1
+        try bytes.write(to: copy)
+        let second = RestoreFlow(model: model, linkClient: makeClient())
+        second.setSourceInput(server.baseURL.appendingPathComponent("b/\(linkID)").absoluteString)
+        second.passphrase = "damage-pass-1"
+        second.inspectSelected()
+        try await waitForPhase(second) { if case .pickFile = $0 { true } else { false } }
+        XCTAssertEqual(second.sourceError, BackupLinkError.corruptDownloadUnrecoverable.userMessage)
     }
 
     /// The network that failed its check is left out of the new environment, so the copy still holds
