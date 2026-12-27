@@ -208,15 +208,9 @@ free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.
 timeout_run() { # timeout_run seconds cmd...
   local secs="$1"; shift
   "$@" 0<&0 & local p=$!   # explicit stdin: async jobs otherwise get /dev/null
-  (
-    sleep "$secs"
-    kill "$p"
-  ) </dev/null >/dev/null 2>&1 & local w=$!
+  # The watchdog is a single process: a timer child could be forked after cleanup looked for it.
+  /usr/bin/perl -e 'sleep shift; kill "TERM", shift' "$secs" "$p" </dev/null >/dev/null 2>&1 & local w=$!
   wait "$p"; local rc=$?
-  # Freeze the watchdog before finding its timer child. This covers both
-  # subshell startup and Bash 3.2's TERM lost wakeup before blocking in wait.
-  kill -STOP "$w" 2>/dev/null
-  pkill -KILL -P "$w" 2>/dev/null
   kill -KILL "$w" 2>/dev/null
   wait "$w" 2>/dev/null
   return "$rc"
