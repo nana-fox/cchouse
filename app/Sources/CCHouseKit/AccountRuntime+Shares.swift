@@ -44,8 +44,7 @@ extension FolderPolicy {
         samePath: Bool,
         dataRoot: String,
         home: String = NSHomeDirectory(),
-        confirmedWarning: FolderPolicy.Warning? = nil,
-        preserveMount: Bool = false
+        confirmedWarning: FolderPolicy.Warning? = nil
     ) -> ReauthorizeDecision {
         guard folders.contains(where: { $0 == folder && $0.hostPath.utf8.elementsEqual(folder.hostPath.utf8) })
         else { return .folderRemoved }
@@ -71,8 +70,8 @@ extension FolderPolicy {
         var updated = FolderPolicy.makeFolder(snap, existing: others, readOnly: folder.readOnly,
                                              sensitiveAck: preservedSensitiveAck,
                                              alias: folder.shareName, root: shareRoot)
-        // A terminal retry never renames even a legacy alias that new folders could not use.
-        if preserveMount { updated.guestMount = folder.guestMount }
+        // The same place never gets another name, even for a legacy alias that new folders could not use.
+        if sameOriginalPath { updated.guestMount = folder.guestMount }
         updated.id = folder.id
         let replaced = folders.map { $0.id == folder.id ? updated : $0 }
         return .replace(replaced, updated: updated)
@@ -204,7 +203,7 @@ extension AccountRuntime {
         guard fresh.realPath.utf8.elementsEqual(snap.realPath.utf8) else { throw FolderCheckError.changed(snap.realPath) }
         switch FolderPolicy.planReauthorization(existing: existing, picked: fresh, in: config.sharedFolders,
                                                 shareRoot: config.shareRoot, samePath: config.samePath,
-                                                dataRoot: paths.root.path, preserveMount: true) {
+                                                dataRoot: paths.root.path) {
         case .replace(let folders, let updated):
             try setFolders(folders, reauthorizing: existing.id)
             return updated

@@ -390,6 +390,18 @@ final class VMResourcePlanTests: XCTestCase {
             try await press(next, model)
             XCTAssertEqual(purposes(), [.desktopApp])
         }
+        // The network paused meanwhile, in the same boot or after one started elsewhere: name the reason.
+        for running in [true, false] {
+            try await withPrompt(running: running) { model, rt, prompt, purposes in
+                if !running { boot(rt) }
+                rt.holdForUser = true
+                XCTAssertTrue(rt.pluginNetworkPaused)
+                try await press(prompt, model)
+                XCTAssertNil(model.dialog)
+                XCTAssertEqual(model.toast?.message, "暂时不能安装：已暂停联网。请处理后重试")
+                XCTAssertEqual(purposes(), [])
+            }
+        }
         // Still starting or stopping: say what to do instead of closing silently.
         for state in [AccountRuntime.VMState.starting, .stopping] {
             try await withPrompt(running: false) { model, rt, prompt, purposes in

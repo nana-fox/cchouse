@@ -1911,7 +1911,10 @@ final class AppModel: ObservableObject {
         let recorded = rt.config.sharedFolders.filter { $0.hostPath == snap.realPath }
         if let replaced = recorded.first, !recorded.contains(where: { $0.approves(snap) }) {
             let name = (replaced.hostPath as NSString).lastPathComponent
-            dialog = .error("「\(name)」已在列表中，需要重新授权。请点它右侧的「重新授权」，名称和读写权限不变。")
+            // Earlier versions did add a second record. Neither can be reauthorized while the other exists.
+            dialog = .error(recorded.count > 1
+                ? "「\(name)」在列表中有多条记录。请对照终端路径移除多余的，再点保留那条右侧的「重新授权」。"
+                : "「\(name)」已在列表中，需要重新授权。请点它右侧的「重新授权」，名称和读写权限不变。")
             Task { await rt.refreshFolderIdentities() }
             return false
         }

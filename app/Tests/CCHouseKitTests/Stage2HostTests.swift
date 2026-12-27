@@ -204,6 +204,34 @@ final class Stage2HostTests: XCTestCase {
         XCTAssertFalse(model.confirmFolder(picked, alias: "project", to: rt))
         XCTAssertNil(model.dialog)
         XCTAssertEqual(model.toast?.message, "已在列表中")
+
+        // Earlier versions left two records for the path. Once both are stale, one has to go first.
+        let extra = FolderPolicy.makeFolder(picked, existing: rt.config.sharedFolders, root: rt.config.shareRoot)
+        try rt.setFolders(rt.config.sharedFolders + [extra])
+        let both = rt.config.sharedFolders
+        try fm.moveItem(at: project, to: parent.appendingPathComponent("moved-again"))
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        XCTAssertFalse(model.confirmFolder(try FolderPolicy.inspect(project.path), alias: "project", to: rt))
+        guard case .error(let advice)? = model.dialog else { return XCTFail("expected guidance") }
+        XCTAssertEqual(advice, "「project」在列表中有多条记录。请对照终端路径移除多余的，再点保留那条右侧的「重新授权」。")
+        XCTAssertEqual(rt.config.sharedFolders, both)
+    }
+
+    /// A name with a space still mounts, although a new folder could not take it.
+    func testReauthorizingTheSamePathKeepsALegacyName() throws {
+        let place = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: place) }
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        let picked = try FolderPolicy.inspect(place.path)
+        let legacy = AccountConfig.SharedFolder(id: "legacy", hostPath: picked.realPath, guestMount: "/home/claude/share/legacy alias",
+                                                readOnly: true, identity: .init(dev: 1, ino: 2))
+        guard case .replace(_, let updated) = FolderPolicy.planReauthorization(
+            existing: legacy, picked: picked, in: [legacy], shareRoot: "/home/claude/share",
+            samePath: false, dataRoot: "/tmp/cch-none") else { return XCTFail("expected a replacement") }
+        XCTAssertEqual(updated.guestMount, legacy.guestMount)
+        XCTAssertEqual(updated.id, legacy.id)
+        XCTAssertTrue(updated.readOnly)
+        XCTAssertEqual(updated.identity, picked.identity)
     }
 
     func testOverviewNoTerminalSharesImmediatelyAndConnectedConfirmationRevalidates() throws {

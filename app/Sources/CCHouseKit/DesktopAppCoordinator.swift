@@ -813,8 +813,23 @@ final class DesktopAppCoordinator {
                 return false
             }
         }
-        model.showToast("环境状态已变化，请等启动或关机完成后重试", duration: 5)
+        explainBlockedInstall(prompt)
         return false
+    }
+
+    private func explainBlockedInstall(_ prompt: DesktopOpenPrompt) {
+        let rt = prompt.runtime
+        let message: String
+        if rt.vmState == .starting || rt.vmState == .stopping {
+            message = "环境状态已变化，请等启动或关机完成后重试"
+        } else if let row = desktopRow(for: rt)?.spec, row.open == .disabled {
+            let reason = (rt.vmState == .stopped ? rt.powerControl.startRefusal : nil) ?? row.text
+            let action = prompt.kind == .chooseUpdate ? "更新" : "安装"
+            message = "暂时不能\(action)：\(reason.trimmingCharacters(in: ["…", "。"]))。请处理后重试"
+        } else {
+            message = "环境状态已变化，请重试"
+        }
+        model.showToast(message, duration: 5)
     }
 
     func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
@@ -824,10 +839,13 @@ final class DesktopAppCoordinator {
         }
         let row = desktopRow(for: rt)
         let rowMatches = prompt.clearsUpgradeSkip ? row?.spec.remedy == .retryUpgrade : row?.spec.open == prompt.kind
-        guard model.selected === rt, model.sheet == nil, !model.isQuitting,
-              rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
+        guard model.selected === rt, model.sheet == nil, !model.isQuitting else { return }
+        guard rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
               desktopPresentation(for: rt).installed?.version == prompt.currentVersion,
-              prompt.grant == rt.desktopApps.presentation.grant, rowMatches else { return }
+              prompt.grant == rt.desktopApps.presentation.grant, rowMatches else {
+            if install { explainBlockedInstall(prompt) }
+            return
+        }
         if install {
             if prompt.needsSystemUpgrade {
                 let upgradeEligible = prompt.clearsUpgradeSkip ? rt.isUpgradeEligibleIgnoringSkip : rt.canAutoUpgradeSystem
