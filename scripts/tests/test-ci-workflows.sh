@@ -140,11 +140,9 @@ require_check(shell_tests && !shell_tests.key?('if') &&
 require_check(!daily_commands.include?('soak-disk.sh'), 'the real VM disk soak reached push CI')
 require_check(!daily_commands.match?(/verify-release-base|build-dmg|build-app/), 'heavy release work reached the push workflow')
 
-# Non-blocking macos-verify.yml: schedule + workflow_dispatch only, pinned actions, isolated SwiftPM repo cache.
-require_check(macos_verify.fetch('on').keys.sort == %w[schedule workflow_dispatch],
-              'macos-verify.yml must only trigger on schedule and workflow_dispatch, never pull_request or push')
-require_check(macos_verify.dig('on', 'schedule') == [{'cron' => '17 19 * * *'}],
-              'macos-verify.yml schedule cron changed')
+# Non-blocking macos-verify.yml: workflow_dispatch only, pinned actions, isolated SwiftPM repo cache.
+require_check(macos_verify.fetch('on').keys == %w[workflow_dispatch],
+              'macos-verify.yml must only run by hand, never on a schedule, pull_request or push')
 require_check(macos_verify.fetch('permissions') == {'contents' => 'read'},
               'macos-verify.yml must keep least-privilege contents: read permissions')
 require_check(macos_verify.dig('concurrency', 'cancel-in-progress') == false,
@@ -207,10 +205,10 @@ require_check(macos_test && !macos_test.key?('if') &&
 require_check(!macos_commands.include?('soak-disk.sh'), 'the real VM disk soak reached macos-verify.yml')
 require_check(!macos_commands.match?(/verify-release-base|build-dmg|build-app/), 'heavy release work reached macos-verify.yml')
 require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch], 'scheduled/manual triggers are missing')
-require_check(scheduled.dig('on', 'schedule').map { |entry| entry['cron'] }.sort == ['23 3 * * 0,2-6', '23 3 * * 1'] &&
+require_check(scheduled.dig('on', 'schedule').map { |entry| entry['cron'] }.sort == ['23 3 * * *'] &&
               !scheduled.dig('jobs', 'runtime-sources').key?('if') &&
-              scheduled.dig('jobs', 'latest-xcode', 'if') == "github.event_name == 'workflow_dispatch' || github.event.schedule == '23 3 * * 1'",
-              'check runtime sources daily and compile latest Xcode weekly or manually')
+              scheduled.dig('jobs', 'latest-xcode', 'if') == "github.event_name == 'workflow_dispatch'",
+              'check runtime sources daily and compile latest Xcode only by hand')
 require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode-27', 'latest job is not on the Xcode runner')
 scheduled_commands = scheduled.fetch('jobs').values.flat_map { |job| job.fetch('steps') }.map { |step| step['run'] }.compact.join("\n")
 scheduled_latest_steps = scheduled.fetch('jobs').fetch('latest-xcode').fetch('steps')

@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 @testable import CCHouseKit
 
-/// Downloads every pinned component from its real source. The daily macOS verification enables it.
+/// Downloads every pinned component from its real source. The manual macOS verification enables it.
 final class ColdDownloadTests: XCTestCase {
     func testPinnedComponentsDownloadIntoAnEmptyRoot() async throws {
         guard ProcessInfo.processInfo.environment["CCH_COLD_DOWNLOAD"] == "1" else {

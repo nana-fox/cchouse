@@ -2,8 +2,7 @@ name: Scheduled verification
 
 'on':
   schedule:
-    - cron: '23 3 * * 1'
-    - cron: '23 3 * * 0,2-6'
+    - cron: '23 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +14,7 @@ concurrency:
 
 jobs:
   latest-xcode:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 3 * * 1'
+    if: github.event_name == 'workflow_dispatch'
     name: Compile with latest installed Xcode
     runs-on: xcode-27
     timeout-minutes: 30
