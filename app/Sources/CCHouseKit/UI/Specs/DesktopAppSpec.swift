@@ -143,7 +143,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             return row(DesktopAppUX.diskMismatch, red: true, note: DesktopAppUX.diskMismatchScope,
                        remedy: f.stopped ? .exportBackup : .shutdown)
         }
-        if f.libraryUnreadable { return row("无法读取已安装的应用", red: true, remedy: .reload) }
+        if f.libraryUnreadable { return row(DesktopAppUX.libraryUnreadable, red: true, remedy: .reload) }
         if f.recordUnreadable { return row("应用状态无法读取", red: true) }
         if f.installationIncomplete {
             return row("应用安装未完成，暂不可用", note: "请稍后再试。")
@@ -283,6 +283,8 @@ enum DesktopAppUX {
     static func grantMessage(_ account: String) -> String {
         "无法核对「\(account)」以前的应用记录。允许后，Claude Desktop 可在当前环境中使用。现有资料会保留，打开前会重新检查应用。" + permissionNote
     }
+    /// The usual cause on an external volume: a parent directory that others in the group may write to.
+    static let libraryUnreadable = "无法读取已安装的应用，请检查数据目录和上级目录的权限"
     static let diskMismatch = "环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。"
     static let diskMismatchScope = "备份保留环境配置、已有的 Claude Code 和浏览器资料，不包含桌面应用资料。"
     static let diskMismatchOnlineExportRefusal = "环境磁盘与桌面应用登记不一致，请先将此环境关机再导出备份。"

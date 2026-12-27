@@ -38,7 +38,7 @@ public enum Command: Equatable {
       cch --version                  显示版本号（别名 -v）
       cch --help                     显示帮助（别名 -h / help；也支持 <子命令> --help）
 
-      cch plugin ls                  列出已安装扩展与各环境状态（别名 cch p）
+      cch plugin ls                  列出已安装扩展与各环境状态（也可用 cch p ls）
       cch plugin on <扩展> [-a <环境 ID>]   启用扩展并显示回环地址
       cch plugin off <扩展> [-a <环境 ID>]  停用扩展
       cch plugin use <扩展> [-a <环境 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
@@ -192,7 +192,7 @@ public enum CLIVersion {
 
 public enum ListFormat {
     public static func render(_ accounts: [AccountSummary], defaultAccount: String? = nil) -> String {
-        if accounts.isEmpty { return "还没有环境。在 cchouse 里新建一个。" }
+        if accounts.isEmpty { return DefaultAccountHint.noAccounts }
         let w = max(accounts.map { $0.id.count }.max() ?? 0, 2)
         return accounts.map { a in
             let name = a.displayName == a.id ? "" : "  \(a.displayName)"

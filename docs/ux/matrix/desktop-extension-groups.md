@@ -13,7 +13,7 @@
 | apps-empty-none-installed | 0 |  | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-failed-none-installed | 1 |  | 无法连接 | 1 | 1 |  | 无法连接 | 1 |
 | apps-loading-none-installed | 0 |  | — | 0 | 0 |  | 正在读取扩展列表… | 0 |
-| apps-unreadable | 1 |  | 无法读取已安装的应用 | 1 | 1 | Hello HTTP | — | 0 |
+| apps-unreadable | 1 |  | 无法读取已安装的应用，请检查数据目录和上级目录的权限 | 1 | 1 | Hello HTTP | — | 0 |
 | apps-unsupported | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-outdated | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-listed | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |

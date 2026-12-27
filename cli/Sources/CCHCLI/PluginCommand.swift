@@ -14,7 +14,7 @@ public enum PluginCommand: Equatable {
 
     public static let usage = """
     用法：
-      cch plugin ls                                   列出已安装扩展与各环境状态（别名 cch p）
+      cch plugin ls                                   列出已安装扩展与各环境状态（也可用 cch p ls）
       cch plugin on <扩展> [-a <环境 ID>]             启用扩展并显示回环地址（-a 可放在扩展前或后）
       cch plugin off <扩展> [-a <环境 ID>]            停用扩展
       cch plugin use <扩展> [-a <环境 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
