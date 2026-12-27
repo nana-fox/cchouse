@@ -360,6 +360,18 @@ final class BackupContainerTests: XCTestCase {
         }
     }
 
+    /// Volumes without a full sync still save. A full sync that really failed must not pass as saved.
+    func testFullSyncFallsBackOnlyWhenTheVolumeLacksIt() throws {
+        let fd = Darwin.open(try makeFile("sync", data: Data("x".utf8)).path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(BackupContainer.syncToDisk(fd), 0)
+        for (code, expected) in [(ENOTSUP, 0), (EINVAL, 0), (ENOTTY, 0), (EIO, -1), (ENOSPC, -1), (EDQUOT, -1)] as [(Int32, Int32)] {
+            XCTAssertEqual(BackupContainer.syncToDisk(fd) { _ in errno = code; return -1 }, expected, "\(code)")
+        }
+        BackupContainer.syncFolder(of: tmpRoot.appendingPathComponent("missing/file"))
+    }
+
     func testManifestInvariants() throws {
         // fixedNodeLocked without .fixedNode must fail
         XCTAssertThrowsError(try sampleManifest(network: .hostDirect, fixedLocked: true).validate(

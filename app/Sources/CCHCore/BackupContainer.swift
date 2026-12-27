@@ -586,13 +586,14 @@ public enum BackupContainer {
         writtenPlaintext += UInt64(pending.count)
         onProgress?(writtenPlaintext, totalPlaintextBytes)
 
-        guard fsync(outFD) == 0 else {
+        guard syncToDisk(outFD) == 0 else {
             throw writeError("同步备份文件失败", full: .destinationFull)
         }
         guard rename(tempURL.path, destinationURL.path) == 0 else {
             throw writeError("落盘备份文件失败", full: .destinationFull)
         }
         committed = true
+        syncFolder(of: destinationURL)
     }
 
     // MARK: - Open (Verify + Decrypt in Single Pass)
@@ -1030,6 +1031,22 @@ public enum BackupContainer {
         let b2 = UInt32(data[data.startIndex + 2]) << 8
         let b3 = UInt32(data[data.startIndex + 3])
         return b0 | b1 | b2 | b3
+    }
+
+    /// `fsync` may leave data in the drive's own cache, where a power cut loses it. Volumes that do not
+    /// support a full sync fall back to `fsync`; a full sync that really failed does not.
+    static func syncToDisk(_ fd: Int32, full: (Int32) -> Int32 = { fcntl($0, F_FULLFSYNC) }) -> Int32 {
+        if full(fd) == 0 { return 0 }
+        return [EIO, ENOSPC, EDQUOT].contains(errno) ? -1 : fsync(fd)
+    }
+
+    /// Makes a rename survive a power cut. The file is complete under its new name either way, so a
+    /// volume that cannot sync folders is not a failure.
+    public static func syncFolder(of url: URL) {
+        let fd = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        _ = syncToDisk(fd)
     }
 
     private static func writeError(_ what: String, full: Error) -> Error {

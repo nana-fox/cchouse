@@ -1461,6 +1461,46 @@ final class AccountBackupTests: XCTestCase {
         }
     }
 
+    /// Uses the real timeout, so a change of its shared wording shows up here.
+    @MainActor
+    func testScriptTimeoutsNameTheNextStep() async throws {
+        func timeOut(_ command: [String], _ share: URL?) async throws -> Int32 {
+            try await withCheckedThrowingContinuation { continuation in
+                GuestExec().begin(timeout: 0) { continuation.resume(with: $0.map(Int32.init)) }
+            }
+        }
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "slowsrc")
+        let host = FakeBackupHost(config: try store.load(AccountID("slowsrc")!), vmState: .running)
+        host.execHandler = timeOut
+        let destination = root.appendingPathComponent("slow.cchbackup")
+        do {
+            try await AccountBackupCoordinator.exportAccount(
+                host: host, store: store, passphrase: UUID().uuidString, includeProxySecret: false, destinationURL: destination)
+            XCTFail("expected a timeout")
+        } catch {
+            let message = UserErrorFormatter.message(error)
+            XCTAssertTrue(message.contains("超过 10 分钟") && message.contains("没有生成备份") && message.contains("重新导出"), message)
+        }
+        XCTAssertTrue(host.exportSteps.contains("sweep"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Slow Target", targetID: AccountID("slow-target")!, allowHostDirect: false, restoreBrowserState: true),
+                store: store, expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.execHandler = timeOut
+                    return rt
+                })
+            XCTFail("expected a timeout")
+        } catch {
+            let message = UserErrorFormatter.message(error)
+            XCTAssertTrue(message.contains("超过 10 分钟") && message.contains("用同一份备份重试") && message.contains("另建一个环境"), message)
+        }
+        XCTAssertTrue(store.isRestorePending(AccountID("slow-target")!))
+    }
+
     /// Also when taking the transfer share away fails afterwards: that is not what the user has to fix.
     @MainActor
     func testRestoreFailureNamesTheCauseAndTheNextStep() async throws {

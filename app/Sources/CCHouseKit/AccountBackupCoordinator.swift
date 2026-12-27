@@ -49,6 +49,16 @@ enum AccountBackupCoordinator {
         }.value
     }
 
+    /// Runs an export or restore script. The timeout shared by all guest commands names no next step.
+    @MainActor
+    static func runScript(_ command: [String], on host: any BackupAccountHost, timeoutReason: String) async throws -> Int32 {
+        do {
+            return try await host.execGuest(command, timeout: TimeInterval(guestCommandTimeoutSecs))
+        } catch let error as GuestExec.ExecError where error.description == "环境命令超时" {
+            throw BackupError.guestFailed(timeoutReason)
+        }
+    }
+
     /// Reasons that name the kind of data and the next step, shared by export and restore.
     static func scriptError(_ code: Int32) -> BackupError? {
         let limit: String

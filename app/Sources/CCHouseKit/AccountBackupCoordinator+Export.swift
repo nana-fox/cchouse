@@ -210,9 +210,9 @@ extension AccountBackupCoordinator {
                 try await host.attachTransferShare(createdStaging, readOnly: false)
 
                 guestScriptPending = true
-                let exitCode = try await host.execGuest(
-                    LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
-                    timeout: TimeInterval(guestCommandTimeoutSecs)
+                let exitCode = try await runScript(
+                    LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true), on: host,
+                    timeoutReason: "整理要备份的资料超过 \(guestCommandTimeoutSecs / 60) 分钟，已停止，没有生成备份。请先结束环境中正在运行的任务，或关闭环境后重新导出。仍然超时时，请精简资料后再导出。"
                 )
                 guestScriptPending = false
                 if !wasStopped { try await host.revalidateDesktopForExport(owner: permit) }
@@ -301,6 +301,7 @@ extension AccountBackupCoordinator {
                 guard rename(sealedURL.path, destinationURL.path) == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
+                await Task.detached { BackupContainer.syncFolder(of: destinationURL) }.value
             } catch {
                 if let failure = error as? PauseFailure {
                     await stopVM()

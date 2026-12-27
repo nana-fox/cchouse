@@ -307,11 +307,11 @@ extension AccountBackupCoordinator {
                 try await host.attachTransferShare(inspected.stagingDir, readOnly: true)
 
                 guestScriptPending = true
-                let exitCode = try await host.execGuest(
+                let exitCode = try await runScript(
                     LogicalStateScripts.restore(
                         dir: guestTransferDir, restoreBrowser: restoreBrowser,
-                        requireClaude: inspected.claudeArchiveURL != nil, requireBrowser: restoreBrowser),
-                    timeout: TimeInterval(guestCommandTimeoutSecs)
+                        requireClaude: inspected.claudeArchiveURL != nil, requireBrowser: restoreBrowser), on: host,
+                    timeoutReason: "写入资料超过 \(guestCommandTimeoutSecs / 60) 分钟，已停止。请先关闭其他正在运行的环境，再用同一份备份重试。"
                 )
                 guestScriptPending = false
                 do {
