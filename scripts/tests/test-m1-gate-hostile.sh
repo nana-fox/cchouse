@@ -38,7 +38,7 @@ chmod +x "$work_area/bin/curl"
 
 # Load the actual functions without booting a VM or touching the user's data directory.
 # Top-level function terminators in m1-gate.sh sit at column one.
-for function_name in host_exit_ip run_l2_host_direct; do
+for function_name in host_exit_ip run_l2_host_direct guest_cut_off; do
   awk -v name="$function_name" '$0 ~ "^" name "\\(\\) \\{" {copy=1} copy {print} copy && /^\}$/ {exit}' \
     "$ROOT/scripts/m1-gate.sh"
 done >"$work_area/gate-functions"
@@ -90,6 +90,22 @@ grep -q '^PASS cch stop ' <<<"$result"
 result="$(FAKE_GUEST_EXIT='' run_l2_host_direct '')"
 grep -q '^BLOCKED .*不可比' <<<"$result"
 ! grep -q '^FAIL' <<<"$result"
+
+# A guest without network passes only when the probe really ran inside it.
+cut_off() { # cut_off EXPECTED GUEST_SNIPPET [CCH_STATUS]
+  local got
+  got="$(
+    guest_on() { shift; [ -z "$status" ] || return "$status"; "$@" | sed $'s/$/\r/'; }
+    status="${3-}"
+    guest_cut_off fixture "$2" closed open
+  )"
+  case "$got" in "$1"*) ;; *) echo "guest_cut_off '$2' ${3-}: $got" >&2; exit 1 ;; esac
+}
+cut_off 'PASS closed' 'exit_with() { return "$1"; }; echo noise; exit_with 7'
+cut_off 'PASS closed' 'false'
+cut_off 'FAIL open' 'true'
+cut_off 'FAIL closed' '/nonexistent/curl'
+for status in 1 124 137; do cut_off 'FAIL closed' 'false' "$status"; done
 
 if [ "${CCH_HOSTILE:-0}" = 1 ]; then
   # Invoke the developer image's output guard directly. It must not write to this volume.

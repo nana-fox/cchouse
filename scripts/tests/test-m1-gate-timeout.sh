@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -107,7 +108,7 @@ def dump_fixture_group(pgid):
             print(*fields, file=sys.stderr, flush=True)
 
 
-def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=sys.argv[1]):
+def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=sys.argv[1], preexec_fn=None):
     started = time.monotonic()
     timed_out = False
     child = subprocess.Popen(
@@ -116,6 +117,7 @@ def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
+        preexec_fn=preexec_fn,
     )
     try:
         output, errors = child.communicate(timeout=deadline)
@@ -141,8 +143,8 @@ def run_fixture(name, commands, *, limit, deadline, expect_leak=False, function=
     return output, errors, child.returncode, elapsed
 
 
-def run_case(name, commands, *, stdout, status=0, stderr=None, limit=2, deadline=12):
-    output, errors, returncode, elapsed = run_fixture(name, commands, limit=limit, deadline=deadline)
+def run_case(name, commands, *, stdout, status=0, stderr=None, limit=2, deadline=12, preexec_fn=None):
+    output, errors, returncode, elapsed = run_fixture(name, commands, limit=limit, deadline=deadline, preexec_fn=preexec_fn)
     if output != stdout or returncode != status or (stderr is not None and errors != stderr):
         raise SystemExit(
             f"FAIL: {name} returned {returncode}, stdout={output!r}, stderr={errors!r}"
@@ -161,10 +163,10 @@ out=$(timeout_run 8 /bin/bash -c '/bin/sleep 0.1; printf "ok\n"') &&
 )
 run_case(
     "timeout terminates the child",
-    r"""timeout_run 1 /bin/bash -c 'printf "started\n"; exec /bin/sleep 30'""",
+    r"""timeout_run 3 /bin/bash -c 'printf "started\n"; exec /bin/sleep 30'""",
     stdout=b"started\n",
-    status=143,
-    limit=3,
+    status=124,
+    limit=8,
 )
 run_case("stdin passthrough", 'printf "hello\\n" | timeout_run 10 cat', stdout=b"hello\n")
 run_case(
@@ -188,15 +190,24 @@ for setting in ("PERL5OPT=-T", "PERL5OPT=-MCCHNoSuchModule", "PERL_SIGNALS=unsaf
         f"timeout with {setting}",
         f"export {setting} 2>/dev/null; timeout_run 1 /bin/sleep 30 2>/dev/null",
         stdout=b"",
-        status=143,
-        limit=4,
+        status=124,
+        limit=6,
     )
+run_case(
+    "timeout with SIGALRM blocked by the caller",
+    "timeout_run 1 /bin/sleep 30",
+    stdout=b"",
+    status=124,
+    limit=6,
+    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM]),
+)
 
 # The real delay before KILL leaves cch time to detach. Two seconds show the same thing here.
 assert timeout_function.count("$left <= -15") == 1
 quick = timeout_function.replace("$left <= -15", "$left <= -2")
 
 
+# The commands below get three seconds to install their traps, which a loaded machine may need.
 def run_quick(name, commands, *, stdout, status, limit):
     output, errors, returncode, elapsed = run_fixture(name, commands, limit=limit, deadline=limit + 8, function=quick)
     if output != stdout or returncode != status:
@@ -206,62 +217,71 @@ def run_quick(name, commands, *, stdout, status, limit):
 
 run_quick(
     "a command that ignores TERM is killed",
-    r"""timeout_run 1 /bin/bash -c 'trap "" TERM; printf "started\n"; while :; do /bin/sleep 1; done'""",
+    r"""timeout_run 3 /bin/bash -c 'trap "" TERM; printf "started\n"; while :; do /bin/sleep 1; done'""",
     stdout=b"started\n",
-    status=137,
-    limit=8,
+    status=124,
+    limit=12,
 )
 run_quick(
-    "a command may finish its own cleanup after TERM",
-    r"""timeout_run 1 /bin/bash -c 'trap "/bin/sleep 0.5; printf cleaned; exit 42" TERM; while :; do /bin/sleep 0.1; done'""",
+    "a command that cleans up and succeeds after TERM still timed out",
+    r"""timeout_run 3 /bin/bash -c 'trap "printf cleaned; exit 0" TERM; while :; do /bin/sleep 0.1; done'""",
     stdout=b"cleaned",
-    status=42,
-    limit=8,
+    status=124,
+    limit=12,
 )
 # Neither descendant reacts to TERM, and both keep the pipe of the command substitution open.
-stubborn = r"""/bin/bash -c "trap \"\" TERM; printf held; exec /bin/sleep 60" &"""
+stubborn = r"""/bin/bash -c "trap \"\" TERM; printf held; : >\"\$READY\"; exec /bin/sleep 60" &"""
 run_quick(
     "a descendant holding the output is killed after a timeout",
-    f"""out=$(timeout_run 1 /bin/bash -c '{stubborn} wait'); rc=$?; printf '%s' "$out"; exit "$rc" """,
+    f"""export READY=/dev/null; out=$(timeout_run 3 /bin/bash -c '{stubborn} wait'); rc=$?; printf '%s' "$out"; exit "$rc" """,
     stdout=b"held",
-    status=143,
-    limit=8,
+    status=124,
+    limit=12,
 )
-run_quick(
-    "a descendant holding the output ends with its command",
-    f"""out=$(timeout_run 30 /bin/bash -c '{stubborn} /bin/sleep 1; exit 7'); rc=$?; printf '%s' "$out"; exit "$rc" """,
-    stdout=b"held",
-    status=7,
-    limit=5,
-)
+with tempfile.TemporaryDirectory(prefix="cch-timeout-test-") as directory:
+    run_quick(
+        "a descendant holding the output ends with its command",
+        f"""export READY='{directory}/ready'
+out=$(timeout_run 30 /bin/bash -c '{stubborn} until [ -e "$READY" ]; do /bin/sleep 0.1; done; exit 7'); rc=$?
+printf '%s' "$out"; exit "$rc" """,
+        stdout=b"held",
+        status=7,
+        limit=12,
+    )
 # Ending one command must not touch the caller's other processes, in its own group or in another one.
 run_quick(
     "other processes of the caller survive a timeout",
     r"""
 /bin/sleep 60 & same=$!
 set -m; /bin/sleep 60 & other=$!; set +m
-timeout_run 30 /bin/sleep 6 & running=$!
-timeout_run 1 /bin/bash -c 'trap "" TERM; while :; do /bin/sleep 1; done'; rc=$?
+timeout_run 30 /bin/sleep 9 & running=$!
+timeout_run 3 /bin/bash -c 'trap "" TERM; while :; do /bin/sleep 1; done'; rc=$?
 kill -0 "$same" && kill -0 "$other" && kill -0 "$running" && wait "$running" && printf 'alive\n'
 kill "$same" "$other"
 exit "$rc"
 """,
     stdout=b"alive\n",
-    status=137,
-    limit=14,
+    status=124,
+    limit=20,
 )
 
 
-def start_fixture(commands):
-    child = subprocess.Popen(["/bin/bash", "-c", "set -uo pipefail\n" + timeout_function + "\n" + commands],
+def start_fixture(commands, *, function=timeout_function):
+    child = subprocess.Popen(["/bin/bash", "-c", "set -uo pipefail\n" + function + "\n" + commands],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
     deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        members = session_members(child.pid)
-        if any(name == "sleep" for *_, name in members):
-            return child, members
-        time.sleep(0.05)
+    try:
+        while time.monotonic() < deadline:
+            members = session_members(child.pid)
+            if any(name == "sleep" for *_, name in members):
+                return child, members
+            time.sleep(0.05)
+    except SystemExit:
+        # Without ps only the first group is known. The command's own group ends with its supervisor.
+        kill_fixture_group(child.pid, grace=0)
+        child.wait()
+        raise
     kill_fixture_session(child.pid, grace=0)
     raise SystemExit("FAIL: the command did not start")
 
@@ -281,6 +301,18 @@ for name, stop, signum in (("KILL to its group", os.killpg, signal.SIGKILL), ("K
     if names != ["bash", "perl", "perl", "sleep"] or groups["bash"] != child.pid or groups["sleep"] == child.pid:
         raise SystemExit(f"FAIL: unexpected processes or groups around the command: {members}")
     print(f"PASS: nothing survives the caller ({name}), no separate timer process")
+# The gate also calls timeout_run in subshells, which survive it, and may end before the timer has even started.
+for name, function, commands in (
+    ("a caller inside a subshell", timeout_function, "(timeout_run 60 /bin/sleep 60; :); :"),
+    ("a timer that starts too late", timeout_function.replace("    exec /usr/bin/perl", "    /bin/sleep 1; exec /usr/bin/perl"),
+     "timeout_run 60 /bin/sleep 60; :"),
+):
+    child, members = start_fixture(commands, function=function)
+    os.kill(child.pid, signal.SIGKILL)
+    child.wait()
+    if kill_fixture_session(child.pid, grace=8):
+        raise SystemExit(f"FAIL: processes survived the gate ({name}): {members}")
+    print(f"PASS: nothing survives the gate ({name})")
 run_case(
     "200 immediate exits racing watchdog startup",
     r'''

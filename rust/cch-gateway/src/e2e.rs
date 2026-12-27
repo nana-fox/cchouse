@@ -2542,7 +2542,7 @@ async fn high_rtt_silently_dropped_warm_sockets_recover_via_cold_dial_without_fa
                     );
                 }
                 () = sleep(Duration::from_millis(20)) => {
-                    if proxy.health.replies.load(Ordering::SeqCst) > admitted {
+                    if h.health_stats.snapshot().total_rounds > 0 {
                         break;
                     }
                 }
@@ -2556,6 +2556,10 @@ async fn high_rtt_silently_dropped_warm_sockets_recover_via_cold_dial_without_fa
         began.elapsed() <= timing.cold_limit + Duration::from_millis(50),
         "recovery exceeded cold_limit: {:?}",
         began.elapsed()
+    );
+    assert_eq!(
+        h.health_stats.snapshot().samples[0].winner,
+        crate::health::ConfirmWinner::Cold as u8
     );
     assert!(
         h.states.try_recv().is_err(),
@@ -2571,14 +2575,19 @@ async fn high_rtt_silently_dropped_warm_sockets_recover_via_cold_dial_without_fa
 
 #[tokio::test]
 async fn high_rtt_round_two_after_dead_warm_sibling_preserves_cold_budget() {
+    use crate::health::ConfirmWinner;
+
     let mut proxy = Proxy::start().await;
     proxy.health.allowed.store(3, Ordering::SeqCst);
+    // The first resolver to answer becomes the primary. Hold the other one back.
+    proxy.health.target_delay_ms[1].store(300, Ordering::SeqCst);
     let timing = scaled_production(10);
     let mut h = Harness::with_timing(Some(timing)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
     // Connected only guarantees the first resolver. Wait for both before counting them.
     proxy.wait_for_replies(2).await;
+    proxy.health.target_delay_ms[1].store(0, Ordering::SeqCst);
     let admitted = proxy.health.replies.load(Ordering::SeqCst);
     assert_eq!(admitted, 2);
 
@@ -2594,12 +2603,16 @@ async fn high_rtt_round_two_after_dead_warm_sibling_preserves_cold_budget() {
     flow.write(&h, ECHO).await;
 
     timeout(Duration::from_secs(1), async {
-        while proxy.health.replies.load(Ordering::SeqCst) < admitted + 1 {
+        while h.health_stats.snapshot().total_rounds < 1 {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("round 1 primary warm reply");
+    assert_eq!(
+        h.health_stats.snapshot().samples[0].winner,
+        ConfirmWinner::Warm as u8
+    );
 
     // Before round 2, the remaining primary warm socket is also silently
     // dropped and cold fallback takes 13.2s real-time (1320ms scaled).
@@ -2622,7 +2635,7 @@ async fn high_rtt_round_two_after_dead_warm_sibling_preserves_cold_budget() {
                     );
                 }
                 () = sleep(Duration::from_millis(20)) => {
-                    if proxy.health.replies.load(Ordering::SeqCst) >= admitted + 2 {
+                    if h.health_stats.snapshot().total_rounds >= 2 {
                         break;
                     }
                 }
@@ -2631,6 +2644,10 @@ async fn high_rtt_round_two_after_dead_warm_sibling_preserves_cold_budget() {
     })
     .await
     .expect("round 2 cold fallback did not recover");
+    assert_eq!(
+        h.health_stats.snapshot().samples[1].winner,
+        ConfirmWinner::Cold as u8
+    );
 
     proxy.health.hold_business.store(false, Ordering::SeqCst);
     flow.write(&h, ECHO).await;

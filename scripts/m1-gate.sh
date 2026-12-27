@@ -208,19 +208,23 @@ free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.
 timeout_run() { # timeout_run seconds cmd... (an external command, whole seconds)
   # The command runs in a process group of its own, so a timeout can end all of it and nothing else.
   # 15 s after TERM comes KILL: cch may take 10 s to detach. Whatever outlives the command is killed too.
+  # 124 means that the time ran out, or that this timer failed: never a result of the command itself.
   (
     # Settings such as PERL5OPT can break the timer, and no command here needs them.
     unset ${!PERL@} ${!VERSIONER_PERL@}
     export PERL_BADLANG=0
     exec /usr/bin/perl -e '
-      my $left = shift;
+      use POSIX qw(:signal_h);
+      my ($gate, $left) = splice @ARGV, 0, 2;
       my $parent = getppid;
-      pipe(my $gone, my $alive) or exit 125;
+      my $late = 0;
+      kill 0, $gate or exit 124;
+      pipe(my $gone, my $alive) or exit 124;
       # The group leader only waits for this process to end, however that happens, then kills the group.
       # Until it is reaped below, the group ID cannot be reused by anyone else.
       $SIG{TERM} = "IGNORE";
       my $group = fork;
-      defined $group or exit 125;
+      defined $group or exit 124;
       if (!$group) {
         $SIG{$_} = "IGNORE" for qw(HUP INT QUIT);
         setpgrp(0, 0);
@@ -232,9 +236,9 @@ timeout_run() { # timeout_run seconds cmd... (an external command, whole seconds
       $SIG{TERM} = "DEFAULT";
       setpgrp($group, $group);
       my $command = fork;
-      defined $command or exit 125;
+      defined $command or exit 124;
       if (!$command) {
-        setpgrp(0, $group) or exit 125;
+        setpgrp(0, $group) or exit 124;
         delete $ENV{PERL_BADLANG};
         exec { $ARGV[0] } @ARGV;
         print STDERR "timeout_run: $ARGV[0]: $!\n";
@@ -246,19 +250,23 @@ timeout_run() { # timeout_run seconds cmd... (an external command, whole seconds
       open $_, ">", "/dev/null" for *STDOUT, *STDERR;
       $SIG{ALRM} = sub {
         alarm 1;
-        exit 125 if getppid != $parent;
+        # The caller may be a subshell that outlives the gate.
+        exit 124 if getppid != $parent or !kill 0, $gate;
         $left--;
-        kill "TERM", -$group if $left == 0;
+        $late = kill "TERM", -$group if $left == 0;
         kill "KILL", -$group if $left <= -15;
       };
+      # The caller may have blocked the signal.
+      sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new(SIGALRM)) or exit 124;
       alarm 1;
       1 while waitpid($command, 0) != $command;
       my $status = $?;
       alarm 0;
       kill "KILL", -$group;
       waitpid $group, 0;
+      exit 124 if $late;
       exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
-    ' "$@"
+    ' "$$" "$@"
   ) 0<&0 &   # explicit stdin: async jobs otherwise get /dev/null
   wait "$!"
 }
@@ -426,6 +434,17 @@ guest_on() { # guest_on ACCT cmd… (run in the shared folder so cwd maps withou
   (cd "$SHARE" && timeout_run 45 "$BIN/cch" "$a" -- "$@" </dev/null 2>>"$WORK/cch.err")
 }
 guest() { guest_on "$ACCT" "$@"; }
+# A failing cch does not show that the guest is cut off. Only the exit status seen inside the guest counts.
+guest_cut_off() { # guest_cut_off ACCT 'shell snippet' PASS_TEXT FAIL_TEXT
+  local out
+  out="$(guest_on "$1" sh -c "$2"' >/dev/null 2>&1; echo "probe=$?"' | tr -d '\r' | tail -n 1)"
+  case "$out" in
+    probe=0) fail "$4" ;;
+    probe=126 | probe=127 | probe=) fail "$3：客机里的探测没有执行" ;;
+    probe=*) pass "$3" ;;
+    *) fail "$3：没有拿到客机里的探测结果" ;;
+  esac
+}
 # Check the control protocol enum, independently of localized CLI rendering.
 list_state() {
   control '{"cmd":"list"}' | python3 -I -c '
@@ -858,9 +877,8 @@ run_l2_vm() {
   hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
   if [ "$NODES" = none ]; then
     blocked "未提供真实节点：客机出口无法验证（当前为不可达占位节点，网关应 fail-closed）"
-    if guest sh -c 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' >/dev/null 2>&1; then
-      fail "占位节点下客机仍能出网（不应直连）"
-    else pass "占位节点下客机无法出网（零直连）"; fi
+    guest_cut_off "$ACCT" 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' \
+      "占位节点下客机无法出网（零直连）" "占位节点下客机仍能出网（不应直连）"
   else
     local expect gip=""
     expect="$(kit nodes-expect-ip)"
@@ -912,12 +930,9 @@ run_l2_offline() {
   for ((i = 0; i < 6; i++)); do guest_on "$ACCT_OFF" true >/dev/null && { ok=1; break; }; sleep 3; done
   if [ -z "$ok" ]; then fail "cch $ACCT_OFF -- true 不通"
   else
-    if guest_on "$ACCT_OFF" sh -c 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' >/dev/null 2>&1; then
-      fail "offline 账号仍能出网"
-    else pass "offline 账号无法出网"; fi
-    if guest_on "$ACCT_OFF" sh -c 'getent hosts www.gstatic.com' >/dev/null 2>&1; then
-      fail "offline 账号仍能解析 DNS"
-    else pass "offline 账号无 DNS"; fi
+    guest_cut_off "$ACCT_OFF" 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' \
+      "offline 账号无法出网" "offline 账号仍能出网"
+    guest_cut_off "$ACCT_OFF" 'getent hosts www.gstatic.com' "offline 账号无 DNS" "offline 账号仍能解析 DNS"
   fi
   if timeout_run 60 "$BIN/cch" stop "$ACCT_OFF" >/dev/null 2>&1; then pass "cch stop $ACCT_OFF"; else fail "cch stop $ACCT_OFF 失败"; fi
 }

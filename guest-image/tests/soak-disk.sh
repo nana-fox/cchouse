@@ -18,6 +18,9 @@ while [ $# -gt 0 ]; do
     --base) BASE="$2"; shift 2 ;; *) echo "unknown arg $1" >&2; exit 2 ;;
   esac
 done
+for value in "$N" "$R" "$W" "$K"; do
+  case "$value" in '' | *[!0-9]* | 0*) echo "not a positive whole number: '$value'" >&2; exit 2 ;; esac
+done
 [ -f "$BASE/debian13-arm64.raw" ] || { echo "no golden image in $BASE (run guest-image/build.sh)" >&2; exit 1; }
 
 (cd "$HERE/tool" && swift build -c release --arch arm64 2>&1 | tail -1)
@@ -48,7 +51,7 @@ for i in $(seq 1 "$N"); do
   cp -c "$BASE/debian13-arm64.efi" "$RUN/vm$i.efi"
 done
 
-fail=0
+fail=0 passed=0
 for r in $(seq 1 "$R"); do
   echo "== round $r/$R"
   pids=()
@@ -68,6 +71,7 @@ for r in $(seq 1 "$R"); do
       echo "  vm$i: the log does not show new files written, then the power cut, then the verification"
     fi
     if [ "$ok" = yes ]; then
+      passed=$((passed + 1))
       echo "  vm$i: OK  $(grep -ao 'SOAK-VERIFY.*' "$RUN/vm$i.r$r.log" | tail -n1)"
     else
       fail=$((fail + 1))
@@ -76,8 +80,8 @@ for r in $(seq 1 "$R"); do
   done
 done
 
-if [ "$fail" -eq 0 ]; then
-  echo "PASS: $((N * R)) forced power-offs, all fsync'd data intact"
+if [ "$fail" -eq 0 ] && [ "$passed" -eq "$((N * R))" ]; then
+  echo "PASS: $passed forced power-offs, all fsync'd data intact"
   rm -f "$RUN"/vm*.raw "$RUN"/vm*.efi
   exit 0
 fi

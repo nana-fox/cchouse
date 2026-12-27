@@ -185,7 +185,7 @@ func runInGuest(_ vm: VZVirtualMachine, cmd: [String], timeout: TimeInterval, ou
 let writerScript = #"""
 set -eu
 D=/home/claude/soak; mkdir -p "$D/data"; cd "$D"
-L=ledger.txt; touch "$L"
+L=ledger.txt; touch "$L"; rm -f finished
 n=$(wc -l < "$L"); end=$(( $(date +%s) + WRITE_SECS ))
 echo SOAK-WRITER-START n=$n
 while [ "$(date +%s)" -lt "$end" ]; do
@@ -198,6 +198,9 @@ while [ "$(date +%s)" -lt "$end" ]; do
   python3 -c 'import os; fd=os.open("ledger.txt",os.O_RDONLY); os.fsync(fd)'
   [ $((n % 25)) -eq 0 ] && echo SOAK-WRITER n=$n
 done
+# The cut can swallow the last line on its way to the host. This file tells the next boot.
+: > finished
+python3 -c 'import os; [os.fsync(os.open(p,os.O_RDONLY)) for p in ("finished",".")]'
 echo SOAK-WRITER-DONE n=$n
 """#
 
@@ -206,6 +209,7 @@ set -u
 D=/home/claude/soak; cd "$D" 2>/dev/null || { echo SOAK-VERIFY-NODIR; exit 3; }
 # The last ledger line may be torn by the cut (append not atomic): ignore an incomplete final line only.
 total=$(wc -l < ledger.txt); bad=0
+[ ! -e finished ] || echo "SOAK-WRITER-DONE n=$total (before the power cut)"
 head -n "$total" ledger.txt | sha256sum --quiet -c - 2>&1 | head -20; bad=${PIPESTATUS[1]}
 # Kernel filesystem / block-layer errors only. journald's "journal corrupted or uncleanly shut down" after a
 # power cut is expected userspace noise, and ext4 "recovery complete" is the journal replay working as designed.

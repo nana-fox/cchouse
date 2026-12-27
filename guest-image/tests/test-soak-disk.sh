@@ -53,3 +53,14 @@ soak 'no verification' 1 0 "$START" "$CUT"
 soak 'verified before the cut' 1 0 "$START" "$VERIFY" "$CUT"
 soak 'two cuts' 1 0 "$START" "$CUT" "$CUT" "$VERIFY"
 soak 'nothing new written' 1 0 'SOAK-WRITER-START n=9' "$CUT" "$VERIFY"
+soak 'end of the writing known only after the restart' 1 0 "$START" "$CUT" "$DONE (before the power cut)" "$VERIFY"
+
+for option in '-r|5 ' '-n|1+1' '-r|0' '-k|' '-w|-5'; do
+  rc=0
+  PATH="$work/bin:$PATH" bash "$work/guest-image/tests/soak-disk.sh" "${option%%|*}" "${option#*|}" --base "$work/base" \
+    >"$work/out" 2>&1 || rc=$?
+  if [ "$rc" != 2 ] || grep -q PASS "$work/out"; then
+    echo "FAIL: option '$option' exited $rc" >&2; cat "$work/out" >&2; exit 1
+  fi
+done
+echo 'PASS: invalid numbers are refused'
