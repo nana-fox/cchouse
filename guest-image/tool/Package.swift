@@ -5,5 +5,8 @@ import PackageDescription
 let package = Package(
     name: "cchimg",
     platforms: [.macOS(.v14)],
-    targets: [.executableTarget(name: "cchimg", linkerSettings: [.linkedFramework("Virtualization")])]
+    targets: [
+        .executableTarget(name: "cchimg", linkerSettings: [.linkedFramework("Virtualization")]),
+        .testTarget(name: "cchimgTests", dependencies: ["cchimg"])
+    ]
 )

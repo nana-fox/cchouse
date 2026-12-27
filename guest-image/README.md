@@ -54,7 +54,7 @@ guest-image/tests/soak-disk.sh                 # 3 台并发 × 5 轮
 guest-image/tests/soak-disk.sh -n 4 -r 10 -w 180 -k 60
 ```
 
-每轮用 `clonefile` 克隆底包，磁盘模式与 cchouse 相同（`.cached` + `.fsync`），不挂网卡。流程如下：
+每轮用 `clonefile` 克隆底包，磁盘模式与 cchouse 相同（`.cached` + `.fsync`），仅接入无出口的隔离测试网卡。流程如下：
 
 1. 经 guestd 的 vsock 1025 PTY 启动写入任务：随机大小文件，文件与目录 fsync 后才记入同样 fsync 过的账本。
 2. 写入中途强制断电（`VZVirtualMachine.stop`）。

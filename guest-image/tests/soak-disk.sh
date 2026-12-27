@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Disk durability soak: N concurrent VMs (APFS clones of the golden image, cchouse's .cached + .fsync disk mode,
-# no network device) write fsync'd files, get FORCE powered off mid-write, reboot, and verify that every
+# isolated socketpair NIC with no network exit) write fsync'd files, get FORCE powered off mid-write, reboot, and verify that every
 # fsync-acknowledged file is intact and the kernel logged no ext4 / I/O errors. Repeats for R rounds.
 #
 #   guest-image/tests/soak-disk.sh [-n VMS] [-r ROUNDS] [-w WRITE_SECS] [-k KILL_AFTER_SECS] [--base DIR]
