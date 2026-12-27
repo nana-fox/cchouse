@@ -297,7 +297,10 @@ enum AccountBackupCoordinator {
             return .accountCreated(id, message: "\(error)")
         }
         if error is CancellationError { return .retry(message: nil) }
-        return .retry(message: UserErrorFormatter.message(error))
+        let presented = UserErrorFormatter.present(error)
+        // No environment exists yet. What is left without a reason failed while writing the new one.
+        return .retry(message: presented.summary == UserErrorFormatter.fallbackSummary
+            ? "未能创建新环境。请检查 Mac 的磁盘空间和存放环境的磁盘是否可写，再重试。" : presented.userMessage)
     }
 
     static func expectedGuestBuild(bundle: Bundle = .main) -> String? {

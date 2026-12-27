@@ -1102,8 +1102,10 @@ final class RestoreFlow: ObservableObject {
             phase = .verifyingLink
             let client = linkClient
             let transferToken = model.beginBackupTransfer(.downloading)
+            model.beginBackupRead()
             activeTask = Task {
                 defer {
+                    model.endBackupRead()
                     model.endBackupTransfer(transferToken)
                     activeTask = nil
                 }
@@ -1175,8 +1177,12 @@ final class RestoreFlow: ObservableObject {
         activeLinkID = nil
         let fileURL = selectedURL ?? URL(fileURLWithPath: trimmedSource)
         phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
+        model.beginBackupRead()
         activeTask = Task {
-            defer { activeTask = nil }
+            defer {
+                model.endBackupRead()
+                activeTask = nil
+            }
             do {
                 let inspected = try await AccountBackupCoordinator.inspectBackup(
                     archiveURL: fileURL, passphrase: inputPassphrase, store: store
@@ -1260,8 +1266,10 @@ final class RestoreFlow: ObservableObject {
         let linkID = activeLinkID
         cancelProbe()
         phase = .restoring(inspected, .init(stage: .creatingAccount))
+        model.beginBackupRead()
         activeTask = Task {
             defer {
+                model.endBackupRead()
                 if isDismissed { inspected.cleanup() }
                 activeTask = nil
             }

@@ -1426,6 +1426,88 @@ final class BackupLinkClientTests: XCTestCase {
         try await waitForPhase(flow, line: line) { if case .ready = $0 { true } else { false } }
     }
 
+    /// The user picks one copy; only that one goes, and only while it is exactly what was listed.
+    @MainActor
+    func testDeletingAPickedCopyLeavesEverythingElse() throws {
+        let model = try makeReadyModel()
+        defer { model.shutdownControl() }
+        let dlStore = BackupLinkDownloadStore(paths: paths), files = FileManager.default
+        func seed(_ id: String, _ name: String, bytes: Int, size: UInt64) throws {
+            try dlStore.saveState(.init(linkID: id, claimID: "claim", size: size))
+            let url = dlStore.directoryURL(for: id).appendingPathComponent(name)
+            try Data(count: bytes).write(to: url)
+            XCTAssertEqual(chmod(url.path, 0o600), 0)
+        }
+        func copy(_ id: String) throws -> BackupLinkDownloadStore.LocalCopy {
+            try XCTUnwrap(dlStore.localCopies().first { $0.linkTail == String(id.suffix(6)) })
+        }
+        let complete = BackupLinkDownloadStore.completeFileName, part = BackupLinkDownloadStore.partFileName
+        let a = "PickedCopy1234aaaaaa", b = "PickedCopy1234bbbbbb", c = "PickedCopy1234cccccc", d = "PickedCopy1234dddddd"
+        try seed(a, complete, bytes: 100, size: 100)
+        try seed(b, complete, bytes: 100, size: 100)
+        try seed(c, part, bytes: 40, size: 100)
+        try seed(d, part, bytes: 100, size: 100)
+        XCTAssertEqual(try copy(a).progress, .downloaded)
+        XCTAssertEqual(try copy(c).progress, .partial(total: 100))
+        XCTAssertEqual(try copy(d).progress, .unchecked)
+        XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: d)), 100, "listing changes nothing")
+
+        // Never listed: a renamed directory, one holding something else, and a link to a directory.
+        try files.copyItem(at: dlStore.directoryURL(for: a), to: paths.runDir.appendingPathComponent("backup-link-dl-renamed"))
+        let outside = tmpRoot.appendingPathComponent("outside")
+        try files.copyItem(at: dlStore.directoryURL(for: a), to: outside)
+        let linked = "PickedCopy1234eeeeee"
+        try files.createSymbolicLink(at: dlStore.directoryURL(for: linked), withDestinationURL: outside)
+        XCTAssertEqual(dlStore.localCopies().count, 4)
+        let picked = try copy(b)
+        let extra = dlStore.directoryURL(for: b).appendingPathComponent("mine.cchbackup")
+        try Data("mine".utf8).write(to: extra)
+        XCTAssertThrowsError(try model.deleteLinkCopy(picked))
+        XCTAssertTrue(files.fileExists(atPath: extra.path) && files.fileExists(atPath: dlStore.completeURL(for: b).path))
+        try files.removeItem(at: extra)
+
+        // The download finished after the list was shown.
+        let stale = try copy(d)
+        try files.moveItem(at: dlStore.partURL(for: d), to: dlStore.completeURL(for: d))
+        XCTAssertThrowsError(try model.deleteLinkCopy(stale))
+        XCTAssertTrue(files.fileExists(atPath: dlStore.completeURL(for: d).path))
+
+        // Reading any backup blocks it, whether or not the source was a link.
+        model.beginBackupRead()
+        XCTAssertThrowsError(try model.deleteLinkCopy(picked)) { XCTAssertEqual("\($0)", AppModel.backupCopiesBusy) }
+        model.endBackupRead()
+        let transfer = model.beginBackupTransfer(.downloading)
+        XCTAssertThrowsError(try model.deleteLinkCopy(picked))
+        model.endBackupTransfer(transfer)
+        XCTAssertEqual(dlStore.localCopies().count, 4)
+
+        try model.deleteLinkCopy(picked)
+        XCTAssertFalse(files.fileExists(atPath: dlStore.directoryURL(for: b).path))
+        XCTAssertEqual(Set(dlStore.localCopies().map(\.linkTail)), ["aaaaaa", "cccccc", "dddddd"])
+        XCTAssertThrowsError(try model.deleteLinkCopy(picked))
+        XCTAssertTrue(files.fileExists(atPath: outside.appendingPathComponent(complete).path))
+    }
+
+    /// Closing the sheet only cancels: the copy stays protected until the task has really ended.
+    @MainActor
+    func testCopiesStayProtectedUntilTheRestoreTaskEnds() async throws {
+        let model = try makeReadyModel()
+        defer { model.shutdownControl() }
+        let url = tmpRoot.appendingPathComponent("local-read.cchbackup")
+        try makeBackupData(payloadSize: 0, passphrase: "local-pass-r").write(to: url)
+        let flow = RestoreFlow(model: model, linkClient: makeClient())
+        flow.selectedURL = url
+        flow.passphrase = "local-pass-r"
+        XCTAssertFalse(model.backupCopiesInUse)
+        flow.inspectSelected()
+        XCTAssertTrue(model.backupCopiesInUse)
+        flow.dismiss()
+        XCTAssertTrue(model.backupCopiesInUse)
+        let deadline = ContinuousClock.now + .seconds(20)
+        while model.backupCopiesInUse, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(model.backupCopiesInUse)
+    }
+
     /// A link works once, so a downloaded copy may be the only one left. Restoring something else,
     /// cancelling or failing keeps it, and it still restores without the service.
     @MainActor

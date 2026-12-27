@@ -2090,11 +2090,11 @@ final class UXInvariantTests: XCTestCase {
                 }
             }
         }
-        let url = NodeSheetSpec.cloudNodesURL
-        XCTAssertEqual(url.absoluteString, "https://cchouse.app/cloud")
+        let url = NodeSheetSpec.networkGuideURL
+        XCTAssertEqual(url.absoluteString, "https://cchouse.app/docs/network")
         XCTAssertEqual(url.scheme, "https")
         XCTAssertEqual(url.host, "cchouse.app")
-        XCTAssertEqual(url.path, "/cloud")
+        XCTAssertEqual(url.path, "/docs/network")
         XCTAssertNil(url.query)
         XCTAssertNil(url.fragment)
     }

@@ -308,6 +308,10 @@ public enum BackupContainer {
         case corruptOrWrongPassphrase
         /// The first chunk decrypted, so the password is right and a later part is broken.
         case damaged
+        /// The file ends before its last chunk, as after an interrupted copy or download.
+        case truncated
+        /// The backup file itself could not be opened or read.
+        case unreadable
         case sizeLimitExceeded
         case configurationTooLarge
         case digestMismatch(String)
@@ -325,6 +329,8 @@ public enum BackupContainer {
             case .unsupportedVersion(let v): return "不支持的备份格式版本（\(v)）"
             case .corruptOrWrongPassphrase: return "密码错误或备份文件已损坏。请核对密码，仍打不开时换一份备份。"
             case .damaged: return "备份文件已损坏。请换一份备份，或在原环境重新导出。"
+            case .truncated: return "备份文件不完整，可能没有拷贝或下载完。请重新拷贝或换一份备份，也可以在原环境重新导出。"
+            case .unreadable: return "无法读取备份文件。请确认文件没有移走、所在磁盘已连接并允许读取，再重新选择。"
             case .configurationTooLarge:
                 return "环境配置或网络凭据超过 \(maxJSONMemberBytes >> 20) MiB。请检查原环境的共享文件夹列表和网络配置，精简后重新导出。"
             case .sizeLimitExceeded:
@@ -615,7 +621,7 @@ public enum BackupContainer {
 
         let inFD = Darwin.open(sourceURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard inFD >= 0 else {
-            throw Error.ioError("无法打开备份文件：\(String(cString: strerror(errno)))")
+            throw Error.unreadable
         }
         defer { close(inFD) }
 
@@ -681,7 +687,7 @@ public enum BackupContainer {
         var lookahead: UInt8? = try readOptionalByte(from: inFD)
 
         guard lookahead != nil else {
-            throw Error.invalidFormat("备份文件缺少加密载荷")
+            throw Error.truncated
         }
 
         while let firstByte = lookahead {
@@ -703,7 +709,7 @@ public enum BackupContainer {
             let isFinal = (nextByte == nil)
             if isFinal {
                 guard plainLen < header.chunkSize else {
-                    throw Error.invalidFormat("末块长度异常")
+                    throw Error.truncated
                 }
             } else {
                 guard plainLen == header.chunkSize else {
@@ -1084,10 +1090,10 @@ public enum BackupContainer {
             }
             if n < 0 && errno == EINTR { continue }
             if n < 0 {
-                throw Error.ioError("读取备份文件失败：\(String(cString: strerror(errno)))")
+                throw Error.unreadable
             }
             if n == 0 {
-                throw Error.invalidFormat("备份文件意外截断")
+                throw Error.truncated
             }
             off += n
         }
@@ -1100,7 +1106,7 @@ public enum BackupContainer {
             let n = Darwin.read(fd, &byte, 1)
             if n < 0 && errno == EINTR { continue }
             if n < 0 {
-                throw Error.ioError("读取备份文件失败：\(String(cString: strerror(errno)))")
+                throw Error.unreadable
             }
             return n == 0 ? nil : byte
         }

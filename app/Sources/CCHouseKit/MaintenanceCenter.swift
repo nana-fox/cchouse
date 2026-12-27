@@ -96,9 +96,10 @@ final class MaintenanceCenter: ObservableObject {
         var base: Int64
         var downloads: Int64
         var accounts: [(name: String, bytes: Int64)]
-        var total: Int64 { base + downloads + accounts.reduce(0) { $0 + $1.bytes } }
+        var linkCopies: Int64 = 0
+        var total: Int64 { base + downloads + linkCopies + accounts.reduce(0) { $0 + $1.bytes } }
         static func == (a: DiskReport, b: DiskReport) -> Bool {
-            a.base == b.base && a.downloads == b.downloads && a.accounts.map(\.name) == b.accounts.map(\.name) && a.accounts.map(\.bytes) == b.accounts.map(\.bytes)
+            a.base == b.base && a.downloads == b.downloads && a.linkCopies == b.linkCopies && a.accounts.map(\.name) == b.accounts.map(\.name) && a.accounts.map(\.bytes) == b.accounts.map(\.bytes)
         }
     }
 
@@ -107,7 +108,10 @@ final class MaintenanceCenter: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let report = DiskReport(base: DiskUsage.allocatedBytes(paths.baseDir),
                                     downloads: DiskUsage.allocatedBytes(paths.downloadsDir),
-                                    accounts: accounts.map { ($0.name, DiskUsage.allocatedBytes(paths.accountDir($0.id))) })
+                                    accounts: accounts.map { ($0.name, DiskUsage.allocatedBytes(paths.accountDir($0.id))) },
+                                    linkCopies: BackupLinkDownloadStore(paths: paths).localCopies().reduce(0) {
+                                        $0 + DiskUsage.allocatedBytes(paths.runDir.appendingPathComponent($1.id))
+                                    })
             DispatchQueue.main.async { self?.usage = report }
         }
     }

@@ -62,7 +62,7 @@ struct NodeSheetSpec: Equatable, Encodable {
         }
     }
 
-    static let cloudNodesURL = URL(string: "https://cchouse.app/cloud")!
+    static let networkGuideURL = URL(string: "https://cchouse.app/docs/network")!
 
     let title: String
     let showModePicker: Bool

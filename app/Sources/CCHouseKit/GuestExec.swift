@@ -7,7 +7,13 @@ import Virtualization
 final class GuestExec {
     struct ExecError: Error, LocalizedError, CustomStringConvertible {
         let description: String
+        var isConnectionLoss = false
         init(_ message: String) { description = message }
+        static func connectionLost(_ message: String) -> Self {
+            var error = Self(message)
+            error.isConnectionLoss = true
+            return error
+        }
         var errorDescription: String? { description }
     }
 
@@ -86,13 +92,13 @@ final class GuestExec {
         let w = SerialFDWriter(fd: fd, generation: 1, label: "cchouse.exec.write")
         io = FDConnection(reader: reader, writer: w, release: release)
         w.write(frame) { [weak self] in
-            DispatchQueue.main.async { self?.end(.failure(ExecError("无法向环境发送命令"))) }
+            DispatchQueue.main.async { self?.end(.failure(ExecError.connectionLost("无法向环境发送命令"))) }
         }
     }
 
     private func received(_ data: Data) {
         guard done != nil else { return }
-        if data.isEmpty { return end(.failure(ExecError("环境命令连接中断"))) }
+        if data.isEmpty { return end(.failure(ExecError.connectionLost("环境命令连接中断"))) }
         do {
             for f in try decoder.feed(data) {
                 switch f.kind {

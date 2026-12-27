@@ -935,7 +935,7 @@ struct NodeSheetPage {
         } trailing: {
             if let title = wizard.spec.getNodeLinkTitle {
                 Button {
-                    NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
+                    NSWorkspace.shared.open(NodeSheetSpec.networkGuideURL)
                 } label: {
                     HStack(spacing: 3) {
                         Text(title)
@@ -944,7 +944,7 @@ struct NodeSheetPage {
                     }
                 }
                 .buttonStyle(.ccLink)
-                .help("在浏览器中打开 cchouse.app/cloud")
+                .help("在浏览器中打开 cchouse.app/docs/network")
                 .accessibilityLabel(title)
             } else {
                 // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.

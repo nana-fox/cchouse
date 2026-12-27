@@ -11,6 +11,16 @@ public enum AttachEnvironment {
         name.utf8.allSatisfy { $0 < 0x80 } && names.contains(name)
     }
 
+    /// The guest ships only the C locales. A Mac value such as `zh_CN.UTF-8` makes bash and perl warn on every
+    /// start, so it becomes `C.UTF-8` under the same name, which keeps the precedence between the three.
+    public static func guestLocale(_ env: [String: String]) -> [String: String] {
+        env.reduce(into: [:]) { result, item in
+            let replace = ["LANG", "LC_ALL", "LC_CTYPE"].contains(item.key)
+                && !["", "C", "POSIX"].contains(item.value)
+            result[item.key] = replace ? "C.UTF-8" : item.value
+        }
+    }
+
     public static func isValid(_ env: [String: String]) -> Bool {
         env.count <= 16 && env.allSatisfy { allows($0.key) && !$0.value.utf8.contains(0) }
             && env.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count } <= 4096

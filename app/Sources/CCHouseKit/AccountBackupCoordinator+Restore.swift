@@ -1,4 +1,5 @@
 import CCHCore
+import CCHGateway
 import Darwin
 import Foundation
 
@@ -216,9 +217,42 @@ extension AccountBackupCoordinator {
         case .staleGuestService?:
             return "环境内的服务版本已过期，未导入登录态。"
         case .leaseInvalidated?:
-            return "内置浏览器暂停已超时或环境中途重启，无法确认登录状态已完整写入。"
+            return leaseLostReason
         default:
-            return UserErrorFormatter.message(error)
+            return guestFailureReason(error)
+        }
+    }
+
+    private static let leaseLostReason = "内置浏览器暂停已超时或环境中途重启，无法确认登录状态已完整写入。"
+    private static let connectionLostReason = "与环境的连接已断开，无法确认资料已完整写入。"
+    private static let unknownGuestReason = "环境内出现未知错误，可通过「帮助 → 导出诊断包…」查看详情。"
+
+    /// guestd answers in English. Known replies get a reason; the rest is never shown as is.
+    private static func guestFailureReason(_ error: Error) -> String {
+        switch error {
+        case let channel as GuestChannelError:
+            switch channel.kind {
+            case .disconnected, .writeFailed, .notReady: return connectionLostReason
+            case .timedOut: return "环境长时间没有响应，无法确认资料已完整写入。"
+            case .interactionsPaused, .validationFailed, .encodeFailed, .payloadTooLarge: return unknownGuestReason
+            case .remote: break
+            }
+            switch channel.message {
+            case "browser_already_paused", "browser busy":
+                return "内置浏览器正被另一项操作占用，未导入登录态。"
+            case "chromium processes did not exit", "chromium quit timed out":
+                return "内置浏览器没有正常退出，未导入登录态。"
+            case "chromium respawned during quiesce":
+                return "内置浏览器退出后又重新启动，未导入登录态。"
+            case "lease_expired_or_invalid": return leaseLostReason
+            default: return unknownGuestReason
+            }
+        case let exec as GuestExec.ExecError where exec.isConnectionLoss: return connectionLostReason
+        case is FrameError: return "无法识别环境返回的数据，无法确认资料已完整写入。"
+        case is Gateway.Failure: return "环境的网络组件出错，未导入登录态。"
+        default:
+            let presented = UserErrorFormatter.present(error)
+            return presented.summary == UserErrorFormatter.fallbackSummary ? unknownGuestReason : presented.userMessage
         }
     }
 
@@ -341,6 +375,8 @@ extension AccountBackupCoordinator {
                 activeLeaseToken = nil
                 do {
                     try await host.chromiumResume(leaseToken: tokenToResume)
+                } catch let error as GuestChannelError where error.kind != .remote {
+                    throw error // Not an expired pause: the environment stopped answering.
                 } catch {
                     throw BackupError.leaseInvalidated
                 }

@@ -399,6 +399,13 @@ extension AccountStore {
         }
     }
 
+    /// Deletes one downloaded copy the user picked and confirmed.
+    func deleteBackupLinkCopy(_ copy: BackupLinkDownloadStore.LocalCopy) throws {
+        try ensureLayout()
+        try requireWritesOpen()
+        try BackupLinkDownloadStore(paths: paths).remove(copy)
+    }
+
     /// Host-private upload staging directory (0700, never mounted into guest VMs).
     func prepareBackupLinkUploadDir(opID: UUID) throws -> URL {
         try ensureLayout()

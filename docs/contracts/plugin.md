@@ -834,7 +834,7 @@ cch plugin rm <扩展>                              全局卸载
 ```
 
 - 别名 `cch p`。CLI 不访问签名索引，也没有 `--remote` 选项。
-- **与 `Command.parse` 的兼容**：仅当 `plugin` 或 `p` 后紧跟 `ls`、`on`、`off`、`use`、`unuse`、`add`、`rm` 之一时才走扩展子命令。其余情况保持现行回退：`cch plugin`、`cch p`、`cch plugin -- …`、`cch p -- …` 仍是对名为 `plugin`/`p` 的账号执行 `attach`；`cch plugin <其他词>` 保持现行的参数错误。`cch attach plugin`、`cch attach p -- …`、`cch claude`、`cch-claude` 不变。
+- **与 `Command.parse` 的兼容**：仅当 `plugin` 或 `p` 后紧跟 `ls`、`on`、`off`、`use`、`unuse`、`add`、`rm` 之一时才走扩展子命令。单独的 `cch plugin`、`cch p` 显示扩展帮助。后接其他词或选项（含 `cch p -- …`）报参数错误，退出码 `2`。这两个词不会进入同名账号，名为 `plugin` 或 `p` 的账号用 `cch attach plugin`、`cch attach p -- …` 进入。`cch claude`、`cch-claude` 不变。
 - `-a` 只能出现在 `on`、`off`、`use` 的扩展参数之后，须带值。
 - `--force` 仅用于 `use`，确认替换用户配置的本机地址（§8.4）。
 - **退出码**：成功 `0`；参数错误 `2`（未知动词后的多余参数、缺少扩展名、`-a` 缺值或账号 ID 语法非法、`CCH_ACCOUNT` 语法非法、`add` 路径为空）；宿主返回 `account_ambiguous` 也为 `2`，并列出账号清单；其余宿主错误与连接失败为 `1`。
@@ -928,7 +928,7 @@ cch plugin rm <扩展>                              全局卸载
 | INV-LIFECYCLE | 删号提交前后崩溃回放、`plugin_instance` 缺失与旧版日志兼容、实例 UUID 不匹配不删、同名重建；`plugins.json` 损坏时保留原件与令牌；卸载冻结、晚到启用被拒、中断续做；卸载遇无法读取的设置进入 `pending_accounts`、修复后续做；运行中账号从未启用过目标扩展时经 `stop_ids` 得到 `absent` 完成卸载，不卡在 `removing`；对账快照读取后卸载标记生效则不再下发该项；`on`/`off` 在 `.starting`/`.stopping`/`.stopped`/`.running` 各自的返回与超时；加锁顺序无死锁；孤儿清扫各分支 | `AccountCrashTests` 扩展 `SIGKILL` 断点 | 停机/重启保留端口与令牌；重置后重新对账 | 卸载与删号端到端 | PR-3 |
 | INV-OSS | — | `scripts/privacy-audit.sh` 零发现 | — | — | 每个 PR |
 
-CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch p -- …` 回退）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵并补齐离屏渲染校验，不提交渲染 PNG。§8.3 全部 20 行与「扩展库无法读取」概览级投影由 L2 文本矩阵（`UXMatrixTests`）逐行覆盖；离屏渲染（`UXSnapshotTests`）覆盖其中的代表性状态与失败态，清单见 [UX 规格 §11.4](../ux/README.md#114-l2--l3-覆盖)。
+CLI（PR-4）另须 L0：`plugin`/`p` 与同名账号的区分（单独运行显示帮助，`cch p -- …` 报错，`cch attach p` 进入账号）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵并补齐离屏渲染校验，不提交渲染 PNG。§8.3 全部 20 行与「扩展库无法读取」概览级投影由 L2 文本矩阵（`UXMatrixTests`）逐行覆盖；离屏渲染（`UXSnapshotTests`）覆盖其中的代表性状态与失败态，清单见 [UX 规格 §11.4](../ux/README.md#114-l2--l3-覆盖)。
 
 ## 11. PR 拆分与交接
 

@@ -181,7 +181,7 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 
 两种路径模式都拒绝内部备份共享 `__cchouse_transfer__`。客机在 `fork` 前校验请求、能力及共享代次。已提交共享根遇到瞬态 `ENOENT` 时可在总准入截止内短退避重试，重试窗口至多 2 秒。准入检查、目录打开与启动和栅栏切换互斥。降权、严格切换目录等启动步骤通过关闭时自动释放的 CLOEXEC 状态管道确认，目录切换失败时目标程序尚未执行，且不会回退到家目录。
 
-环境变量只接受 `CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_AGENT_SDK_VERSION`、`MAX_THINKING_TOKENS`、`COLORTERM`、`FORCE_COLOR`、`NO_COLOR`、`LANG`、`LC_ALL`、`LC_CTYPE`，最多 16 项，键和值合计最多 4096 UTF-8 字节。拒绝重复键、NUL 和含 `=` 的键。客机清空继承环境，设 `LANG=C.UTF-8`，再应用白名单值，最后强制设置 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TERM`、`DISPLAY`、`XAUTHORITY`、`BROWSER`。PTY 的 `TERM` 为 `xterm-256color`，管道为 `dumb`。拒绝消息和日志不含环境变量值。
+环境变量只接受 `CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_AGENT_SDK_VERSION`、`MAX_THINKING_TOKENS`、`COLORTERM`、`FORCE_COLOR`、`NO_COLOR`、`LANG`、`LC_ALL`、`LC_CTYPE`，最多 16 项，键和值合计最多 4096 UTF-8 字节。拒绝重复键、NUL 和含 `=` 的键。客机清空继承环境，设 `LANG=C.UTF-8`，再应用白名单值，最后强制设置 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TERM`、`DISPLAY`、`XAUTHORITY`、`BROWSER`。PTY 的 `TERM` 为 `xterm-256color`，管道为 `dumb`。拒绝消息和日志不含环境变量值。客机只带 C 类 locale，`cch` 发送前把 `LANG`、`LC_ALL`、`LC_CTYPE` 中除空值、`C`、`POSIX` 以外的值改为 `C.UTF-8`。
 
 | 帧 | 方向 | 负载与语义 |
 |---|---|---|

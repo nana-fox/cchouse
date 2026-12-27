@@ -481,13 +481,13 @@ final class UXSnapshotTests: XCTestCase {
         let nodeSheet = try source("UI/NodeSheet.swift")
         XCTAssertTrue(nodeSheet.contains("wizard.spec.getNodeLinkTitle"))
         XCTAssertTrue(nodeSheet.contains(".buttonStyle(.ccLink)"))
-        XCTAssertTrue(nodeSheet.contains("NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)"))
+        XCTAssertTrue(nodeSheet.contains("NSWorkspace.shared.open(NodeSheetSpec.networkGuideURL)"))
         for file in ["UI/RootView.swift", "UI/Tabs.swift", "UI/AccountEntrySheet.swift",
                      "UI/PreferencesSheet.swift", "UI/BackupSheets.swift", "UI/OnboardingGuide.swift"] {
             let text = try source(file)
             XCTAssertFalse(text.contains("了解独立网络"), "\(file) must not surface cloud entry")
             XCTAssertFalse(text.contains("获取独享节点"), "\(file) must not surface cloud entry")
-            XCTAssertFalse(text.contains("cloudNodesURL"), "\(file) must not reference cloudNodesURL")
+            XCTAssertFalse(text.contains("networkGuideURL"), "\(file) must not reference networkGuideURL")
         }
     }
 
@@ -2102,6 +2102,18 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertLessThanOrEqual(fitting(prefsPresets, model: workspace).height, Self.sheetLimit)
         try shot("preferences-relay-presets", prefsPresets, model: workspace)
         try shot("preferences-relay-presets-dark", prefsPresets, model: workspace, dark: true)
+        func linkCopy(_ tail: String, _ progress: BackupLinkDownloadStore.LocalCopy.Progress, _ bytes: UInt64) -> BackupLinkDownloadStore.LocalCopy {
+            .init(id: tail, linkTail: tail, progress: progress, bytes: bytes, modified: Date(timeIntervalSince1970: 1_766_600_000),
+                  directoryInode: 0, files: [:])
+        }
+        let prefsCopies = PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+                                           previewUpdate: .availableDefault, previewCLIStatus: .notInstalled,
+                                           previewUsage: Self.usageFixture,
+                                           previewLinkCopies: [linkCopy("k3Rw9x", .downloaded, 1_900_000_000),
+                                                               linkCopy("Zq71bT", .partial(total: 1_900_000_000), 640_000_000)])
+        XCTAssertLessThanOrEqual(fitting(prefsCopies, model: workspace).height, Self.sheetLimit)
+        try shot("preferences-link-copies", prefsCopies, model: workspace)
+        try shot("preferences-link-copies-dark", prefsCopies, model: workspace, dark: true)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
         let (updatingWelcome, updatingWelcomeRoot) = try makeModel(readyBase: true)
         defer { dispose(updatingWelcome, updatingWelcomeRoot) }
