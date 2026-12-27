@@ -1853,6 +1853,8 @@ async fn port_443_only_gateway_keeps_warm_and_cold_health_and_reuses_guest_dns()
     let mut h = Harness::new().await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    // Connected only guarantees the first resolver. Wait for both before collecting probes.
+    proxy.wait_for_replies(2).await;
     let mut admitted = Vec::new();
     while let Ok(event) = proxy.events.try_recv() {
         if let ProxyEvent::Probe(target) = event {
@@ -1893,18 +1895,18 @@ async fn port_443_only_gateway_keeps_warm_and_cold_health_and_reuses_guest_dns()
         answer.metadata.response_code,
         hickory_proto::op::ResponseCode::NoError
     );
-    loop {
+    let closed_resolver = loop {
         match timeout(SECOND, proxy.events.recv()).await.unwrap().unwrap() {
-            ProxyEvent::Closed(DNS_443) => break,
+            ProxyEvent::Closed(target @ (DNS_443 | BACKUP_DNS_443)) => break target,
             ProxyEvent::GuestDnsOpened => panic!("TCP DNS should reuse the UDP lane"),
             _ => {}
         }
-    }
+    };
 
     udp_dns_round_trip(&h, 43113, QUERY).await;
     assert_eq!(
         proxy.events.try_recv().unwrap(),
-        ProxyEvent::Connected(DNS_443)
+        ProxyEvent::Connected(closed_resolver)
     );
     proxy
         .expect(|event| *event == ProxyEvent::GuestDnsOpened)
