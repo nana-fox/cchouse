@@ -205,15 +205,62 @@ step() { # step "name" cmd...
 
 free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 
-timeout_run() { # timeout_run seconds cmd...
-  local secs="$1"; shift
-  "$@" 0<&0 & local p=$!   # explicit stdin: async jobs otherwise get /dev/null
-  # The watchdog is a single process: a timer child could be forked after cleanup looked for it.
-  /usr/bin/perl -e 'sleep shift; kill "TERM", shift' "$secs" "$p" </dev/null >/dev/null 2>&1 & local w=$!
-  wait "$p"; local rc=$?
-  kill -KILL "$w" 2>/dev/null
-  wait "$w" 2>/dev/null
-  return "$rc"
+timeout_run() { # timeout_run seconds cmd... (an external command, whole seconds)
+  # The command runs in a process group of its own, so a timeout can end all of it and nothing else.
+  # 15 s after TERM comes KILL: cch may take 10 s to detach. Whatever outlives the command is killed too.
+  (
+    # Settings such as PERL5OPT can break the timer, and no command here needs them.
+    unset ${!PERL@} ${!VERSIONER_PERL@}
+    export PERL_BADLANG=0
+    exec /usr/bin/perl -e '
+      my $left = shift;
+      my $parent = getppid;
+      pipe(my $gone, my $alive) or exit 125;
+      # The group leader only waits for this process to end, however that happens, then kills the group.
+      # Until it is reaped below, the group ID cannot be reused by anyone else.
+      $SIG{TERM} = "IGNORE";
+      my $group = fork;
+      defined $group or exit 125;
+      if (!$group) {
+        $SIG{$_} = "IGNORE" for qw(HUP INT QUIT);
+        setpgrp(0, 0);
+        close $_ for $alive, *STDIN, *STDOUT, *STDERR;
+        1 while !defined sysread($gone, my $byte, 1);
+        kill "KILL", -$$;
+        exit;
+      }
+      $SIG{TERM} = "DEFAULT";
+      setpgrp($group, $group);
+      my $command = fork;
+      defined $command or exit 125;
+      if (!$command) {
+        setpgrp(0, $group) or exit 125;
+        delete $ENV{PERL_BADLANG};
+        exec { $ARGV[0] } @ARGV;
+        print STDERR "timeout_run: $ARGV[0]: $!\n";
+        exit($!{ENOENT} ? 127 : 126);
+      }
+      $SIG{$_} = "DEFAULT" for qw(INT QUIT);
+      # Hold neither end of the pipes the command is part of.
+      open STDIN, "<", "/dev/null";
+      open $_, ">", "/dev/null" for *STDOUT, *STDERR;
+      $SIG{ALRM} = sub {
+        alarm 1;
+        exit 125 if getppid != $parent;
+        $left--;
+        kill "TERM", -$group if $left == 0;
+        kill "KILL", -$group if $left <= -15;
+      };
+      alarm 1;
+      1 while waitpid($command, 0) != $command;
+      my $status = $?;
+      alarm 0;
+      kill "KILL", -$group;
+      waitpid $group, 0;
+      exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
+    ' "$@"
+  ) 0<&0 &   # explicit stdin: async jobs otherwise get /dev/null
+  wait "$!"
 }
 
 expect_code() { # expect_code "name" expected actual

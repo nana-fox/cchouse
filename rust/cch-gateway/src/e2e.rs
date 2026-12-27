@@ -1952,6 +1952,8 @@ async fn port_443_admission_survives_silent_port_53_and_revokes_a_full_blackhole
             .unwrap(),
         Some(State::Connected)
     );
+    // Connected only guarantees the first resolver. Wait for both before counting them.
+    proxy.wait_for_replies(2).await;
     let mut probes = Vec::new();
     while let Ok(event) = proxy.events.try_recv() {
         if let ProxyEvent::Probe(target) = event {
@@ -2507,6 +2509,8 @@ async fn high_rtt_silently_dropped_warm_sockets_recover_via_cold_dial_without_fa
     let mut h = Harness::with_timing(Some(timing)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    // Connected only guarantees the first resolver. Wait for both before counting them.
+    proxy.wait_for_replies(2).await;
     let admitted = proxy.health.replies.load(Ordering::SeqCst);
     assert_eq!(admitted, 2);
 
@@ -2573,6 +2577,8 @@ async fn high_rtt_round_two_after_dead_warm_sibling_preserves_cold_budget() {
     let mut h = Harness::with_timing(Some(timing)).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
+    // Connected only guarantees the first resolver. Wait for both before counting them.
+    proxy.wait_for_replies(2).await;
     let admitted = proxy.health.replies.load(Ordering::SeqCst);
     assert_eq!(admitted, 2);
 
@@ -3332,7 +3338,7 @@ async fn business_dns_reserved_reply_returns_servfail_without_dos_while_fixed_pr
     // revocation / holdForUser (prevents remote DoS from domains resolving to 127/8, 10/8, etc.).
     // Instead the gateway returns SERVFAIL, never delivers the reserved IP, never caches it,
     // and never credits business progress.
-    let proxy = Proxy::start().await;
+    let mut proxy = Proxy::start().await;
     proxy.health.allowed.store(0b00011, Ordering::SeqCst);
     let mut timing = fixture_timing();
     timing.stall = Duration::from_millis(120);
@@ -3347,11 +3353,31 @@ async fn business_dns_reserved_reply_returns_servfail_without_dos_while_fixed_pr
     let mut good_query = Message::from_vec(QUERY).unwrap();
     good_query.queries[0].set_name(Name::from_ascii("cache.invalid.").unwrap());
     let good_wire = good_query.to_vec().unwrap();
+    // Either resolver may have been admitted first. Close the lane after one reply to learn which one it uses.
+    let mut closing = good_query.clone();
+    closing.metadata.id = u16::from_be_bytes(CLOSE_AFTER_REPLY_ID);
+    closing.queries[0].set_name(Name::from_ascii("tcp.invalid.").unwrap());
+    udp_dns_round_trip(&h, 43235, &closing.to_vec().unwrap()).await;
+    let resolver = loop {
+        if let ProxyEvent::Closed(target @ (DNS | BACKUP_DNS)) =
+            timeout(SECOND, proxy.events.recv()).await.unwrap().unwrap()
+        {
+            break target;
+        }
+    };
     let good_reply = udp_dns_round_trip(&h, 43231, &good_wire).await;
     assert_eq!(good_reply.answers.len(), 1);
+    assert_eq!(
+        proxy.events.try_recv().unwrap(),
+        ProxyEvent::Connected(resolver)
+    );
 
-    // Inject reserved-IP reply on DNS (reused lane) while BACKUP_DNS remains clean.
-    proxy.health.hijack_business_mask.store(0b00001, Ordering::SeqCst);
+    // Inject the reserved-IP reply on the reused lane while the other resolver remains clean.
+    let lane = TEST_TARGETS.iter().position(|target| *target == resolver);
+    proxy
+        .health
+        .hijack_business_mask
+        .store(1 << lane.unwrap(), Ordering::SeqCst);
     let mut evil_query = Message::from_vec(QUERY).unwrap();
     evil_query.metadata.id = 0x55AA;
     evil_query.queries[0].set_name(Name::from_ascii("evil.invalid.").unwrap());
