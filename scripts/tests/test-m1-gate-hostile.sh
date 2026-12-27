@@ -92,7 +92,7 @@ grep -q '^BLOCKED .*不可比' <<<"$result"
 ! grep -q '^FAIL' <<<"$result"
 
 # A guest without network passes only when the probe itself says so, and cch ends normally.
-cut_off() { # cut_off EXPECTED curl|getent PROBE_STATUS [CCH_STATUS] [OUTPUT]
+cut_off() { # cut_off EXPECTED tcp|dns PROBE_STATUS [CCH_STATUS] [OUTPUT]
   local got
   got="$(
     guest_on() { printf '%b' "$output"; return "$status"; }
@@ -101,24 +101,32 @@ cut_off() { # cut_off EXPECTED curl|getent PROBE_STATUS [CCH_STATUS] [OUTPUT]
   )"
   case "$got" in "$1"*) ;; *) echo "guest_cut_off $*: $got" >&2; exit 1 ;; esac
 }
-for status in 6 7; do cut_off 'PASS closed' curl "$status"; done
-cut_off 'PASS closed' getent 2
-for probe in curl getent; do
+cut_off 'PASS closed' tcp 1
+for status in 2 124; do cut_off 'PASS closed' dns "$status"; done
+for probe in tcp dns; do
   cut_off 'FAIL open' "$probe" 0
-  # Crashes, TLS errors and missing tools prove nothing.
-  for status in 1 28 35 126 127 137 '' '6 7'; do cut_off 'FAIL closed' "$probe" "$status"; done
+  # Crashes and missing tools prove nothing.
+  for status in 126 127 137 '' '1 2'; do cut_off 'FAIL closed' "$probe" "$status"; done
   cut_off 'FAIL closed' "$probe" 0 0 ''
 done
-for status in 1 124 137; do cut_off 'FAIL closed' curl 7 "$status"; done
-# The command that reaches the guest must run there and report its own status.
+for status in 1 124 137; do cut_off 'FAIL closed' tcp 1 "$status"; done
+# The command that reaches the guest must run there. One address that connects is enough.
 mkdir "$work_area/guest"
-printf '#!/bin/sh\nexit "$FAKE_STATUS"\n' >"$work_area/guest/curl"
-cp "$work_area/guest/curl" "$work_area/guest/getent"; chmod +x "$work_area/guest/"*
-for sample in 'curl 6 PASS closed' 'curl 28 FAIL closed' 'curl 0 FAIL open' 'getent 2 PASS closed'; do
-  read -r probe status expected <<<"$sample"
-  got="$(guest_on() { shift; FAKE_STATUS="$status" PATH="$work_area/guest:/bin:/usr/bin" "$@"; }
+cat >"$work_area/guest/timeout" <<'SH'
+#!/bin/sh
+case "$*" in
+  "5 bash -c exec 3<>/dev/tcp/$FAKE_ODD" | "20 getent hosts $FAKE_ODD") exit "$FAKE_STATUS" ;;
+  "5 bash -c exec 3<>/dev/tcp/"*) exit 124 ;;
+esac
+exit 99
+SH
+chmod +x "$work_area/guest/timeout"
+for sample in 'tcp none 0 PASS closed' 'tcp 1.1.1.1/443 1 PASS closed' 'tcp 8.8.8.8/443 0 FAIL open' 'tcp 208.67.222.222/53 0 FAIL open' \
+  'tcp 1.1.1.1/443 127 FAIL closed' 'dns www.gstatic.com 2 PASS closed' 'dns www.gstatic.com 0 FAIL open'; do
+  read -r probe odd status expected <<<"$sample"
+  got="$(guest_on() { shift; FAKE_ODD="$odd" FAKE_STATUS="$status" PATH="$work_area/guest:/bin:/usr/bin" "$@"; }
     guest_cut_off fixture "$probe" closed open)"
-  [[ "$got" == "$expected"* ]] || { echo "guest_cut_off $probe $status: $got" >&2; exit 1; }
+  [[ "$got" == "$expected"* ]] || { echo "guest_cut_off $sample: $got" >&2; exit 1; }
 done
 
 if [ "${CCH_HOSTILE:-0}" = 1 ]; then

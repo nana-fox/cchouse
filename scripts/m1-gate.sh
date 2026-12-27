@@ -435,15 +435,18 @@ guest_on() { # guest_on ACCT cmd… (run in the shared folder so cwd maps withou
   (cd "$SHARE" && timeout_run 45 "$BIN/cch" "$a" -- "$@" </dev/null 2>>"$WORK/cch.err")
 }
 guest() { guest_on "$ACCT" "$@"; }
-# A failing cch or a crashed probe does not show that the guest is cut off. Only these statuses, seen inside the guest, do:
-# curl 6 (no DNS), 7 (no connection); getent 2 (no such host).
-guest_cut_off() { # guest_cut_off ACCT curl|getent PASS_TEXT FAIL_TEXT
+# A failing cch or a crashed probe does not show that the guest is cut off, only a probe that ran to its end inside the guest.
+guest_cut_off() { # guest_cut_off ACCT tcp|dns PASS_TEXT FAIL_TEXT
   local probe expected out
   case "$2" in
-    # A timeout proves nothing: a peer may have accepted the connection and then kept silent. Unanswered
-    # DNS queries need longer than 8 s to fail by themselves.
-    curl) probe='curl -s -m 30 -o /dev/null https://www.gstatic.com/generate_204' expected=' 6 7 ' ;;
-    getent) probe='getent hosts www.gstatic.com' expected=' 2 ' ;;
+    # Whoever completes a TCP connection got out, even if the peer then keeps silent. No DNS involved.
+    # The first address must be one that the release Mac reaches without a proxy, or a leak would go unnoticed.
+    tcp) probe='(for peer in 208.67.222.222/53 1.1.1.1/443 8.8.8.8/443; do
+      timeout 5 bash -c "exec 3<>/dev/tcp/$peer"; rc=$?
+      case "$rc" in 1 | 124) ;; *) exit "$rc" ;; esac
+    done; exit 1)' expected=' 1 ' ;;
+    # The gateway drops queries while it is not connected. The guest then retries for minutes.
+    dns) probe='timeout 20 getent hosts www.gstatic.com' expected=' 2 124 ' ;;
   esac
   if ! out="$(guest_on "$1" sh -c "$probe"' >/dev/null 2>&1; echo "probe=$?"')"; then
     fail "$3：客机里的探测没有正常完成"; return
@@ -885,7 +888,7 @@ run_l2_vm() {
   hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
   if [ "$NODES" = none ]; then
     blocked "未提供真实节点：客机出口无法验证（当前为不可达占位节点，网关应 fail-closed）"
-    guest_cut_off "$ACCT" curl "占位节点下客机无法出网（零直连）" "占位节点下客机仍能出网（不应直连）"
+    guest_cut_off "$ACCT" tcp "占位节点下客机无法出网（零直连）" "占位节点下客机仍能出网（不应直连）"
   else
     local expect gip=""
     expect="$(kit nodes-expect-ip)"
@@ -937,8 +940,8 @@ run_l2_offline() {
   for ((i = 0; i < 6; i++)); do guest_on "$ACCT_OFF" true >/dev/null && { ok=1; break; }; sleep 3; done
   if [ -z "$ok" ]; then fail "cch $ACCT_OFF -- true 不通"
   else
-    guest_cut_off "$ACCT_OFF" curl "offline 账号无法出网" "offline 账号仍能出网"
-    guest_cut_off "$ACCT_OFF" getent "offline 账号无 DNS" "offline 账号仍能解析 DNS"
+    guest_cut_off "$ACCT_OFF" tcp "offline 账号无法出网" "offline 账号仍能出网"
+    guest_cut_off "$ACCT_OFF" dns "offline 账号无 DNS" "offline 账号仍能解析 DNS"
   fi
   if timeout_run 60 "$BIN/cch" stop "$ACCT_OFF" >/dev/null 2>&1; then pass "cch stop $ACCT_OFF"; else fail "cch stop $ACCT_OFF 失败"; fi
 }
