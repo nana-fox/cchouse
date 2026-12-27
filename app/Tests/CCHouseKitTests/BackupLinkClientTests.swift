@@ -1466,6 +1466,23 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertTrue(files.fileExists(atPath: extra.path) && files.fileExists(atPath: dlStore.completeURL(for: b).path))
         try files.removeItem(at: extra)
 
+        // Two backups in one directory before it is listed: one row must not stand for both.
+        let second = dlStore.partURL(for: a)
+        try Data("other backup".utf8).write(to: second)
+        XCTAssertNil(dlStore.localCopies().first { $0.linkTail == "aaaaaa" })
+        try files.removeItem(at: second)
+
+        // Shorter or longer than the link announced: never promised as restorable.
+        for (id, name, bytes) in [(a, complete, 60), (c, part, 140)] {
+            let url = dlStore.directoryURL(for: id).appendingPathComponent(name), original = try Data(contentsOf: url)
+            try Data(count: bytes).write(to: url)
+            let damaged = try copy(id)
+            XCTAssertEqual(damaged.progress, .mismatched)
+            XCTAssertTrue(PreferencesSheet.linkCopyDetail(damaged).contains("可能已损坏"))
+            XCTAssertFalse(PreferencesSheet.linkCopyDetail(damaged).contains("恢复"))
+            try original.write(to: url)
+        }
+
         // The download finished after the list was shown.
         let stale = try copy(d)
         try files.moveItem(at: dlStore.partURL(for: d), to: dlStore.completeURL(for: d))

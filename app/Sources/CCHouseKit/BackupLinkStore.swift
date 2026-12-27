@@ -556,6 +556,8 @@ struct BackupLinkDownloadStore: Sendable {
             /// Every byte arrived, but the checksum has not been compared yet.
             case unchecked
             case partial(total: UInt64?)
+            /// Not the size the link announced: damaged, or not the file that was downloaded.
+            case mismatched
         }
 
         struct Stamp: Equatable, Sendable {
@@ -575,8 +577,8 @@ struct BackupLinkDownloadStore: Sendable {
         let files: [String: Stamp]
     }
 
-    /// Lists without changing anything. A directory with unknown files, an unreadable state or a name that
-    /// does not belong to its link is left out, so it can never be deleted from here.
+    /// Lists without changing anything. A directory with unknown files, two backups, an unreadable state or a
+    /// name that does not belong to its link is left out, so it can never be deleted from here.
     func localCopies() -> [LocalCopy] {
         guard DataLayout.check(paths.root) == nil, let run = try? openRunDirectory(), let names = try? run.entries() else { return [] }
         return names.filter { $0.hasPrefix(Self.dirPrefix) }
@@ -616,12 +618,18 @@ struct BackupLinkDownloadStore: Sendable {
             files[entry] = .init(inode: UInt64(st.st_ino), size: Int64(st.st_size),
                                  modifiedSecs: st.st_mtimespec.tv_sec, modifiedNanos: st.st_mtimespec.tv_nsec)
         }
-        guard let payload = files[Self.completeFileName] ?? files[Self.partFileName] else { return nil }
+        // One row stands for one backup, so a directory holding both files is not listed.
+        guard files.count == 2, let payload = files[Self.completeFileName] ?? files[Self.partFileName] else { return nil }
         var st = stat()
         guard fstat(dir.fd, &st) == 0 else { return nil }
         let bytes = UInt64(max(payload.size, 0))
-        let progress: LocalCopy.Progress = files[Self.completeFileName] != nil ? .downloaded
-            : state.size == bytes ? .unchecked : .partial(total: state.size)
+        let complete = files[Self.completeFileName] != nil
+        let progress: LocalCopy.Progress
+        if let size = state.size, complete ? bytes != size : bytes > size {
+            progress = .mismatched
+        } else {
+            progress = complete ? .downloaded : state.size == bytes ? .unchecked : .partial(total: state.size)
+        }
         return (LocalCopy(id: name, linkTail: String(state.linkID.suffix(6)), progress: progress, bytes: bytes,
                           modified: Date(timeIntervalSince1970: TimeInterval(payload.modifiedSecs)),
                           directoryInode: UInt64(st.st_ino), files: files), dir)

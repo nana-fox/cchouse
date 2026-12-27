@@ -318,6 +318,8 @@ public enum BackupContainer {
         case invalidManifest(String)
         /// No room where the backup is being saved, or on the Mac disk it is being unpacked to.
         case destinationFull, stagingFull
+        /// Unpacking on this Mac failed for another reason than space; the backup file is untouched.
+        case stagingFailed
         /// The backup is in place, but the disk failed while recording its name.
         case unconfirmedSave
         case ioError(String)
@@ -340,6 +342,7 @@ public enum BackupContainer {
             case .destinationFull: return "存放备份的磁盘空间不足。请清理空间，或把备份保存到其他磁盘。"
             case .unconfirmedSave: return "备份文件已写入，但磁盘报错，无法确认是否保存妥当。请检查磁盘，把备份另存到其他磁盘，核对前不要删除原环境。"
             case .stagingFull: return "Mac 磁盘空间不足，无法展开备份。请清理空间后重试。"
+            case .stagingFailed: return "无法在 Mac 上展开备份。请检查存放环境的磁盘是否已连接且可写，再重试。"
             case .ioError(let msg): return "备份文件读写失败：\(msg)"
             }
         }
@@ -505,7 +508,7 @@ public enum BackupContainer {
         )
         let outFD = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard outFD >= 0 else {
-            throw writeError("无法创建备份临时文件", full: .destinationFull)
+            throw writeError("无法创建备份临时文件")
         }
         var committed = false
         defer {
@@ -514,7 +517,7 @@ public enum BackupContainer {
         }
         fchmod(outFD, 0o600)
 
-        try writeAll(headerPrefix, to: outFD, full: .destinationFull)
+        try writeAll(headerPrefix, to: outFD)
 
         var chunkIndex: UInt64 = 0
         var writtenPlaintext: UInt64 = 0
@@ -533,7 +536,7 @@ public enum BackupContainer {
                     key: contentKey,
                     headerHash: headerHash
                 )
-                try writeAll(frame, to: outFD, full: .destinationFull)
+                try writeAll(frame, to: outFD)
                 chunkIndex += 1
                 writtenPlaintext += UInt64(slice.count)
                 onProgress?(writtenPlaintext, totalPlaintextBytes)
@@ -591,15 +594,15 @@ public enum BackupContainer {
             key: contentKey,
             headerHash: headerHash
         )
-        try writeAll(finalFrame, to: outFD, full: .destinationFull)
+        try writeAll(finalFrame, to: outFD)
         writtenPlaintext += UInt64(pending.count)
         onProgress?(writtenPlaintext, totalPlaintextBytes)
 
         guard syncToDisk(outFD) == 0 else {
-            throw writeError("同步备份文件失败", full: .destinationFull)
+            throw writeError("同步备份文件失败")
         }
         guard rename(tempURL.path, destinationURL.path) == 0 else {
-            throw writeError("落盘备份文件失败", full: .destinationFull)
+            throw writeError("落盘备份文件失败")
         }
         committed = true
     }
@@ -1061,19 +1064,23 @@ public enum BackupContainer {
         if result != 0, diskFailures.contains(code) { throw Error.unconfirmedSave }
     }
 
-    private static func writeError(_ what: String, full: Error) -> Error {
+    private static func writeError(_ what: String) -> Error {
         let code = errno
-        return code == ENOSPC || code == EDQUOT ? full : .ioError("\(what)：\(String(cString: strerror(code)))")
+        return code == ENOSPC || code == EDQUOT ? .destinationFull : .ioError("\(what)：\(String(cString: strerror(code)))")
     }
 
-    private static func writeAll(_ data: Data, to fd: Int32, full: Error) throws {
+    private static func stagingError() -> Error {
+        errno == ENOSPC || errno == EDQUOT ? .stagingFull : .stagingFailed
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32, failure: () -> Error = { writeError("写入备份文件失败") }) throws {
         try data.withUnsafeBytes { raw in
             var off = 0
             while off < raw.count {
                 let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 {
-                    throw writeError("写入备份文件失败", full: full)
+                    throw failure()
                 }
                 off += n
             }
@@ -1126,7 +1133,7 @@ public enum BackupContainer {
             throw Error.ioError("暂存目录权限或类型异常")
         }
         guard chmod(dir.path, 0o700) == 0 else {
-            throw Error.ioError("设置暂存目录权限失败：\(String(cString: strerror(errno)))")
+            throw stagingError()
         }
         var resourceDir = dir
         var values = URLResourceValues()
@@ -1295,7 +1302,7 @@ public enum BackupContainer {
                 let url = stagingDirectory.appendingPathComponent(fileName)
                 let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
                 guard fd >= 0 else {
-                    throw BackupContainer.writeError("无法创建暂存归档 \(fileName)", full: .stagingFull)
+                    throw BackupContainer.stagingError()
                 }
                 fchmod(fd, 0o600)
                 createdFiles.append(url)
@@ -1319,7 +1326,7 @@ public enum BackupContainer {
             case .claudeArchive, .browserArchive:
                 let data = Data(bytes)
                 activeHasher.update(data: data)
-                try BackupContainer.writeAll(data, to: activeFileFD, full: .stagingFull)
+                try BackupContainer.writeAll(data, to: activeFileFD, failure: BackupContainer.stagingError)
             }
         }
 
@@ -1333,7 +1340,7 @@ public enum BackupContainer {
                 activeMemory = Data()
             case .claudeArchive:
                 guard fsync(activeFileFD) == 0 else {
-                    throw BackupContainer.writeError("同步 Claude 归档失败", full: .stagingFull)
+                    throw BackupContainer.stagingError()
                 }
                 closeHandles()
                 claudeURL = activeFileURL
@@ -1341,7 +1348,7 @@ public enum BackupContainer {
                 claudeHash = activeHasher.finalize().map { String(format: "%02x", $0) }.joined()
             case .browserArchive:
                 guard fsync(activeFileFD) == 0 else {
-                    throw BackupContainer.writeError("同步浏览器归档失败", full: .stagingFull)
+                    throw BackupContainer.stagingError()
                 }
                 closeHandles()
                 browserURL = activeFileURL

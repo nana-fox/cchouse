@@ -2110,7 +2110,8 @@ final class UXSnapshotTests: XCTestCase {
                                            previewUpdate: .availableDefault, previewCLIStatus: .notInstalled,
                                            previewUsage: Self.usageFixture,
                                            previewLinkCopies: [linkCopy("k3Rw9x", .downloaded, 1_900_000_000),
-                                                               linkCopy("Zq71bT", .partial(total: 1_900_000_000), 640_000_000)])
+                                                               linkCopy("Zq71bT", .partial(total: 1_900_000_000), 640_000_000),
+                                                               linkCopy("p8LmV2", .mismatched, 912_000_000)])
         XCTAssertLessThanOrEqual(fitting(prefsCopies, model: workspace).height, Self.sheetLimit)
         try shot("preferences-link-copies", prefsCopies, model: workspace)
         try shot("preferences-link-copies-dark", prefsCopies, model: workspace, dark: true)

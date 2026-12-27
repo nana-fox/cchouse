@@ -283,6 +283,15 @@ final class BackupContainerTests: XCTestCase {
             XCTAssertEqual($0 as? BackupContainer.Error, .unreadable)
         }
 
+        // 5c. Unpacking on this Mac fails: the message must not blame the backup file.
+        let blocked = tmpRoot.appendingPathComponent("blocked", isDirectory: true)
+        try FileManager.default.createDirectory(at: blocked.appendingPathComponent("claude-home.tgz"), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try BackupContainer.open(at: backupURL, passphrase: pass, stagingDirectory: blocked)) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .stagingFailed)
+            let message = UserErrorFormatter.message($0)
+            XCTAssertTrue(message.contains("存放环境的磁盘") && !message.contains("备份文件") && !message.contains("exists"), message)
+        }
+
         // 6. Trailing garbage byte after final chunk
         var trailing = validData
         trailing.append(0x00)

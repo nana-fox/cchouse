@@ -225,7 +225,7 @@ extension AccountBackupCoordinator {
 
     private static let leaseLostReason = "内置浏览器暂停已超时或环境中途重启，无法确认登录状态已完整写入。"
     private static let connectionLostReason = "与环境的连接已断开，无法确认资料已完整写入。"
-    private static let unknownGuestReason = "环境内出现未知错误，可通过「帮助 → 导出诊断包…」查看详情。"
+    private static let unknownGuestReason = "环境内出现未知错误，可通过「帮助 → 导出诊断包…」协助排查。"
 
     /// guestd answers in English. Known replies get a reason; the rest is never shown as is.
     private static func guestFailureReason(_ error: Error) -> String {

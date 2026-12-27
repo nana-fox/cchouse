@@ -834,7 +834,7 @@ cch plugin rm <扩展>                              全局卸载
 ```
 
 - 别名 `cch p`。CLI 不访问签名索引，也没有 `--remote` 选项。
-- **与 `Command.parse` 的兼容**：仅当 `plugin` 或 `p` 后紧跟 `ls`、`on`、`off`、`use`、`unuse`、`add`、`rm` 之一时才走扩展子命令。单独的 `cch plugin`、`cch p` 显示扩展帮助。后接其他词或选项（含 `cch p -- …`）报参数错误，退出码 `2`。这两个词不会进入同名账号，名为 `plugin` 或 `p` 的账号用 `cch attach plugin`、`cch attach p -- …` 进入。`cch claude`、`cch-claude` 不变。
+- **与 `Command.parse` 的兼容**：仅当 `plugin` 或 `p` 后紧跟 `ls`、`on`、`off`、`use`、`unuse`、`add`、`rm` 之一时才走扩展子命令。单独的 `cch plugin`、`cch p` 显示扩展帮助。`cch p help`、`cch p --help`、`cch p -h` 同样显示帮助，退出码 `0`。后接其他词或选项（含 `cch p -- …`）报参数错误，退出码 `2`。这两个词不会进入同名账号，名为 `plugin` 或 `p` 的账号用 `cch attach plugin`、`cch attach p -- …` 进入。`cch claude`、`cch-claude` 不变。
 - `-a` 只能出现在 `on`、`off`、`use` 的扩展参数之后，须带值。
 - `--force` 仅用于 `use`，确认替换用户配置的本机地址（§8.4）。
 - **退出码**：成功 `0`；参数错误 `2`（未知动词后的多余参数、缺少扩展名、`-a` 缺值或账号 ID 语法非法、`CCH_ACCOUNT` 语法非法、`add` 路径为空）；宿主返回 `account_ambiguous` 也为 `2`，并列出账号清单；其余宿主错误与连接失败为 `1`。

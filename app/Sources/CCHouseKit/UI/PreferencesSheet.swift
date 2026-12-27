@@ -280,7 +280,8 @@ struct PreferencesSheet: View {
         let size = DiskUsage.format(Int64(clamping: copy.bytes))
         switch copy.progress {
         case .downloaded:
-            return "\(size) · \(ExportBackupSheet.formatExpiryDate(copy.modified))下载 · 可用原链接和密码恢复"
+            return "\(size) · \(ExportBackupSheet.formatExpiryDate(copy.modified))下载 · 可用原链接和密码尝试恢复"
+        case .mismatched: return "\(size) · 与原备份大小不符，可能已损坏"
         case .unchecked: return "\(size) · 已收齐，尚未核对 · 可用原链接和密码继续"
         case .partial(let total):
             let progress = total.map { "已下载 \(size)，共 \(DiskUsage.format(Int64(clamping: $0)))" } ?? "已下载 \(size)"
@@ -293,8 +294,10 @@ struct PreferencesSheet: View {
     }
 
     static func deleteCopyMessage(_ copy: BackupLinkDownloadStore.LocalCopy) -> String {
-        if case .partial = copy.progress {
-            return "已下载的部分无法找回，原链接可能已不能重新下载。"
+        switch copy.progress {
+        case .partial: return "已下载的部分无法找回，原链接可能已不能重新下载。"
+        case .mismatched: return "这份文件与原备份大小不符，可能已损坏或被换过。删除后无法找回。"
+        case .downloaded, .unchecked: break
         }
         return "备份链接只能下载一次，这可能是唯一一份。删除后无法用原链接找回其中的资料。"
     }
