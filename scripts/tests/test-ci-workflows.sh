@@ -208,7 +208,7 @@ require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch],
 require_check(scheduled.dig('on', 'schedule').map { |entry| entry['cron'] }.sort == ['23 3 * * *'] &&
               !scheduled.dig('jobs', 'runtime-sources').key?('if') &&
               scheduled.dig('jobs', 'latest-xcode', 'if') == "github.event_name == 'workflow_dispatch'",
-              'check runtime sources daily and compile latest Xcode weekly or manually')
+              'check runtime sources daily and compile latest Xcode only by hand')
 require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode-27', 'latest job is not on the Xcode runner')
 scheduled_commands = scheduled.fetch('jobs').values.flat_map { |job| job.fetch('steps') }.map { |step| step['run'] }.compact.join("\n")
 scheduled_latest_steps = scheduled.fetch('jobs').fetch('latest-xcode').fetch('steps')
