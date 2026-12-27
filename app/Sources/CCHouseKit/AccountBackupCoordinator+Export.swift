@@ -32,7 +32,9 @@ extension AccountBackupCoordinator {
             expectedGuestBuild: expectedGuestBuild,
             onProgress: { progress in
                 onProgress(.init(stage: progress.stage, isLinkExport: true))
-            }
+            },
+            // Deleted once uploaded, so there is no name to keep.
+            syncFolder: { _ in }
         )
 
         onProgress(.init(stage: .uploading(completedBytes: 0, totalBytes: 0), isLinkExport: true))
@@ -58,7 +60,8 @@ extension AccountBackupCoordinator {
         destinationURL: URL,
         appVersion: String? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
-        onProgress: @escaping @MainActor (ExportProgress) -> Void = { _ in }
+        onProgress: @escaping @MainActor (ExportProgress) -> Void = { _ in },
+        syncFolder: @escaping @Sendable (URL) throws -> Void = { try BackupContainer.syncFolder(of: $0) }
     ) async throws {
         let passphrase = BackupContainer.normalizePassphrase(rawPassphrase)
         guard passphrase.count >= BackupContainer.minPassphraseLength else {
@@ -301,7 +304,7 @@ extension AccountBackupCoordinator {
                 guard rename(sealedURL.path, destinationURL.path) == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-                try await Task.detached { try BackupContainer.syncFolder(of: destinationURL) }.value
+                try await Task.detached { try syncFolder(destinationURL) }.value
             } catch {
                 if let failure = error as? PauseFailure {
                     await stopVM()

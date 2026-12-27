@@ -1463,6 +1463,30 @@ final class AccountBackupTests: XCTestCase {
         }
     }
 
+    /// The disk failed after the file was in place: not a success, and the file stays for checking.
+    @MainActor
+    func testUnconfirmedSaveIsNotReportedAsSuccess() async throws {
+        let config = try store.create(id: AccountID("unsynced")!, displayName: "Unsynced", network: .offline,
+                                      node: nil, secret: nil, probe: nil)
+        let host = FakeBackupHost(config: config, vmState: .running)
+        host.execHandler = { _, share in
+            try Self.writeManifest(in: share)
+            return LogicalStateScripts.nothingToKeep
+        }
+        let destination = root.appendingPathComponent("unsynced.cchbackup")
+        do {
+            try await AccountBackupCoordinator.exportAccount(
+                host: host, store: store, passphrase: UUID().uuidString, includeProxySecret: false, destinationURL: destination,
+                syncFolder: { _ in throw BackupContainer.Error.unconfirmedSave })
+            XCTFail("expected a failure")
+        } catch {
+            let message = UserErrorFormatter.message(error)
+            XCTAssertTrue(message.contains("无法确认是否保存妥当") && message.contains("另存到其他磁盘"), message)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertNil(host.currentPermit)
+    }
+
     /// Uses the real timeout, so a change of its shared wording shows up here.
     @MainActor
     func testScriptTimeoutsNameTheNextStep() async throws {
