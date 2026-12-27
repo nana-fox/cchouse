@@ -446,7 +446,8 @@ struct BackupLinkDownloadStore: Sendable {
         return try resolveDirectory(dir, expectedLinkID: linkID)
     }
 
-    private func resolveDirectory(_ dir: URL, expectedLinkID: String?) throws -> ResolvedLocalState {
+    /// With `keepsMismatched`, a `.part` that cannot be this download throws instead of being emptied.
+    private func resolveDirectory(_ dir: URL, expectedLinkID: String?, keepsMismatched: Bool = false) throws -> ResolvedLocalState {
         let complete = dir.appendingPathComponent(Self.completeFileName)
         let part = dir.appendingPathComponent(Self.partFileName)
         let stateFile = dir.appendingPathComponent(Self.stateFileName)
@@ -495,12 +496,14 @@ struct BackupLinkDownloadStore: Sendable {
                         try promotePartToComplete(dir: dir, state: &st)
                         return .complete(complete)
                     } else {
+                        if keepsMismatched { throw BackupLinkError.corruptDownloadUnrecoverable }
                         st.corrupt = true
                         try saveState(st)
                         try truncatePartToZero(for: st.linkID)
                         return .incomplete(state: st, partURL: part, currentBytes: 0)
                     }
                 } else if partLen > expectedSize {
+                    if keepsMismatched { throw BackupLinkError.corruptDownloadUnrecoverable }
                     // Actual length > size is treated as corrupt (P0-B).
                     st.corrupt = true
                     try saveState(st)
@@ -534,19 +537,13 @@ struct BackupLinkDownloadStore: Sendable {
         try saveState(state)
     }
 
-    /// Removes an incomplete download directory ONLY when `complete` is confirmed absent (`ENOENT`).
-    /// P0-2: If `complete` exists or cannot be stat'd, preserve the directory.
+    /// Removes an incomplete download directory only when it holds nothing but that download.
+    /// P0-2: If a complete copy or any other file exists, or something cannot be read, preserve the directory.
     func removeIncompleteDirectory(for linkID: String) {
-        let complete = completeURL(for: linkID)
-        guard probeFile(at: complete) == .missing else { return }
-        try? FileManager.default.removeItem(at: directoryURL(for: linkID))
-    }
-
-    /// Deletes the copy of the one link that was fully restored. Every other copy stays: its link
-    /// works once, so the copy may be the only one left.
-    func removeCompleteCopy(for linkID: String) {
-        guard case .regular = probeFile(at: completeURL(for: linkID)) else { return }
-        try? FileManager.default.removeItem(at: directoryURL(for: linkID))
+        let name = Self.directoryName(for: linkID)
+        guard let run = try? openRunDirectory(), let found = inspectDirectory(name, in: run),
+              found.files[Self.completeFileName] == nil else { return }
+        try? removeDirectory(name, holding: found.files.keys, dir: found.dir, in: run)
     }
 
     /// One downloaded backup as listed for the user. `remove` deletes only exactly this content.
@@ -586,16 +583,28 @@ struct BackupLinkDownloadStore: Sendable {
             .sorted { ($0.modified, $0.id) > ($1.modified, $1.id) }
     }
 
+    /// The copy of one link as it is now, under the same rules as the list.
+    func localCopy(for linkID: String) -> LocalCopy? {
+        guard let run = try? openRunDirectory() else { return nil }
+        return inspectCopy(Self.directoryName(for: linkID), in: run)?.copy
+    }
+
     /// Refuses when anything changed since `copy` was listed.
     func remove(_ copy: LocalCopy) throws {
         guard let run = try openRunDirectory(), let (current, dir) = inspectCopy(copy.id, in: run), current == copy else {
             throw RuntimeError("这份副本已有变化，没有删除。请重新打开设置后再试。")
         }
+        try removeDirectory(copy.id, holding: copy.files.keys, dir: dir, in: run)
+    }
+
+    /// Never recursive: a file that was not inspected stays, and so does its directory.
+    private func removeDirectory(_ id: String, holding files: some Collection<String>,
+                                 dir: FileOps.PrivateDirectory, in run: FileOps.PrivateDirectory) throws {
         // The state goes last: an interrupted delete still leaves a directory the next listing understands.
-        for name in copy.files.keys.sorted(by: { $0 != Self.stateFileName && $1 == Self.stateFileName }) {
+        for name in files.sorted(by: { $0 != Self.stateFileName && $1 == Self.stateFileName }) {
             try dir.unlinkEntry(name)
         }
-        guard unlinkat(run.fd, copy.id, AT_REMOVEDIR) == 0 else {
+        guard unlinkat(run.fd, id, AT_REMOVEDIR) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
@@ -604,7 +613,9 @@ struct BackupLinkDownloadStore: Sendable {
         try FileOps.PrivateDirectory.openTrustedRoot(paths.root, create: false)?.openDirectory("run", mode: 0o700)
     }
 
-    private func inspectCopy(_ name: String, in run: FileOps.PrivateDirectory) -> (copy: LocalCopy, dir: FileOps.PrivateDirectory)? {
+    /// The files of a directory that belongs to its link and holds nothing else.
+    private func inspectDirectory(_ name: String, in run: FileOps.PrivateDirectory)
+        -> (state: DownloadState, files: [String: LocalCopy.Stamp], dir: FileOps.PrivateDirectory)? {
         guard let dir = try? run.openDirectory(name, mode: 0o700), let entries = try? dir.entries(),
               Set(entries).isSubset(of: [Self.completeFileName, Self.partFileName, Self.stateFileName]),
               let data = try? dir.readPrivate(Self.stateFileName, limit: 64 * 1024),
@@ -618,8 +629,13 @@ struct BackupLinkDownloadStore: Sendable {
             files[entry] = .init(inode: UInt64(st.st_ino), size: Int64(st.st_size),
                                  modifiedSecs: st.st_mtimespec.tv_sec, modifiedNanos: st.st_mtimespec.tv_nsec)
         }
+        return (state, files, dir)
+    }
+
+    private func inspectCopy(_ name: String, in run: FileOps.PrivateDirectory) -> (copy: LocalCopy, dir: FileOps.PrivateDirectory)? {
         // One row stands for one backup, so a directory holding both files is not listed.
-        guard files.count == 2, let payload = files[Self.completeFileName] ?? files[Self.partFileName] else { return nil }
+        guard let (state, files, dir) = inspectDirectory(name, in: run), files.count == 2,
+              let payload = files[Self.completeFileName] ?? files[Self.partFileName] else { return nil }
         var st = stat()
         guard fstat(dir.fd, &st) == 0 else { return nil }
         let bytes = UInt64(max(payload.size, 0))
@@ -641,23 +657,22 @@ struct BackupLinkDownloadStore: Sendable {
     /// 3. On ANY read/decode/rename error or indeterminate state, preserve the directory for next retry.
     /// 4. Only delete an incomplete directory when state.json was decoded cleanly, no complete copy exists,
     ///    and `now >= expiresAt`.
+    /// 5. Leave a directory alone when it holds any other file, belongs to another link, or its `.part` does not match.
     func cleanOnStartup(now: Date = Date()) {
         guard DataLayout.check(paths.root) == nil,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: paths.runDir.path) else {
+              let run = try? openRunDirectory(), let names = try? run.entries() else {
             return
         }
         for name in names where name.hasPrefix(Self.dirPrefix) {
+            guard inspectDirectory(name, in: run) != nil else { continue }
             let dir = paths.runDir.appendingPathComponent(name, isDirectory: true)
             do {
-                let resolved = try resolveDirectory(dir, expectedLinkID: nil)
+                let resolved = try resolveDirectory(dir, expectedLinkID: nil, keepsMismatched: true)
                 switch resolved {
                 case .complete:
                     continue
                 case .incomplete(let st, _, _):
-                    if let exp = st.expiresAt, now >= exp,
-                       probeFile(at: dir.appendingPathComponent(Self.completeFileName)) == .missing {
-                        try? FileManager.default.removeItem(at: dir)
-                    }
+                    if let exp = st.expiresAt, now >= exp { removeIncompleteDirectory(for: st.linkID) }
                 case .none:
                     // Indeterminate (missing state.json without complete file): preserve rather than blindly delete (P0-2).
                     continue

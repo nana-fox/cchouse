@@ -1499,19 +1499,23 @@ final class AccountBackupTests: XCTestCase {
     func testLinkCopyGoesOnlyAfterEverythingWasRestored() async throws {
         let dlStore = BackupLinkDownloadStore(paths: store.paths)
         let linkID = "GuestLink12345678901"
-        for (index, (browser, code)) in [(true, 0), (false, 0), (true, LogicalStateScripts.verifyFailed), (true, 0)].enumerated() {
-            try dlStore.ensureDirectory(for: linkID)
+        for (index, (browser, code)) in [(true, 0), (false, 0), (true, LogicalStateScripts.verifyFailed), (true, 0), (true, 0)].enumerated() {
+            try dlStore.saveState(.init(linkID: linkID, claimID: "claim"))
             try Data("copy".utf8).write(to: dlStore.completeURL(for: linkID))
+            XCTAssertEqual(chmod(dlStore.completeURL(for: linkID).path, 0o600), 0)
+            let restored = try XCTUnwrap(dlStore.localCopy(for: linkID))
+            // The last run finds a second backup beside the copy.
+            if index == 4 { try Data("other".utf8).write(to: dlStore.partURL(for: linkID)) }
             let inspected = try await makeClaudeOnlyInspectedBackup(source: "copy\(index)", includeBrowser: true)
             _ = try? await AccountBackupCoordinator.restoreAccount(
                 inspected: inspected,
                 options: .init(displayName: "Copy \(index)", targetID: AccountID("copy-target-\(index)")!,
                                allowHostDirect: false, restoreBrowserState: browser),
-                store: store, expectedGuestBuild: "deadbeef", restoredLinkID: linkID,
+                store: store, expectedGuestBuild: "deadbeef", restoredCopy: restored,
                 makeRuntime: { cfg in
                     let rt = FakeBackupHost(config: cfg, vmState: .stopped)
                     rt.execHandler = { _, _ in code }
-                    // The last run is cancelled when only shutting down the temporary boot is left.
+                    // This run is cancelled when only shutting down the temporary boot is left.
                     if index == 3 { rt.onStop = { rt.cancelHandler?() } }
                     return rt
                 })

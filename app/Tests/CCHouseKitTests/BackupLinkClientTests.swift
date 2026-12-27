@@ -1263,8 +1263,9 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertEqual(server.observedRequests.count, reqsAfterFirstProbe)
         XCTAssertEqual(try Data(contentsOf: completeURL), exactBackup)
 
-        // Complete copy is deleted only after removeCompleteCopy (restore success).
-        BackupLinkDownloadStore(paths: paths).removeCompleteCopy(for: linkID)
+        // Complete copy is deleted only by an explicit remove (restore success or the user's choice).
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        try dlStore.remove(XCTUnwrap(dlStore.localCopy(for: linkID)))
         XCTAssertFalse(FileManager.default.fileExists(atPath: completeURL.path))
     }
 
@@ -1503,6 +1504,81 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertEqual(Set(dlStore.localCopies().map(\.linkTail)), ["aaaaaa", "cccccc", "dddddd"])
         XCTAssertThrowsError(try model.deleteLinkCopy(picked))
         XCTAssertTrue(files.fileExists(atPath: outside.appendingPathComponent(complete).path))
+    }
+
+    private func contents(_ dir: URL) throws -> [String: Data] {
+        try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(atPath: dir.path).map {
+            ($0, try Data(contentsOf: dir.appendingPathComponent($0)))
+        })
+    }
+
+    /// The copy goes after a full restore only while its directory holds nothing but what was restored.
+    @MainActor
+    func testFinishedRestoreKeepsADirectoryThatHoldsAnythingElse() async throws {
+        let model = try makeReadyModel()
+        defer { model.shutdownControl() }
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        let backup = try makeBackupData(payloadSize: 0, passphrase: "link-pass-x")
+        let names = [BackupLinkDownloadStore.partFileName, "mine.cchbackup", BackupLinkDownloadStore.completeFileName]
+        for (index, name) in names.enumerated() {
+            let linkID = "Extra\(index)23456789012345", dir = dlStore.directoryURL(for: linkID)
+            server.seedActiveLink(linkID: linkID, payload: backup)
+            let flow = RestoreFlow(model: model, linkClient: makeClient())
+            let inspected = try await openPreview(flow, link: linkID, passphrase: "link-pass-x")
+            // The last round replaces the copy after it was read.
+            let extra = dir.appendingPathComponent(name)
+            try Data("another backup".utf8).write(to: extra)
+            XCTAssertEqual(chmod(extra.path, 0o600), 0)
+            let before = try contents(dir)
+            try await restore(flow, inspected, name: "Extra \(index)")
+            XCTAssertEqual(try contents(dir), before, name)
+            dlStore.cleanOnStartup(now: .distantFuture)
+            XCTAssertEqual(try contents(dir), before, "startup: \(name)")
+        }
+    }
+
+    /// Expired or dead downloads are cleaned up, but never together with a file that is not known to be theirs.
+    func testDownloadCleanupKeepsWhatItCannotAttribute() throws {
+        let dlStore = BackupLinkDownloadStore(paths: paths), files = FileManager.default
+        let sha = String(repeating: "0", count: 64), expired = Date().addingTimeInterval(-3600)
+        func seed(_ id: String, part: Int?, extra: String? = nil, expiresAt: Date? = nil) throws -> URL {
+            try dlStore.saveState(.init(linkID: id, claimID: "claim", size: 100, sha256: sha, expiresAt: expiresAt ?? expired))
+            let dir = dlStore.directoryURL(for: id)
+            if let part { try Data(repeating: 7, count: part).write(to: dlStore.partURL(for: id)) }
+            if let extra { try Data("mine".utf8).write(to: dir.appendingPathComponent(extra)) }
+            return dir
+        }
+        let sweeps: [(String, (String) -> Void)] = [
+            ("Startup", { _ in dlStore.cleanOnStartup() }), ("DeadLink", { dlStore.removeIncompleteDirectory(for: $0) }),
+        ]
+        for (label, sweep) in sweeps {
+            for part in [40, nil] {
+                let id = "\(label)Clean\(part ?? 0)234567890", dir = try seed(id, part: part)
+                sweep(id)
+                XCTAssertFalse(files.fileExists(atPath: dir.path), id)
+            }
+            let id = "\(label)Extra1234567890", dir = try seed(id, part: 40, extra: "mine.cchbackup")
+            let before = try contents(dir)
+            sweep(id)
+            XCTAssertEqual(try contents(dir), before, id)
+        }
+
+        // Longer than announced, or complete with another checksum: not this download as far as startup can tell.
+        for part in [140, 100] {
+            let id = "Mismatched\(part)234567890", dir = try seed(id, part: part), before = try contents(dir)
+            dlStore.cleanOnStartup()
+            XCTAssertEqual(try contents(dir), before, id)
+        }
+
+        // A renamed directory names another link in its state. Neither of the two is touched.
+        let original = try seed("Renamed12345678901234", part: 40, expiresAt: .distantFuture)
+        let renamed = paths.runDir.appendingPathComponent("backup-link-dl-renamed")
+        try files.copyItem(at: original, to: renamed)
+        try Data(repeating: 8, count: 140).write(to: renamed.appendingPathComponent(BackupLinkDownloadStore.partFileName))
+        let before = try (contents(original), contents(renamed))
+        dlStore.cleanOnStartup()
+        XCTAssertEqual(try contents(original), before.0)
+        XCTAssertEqual(try contents(renamed), before.1)
     }
 
     /// Closing the sheet only cancels: the copy stays protected until the task has really ended.

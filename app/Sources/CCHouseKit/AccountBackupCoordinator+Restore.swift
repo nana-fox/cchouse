@@ -111,7 +111,7 @@ extension AccountBackupCoordinator {
         probe: AccountConfig.Probe? = nil,
         targetBaseChromiumMajor: Int? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
-        restoredLinkID: String? = nil,
+        restoredCopy: BackupLinkDownloadStore.LocalCopy? = nil,
         resourceLimits: VMResourcePlan.FrameworkLimits = .current,
         makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
@@ -148,7 +148,7 @@ extension AccountBackupCoordinator {
         // A link works once. If anything was left out, its copy may be the only way to get that back.
         let restoresEverything = restoreBrowser == (inspected.browserArchiveURL != nil)
             && (restoredSecret != nil) == (inspected.fixedNodeSecret != nil)
-        let finishedLinkID = restoresEverything ? restoredLinkID : nil
+        let finishedCopy = restoresEverything ? restoredCopy : nil
 
         let needsGuestRestore = restoreClaude || restoreBrowser
         let resolvedResources = resolveRestoreResources(
@@ -187,7 +187,8 @@ extension AccountBackupCoordinator {
         let host = makeRuntime(config)
         guard needsGuestRestore else {
             inspected.cleanup()
-            if let finishedLinkID { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
+            // Refuses, and keeps everything, when the directory is no longer exactly what was restored.
+            if let finishedCopy { try? BackupLinkDownloadStore(paths: store.paths).remove(finishedCopy) }
             return config
         }
 
@@ -196,7 +197,7 @@ extension AccountBackupCoordinator {
             return try await restoreGuestState(
                 host: host, config: config, inspected: inspected, store: store,
                 restoreBrowser: restoreBrowser, expectedGuestBuild: expectedGuestBuild,
-                finishedLinkID: finishedLinkID, onProgress: onProgress
+                finishedCopy: finishedCopy, onProgress: onProgress
             )
         } catch {
             inspected.cleanup()
@@ -264,7 +265,7 @@ extension AccountBackupCoordinator {
         store: AccountStore,
         restoreBrowser: Bool,
         expectedGuestBuild: String?,
-        finishedLinkID: String?,
+        finishedCopy: BackupLinkDownloadStore.LocalCopy?,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void
     ) async throws -> AccountConfig {
         guard let permit = host.beginOperation(.restore) else {
@@ -386,7 +387,7 @@ extension AccountBackupCoordinator {
                 await cleanupGuestPhase()
                 inspected.cleanup()
                 // Cancelled while the environment was shutting down: it is complete, but the copy stays.
-                if let finishedLinkID, !Task.isCancelled { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
+                if let finishedCopy, !Task.isCancelled { try? BackupLinkDownloadStore(paths: store.paths).remove(finishedCopy) }
                 return config
             } catch {
                 await cleanupGuestPhase()
