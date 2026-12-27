@@ -454,8 +454,13 @@ struct BackupLinkDownloadStore: Sendable {
 
         let completeProbe = probeFile(at: complete)
         let state = try loadStateThrowing(at: stateFile)
-        if let expectedLinkID, let st = state, st.linkID != expectedLinkID {
-            return .none
+        // Files of another link, or without a record, must not be taken over and later cleaned up as this download.
+        if let expectedLinkID {
+            let foreign = state.map { $0.linkID != expectedLinkID }
+                ?? (completeProbe == .missing && ![.missing, .regular(0)].contains(probeFile(at: part)))
+            guard !foreign else {
+                throw RuntimeError("本机的下载目录里有不属于这个链接的文件，没有改动。请先把数据目录 run 文件夹里的 \(dir.lastPathComponent) 移到别处，再重试。")
+            }
         }
 
         // Step 1a: Already-renamed complete copy.
@@ -525,7 +530,8 @@ struct BackupLinkDownloadStore: Sendable {
         guard chmod(part.path, 0o600) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard rename(part.path, complete.path) == 0 else {
+        // Never over a file that appeared while the checksum was computed.
+        guard renamex_np(part.path, complete.path, UInt32(RENAME_EXCL)) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         guard chmod(complete.path, 0o600) == 0 else {
@@ -538,11 +544,16 @@ struct BackupLinkDownloadStore: Sendable {
     }
 
     /// Removes an incomplete download directory only when it holds nothing but that download.
-    /// P0-2: If a complete copy or any other file exists, or something cannot be read, preserve the directory.
+    /// P0-2: If a complete copy or any other file exists, the `.part` is a whole backup of its own,
+    /// or something cannot be read, preserve the directory.
     func removeIncompleteDirectory(for linkID: String) {
         let name = Self.directoryName(for: linkID)
         guard let run = try? openRunDirectory(), let found = inspectDirectory(name, in: run),
               found.files[Self.completeFileName] == nil else { return }
+        if let part = found.files[Self.partFileName] {
+            if let size = found.state.size, UInt64(max(part.size, 0)) > size { return }
+            guard (try? BackupContainer.isUnfinishedPrefix(partURL(for: linkID))) == true else { return }
+        }
         try? removeDirectory(name, holding: found.files.keys, dir: found.dir, in: run)
     }
 

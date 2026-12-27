@@ -464,7 +464,7 @@ final class AppModel: ObservableObject {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: runDir.path) else { return }
         for name in names where name.hasSuffix("-xray.log") {
-            try? fm.removeItem(at: runDir.appendingPathComponent(name))
+            unlink(runDir.appendingPathComponent(name).path) // Never a directory.
         }
     }
 

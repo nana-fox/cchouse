@@ -188,7 +188,8 @@ extension AccountBackupCoordinator {
         guard needsGuestRestore else {
             inspected.cleanup()
             // Refuses, and keeps everything, when the directory is no longer exactly what was restored.
-            if let finishedCopy { try? BackupLinkDownloadStore(paths: store.paths).remove(finishedCopy) }
+            // Cancelled while the environment was being created: it is complete, but the copy stays.
+            if let finishedCopy, !Task.isCancelled { try? BackupLinkDownloadStore(paths: store.paths).remove(finishedCopy) }
             return config
         }
 
