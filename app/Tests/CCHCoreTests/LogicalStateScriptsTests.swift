@@ -652,6 +652,50 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
     }
 
+    /// One archive out of reach must not turn into a "successful" restore of the other.
+    func testRestoreFailsWhenARequiredArchiveIsMissing() throws {
+        try Data("{}".utf8).write(to: guestHome.appendingPathComponent(".claude.json"))
+        let source = guestHome.appendingPathComponent(".config/chromium", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: source.appendingPathComponent("Local State"))
+        XCTAssertEqual(try runShell(LogicalStateScripts.backup(dir: shareDir.path)).code, 0)
+
+        var index = 0
+        func attempt(hiding hidden: String?, browser: Bool = true, needClaude: Bool, needBrowser: Bool) throws -> (Int32, [String]) {
+            index += 1
+            let home = tmpRoot.appendingPathComponent("home-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            try Data("untouched".utf8).write(to: home.appendingPathComponent("marker"))
+            let aside = tmpRoot.appendingPathComponent("aside")
+            if let hidden { try FileManager.default.moveItem(at: shareDir.appendingPathComponent(hidden), to: aside) }
+            defer { if let hidden { try? FileManager.default.moveItem(at: aside, to: shareDir.appendingPathComponent(hidden)) } }
+            let code = try runShell(LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: browser,
+                                                               requireClaude: needClaude, requireBrowser: needBrowser), home: home).code
+            return (code, try FileManager.default.contentsOfDirectory(atPath: home.path).sorted())
+        }
+        let claude = LogicalStateScripts.claudeArchiveName, browser = LogicalStateScripts.browserArchiveName
+        for hidden in [claude, browser] {
+            let (code, entries) = try attempt(hiding: hidden, needClaude: true, needBrowser: true)
+            XCTAssertEqual(code, LogicalStateScripts.unsafeArchive, hidden)
+            XCTAssertEqual(entries, ["marker"], hidden)
+        }
+        var result = try attempt(hiding: nil, needClaude: true, needBrowser: true)
+        XCTAssertEqual(result.0, 0)
+        XCTAssertEqual(result.1, [".claude.json", ".config", "marker"])
+        // Backups with a single category, and a browser archive the user chose to skip.
+        result = try attempt(hiding: browser, needClaude: true, needBrowser: false)
+        XCTAssertEqual(result.0, 0)
+        XCTAssertEqual(result.1, [".claude.json", "marker"])
+        result = try attempt(hiding: claude, needClaude: false, needBrowser: true)
+        XCTAssertEqual(result.0, 0)
+        XCTAssertEqual(result.1, [".config", "marker"])
+        result = try attempt(hiding: nil, browser: false, needClaude: true, needBrowser: false)
+        XCTAssertEqual(result.0, 0)
+        XCTAssertEqual(result.1, [".claude.json", "marker"])
+        result = try attempt(hiding: browser, browser: false, needClaude: true, needBrowser: false)
+        XCTAssertEqual(result.0, 0)
+    }
+
     func testFailedBrowserRollbackKeepsThePreviousProfile() throws {
         try runPython("""
         import io, sys, tarfile

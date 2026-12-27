@@ -303,7 +303,9 @@ extension AccountBackupCoordinator {
 
                 guestScriptPending = true
                 let exitCode = try await host.execGuest(
-                    LogicalStateScripts.restore(dir: guestTransferDir, restoreBrowser: restoreBrowser),
+                    LogicalStateScripts.restore(
+                        dir: guestTransferDir, restoreBrowser: restoreBrowser,
+                        requireClaude: inspected.claudeArchiveURL != nil, requireBrowser: restoreBrowser),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
                 guestScriptPending = false

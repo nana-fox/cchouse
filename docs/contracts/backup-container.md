@@ -41,7 +41,7 @@
 
 Chromium 暂停租约覆盖客机导出或恢复阶段。导出对非空 SQLite 库执行 `VACUUM INTO` 并对副本执行 `PRAGMA quick_check`。Cookies 的 `encrypted_value` 或 Login Data 的 `password_value` 以 `v11` 开头时拒绝导出。客机 Chromium 使用 `--password-store=basic`。恢复安装前对暂存的 SQLite 库再次执行 `PRAGMA quick_check`。浏览器恢复会比对备份来源和已知的目标底包或运行中客机的 Chromium 主版本，目标主版本较低时可只恢复 Claude Code 与配置。
 
-恢复按白名单提取到客机私有目录，仅接受普通文件和目录，拒绝绝对路径、`..` 路径段、链接和设备等特殊类型。Chromium 可接受 `Default`、`Default/Network` 及其子目录结构，其中普通文件仍须匹配表中路径。`SingletonLock`、`SingletonSocket`、`SingletonCookie`、`RunningChromeVersion` 和 `lockfile` 这些名称一律拒绝。修改白名单时应同步调整导出与恢复两端及其放行和拒绝测试。
+宿主把备份中实际包含且用户选择恢复的类别传给客机脚本。应有的归档缺失或无法读取时，脚本返回 `6`，不改动环境，也不会只恢复另一类。恢复按白名单提取到客机私有目录，仅接受普通文件和目录，拒绝绝对路径、`..` 路径段、链接和设备等特殊类型。Chromium 可接受 `Default`、`Default/Network` 及其子目录结构，其中普通文件仍须匹配表中路径。`SingletonLock`、`SingletonSocket`、`SingletonCookie`、`RunningChromeVersion` 和 `lockfile` 这些名称一律拒绝。修改白名单时应同步调整导出与恢复两端及其放行和拒绝测试。
 
 ## 客机暂存与清理
 
@@ -70,7 +70,7 @@ Chromium 暂停租约覆盖客机导出或恢复阶段。导出对非空 SQLite 
 | `3` | 导出未找到逻辑态。宿主可继续生成仅含配置及可选代理凭据的备份 |
 | `4` | 源路径或安装目标存在符号链接或异常类型 |
 | `5` | 复制、JSON、凭据文件或 SQLite 完整性校验失败，或 Chromium 安装失败 |
-| `6` | 恢复归档不可读、包含非白名单路径或类型，或没有可恢复的归档 |
+| `6` | 恢复归档不可读、应有的归档缺失、包含非白名单路径或类型，或没有可恢复的归档 |
 | `7` | 导出发现不可迁移的 Chromium `v11` 密钥环数据 |
 | `8` / `9` | Claude Code 资料超出解压大小 / 成员数上限 |
 | `10` / `11` | 浏览器资料超出解压大小 / 成员数上限 |

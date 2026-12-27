@@ -1403,6 +1403,37 @@ final class AccountBackupTests: XCTestCase {
         }
     }
 
+    /// The guest learns which archives must be there. Losing one keeps the environment marked as unfinished.
+    @MainActor
+    func testRestoreRequiresEveryChosenArchive() async throws {
+        for (index, (hasBrowser, wantsBrowser)) in [(true, true), (true, false), (false, true)].enumerated() {
+            let inspected = try await makeClaudeOnlyInspectedBackup(source: "need\(index)", includeBrowser: hasBrowser)
+            let targetID = AccountID("need-target-\(index)")!
+            var command: [String]?
+            do {
+                _ = try await AccountBackupCoordinator.restoreAccount(
+                    inspected: inspected,
+                    options: .init(displayName: "Need \(index)", targetID: targetID, allowHostDirect: false,
+                                   restoreBrowserState: wantsBrowser),
+                    store: store, expectedGuestBuild: "deadbeef",
+                    makeRuntime: { cfg in
+                        let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                        rt.execHandler = { cmd, _ in
+                            command = cmd
+                            return LogicalStateScripts.unsafeArchive
+                        }
+                        return rt
+                    })
+                XCTFail("expected a failure")
+            } catch {}
+            let browser = hasBrowser && wantsBrowser
+            XCTAssertEqual(command, LogicalStateScripts.restore(
+                dir: AccountBackupCoordinator.guestTransferDir, restoreBrowser: browser,
+                requireClaude: true, requireBrowser: browser))
+            XCTAssertTrue(store.isRestorePending(targetID))
+        }
+    }
+
     @MainActor
     func testFullDiskOnRestoreExplainsTheNextStep() async throws {
         let inspected = try await makeClaudeOnlyInspectedBackup(source: "fullsrc")

@@ -508,10 +508,13 @@ public enum LogicalStateScripts {
 
     /// Validates and extracts `claude-home.tgz` and (optionally) `chromium-profile.tgz` from `dir`
     /// into `$HOME`, enforcing strict path whitelists, no links/devices/traversal, size/entry caps,
-    /// JSON validity, and SQLite `PRAGMA quick_check`.
+    /// JSON validity, and SQLite `PRAGMA quick_check`. An archive the caller requires must be readable:
+    /// otherwise the script fails before touching the environment instead of restoring the other one only.
     public static func restore(
         dir: String,
         restoreBrowser: Bool = true,
+        requireClaude: Bool = false,
+        requireBrowser: Bool = false,
         maxBytes: UInt64 = defaultMaxArchiveBytes,
         maxEntries: Int = defaultMaxArchiveEntries
     ) -> [String] {
@@ -521,6 +524,8 @@ public enum LogicalStateScripts {
         umask 077
         SRC=\(shellQuote(dir))
         DO_BROWSER=\(restoreBrowserFlag)
+        NEED_CLAUDE=\(requireClaude ? "1" : "0")
+        NEED_BROWSER=\(requireBrowser ? "1" : "0")
         CLAUDE_TGZ="$SRC/\(claudeArchiveName)"
         BROWSER_TGZ="$SRC/\(browserArchiveName)"
         \(lockAndSweep)
@@ -788,7 +793,8 @@ public enum LogicalStateScripts {
         BROWSER_STAGE="$RSTAGE/browser"
         PROF="$HOME/.config/chromium"
 
-        if [ -e "$CLAUDE_TGZ" ]; then
+        # Both archives are unpacked and checked before either is installed.
+        if [ "$NEED_CLAUDE" = "1" ] || [ -e "$CLAUDE_TGZ" ]; then
           DID_WORK=1
           HAVE_CLAUDE_STAGE=1
           inspect_and_extract "$CLAUDE_TGZ" "$CLAUDE_STAGE" "claude"
@@ -802,7 +808,7 @@ public enum LogicalStateScripts {
           done
         fi
 
-        if [ "$DO_BROWSER" = "1" ] && [ -e "$BROWSER_TGZ" ]; then
+        if [ "$DO_BROWSER" = "1" ] && { [ "$NEED_BROWSER" = "1" ] || [ -e "$BROWSER_TGZ" ]; }; then
           DID_WORK=1
           HAVE_BROWSER_STAGE=1
           if [ -L "$HOME/.config" ] || [ -L "$PROF" ]; then exit \(unsafeSource); fi
