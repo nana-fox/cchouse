@@ -13,11 +13,15 @@ struct PreferencesSheet: View {
     var previewCLIStatus: CLIInstaller.Status? = nil
     var previewUsage: MaintenanceCenter.DiskReport? = nil
     var previewRelayPresets: [RelayPresetSummary]? = nil
+    var previewLinkCopies: [BackupLinkDownloadStore.LocalCopy]? = nil
 
     @State private var renamingPresetID: UUID? = nil
     @State private var renameDraft = ""
     @State private var presetActionError: String? = nil
     @State private var defaultError: String?
+    @State private var linkCopies: [BackupLinkDownloadStore.LocalCopy] = []
+    @State private var copyToDelete: BackupLinkDownloadStore.LocalCopy?
+    @State private var linkCopyError: String?
 
     var body: some View {
         CCSheet("设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
@@ -72,6 +76,9 @@ struct PreferencesSheet: View {
             if !relayPresets.isEmpty {
                 CCGroupBox { relayPresetsSection }
             }
+            if !shownLinkCopies.isEmpty || linkCopyError != nil {
+                CCGroupBox { linkCopiesSection }
+            }
             usageRow
         } footer: {
             Spacer()
@@ -80,7 +87,14 @@ struct PreferencesSheet: View {
         .onAppear {
             model.clearCLIError()
             model.refreshDiskUsage()
+            reloadLinkCopies()
         }
+        .alert(copyToDelete.map(Self.deleteCopyTitle) ?? "",
+               isPresented: Binding(get: { copyToDelete != nil }, set: { if !$0 { copyToDelete = nil } }),
+               presenting: copyToDelete) { copy in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { deleteLinkCopy(copy) }
+        } message: { Text(Self.deleteCopyMessage($0)) }
     }
 
     private func sectionTitle(_ title: String) -> some View {
@@ -227,6 +241,74 @@ struct PreferencesSheet: View {
         .font(.cc(.footnote))
         .foregroundStyle(Palette.ink2)
         .padding(.horizontal, 2)
+    }
+
+    private var shownLinkCopies: [BackupLinkDownloadStore.LocalCopy] { previewLinkCopies ?? linkCopies }
+
+    /// Copies left by links that were never fully restored. Nothing here is deleted without a confirmation.
+    @ViewBuilder private var linkCopiesSection: some View {
+        Text(Self.linkCopiesTitle)
+            .font(.cc(.footnote, weight: .medium))
+            .foregroundStyle(Palette.ink2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, 6)
+        ForEach(Array(shownLinkCopies.enumerated()), id: \.element.id) { index, copy in
+            if index > 0 { CCGroupDivider() }
+            CCSettingsRow(title: "链接尾号 \(copy.linkTail)", subtitle: Self.linkCopyDetail(copy)) {
+                Button("删除…") {
+                    linkCopyError = nil
+                    copyToDelete = copy
+                }
+                .buttonStyle(.ccLinkQuiet)
+                .disabled(model.backupCopiesInUse)
+                .help(model.backupCopiesInUse ? AppModel.backupCopiesBusy : "")
+                .accessibilityLabel("删除尾号 \(copy.linkTail) 的备份副本")
+            }
+        }
+        if let linkCopyError {
+            NoteBox(tone: .red, text: linkCopyError)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+        }
+    }
+
+    static let linkCopiesTitle = "从链接下载的备份副本"
+
+    static func linkCopyDetail(_ copy: BackupLinkDownloadStore.LocalCopy) -> String {
+        let size = DiskUsage.format(Int64(clamping: copy.bytes))
+        switch copy.progress {
+        case .downloaded:
+            return "\(size) · \(ExportBackupSheet.formatExpiryDate(copy.modified))下载 · 可用原链接和密码尝试恢复"
+        case .mismatched: return "\(size) · 与原备份大小不符，可能已损坏"
+        case .unchecked: return "\(size) · 已收齐，尚未核对 · 可用原链接和密码继续"
+        case .partial(let total):
+            let progress = total.map { "已下载 \(size)，共 \(DiskUsage.format(Int64(clamping: $0)))" } ?? "已下载 \(size)"
+            return "\(progress) · 可用原链接尝试继续"
+        }
+    }
+
+    static func deleteCopyTitle(_ copy: BackupLinkDownloadStore.LocalCopy) -> String {
+        "删除尾号 \(copy.linkTail) 的备份副本？"
+    }
+
+    static func deleteCopyMessage(_ copy: BackupLinkDownloadStore.LocalCopy) -> String {
+        switch copy.progress {
+        case .partial: return "已下载的部分无法找回，原链接可能已不能重新下载。"
+        case .mismatched: return "这份文件与原备份大小不符，可能已损坏或被换过。删除后无法找回。"
+        case .downloaded, .unchecked: break
+        }
+        return "备份链接只能下载一次，这可能是唯一一份。删除后无法用原链接找回其中的资料。"
+    }
+
+    private func reloadLinkCopies() {
+        linkCopies = BackupLinkDownloadStore(paths: model.store.paths).localCopies()
+    }
+
+    private func deleteLinkCopy(_ copy: BackupLinkDownloadStore.LocalCopy) {
+        do { try model.deleteLinkCopy(copy) } catch { linkCopyError = UserErrorFormatter.prefixed("删除失败", error) }
+        reloadLinkCopies()
     }
 
     @ViewBuilder private var relayPresetsSection: some View {

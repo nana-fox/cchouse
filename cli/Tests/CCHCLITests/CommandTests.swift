@@ -23,6 +23,23 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(forced.command, .claude(["-T"]))
     }
 
+    /// The guest has only the C locales: anything else would make bash warn on every start.
+    func testMacLocaleBecomesOneTheGuestHas() throws {
+        for (mac, guest) in [
+            (["LANG": "zh_CN.UTF-8", "LC_ALL": "zh_CN.UTF-8"], ["LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"]),
+            (["LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"], ["LANG": "C.UTF-8", "LC_CTYPE": "C.UTF-8"]),
+            (["LANG": "C", "LC_CTYPE": "UTF-8"], ["LANG": "C", "LC_CTYPE": "C.UTF-8"]),
+            (["LANG": "C", "LC_ALL": "zh_CN.UTF-8"], ["LANG": "C", "LC_ALL": "C.UTF-8"]),
+            (["LANG": "C.UTF-8", "LC_ALL": "POSIX", "LC_CTYPE": ""], ["LANG": "C.UTF-8", "LC_ALL": "POSIX", "LC_CTYPE": ""]),
+            (["COLORTERM": "truecolor"], ["COLORTERM": "truecolor"]),
+        ] {
+            for argv in [["cch", "fixture"], ["cch", "claude"]] {
+                let invocation = try Command.Invocation(argv: argv, environment: mac, stdinIsTTY: true, stdoutIsTTY: true)
+                XCTAssertEqual(invocation.session(cols: 80, rows: 24, hostCwd: "/repo")?.env, guest)
+            }
+        }
+    }
+
     func testPipeDefaultsAndTopLevelOptions() throws {
         func session(_ args: [String], stdin: Bool, stdout: Bool) throws -> AttachV2 {
             let invocation = try Command.Invocation(argv: ["cch"] + args, environment: [:], stdinIsTTY: stdin, stdoutIsTTY: stdout)

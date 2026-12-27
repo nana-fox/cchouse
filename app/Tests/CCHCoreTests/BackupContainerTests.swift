@@ -265,7 +265,31 @@ final class BackupContainerTests: XCTestCase {
         let truncated = validData.prefix(streamStart + chunkFrameSize)
         let truncatedURL = try makeFile("truncated.cchbackup", data: truncated)
         XCTAssertThrowsError(try BackupContainer.open(at: truncatedURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s5"))) {
-            XCTAssertEqual($0 as? BackupContainer.Error, .invalidFormat("末块长度异常"))
+            XCTAssertEqual($0 as? BackupContainer.Error, .truncated)
+        }
+
+        // 5b. Cut anywhere, the message says what to do next.
+        for (index, length) in [0, 6, 20, streamStart, streamStart + 2, validData.count / 2, validData.count - 1].enumerated() {
+            let cutURL = try makeFile("cut-\(index).cchbackup", data: validData.prefix(length))
+            XCTAssertThrowsError(try BackupContainer.open(at: cutURL, passphrase: pass,
+                                                          stagingDirectory: tmpRoot.appendingPathComponent("cut-\(index)"))) {
+                XCTAssertEqual($0 as? BackupContainer.Error, .truncated, "\(length)")
+                let message = UserErrorFormatter.message($0)
+                XCTAssertTrue(message.contains("不完整") && message.contains("重新导出"), message)
+            }
+        }
+        XCTAssertThrowsError(try BackupContainer.open(at: tmpRoot.appendingPathComponent("moved-away.cchbackup"), passphrase: pass,
+                                                      stagingDirectory: tmpRoot.appendingPathComponent("moved"))) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .unreadable)
+        }
+
+        // 5c. Unpacking on this Mac fails: the message must not blame the backup file.
+        let blocked = tmpRoot.appendingPathComponent("blocked", isDirectory: true)
+        try FileManager.default.createDirectory(at: blocked.appendingPathComponent("claude-home.tgz"), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try BackupContainer.open(at: backupURL, passphrase: pass, stagingDirectory: blocked)) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .stagingFailed)
+            let message = UserErrorFormatter.message($0)
+            XCTAssertTrue(message.contains("存放环境的磁盘") && !message.contains("备份文件") && !message.contains("exists"), message)
         }
 
         // 6. Trailing garbage byte after final chunk

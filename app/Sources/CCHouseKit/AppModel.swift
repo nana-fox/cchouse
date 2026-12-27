@@ -220,6 +220,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var activeBackupTransfers: [UUID: BackupTransferActivity] = [:]
+    @Published private var backupReads = 0
     private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
@@ -798,6 +799,19 @@ final class AppModel: ObservableObject {
     func endBackupTransfer(_ token: UUID) {
         guard activeBackupTransfers.removeValue(forKey: token) != nil else { return }
         anyChange.send()
+    }
+
+    /// Held from before a check or restore starts until its task has ended, also after its sheet was closed.
+    func beginBackupRead() { backupReads += 1 }
+    func endBackupRead() { backupReads -= 1 }
+    var backupCopiesInUse: Bool { backupReads > 0 || !activeBackupTransfers.isEmpty }
+
+    static let backupCopiesBusy = "正在下载或恢复备份，完成后才能删除。"
+
+    func deleteLinkCopy(_ copy: BackupLinkDownloadStore.LocalCopy) throws {
+        guard !backupCopiesInUse else { throw RuntimeError(Self.backupCopiesBusy) }
+        defer { refreshDiskUsage() }
+        try store.deleteBackupLinkCopy(copy)
     }
 
     func updateActivitySnapshot(forMenuQuit: Bool = false) -> AppUpdateActivitySnapshot {
@@ -1953,7 +1967,7 @@ final class AppModel: ObservableObject {
     @discardableResult
     func addFolder(_ snap: FolderSnapshot, to rt: AccountRuntime, sensitiveAck: Bool = false, alias: String? = nil) -> Bool {
         if rt.config.samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: rt.config.sharedFolders) {
-            dialog = .error(issue.description)
+            presentFollowUpDialog(.error(issue.description), for: rt)
             return false
         }
         do {
@@ -1964,8 +1978,12 @@ final class AppModel: ObservableObject {
                 showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
             }
             return true
+        } catch FolderCheckError.changed(let path) {
+            // Not in the list yet, so there is nothing to reauthorize.
+            presentFollowUpDialog(.error("文件夹「\((path as NSString).lastPathComponent)」刚被替换或移动，没有共享。请重新添加。"), for: rt)
+            return false
         } catch {
-            dialog = .error(UserErrorFormatter.prefixed("添加失败", error))
+            presentFollowUpDialog(.error(UserErrorFormatter.prefixed("添加失败", error)), for: rt)
             return false
         }
     }

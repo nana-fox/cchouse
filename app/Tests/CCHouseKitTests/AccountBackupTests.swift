@@ -1099,6 +1099,63 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertEqual(restoreHost?.exportSteps, ["attach", "detach", "sweep", "resume", "stop", "finish"])
     }
 
+    /// guestd answers in English; the user gets a reason and what to do next.
+    @MainActor
+    func testRestoreFailuresNameTheReasonAndNextStep() async throws {
+        enum Step { case pause, script, resume }
+        let cases: [(Step, Error, String)] = [
+            (.pause, GuestChannelError(message: "chromium processes did not exit"), "没有正常退出"),
+            (.pause, GuestChannelError(message: "chromium quit timed out"), "没有正常退出"),
+            (.pause, GuestChannelError(message: "chromium respawned during quiesce"), "又重新启动"),
+            (.pause, GuestChannelError(message: "browser_already_paused"), "另一项操作占用"),
+            (.pause, GuestChannelError(kind: .disconnected, message: "环境连接已断开"), "连接已断开"),
+            (.pause, GuestChannelError(kind: .timedOut, message: "环境响应超时"), "没有响应"),
+            (.pause, GuestChannelError(message: "some new guest error"), "未知错误"),
+            (.script, GuestExec.ExecError.connectionLost("环境命令连接中断"), "连接已断开"),
+            (.script, GuestExec.ExecError("spawn failed"), "未知错误"),
+            (.script, FrameError.unknownType(9), "无法识别环境返回的数据"),
+            (.script, POSIXError(.ENOSPC), "磁盘空间不足"),
+            (.resume, GuestChannelError(kind: .disconnected, message: "环境连接已断开"), "连接已断开"),
+            (.resume, GuestChannelError(message: "lease_expired_or_invalid"), "暂停已超时"),
+        ]
+        for (index, (step, failure, expected)) in cases.enumerated() {
+            let inspected = try await makeClaudeOnlyInspectedBackup(source: "why\(index)")
+            let targetID = AccountID("why-target-\(index)")!
+            do {
+                _ = try await AccountBackupCoordinator.restoreAccount(
+                    inspected: inspected,
+                    options: .init(displayName: "Why \(index)", targetID: targetID, allowHostDirect: false, restoreBrowserState: false),
+                    store: store, expectedGuestBuild: "deadbeef",
+                    makeRuntime: { cfg in
+                        let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                        switch step {
+                        case .pause: rt.pauseError = failure
+                        case .script: rt.execHandler = { _, _ in throw failure }
+                        case .resume: rt.execHandler = { _, _ in 0 }; rt.resumeError = failure
+                        }
+                        return rt
+                    })
+                XCTFail("expected a failure: \(expected)")
+            } catch {
+                guard case .accountCreated(targetID, let message) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                    return XCTFail("\(error)")
+                }
+                XCTAssertTrue(message.contains(expected), message)
+                XCTAssertTrue(message.contains("另建一个环境"), message)
+                XCTAssertFalse(message.contains("操作未能完成"), message)
+                let raw = (failure as? GuestChannelError)?.message ?? String(describing: failure)
+                if !raw.contains("环境") { XCTAssertFalse(message.contains(raw), message) }
+            }
+            XCTAssertTrue(store.isRestorePending(targetID))
+        }
+        for error in [PluginStoreError.storeUnavailable, DesktopAppError.corruptState] as [Error] {
+            guard case .retry(let message?) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                return XCTFail("nothing was created: \(error)")
+            }
+            XCTAssertTrue(message.contains("未能创建新环境"), message)
+        }
+    }
+
     /// Issue #651: the 概览 warning stays away while the restore is running and shows for every unfinished one.
     @MainActor
     func testRestorePendingNoteShowsOnlyOnceTheRestoreHasStopped() async throws {

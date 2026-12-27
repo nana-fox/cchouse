@@ -549,6 +549,92 @@ struct BackupLinkDownloadStore: Sendable {
         try? FileManager.default.removeItem(at: directoryURL(for: linkID))
     }
 
+    /// One downloaded backup as listed for the user. `remove` deletes only exactly this content.
+    struct LocalCopy: Equatable, Identifiable, Sendable {
+        enum Progress: Equatable, Sendable {
+            case downloaded
+            /// Every byte arrived, but the checksum has not been compared yet.
+            case unchecked
+            case partial(total: UInt64?)
+            /// Not the size the link announced: damaged, or not the file that was downloaded.
+            case mismatched
+        }
+
+        struct Stamp: Equatable, Sendable {
+            let inode: UInt64
+            let size: Int64
+            let modifiedSecs: Int
+            let modifiedNanos: Int
+        }
+
+        let id: String
+        /// The end of the link, enough to tell copies apart without showing the link itself.
+        let linkTail: String
+        let progress: Progress
+        let bytes: UInt64
+        let modified: Date
+        let directoryInode: UInt64
+        let files: [String: Stamp]
+    }
+
+    /// Lists without changing anything. A directory with unknown files, two backups, an unreadable state or a
+    /// name that does not belong to its link is left out, so it can never be deleted from here.
+    func localCopies() -> [LocalCopy] {
+        guard DataLayout.check(paths.root) == nil, let run = try? openRunDirectory(), let names = try? run.entries() else { return [] }
+        return names.filter { $0.hasPrefix(Self.dirPrefix) }
+            .compactMap { inspectCopy($0, in: run)?.copy }
+            .sorted { ($0.modified, $0.id) > ($1.modified, $1.id) }
+    }
+
+    /// Refuses when anything changed since `copy` was listed.
+    func remove(_ copy: LocalCopy) throws {
+        guard let run = try openRunDirectory(), let (current, dir) = inspectCopy(copy.id, in: run), current == copy else {
+            throw RuntimeError("这份副本已有变化，没有删除。请重新打开设置后再试。")
+        }
+        // The state goes last: an interrupted delete still leaves a directory the next listing understands.
+        for name in copy.files.keys.sorted(by: { $0 != Self.stateFileName && $1 == Self.stateFileName }) {
+            try dir.unlinkEntry(name)
+        }
+        guard unlinkat(run.fd, copy.id, AT_REMOVEDIR) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private func openRunDirectory() throws -> FileOps.PrivateDirectory? {
+        try FileOps.PrivateDirectory.openTrustedRoot(paths.root, create: false)?.openDirectory("run", mode: 0o700)
+    }
+
+    private func inspectCopy(_ name: String, in run: FileOps.PrivateDirectory) -> (copy: LocalCopy, dir: FileOps.PrivateDirectory)? {
+        guard let dir = try? run.openDirectory(name, mode: 0o700), let entries = try? dir.entries(),
+              Set(entries).isSubset(of: [Self.completeFileName, Self.partFileName, Self.stateFileName]),
+              let data = try? dir.readPrivate(Self.stateFileName, limit: 64 * 1024),
+              let state = try? Self.makeDecoder().decode(DownloadState.self, from: data),
+              BackupLinkURL.isValidLinkID(state.linkID), Self.directoryName(for: state.linkID) == name else { return nil }
+        var files: [String: LocalCopy.Stamp] = [:]
+        for entry in entries {
+            var st = stat()
+            guard fstatat(dir.fd, entry, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == geteuid(), st.st_nlink == 1 else { return nil }
+            files[entry] = .init(inode: UInt64(st.st_ino), size: Int64(st.st_size),
+                                 modifiedSecs: st.st_mtimespec.tv_sec, modifiedNanos: st.st_mtimespec.tv_nsec)
+        }
+        // One row stands for one backup, so a directory holding both files is not listed.
+        guard files.count == 2, let payload = files[Self.completeFileName] ?? files[Self.partFileName] else { return nil }
+        var st = stat()
+        guard fstat(dir.fd, &st) == 0 else { return nil }
+        let bytes = UInt64(max(payload.size, 0))
+        let complete = files[Self.completeFileName] != nil
+        let progress: LocalCopy.Progress
+        if let size = state.size, complete ? bytes != size : bytes > size {
+            progress = .mismatched
+        } else {
+            progress = complete ? .downloaded : state.size == bytes ? .unchecked : .partial(total: state.size)
+        }
+        return (LocalCopy(id: name, linkTail: String(state.linkID.suffix(6)), progress: progress, bytes: bytes,
+                          modified: Date(timeIntervalSince1970: TimeInterval(payload.modifiedSecs)),
+                          directoryInode: UInt64(st.st_ino), files: files), dir)
+    }
+
     /// Startup sweep (P0-A + P0-B + P0-2):
     /// 1. First try to promote any complete file or length==size `.part` to complete copy.
     /// 2. Never delete complete copies.

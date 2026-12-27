@@ -269,6 +269,34 @@ final class Stage2HostTests: XCTestCase {
         }
     }
 
+    /// SwiftUI clears the alert binding after the button action, which used to swallow the refusal.
+    func testRefusedFolderIsReportedAfterTheWarningCloses() async throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let folder = parent.appendingPathComponent("alpha")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let (root, model, rt) = try makeModel()
+        defer {
+            model.shutdownControl()
+            try? FileManager.default.removeItem(at: root)
+        }
+        for sensitive in [nil, FolderPolicy.Warning.sensitive("~/.ssh")] {
+            let shown = try FolderPolicy.inspect(folder.path)
+            let warning = try XCTUnwrap(OverviewSpec.FolderWarning(sensitive: sensitive, connected: true))
+            model.dialog = .folderWarning(rt, snapshot: shown, warning: warning, alias: "alpha")
+            try FileManager.default.moveItem(at: folder, to: parent.appendingPathComponent(UUID().uuidString))
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            XCTAssertFalse(model.addFolder(shown, to: rt, sensitiveAck: sensitive != nil, alias: "alpha"))
+            model.dialog = nil
+            let deadline = ContinuousClock.now + .seconds(2)
+            while model.dialog == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            guard case .error(let message)? = model.dialog else { return XCTFail("The refusal was not shown") }
+            XCTAssertTrue(message.contains("没有共享") && message.contains("重新添加"), message)
+            XCTAssertTrue(rt.config.sharedFolders.isEmpty)
+            model.dialog = nil
+        }
+    }
+
     func testTextAndInvalidTokenNeverReadImagePayload() async throws {
         try await withServer { fixture in
             let token = try await fixture.openTTY()
