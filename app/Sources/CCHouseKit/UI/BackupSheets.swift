@@ -988,10 +988,7 @@ final class RestoreFlow: ObservableObject {
     @Published var selectedURL: URL? {
         didSet {
             if let url = selectedURL {
-                if let prevLink = activeLinkID {
-                    replacedLinkIDs.insert(prevLink)
-                    activeLinkID = nil
-                }
+                activeLinkID = nil
                 sourceInput = url.lastPathComponent
                 sourceError = nil
             }
@@ -1012,9 +1009,8 @@ final class RestoreFlow: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
     private var isDismissed = false
-    /// P0-1: Track only the current link source and links explicitly replaced in this restore session.
+    /// The link the current backup came from, nil for a local file.
     private var activeLinkID: String?
-    private var replacedLinkIDs: Set<String> = []
 
     init(model: AppModel, phase: Phase = .pickFile, probeState: ProbeState = .idle,
          probeNode: @escaping ProbeNode = AccountBackupCoordinator.probeRestoreNode,
@@ -1102,9 +1098,6 @@ final class RestoreFlow: ObservableObject {
                 phase = .pickFile
                 return
             }
-            if let prevLink = activeLinkID, prevLink != parsed.linkID {
-                replacedLinkIDs.insert(prevLink)
-            }
             activeLinkID = parsed.linkID
             phase = .verifyingLink
             let client = linkClient
@@ -1179,10 +1172,7 @@ final class RestoreFlow: ObservableObject {
             return
         }
 
-        if let prevLink = activeLinkID {
-            replacedLinkIDs.insert(prevLink)
-            activeLinkID = nil
-        }
+        activeLinkID = nil
         let fileURL = selectedURL ?? URL(fileURLWithPath: trimmedSource)
         phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
         activeTask = Task {
@@ -1267,7 +1257,7 @@ final class RestoreFlow: ObservableObject {
         let probe = probeState.probe
         let store = model.store
         let targetMajor = model.localChromiumMajor
-        let linkIDsToClean = Set([activeLinkID].compactMap { $0 }).union(replacedLinkIDs)
+        let linkID = activeLinkID
         cancelProbe()
         phase = .restoring(inspected, .init(stage: .creatingAccount))
         activeTask = Task {
@@ -1278,7 +1268,7 @@ final class RestoreFlow: ObservableObject {
             do {
                 let config = try await AccountBackupCoordinator.restoreAccount(
                     inspected: inspected, options: opts, store: store, skipBackupNode: skipNode, probe: probe,
-                    targetBaseChromiumMajor: targetMajor, linkIDsToCleanOnSuccess: linkIDsToClean,
+                    targetBaseChromiumMajor: targetMajor, restoredLinkID: linkID,
                     makeRuntime: { [model] config in model.added(config) },
                     onProgress: { [self] progress in
                         if !isDismissed { phase = .restoring(inspected, progress) }

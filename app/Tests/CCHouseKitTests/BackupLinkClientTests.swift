@@ -1255,8 +1255,8 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertEqual(server.observedRequests.count, reqsAfterFirstProbe)
         XCTAssertEqual(try Data(contentsOf: completeURL), exactBackup)
 
-        // Complete copy is deleted only after removeCompleteCopies (restore success).
-        BackupLinkDownloadStore(paths: paths).removeCompleteCopies(for: [linkID])
+        // Complete copy is deleted only after removeCompleteCopy (restore success).
+        BackupLinkDownloadStore(paths: paths).removeCompleteCopy(for: linkID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: completeURL.path))
     }
 
@@ -1365,24 +1365,142 @@ final class BackupLinkClientTests: XCTestCase {
 
     // MARK: - Codex Review Regression Tests (P0 / P1 / P2)
 
-    func testRestoreSuccessOnlyCleansTargetAndReplacedCompleteCopies() throws {
-        // P0-1: A is sitting in preview, B succeeds, C was explicitly replaced -> A remains, B & C removed.
-        let dlStore = BackupLinkDownloadStore(paths: paths)
-        let data = try makeBackupData(payloadSize: 1024, passphrase: "p01-pass-1234")
-        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        for id in ["LinkA123456789012345", "LinkB123456789012345", "LinkC123456789012345"] {
-            let st = BackupLinkDownloadStore.DownloadState(
-                linkID: id, claimID: "c-\(id)", downloadToken: nil,
-                size: UInt64(data.count), sha256: sha, etag: "\"\(sha)\"",
-                expiresAt: Date().addingTimeInterval(3600)
-            )
-            try dlStore.saveState(st)
-            try data.write(to: dlStore.completeURL(for: id))
+    /// A model whose components are ready, so a restore can create environments. Its backups hold
+    /// configuration only and never start a VM.
+    @MainActor
+    private func makeReadyModel() throws -> AppModel {
+        let media = Data("fixture".utf8)
+        let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+        try media.write(to: paths.baseDisk)
+        try media.write(to: paths.baseEFI)
+        try BaseManifest(version: "13.20261204.1", diskID: hash, diskSHA256: hash,
+                         diskSize: UInt64(media.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
+        let version = "2.1.1"
+        let directory = paths.claudeVersionsDir.appendingPathComponent(version)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileOps.writeAtomically(media, to: directory.appendingPathComponent("claude"), mode: 0o700)
+        try Data((version + "\n").utf8).write(to: paths.claudeCurrentFile)
+        let model = try AppModel(paths: paths, secrets: nil)
+        XCTAssertTrue(model.canCreateAccount)
+        return model
+    }
+
+    @MainActor
+    private func waitForPhase(_ flow: RestoreFlow, line: UInt = #line, _ matches: (RestoreFlow.Phase) -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !matches(flow.phase), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        guard matches(flow.phase) else {
+            XCTFail("restore flow stuck at \(flow.phase)", line: line)
+            throw CancellationError()
         }
-        dlStore.removeCompleteCopies(for: ["LinkB123456789012345", "LinkC123456789012345"])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dlStore.completeURL(for: "LinkA123456789012345").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dlStore.completeURL(for: "LinkB123456789012345").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dlStore.completeURL(for: "LinkC123456789012345").path))
+    }
+
+    @MainActor
+    private func openPreview(_ flow: RestoreFlow, link linkID: String, passphrase: String,
+                             line: UInt = #line) async throws -> RestoreFlow.InspectedBackup {
+        flow.setSourceInput(server.baseURL.appendingPathComponent("b/\(linkID)").absoluteString)
+        return try await openPreview(flow, passphrase: passphrase, line: line)
+    }
+
+    @MainActor
+    private func openPreview(_ flow: RestoreFlow, passphrase: String, line: UInt = #line) async throws -> RestoreFlow.InspectedBackup {
+        flow.passphrase = passphrase
+        flow.inspectSelected()
+        try await waitForPhase(flow, line: line) { if case .preview = $0 { true } else { false } }
+        guard case .preview(let inspected) = flow.phase else { throw CancellationError() }
+        return inspected
+    }
+
+    @MainActor
+    private func restore(_ flow: RestoreFlow, _ inspected: RestoreFlow.InspectedBackup, name: String, line: UInt = #line) async throws {
+        flow.displayName = name
+        flow.startRestore(inspected)
+        try await waitForPhase(flow, line: line) { if case .ready = $0 { true } else { false } }
+    }
+
+    /// A link works once, so a downloaded copy may be the only one left. Restoring something else,
+    /// cancelling or failing keeps it, and it still restores without the service.
+    @MainActor
+    func testOnlyTheRestoredLinkCopyIsRemoved() async throws {
+        let model = try makeReadyModel()
+        defer { model.shutdownControl() }
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        func hasCopy(_ id: String) -> Bool { FileManager.default.fileExists(atPath: dlStore.completeURL(for: id).path) }
+        let localB = tmpRoot.appendingPathComponent("local-b.cchbackup")
+        try makeBackupData(payloadSize: 0, passphrase: "local-pass-b").write(to: localB)
+        let backupA = try makeBackupData(payloadSize: 0, passphrase: "link-pass-a")
+
+        enum Other: String, CaseIterable { case localFile, otherLink, cancelled, failed }
+        for (index, other) in Other.allCases.enumerated() {
+            let linkA = "LinkA\(index)23456789012345", linkB = "LinkB\(index)23456789012345"
+            server.seedActiveLink(linkID: linkA, payload: backupA)
+            let flow = RestoreFlow(model: model, linkClient: makeClient())
+            let inspectedA = try await openPreview(flow, link: linkA, passphrase: "link-pass-a")
+            XCTAssertTrue(hasCopy(linkA))
+
+            switch other {
+            case .localFile:
+                flow.reselectFile(inspectedA)
+                flow.selectedURL = localB
+                try await restore(flow, openPreview(flow, passphrase: "local-pass-b"), name: "Local B")
+            case .otherLink:
+                server.seedActiveLink(linkID: linkB, payload: try makeBackupData(payloadSize: 0, passphrase: "link-pass-b"))
+                flow.reselectFile(inspectedA)
+                try await restore(flow, openPreview(flow, link: linkB, passphrase: "link-pass-b"), name: "Link B")
+                XCTAssertFalse(hasCopy(linkB), "the restored copy is no longer needed")
+            case .cancelled:
+                flow.displayName = "Cancelled A"
+                flow.startRestore(inspectedA)
+                flow.cancelActive()
+                try await waitForPhase(flow) { if case .preview = $0 { true } else { false } }
+            case .failed:
+                let baseDisk = try Data(contentsOf: paths.baseDisk)
+                try FileManager.default.removeItem(at: paths.baseDisk)
+                flow.displayName = "Failed A"
+                flow.startRestore(inspectedA)
+                try await waitForPhase(flow) { if case .failed = $0 { true } else { false } }
+                try baseDisk.write(to: paths.baseDisk)
+            }
+            flow.dismiss()
+            XCTAssertTrue(hasCopy(linkA), other.rawValue)
+
+            // A later session restores A from the copy alone.
+            let requests = server.observedRequests.count
+            let later = RestoreFlow(model: model, linkClient: makeClient())
+            try await restore(later, openPreview(later, link: linkA, passphrase: "link-pass-a"), name: "Later A \(index)")
+            XCTAssertEqual(server.observedRequests.count, requests, other.rawValue)
+            XCTAssertFalse(hasCopy(linkA), other.rawValue)
+        }
+    }
+
+    /// The network that failed its check is left out of the new environment, so the copy still holds
+    /// something the user may want back.
+    @MainActor
+    func testCopyStaysWhenTheBackupNodeWasSkipped() async throws {
+        let model = try makeReadyModel()
+        defer { model.shutdownControl() }
+        let url = tmpRoot.appendingPathComponent("node.cchbackup")
+        try BackupContainer.seal(
+            manifest: .init(source: .init(appVersion: "0.1.27"),
+                            account: .init(suggestedID: AccountID("node")!, displayName: "Node", cpus: 2, memoryMiB: 2048,
+                                           network: .fixedNode, fixedNodeLocked: true, clipboardSync: true),
+                            contents: .init(hasProxySecret: true, hasClaudeState: false, hasBrowserState: false)),
+            secret: .init(exit: "socks5://fixture-user:fixture-password@192.0.2.40:1080"),
+            claudeArchiveURL: nil, browserArchiveURL: nil, passphrase: "node-pass-1", to: url)
+        let linkID = "NodeLink123456789012"
+        server.seedActiveLink(linkID: linkID, payload: try Data(contentsOf: url))
+        let copy = BackupLinkDownloadStore(paths: paths).completeURL(for: linkID)
+        for passes in [false, true] {
+            let flow = RestoreFlow(model: model, probeNode: { _, _ in
+                if passes { return BackupUXFixture.probe }
+                throw NodeProbeRunner.Failure(step: .connectivity, label: "失败", message: "fixture")
+            }, linkClient: makeClient())
+            let inspected = try await openPreview(flow, link: linkID, passphrase: "node-pass-1")
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !flow.canRestore(inspected), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            try await restore(flow, inspected, name: passes ? "Whole" : "Without Node")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: copy.path), !passes)
+        }
     }
 
     func testCleanOnStartupPreservesDirectoryOnReadOrRenameFailure() throws {

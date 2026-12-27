@@ -1434,6 +1434,30 @@ final class AccountBackupTests: XCTestCase {
         }
     }
 
+    /// Leaving the browser out, cancelling or failing keeps the downloaded copy of the link.
+    @MainActor
+    func testLinkCopyGoesOnlyAfterEverythingWasRestored() async throws {
+        let dlStore = BackupLinkDownloadStore(paths: store.paths)
+        let linkID = "GuestLink12345678901"
+        for (index, (browser, code)) in [(true, 0), (false, 0), (true, LogicalStateScripts.verifyFailed)].enumerated() {
+            try dlStore.ensureDirectory(for: linkID)
+            try Data("copy".utf8).write(to: dlStore.completeURL(for: linkID))
+            let inspected = try await makeClaudeOnlyInspectedBackup(source: "copy\(index)", includeBrowser: true)
+            _ = try? await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Copy \(index)", targetID: AccountID("copy-target-\(index)")!,
+                               allowHostDirect: false, restoreBrowserState: browser),
+                store: store, expectedGuestBuild: "deadbeef", restoredLinkID: linkID,
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.execHandler = { _, _ in code }
+                    return rt
+                })
+            XCTAssertEqual(store.isRestorePending(AccountID("copy-target-\(index)")!), code != 0)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: dlStore.completeURL(for: linkID).path), index != 0)
+        }
+    }
+
     @MainActor
     func testFullDiskOnRestoreExplainsTheNextStep() async throws {
         let inspected = try await makeClaudeOnlyInspectedBackup(source: "fullsrc")

@@ -110,7 +110,7 @@ extension AccountBackupCoordinator {
         probe: AccountConfig.Probe? = nil,
         targetBaseChromiumMajor: Int? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
-        linkIDsToCleanOnSuccess: Set<String> = [],
+        restoredLinkID: String? = nil,
         resourceLimits: VMResourcePlan.FrameworkLimits = .current,
         makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
@@ -143,6 +143,11 @@ extension AccountBackupCoordinator {
             parsedNode = nil
             restoredSecret = nil
         }
+
+        // A link works once. If anything was left out, its copy may be the only way to get that back.
+        let restoresEverything = restoreBrowser == (inspected.browserArchiveURL != nil)
+            && (restoredSecret != nil) == (inspected.fixedNodeSecret != nil)
+        let finishedLinkID = restoresEverything ? restoredLinkID : nil
 
         let needsGuestRestore = restoreClaude || restoreBrowser
         let resolvedResources = resolveRestoreResources(
@@ -181,7 +186,7 @@ extension AccountBackupCoordinator {
         let host = makeRuntime(config)
         guard needsGuestRestore else {
             inspected.cleanup()
-            BackupLinkDownloadStore(paths: store.paths).removeCompleteCopies(for: linkIDsToCleanOnSuccess)
+            if let finishedLinkID { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
             return config
         }
 
@@ -190,7 +195,7 @@ extension AccountBackupCoordinator {
             return try await restoreGuestState(
                 host: host, config: config, inspected: inspected, store: store,
                 restoreBrowser: restoreBrowser, expectedGuestBuild: expectedGuestBuild,
-                linkIDsToCleanOnSuccess: linkIDsToCleanOnSuccess, onProgress: onProgress
+                finishedLinkID: finishedLinkID, onProgress: onProgress
             )
         } catch {
             inspected.cleanup()
@@ -225,7 +230,7 @@ extension AccountBackupCoordinator {
         store: AccountStore,
         restoreBrowser: Bool,
         expectedGuestBuild: String?,
-        linkIDsToCleanOnSuccess: Set<String>,
+        finishedLinkID: String?,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void
     ) async throws -> AccountConfig {
         guard let permit = host.beginOperation(.restore) else {
@@ -338,7 +343,7 @@ extension AccountBackupCoordinator {
                 try store.clearRestorePending(config.id)
                 await cleanupGuestPhase()
                 inspected.cleanup()
-                BackupLinkDownloadStore(paths: store.paths).removeCompleteCopies(for: linkIDsToCleanOnSuccess)
+                if let finishedLinkID { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
                 return config
             } catch {
                 await cleanupGuestPhase()
