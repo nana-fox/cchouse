@@ -489,6 +489,63 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertNil(LogicalStateScripts.parseChromiumMajor("0.1.0"))
     }
 
+    func testRestoreClassifiesDestinationWriteAndCloseErrors() throws {
+        try runPython("""
+        import io, sys, tarfile
+        with tarfile.open(sys.argv[1], "w:gz") as tar:
+            entry = tarfile.TarInfo(".claude/fixture")
+            entry.size = 8192
+            tar.addfile(entry, io.BytesIO(b"x" * entry.size))
+        """, args: [shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName).path])
+
+        // Inject only into the install step and check the exit status of the entire restore command.
+        let original = LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false)
+        let marker = "install_staged_claude() {\n  python3 -I - \"$1\" \"$2\" <<'PY'\n"
+        let parts = original[2].components(separatedBy: marker)
+        guard parts.count == 2 else { return XCTFail("Expected one install_staged_claude block") }
+        let full = LogicalStateScripts.insufficientSpace
+        let failed = LogicalStateScripts.verifyFailed
+        let cases: [(String, String, Int32)] = [
+            ("ENOSPC", "", full), ("EIO", "", failed), ("EDQUOT", "", failed),
+            ("short-ENOSPC", "", full), ("short-EIO", "", failed),
+            ("ok", "ENOSPC", full), ("ok", "EIO", failed),
+            ("ENOSPC", "EIO", full), ("EIO", "ENOSPC", failed), ("zero", "ENOSPC", failed),
+        ]
+        for (write, close, expected) in cases {
+            let dest = tmpRoot.appendingPathComponent("dest-\(write)-\(close)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            let hook = """
+            import errno, os, sys
+            real_write, real_close = os.write, os.close
+            def target(fd):
+                return os.path.samestat(os.fstat(fd), os.stat(os.path.join(sys.argv[2], ".claude/fixture")))
+            def write(fd, data):
+                assert target(fd)
+                mode = "\(write)"
+                if mode.startswith("short-") and os.lseek(fd, 0, os.SEEK_CUR) == 0:
+                    return real_write(fd, data[:4096])
+                print("write", file=sys.stderr)
+                if mode == "ok":
+                    return real_write(fd, data)
+                if mode == "zero":
+                    return 0
+                raise OSError(getattr(errno, mode.split("-")[-1]), "simulated write error")
+            def close(fd):
+                assert target(fd)
+                real_close(fd)
+                print("close", file=sys.stderr)
+                if "\(close)":
+                    raise OSError(getattr(errno, "\(close)"), "simulated close error")
+            os.write, os.close = write, close
+            """
+            var command = original
+            command[2] = parts[0] + marker + hook + "\n" + parts[1]
+            let result = try runShell(command, home: dest)
+            XCTAssertEqual(result.code, expected, "\(write)/\(close): \(result.stderr)")
+            XCTAssertEqual(result.stderr, "write\nclose\n", "\(write)/\(close)")
+        }
+    }
+
     func testInstallStagedClaudeHandlesShortOsWritesWithoutTruncation() throws {
         let restoreScript = LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false)[2]
         let marker = "install_staged_claude() {\n  python3 -I - \"$1\" \"$2\" <<'PY'\n"

@@ -526,8 +526,11 @@ public enum LogicalStateScripts {
 
         install_staged_claude() {
           python3 -I - "$1" "$2" <<'PY'
-        import os, shutil, stat, sys
+        import errno, os, shutil, stat, sys
         src_root, dst_root = sys.argv[1], sys.argv[2]
+
+        def fail_write(error):
+            sys.exit(\(insufficientSpace) if error.errno == errno.ENOSPC else \(verifyFailed))
 
         def _fail(_err):
             sys.exit(\(verifyFailed))
@@ -586,12 +589,21 @@ public enum LogicalStateScripts {
                                 break
                             view = memoryview(buf)
                             while view:
-                                written = os.write(fd, view)
+                                try:
+                                    written = os.write(fd, view)
+                                except OSError as error:
+                                    fail_write(error)
                                 if written <= 0:
                                     sys.exit(\(verifyFailed))
                                 view = view[written:]
                 finally:
-                    os.close(fd)
+                    # A delayed write error on close must not replace the original failure.
+                    failed = sys.exc_info()[0] is not None
+                    try:
+                        os.close(fd)
+                    except OSError as error:
+                        if not failed:
+                            fail_write(error)
         PY
         }
 
