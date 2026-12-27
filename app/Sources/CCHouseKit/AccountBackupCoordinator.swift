@@ -49,7 +49,18 @@ enum AccountBackupCoordinator {
         }.value
     }
 
-    static func archiveLimitError(_ code: Int32) -> BackupError? {
+    /// Runs an export or restore script. The timeout shared by all guest commands names no next step.
+    @MainActor
+    static func runScript(_ command: [String], on host: any BackupAccountHost, timeoutReason: String) async throws -> Int32 {
+        do {
+            return try await host.execGuest(command, timeout: TimeInterval(guestCommandTimeoutSecs))
+        } catch let error as GuestExec.ExecError where error.description == "环境命令超时" {
+            throw BackupError.guestFailed(timeoutReason)
+        }
+    }
+
+    /// Reasons that name the kind of data and the next step, shared by export and restore.
+    static func scriptError(_ code: Int32) -> BackupError? {
         let limit: String
         switch code {
         case LogicalStateScripts.claudeTooLarge, LogicalStateScripts.browserTooLarge:
@@ -64,6 +75,18 @@ enum AccountBackupCoordinator {
             return .guestFailed("Claude Code 资料中有文件或文件夹的路径过长，无法恢复到其他环境。请在原环境中缩短名称或减少文件夹层级后重新导出。")
         case LogicalStateScripts.browserPathTooLong:
             return .guestFailed("浏览器资料中有文件或文件夹的路径过长，无法恢复到其他环境。请在原环境中清理不需要的网站数据或扩展后重新导出。")
+        case LogicalStateScripts.claudeKeepsChanging:
+            return .guestFailed("Claude Code 资料在导出期间一直有文件被改名或移动，无法保证完整。请先结束正在运行的任务，或关闭环境后重新导出。")
+        case LogicalStateScripts.sourceDiskFull:
+            return .guestFailed("原环境的磁盘空间不足，无法整理要备份的资料。请在原环境中清理空间后重新导出。")
+        case LogicalStateScripts.hostDiskFull:
+            return .guestFailed("Mac 磁盘空间不足，无法整理要备份的资料。请清理 Mac 的空间后重新导出。")
+        case LogicalStateScripts.claudeUnreadable, LogicalStateScripts.browserUnreadable:
+            let kind = code == LogicalStateScripts.claudeUnreadable ? "Claude Code" : "浏览器"
+            return .guestFailed("读取备份中的\(kind)资料时出错，备份本身不一定有问题。请用同一份备份重试，仍然失败时检查 Mac 的磁盘，或换一份备份。")
+        case LogicalStateScripts.claudeDamaged, LogicalStateScripts.browserDamaged:
+            let kind = code == LogicalStateScripts.claudeDamaged ? "Claude Code" : "浏览器"
+            return .guestFailed("备份中的\(kind)资料已损坏，用同一份备份重试仍会失败。请换一份备份，或在原环境重新导出。")
         default:
             return nil
         }
@@ -251,7 +274,7 @@ enum AccountBackupCoordinator {
             case .guestFailed(let reason):
                 return reason
             case .createdButGuestRestoreIncomplete(_, let name, let cancelled, let reason):
-                let tail = "可前往该环境查看；如需完整登录态，请删除该环境后重新从备份恢复。"
+                let tail = "请从备份另建一个环境，核对资料无误后，再决定是否删除这个未完成的环境。"
                 if cancelled {
                     return "环境「\(name)」已创建，但登录态恢复已取消。\(tail)"
                 }
@@ -274,7 +297,7 @@ enum AccountBackupCoordinator {
             return .accountCreated(id, message: "\(error)")
         }
         if error is CancellationError { return .retry(message: nil) }
-        return .retry(message: "\(error)")
+        return .retry(message: UserErrorFormatter.message(error))
     }
 
     static func expectedGuestBuild(bundle: Bundle = .main) -> String? {

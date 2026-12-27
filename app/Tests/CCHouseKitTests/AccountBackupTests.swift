@@ -355,6 +355,9 @@ final class AccountBackupTests: XCTestCase {
             (LogicalStateScripts.browserCompressedTooLarge, "浏览器", "压缩后超过 1 GiB"),
             (LogicalStateScripts.claudePathTooLong, "Claude Code", "路径过长"),
             (LogicalStateScripts.browserPathTooLong, "浏览器", "路径过长"),
+            (LogicalStateScripts.claudeKeepsChanging, "Claude Code", "改名或移动"),
+            (LogicalStateScripts.sourceDiskFull, "原环境的磁盘", "空间不足"),
+            (LogicalStateScripts.hostDiskFull, "Mac 磁盘", "空间不足"),
         ] {
             for link in [false, true] {
                 let host = FakeBackupHost(config: config, vmState: .running)
@@ -1036,7 +1039,7 @@ final class AccountBackupTests: XCTestCase {
             }
             XCTAssertEqual(id, targetID)
             XCTAssertTrue(message.contains("「Fail Target」已创建"), message)
-            XCTAssertTrue(message.contains("删除该环境后重新从备份恢复"), message)
+            XCTAssertTrue(message.contains("另建一个环境") && message.contains("再决定是否删除"), message)
         }
         XCTAssertTrue(store.isRestorePending(targetID))
         XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "staging must be released")
@@ -1434,24 +1437,133 @@ final class AccountBackupTests: XCTestCase {
         }
     }
 
+    /// Leaving the browser out, cancelling or failing keeps the downloaded copy of the link.
     @MainActor
-    func testFullDiskOnRestoreExplainsTheNextStep() async throws {
-        let inspected = try await makeClaudeOnlyInspectedBackup(source: "fullsrc")
-        do {
-            _ = try await AccountBackupCoordinator.restoreAccount(
+    func testLinkCopyGoesOnlyAfterEverythingWasRestored() async throws {
+        let dlStore = BackupLinkDownloadStore(paths: store.paths)
+        let linkID = "GuestLink12345678901"
+        for (index, (browser, code)) in [(true, 0), (false, 0), (true, LogicalStateScripts.verifyFailed), (true, 0)].enumerated() {
+            try dlStore.ensureDirectory(for: linkID)
+            try Data("copy".utf8).write(to: dlStore.completeURL(for: linkID))
+            let inspected = try await makeClaudeOnlyInspectedBackup(source: "copy\(index)", includeBrowser: true)
+            _ = try? await AccountBackupCoordinator.restoreAccount(
                 inspected: inspected,
-                options: .init(displayName: "Full", targetID: AccountID("full-target")!, allowHostDirect: false, restoreBrowserState: true),
-                store: store, expectedGuestBuild: "deadbeef",
+                options: .init(displayName: "Copy \(index)", targetID: AccountID("copy-target-\(index)")!,
+                               allowHostDirect: false, restoreBrowserState: browser),
+                store: store, expectedGuestBuild: "deadbeef", restoredLinkID: linkID,
                 makeRuntime: { cfg in
                     let rt = FakeBackupHost(config: cfg, vmState: .stopped)
-                    rt.execHandler = { _, _ in LogicalStateScripts.insufficientSpace }
+                    rt.execHandler = { _, _ in code }
+                    // The last run is cancelled when only shutting down the temporary boot is left.
+                    if index == 3 { rt.onStop = { rt.cancelHandler?() } }
                     return rt
                 })
+            XCTAssertEqual(store.isRestorePending(AccountID("copy-target-\(index)")!), code != 0)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: dlStore.completeURL(for: linkID).path), index != 0)
+        }
+    }
+
+    /// The disk failed after the file was in place: not a success, and the file stays for checking.
+    @MainActor
+    func testUnconfirmedSaveIsNotReportedAsSuccess() async throws {
+        let config = try store.create(id: AccountID("unsynced")!, displayName: "Unsynced", network: .offline,
+                                      node: nil, secret: nil, probe: nil)
+        let host = FakeBackupHost(config: config, vmState: .running)
+        host.execHandler = { _, share in
+            try Self.writeManifest(in: share)
+            return LogicalStateScripts.nothingToKeep
+        }
+        let destination = root.appendingPathComponent("unsynced.cchbackup")
+        do {
+            try await AccountBackupCoordinator.exportAccount(
+                host: host, store: store, passphrase: UUID().uuidString, includeProxySecret: false, destinationURL: destination,
+                syncFolder: { _ in throw BackupContainer.Error.unconfirmedSave })
             XCTFail("expected a failure")
         } catch {
             let message = UserErrorFormatter.message(error)
-            for part in ["磁盘空间不足", "同一份备份", "精简资料并重新导出", "删除该环境"] {
-                XCTAssertTrue(message.contains(part), message)
+            XCTAssertTrue(message.contains("无法确认是否保存妥当") && message.contains("另存到其他磁盘"), message)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertNil(host.currentPermit)
+    }
+
+    /// Uses the real timeout, so a change of its shared wording shows up here.
+    @MainActor
+    func testScriptTimeoutsNameTheNextStep() async throws {
+        func timeOut(_ command: [String], _ share: URL?) async throws -> Int32 {
+            try await withCheckedThrowingContinuation { continuation in
+                GuestExec().begin(timeout: 0) { continuation.resume(with: $0.map(Int32.init)) }
+            }
+        }
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "slowsrc")
+        let host = FakeBackupHost(config: try store.load(AccountID("slowsrc")!), vmState: .running)
+        host.execHandler = timeOut
+        let destination = root.appendingPathComponent("slow.cchbackup")
+        do {
+            try await AccountBackupCoordinator.exportAccount(
+                host: host, store: store, passphrase: UUID().uuidString, includeProxySecret: false, destinationURL: destination)
+            XCTFail("expected a timeout")
+        } catch {
+            let message = UserErrorFormatter.message(error)
+            XCTAssertTrue(message.contains("超过 10 分钟") && message.contains("没有生成备份") && message.contains("重新导出"), message)
+        }
+        XCTAssertTrue(host.exportSteps.contains("sweep"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Slow Target", targetID: AccountID("slow-target")!, allowHostDirect: false, restoreBrowserState: true),
+                store: store, expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.execHandler = timeOut
+                    return rt
+                })
+            XCTFail("expected a timeout")
+        } catch {
+            let message = UserErrorFormatter.message(error)
+            XCTAssertTrue(message.contains("超过 10 分钟") && message.contains("用同一份备份重试") && message.contains("另建一个环境"), message)
+        }
+        XCTAssertTrue(store.isRestorePending(AccountID("slow-target")!))
+    }
+
+    /// Also when taking the transfer share away fails afterwards: that is not what the user has to fix.
+    @MainActor
+    func testRestoreFailureNamesTheCauseAndTheNextStep() async throws {
+        let cases: [(Int32, [String])] = [
+            (LogicalStateScripts.insufficientSpace, ["新环境的磁盘空间不足", "精简资料并重新导出"]),
+            (LogicalStateScripts.unsafeArchive, ["不允许的文件路径或类型", "已拒绝写入", "重新导出"]),
+            (LogicalStateScripts.claudeUnreadable, ["读取备份中的Claude Code资料时出错", "用同一份备份重试", "检查 Mac 的磁盘"]),
+            (LogicalStateScripts.browserUnreadable, ["读取备份中的浏览器资料时出错", "用同一份备份重试", "检查 Mac 的磁盘"]),
+            (LogicalStateScripts.claudeDamaged, ["备份中的Claude Code资料已损坏", "换一份备份"]),
+            (LogicalStateScripts.browserDamaged, ["备份中的浏览器资料已损坏", "换一份备份"]),
+        ]
+        for (code, parts) in cases {
+            for detachFails in [false, true] {
+                let name = "cause-\(code)-\(detachFails)"
+                let inspected = try await makeClaudeOnlyInspectedBackup(source: name)
+                var restoreHost: FakeBackupHost?
+                do {
+                    _ = try await AccountBackupCoordinator.restoreAccount(
+                        inspected: inspected,
+                        options: .init(displayName: name, targetID: AccountID("target-" + name)!, allowHostDirect: false, restoreBrowserState: true),
+                        store: store, expectedGuestBuild: "deadbeef",
+                        makeRuntime: { cfg in
+                            let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                            rt.execHandler = { _, _ in code }
+                            if detachFails { rt.detachError = POSIXError(.EIO) }
+                            restoreHost = rt
+                            return rt
+                        })
+                    XCTFail("expected a failure")
+                } catch {
+                    let message = UserErrorFormatter.message(error)
+                    for part in parts + ["从备份另建一个环境", "核对资料无误后，再决定是否删除"] {
+                        XCTAssertTrue(message.contains(part), message)
+                    }
+                }
+                XCTAssertEqual(restoreHost?.vmState, .stopped)
+                XCTAssertNil(restoreHost?.currentShareDir)
             }
         }
     }

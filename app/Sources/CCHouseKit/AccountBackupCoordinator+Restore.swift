@@ -110,7 +110,7 @@ extension AccountBackupCoordinator {
         probe: AccountConfig.Probe? = nil,
         targetBaseChromiumMajor: Int? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
-        linkIDsToCleanOnSuccess: Set<String> = [],
+        restoredLinkID: String? = nil,
         resourceLimits: VMResourcePlan.FrameworkLimits = .current,
         makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
@@ -143,6 +143,11 @@ extension AccountBackupCoordinator {
             parsedNode = nil
             restoredSecret = nil
         }
+
+        // A link works once. If anything was left out, its copy may be the only way to get that back.
+        let restoresEverything = restoreBrowser == (inspected.browserArchiveURL != nil)
+            && (restoredSecret != nil) == (inspected.fixedNodeSecret != nil)
+        let finishedLinkID = restoresEverything ? restoredLinkID : nil
 
         let needsGuestRestore = restoreClaude || restoreBrowser
         let resolvedResources = resolveRestoreResources(
@@ -181,7 +186,7 @@ extension AccountBackupCoordinator {
         let host = makeRuntime(config)
         guard needsGuestRestore else {
             inspected.cleanup()
-            BackupLinkDownloadStore(paths: store.paths).removeCompleteCopies(for: linkIDsToCleanOnSuccess)
+            if let finishedLinkID { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
             return config
         }
 
@@ -190,7 +195,7 @@ extension AccountBackupCoordinator {
             return try await restoreGuestState(
                 host: host, config: config, inspected: inspected, store: store,
                 restoreBrowser: restoreBrowser, expectedGuestBuild: expectedGuestBuild,
-                linkIDsToCleanOnSuccess: linkIDsToCleanOnSuccess, onProgress: onProgress
+                finishedLinkID: finishedLinkID, onProgress: onProgress
             )
         } catch {
             inspected.cleanup()
@@ -213,7 +218,7 @@ extension AccountBackupCoordinator {
         case .leaseInvalidated?:
             return "内置浏览器暂停已超时或环境中途重启，无法确认登录状态已完整写入。"
         default:
-            return "\(error)"
+            return UserErrorFormatter.message(error)
         }
     }
 
@@ -225,7 +230,7 @@ extension AccountBackupCoordinator {
         store: AccountStore,
         restoreBrowser: Bool,
         expectedGuestBuild: String?,
-        linkIDsToCleanOnSuccess: Set<String>,
+        finishedLinkID: String?,
         onProgress: @escaping @MainActor (RestoreProgress) -> Void
     ) async throws -> AccountConfig {
         guard let permit = host.beginOperation(.restore) else {
@@ -302,22 +307,28 @@ extension AccountBackupCoordinator {
                 try await host.attachTransferShare(inspected.stagingDir, readOnly: true)
 
                 guestScriptPending = true
-                let exitCode = try await host.execGuest(
+                let exitCode = try await runScript(
                     LogicalStateScripts.restore(
                         dir: guestTransferDir, restoreBrowser: restoreBrowser,
-                        requireClaude: inspected.claudeArchiveURL != nil, requireBrowser: restoreBrowser),
-                    timeout: TimeInterval(guestCommandTimeoutSecs)
+                        requireClaude: inspected.claudeArchiveURL != nil, requireBrowser: restoreBrowser), on: host,
+                    timeoutReason: "写入资料超过 \(guestCommandTimeoutSecs / 60) 分钟，已停止。请先关闭其他正在运行的环境，再用同一份备份重试。"
                 )
                 guestScriptPending = false
-                try await host.attachTransferShare(nil, readOnly: true)
-                shareAttached = false
+                do {
+                    try await host.attachTransferShare(nil, readOnly: true)
+                    shareAttached = false
+                } catch {
+                    // Why the script failed matters more. The cleanup detaches again or stops the VM.
+                    guard exitCode != 0 else { throw error }
+                    NSLog("cchouse: restore share detach failed after script exit %d", exitCode)
+                }
 
-                if let error = archiveLimitError(exitCode) { throw error }
+                if let error = scriptError(exitCode) { throw error }
                 switch exitCode {
                 case 0:
                     break
                 case LogicalStateScripts.unsafeArchive:
-                    throw BackupError.guestFailed("备份归档路径或文件类型校验未通过，已拒绝写入。")
+                    throw BackupError.guestFailed("备份中有不允许的文件路径或类型，已拒绝写入。请换一份备份，或在原环境重新导出。")
                 case LogicalStateScripts.verifyFailed:
                     throw BackupError.guestFailed("恢复后登录态完整性校验失败。")
                 default:
@@ -338,7 +349,8 @@ extension AccountBackupCoordinator {
                 try store.clearRestorePending(config.id)
                 await cleanupGuestPhase()
                 inspected.cleanup()
-                BackupLinkDownloadStore(paths: store.paths).removeCompleteCopies(for: linkIDsToCleanOnSuccess)
+                // Cancelled while the environment was shutting down: it is complete, but the copy stays.
+                if let finishedLinkID, !Task.isCancelled { BackupLinkDownloadStore(paths: store.paths).removeCompleteCopy(for: finishedLinkID) }
                 return config
             } catch {
                 await cleanupGuestPhase()

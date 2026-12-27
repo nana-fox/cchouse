@@ -473,7 +473,7 @@ struct BackupLinkDownloadStore: Sendable {
                     return .complete(complete)
                 }
                 // Corrupt complete copy on disk -> keep untouched unless explicitly replaced (P0-2).
-                throw POSIXError(.EIO)
+                throw BackupLinkError.corruptDownloadUnrecoverable
             } else {
                 return .complete(complete)
             }
@@ -542,15 +542,11 @@ struct BackupLinkDownloadStore: Sendable {
         try? FileManager.default.removeItem(at: directoryURL(for: linkID))
     }
 
-    /// P0-1: Delete ONLY the specific complete copies for the restored link and any links
-    /// explicitly replaced during the restore sheet session. All other complete copies stay untouched.
-    func removeCompleteCopies(for linkIDs: Set<String>) {
-        for linkID in linkIDs {
-            let dir = directoryURL(for: linkID)
-            if case .regular = probeFile(at: dir.appendingPathComponent(Self.completeFileName)) {
-                try? FileManager.default.removeItem(at: dir)
-            }
-        }
+    /// Deletes the copy of the one link that was fully restored. Every other copy stays: its link
+    /// works once, so the copy may be the only one left.
+    func removeCompleteCopy(for linkID: String) {
+        guard case .regular = probeFile(at: completeURL(for: linkID)) else { return }
+        try? FileManager.default.removeItem(at: directoryURL(for: linkID))
     }
 
     /// Startup sweep (P0-A + P0-B + P0-2):

@@ -32,7 +32,9 @@ extension AccountBackupCoordinator {
             expectedGuestBuild: expectedGuestBuild,
             onProgress: { progress in
                 onProgress(.init(stage: progress.stage, isLinkExport: true))
-            }
+            },
+            // Deleted once uploaded, so there is no name to keep.
+            syncFolder: { _ in }
         )
 
         onProgress(.init(stage: .uploading(completedBytes: 0, totalBytes: 0), isLinkExport: true))
@@ -58,7 +60,8 @@ extension AccountBackupCoordinator {
         destinationURL: URL,
         appVersion: String? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
-        onProgress: @escaping @MainActor (ExportProgress) -> Void = { _ in }
+        onProgress: @escaping @MainActor (ExportProgress) -> Void = { _ in },
+        syncFolder: @escaping @Sendable (URL) throws -> Void = { try BackupContainer.syncFolder(of: $0) }
     ) async throws {
         let passphrase = BackupContainer.normalizePassphrase(rawPassphrase)
         guard passphrase.count >= BackupContainer.minPassphraseLength else {
@@ -210,16 +213,16 @@ extension AccountBackupCoordinator {
                 try await host.attachTransferShare(createdStaging, readOnly: false)
 
                 guestScriptPending = true
-                let exitCode = try await host.execGuest(
-                    LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
-                    timeout: TimeInterval(guestCommandTimeoutSecs)
+                let exitCode = try await runScript(
+                    LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true), on: host,
+                    timeoutReason: "整理要备份的资料超过 \(guestCommandTimeoutSecs / 60) 分钟，已停止，没有生成备份。请先结束环境中正在运行的任务，或关闭环境后重新导出。仍然超时时，请精简资料后再导出。"
                 )
                 guestScriptPending = false
                 if !wasStopped { try await host.revalidateDesktopForExport(owner: permit) }
                 try Task.checkCancellation()
                 try await detachTransferShare()
 
-                if let error = archiveLimitError(exitCode) { throw error }
+                if let error = scriptError(exitCode) { throw error }
                 switch exitCode {
                 case 0, LogicalStateScripts.nothingToKeep:
                     break
@@ -301,6 +304,7 @@ extension AccountBackupCoordinator {
                 guard rename(sealedURL.path, destinationURL.path) == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
+                try await Task.detached { try syncFolder(destinationURL) }.value
             } catch {
                 if let failure = error as? PauseFailure {
                     await stopVM()

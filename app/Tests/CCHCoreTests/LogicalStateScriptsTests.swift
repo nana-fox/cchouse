@@ -445,7 +445,7 @@ final class LogicalStateScriptsTests: XCTestCase {
         let archive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
         try Data(contentsOf: archive).dropLast().write(to: archive)
         try Data("original".utf8).write(to: file)
-        XCTAssertEqual(try runShell(restore).code, LogicalStateScripts.unsafeArchive)
+        XCTAssertEqual(try runShell(restore).code, LogicalStateScripts.claudeDamaged)
         XCTAssertEqual(try Data(contentsOf: file), Data("original".utf8))
     }
 
@@ -453,7 +453,7 @@ final class LogicalStateScriptsTests: XCTestCase {
         let archive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
         let original = guestHome.appendingPathComponent(".claude.json")
         try Data("{}".utf8).write(to: original)
-        for (kind, code) in [("short", 6), ("excess", 6), ("bomb", 8), ("empty", 9), ("device", 6)] {
+        for (kind, code) in [("short", 23), ("excess", 23), ("bomb", 8), ("empty", 9), ("device", 6)] {
             try runPython("""
             import gzip, io, sys, tarfile
             path, kind = sys.argv[1:]
@@ -688,9 +688,9 @@ final class LogicalStateScriptsTests: XCTestCase {
             return (code, try FileManager.default.contentsOfDirectory(atPath: home.path).sorted())
         }
         let claude = LogicalStateScripts.claudeArchiveName, browser = LogicalStateScripts.browserArchiveName
-        for hidden in [claude, browser] {
+        for (hidden, expected) in [(claude, LogicalStateScripts.claudeUnreadable), (browser, LogicalStateScripts.browserUnreadable)] {
             let (code, entries) = try attempt(hiding: hidden, needClaude: true, needBrowser: true)
-            XCTAssertEqual(code, LogicalStateScripts.unsafeArchive, hidden)
+            XCTAssertEqual(code, expected, hidden)
             XCTAssertEqual(entries, ["marker"], hidden)
         }
         var result = try attempt(hiding: nil, needClaude: true, needBrowser: true)
@@ -941,16 +941,16 @@ final class LogicalStateScriptsTests: XCTestCase {
             """
         }
         let full = LogicalStateScripts.insufficientSpace, failed = LogicalStateScripts.verifyFailed
-        let unsafe = LogicalStateScripts.unsafeArchive
+        let unreadable = LogicalStateScripts.claudeUnreadable
         let cases: [(String, String, String, Int32)] = [
             (install, "mkdir", "ENOSPC", full), (install, "mkdir", "EIO", failed),
             (install, "open", "ENOSPC", full), (install, "open", "EIO", failed),
             (install, "fchmod", "ENOSPC", full), (install, "fchmod", "EIO", failed),
             (install, "source", "ENOSPC", failed), (install, "source", "EIO", failed),
             (extract, "mkdir", "ENOSPC", full), (extract, "create", "ENOSPC", full),
-            (extract, "create", "EIO", unsafe),
-            (extract, "source", "ENOSPC", unsafe), (install, "stat", "ENOSPC", failed),
-            (extract, "archive", "ENOSPC", unsafe), (extract, "archive", "EIO", unsafe),
+            (extract, "create", "EIO", failed),
+            (extract, "source", "ENOSPC", unreadable), (install, "stat", "ENOSPC", failed),
+            (extract, "archive", "ENOSPC", unreadable), (extract, "archive", "EIO", unreadable),
         ]
         for (index, (marker, target, code, expected)) in cases.enumerated() {
             let parts = original[2].components(separatedBy: marker)
@@ -983,6 +983,192 @@ final class LogicalStateScriptsTests: XCTestCase {
                 XCTAssertEqual(try stages(in: dest), [])
             }
         }
+    }
+
+    /// Puts Python in front of one embedded block of a script.
+    private func inject(_ hook: String, after marker: String, in command: [String]) throws -> [String] {
+        let parts = command[2].components(separatedBy: marker)
+        guard parts.count == 2 else { throw POSIXError(.EINVAL) }
+        var command = command
+        command[2] = parts[0] + marker + hook + "\n" + parts[1]
+        return command
+    }
+
+    private let stageMarker = "python3 -I - \"$HOME/.claude\" \"$CLAUDE_STAGE/.claude\" <<'PY' || STATUS=$?\n"
+
+    /// A file moved from a folder not listed yet into one already listed is seen under neither name.
+    func testBackupCopiesAgainWhenFilesMoveDuringTheCopy() throws {
+        let projects = guestHome.appendingPathComponent(".claude/projects")
+        let log = tmpRoot.appendingPathComponent("attempts")
+        for (mode, code, attempts) in [("once", 0, 2), ("always", LogicalStateScripts.claudeKeepsChanging, 3), ("fresh", 0, 1)] {
+            for (folder, file) in [("one", "a.json"), ("two", "b.json")] {
+                let url = projects.appendingPathComponent(folder)
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                try Data("{}".utf8).write(to: url.appendingPathComponent(file))
+            }
+            try Data().write(to: log)
+            Thread.sleep(forTimeInterval: 0.05)
+            let command = try inject("""
+            import os, shutil, sys
+            projects, log, moves = sys.argv[1] + "/projects/", "\(log.path)", "\(mode)"
+            homes = {"one": "a.json", "two": "b.json"}
+            first = os.path.getsize(log) == 0
+            with open(log, "a") as f:
+                f.write("x")
+            if moves == "always":
+                for home, name in homes.items():
+                    for place in homes:
+                        if place != home and os.path.exists(projects + place + "/" + name):
+                            os.rename(projects + place + "/" + name, projects + home + "/" + name)
+            real_copy2, done = shutil.copy2, []
+            def copy2(source, target, *args, **kwargs):
+                here = os.path.basename(os.path.dirname(source))
+                if here in homes and not done and (first or moves == "always"):
+                    done.append(here)
+                    there = "two" if here == "one" else "one"
+                    if moves == "fresh":
+                        # Ordinary temporary files coming and going lose nothing.
+                        os.unlink(projects + there + "/" + homes[there])
+                        open(projects + here + "/new.json", "w").close()
+                    else:
+                        os.rename(projects + there + "/" + homes[there], projects + here + "/" + homes[there])
+                return real_copy2(source, target, *args, **kwargs)
+            shutil.copy2 = copy2
+            """, after: stageMarker, in: LogicalStateScripts.backup(dir: shareDir.path))
+            let result = try runShell(command)
+            XCTAssertEqual(result.code, code, "\(mode): \(result.stderr)")
+            XCTAssertEqual(try Data(contentsOf: log).count, attempts, mode)
+            XCTAssertEqual(try stages(in: guestHome), [])
+            if code == 0 {
+                let names = Set(try tarEntries(at: shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+                    .map { ($0 as NSString).lastPathComponent }.filter { $0.hasSuffix(".json") })
+                if mode == "once" { XCTAssertEqual(names, ["a.json", "b.json"]) } else { XCTAssertEqual(names.count, 1) }
+            } else {
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [])
+            }
+            for url in try FileManager.default.contentsOfDirectory(at: shareDir, includingPropertiesForKeys: nil) {
+                try FileManager.default.removeItem(at: url)
+            }
+            try FileManager.default.removeItem(at: projects)
+        }
+    }
+
+    /// The same, onto the name of a file already copied: only the older content would be in the backup.
+    func testBackupCopiesAgainWhenAFileMovesOntoACopiedOne() throws {
+        let projects = guestHome.appendingPathComponent(".claude/projects")
+        for folder in ["one", "two"] {
+            let url = projects.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(folder.utf8).write(to: url.appendingPathComponent("session.jsonl"))
+        }
+        let log = tmpRoot.appendingPathComponent("attempts")
+        try Data().write(to: log)
+        Thread.sleep(forTimeInterval: 0.05)
+        let command = try inject("""
+        import os, shutil, sys
+        projects, log = sys.argv[1] + "/projects/", "\(log.path)"
+        moves = [] if os.path.getsize(log) else ["pending"]
+        with open(log, "a") as f:
+            f.write("x")
+        real_copy2 = shutil.copy2
+        def copy2(source, target, *args, **kwargs):
+            result = real_copy2(source, target, *args, **kwargs)
+            if moves:
+                moves.clear()
+                there = "two" if source.endswith("one/session.jsonl") else "one"
+                os.rename(projects + there + "/session.jsonl", source)
+            return result
+        shutil.copy2 = copy2
+        """, after: stageMarker, in: LogicalStateScripts.backup(dir: shareDir.path))
+        XCTAssertEqual(try runShell(command).code, 0)
+        XCTAssertEqual(try Data(contentsOf: log).count, 2)
+        let restored = tmpRoot.appendingPathComponent("restored", isDirectory: true)
+        try FileManager.default.createDirectory(at: restored, withIntermediateDirectories: true)
+        XCTAssertEqual(try runShell(LogicalStateScripts.restore(dir: shareDir.path), home: restored).code, 0)
+        var found = 0
+        for folder in ["one", "two"] {
+            let path = ".claude/projects/\(folder)/session.jsonl"
+            guard let kept = try? Data(contentsOf: guestHome.appendingPathComponent(path)) else { continue }
+            found += 1
+            XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent(path)), kept)
+        }
+        XCTAssertEqual(found, 1)
+    }
+
+    /// An error while looking at a login database used to read as "empty", leaving only the bookmarks.
+    func testBackupFailsWhenADatabaseCannotBeExamined() throws {
+        let profile = guestHome.appendingPathComponent(".config/chromium/Default")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: profile.appendingPathComponent("Bookmarks"))
+        try Data().write(to: profile.appendingPathComponent("Cookies"))
+        let original = LogicalStateScripts.backup(dir: shareDir.path)
+        let failing = try inject("""
+        import errno, os
+        real_lstat = os.lstat
+        def lstat(path):
+            if path.endswith("Default/Cookies"):
+                raise OSError(errno.EIO, "simulated")
+            return real_lstat(path)
+        os.lstat = lstat
+        """, after: "has_data() {\n  RC=0\n  python3 -I - \"$1\" <<'PY' || RC=$?\n", in: original)
+        XCTAssertEqual(try runShell(failing).code, LogicalStateScripts.verifyFailed)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [])
+        // A database that really is empty holds nothing to lose.
+        XCTAssertEqual(try runShell(original).code, 0)
+        try checkManifest(claude: false, browser: true)
+    }
+
+    func testBackupTellsTheTwoFullDisksApart() throws {
+        let claude = guestHome.appendingPathComponent(".claude")
+        let profile = guestHome.appendingPathComponent(".config/chromium/Default")
+        for url in [claude, profile] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        try Data("{}".utf8).write(to: guestHome.appendingPathComponent(".claude.json"))
+        try Data("{}".utf8).write(to: claude.appendingPathComponent("data"))
+        try runPython("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE cookies (encrypted_value BLOB)'); c.commit()",
+                      args: [profile.appendingPathComponent("Cookies").path])
+        let original = LogicalStateScripts.backup(dir: shareDir.path)
+        let source = LogicalStateScripts.sourceDiskFull, failed = LogicalStateScripts.verifyFailed
+        func check(_ command: [String], _ expected: Int32, _ label: String) throws {
+            XCTAssertEqual(try runShell(command).code, expected, label)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shareDir.path), [], label)
+            XCTAssertEqual(try stages(in: guestHome), [], label)
+        }
+        for (code, expected) in [("ENOSPC", source), ("EIO", failed)] {
+            try check(inject("""
+            import errno, shutil
+            def copy2(*args, **kwargs):
+                raise OSError(errno.\(code), "simulated")
+            shutil.copy2 = copy2
+            """, after: stageMarker, in: original), expected, "copy \(code)")
+        }
+        for (code, expected) in [("ENOSPC", LogicalStateScripts.hostDiskFull), ("EIO", failed)] {
+            try check(inject("""
+            import errno, io
+            class Full(io.FileIO):
+                def write(self, data):
+                    raise OSError(errno.\(code), "simulated")
+            io.FileIO = Full
+            """, after: "pack_tgz() {\n  python3 -I - \"$1\" \"$2\" \"$3\" <<'PY'\n", in: original), expected, "share \(code)")
+        }
+        for (tool, message) in [("mktemp", "No space left on device"), ("cp", "No space left on device"),
+                                ("sqlite3", "Error: database or disk is full")] {
+            for (text, expected) in [(message, source), ("Input/output error", failed)] {
+                var command = original
+                command[2] = "\(tool)() { echo '\(tool): \(text)' >&2; return 1; }\n" + command[2]
+                try check(command, expected, "\(tool): \(text)")
+            }
+        }
+        for (text, expected) in [("No space left on device", LogicalStateScripts.hostDiskFull), ("Input/output error", failed)] {
+            var command = original
+            command[2] = "mv() { echo 'mv: \(text)' >&2; return 1; }\n" + command[2]
+            XCTAssertEqual(try runShell(command).code, expected, "mv: \(text)")
+            command = original
+            command[2] = "broken() { echo 'printf: \(text)' >&2; return 1; }\n"
+                + command[2].replacingOccurrences(of: "/usr/bin/printf", with: "broken")
+            XCTAssertNotEqual(command[2].range(of: "broken '"), nil)
+            XCTAssertEqual(try runShell(command).code, expected, "manifest: \(text)")
+        }
+        XCTAssertEqual(try runShell(original).code, 0)
     }
 
     func testInstallStagedClaudeHandlesShortOsWritesWithoutTruncation() throws {
@@ -1043,7 +1229,7 @@ final class LogicalStateScriptsTests: XCTestCase {
     /// instead of crashing Python under `set -eu`.
     func testBackupPackClaudeStageSkipsVanishedTransientFile() throws {
         let script = LogicalStateScripts.backup(dir: shareDir.path)[2]
-        let marker = "python3 -I - \"$HOME/.claude\" \"$CLAUDE_STAGE/.claude\" <<'PY'\n"
+        let marker = "python3 -I - \"$HOME/.claude\" \"$CLAUDE_STAGE/.claude\" <<'PY' || STATUS=$?\n"
         guard let start = script.range(of: marker)?.upperBound,
               let end = script.range(of: "\nPY", range: start..<script.endIndex)?.lowerBound else {
             return XCTFail("pack_claude_stage embedded python not found")
