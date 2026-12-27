@@ -101,31 +101,25 @@ cut_off() { # cut_off EXPECTED curl|getent PROBE_STATUS [CCH_STATUS] [OUTPUT]
   )"
   case "$got" in "$1"*) ;; *) echo "guest_cut_off $*: $got" >&2; exit 1 ;; esac
 }
-for status in 6 7 28; do cut_off 'PASS closed' curl "$status"; done
+for status in 6 7; do cut_off 'PASS closed' curl "$status"; done
 cut_off 'PASS closed' getent 2
 for probe in curl getent; do
   cut_off 'FAIL open' "$probe" 0
   # Crashes, TLS errors and missing tools prove nothing.
-  for status in 1 35 126 127 137 '' '6 7'; do cut_off 'FAIL closed' "$probe" "$status"; done
+  for status in 1 28 35 126 127 137 '' '6 7'; do cut_off 'FAIL closed' "$probe" "$status"; done
   cut_off 'FAIL closed' "$probe" 0 0 ''
 done
 for status in 1 124 137; do cut_off 'FAIL closed' curl 7 "$status"; done
 # The command that reaches the guest must run there and report its own status.
 mkdir "$work_area/guest"
-printf '#!/bin/sh\nprintf "$FAKE_PEER"\nexit "$FAKE_STATUS"\n' >"$work_area/guest/curl"
+printf '#!/bin/sh\nexit "$FAKE_STATUS"\n' >"$work_area/guest/curl"
 cp "$work_area/guest/curl" "$work_area/guest/getent"; chmod +x "$work_area/guest/"*
-while read -r probe status peer expected; do
-  got="$(guest_on() { shift; FAKE_STATUS="$status" FAKE_PEER="${peer#-}" PATH="$work_area/guest:/bin:/usr/bin" "$@"; }
+for sample in 'curl 6 PASS closed' 'curl 28 FAIL closed' 'curl 0 FAIL open' 'getent 2 PASS closed'; do
+  read -r probe status expected <<<"$sample"
+  got="$(guest_on() { shift; FAKE_STATUS="$status" PATH="$work_area/guest:/bin:/usr/bin" "$@"; }
     guest_cut_off fixture "$probe" closed open)"
-  [[ "$got" == "$expected"* ]] || { echo "guest_cut_off $probe $status $peer: $got" >&2; exit 1; }
-done <<'EOF'
-getent 2 - PASS closed
-curl 6 - PASS closed
-curl 7 192.0.2.1 PASS closed
-curl 28 - PASS closed
-curl 28 192.0.2.1 FAIL closed
-curl 0 192.0.2.1 FAIL open
-EOF
+  [[ "$got" == "$expected"* ]] || { echo "guest_cut_off $probe $status: $got" >&2; exit 1; }
+done
 
 if [ "${CCH_HOSTILE:-0}" = 1 ]; then
   # Invoke the developer image's output guard directly. It must not write to this volume.
