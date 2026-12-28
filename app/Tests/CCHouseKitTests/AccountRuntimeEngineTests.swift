@@ -2,6 +2,7 @@ import AppKit
 import CCHCore
 import Darwin
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
@@ -82,6 +83,60 @@ final class AccountRuntimeEngineTests: XCTestCase {
     }
 
     // MARK: refreshClaudeStatus is bound to the VM that sent it
+
+    func testDetailRefreshRejectsOldNetworkReplyAndRunsOneFollowUp() throws {
+        let (rt, peer) = try makeConnectedRuntime(.fixedNode)
+        defer { rt.teardown(error: nil) }
+        let vm = bootVM(rt)
+        rt.netConnected = true
+        rt.confirmGuestPing(for: vm, body: capability)
+        for _ in 0..<32 {
+            let pending = try sentClaudeStatusIDs(rt, peerFD: peer)
+            XCTAssertEqual(pending.count, 1)
+            rt.netConnected = false
+            _ = rt.netGate.advance()
+            rt.netConnected = true
+            for _ in 0..<10 { rt.refreshClaudeStatus() }
+            XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+            reply(rt, try XCTUnwrap(pending.first), email: "stale@example.invalid")
+            XCTAssertNil(rt.claude)
+            if rt.claude != nil { return }
+        }
+        reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "current@example.invalid")
+        XCTAssertEqual(rt.claude?.email, "current@example.invalid")
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+    }
+
+    func testDetailRefreshFromWorkspaceAndForeground() async throws {
+        _ = NSApplication.shared
+        let (rt, peer) = try makeConnectedRuntime()
+        defer { rt.teardown(error: nil) }
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
+        reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "before@example.invalid")
+        let paths = CCHPaths(root: root.appendingPathComponent("ui"))
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore(),
+                                 hostActivation: PluginHostActivation(paths: paths, home: root))
+        model.serviceID = "magpie"
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 760, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: WorkspaceView(rt: rt).environmentObject(model))
+        window.orderBack(nil)
+        for foreground in [false, true] {
+            if foreground { NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp) }
+            for _ in 0..<100 {
+                if case .loading = rt.claudeQuery { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let ids = try sentClaudeStatusIDs(rt, peerFD: peer)
+            XCTAssertEqual(ids.count, 1, foreground ? "foreground" : "enter detail")
+            reply(rt, try XCTUnwrap(ids.first), email: "after@example.invalid")
+            XCTAssertEqual(rt.claude?.email, "after@example.invalid")
+        }
+    }
 
     func testClaudeStatusReplyFromReplacedVMIsDiscarded() throws {
         let (rt, peer) = try makeConnectedRuntime()
