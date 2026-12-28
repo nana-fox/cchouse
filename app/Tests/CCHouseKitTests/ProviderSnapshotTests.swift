@@ -87,7 +87,9 @@ final class ProviderSnapshotTests: XCTestCase {
             guard depth < 40 else { return }
             if let label = node.accessibilityLabel?() { labels.insert(label) }
             if let title = node.accessibilityTitle?() { labels.insert(title) }
-            if let value = node.accessibilityValue?() as? String { labels.insert(value) }
+            let value = NSSelectorFromString("accessibilityValue")
+            if let element = node as? NSObject, element.responds(to: value),
+               let text = element.perform(value)?.takeUnretainedValue() as? String { labels.insert(text) }
             for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
         }
         for _ in 0..<40 {
