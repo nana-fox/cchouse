@@ -340,7 +340,7 @@ final class ControlServer {
         case .pluginList, .pluginOn, .pluginOff, .pluginUse, .pluginUnuse, .pluginAdd, .pluginRemove:
             pluginWork[fd] = Task { [weak self, weak model] in
                 guard let self, let model else { return }
-                let result = await self.pluginResponse(req, model: model)
+                let result = await self.pluginResponse(req, model: model, fd: fd)
                 self.pluginWork[fd] = nil
                 self.finish(fd, result)
             }
@@ -480,7 +480,7 @@ final class ControlServer {
         }
     }
 
-    private func pluginResponse(_ request: ControlRequest, model: AppModel) async -> Data {
+    private func pluginResponse(_ request: ControlRequest, model: AppModel, fd: Int32) async -> Data {
         do {
             switch request {
             case .pluginList:
@@ -496,7 +496,10 @@ final class ControlServer {
                 let result = try await model.plugins.disable(id, selection: selection)
                 return ControlResponse.ok(["account": result.account.rawValue, "plugin": id, "state": PluginPhase.stopped.rawValue])
             case .pluginUse(let id, let selection, let expected):
-                let result = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
+                let result = try await model.plugins.use(id, selection: selection, replacingLoopback: expected) {
+                    var byte: UInt8 = 0
+                    return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)
+                }
                 var fields: [String: Any] = ["account": result.account.rawValue, "plugin": id,
                                              "waiting_for_vm": result.waitingForVM]
                 fields["replaced_loopback"] = result.replacedLoopback

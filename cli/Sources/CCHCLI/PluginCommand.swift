@@ -17,7 +17,7 @@ public enum PluginCommand: Equatable {
       cch plugin ls                                   列出已安装扩展与各环境状态（也可用 cch p ls）
       cch plugin on <扩展> [-a <环境 ID>]             启用扩展并显示回环地址（-a 可放在扩展前或后）
       cch plugin off <扩展> [-a <环境 ID>]            停用扩展
-      cch plugin use <扩展> [-a <环境 ID>] [--force]  为本机 Claude Code 配置扩展（--force 备份并替换已设置的本机地址）
+      cch plugin use <扩展> [-a <环境 ID>] [--force]  测试并接入本机 Claude Code，会发一条短消息，可能计费（--force 备份并替换已设置的本机地址）
       cch plugin unuse                                还原本机 Claude Code 设置
       cch plugin add <本地包路径>                     安装本地扩展包（.tar.gz）
       cch plugin rm <扩展>                            从扩展库卸载

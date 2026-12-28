@@ -180,7 +180,7 @@ public struct PluginHostActivation {
     }
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
-        case unsafeSettings, invalidState, changed, detached, io
+        case unsafeSettings, invalidState, changed, modelChanged, busy, detached, io
         /// Settings that cannot coexist with the extension, such as `apiKeyHelper`.
         case conflict(String)
         /// The user's own local address (`scheme://host[:port]` only). `stashKeys` names the model
@@ -194,6 +194,8 @@ public struct PluginHostActivation {
             case .unsafeSettings: return "无法安全改写 ~/.claude/settings.json，请检查文件类型、属主、大小和 JSON 格式"
             case .invalidState: return "无法安全读取本机扩展接入记录"
             case .changed: return "~/.claude/settings.json 已发生变化，请核对本机 Claude Code 的设置后重试"
+            case .modelChanged: return "模型设置已改动，请先断开接入再重试（cch plugin unuse）"
+            case .busy: return "正在读写本机扩展设置，请稍后重试"
             case .detached: return "旧接入记录已解除，当前连接地址和令牌已保留。请重新发起接入"
             case .io: return "无法保存或还原本机扩展设置"
             case .conflict(let name): return "~/.claude/settings.json 中的 \(name) 与扩展冲突，请先移除"
@@ -321,32 +323,107 @@ public struct PluginHostActivation {
         }
     }
 
+    private static let modelKey = "ANTHROPIC_MODEL"
+
+    /// Opaque proof of the files the user agreed to replace. Never holds their contents.
+    public struct Preparation: Equatable {
+        fileprivate let settings: Snapshot.Fingerprint?
+        fileprivate let record: Snapshot.Fingerprint?
+        fileprivate let intent: Snapshot.Fingerprint
+        public let active: Reference?
+    }
+
+    private func preparation(_ state: Directory, file: Snapshot?, current: Snapshot?, active: Reference?) throws -> Preparation {
+        guard let intent = try state.read(Self.lockName, limit: 64, privateFile: true) else { throw Failure.changed }
+        return Preparation(settings: current?.fingerprint, record: file?.fingerprint, intent: intent.fingerprint, active: active)
+    }
+
+    /// Do not repair, detach, or stage anything while deciding whether to send a paid request.
+    public func prepareUse(lookup: (Reference) -> Endpoint?, replacingLoopback expected: String?) throws -> Preparation {
+        try withLock(create: true, nonblocking: true, newIntent: true) { state in
+            guard let state else { throw Failure.io }
+            let file = try stateFile(state)
+            let settings = try settingsDirectory(create: false)
+            if let settings { try Self.lockExclusive(settings.fd, nonblocking: true) }
+            let result = try reconcile(file: file)
+            guard !result.pending else { throw Failure.invalidState }
+            let current = try settings?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+            let (document, env) = try Self.settings(current)
+            try Self.requireCompatible(document, env: env)
+            if let old = result.record {
+                guard try old.target.ownership(of: env) == .owned, try old.target.matches(lookup),
+                      env[Key.apiKey.rawValue] == nil, expected == nil || expected == Self.anyLoopback
+                else { throw Failure.changed }
+                if let digest = old.target.modelDigest {
+                    guard try Self.digestValue(env[Self.modelKey]) == digest else { throw Failure.modelChanged }
+                }
+                for key in old.stash.keys where key.name != Self.modelKey {
+                    guard key.value(in: document, env: env) == nil else { throw Failure.modelChanged }
+                }
+                if old.target.modelDigest == nil, old.stash[.env(Self.modelKey)] != nil, env[Self.modelKey] != nil {
+                    throw Failure.modelChanged
+                }
+            } else {
+                if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix) {
+                    throw Failure.foreignActivation
+                }
+                if let url = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
+                    guard expected == Self.anyLoopback || expected == url else {
+                        throw Failure.loopbackInUse(url, stashKeys: StashKey.present(in: document, env: env).map(\.name))
+                    }
+                } else if expected != nil && expected != Self.anyLoopback { throw Failure.changed }
+            }
+            return try preparation(state, file: file, current: current, active: result.record?.target.reference)
+        }
+    }
+
+    public func check(_ proof: Preparation) throws {
+        try withLock(create: false, nonblocking: true) { state in
+            guard let state else { throw Failure.changed }
+            let settings = try settingsDirectory(create: false)
+            if let settings { try Self.lockExclusive(settings.fd, nonblocking: true) }
+            let current = try settings?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+            guard try preparation(state, file: stateFile(state), current: current, active: proof.active) == proof else {
+                throw Failure.changed
+            }
+        }
+    }
+
     /// Returns the replaced local address when `expected` confirmed one. `expected` must equal the
     /// address from `loopbackInUse`, or be `anyLoopback`, as read again under the settings lock.
     /// A recorded endpoint must match both its credential and the settings before a switch.
     @discardableResult
     public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?,
-                    replacingLoopback expected: String? = nil) throws -> Activation {
+                    replacingLoopback expected: String? = nil, verified: (Preparation, String)? = nil,
+                    validate: () throws -> Void = {}) throws -> Activation {
         guard PluginRules.validID(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
-        return try withLock(create: true) { state in
+        return try withLock(create: true, nonblocking: verified != nil) { state in
             guard let state else { throw Failure.io }
             let initial = try stateFile(state)
             guard let settings = try settingsDirectory(create: initial == nil) else {
+                guard verified == nil else { throw Failure.changed }
                 guard initial != nil else { throw Failure.io }
                 _ = try reconcile(file: initial)
                 try clearRecordWithMissingSettings(state, settings: nil)
                 throw Failure.detached
             }
             // Competing data roots each have their own state lock but share this directory.
-            try Self.lockExclusive(settings.fd)
+            try Self.lockExclusive(settings.fd, nonblocking: verified != nil)
             // Until we commit a change or prove the connection has detached, keep any interrupted
             // activation in memory and keep the original state available for byte-for-byte rollback.
             let reconciled = try reconcile(file: initial)
             let old = reconciled.record
             let current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+            if let (proof, _) = verified {
+                guard !reconciled.pending,
+                      try preparation(state, file: initial, current: current, active: old?.target.reference) == proof
+                else { throw Failure.changed }
+                try validate()
+            }
             var (document, env) = try Self.settings(current)
             let ownership = try old.map { try current == nil ? .detached : $0.target.ownership(of: env) }
             if let old, ownership == .detached {
+                guard verified == nil else { throw Failure.changed }
                 if let current {
                     try restore(old, current: current, contents: (document, env), settings: settings, state: state,
                                 preservingConnection: true)
@@ -362,6 +439,10 @@ public struct PluginHostActivation {
                 throw Failure.foreignActivation
             }
             let confirmed = expected.flatMap { $0 == Self.anyLoopback ? nil : $0 }
+            if let digest = old?.target.modelDigest {
+                guard try Self.digestValue(env[Self.modelKey]) == digest else { throw Failure.changed }
+                env[Self.modelKey] = nil
+            }
             let present = StashKey.present(in: document, env: env)
             let previous: [String: Any]
             var stash: Stash
@@ -402,6 +483,7 @@ public struct PluginHostActivation {
                 key.set(nil, in: &document, env: &env)
             }
             guard stash.count <= StashKey.countLimit else { throw Failure.unsafeSettings }
+            if let (_, model) = verified { env[Self.modelKey] = model }
             env[Key.baseURL.rawValue] = endpoint.baseURL
             env[Key.authToken.rawValue] = endpoint.token
             env.removeValue(forKey: Key.apiKey.rawValue)
@@ -409,7 +491,7 @@ public struct PluginHostActivation {
             let applied = try Dictionary(uniqueKeysWithValues: Key.allCases.map { key in
                 (key.rawValue, try Self.digestValue(env[key.rawValue]))
             })
-            let target = Target(reference: reference, applied: applied)
+            let target = Target(reference: reference, applied: applied, modelDigest: try verified.map { try Self.digestValue($0.1) })
             guard try target.matches(lookup) else { throw Failure.invalidState }
             let record = Record(target: target, previous: previous, stash: stash)
             let data = try Self.encodeSettings(document)
@@ -427,6 +509,7 @@ public struct PluginHostActivation {
                                                                     fallback: old, before: before))
                 try beforeCompare()
                 try verify(current, in: settings)
+                try validate()
                 try settings.publish(temp, as: settingsURL.lastPathComponent, exclusively: current == nil)
                 renamed = true
                 try settings.sync()
@@ -452,7 +535,12 @@ public struct PluginHostActivation {
 
     /// Predicate and restore run under the same lock, so a concurrent use cannot change the target between them.
     @discardableResult
-    public func unuse(if matches: (Reference) -> Bool = { _ in true }) throws -> Restoration? {
+    public func unuse() throws -> Restoration? {
+        try unuse(matching: { _ in true }, explicit: true)
+    }
+
+    @discardableResult
+    public func unuse(if matches: (Reference) -> Bool) throws -> Restoration? {
         try unuse(matching: matches)
     }
 
@@ -471,9 +559,9 @@ public struct PluginHostActivation {
         try unuse(matching: { _ in true }, restoring: { try !$0.matches(lookup) })
     }
 
-    private func unuse(matching matches: (Reference) -> Bool,
+    private func unuse(matching matches: (Reference) -> Bool, explicit: Bool = false,
                        restoring shouldRestore: (Target) throws -> Bool = { _ in true }) throws -> Restoration? {
-        try withLock(create: false) { state in
+        try withLock(create: false, newIntent: explicit) { state in
             guard let state, let file = try stateFile(state) else { return nil }
             let settings = try settingsDirectory(create: false)
             if let settings { try Self.lockExclusive(settings.fd) }
@@ -518,6 +606,14 @@ public struct PluginHostActivation {
             }
         }
 
+        if let digest = record.target.modelDigest {
+            if try Self.digestValue(env[Self.modelKey]) == digest {
+                env[Self.modelKey] = nil
+                changed = true
+            } else if env[Self.modelKey] != nil && record.stash[.env(Self.modelKey)] == nil {
+                kept.append(Self.modelKey)
+            }
+        }
         // A stashed setting was removed on activation. Preserve any replacement.
         for key in record.stash.keys {
             let original = record.stash[key]
@@ -545,13 +641,17 @@ public struct PluginHostActivation {
     private struct Target {
         let reference: Reference
         let applied: [String: String]
+        let modelDigest: String?
 
         var fields: [String: Any] {
-            ["account": reference.account.rawValue, "account_instance_uuid": reference.accountInstanceUUID.uuidString,
+            var result: [String: Any] = ["account": reference.account.rawValue, "account_instance_uuid": reference.accountInstanceUUID.uuidString,
              "plugin_id": reference.pluginID, "token_version": reference.tokenVersion, "applied": applied]
+            result["model_digest"] = modelDigest
+            return result
         }
 
-        init(reference: Reference, applied: [String: String]) {
+        init(reference: Reference, applied: [String: String], modelDigest: String?) {
+            self.modelDigest = modelDigest
             self.reference = reference
             self.applied = applied
         }
@@ -565,8 +665,12 @@ public struct PluginHostActivation {
                   Set(applied.keys) == Set(Key.allCases.map(\.rawValue)),
                   validDigests(applied),
                   applied[Key.apiKey.rawValue] == absentDigest else { throw Failure.invalidState }
+            let model = fields["model_digest"] as? String
+            if fields["model_digest"] != nil {
+                guard let model, validDigests(["model": model]), model != absentDigest else { throw Failure.invalidState }
+            }
             self.init(reference: Reference(account: account, accountInstanceUUID: instance, pluginID: plugin,
-                                           tokenVersion: tokenVersion), applied: applied)
+                                           tokenVersion: tokenVersion), applied: applied, modelDigest: model)
         }
 
         func ownership(of env: [String: Any]) throws -> Ownership {
@@ -677,17 +781,18 @@ public struct PluginHostActivation {
     private func reconcile(file: Snapshot?) throws -> Reconciled {
         guard let file else { return Reconciled() }
         guard let fields = try? Self.object(file.data),
-              let version = fields["version"].flatMap({ SendableJSON($0).uint64 }), version == 1 || version == 2,
+              let version = fields["version"].flatMap({ SendableJSON($0).uint64 }), (1...3).contains(version),
               fields["settings_path"] as? String == settingsURL.path else { throw Failure.invalidState }
         // Version 1 predates stashing. A stash in it is refused rather than dropped.
         func stash(_ raw: Any?) throws -> Stash {
-            guard version == 2 else {
+            guard version >= 2 else {
                 if raw != nil { throw Failure.invalidState }
                 return Stash()
             }
             return try Stash(raw)
         }
         let target = try Target(fields)
+        guard (version == 3) == (target.modelDigest != nil) else { throw Failure.invalidState }
         let previous = try Self.decodePrevious(fields["previous"])
         let record = Record(target: target, previous: previous, stash: try stash(fields["stash"]))
         guard let raw = fields["pending"] else { return Reconciled(record: record) }
@@ -696,7 +801,7 @@ public struct PluginHostActivation {
               let inode = fields["inode"] as? UInt64,
               fields["fallback"] == nil || fields["fallback"] is [String: Any],
               fields["fallback_previous"] == nil || fields["fallback"] != nil,
-              version == 2 ? (fields["fallback_stash"] != nil) == (fields["fallback"] != nil) : fields["fallback_stash"] == nil
+              version >= 2 ? (fields["fallback_stash"] != nil) == (fields["fallback"] != nil) : fields["fallback_stash"] == nil
         else { throw Failure.invalidState }
         let fallback = try (fields["fallback"] as? [String: Any]).map(Target.init)
         let fallbackPrevious = try fields["fallback_previous"].map(Self.decodePrevious) ?? previous
@@ -753,9 +858,9 @@ public struct PluginHostActivation {
 
     /// Without anything stashed the record keeps the version 1 layout, which earlier releases read.
     private func writeRecord(_ record: Record, in directory: Directory, pending: Pending? = nil) throws {
-        let version2 = !record.stash.isEmpty || pending?.fallback?.stash.isEmpty == false
+        let version2 = record.target.modelDigest != nil || !record.stash.isEmpty || pending?.fallback?.stash.isEmpty == false
         var fields = record.target.fields
-        fields["version"] = version2 ? 2 : 1
+        fields["version"] = record.target.modelDigest != nil ? 3 : (version2 ? 2 : 1)
         fields["settings_path"] = settingsURL.path
         fields["previous"] = Self.encodePrevious(record.previous)
         if version2 { fields["stash"] = record.stash.fields }
@@ -825,7 +930,7 @@ public struct PluginHostActivation {
               directory.isInPlace(settingsURL.deletingLastPathComponent().path) else { throw Failure.changed }
     }
 
-    private func withLock<T>(create: Bool, _ operation: (Directory?) throws -> T) throws -> T {
+    private func withLock<T>(create: Bool, nonblocking: Bool = false, newIntent: Bool = false, _ operation: (Directory?) throws -> T) throws -> T {
         guard settingsAccessAllowed else {
             if create { throw Failure.unsafeSettings }
             return try operation(nil)
@@ -848,16 +953,22 @@ public struct PluginHostActivation {
         var info = stat()
         guard fstat(lock, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
               info.st_mode & 0o7777 == 0o600, info.st_nlink == 1 else { throw Failure.invalidState }
-        try Self.lockExclusive(lock)
+        try Self.lockExclusive(lock, nonblocking: nonblocking)
         var current = stat()
         guard fstatat(directory.fd, Self.lockName, &current, AT_SYMLINK_NOFOLLOW) == 0,
               Identity(current) == Identity(info), directory.isInPlace(paths.pluginHostActivationDir.path)
         else { throw Failure.invalidState }
+        // An offline unuse may find no state file. Still invalidate a test in a different process.
+        if newIntent {
+            var nonce = UUID().uuid
+            guard withUnsafeBytes(of: &nonce, { pwrite(lock, $0.baseAddress, $0.count, 0) }) == 16 else { throw Failure.io }
+        }
         return try operation(directory)
     }
 
-    private static func lockExclusive(_ fd: Int32) throws {
-        while flock(fd, LOCK_EX) != 0 {
+    private static func lockExclusive(_ fd: Int32, nonblocking: Bool = false) throws {
+        while flock(fd, nonblocking ? LOCK_EX | LOCK_NB : LOCK_EX) != 0 {
+            if nonblocking && errno == EWOULDBLOCK { throw Failure.busy }
             guard errno == EINTR else { throw Failure.io }
         }
     }
@@ -963,7 +1074,7 @@ public struct PluginHostActivation {
         case present(Identity), absent
     }
 
-    private struct Identity: Equatable {
+    fileprivate struct Identity: Equatable {
         let device: Int32
         let inode: UInt64
 
@@ -975,10 +1086,12 @@ public struct PluginHostActivation {
         init(_ info: stat) { self.init(device: info.st_dev, inode: info.st_ino) }
     }
 
-    private struct Snapshot {
+    fileprivate struct Snapshot {
         struct Fingerprint: Equatable {
             let identity: Identity
             let size: off_t
+            let seconds: Int
+            let nanoseconds: Int
             let mode: mode_t
             let digest: String
         }
@@ -1058,8 +1171,10 @@ public struct PluginHostActivation {
                 guard data.count <= limit else { throw Failure.unsafeSettings }
             }
             guard data.count == opened.st_size else { throw Failure.changed }
+            let stamp = opened.st_ctimespec
             return Snapshot(data: data, fingerprint: .init(identity: Identity(opened), size: opened.st_size,
-                                                              mode: opened.st_mode & 0o7777, digest: digest(data)))
+                                                           seconds: stamp.tv_sec, nanoseconds: stamp.tv_nsec,
+                                                           mode: opened.st_mode & 0o7777, digest: digest(data)))
         }
 
         func stage(_ data: Data, mode: mode_t) throws -> Staged {

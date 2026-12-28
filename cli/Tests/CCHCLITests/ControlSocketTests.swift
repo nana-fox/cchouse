@@ -93,6 +93,7 @@ final class ControlSocketTests: XCTestCase {
                                        reply: ControlResponse.ok(["account": "chosen", "plugin": "hello-http",
                                                                   "waiting_for_vm": false, "replaced_loopback": local]))
             XCTAssertEqual(forced.status, 0, forced.error)
+            XCTAssertTrue(forced.error.contains("会发一条短消息，可能计费"))
             XCTAssertTrue(forced.output.contains("已备份原 ANTHROPIC_BASE_URL=\(local)"), forced.output)
             XCTAssertTrue(forced.output.contains("cch plugin unuse"), forced.output)
 

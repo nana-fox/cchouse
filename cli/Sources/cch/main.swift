@@ -198,6 +198,7 @@ case .plugin(let plugin):
         } else {
             connection = connect()
         }
+        if case .use = plugin { CLIOutput.diagnostic("正在测试并接入，最多等待 50 秒。会发一条短消息，可能计费。") }
         let response = try connection.request(request)
         print(try plugin.render(response))
         if case .use = plugin, let warning = PluginCommand.shellWarning(environment: environment) {
