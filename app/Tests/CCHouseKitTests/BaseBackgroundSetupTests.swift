@@ -1547,8 +1547,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         try store.commitBaseStaging(staging, expectedDiskID: diskID, isCancelled: { false })
     }
 
-    private func installFixtureClaude(in paths: CCHPaths) throws {
-        let version = "2.1.334"
+    private func installFixtureClaude(in paths: CCHPaths, version: String) throws {
         let versionDir = paths.claudeVersionsDir.appendingPathComponent(version, isDirectory: true)
         try FileManager.default.createDirectory(at: versionDir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -1564,7 +1563,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         let store = AccountStore(paths: paths, secrets: MemorySecretStore())
         try store.prepareDirectories()
         try commitFixtureBase(in: store, diskID: oldDiskID, version: oldVersion)
-        try installFixtureClaude(in: paths)
+        try installFixtureClaude(in: paths, version: makeManifest(diskID: oldDiskID).claudeCode.version)
         return (store, ClaudeCache(paths: paths), root)
     }
 
@@ -1579,7 +1578,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
         let store = AccountStore(paths: paths, secrets: MemorySecretStore())
         try store.prepareDirectories()
         try commitFixtureBase(in: store, diskID: oldDiskID, version: oldVersion)
-        try installFixtureClaude(in: paths)
+        try installFixtureClaude(in: paths, version: manifest.claudeCode.version)
         if prewritePaused {
             try FileOps.writeAtomically(Data("paused\n".utf8),
                                         to: paths.runDir.appendingPathComponent("base-paused"), mode: 0o600)
@@ -1629,7 +1628,7 @@ final class UnstoppedProvisioningMachine: @unchecked Sendable {
     var stopped = false
 }
 
-private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProvisionerProtocol, GuestBinProviding {
+actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProvisionerProtocol, GuestBinProviding {
     let newDiskID: String
     let suspendDownload: Bool
     var suspendStage: ProvisioningStage?
