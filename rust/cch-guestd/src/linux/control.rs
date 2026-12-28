@@ -1122,6 +1122,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn management_accepts_only_read_actions_and_never_echoes_parameters() {
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            |request| async move { json!({"id": request.id, "ok": true}) },
+        );
+        let request = json!({"id":"1","op":"plugin_manage","plugin_id":"magpie",
+            "instance_id":"1".repeat(32),"action":"inspect","body":{}});
+        for invalid in [
+            request.to_string().replace("inspect","save"),
+            request.to_string().replace("{}","[]"),
+            request.to_string().replace("{}",r#"{"secret":true}"#),
+            request.to_string().replace("\"action\":", "\"action\":\"recheck\",\"action\":"),
+            format!("{}{}", " ".repeat(16384), request),
+        ] {
+            connection.client.write_all(format!("{invalid}\n").as_bytes()).await.unwrap();
+            assert_eq!(connection.receive().await,Supervisor::error("1","invalid"));
+        }
+        connection.send(request).await;
+        assert_eq!(connection.receive().await,Supervisor::error("1","unavailable"));
+    }
+
+    #[tokio::test]
     async fn plugin_sync_uses_strict_decoding_at_the_control_entry_point() {
         let mut connection = Connection::start(
             Arc::new(Semaphore::new(1)),

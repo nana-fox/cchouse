@@ -61,6 +61,22 @@ final class ProviderDetailTests: XCTestCase {
         XCTAssertEqual(data.display.rows, [configured])
     }
 
+    func testReturningDuringDiscoveryRunsOneFreshCheckAndSuppressesOldResult() async throws {
+        let fake = Fake()
+        let data = ProviderDetailModel()
+        defer { data.stop() }
+        data.start(read: fake.read)
+        try await fake.wait(1)
+        for _ in 0..<10 { data.returned() }
+        fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [], total: 0))
+        try await fake.wait(2)
+        XCTAssertNil(data.display.directory)
+        fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [known], total: 1))
+        await data.waitUntilIdle()
+        XCTAssertEqual(fake.calls, [.recheck, .recheck])
+        XCTAssertEqual(data.display.rows, [known])
+    }
+
     func testAppearForegroundLeaveAndReturn() async throws {
         _ = NSApplication.shared
         let fake = Fake()
