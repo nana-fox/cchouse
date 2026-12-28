@@ -1191,6 +1191,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn burst_of_management_requests_leaves_control_ping_responsive() {
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            |request| async move { json!({"id":request.id,"ok":true}) },
+        );
+        for id in 1..=12 {
+            connection.send(json!({"id":id.to_string(),"op":"plugin_manage","plugin_id":"magpie",
+                "instance_id":"a".repeat(32),"action":"recheck","body":{}})).await;
+        }
+        connection.send(json!({"id":"ping","op":"ping"})).await;
+        let mut ping = false;
+        for _ in 0..13 {
+            let response = connection.receive().await;
+            if response["id"] == "ping" {
+                assert_eq!(response["ok"], true);
+                ping = true;
+            } else {
+                assert_eq!(response["code"], "unavailable");
+            }
+        }
+        assert!(ping);
+        connection.finish().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn plugin_sync_uses_strict_decoding_at_the_control_entry_point() {
         let mut connection = Connection::start(
             Arc::new(Semaphore::new(1)),

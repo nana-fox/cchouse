@@ -157,6 +157,7 @@ final class ProviderSnapshotTests: XCTestCase {
                 }
                 let host = NSHostingView(rootView: view.environmentObject(model)
                     .environment(\.colorScheme, dark ? .dark : .light))
+                host.appearance = window.appearance
                 window.contentView = host
                 window.setContentSize(NSSize(width: 940, height: 600))
                 window.orderBack(nil)
@@ -165,7 +166,9 @@ final class ProviderSnapshotTests: XCTestCase {
                 frame.layoutSubtreeIfNeeded()
                 window.displayIfNeeded()
                 let rep = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
-                frame.cacheDisplay(in: frame.bounds, to: rep)
+                frame.effectiveAppearance.performAsCurrentDrawingAppearance {
+                    frame.cacheDisplay(in: frame.bounds, to: rep)
+                }
                 let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
                 XCTAssertGreaterThan(png.count, 5000)
                 if let output {
