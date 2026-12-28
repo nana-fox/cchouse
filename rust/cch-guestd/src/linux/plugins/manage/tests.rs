@@ -143,3 +143,84 @@ async fn eof_oversized_unknown_and_malformed_frames_retire_only_management() {
         plugin.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn probe_and_legacy_artifacts_have_no_private_channel() {
+    for args in [
+        vec![],
+        vec!["cch-plugin".into()],
+        vec!["--cch-manage-v10".into()],
+    ] {
+        let (host, plugin) = Channel::open(&args);
+        assert!(host.is_none() && plugin.is_none());
+    }
+    let (host, plugin) = Channel::open(&["cch-plugin".into(), "--cch-manage-v1".into()]);
+    assert!(host.is_some() && plugin.is_some());
+}
+
+#[tokio::test]
+async fn overlapping_queries_serialize_and_revocation_retires_queued_work() {
+    let (host, peer) = UnixStream::pair().unwrap();
+    let channel = Arc::new(Channel::new(host));
+    let mut peer = BufReader::new(peer);
+    let mut bytes = Vec::new();
+    let query = |action| {
+        let channel = channel.clone();
+        tokio::spawn(async move { channel.query(action, Duration::from_secs(2), || true).await })
+    };
+    let first = query(Action::Recheck);
+    assert!(read_line(&mut peer, &mut bytes, 16383).await.unwrap());
+    let second = query(Action::Inspect);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(35),
+            read_line(&mut peer, &mut bytes, 16383)
+        )
+        .await
+        .is_err()
+    );
+    channel.invalidate(true);
+    assert!(first.await.unwrap().is_err());
+    assert!(second.await.unwrap().is_err());
+    assert!(!read_line(&mut peer, &mut bytes, 16383).await.unwrap());
+}
+
+#[tokio::test]
+async fn reconnect_drops_previous_complete_response_and_checks_admission_at_send() {
+    let (host, peer) = UnixStream::pair().unwrap();
+    let channel = Arc::new(Channel::new(host));
+    let mut peer = BufReader::new(peer);
+    let mut bytes = Vec::new();
+    let first = channel.clone();
+    let request = tokio::spawn(async move {
+        first
+            .query(Action::Inspect, Duration::from_secs(2), || true)
+            .await
+    });
+    assert!(read_line(&mut peer, &mut bytes, 16383).await.unwrap());
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    let budget = Duration::from_secs(1);
+    assert!(
+        channel
+            .query(Action::Inspect, budget, || false)
+            .await
+            .is_err()
+    );
+    let plugin = async {
+        assert!(read_line(&mut peer, &mut bytes, 16383).await.unwrap());
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request, json!({"action":"recheck","seq":2,"body":{}}));
+        peer.get_mut()
+            .write_all(&line(&reply(1), 65535).unwrap())
+            .await
+            .unwrap();
+        let next = json!({"seq":2,"ok":false,"code":"storage"});
+        peer.get_mut()
+            .write_all(&line(&next, 65535).unwrap())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(channel.query(Action::Recheck, budget, || true), plugin);
+    assert_eq!(result, Err("storage"));
+}

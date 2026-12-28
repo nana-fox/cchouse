@@ -214,3 +214,31 @@ struct ProviderContent<Header: View>: View {
         }
     }
 }
+
+struct ServiceDetail: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+    let id: String
+    let access: @MainActor () -> ProviderAccess?
+
+    private var selected: Bool {
+        !model.isQuitting && model.selected === rt && model.serviceID == id && model.visibleTab == .overview
+    }
+
+    private var card: some View { ExtensionsCard(rt: rt, serviceID: id) }
+
+    var body: some View {
+        if id == "magpie", selected, let source = access(), source.matches(rt) {
+            ProviderPanel(read: { action in
+                try await source.read(action, from: rt) {
+                    selected && access()?.key == source.key
+                }
+            }, visible: {
+                selected && model.hostHooks.mainWindow()?.occlusionState.contains(.visible) != false
+            }) { card }
+            .id(source.key)
+        } else {
+            card
+        }
+    }
+}

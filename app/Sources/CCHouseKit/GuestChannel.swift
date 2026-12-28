@@ -440,9 +440,8 @@ final class GuestChannel {
                     continuation.resume(throwing: Manage.Failure.unavailable)
                 }
                 providerResponses[id] = { [weak self] bytes in
-                    _ = delivery.cancelBeforeCommit()
                     self?.providerResponses.removeValue(forKey: id)
-                    guard admit() else { continuation.resume(throwing: Manage.Failure.unavailable); return }
+                    guard !delivery.cancelBeforeCommit(), admit() else { continuation.resume(throwing: Manage.Failure.unavailable); return }
                     continuation.resume(with: Result { try Manage.decode(bytes, id: id) })
                 }
                 enqueue(line, id: id, writer: writer, interaction: true, timeout: timeout ?? request.timeout,
