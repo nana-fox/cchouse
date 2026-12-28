@@ -53,13 +53,11 @@ App 默认每天检查更新。换 Mac 时，可以导出加密备份再恢复�
 
 ## 交流群
 
-安装、登录或使用时遇到问题，可以进微信群聊。发截图前，请遮住邮箱、IP 和网络链接。
+使用问题和建议，欢迎进群交流。
 
 <p align="center">
   <img src="https://cchouse.app/community/wechat.png" alt="cchouse 交流群的微信二维码" width="260">
 </p>
-
-二维码会定期更换，扫不了就到 [Issues](https://github.com/nana-fox/cchouse/issues) 留言。
 
 ## 参与开发
 
