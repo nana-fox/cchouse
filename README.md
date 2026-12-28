@@ -2,7 +2,7 @@
 
 **在 Mac 上，给 Claude 一个独立的空间。安全、稳定、简单。** 首次启动会备好浏览器和 Claude Code，登录就能用。
 
-**[下载 Mac 版](https://github.com/nana-fox/cchouse/releases/latest)** · [三步上手](#三步上手) · [使用文档](https://cchouse.app/docs/) · [官网](https://cchouse.app) · [English](README.en.md)
+**[下载 Mac 版](https://github.com/nana-fox/cchouse/releases/latest)** · [三步上手](#三步上手) · [使用文档](https://cchouse.app/docs/) · [官网](https://cchouse.app) · [交流群](#交流群) · [English](README.en.md)
 
 免费开源，无需注册，无统计追踪。需要 M 系列芯片的 Mac、macOS 14 及以上，以及你自己的 Claude 账号。
 
@@ -50,6 +50,16 @@ cchouse 免费。Claude 订阅和自备线路的费用由各自的服务商收�
 App 默认每天检查更新。换 Mac 时，可以导出加密备份再恢复，工作文件需另外拷贝。[查看备份范围](https://cchouse.app/docs/backup)
 
 更多问题看[排查指南](https://cchouse.app/docs/troubleshooting)，或到 [Issues](https://github.com/nana-fox/cchouse/issues) 反馈。
+
+## 交流群
+
+安装、登录或使用时遇到问题，可以进微信群聊。发截图前，请遮住邮箱、IP 和网络链接。
+
+<p align="center">
+  <img src="https://cchouse.app/community/wechat.png" alt="cchouse 交流群的微信二维码" width="260">
+</p>
+
+二维码会定期更换，扫不了就到 [Issues](https://github.com/nana-fox/cchouse/issues) 留言。
 
 ## 参与开发
 
