@@ -415,7 +415,13 @@ fi
         (encrypted / "Session_3").write_bytes(b"SNSS")
         history.write_bytes(b"history")
 
+    # A controlled Normal exit with only encrypted snapshots is as
+    # uncertain as a signal exit. Never overlay it with the start page.
     assert launches(ended, [], setup=mixed_files) == ["about:blank"]
+    assert launches(normal, [], controlled=True, setup=mixed_files) == ["about:blank"]
+    # The last active profile may have its own startup or crash state.
+    for default in (normal, '{"profile":{"exit_type":"Normal"},"session":{"restore_on_startup":4}}'):
+        assert launches(default, [], setup=lambda: (profile_dir / "Profile 1").mkdir()) == ["about:blank"]
     assert launches(crashed, ["Session_1", "Session_2", "Tabs_1"], controlled=True, setup=mixed_files) == [fresh]
     assert list(sessions.iterdir()) == [sessions / "Tabs_1"]
     assert not list(encrypted.iterdir())
