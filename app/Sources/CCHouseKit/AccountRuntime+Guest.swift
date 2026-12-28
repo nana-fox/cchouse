@@ -366,7 +366,9 @@ extension AccountRuntime {
             return
         case .idle, .retry: break
         }
-        let epoch = pingEpoch, ticket = UUID()
+        // A request already in flight when a detail opens predates that visit,
+        // even if its reply arrives after the view asked for a follow-up.
+        let epoch = pingEpoch, ticket = UUID(), started = Date()
         claudeQuery = .loading(ticket, again: false)
         guest.send(.claudeStatus, timeout: 8) { [weak self] result in
             guard let self, self.acceptsReadyVM(instance), self.guest.isConnected,
@@ -383,10 +385,10 @@ extension AccountRuntime {
             let attempt = min(self.claudeRetry + 1, Self.claudeAttemptLimit)
             switch result {
             case .success(let body):
-                var status = ClaudeStatus(body: body)
+                var status = ClaudeStatus(body: body, fetchedAt: started)
                 if let previous = self.claude, previous.loggedIn,
                    !status.loggedIn || previous.email != status.email || previous.plan != status.plan {
-                    self.usageBoundary = status.fetchedAt
+                    self.usageBoundary = Date()
                 }
                 if let boundary = self.usageBoundary { status.suppressUsage(since: boundary) }
                 self.claude = status

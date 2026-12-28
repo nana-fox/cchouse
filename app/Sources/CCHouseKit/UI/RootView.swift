@@ -578,8 +578,13 @@ struct WorkspaceView: View {
                 case .overview:
                     if let id = model.serviceID {
                         ScrollView {
-                            ExtensionsCard(rt: rt, serviceID: id)
-                                .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
+                            VStack(alignment: .leading, spacing: 16) {
+                                ExtensionsCard(rt: rt, serviceID: id)
+                                let entry = model.store.pluginLibrary?.plugins.first { $0.id == id }
+                                ServiceLoginStatus(rt: rt, ready: entry.map { rt.plugins.projection($0).phase == .running } ?? false,
+                                                   window: model.hostHooks.mainWindow)
+                            }
+                            .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
                         }
                         .titleBarCover(!sidebarExpanded)
                         .id(id)

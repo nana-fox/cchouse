@@ -84,23 +84,49 @@ final class AccountRuntimeEngineTests: XCTestCase {
 
     // MARK: refreshClaudeStatus is bound to the VM that sent it
 
+    private func makeDetailWindow() -> NSWindow {
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 760, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        return window
+    }
+
+    private func nextLoginRequest(_ rt: AccountRuntime, _ peer: Int32) async throws -> String {
+        for _ in 0..<100 {
+            if case .loading = rt.claudeQuery { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let ids = try sentClaudeStatusIDs(rt, peerFD: peer)
+        XCTAssertEqual(ids.count, 1)
+        return try XCTUnwrap(ids.first)
+    }
+
     func testDetailRefreshRejectsOldNetworkReplyAndRunsOneFollowUp() throws {
         let (rt, peer) = try makeConnectedRuntime(.fixedNode)
         defer { rt.teardown(error: nil) }
         let vm = bootVM(rt)
-        rt.netConnected = true
+        let row = ServiceLoginStatus(rt: rt, ready: true)
+        // The overview must still receive its first answer if ping beats the gateway.
         rt.confirmGuestPing(for: vm, body: capability)
+        reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "initial@example.invalid")
+        XCTAssertEqual(rt.claude?.login, true)
+        XCTAssertNil(row.session)
+        rt.netConnected = true
+        rt.refreshClaudeStatus()
         for _ in 0..<32 {
             let pending = try sentClaudeStatusIDs(rt, peerFD: peer)
             XCTAssertEqual(pending.count, 1)
             rt.netConnected = false
+            XCTAssertNil(row.session)
             _ = rt.netGate.advance()
             rt.netConnected = true
+            let visit = ServiceLoginStatus.Visit(session: try XCTUnwrap(row.session))
             for _ in 0..<10 { rt.refreshClaudeStatus() }
             XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
             reply(rt, try XCTUnwrap(pending.first), email: "stale@example.invalid")
-            XCTAssertNil(rt.claude)
-            if rt.claude != nil { return }
+            XCTAssertNil(visit.login(rt.claude, in: row.session))
         }
         reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "current@example.invalid")
         XCTAssertEqual(rt.claude?.email, "current@example.invalid")
@@ -116,26 +142,97 @@ final class AccountRuntimeEngineTests: XCTestCase {
         let paths = CCHPaths(root: root.appendingPathComponent("ui"))
         let model = try AppModel(paths: paths, secrets: MemorySecretStore(),
                                  hostActivation: PluginHostActivation(paths: paths, home: root))
+        defer { model.shutdownControl() }
         model.serviceID = "magpie"
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 760, height: 520),
-                              styleMask: [.titled], backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false
-        window.alphaValue = 0
-        window.ignoresMouseEvents = true
+        let window = makeDetailWindow()
         defer { window.close() }
         window.contentView = NSHostingView(rootView: WorkspaceView(rt: rt).environmentObject(model))
         window.orderBack(nil)
         for foreground in [false, true] {
             if foreground { NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp) }
-            for _ in 0..<100 {
-                if case .loading = rt.claudeQuery { break }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            let ids = try sentClaudeStatusIDs(rt, peerFD: peer)
-            XCTAssertEqual(ids.count, 1, foreground ? "foreground" : "enter detail")
-            reply(rt, try XCTUnwrap(ids.first), email: "after@example.invalid")
+            let id = try await nextLoginRequest(rt, peer)
+            reply(rt, id, email: "after@example.invalid")
             XCTAssertEqual(rt.claude?.email, "after@example.invalid")
         }
+    }
+
+    func testDetailRefreshStopsWhenRemovedAndDoesNotCrossAccounts() async throws {
+        _ = NSApplication.shared
+        let (first, a) = try makeConnectedRuntime()
+        let (second, b) = try makeConnectedRuntime()
+        defer { first.teardown(error: nil); second.teardown(error: nil) }
+        for (rt, peer) in [(first, a), (second, b)] {
+            rt.confirmGuestPing(for: bootVM(rt), body: capability)
+            reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "initial@example.invalid")
+        }
+        let window = makeDetailWindow()
+        defer { window.close() }
+        func row(_ rt: AccountRuntime) -> AnyView {
+            AnyView(ServiceLoginStatus(rt: rt, ready: false, interval: .milliseconds(250)))
+        }
+        let host = NSHostingView(rootView: row(first))
+        window.contentView = host
+        window.orderBack(nil)
+        let stale = try await nextLoginRequest(first, a)
+        host.rootView = row(second)
+        let current = try await nextLoginRequest(second, b)
+        reply(second, current, email: "second@example.invalid")
+        reply(first, stale, email: "first@example.invalid")
+        XCTAssertEqual(second.claude?.email, "second@example.invalid")
+        let poll = try await nextLoginRequest(second, b)
+        second.guest.handle(Data(#"{"id":"\#(poll)","ok":true,"claude_status_version":2,"source":"claude_auth_status","auth_state":"logged_out","logged_in":false,"browser_logged_in":true}"#.utf8))
+        XCTAssertEqual(second.claude?.login, false)
+        XCTAssertNil(second.claude?.email)
+        XCTAssertTrue(try sentClaudeStatusIDs(first, peerFD: a).isEmpty)
+        host.rootView = row(first)
+        let returning = try await nextLoginRequest(first, a)
+        reply(first, returning, email: "changed@example.invalid")
+        XCTAssertEqual(first.claude?.email, "changed@example.invalid")
+        XCTAssertEqual(second.claude?.login, false)
+        host.rootView = AnyView(EmptyView())
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertTrue(try sentClaudeStatusIDs(first, peerFD: a).isEmpty)
+        XCTAssertTrue(try sentClaudeStatusIDs(second, peerFD: b).isEmpty)
+    }
+
+    func testDetailRefreshOnServiceReadyAndNetworkRecovery() async throws {
+        _ = NSApplication.shared
+        let (rt, peer) = try makeConnectedRuntime(.fixedNode)
+        defer { rt.teardown(error: nil) }
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
+        reply(rt, try XCTUnwrap(sentClaudeStatusIDs(rt, peerFD: peer).first), email: "initial@example.invalid")
+        let window = makeDetailWindow()
+        defer { window.close() }
+        let host = NSHostingView(rootView: ServiceLoginStatus(rt: rt, ready: false))
+        window.contentView = host
+        window.orderBack(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(try sentClaudeStatusIDs(rt, peerFD: peer).isEmpty)
+        for trigger in 0...1 {
+            if trigger == 0 { rt.netConnected = true }
+            else { host.rootView = ServiceLoginStatus(rt: rt, ready: true) }
+            let pending = try await nextLoginRequest(rt, peer)
+            reply(rt, pending, email: "new@example.invalid")
+        }
+    }
+
+    func testDetailRefreshTimeoutHidesIdentityAndLateReply() async throws {
+        let (rt, peer) = try makeConnectedRuntime()
+        defer { rt.teardown(error: nil) }
+        rt.confirmGuestPing(for: bootVM(rt), body: capability)
+        reply(rt, try await nextLoginRequest(rt, peer), email: "old@example.invalid")
+        let row = ServiceLoginStatus(rt: rt, ready: true)
+        let visit = ServiceLoginStatus.Visit(session: try XCTUnwrap(row.session))
+        rt.refreshClaudeStatus()
+        let pending = try await nextLoginRequest(rt, peer)
+        let deadline = ContinuousClock.now + .seconds(12)
+        while rt.claudeStatusError == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNotNil(rt.claudeStatusError)
+        reply(rt, pending, email: "late@example.invalid")
+        XCTAssertNil(rt.claude)
+        XCTAssertNil(visit.login(rt.claude, in: row.session))
     }
 
     func testClaudeStatusReplyFromReplacedVMIsDiscarded() throws {
