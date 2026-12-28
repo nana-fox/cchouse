@@ -763,6 +763,7 @@ final class UXMatrixTests: XCTestCase {
             let spec = row.spec
             XCTAssertTrue(spec.separatorsAreWellFormed, row.id)
             let kinds = spec.entries.filter { if case .status = $0 { return false }; return true }
+            XCTAssertEqual(spec.entries.count - kinds.count, row.lifecycleRefusal == nil ? 0 : 1, "\(row.id): one status line at most")
             XCTAssertNotEqual(kinds.first, .separator, row.id)
             XCTAssertNotEqual(kinds.last, .separator, row.id)
             for (a, b) in zip(kinds, kinds.dropFirst()) {
@@ -999,7 +1000,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["account-library-unreadable"]?.status, "无法读取已安装的扩展")
 
         try assertSheetMatrix("extensions-sheet", title: "扩展 · 弹窗列表", rows: rows,
-                              headers: ["状态", "副标题", "状态行", "状态行标红", "重试", "行（名称〔标记〕 · 第二行 · 按钮）"]) {
+                              headers: ["状态", "副标题", "状态行", "状态行标红", "重试", "行（ID · 名称〔标记〕 · 第二行 · 按钮）"]) {
             [$0.id, $0.spec.subtitle ?? "—", $0.spec.status ?? "—", bit($0.spec.statusIsError), bit($0.spec.retry), extensionRows($0.spec.rows)]
         }
     }
@@ -1263,10 +1264,10 @@ final class UXMatrixTests: XCTestCase {
         rows += liveRows.map { Row(id: $0.0, content: .rows, spec: $0.1) }
 
         try assertSheetMatrix("extensions-card", title: "概览 · 扩展卡片", rows: rows,
-                              headers: ["状态", "卡片", "契约行", "阶段", "中间区", "标红", "悬停", "补救", "运行开关", "宿主接入复选框", "恢复记录", "更多操作"]) { row in
+                              headers: ["状态", "卡片", "契约行", "阶段", "中间区", "标红", "悬停", "补救", "运行开关", "宿主接入复选框", "恢复记录", "地址", "更多操作"]) { row in
             guard let spec = row.spec else {
                 return [row.id, row.content.rawValue, "—", "—",
-                        row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—", "—", "—", "—", "—"]
+                        row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—", "—", "—", "—", "—", "—"]
             }
             let toggle = (spec.toggleOn ? "开" : "关") + (spec.toggleEnabled ? "" : "、禁用")
             let menu = spec.menu.map(\.rawValue).joined(separator: "、")
@@ -1280,7 +1281,7 @@ final class UXMatrixTests: XCTestCase {
                 if let guidance = checkbox.guidance { host += " · \(guidance.text)〔\(guidance.actionTitle)〕" }
             }
             return [row.id, row.content.rawValue, "\(spec.row)", spec.state, spec.text, bit(spec.red), spec.help ?? "—",
-                    spec.remedy?.rawValue ?? "—", toggle, host, bit(spec.hasRestoreRecord), menu.isEmpty ? "—" : menu]
+                    spec.remedy?.rawValue ?? "—", toggle, host, bit(spec.hasRestoreRecord), spec.address ?? "—", menu.isEmpty ? "—" : menu]
         }
     }
 
@@ -1714,6 +1715,8 @@ final class UXMatrixTests: XCTestCase {
             let spec = DesktopAppRowSpec.derive(facts)
             XCTAssertEqual(spec.open, open, id)
             XCTAssertEqual(spec.exit, exit, id)
+            // Views show the secondary remedy only beside a primary one.
+            XCTAssertTrue(spec.secondaryRemedy == nil || spec.remedy != nil, id)
             let visible = facts.installed || facts.knownActive || facts.diskMismatch || facts.recordUnreadable
                 || facts.work != nil || facts.failure != nil || facts.reinstall
             return Row(id: id, overviewVisible: visible, spec: spec)
@@ -1921,7 +1924,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertFalse(request.isCurrent)
     }
 
-    /// One line per row: name〔badge〕 · detail · button. A disabled button is bracketed, with its hover reason if any.
+    /// One line per row: id · name〔badge〕 · detail · button. A disabled button is bracketed, with its hover reason if any.
     private func extensionRows(_ rows: [ExtensionsSheetSpec.Row]) -> String {
         let lines = rows.map { item -> String in
             let badge = item.badge.map { "〔\($0)〕" } ?? ""
@@ -1929,7 +1932,7 @@ final class UXMatrixTests: XCTestCase {
             let reason = item.actionHelp.map { "：\($0)" } ?? ""
             let primary = item.actionTitle.isEmpty ? "—" : (item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)\(reason)]")
             let button = item.secondaryActionTitle.map { "\($0) / \(primary)" } ?? primary
-            return "\(item.name)\(badge) · \(detail) · \(button)"
+            return "\(item.id) · \(item.name)\(badge) · \(detail) · \(button)"
         }
         return lines.isEmpty ? "—" : lines.joined(separator: "<br>")
     }
