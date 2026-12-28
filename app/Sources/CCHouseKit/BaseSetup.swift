@@ -230,7 +230,7 @@ final class BaseSetup: ObservableObject {
     private var pauseFile: URL { store.paths.runDir.appendingPathComponent("base-paused") }
 
     func start(allowNonForwardBaseReplacement: Bool = true) {
-        guard !stopped, work == nil, !claudeCache.isWorking else { return }
+        guard !stopped, work == nil, !claudeCache.blocksUse else { return }
         downloadFailed = false
         guard let inputs else {
             state = .failed("应用内置文件缺失，请重新安装 cchouse。", detail: nil)
@@ -250,9 +250,9 @@ final class BaseSetup: ObservableObject {
         } else {
             systemNeeded = true
         }
-        let installed = claudeCache.installedVersion.flatMap(ReleaseVersion.init)
-        let pinned = ReleaseVersion(manifest.claudeCode.version)
-        let claudeNeeded = installed.map { current in pinned.map { current < $0 } ?? true } ?? true
+        let claudeNeeded = !claudeCache.isWorking && (claudeCache.installedVersion.map {
+            ClaudeCacheStorage.isOlder($0, than: manifest.claudeCode.version)
+        } ?? true)
         let total: UInt64
         do {
             total = try inputs.total(system: systemNeeded, claude: claudeNeeded)

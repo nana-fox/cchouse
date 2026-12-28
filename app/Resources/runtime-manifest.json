@@ -68,16 +68,16 @@
     "size_bytes": 300853716
   },
   "claude_code": {
-    "version": "2.1.334",
+    "version": "2.1.358",
     "allowed_hosts": [
       "downloads.claude.ai"
     ],
-    "raw_url": "https://downloads.claude.ai/claude-code-releases/2.1.334/linux-arm64/claude",
-    "raw_size_bytes": 400025168,
-    "raw_sha256": "a15c00ae43f61525d9820ba3b7c723093228dcb5ed26c1285ca9760f7c95adf9",
-    "zst_url": "https://downloads.claude.ai/claude-code-releases/2.1.334/linux-arm64/claude.zst",
-    "zst_size_bytes": 145103153,
-    "zst_sha256": "35f12a8209b1e961e9517f080ac2bb2b182c9f22c73c4e558fb9c63a1df4a44c"
+    "raw_url": "https://downloads.claude.ai/claude-code-releases/2.1.358/linux-arm64/claude",
+    "raw_size_bytes": 350676552,
+    "raw_sha256": "8e28298e689f84b8fbe66f09ecf9acade601a50383a2bf4631bb33dd1c21c401",
+    "zst_url": "https://downloads.claude.ai/claude-code-releases/2.1.358/linux-arm64/claude.zst",
+    "zst_size_bytes": 129634243,
+    "zst_sha256": "06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa"
   },
   "deb_packages": [
     {

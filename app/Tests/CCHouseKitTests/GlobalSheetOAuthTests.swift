@@ -93,7 +93,7 @@ final class GlobalSheetOAuthTests: XCTestCase {
         try withModel(ready: true) { model in
             let delegate = AppDelegate(model: model) { _ in }
             model.claudeCache.setStateForTesting(.working(title: "下载", detail: nil, fraction: 0.5))
-            XCTAssertTrue(model.updateActivitySnapshot().claudeCacheWorking)
+            XCTAssertFalse(model.updateActivitySnapshot().claudeCacheWorking)
             var requested = false
             delegate.requestMenuQuit { requested = true }
             XCTAssertTrue(requested)

@@ -19,6 +19,9 @@ final class ClaudeCache: ObservableObject {
     var isInstalled: Bool { installedVersion != nil }
     var isWorking: Bool { if case .working = state { return true }; return false }
 
+    /// Updates still own the download button, but only a first install must hold up other work.
+    var blocksUse: Bool { isWorking && !isInstalled }
+
     private let paths: CCHPaths
     private let configuration: URLSessionConfiguration
     private let retryDelays: [Duration]
@@ -56,6 +59,15 @@ final class ClaudeCache: ObservableObject {
 
     func ensureLatest(forceCheck: Bool = true, onDone: ((Bool) -> Void)? = nil) {
         if let onDone { completions.append(onDone) }
+        start(forceCheck: forceCheck, pinned: nil)
+    }
+
+    func updateIfOlder(than pinned: ClaudeCodePinned) {
+        guard let installedVersion, ClaudeCacheStorage.isOlder(installedVersion, than: pinned.version) else { return }
+        start(forceCheck: false, pinned: pinned)
+    }
+
+    private func start(forceCheck: Bool, pinned: ClaudeCodePinned?) {
         guard work == nil else { return }
         let id = UUID()
         operation = id
@@ -67,8 +79,8 @@ final class ClaudeCache: ObservableObject {
             let result: Result<Void, Error>
             do {
                 try await ClaudeCacheInstaller.install(paths: paths, configuration: configuration,
-                                                       forceCheck: forceCheck, retryDelays: retryDelays) { state in
-                    Task { @MainActor in update(state) }
+                                                       forceCheck: forceCheck, pinned: pinned, retryDelays: retryDelays) { state in
+                    if pinned == nil { Task { @MainActor in update(state) } }
                 }
                 result = .success(())
             } catch {
@@ -76,10 +88,12 @@ final class ClaudeCache: ObservableObject {
             }
             self?.finish(result)
         }
-        state = .working(title: "正在检查 Claude Code", detail: nil, fraction: nil)
+        state = .working(title: pinned == nil ? "正在检查 Claude Code" : "正在后台更新 Claude Code",
+                         detail: pinned?.version, fraction: nil)
     }
 
     func cancel() { work?.cancel() }
+    func waitUntilStopped() async { await work?.value }
 
     func clearError() {
         if case .failed = state { state = .idle }
@@ -96,7 +110,8 @@ final class ClaudeCache: ObservableObject {
             state = .idle
         case .failure(let error):
             succeeded = false
-            state = cancelled ? .idle : .failed("无法准备 Claude Code", detail: error.localizedDescription)
+            let message = installedVersion.map { "更新失败，仍可使用 \($0)" } ?? "无法准备 Claude Code"
+            state = cancelled ? .idle : .failed(message, detail: error.localizedDescription)
         }
         let callbacks = completions
         completions.removeAll()
@@ -189,8 +204,22 @@ enum ClaudeCacheStorage {
     /// Removes orphaned `.install-*` staging directories left behind by a crashed install.
     /// Must only be called during startup recovery before any cache install begins.
     static func cleanOrphanInstalls(in paths: CCHPaths) {
-        guard let entries = try? fm.contentsOfDirectory(at: paths.claudeCacheDir, includingPropertiesForKeys: nil) else { return }
-        for url in entries where url.lastPathComponent.hasPrefix(".install-") {
+        guard attributes(paths.claudeCacheDir)?[.type] as? FileAttributeType == .typeDirectory,
+              let entries = try? fm.contentsOfDirectory(at: paths.claudeCacheDir, includingPropertiesForKeys: nil) else { return }
+        for url in entries {
+            let name = url.lastPathComponent
+            if name.hasPrefix(".install-") || name.range(of: #"^\.current\.[0-9]+\.[0-9]+\.tmp$"#, options: .regularExpression) != nil {
+                try? fm.removeItem(at: url)
+            }
+        }
+
+        // Only at startup under app.lock, before any VM starts, can we rule out a guest
+        // still executing any earlier version, even after several updates in one run.
+        guard let current = current(in: paths),
+              let versions = try? fm.contentsOfDirectory(at: paths.claudeVersionsDir, includingPropertiesForKeys: nil) else { return }
+        for url in versions where validVersion(url.lastPathComponent) {
+            guard url.lastPathComponent.caseInsensitiveCompare(current) != .orderedSame else { continue }
+            guard attributes(url)?[.type] as? FileAttributeType == .typeDirectory else { continue }
             try? fm.removeItem(at: url)
         }
     }
@@ -233,29 +262,30 @@ enum ClaudeCacheStorage {
         return size
     }
 
-    fileprivate static func publish(_ staged: URL, artifact: ClaudeArtifact, version: String, in paths: CCHPaths) throws {
-        try publish(staged, artifact: artifact, version: version, in: paths, preservingNewerVersion: false)
+    static func isOlder(_ version: String, than other: String) -> Bool {
+        guard let lhs = ReleaseVersion(version), let rhs = ReleaseVersion(other) else { return false }
+        return lhs < rhs
     }
 
-    private static func publish(_ staged: URL, artifact: ClaudeArtifact, version: String, in paths: CCHPaths,
-                                preservingNewerVersion: Bool) throws {
+    fileprivate static func publish(_ staged: URL, artifact: ClaudeArtifact, version: String, in paths: CCHPaths) async throws {
         let binary = staged.appendingPathComponent("claude")
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
         try FileOps.writeAtomically(JSONEncoder().encode(artifact), to: staged.appendingPathComponent("manifest.json"))
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staged.path)
 
-        // Writers stage independently. Serialize publication and pruning across app processes.
+        // Writers stage independently. Serialize publication across app processes.
         let lockURL = paths.claudeCacheDir.appendingPathComponent(".install.lock")
         let fd = open(lockURL.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
-        while flock(fd, LOCK_EX) != 0 {
-            guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EINTR || errno == EWOULDBLOCK else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try await Task.sleep(for: .milliseconds(50))
         }
         try Task.checkCancellation()
         let previous = current(in: paths)
-        if preservingNewerVersion, let previous {
-            if numericVersion(version).lexicographicallyPrecedes(numericVersion(previous)) { return }
+        if let previous {
+            if isOlder(version, than: previous) { return }
             if previous == version, receipt(for: version, in: paths) == artifact,
                ClaudeCacheVerification.matches(artifact, version: version, in: paths) { return }
         }
@@ -273,6 +303,8 @@ enum ClaudeCacheStorage {
         do {
             try FileOps.writeAtomically(Data((version + "\n").utf8), to: paths.claudeCurrentFile)
         } catch {
+            // Directory sync may fail after the marker rename. Never remove its new target.
+            if current(in: paths) == version { throw error }
             if existing == nil {
                 _ = rename(destination.path, staged.path)
             } else {
@@ -280,23 +312,6 @@ enum ClaudeCacheStorage {
             }
             throw error
         }
-        prune(in: paths, current: version, previous: previous)
-    }
-
-    private static func prune(in paths: CCHPaths, current: String, previous: String?) {
-        guard let entries = try? fm.contentsOfDirectory(at: paths.claudeVersionsDir, includingPropertiesForKeys: nil) else { return }
-        let older = entries.compactMap { url -> (URL, Date)? in
-            guard url.lastPathComponent != current, validVersion(url.lastPathComponent),
-                  let attrs = attributes(url), attrs[.type] as? FileAttributeType == .typeDirectory else { return nil }
-            return (url, attrs[.modificationDate] as? Date ?? .distantPast)
-        }
-        let keep = previous.flatMap { version in older.first { $0.0.lastPathComponent == version } }
-            ?? older.max { $0.1 < $1.1 }
-        for (url, _) in older where url != keep?.0 { try? fm.removeItem(at: url) }
-    }
-
-    private static func numericVersion(_ version: String) -> [Int] {
-        String(version.prefix { $0 != "-" }).split(separator: ".").compactMap { Int($0) }
     }
 
     static func installPinned(_ prepared: PreparedClaudeComponent, manifest: ClaudeCodePinned, in paths: CCHPaths) async throws {
@@ -334,10 +349,10 @@ enum ClaudeCacheStorage {
             try digest.verify()
             try output.synchronize()
         }
-        try publish(staged, artifact: raw, version: manifest.version, in: paths, preservingNewerVersion: true)
+        try await publish(staged, artifact: raw, version: manifest.version, in: paths)
     }
 
-    private static func pinnedArtifact(size: UInt64, hash: String) throws -> ClaudeArtifact {
+    fileprivate static func pinnedArtifact(size: UInt64, hash: String) throws -> ClaudeArtifact {
         guard let size = Int64(exactly: size) else { throw ClaudeCacheError.invalidSize }
         let artifact = ClaudeArtifact(checksum: hash, size: size)
         guard artifact.isValid else { throw ClaudeCacheError.invalidManifest }
@@ -379,12 +394,21 @@ private struct ClaudeDigest {
 private enum ClaudeCacheInstaller {
     private static let releases = URL(string: "https://downloads.claude.ai/claude-code-releases")!
 
-    static func install(paths: CCHPaths, configuration: URLSessionConfiguration, forceCheck: Bool,
+    static func install(paths: CCHPaths, configuration: URLSessionConfiguration, forceCheck: Bool, pinned: ClaudeCodePinned?,
                         retryDelays: [Duration] = TransientNetworkRetry.defaultDelays,
                         progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
         try Task.checkCancellation()
         try ClaudeCacheStorage.prepareVersions(in: paths)
         let installed = ClaudeCacheStorage.current(in: paths)
+        if let pinned {
+            guard let installed, ClaudeCacheStorage.validVersion(pinned.version),
+                  ClaudeCacheStorage.isOlder(installed, than: pinned.version) else { return }
+            let raw = try ClaudeCacheStorage.pinnedArtifact(size: pinned.rawSizeBytes, hash: pinned.rawSHA256)
+            let compressed = try ClaudeCacheStorage.pinnedArtifact(size: pinned.zstSizeBytes, hash: pinned.zstSHA256)
+            return try await fetch(paths: paths, configuration: configuration, version: pinned.version,
+                                   raw: raw, rawURL: pinned.rawURL, compressed: compressed, zstURL: pinned.zstURL,
+                                   retryDelays: retryDelays, progress: progress)
+        }
         let receipt = installed.flatMap { ClaudeCacheStorage.receipt(for: $0, in: paths) }
         if !forceCheck, let installed, let receipt,
            ClaudeCacheVerification.matches(receipt, version: installed, in: paths) { return }
@@ -395,6 +419,7 @@ private enum ClaudeCacheInstaller {
         let latest = try await metadata(at: latestURL, session: session, limit: 256, retryDelays: retryDelays)
         guard let version = String(data: latest, encoding: .utf8)?.trimmingCharacters(in: .newlines),
               ClaudeCacheStorage.validVersion(version) else { throw ClaudeCacheError.invalidVersion }
+        if let installed, ClaudeCacheStorage.isOlder(version, than: installed) { return }
         if forceCheck, installed == version, let receipt,
            ClaudeCacheVerification.matches(receipt, version: version, in: paths) { return }
 
@@ -407,16 +432,6 @@ private enum ClaudeCacheInstaller {
         if installed == version, receipt != raw,
            ClaudeCacheVerification.matches(raw, version: version, in: paths) { return }
 
-        let fm = FileManager.default
-        let workspace = paths.claudeCacheDir.appendingPathComponent(".install-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: workspace) }
-        let staged = workspace.appendingPathComponent("release", isDirectory: true)
-        try fm.createDirectory(at: staged, withIntermediateDirectories: false)
-        let binary = staged.appendingPathComponent("claude")
-        let platform = release.appendingPathComponent("linux-arm64", isDirectory: true)
-        let archive = workspace.appendingPathComponent("claude.zst")
-
         let zstdManifest = try await ifAvailable {
             try await metadata(at: release.appendingPathComponent("manifest.zst.json"),
                                session: session, retryDelays: retryDelays)
@@ -424,10 +439,29 @@ private enum ClaudeCacheInstaller {
         let compressed = try zstdManifest.flatMap {
             try ClaudeManifest.artifact(in: $0, version: version, maxSize: ClaudeManifest.maxCompressedBytes)
         }
+        let platform = release.appendingPathComponent("linux-arm64", isDirectory: true)
+        try await fetch(paths: paths, configuration: configuration, version: version,
+                        raw: raw, rawURL: platform.appendingPathComponent("claude"),
+                        compressed: compressed, zstURL: platform.appendingPathComponent("claude.zst"),
+                        retryDelays: retryDelays, progress: progress)
+    }
+
+    private static func fetch(paths: CCHPaths, configuration: URLSessionConfiguration, version: String,
+                              raw: ClaudeArtifact, rawURL: URL, compressed: ClaudeArtifact?, zstURL: URL,
+                              retryDelays: [Duration], progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
+        let fm = FileManager.default
+        let workspace = paths.claudeCacheDir.appendingPathComponent(".install-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: workspace) }
+        let staged = workspace.appendingPathComponent("release", isDirectory: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: false)
+        let binary = staged.appendingPathComponent("claude")
+        let archive = workspace.appendingPathComponent("claude.zst")
+
         var downloadedCompressed = false
         if let compressed {
             downloadedCompressed = try await ifAvailable {
-                try await download(platform.appendingPathComponent("claude.zst"), to: archive, artifact: compressed,
+                try await download(zstURL, to: archive, artifact: compressed,
                                    configuration: configuration, retryDelays: retryDelays, progress: progress)
             } != nil
         }
@@ -435,10 +469,10 @@ private enum ClaudeCacheInstaller {
             progress(.working(title: "正在解压并校验 Claude Code", detail: version, fraction: nil))
             try decompress(archive, to: binary, expected: raw)
         } else {
-            try await download(platform.appendingPathComponent("claude"), to: binary, artifact: raw,
+            try await download(rawURL, to: binary, artifact: raw,
                                configuration: configuration, retryDelays: retryDelays, progress: progress)
         }
-        try ClaudeCacheStorage.publish(staged, artifact: raw, version: version, in: paths)
+        try await ClaudeCacheStorage.publish(staged, artifact: raw, version: version, in: paths)
     }
 
     /// Missing compressed assets can fall back to raw. Integrity and transport errors stop the install.

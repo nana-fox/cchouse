@@ -443,7 +443,12 @@ final class AppModel: ObservableObject {
         claudeCache.refresh()
         #if DEBUG
         applyUIPreviewStateIfRequested()
+        if previewRoot { return }
         #endif
+        // CLI launches may never show the first window. Leave an empty cache to setup.
+        if baseAvailable, let pin = baseSetup.manifest?.claudeCode {
+            claudeCache.updateIfOlder(than: pin)
+        }
     }
 
     deinit {
@@ -829,7 +834,7 @@ final class AppModel: ObservableObject {
             accountUpgrading: upgrading,
             // stopAll cancels downloads and drains background work. Protect foreground installation.
             baseSetupWorking: forMenuQuit ? baseSetup.isWorking && !baseSetup.downloading : baseSetup.hasActiveWork,
-            claudeCacheWorking: !forMenuQuit && claudeCache.isWorking,
+            claudeCacheWorking: !forMenuQuit && claudeCache.blocksUse,
             backupTransferActivity: backupTransfer,
             desktopAppActivity: desktopActivity,
             pluginActivity: pluginActivity,
@@ -1016,7 +1021,7 @@ final class AppModel: ObservableObject {
 
     var canCreateAccount: Bool {
         !isQuitting && Self.canCreateAccount(baseNeedsSetup: showsSetupPage, baseWorking: baseBlocksAccountActions,
-                                            claudeWorking: claudeCache.isWorking)
+                                            claudeWorking: claudeCache.blocksUse)
     }
 
     nonisolated static func canCreateAccount(baseNeedsSetup: Bool, baseWorking: Bool = false, claudeWorking: Bool = false) -> Bool {
@@ -1028,7 +1033,7 @@ final class AppModel: ObservableObject {
         guard !canCreateAccount else { return nil }
         if isQuitting { return "cchouse 正在退出" }
         if baseBlocksAccountActions { return "正在准备，完成后可用" }
-        if claudeCache.isWorking { return "正在下载 Claude Code，完成后可用" }
+        if claudeCache.blocksUse { return "正在下载 Claude Code，完成后可用" }
         if baseNeedsSetup { return "准备未完成" }
         if !claudeCache.isInstalled { return "Claude Code 未下载" }
         return nil
@@ -1042,7 +1047,7 @@ final class AppModel: ObservableObject {
 
     private func accountEntryHelp(_ mode: AccountEntryMode) -> String {
         Self.accountEntryHelp(mode, quitting: isQuitting, baseNeedsSetup: baseNeedsSetup, claudeMissing: !claudeCache.isInstalled,
-                              baseWorking: baseBlocksAccountActions, claudeWorking: claudeCache.isWorking)
+                              baseWorking: baseBlocksAccountActions, claudeWorking: claudeCache.blocksUse)
     }
 
     nonisolated static func accountEntryHelp(_ mode: AccountEntryMode, quitting: Bool, baseNeedsSetup: Bool, claudeMissing: Bool,
@@ -1101,7 +1106,7 @@ final class AppModel: ObservableObject {
     }
 
     func startRuntimePreparation(automatic: Bool = false) {
-        guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
+        guard !isQuitting, !baseSetup.isWorking, !claudeCache.blocksUse else { return }
         if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
         baseSetup.start(allowNonForwardBaseReplacement: !automatic)
     }
@@ -1127,7 +1132,7 @@ final class AppModel: ObservableObject {
 
     /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
     func downloadClaudeCode() {
-        guard !baseNeedsSetup, !baseBlocksAccountActions, !claudeCache.isWorking else { return }
+        guard !isQuitting, !baseNeedsSetup, !baseSetup.isWorking, !claudeCache.isWorking else { return }
         claudeCache.clearError()
         let before = claudeCache.installedVersion
         claudeCache.ensureLatest(forceCheck: true) { [weak self] ok in
@@ -2210,9 +2215,10 @@ final class AppModel: ObservableObject {
     }
 
     private func finishQuit() {
-        guard baseSetup.hasActiveWork else { completeQuit(); return }
+        guard baseSetup.hasActiveWork || claudeCache.isWorking else { completeQuit(); return }
         Task {
             await baseSetup.waitUntilStopped()
+            await claudeCache.waitUntilStopped()
             completeQuit()
         }
     }
