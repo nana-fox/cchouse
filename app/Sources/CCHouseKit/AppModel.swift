@@ -447,7 +447,7 @@ final class AppModel: ObservableObject {
         #endif
         // CLI launches may never show the first window. Leave an empty cache to setup.
         if baseAvailable, let pin = baseSetup.manifest?.claudeCode {
-            claudeCache.updateIfOlder(than: pin)
+            claudeCache.updateIfOlder(than: pin, availableBytes: hostFreeBytes)
         }
     }
 

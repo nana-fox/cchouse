@@ -62,8 +62,16 @@ final class ClaudeCache: ObservableObject {
         start(forceCheck: forceCheck, pinned: nil)
     }
 
-    func updateIfOlder(than pinned: ClaudeCodePinned) {
+    func updateIfOlder(than pinned: ClaudeCodePinned, availableBytes: UInt64?) {
         guard let installedVersion, ClaudeCacheStorage.isOlder(installedVersion, than: pinned.version) else { return }
+        // Avoid pushing the data volume below the VM start / account creation reserve.
+        guard let bytes = availableBytes else { return }
+        guard bytes >= HostDiskSpaceGuard.criticalBytes,
+              pinned.rawSizeBytes <= bytes - HostDiskSpaceGuard.criticalBytes,
+              pinned.zstSizeBytes <= bytes - HostDiskSpaceGuard.criticalBytes - pinned.rawSizeBytes else {
+            state = .failed("空间不足，仍可使用 \(installedVersion)", detail: nil)
+            return
+        }
         start(forceCheck: false, pinned: pinned)
     }
 
@@ -405,9 +413,13 @@ private enum ClaudeCacheInstaller {
                   ClaudeCacheStorage.isOlder(installed, than: pinned.version) else { return }
             let raw = try ClaudeCacheStorage.pinnedArtifact(size: pinned.rawSizeBytes, hash: pinned.rawSHA256)
             let compressed = try ClaudeCacheStorage.pinnedArtifact(size: pinned.zstSizeBytes, hash: pinned.zstSHA256)
-            return try await fetch(paths: paths, configuration: configuration, version: pinned.version,
+            // Keep the idle timeout, but give a slow transfer time to finish. Never
+            // automatically restart a failed transfer within this launch.
+            let background = configuration.copy() as! URLSessionConfiguration
+            background.timeoutIntervalForResource = 60 * 60
+            return try await fetch(paths: paths, configuration: background, version: pinned.version,
                                    raw: raw, rawURL: pinned.rawURL, compressed: compressed, zstURL: pinned.zstURL,
-                                   retryDelays: retryDelays, progress: progress)
+                                   retryDelays: [], progress: progress)
         }
         let receipt = installed.flatMap { ClaudeCacheStorage.receipt(for: $0, in: paths) }
         if !forceCheck, let installed, let receipt,

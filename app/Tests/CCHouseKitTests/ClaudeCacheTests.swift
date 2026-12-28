@@ -128,7 +128,7 @@ final class ClaudeCacheTests: XCTestCase {
                                  node: nil, secret: nil, probe: nil)
         }
         return try AppModel(paths: paths, secrets: MemorySecretStore(),
-                            makeClaudeCache: { self.makeCache($0, retryDelays: []) },
+                            makeClaudeCache: { self.makeCache($0, retryDelays: [.zero]) },
                             baseSetupInputs: .init(manifest: manifest, indexSize: 1, downloader: worker,
                                                    provisioner: worker, guestBin: worker))
     }
@@ -165,7 +165,8 @@ final class ClaudeCacheTests: XCTestCase {
     @MainActor func testStartupFailureLeavesOldCacheAndNextLaunchRetries() async throws {
         let raw = Data("new executable".utf8)
         let compressed = zstd(raw)
-        for reply in [Reply(error: URLError(.notConnectedToInternet)), Reply(error: POSIXError(.ENOSPC)),
+        for reply in [Reply(error: URLError(.notConnectedToInternet)), Reply(error: URLError(.timedOut)),
+                      Reply(error: POSIXError(.ENOSPC)),
                       Reply(body: Data(repeating: 1, count: compressed.count))] {
             let paths = paths()
             try await seed(paths, version: version)
@@ -229,6 +230,21 @@ final class ClaudeCacheTests: XCTestCase {
         XCTAssertFalse(model.canShowAccountEntry(.restore))
         XCTAssertEqual(model.welcomeDisabledReason, "正在下载 Claude Code，完成后可用")
         XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()), .deferUntilIdle(reason: "下载 Claude Code"))
+    }
+
+    @MainActor func testBackgroundUpdateLeavesAccountStartReserve() async throws {
+        let paths = paths()
+        try await seed(paths, version: version)
+        let cache = makeCache(paths)
+        let raw = Data("new executable".utf8)
+        let pin = try pinned("2.1.358", raw: raw, compressed: zstd(raw))
+        serve([:])
+        cache.updateIfOlder(than: pin, availableBytes: HostDiskSpaceGuard.criticalBytes + pin.rawSizeBytes + pin.zstSizeBytes - 1)
+        XCTAssertFalse(cache.isWorking)
+        XCTAssertTrue(cache.isInstalled)
+        XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), version)
+        XCTAssertEqual(requests, [])
+        try assertNoStaging(in: paths)
     }
 
     @MainActor func testManualCheckRejectsOlderReleaseAndPrerelease() async throws {
@@ -549,7 +565,9 @@ final class ClaudeCacheTests: XCTestCase {
         }
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: paths.claudeVersionsDir.path).sorted(), ["2.1.332", "2.1.333", version])
         // Only startup recovery under the single-instance lock knows no guest can still use either version.
+        try Data("partial".utf8).write(to: paths.claudeCacheDir.appendingPathComponent(".current.123.456.tmp"))
         ClaudeCacheStorage.cleanOrphanInstalls(in: paths)
+        try assertNoStaging(in: paths)
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: paths.claudeVersionsDir.path), [version])
 
         let badVersion = "2.1.335"
