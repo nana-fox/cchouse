@@ -22,6 +22,7 @@ final class PluginTestService: @unchecked Sendable {
         var answer = PluginTestService.answer
         var code = 200
         var delay: TimeInterval = 0
+        var rejectTools = false
     }
 
     private let lock = NSLock()
@@ -42,6 +43,30 @@ final class PluginTestService: @unchecked Sendable {
                                                  pluginID: id, tokenVersion: credential.tokenVersion)
         return try model.store.hostActivation.use(ref, endpoint: .init(port: credential.hostPort, token: credential.token),
                                                   lookup: { HostPluginActivation.endpoint(for: $0, in: paths) })
+    }
+
+    static func command(_ request: ControlRequest, socket path: String) async throws -> ControlResponse.Parsed {
+        try await Task.detached {
+            var address = try XCTUnwrap(ControlServer.address(path))
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw RuntimeError("fixture socket failed") }
+            defer { close(fd) }
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard result == 0 else { throw RuntimeError("fixture connect failed") }
+            let requestLine = request.line()
+            guard requestLine.withUnsafeBytes({ write(fd, $0.baseAddress!, $0.count) }) == requestLine.count else {
+                throw RuntimeError("fixture write failed")
+            }
+            var reply = Data(), byte: UInt8 = 0
+            while read(fd, &byte, 1) == 1, byte != 10 { reply.append(byte) }
+            return try XCTUnwrap(ControlResponse.parse(reply))
+        }.value
     }
 
     private var control: PluginSocket?
@@ -107,6 +132,7 @@ final class PluginTestService: @unchecked Sendable {
         let headers = try reader.headers(budget: 2048, by: deadline)
         XCTAssertFalse(headers.contains { $0.name == "authorization" })
         let listing = line == "GET /v1/models HTTP/1.1"
+        var hasTools = false
         if !listing {
             XCTAssertEqual(line, "POST /v1/messages HTTP/1.1")
             guard case .length(let n) = try PluginHTTP.Framing(headers) else { return XCTFail() }
@@ -114,13 +140,19 @@ final class PluginTestService: @unchecked Sendable {
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
             XCTAssertEqual(request["model"] as? String, "claude-sonnet-4-6")
             XCTAssertEqual(request["stream"] as? Bool, true)
+            let tools = request["tools"] as? [[String: Any]]
+            hasTools = tools?.isEmpty == false
+            XCTAssertEqual(tools?.count, 1)
+            XCTAssertEqual(tools?.first?["name"] as? String, "connection_check")
+            XCTAssertEqual((tools?.first?["input_schema"] as? [String: Any])?["type"] as? String, "object")
+            XCTAssertEqual((request["messages"] as? [[String: String]])?.first?["content"], "只回复 OK")
         }
         let reply = lock.withLock {
             if listing { lists += 1 } else { messages += 1 }
             return response
         }
         if !listing { Thread.sleep(forTimeInterval: reply.delay) }
-        let code = listing ? reply.listCode : reply.code
+        let code = listing ? reply.listCode : (reply.rejectTools && hasTools ? 400 : reply.code)
         let type = listing || code != 200 ? "application/json" : "text/event-stream"
         let data = listing ? reply.models : reply.answer
         try socket.write(Data("HTTP/1.1 \(code) Response\r\nContent-Type: \(type)\r\nContent-Length: \(data.utf8.count)\r\n\r\n\(data)".utf8))

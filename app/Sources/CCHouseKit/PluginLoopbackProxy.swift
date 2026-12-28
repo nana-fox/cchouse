@@ -297,7 +297,8 @@ final class PluginLoopbackProxy: @unchecked Sendable {
             guard listener.sessions.count < 36, acceptQueue.reserveClient() else { socket.close(); return nil }
             let limited = listener.sessions.count >= 32
             let ticket = network == nil ? nil : listener.guest?.identity
-            let reason: PluginHTTP.Unavailable = network == nil ? .offline : (switching == id ? .switching : unavailable)
+            let reason: PluginHTTP.Unavailable = unavailable == .stopped ? .stopped
+                : (network == nil ? .offline : (switching == id ? .switching : unavailable))
             let session = Session(client: socket, ticket: ticket, limited: limited, refusal: ticket == nil ? reason : nil)
             listener.sessions[session.id] = session
             return session

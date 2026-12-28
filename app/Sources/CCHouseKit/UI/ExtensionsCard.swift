@@ -475,6 +475,12 @@ private struct ExtensionRow: View {
                 hostAction(checkbox)
                     .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
             }
+            if let incident = rt.plugins.proxy.incident(id) {
+                Text("最近一次 \(incident.status) · \(incident.time.formatted(date: .omitted, time: .standard)) · \(incident.stage.rawValue) · \(incident.reason.message)")
+                    .font(.cc(.caption)).foregroundStyle(Palette.ink2)
+                    .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, ExtensionRowMetrics.verticalPadding)
         .frame(minHeight: 65)
@@ -541,11 +547,6 @@ private struct ExtensionRow: View {
             }
             if !checkbox.isOn && checkbox.isEnabled {
                 Text(PluginRowSpec.HostCheckbox.testNotice)
-                    .font(.cc(.caption)).foregroundStyle(Palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let incident = rt.plugins.proxy.incident(id) {
-                Text("最近一次 \(incident.status) · \(incident.time.formatted(date: .omitted, time: .standard)) · \(incident.stage.rawValue) · \(incident.reason.message)")
                     .font(.cc(.caption)).foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }

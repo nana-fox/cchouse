@@ -180,7 +180,7 @@ public struct PluginHostActivation {
     }
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
-        case unsafeSettings, invalidState, changed, detached, io
+        case unsafeSettings, invalidState, changed, modelChanged, busy, detached, io
         /// Settings that cannot coexist with the extension, such as `apiKeyHelper`.
         case conflict(String)
         /// The user's own local address (`scheme://host[:port]` only). `stashKeys` names the model
@@ -194,6 +194,8 @@ public struct PluginHostActivation {
             case .unsafeSettings: return "无法安全改写 ~/.claude/settings.json，请检查文件类型、属主、大小和 JSON 格式"
             case .invalidState: return "无法安全读取本机扩展接入记录"
             case .changed: return "~/.claude/settings.json 已发生变化，请核对本机 Claude Code 的设置后重试"
+            case .modelChanged: return "模型设置已改动，请先断开接入再重试（cch plugin unuse）"
+            case .busy: return "正在读写本机扩展设置，请稍后重试"
             case .detached: return "旧接入记录已解除，当前连接地址和令牌已保留。请重新发起接入"
             case .io: return "无法保存或还原本机扩展设置"
             case .conflict(let name): return "~/.claude/settings.json 中的 \(name) 与扩展冲突，请先移除"
@@ -325,15 +327,15 @@ public struct PluginHostActivation {
 
     /// Opaque proof of the files the user agreed to replace. Never holds their contents.
     public struct Preparation: Equatable {
-        fileprivate let settings: String?
-        fileprivate let record: String?
-        fileprivate let intent: String
+        fileprivate let settings: Snapshot.Fingerprint?
+        fileprivate let record: Snapshot.Fingerprint?
+        fileprivate let intent: Snapshot.Fingerprint
         public let active: Reference?
     }
 
     private func preparation(_ state: Directory, file: Snapshot?, current: Snapshot?, active: Reference?) throws -> Preparation {
         guard let intent = try state.read(Self.lockName, limit: 64, privateFile: true) else { throw Failure.changed }
-        return Preparation(settings: current?.revision, record: file?.revision, intent: intent.revision, active: active)
+        return Preparation(settings: current?.fingerprint, record: file?.fingerprint, intent: intent.fingerprint, active: active)
     }
 
     /// Do not repair, detach, or stage anything while deciding whether to send a paid request.
@@ -353,13 +355,13 @@ public struct PluginHostActivation {
                       env[Key.apiKey.rawValue] == nil, expected == nil || expected == Self.anyLoopback
                 else { throw Failure.changed }
                 if let digest = old.target.modelDigest {
-                    guard try Self.digestValue(env[Self.modelKey]) == digest else { throw Failure.changed }
+                    guard try Self.digestValue(env[Self.modelKey]) == digest else { throw Failure.modelChanged }
                 }
                 for key in old.stash.keys where key.name != Self.modelKey {
-                    guard key.value(in: document, env: env) == nil else { throw Failure.changed }
+                    guard key.value(in: document, env: env) == nil else { throw Failure.modelChanged }
                 }
                 if old.target.modelDigest == nil, old.stash[.env(Self.modelKey)] != nil, env[Self.modelKey] != nil {
-                    throw Failure.changed
+                    throw Failure.modelChanged
                 }
             } else {
                 if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix) {
@@ -966,6 +968,7 @@ public struct PluginHostActivation {
 
     private static func lockExclusive(_ fd: Int32, nonblocking: Bool = false) throws {
         while flock(fd, nonblocking ? LOCK_EX | LOCK_NB : LOCK_EX) != 0 {
+            if nonblocking && errno == EWOULDBLOCK { throw Failure.busy }
             guard errno == EINTR else { throw Failure.io }
         }
     }
@@ -1071,7 +1074,7 @@ public struct PluginHostActivation {
         case present(Identity), absent
     }
 
-    private struct Identity: Equatable {
+    fileprivate struct Identity: Equatable {
         let device: Int32
         let inode: UInt64
 
@@ -1083,17 +1086,18 @@ public struct PluginHostActivation {
         init(_ info: stat) { self.init(device: info.st_dev, inode: info.st_ino) }
     }
 
-    private struct Snapshot {
+    fileprivate struct Snapshot {
         struct Fingerprint: Equatable {
             let identity: Identity
             let size: off_t
+            let seconds: Int
+            let nanoseconds: Int
             let mode: mode_t
             let digest: String
         }
 
         let data: Data
         let fingerprint: Fingerprint
-        let revision: String
         var mode: mode_t { fingerprint.mode }
     }
 
@@ -1167,9 +1171,10 @@ public struct PluginHostActivation {
                 guard data.count <= limit else { throw Failure.unsafeSettings }
             }
             guard data.count == opened.st_size else { throw Failure.changed }
+            let stamp = opened.st_ctimespec
             return Snapshot(data: data, fingerprint: .init(identity: Identity(opened), size: opened.st_size,
-                                                              mode: opened.st_mode & 0o7777, digest: digest(data)),
-                            revision: "\(opened.st_dev):\(opened.st_ino):\(opened.st_ctimespec.tv_sec):\(opened.st_ctimespec.tv_nsec):\(digest(data))")
+                                                           seconds: stamp.tv_sec, nanoseconds: stamp.tv_nsec,
+                                                           mode: opened.st_mode & 0o7777, digest: digest(data)))
         }
 
         func stage(_ data: Data, mode: mode_t) throws -> Staged {

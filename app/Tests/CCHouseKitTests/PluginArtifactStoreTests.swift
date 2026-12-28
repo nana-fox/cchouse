@@ -653,7 +653,8 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     @MainActor
     func testVerifiedUseAndFailedSwitchPreserveOwnerAndStash() async throws {
-        let paths = try paths()
+        // Keep the control socket within sockaddr_un.sun_path even under a long build root.
+        let paths = try paths(in: URL(fileURLWithPath: "/private/tmp"))
         let artifacts = store(paths)
         let (entry, _) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true)
         let home = paths.root.appendingPathComponent("home")
@@ -675,6 +676,14 @@ final class PluginArtifactStoreTests: XCTestCase {
         _ = try await manager.enable(entry.id, selection: b)
         try await first.start(ra, entry: entry)
         try await second.start(rb, entry: entry)
+        rb.setNetConnectedForTesting(false)
+        do {
+            _ = try await manager.use(entry.id, selection: b)
+            XCTFail("offline test was admitted")
+        } catch { XCTAssertTrue(PluginManager.errorMessage(error).contains("联网")) }
+        rb.setNetConnectedForTesting(true)
+        XCTAssertEqual(second.counts.0, 0)
+        XCTAssertEqual(second.counts.1, 0)
         typealias Reply = PluginTestService.Reply
         for reply in [Reply(models: #"{"data":[]}"#), Reply(listCode: 404),
                       Reply(models: #"{"data":[{"id":"other"}]}"#),
@@ -689,8 +698,18 @@ final class PluginArtifactStoreTests: XCTestCase {
             XCTAssertTrue(try Data(contentsOf: file) == original)
             XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
         }
-        // No guest login or profile was supplied.
-        _ = try await manager.use(entry.id, selection: a)
+        // No guest login or profile. Brief contention while the answer arrives must
+        // wait for the lease, never send a second message.
+        first.respond(Reply(delay: 0.3))
+        let activation = Task { try await manager.use(entry.id, selection: a) }
+        let readyBy = ContinuousClock.now + .seconds(3)
+        while first.counts.1 == 0 && ContinuousClock.now < readyBy { try await Task.sleep(for: .milliseconds(5)) }
+        do {
+            let lease = try artifacts.tryLibraryLock()
+            defer { withExtendedLifetime(lease) {} }
+            try await Task.sleep(for: .milliseconds(450))
+        }
+        _ = try await activation.value
         XCTAssertEqual(first.counts.1, 1)
         let applied = try Data(contentsOf: file)
         let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: applied) as? [String: Any])
@@ -702,8 +721,8 @@ final class PluginArtifactStoreTests: XCTestCase {
             XCTAssertTrue(ra.plugins.proxy.forwarding(entry.id))
         }
         let answer = PluginTestService.answer
-        let failures = [Reply(answer: ""), Reply(answer: String(answer.dropLast(10))),
-                        Reply(answer: answer.replacingOccurrences(of: #""text":"1""#, with: #""text":""#)),
+        let failures = [Reply(rejectTools: true), Reply(answer: ""), Reply(answer: String(answer.dropLast(10))),
+                        Reply(answer: answer.replacingOccurrences(of: #""text":"1""#, with: #""text":"""#)),
                         Reply(answer: answer + "event: error\ndata: {\"type\":\"error\"}\n\n")]
             + [401, 402, 403, 429, 503].map { Reply(code: $0) }
         for reply in failures {
@@ -712,12 +731,13 @@ final class PluginArtifactStoreTests: XCTestCase {
                 _ = try await manager.use(entry.id, selection: b)
                 XCTFail("bad reply accepted")
             } catch {
+                if reply.rejectTools { XCTAssertTrue(PluginManager.errorMessage(error).contains("400")) }
                 if reply.code == 503 { XCTAssertTrue(PluginManager.errorMessage(error).contains("上游")) }
             }
             XCTAssertEqual(second.counts.1, 1)
             try unchanged()
         }
-        for action in ["duplicate", "cancel", "node", "instance", "package", "manual", "shutdown"] {
+        for action in ["duplicate", "cli", "switch", "cancel", "node", "instance", "manual", "package", "shutdown"] {
             second.respond(Reply(delay: 0.2))
             let pending = Task { try await manager.use(entry.id, selection: b) }
             let deadline = ContinuousClock.now + .seconds(3)
@@ -730,6 +750,13 @@ final class PluginArtifactStoreTests: XCTestCase {
                     XCTFail("duplicate accepted")
                 } catch {}
                 pending.cancel()
+            case "cli":
+                let response = try await PluginTestService.command(.pluginUse(entry.id, b), socket: paths.controlSocket.path)
+                XCTAssertEqual(response.code, PluginControlError.busy.rawValue)
+                manager.cancelUse()
+            case "switch":
+                _ = try await manager.use(entry.id, selection: a)
+                XCTAssertEqual(first.counts.1, 1)
             case "cancel": manager.cancelUse()
             case "node": rb.plugins.networkChanged(generation: rb.netGate.advance())
             case "instance":

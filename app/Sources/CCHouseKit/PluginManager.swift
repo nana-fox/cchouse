@@ -324,6 +324,7 @@ final class PluginManager {
         let boot = rt.readyVM
         let generation = rt.netGeneration
         let attachment = rt.plugins.attachment
+        var edit = rt.plugins.editRevision
         let deadline = ContinuousClock.now + .seconds(50)
         func checkRuntime() throws {
             try Task.checkCancellation()
@@ -333,10 +334,24 @@ final class PluginManager {
             guard rt.netConnected, !rt.pluginNetworkPaused, rt.netGate.forwardingIsCurrent(generation) else { throw Failure.offline }
             guard rt.bootedMode == .fixedNode, rt.pluginDeviceAttached, rt.guest.isConnected else { throw Failure.inactive }
             guard model.runtime(account) === rt, rt.readyVM == boot, rt.plugins.attachment == attachment,
+                  rt.plugins.editRevision == edit,
                   rt.activeBootNetworkOverride == nil, !rt.pluginAdmissionClosed, rt.operation == nil,
                   rt.pluginBeingEdited == nil, library?.plugins.contains(entry) == true else { throw Failure.changed }
         }
-        try checkRuntime()
+        // Only retry lock acquisition. Every attempt rechecks admission, and the paid
+        // request is never inside this closure. No lease is held across the sleep.
+        func withAvailableLocks<T>(_ body: () throws -> T) async throws -> T {
+            let until = min(deadline, ContinuousClock.now + .seconds(2))
+            while true {
+                try checkRuntime()
+                do { return try body() }
+                catch {
+                    guard (error as? PluginHostActivation.Failure) == .busy || (error as? PluginControlError) == .libraryBusy,
+                          ContinuousClock.now < until else { throw error }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            }
+        }
         let activation = model.store.hostActivation
         func lookup(_ reference: PluginHostActivation.Reference) -> PluginHostActivation.Endpoint? {
             guard library?.plugins.contains(where: { $0.id == reference.pluginID && $0.state == .installed }) == true
@@ -344,7 +359,9 @@ final class PluginManager {
             return HostPluginActivation.endpoint(for: reference, in: paths)
         }
         do {
-            let proof = try activation.prepareUse(lookup: lookup, replacingLoopback: expected)
+            let proof = try await withAvailableLocks {
+                try activation.prepareUse(lookup: lookup, replacingLoopback: expected)
+            }
             let initial = AccountPluginSettings.read(account, in: paths)
             if case .available(let settings) = initial, settings.plugins[id]?.enabled == true {
                 if proof.active?.account == account, proof.active?.pluginID == id {
@@ -353,6 +370,7 @@ final class PluginManager {
             } else {
                 let change = try beginChange(id, selection: selection, action: .enable(hostUse: true))
                 rt.finishPluginEdit(change.owner)
+                edit = rt.plugins.editRevision
             }
             let intent = AccountPluginSettings.read(account, in: paths)
             guard case .available(let config) = intent, config.plugins[id]?.enabled == true,
@@ -377,34 +395,43 @@ final class PluginManager {
                       proxy.revision(for: credential) == revision else { throw Failure.changed }
             }
             func request(_ modelID: String?, seconds: Int) async throws -> Data {
-                try validate()
-                guard try checkedEntry(id) == entry else { throw Failure.changed }
-                try activation.check(proof)
+                try await withAvailableLocks {
+                    try validate()
+                    guard try checkedEntry(id) == entry else { throw Failure.changed }
+                    try activation.check(proof)
+                }
                 let until = min(deadline, ContinuousClock.now + .seconds(seconds))
                 let task = Task { try await probe.request(model: modelID, deadline: until) }
                 attempt.request = task
-                return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                do {
+                    return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                } catch {
+                    try validate()
+                    throw error
+                }
             }
             let modelID = try PluginConnectionTest.chooseModel(await request(nil, seconds: 5))
             try PluginConnectionTest.verifyAnswer(await request(modelID, seconds: 15))
 
             // The main actor serializes account edits. Taking an edit permit here would revoke
             // the very route just tested. Keep the library lease through the atomic rename.
-            let lease = try lock()
-            defer { withExtendedLifetime(lease) {} }
-            guard try read(lease).plugins.contains(entry),
-                  try selection.resolve(accounts: model.store.pluginAccountIDs(), defaultAccount: model.defaultID) == account
-            else { throw Failure.changed }
-            try validate()
-            let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: config.accountInstanceUUID,
-                                                           pluginID: id, tokenVersion: credential.tokenVersion)
-            let result = try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
-                                            lookup: lookup, replacingLoopback: expected,
-                                            verified: (proof, modelID), validate: validate)
-            return (account, false, result.replacedLoopback, result.stashedKeys)
+            return try await withAvailableLocks {
+                let lease = try lock()
+                defer { withExtendedLifetime(lease) {} }
+                guard try read(lease).plugins.contains(entry),
+                      try selection.resolve(accounts: model.store.pluginAccountIDs(), defaultAccount: model.defaultID) == account
+                else { throw Failure.changed }
+                try validate()
+                let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: config.accountInstanceUUID,
+                                                               pluginID: id, tokenVersion: credential.tokenVersion)
+                let result = try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
+                                                lookup: lookup, replacingLoopback: expected,
+                                                verified: (proof, modelID), validate: validate)
+                return (account, false, result.replacedLoopback, result.stashedKeys)
+            }
         } catch let reason as PluginHostActivation.Failure {
-            guard let credential = try? PluginSecrets(paths: paths).load(account, plugin: id) else { throw reason }
-            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id, account: account)
+            let port = try? PluginSecrets(paths: paths).load(account, plugin: id)?.hostPort
+            throw HostPluginActivation.UseFailure(reason: reason, port: port, plugin: id, account: account)
         }
     }
 

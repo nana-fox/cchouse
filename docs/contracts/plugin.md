@@ -881,7 +881,7 @@ cch plugin rm <扩展>                              全局卸载
 
 - `cch plugin use <id> [-a <account>] [--force]` 和界面共用判定。沿用 `on` 的账号解析和服务启用意图，仅允许已开机、独立网络已连通的环境新接入。不以环境内 Claude Code 登录为前提。等待就绪不持有编辑许可或文件锁，最多 30 秒。失败保留运行意图，既有接入不因关机或断网自动解除。
 - 明确操作后，先核对宿主设置和替换确认，再经同一回环端口、Bearer、转发准入和客机路由请求 `GET /v1/models`（5 秒）。要求清单允许该路径和 `application/json`，并支持 `POST /v1/messages`、`text/event-stream` 和 `anthropic-version`。仅匹配 `data[].id` 中的 Claude 型号，可含服务商前缀，按 Sonnet、Haiku、Opus、Fable 顺序选择，族内优先较高数字版本。列表缺失、空或无匹配即停止。
-- 再核验后仅 POST 一次，流式发送「只回复 OK」，最多 64 token、15 秒，不重试、不带项目或对话。总预算 50 秒。要求 200、完整 HTTP 分帧、SSE 消息和非空文本块正常起止、有停止原因且无错误。因长度停止时仅接受已答完整 OK。测试通过后设置同一 `env.ANTHROPIC_MODEL`，不另设备用模型。其他模型、外部覆盖设置和工具不在验证范围内。
+- 再核验后仅 POST 一次，携带一个无参、无副作用的 `connection_check` 工具定义，流式发送「只回复 OK」，允许前置思考块，思考本身不算回答，含思考最多 1024 token、15 秒，不重试、不带项目或对话。总预算 50 秒。要求 200、完整 HTTP 分帧、SSE 消息正常起止且无错误，收到非空文本或完整的 `connection_check` 调用（停止原因为 `tool_use`）。不会执行工具或回传结果。因长度停止时仅接受已答完整 OK。测试通过后设置同一 `env.ANTHROPIC_MODEL`，不另设备用模型。其他模型、外部覆盖设置和工具执行不在验证范围内。
 - 同一目标并发请求拒绝，其他目标取代旧操作。提交时重取库锁，在状态锁与设置目录锁内比对设置、记录与操作标识，在原子替换前再核对环境身份、启动、网络、转发实例、服务意图、凭据、操作和取消状态。测试过程不落接入记录。状态锁文件中的随机操作标识用于识别跨进程断开，包括无接入记录时的断开。
 - 配置目标为宿主的 `~/.claude/settings.json`。此版本按 home 定位，忽略 `CLAUDE_CONFIG_DIR`。拒绝符号链接、非普通文件、非当前 UID 所有的文件、大于 1 MiB 的文件，以及包含注释、尾逗号、同一对象内仅按 Unicode 规范等价区分的重复键名或其他格式错误的 JSON。发生文件安全错误时，CLI 提示手动配置的回环地址和从 App 复制令牌的位置。
 - 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示对应配置与扩展冲突，并附手动配置的回环地址。

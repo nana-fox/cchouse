@@ -119,8 +119,8 @@ final class PluginLoopbackProxyTests: XCTestCase {
         XCTAssertFalse(denied.contains(PluginHTTP.Unavailable.header))
         XCTAssertEqual(fixture.proxy.incident(Self.id)?.reason, .upstream)
         for reason in [PluginHTTP.Unavailable.inactive, .switching, .stopped, .offline] {
-            if reason == .offline { fixture.gate.close() }
-            else { fixture.proxy.setGuests([:], unavailable: reason) }
+            if reason == .stopped { fixture.gate.close() }
+            fixture.proxy.setGuests([:], unavailable: reason == .offline ? .inactive : reason)
             let local = try await get()
             XCTAssertTrue(local.hasPrefix("http/1.1 503 "))
             XCTAssertTrue(local.contains("x-cchouse-reason: " + reason.rawValue))
@@ -477,6 +477,39 @@ final class PluginLoopbackProxyTests: XCTestCase {
             guard ready.wait(timeout: .now() + 3) == .success, let socket = lock.withLock({ socket })
             else { throw PluginSocket.Failure.timeout }
             return socket
+        }
+    }
+
+    func testThinkingNeverCountsAsAnAnswer() throws {
+        let frames = PluginTestService.answer.components(separatedBy: "\n\n")
+        let begin = frames[0] + "\n\n"
+        let end = frames.dropFirst(4).joined(separator: "\n\n")
+        let thinking = [
+            #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"..."}}"#,
+            #"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"example"}}"#
+        ].map { "data: \($0)\n\n" }.joined()
+        let close = frames[3] + "\n\n"
+        let answer = frames.dropFirst().joined(separator: "\n\n").replacingOccurrences(of: #""index":0"#, with: #""index":1"#)
+        try PluginConnectionTest.verifyAnswer(Data((begin + thinking + close + answer).utf8))
+        let redacted = #"data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"..."}}"#
+        try PluginConnectionTest.verifyAnswer(Data((begin + redacted + "\n\n" + close + answer).utf8))
+        XCTAssertThrowsError(try PluginConnectionTest.verifyAnswer(Data((begin + thinking + answer).utf8)))
+        XCTAssertThrowsError(try PluginConnectionTest.verifyAnswer(Data((begin + thinking + close + end).utf8)))
+    }
+
+    func testOnlyCompleteToolUseWithMatchingStopIsAccepted() throws {
+        let tool = PluginTestService.answer
+            .replacingOccurrences(of: #"{"type":"text","text":""}"#,
+                                  with: #"{"type":"tool_use","id":"call1","name":"connection_check","input":{}}"#)
+            .replacingOccurrences(of: #""type":"text_delta","text":"1""#,
+                                  with: #""type":"input_json_delta","partial_json":"{}""#)
+            .replacingOccurrences(of: "end_turn", with: "tool_use")
+        try PluginConnectionTest.verifyAnswer(Data(tool.utf8))
+        for broken in [String(tool.dropLast(10)), tool.replacingOccurrences(of: "connection_check", with: "unknown"),
+                       tool.replacingOccurrences(of: #""{}""#, with: #""{""#),
+                       tool.replacingOccurrences(of: #""stop_reason":"tool_use""#, with: #""stop_reason":"end_turn""#)] {
+            XCTAssertThrowsError(try PluginConnectionTest.verifyAnswer(Data(broken.utf8)))
         }
     }
 }

@@ -19,6 +19,7 @@ final class AccountPlugins {
     private var sent: UInt64 = 0
     private var snapshot: GuestPluginProtocol.Snapshot?
     private(set) var attachment = UUID()
+    private(set) var editRevision = UUID()
     private var probeDeadline: ContinuousClock.Instant?
     private var reconcileTask: Task<Void, Never>?
     private var consecutiveReconcileFailures = 0
@@ -47,7 +48,7 @@ final class AccountPlugins {
         self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
         self.settings = AccountPluginSettings.read(runtime.id, in: runtime.paths)
         let proxy = PluginLoopbackProxy(changed: { [weak runtime] in
-            Task { @MainActor in runtime?.objectWillChange.send() }
+            Task { @MainActor [weak runtime] in runtime?.objectWillChange.send() }
         }) { [weak runtime] complete in
             guard let vm = runtime?.vm else { complete(nil); return }
             Vsock.connect(vm, port: VsockPort.plugin) { result in
@@ -132,6 +133,7 @@ final class AccountPlugins {
     }
 
     func pluginEditBegan() {
+        editRevision = UUID()
         resetReconcileBackoff()
         cancelUnsent()
         refreshForwarding()
@@ -235,7 +237,7 @@ final class AccountPlugins {
         admittedItems = []
         resetReconcileBackoff()
         cancelUnsent()
-        proxy.setGuests([:])
+        refreshForwarding()
         runtime?.objectWillChange.send()
     }
 

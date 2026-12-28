@@ -5,7 +5,7 @@ import Foundation
 /// A single, explicitly requested test. No system proxy, URL cache, redirects or retries.
 struct PluginConnectionTest: Sendable {
     enum Failure: Error {
-        case stopped, offline, inactive, changed, empty, unsupported, noMatch, invalidReply, timeout
+        case stopped, offline, inactive, changed, interrupted, empty, unsupported, noMatch, invalidReply, timeout
         case http(Int, PluginHTTP.Unavailable?)
 
         var message: String {
@@ -14,6 +14,7 @@ struct PluginConnectionTest: Sendable {
             case .offline: return "环境没联网，请先恢复联网"
             case .inactive: return "扩展还没准备好，请确认它正在运行"
             case .changed: return "环境或扩展已变化，请重新测试"
+            case .interrupted: return "扩展连接中断，请检查服务和网络"
             case .empty: return "扩展没有可用模型，请先检查服务配置"
             case .unsupported: return "扩展不支持查询模型列表"
             case .noMatch: return "列表中没有匹配的 Claude 模型"
@@ -32,6 +33,8 @@ struct PluginConnectionTest: Sendable {
     let proxy: PluginLoopbackProxy
     let revision: UUID
 
+    private static let toolName = "connection_check"
+
     func request(model: String? = nil, deadline: ContinuousClock.Instant) async throws -> Data {
         let socket = try PluginSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0))
         return try await withTaskCancellationHandler {
@@ -44,8 +47,10 @@ struct PluginConnectionTest: Sendable {
                     guard proxy.revision(for: credential) == revision else { throw Failure.changed }
                     let body: Data
                     if let model {
+                        let schema: [String: Any] = ["type": "object", "properties": [String: String]()]
+                        let tool: [String: Any] = ["name": Self.toolName, "description": "No operation.", "input_schema": schema]
                         body = try JSONSerialization.data(withJSONObject: [
-                            "model": model, "stream": true, "max_tokens": 64,
+                            "model": model, "stream": true, "max_tokens": 1024, "tools": [tool],
                             "messages": [["role": "user", "content": "只回复 OK"]]
                         ])
                     } else { body = Data() }
@@ -64,7 +69,7 @@ struct PluginConnectionTest: Sendable {
             catch PluginSocket.Failure.timeout { throw Failure.timeout }
             catch {
                 try Task.checkCancellation()
-                throw model == nil ? Failure.unsupported : Failure.invalidReply
+                throw Failure.interrupted
             }
         } onCancel: { socket.close() }
     }
@@ -163,9 +168,12 @@ struct PluginConnectionTest: Sendable {
         guard let raw = String(data: data, encoding: .utf8) else { throw Failure.invalidReply }
         let input = raw.replacingOccurrences(of: "\r\n", with: "\n")
         guard input.hasSuffix("\n\n") else { throw Failure.invalidReply }
-        enum State { case initial, message, text, closed, answered, done }
+        enum State { case initial, message, thinking, redacted, text, tool, closed, answered, done }
         var state = State.initial
         var text = ""
+        var toolInput = ""
+        var usedTool = false
+        var index = 0
         for frame in input.components(separatedBy: "\n\n") {
             let lines = frame.split(separator: "\n").filter { !$0.hasPrefix(":") }
             if lines.isEmpty { continue }
@@ -181,23 +189,52 @@ struct PluginConnectionTest: Sendable {
                 guard let message = obj["message"] as? [String: Any], message["role"] as? String == "assistant",
                       message["error"] == nil else { throw Failure.invalidReply }
                 state = .message
-            case (.message, "content_block_start"):
-                guard obj["index"] as? Int == 0, let block = obj["content_block"] as? [String: Any],
-                      block["type"] as? String == "text" else { throw Failure.invalidReply }
-                text = block["text"] as? String ?? ""
-                state = .text
+            case (.message, "content_block_start"), (.closed, "content_block_start"):
+                guard !usedTool, obj["index"] as? Int == index,
+                      let block = obj["content_block"] as? [String: Any] else { throw Failure.invalidReply }
+                switch block["type"] as? String {
+                case "thinking": state = .thinking
+                case "redacted_thinking": state = .redacted
+                case "text":
+                    text += block["text"] as? String ?? ""
+                    state = .text
+                case "tool_use":
+                    guard block["name"] as? String == toolName,
+                          let id = block["id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          let input = block["input"] as? [String: Any], input.isEmpty else { throw Failure.invalidReply }
+                    usedTool = true
+                    state = .tool
+                default: throw Failure.invalidReply
+                }
+            case (.thinking, "content_block_delta"):
+                guard obj["index"] as? Int == index, let kind = delta?["type"] as? String,
+                      kind == "thinking_delta" || kind == "signature_delta" else { throw Failure.invalidReply }
             case (.text, "content_block_delta"):
-                guard obj["index"] as? Int == 0, delta?["type"] as? String == "text_delta",
+                guard obj["index"] as? Int == index, delta?["type"] as? String == "text_delta",
                       let part = delta?["text"] as? String else { throw Failure.invalidReply }
                 text += part
-            case (.text, "content_block_stop"):
-                guard obj["index"] as? Int == 0 else { throw Failure.invalidReply }
-                text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { throw Failure.invalidReply }
+            case (.tool, "content_block_delta"):
+                guard obj["index"] as? Int == index, delta?["type"] as? String == "input_json_delta",
+                      let part = delta?["partial_json"] as? String else { throw Failure.invalidReply }
+                toolInput += part
+            case (.text, "content_block_stop"), (.tool, "content_block_stop"),
+                 (.thinking, "content_block_stop"), (.redacted, "content_block_stop"):
+                guard obj["index"] as? Int == index else { throw Failure.invalidReply }
+                if usedTool && !toolInput.isEmpty {
+                    guard let input = try? JSONSerialization.jsonObject(with: Data(toolInput.utf8)) as? [String: Any],
+                          input.isEmpty else { throw Failure.invalidReply }
+                }
+                index += 1
                 state = .closed
             case (.closed, "message_delta"):
                 let stop = delta?["stop_reason"] as? String
-                guard stop == "end_turn" || (stop == "max_tokens" && text == "OK") else { throw Failure.invalidReply }
+                if usedTool {
+                    guard stop == "tool_use" else { throw Failure.invalidReply }
+                } else {
+                    text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty, stop == "end_turn" || (stop == "max_tokens" && text == "OK")
+                    else { throw Failure.invalidReply }
+                }
                 state = .answered
             case (.answered, "message_stop"): state = .done
             default: throw Failure.invalidReply

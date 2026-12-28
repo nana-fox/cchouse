@@ -17,7 +17,7 @@ enum HostPluginActivation {
     /// `reason` is the structured cause for the card and the CLI. No case carries a token.
     struct UseFailure: Error {
         let reason: PluginHostActivation.Failure
-        let port: UInt16
+        let port: UInt16?
         let plugin: String
         /// Named in the CLI hint so `--force` reaches the same account again.
         let account: AccountID
@@ -30,6 +30,7 @@ enum HostPluginActivation {
                 let line = "~/.claude/settings.json 已设置 \(base)=\(url)。如要备份并切换，请运行 cch plugin use \(plugin) -a \(account.rawValue) --force；停止使用时会自动还原。"
                 return stashKeys.isEmpty ? line : line + "\n" + Self.stashNotice(stashKeys)
             case .conflict, .unsafeSettings:
+                guard let port else { return reason.description }
                 return """
                 \(reason)
 
