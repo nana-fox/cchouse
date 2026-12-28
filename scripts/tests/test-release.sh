@@ -146,14 +146,6 @@ if tool == "git":
     elif args == ["update-ref", "-d", ref, oid]:
         assert state["local"] and not state["remote"]
         save(local=False)
-    elif case.endswith("skip-script-tests") and args == ["cat-file", "-t", "refs/tags/v0.1.6"]:
-        print("tag")
-    elif case.endswith("skip-script-tests") and args == ["rev-parse", "--verify", "refs/tags/v0.1.6^{commit}"]:
-        print("4" * 40)
-    elif case.endswith("skip-script-tests") and args == ["merge-base", "--is-ancestor", "4" * 40, commit]:
-        pass
-    elif case.endswith("skip-script-tests") and args[:1] == ["diff"] and args[-3:] == ["4" * 40, commit, "--"]:
-        sys.stdout.write(f":100644 100644 {'a' * 40} {'b' * 40} M\0app/Sources/cchouse/App.swift\0")
     else:
         sys.exit(99)
 elif tool == "gh":
@@ -1065,32 +1057,29 @@ STUB_PY
     def git_mutations(events):
         return [event for event in events if event[:2] in [["git", "tag"], ["git", "push"], ["git", "update-ref"]]]
 
-    script_tests = ["scripts/tests/test-install-sh.sh", "scripts/tests/test-release.sh"]
-
-    def assert_local_tests(result, output, tier, mode, skipped=None):
+    def assert_local_tests(result, output, tier, mode):
         lines = result.stdout.splitlines()
         start = lines.index("reached-app-build")
-        ran = [test for test in shell_tests if not skipped or test not in script_tests]
         for step in ("checked-rust clippy", "checked-rust test", "built-tests app", "built-tests cli",
-                     "reached-tests app", "reached-tests cli", *(f"ran {test}" for test in ran)):
+                     "reached-tests app", "reached-tests cli", *(f"ran {test}" for test in shell_tests)):
             assert lines.count(step) == 1 and lines.index(step) < start, (step, lines)
-        assert all(f"ran {test}" not in lines for test in shell_tests if test not in ran), lines
         # Script tests yield the CPU to the time-limited App and CLI tests.
         tree = output.parent / "tree"
         swift_nice = int((tree / ".swift-nice").read_text())
         assert int((tree / ".shell-nice").read_text()) >= min(20, swift_nice + 10), swift_nice
         cli_idx = lines.index("reached-tests cli")
-        last_shell_idx = max(lines.index(f"ran {test}") for test in ran)
+        last_shell_idx = max(lines.index(f"ran {test}") for test in shell_tests)
         stage_audits = [i for i, line in enumerate(lines) if line == "ran-privacy-audit" and cli_idx < i < start]
         assert len(stage_audits) == 1 and last_shell_idx < stage_audits[0] < start, (stage_audits, last_shell_idx, start, lines)
-        for package in ("app", "cli"):
-            assert lines.count(f"cleaned-swift-products {package}") == int(mode == "clean"), result
         record = json.loads((output / "release-acceptance.json").read_bytes())
+        for package in ("app", "cli"):
+            clean = [i for i, line in enumerate(lines) if line == f"cleaned-swift-products {package}"]
+            assert len(clean) == int(mode == "clean") + int(record["result"] == "accepted"), result
+            if record["result"] == "accepted":
+                assert stage_audits[0] < clean[-1] < start, clean
         receipt = output / "release-tests.json"
         assert receipt.stat().st_mode & 0o777 == 0o600
         expected = dict(result="pass", app_commit=commit, dmg_sha256=record["dmg_sha256"], tier=tier, swift_mode=mode)
-        if skipped:
-            expected["skipped"] = skipped
         assert record["local_tests"] == json.loads(receipt.read_bytes()) == expected
         if record["result"] == "accepted":
             assert (output / "release-state").read_text().splitlines()[10] == hashlib.sha256(receipt.read_bytes()).hexdigest()
@@ -1503,9 +1492,9 @@ STUB_PY
 
     for case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg", "light-duplicate"):
         later(case, check_light_evidence, case)
-    light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8")
+    light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8", extra_flags=("--test-record", "missing"))
     assert light.returncode == 0 and remote["public"], light
-    assert_local_tests(light, output, "light", "incremental")
+    assert_local_tests(light, output, "light", "clean")
     assert "Evidence dir " not in light.stdout and "Waiting for heavy evidence" not in light.stderr, light
     record = json.loads((output / "release-acceptance.json").read_text())
     assert record["tier"] == "light" and record["m1_gate"] is None
@@ -1513,15 +1502,6 @@ STUB_PY
     assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
     assert record["release_smoke"]["mode"] == "layout-only"
     assert not (output / "m1-gate.md").exists()
-    # Unchanged release-script inputs since the verified baseline skip only those two tests, on the receipt.
-    skip, output, _, remote = run("light-skip-script-tests", publish=True, version_tag="v0.1.8")
-    assert skip.returncode == 0 and remote["public"], skip
-    skip_record = dict(tests=script_tests, baseline_tag="v0.1.6", baseline_commit="4" * 40,
-                       reason="release script test inputs unchanged since baseline")
-    assert_local_tests(skip, output, "light", "incremental", skipped=skip_record)
-    assert f"Skipping unchanged release script tests {json.dumps(skip_record)}" in skip.stdout, skip.stdout
-    assert "Skipping unchanged release script tests" in (output / "release.log").read_text()
-    print("PASS unchanged release-script inputs skip test-release.sh and test-install-sh.sh on the receipt")
     full, output, _, remote = run("light-with-smoke", publish=True, version_tag="v0.1.8",
                                   extra_flags=("--with-smoke", "--clean"))
     assert full.returncode == 0 and remote["public"] and "cleaned-swift-products" in full.stdout, full

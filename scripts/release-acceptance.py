@@ -18,18 +18,7 @@ SMOKE_KIND = "packaged-runtime-smoke"
 # light accepts either smoke mode; heavy requires the cold empty-root provisioning run.
 SMOKE_MODES = {"light": ("layout-only", "full"), "heavy": ("full",)}
 SMOKE_COMPONENTS = ("cache", "download")
-# The release-script tests read only these checkout files; the rest of their trees are fixtures they write.
-SCRIPT_TESTS = ("scripts/tests/test-install-sh.sh", "scripts/tests/test-release.sh")
-SCRIPT_TEST_INPUTS = frozenset((
-    *SCRIPT_TESTS, "install.sh", "scripts/release.sh", "scripts/release-acceptance.py", "scripts/release-test-stage.sh",
-    "scripts/run-shell-tests.py", "scripts/dmg-package.sh", "scripts/release-network.py", "scripts/release-github.sh",
-    "scripts/sparkle-tools.sh",
-    "scripts/sparkle-appcast.py", "scripts/privacy-audit.py", "scripts/release-tier.sh", "app/scripts/build-app.sh",
-    "app/Resources/cchouse.entitlements", "app/Resources/Packages.gz",
-))
-# New or removed files here may become inputs, and test-release.sh enumerates the test-*.sh names.
-SCRIPT_TEST_TREES = ("scripts/", "app/scripts/", "app/Resources/", "guest-image/tests/")
-INFO_PLIST = "app/Resources/Info.plist"
+TOOLS = {"xcodebuild": "-version", "swift": "--version", "rustc": "-vV", "cargo": "--version"}
 
 
 def json_document(data):
@@ -131,43 +120,61 @@ def info_plist_version_only(base, head):
                           capture_output=True, timeout=60).returncode == 0
 
 
-def skipped_tests(head, tag, base):
-    """The receipt record for release-script tests whose inputs match the annotated baseline tag."""
-    if not (isinstance(tag, str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?", tag)
-            and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value) for value in (head, base))):
-        raise ValueError("invalid release script test baseline")
-    if (git("cat-file", "-t", f"refs/tags/{tag}").strip() != b"tag"
-            or git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").strip().decode() != base):
-        raise ValueError(f"{tag} is not an annotated tag of {base}")
-    git("merge-base", "--is-ancestor", base, head)
-    fields = git("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", base, head, "--")
-    fields = fields.split(b"\0")[:-1]
-    for metadata, path in zip(fields[::2], (path.decode() for path in fields[1::2])):
-        old_mode, new_mode, *_, status = metadata[1:].split()
-        added_or_removed = status in (b"A", b"D")
-        if (path in SCRIPT_TEST_INPUTS or (added_or_removed and path.startswith(SCRIPT_TEST_TREES))
-                or (path == INFO_PLIST and not (old_mode == new_mode == b"100644" and info_plist_version_only(base, head)))):
-            raise ValueError(f"release script test input changed: {path}")
-    return {"tests": list(SCRIPT_TESTS), "baseline_tag": tag, "baseline_commit": base,
-            "reason": "release script test inputs unchanged since baseline"}
+def tool_versions():
+    return {name: subprocess.check_output([os.getenv("RUSTC", name) if name == "rustc" else name, flag],
+                                          text=True, timeout=60).strip() for name, flag in TOOLS.items()}
 
 
-def verify_skipped(commit, skipped):
-    try:
-        if not isinstance(skipped, dict) or skipped != skipped_tests(commit, skipped.get("baseline_tag"),
-                                                                     skipped.get("baseline_commit")):
-            raise ValueError("record differs")
-    except ValueError as error:
-        raise ValueError(f"release-tests.json skipped tests do not match the baseline: {error}") from error
-    return skipped
+def test_packages(commit):
+    paths = git("ls-tree", "-rz", "--name-only", commit, "--", "app/Tests", "cli/Tests", "rust",
+                "guest-image/tests", "scripts/tests").decode().split("\0")
+    groups = []
+    for pattern in (r"(app/Tests/[^/]+Tests)/.*", r"(cli/Tests/[^/]+Tests)/.*", r"(rust/[^/]+)/Cargo\.toml",
+                    r"(guest-image/tests/test-[^/]+\.sh)", r"(scripts/tests/test-[^/]+\.sh)"):
+        names = {match[1] for path in paths if (match := re.fullmatch(pattern, path))} - {"rust/cch-guestd"}
+        if not names:
+            raise ValueError("empty test group")
+        groups.extend(names)
+    return sorted(groups)
 
 
-def local_tests_result(commit, digest, tier, mode, skipped=None):
+def verify_record(record, head, *, live=False):
+    # Compare Git objects, including the nested plist check. Squash merges need not preserve ancestry.
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    base = record["commit"]
+    if not re.fullmatch("[a-f0-9]{40}", base) or git("cat-file", "-t", base) != b"commit\n":
+        raise ValueError("invalid tested commit")
+    tree = git("rev-parse", "--verify", base + "^{tree}").decode().strip()
+    if not re.fullmatch("[a-f0-9]{40}", tree):
+        raise ValueError("invalid tested tree")
+    if tree != git("rev-parse", "--verify", head + "^{tree}").decode().strip():
+        diff = git("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--raw", "--no-abbrev",
+                   "-z", base, head, "--")
+        if not (re.fullmatch(rb":100644 100644 [a-f0-9]{40} [a-f0-9]{40} M\0app/Resources/Info\.plist\0", diff)
+                and info_plist_version_only(base, head)):
+            raise ValueError("tested source differs")
+    tools = record["tools"]
+    if (tools.keys() != TOOLS.keys() or not all(isinstance(v, str) and v.strip() for v in tools.values())
+            or (live and tools != tool_versions())):
+        raise ValueError("different toolchain")
+    expected = dict(commit=base, tree=tree, scope="clean-all-v1", tools=tools, passed=test_packages(head),
+                    failures=0, finished=record["finished"], log_sha256=record["log_sha256"])
+    expected["sha256"] = hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
+    time.strptime(record["finished"], "%Y-%m-%d %H:%M:%S")
+    if (not re.fullmatch("[a-f0-9]{64}", record["log_sha256"]) or type(record["failures"]) is not int
+            or expected != record):
+        raise ValueError("incomplete full test record")
+    return record
+
+
+def local_tests_result(commit, digest, tier, mode, reused=None):
     if mode != "clean" and not (tier == "light" and mode == "incremental"):
         raise ValueError("invalid Swift mode in release-tests.json")
     result = {"app_commit": commit, "dmg_sha256": digest, "tier": tier, "swift_mode": mode, "result": "pass"}
-    if skipped is not None:
-        result["skipped"] = verify_skipped(commit, skipped)
+    if reused is not None:
+        if mode != "clean":
+            raise ValueError("reused tests require clean builds")
+        result["reused"] = verify_record(reused, commit)
     return result
 
 
@@ -180,7 +187,7 @@ def verify_local_tests(directory, commit, digest, tier, expected_sha256):
         raise ValueError("release-tests.json does not match the checkpoint")
     receipt = json_document(data)
     if not isinstance(receipt, dict) or receipt != local_tests_result(commit, digest, tier, receipt.get("swift_mode"),
-                                                                      receipt.get("skipped")):
+                                                                      receipt.get("reused")):
         raise ValueError("release-tests.json does not match the candidate")
     return receipt
 
@@ -345,16 +352,18 @@ if __name__ == "__main__":
             receipt, commit, digest, pin, mode, *components = sys.argv[2:]
             atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin), mode, *components))
         elif len(sys.argv) > 1 and sys.argv[1] == "tests-receipt":
-            receipt, commit, digest, tier, mode, *skipped = sys.argv[2:]
-            skipped = json_document(skipped[0]) if skipped and skipped[0] else None
-            atomic_receipt(Path(receipt), local_tests_result(commit, digest, tier, mode, skipped))
-        elif len(sys.argv) > 1 and sys.argv[1] == "skipped-tests":
-            # Any doubt about the baseline or the diff runs the tests, so every error means "skip nothing".
+            receipt, commit, digest, tier, mode, *saved = sys.argv[2:]
+            reused = json_document(saved[0]) if saved and saved[0] else None
+            atomic_receipt(Path(receipt), local_tests_result(commit, digest, tier, mode, reused))
+        elif len(sys.argv) > 1 and sys.argv[1] == "check-record":
+            path = regular_file(Path(sys.argv[3]))
+            info = path.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o7777 != 0o600 or info.st_size > 65536:
+                raise ValueError("invalid private test record")
             try:
-                baseline = json_document(sys.stdin.read())
-                print(json.dumps(skipped_tests(sys.argv[2], baseline["previous_tag"], baseline["previous_commit"])))
-            except Exception as error:
-                print(f"release tests: running release script tests ({error})", file=sys.stderr)
+                print(json.dumps(verify_record(json_document(path.read_bytes()), sys.argv[2], live=True)))
+            except Exception:
+                sys.exit("release evidence: cannot verify test record, running all tests")
         elif len(sys.argv) > 1 and sys.argv[1] == "verify-tests":
             directory, commit, digest, tier, tests_sha256 = sys.argv[2:]
             verify_local_tests(Path(directory), commit, digest, tier, tests_sha256)

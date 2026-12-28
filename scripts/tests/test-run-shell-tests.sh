@@ -237,14 +237,6 @@ for label, pid in (("bash", bash_pid), ("sleep", sleep_pid)):
         time.sleep(0.05)
     assert dead, f"orphan {label} process {pid} survived SIGTERM"
 
-# --exclude drops discovered tests and refuses paths that would not have run.
-excluded = list_lane("all", extra=("--exclude", "scripts/tests/test-release.sh",
-                                   "--exclude", "scripts/tests/test-install-sh.sh"))
-assert excluded == [p for p in disk_all if p not in ("scripts/tests/test-release.sh", "scripts/tests/test-install-sh.sh")]
-typo = subprocess.run(["python3", "-I", str(runner), "--lane", "all", "--list", "--exclude", "scripts/tests/test-nope.sh"],
-                      cwd=root, capture_output=True, text=True)
-assert typo.returncode == 2 and "not selected" in typo.stderr, typo
-
 # --fail-fast stops the remaining tests and their descendants on the first failure.
 fast_dir = work / "fail-fast"
 fast_dir.mkdir()

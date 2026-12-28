@@ -18,7 +18,7 @@
 
 | 档位 | 最终 DMG 实启 | 实机 L2 | Swift 构建 | 预计耗时 |
 | --- | --- | --- | --- | --- |
-| light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 增量，加 `--clean` 全量清理 | 在打包、公证和实启之外，还需串行跑完本地测试，耗时视机器与缓存而定 |
+| light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 正式包全量清理 | 视测试记录、构建与公证用时而定 |
 | heavy | `full`：空目录首启并完整装盘，校验系统盘与 Claude Code 摘要，再验布局 2 拒启；组件来源见下文 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于全量构建、本地测试、组件下载与 L2 用时 |
 
 验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`，且必须与本次构建要求的模式一致。
@@ -38,9 +38,11 @@
 
 两个档位的正式发布都要求干净工作区、候选等于 `origin/main`、同一 SHA 的 GitHub `main` 分支 `push` Linux CI 已通过，并对工作区、发布说明和 DMG 内 App 各跑一次隐私审计。宿主与客机 Rust 每次都在私有目录并行全新编译，任一失败立即中止另一个。
 
-两个档位每次新构建（含 `--dry-run`）都在 App 打包构建前执行本地测试。宿主 Rust 先在独立目录跑 Clippy 和 release 测试，随后编译 Swift 的 App 和 CLI 测试，编译完再让 App（区分大小写的 APFS）和 CLI 测试与 `guest-image/tests/`、`scripts/tests/` 的 shell 测试并行，shell 测试以 `nice -n 10` 让出 CPU，M1 门禁类测试共用清理范围仍彼此串行。任一方失败或中途取消即中止另一方并回收其进程组，两方都通过后再跑隐私审计。
+两个档位新构建（含 `--dry-run`）默认在打包前运行全部本地测试。宿主 Rust 先在独立目录跑 Clippy 和 release 测试，随后编译 Swift 的 App 和 CLI 测试，编译完再让 App（区分大小写的 APFS）和 CLI 测试与 `guest-image/tests/`、`scripts/tests/` 的 shell 测试并行，shell 测试以 `nice -n 10` 让出 CPU，M1 门禁类测试共用清理范围仍彼此串行。任一方失败或中途取消即中止另一方并回收其进程组，两方都通过后再跑隐私审计。
 
-`test-release.sh` 与 `test-install-sh.sh` 只测发布与安装脚本。`release-tier.sh` 核验过的上一正式版注释 tag 到候选之间，若这两个测试读取的仓库文件（`release-acceptance.py` 的 `SCRIPT_TEST_INPUTS`）均未变化、`Info.plist` 只改版本号，且 `scripts/`、`app/scripts/`、`app/Resources/`、`guest-image/tests/` 下没有增删文件，就跳过这两个测试。基线无法核验、比较出错或有任何上述变化时照常运行。每日 macOS 验证不受影响，仍完整运行。heavy 清理两个 Swift 包，light 默认增量，可传 `--clean`。原 `--run-tests` 参数仍兼容。
+新构建可加 `--test-record FILE`，只接受可信本机测试流程写出的本人所有、权限 0600 的普通文件。脚本按 Git 对象核对完整源码树，唯一允许的差异是 `Info.plist` 的两个版本键。记录须包含受测提交、树、结束时间、日志摘要、完整测试范围、每个测试包和脚本的通过记录、零失败和内容摘要。Xcode、Swift、Rust 和 Cargo 版本必须一致。缺失、损坏、范围变化或无法核实时运行全部测试。记录摘要只能发现意外损坏，勿使用外部提供的文件。可用 `--run-tests` 明确要求全跑，两参数互斥。
+
+复用时仍执行隐私审计。两档正式包都在打包构建前清理 App 和 CLI，重新编译，不使用预跑产物。light 演练可加 `--clean` 清理测试构建。复用时单测用的是预跑的 Rust 库和 helper，无法覆盖本次构建参数或环境特有的差异。heavy 另验最终 DMG 的完整 smoke 和实机 L2。light 默认只验布局拒启，未实测正式 Rust 产物的联网行为。
 
 正式 DMG 须通过 Developer ID 签名与 `-R` 要求校验、Apple 公证、`stapler` 与 `spctl`，并核对 plist 版本、提交、bundle id、`runtime-manifest.json` 与 guestd。
 
@@ -110,7 +112,7 @@ scripts/release.sh "$VERSION" --resume --resubmit-notary --out "$OUT"
 
 装订会改变 DMG 字节。装订完成后，脚本重新计算最终摘要，用它生成输出目录顶层的测试回执和 `release-state`，再执行签名与公证票据校验、appcast、实启、相应档位的 L2 和发布检查。
 
-- 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要；跳过上述两个测试时另记 `skipped`（测试名、基线 tag 与提交），验收和续发按同一规则重算核对。文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
+- 两档均须保留私有的 `release-tests.json`。它记录本地测试结果、Swift 清理模式、档位、候选提交和最终 DMG 摘要，复用时内嵌已核对的记录。续发不接受新的测试记录，按已保存的快照核对提交、测试范围和摘要，无需重新探测工具版本。文件摘要写入 `release-state`。续发会复核这份回执，旧检查点缺少证明、文件缺失或内容不符时须重新构建，仍可用 `--abort` 清理。
 - 正式发布在公证票据装订完成、测试回执写好后立即写入检查点 `release-state`，早于镜像检查、appcast、实启和 L2。之后任何一步中断都保留候选，不必重新编译、测试、签名或公证。
 - 续发每次都从头复核候选：提交、版本、DMG 摘要、测试回执、签名、公证票据、Gatekeeper、内置运行环境和 CI。没有 `appcast.xml` 就补做，此时须重新提供 `SPARKLE_ED_KEY_FILE`；已有的 `appcast.xml` 用候选 App 内置的公钥核对签名，并核对最新一项的版本、构建号、DMG 大小与 DMG 签名，不需要私钥。没有 `release-smoke.json` 就按检查点记下的模式补跑实启。已有的回执只核对、不重跑，不符即停止。检查点存在只说明候选可以续发，不代表检查已通过。
 - 脚本只对下列明确的短暂错误自动重试，每次都写入 `release.log`。次数用完或遇到其他错误即停止，不会放行：
