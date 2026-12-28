@@ -76,6 +76,14 @@ final class WindowChromeLayoutTests: XCTestCase {
                 XCTAssertEqual(WorkspaceBanner.pick(for: rt), .disconnect)
                 XCTAssertNotEqual(normal.row, blocked.row, "Banner must actually render")
                 XCTAssertEqual(normal.title, blocked.title, "Banner tinted the title bar")
+
+                let message = FolderCheckError.changed(String(repeating: "示例项目", count: 20)).description
+                rt.lastError = message
+                let error = try sample(disconnected: false)
+                XCTAssertEqual(WorkspaceBanner.pick(for: rt), .error(message))
+                XCTAssertNotEqual(normal.row, error.row, "Error must actually render")
+                XCTAssertEqual(normal.title, error.title, "Long error tinted the title bar")
+                rt.lastError = nil
             }
         }
     }
@@ -96,12 +104,10 @@ final class WindowChromeLayoutTests: XCTestCase {
                     return try overviewScroll(in: content).frame.height
                 }
                 let normal = try availableHeight(nil)
-                let title = try titleBarColors(of: window)
                 let short = try availableHeight("请重新授权")
                 let wrapped = try availableHeight(long)
                 XCTAssertLessThan(short, normal)
                 XCTAssertLessThan(wrapped, short)
-                XCTAssertEqual(try titleBarColors(of: window), title)
                 XCTAssertEqual(try availableHeight("第一行\n第二行"), wrapped, accuracy: 1)
                 XCTAssertEqual(try availableHeight("第一行\n第二行\n第三行"), wrapped, accuracy: 1)
                 XCTAssertEqual(try availableHeight(nil), normal, accuracy: 1)
