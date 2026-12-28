@@ -33,9 +33,9 @@ final class DisconnectBannerTests: XCTestCase {
         XCTAssertEqual(NetworkNotice.changed("192.0.2.1", "192.0.2.2").retryTitle, "确认并重连")
     }
 
-    func testNarrowWidthKeepsSingleLineWithoutClippingButtons() throws {
+    private func fixture() throws -> (AppModel, AccountRuntime) {
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-banner-\(UUID().uuidString.prefix(8))")
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths)
         try store.prepareDirectories()
@@ -48,10 +48,52 @@ final class DisconnectBannerTests: XCTestCase {
                              keychainRef: AccountConfig.keychainRef(for: id))
         try store.save(config)
         let model = try AppModel(paths: paths, secrets: nil)
-        defer { model.shutdownControl() }
         let rt = try XCTUnwrap(model.runtime(id))
-
         rt.applyUIPreviewState(mode: .fixedNode, claude: nil)
+        rt.netGate.open()
+        return (model, rt)
+    }
+
+    func testRetryRefusalKeepsExitDecisionAndExplainsWhatToDo() throws {
+        for changed in [true, false] {
+            let (model, rt) = try fixture()
+            defer { model.shutdownControl() }
+            if changed {
+                rt.requireExitConfirmation(expected: "192.0.2.1", observed: "192.0.2.2")
+            } else {
+                XCTAssertTrue(rt.pauseNetworkForFlaggedExit(ip: "192.0.2.2", reason: .banned))
+            }
+            let notice = rt.networkNotice()
+            XCTAssertEqual(notice.retryTitle, changed ? "确认并重连" : "仍要重连")
+            func check(_ message: String) {
+                model.retryNetwork(rt, for: notice)
+                XCTAssertEqual(model.toast?.message, message)
+                XCTAssertEqual(rt.networkNotice(), notice)
+                XCTAssertTrue(rt.holdForUser)
+                XCTAssertFalse(rt.netConnected)
+            }
+            rt.pendingHostPath = .init(satisfied: false, interfaces: [])
+            check("这台 Mac 尚未联网，请稍后重试。")
+            rt.pendingHostPath = nil
+            check("没有找到网络信息，请重新设置网络。")
+            try Data().write(to: rt.paths.accountDir(rt.id).appendingPathComponent(".fixed-node-binding.json"))
+            check("网络更换尚未完成，请稍后重试。")
+        }
+    }
+
+    func testHostOfflineTimeDoesNotCountAsFailedNodeRetries() throws {
+        let (model, rt) = try fixture()
+        defer { model.shutdownControl() }
+        rt.hostNetworkInvalidated(.init(satisfied: false, interfaces: []))
+        XCTAssertNil(rt.noticeState.deadline)
+        XCTAssertEqual(rt.networkNotice(), .hostOffline)
+        rt.hostNetworkRestored(.init(satisfied: true, interfaces: []))
+        XCTAssertEqual(rt.networkNotice(at: .now + .seconds(120)), .reconnecting)
+    }
+
+    func testNarrowWidthKeepsSingleLineWithoutClippingButtons() throws {
+        let (model, rt) = try fixture()
+        defer { model.shutdownControl() }
         rt.netConnected = false
         func height(_ notice: NetworkNotice) -> CGFloat {
             let view = NetworkNoticeContent(rt: rt, notice: notice, inCard: false)

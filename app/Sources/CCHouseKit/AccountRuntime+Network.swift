@@ -372,6 +372,8 @@ extension AccountRuntime {
         clearSocksAuthRejectionStreak()
         let alreadyRevoked = pendingHostPath != nil
         pendingHostPath = signature
+        // Time waiting for the Mac to come online is not time spent retrying a node.
+        defer { if !signature.satisfied { noticeState.deadline = nil } }
         if alreadyRevoked {
             if reason == .network, hostOutageReason != .network {
                 hostOutageReason = .network
@@ -1197,6 +1199,7 @@ extension AccountRuntime {
             guard userInitiated else { return nil }
             guard pendingHostPath.satisfied else {
                 let message = "这台 Mac 尚未联网，请稍后重试。"
+                noticeState.retryRefusal = message
                 if holdForUser, let networkError {
                     if !networkError.hasSuffix(message) { self.networkError = "\(networkError) \(message)" }
                 } else {
@@ -1208,6 +1211,7 @@ extension AccountRuntime {
         guard userInitiated || !holdForUser else { return nil }
         // A failed attempt to read the node must not turn explicit exit consent into a generic retry.
         guard !store.bindingPending(id) else {
+            if userInitiated { noticeState.retryRefusal = "网络更换尚未完成，请稍后重试。" }
             if !holdForUser { noticeState.problem = .settings }
             pauseNetwork()
             return nil
@@ -1215,6 +1219,7 @@ extension AccountRuntime {
         let secret: ProxySecret
         if netGate.acceptsTraffic {
             guard let active = try? store.secrets.load(id) else {
+                if userInitiated { noticeState.retryRefusal = "没有找到网络信息，请重新设置网络。" }
                 if !holdForUser { noticeState.problem = .settings }
                 networkError = "没有找到该环境的代理信息（\(store.secrets.kind.label)）"
                 return nil

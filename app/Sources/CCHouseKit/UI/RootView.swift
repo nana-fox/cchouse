@@ -848,10 +848,7 @@ struct NetworkNoticeContent: View {
 
     @ViewBuilder private var retry: some View {
         if let title = notice.retryTitle {
-            Button(title) {
-                guard model.selected === rt, rt.showsDisconnect, rt.networkNotice() == notice else { return }
-                rt.reconnectNow()
-            }
+            Button(title) { model.retryNetwork(rt, for: notice) }
         }
     }
 }

@@ -6,6 +6,7 @@ struct NetworkNoticeState {
     var deadline: ContinuousClock.Instant?
     var problem: NetworkNotice?
     var manualGeneration: Int?
+    var retryRefusal: String?
 
     mutating func begin(at now: ContinuousClock.Instant) {
         if deadline == nil { deadline = now + .seconds(60) }
@@ -90,5 +91,14 @@ extension AccountRuntime {
         if showsConnecting { return .connecting }
         if noticeState.manualGeneration == netGeneration { return .retrying }
         return noticeState.notice(at: now)
+    }
+}
+
+extension AppModel {
+    func retryNetwork(_ rt: AccountRuntime, for notice: NetworkNotice) {
+        guard selected === rt, rt.showsDisconnect, rt.networkNotice() == notice else { return }
+        rt.noticeState.retryRefusal = nil
+        rt.reconnectNow()
+        if let refusal = rt.noticeState.retryRefusal { showToast(refusal) }
     }
 }
