@@ -21,7 +21,8 @@ use super::{
     chromium_pause::DEFAULT_PAUSE_TTL_SECS,
     clipboard_image::Images,
     desktop::{Desktop, Geometry},
-    desktop_apps, geo,
+    desktop_apps,
+    geo,
     ime::{ImeBridge, ImeState},
     plugins::{Manage, Supervisor, Sync as PluginSync},
     scroll::ScrollDevice,
@@ -287,13 +288,7 @@ impl Control {
                 // Keep reading frames so a session change can close the launch gate.
                 // One pause per connection, cancelled on disconnect (PauseRollback).
                 Ok(request)
-                    if matches!(
-                        request.operation,
-                        Operation::ChromiumPause {
-                            for_export: true,
-                            ..
-                        }
-                    ) =>
+                    if matches!(request.operation, Operation::ChromiumPause { for_export: true, .. }) =>
                 {
                     while export_pause.try_join_next().is_some() {}
                     if export_pause.is_empty() {
@@ -400,10 +395,7 @@ impl Control {
             Operation::ChromiumPreparePoweroff => {
                 self.desktop.prepare_poweroff().await?;
             }
-            Operation::ChromiumPause {
-                ttl_secs,
-                for_export,
-            } => {
+            Operation::ChromiumPause { ttl_secs, for_export } => {
                 return self
                     .desktop
                     .chromium_pause
@@ -1007,10 +999,7 @@ mod tests {
                 Ok(true)
             }
 
-            async fn finish_export_quit(
-                &self,
-                _: &std::sync::atomic::AtomicBool,
-            ) -> io::Result<()> {
+            async fn finish_export_quit(&self, _: &std::sync::atomic::AtomicBool) -> io::Result<()> {
                 self.exited.notified().await;
                 self.events.lock().unwrap().push("mark");
                 Ok(())
@@ -1045,19 +1034,13 @@ mod tests {
                 }
             },
         );
-        connection
-            .send(json!({"id":"pause","op":"chromium_pause","for_export":true}))
-            .await;
-        timeout(RESPONSE_TIMEOUT, quit.signalled.notified())
-            .await
-            .unwrap();
+        connection.send(json!({"id":"pause","op":"chromium_pause","for_export":true})).await;
+        timeout(RESPONSE_TIMEOUT, quit.signalled.notified()).await.unwrap();
         connection.finish().await.unwrap();
         assert!(controller.is_paused(), "wrapper resumed before the marker");
         assert!(controller.pause(120, true).await.is_err());
         quit.exited.notify_one();
-        timeout(RESPONSE_TIMEOUT, quit.resumed.notified())
-            .await
-            .unwrap();
+        timeout(RESPONSE_TIMEOUT, quit.resumed.notified()).await.unwrap();
         assert_eq!(*quit.events.lock().unwrap(), ["mark", "resume"]);
         assert!(!controller.is_paused());
     }
@@ -1085,10 +1068,7 @@ mod tests {
                 async move {
                     assert!(matches!(
                         request.operation,
-                        Operation::ChromiumPause {
-                            for_export: true,
-                            ..
-                        }
+                        Operation::ChromiumPause { for_export: true, .. }
                     ));
                     entered.notify_one();
                     resume.notified().await;
@@ -1097,24 +1077,16 @@ mod tests {
             },
         );
         let client = "1".repeat(32);
-        connection
-            .send(
-                json!({"id":"hello","op":"desktop_hello","guestd_boot_id":boot,
-            "client_session_id":client,"events":[]}),
-            )
-            .await;
+        connection.send(json!({"id":"hello","op":"desktop_hello","guestd_boot_id":boot,
+            "client_session_id":client,"events":[]})).await;
         let hello = connection.receive().await;
         assert_eq!(hello["ok"], true);
         let pause = |id: &str| json!({"id":id,"op":"chromium_pause","for_export":true});
         connection.send(pause("pause")).await;
         timeout(RESPONSE_TIMEOUT, started.notified()).await.unwrap();
-        connection
-            .send(
-                json!({"id":"policy","op":"desktop_policy","guestd_boot_id":boot,
+        connection.send(json!({"id":"policy","op":"desktop_policy","guestd_boot_id":boot,
             "client_session_id":client,"session_generation":hello["session_generation"],
-            "policy_generation":1,"allow_launch":false,"allow_install":false,"revoked":[]}),
-            )
-            .await;
+            "policy_generation":1,"allow_launch":false,"allow_install":false,"revoked":[]})).await;
         let policy = connection.receive().await;
         assert_eq!(policy["id"], "policy");
         assert_eq!(policy["ok"], true, "{policy}");
@@ -1193,7 +1165,9 @@ mod tests {
         for invalid in [
             request.to_string().replace("inspect", "save"),
             request.to_string().replace("{}", "[]"),
-            request.to_string().replace("{}", r#"{"secret":true}"#),
+            request
+                .to_string()
+                .replace("{}", r#"{"secret":true}"#),
             request
                 .to_string()
                 .replace("\"action\":", "\"action\":\"recheck\",\"action\":"),

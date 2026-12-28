@@ -465,16 +465,9 @@ fn hello_http_fixture_child() {
     }
     let root_parent = unsafe { libc::getppid() };
     let error = std::fs::read(format!("/proc/{root_parent}/cmdline")).unwrap_err();
-    assert!(matches!(
-        error.raw_os_error(),
-        Some(libc::ENOENT | libc::EACCES)
-    ));
-    assert!(
-        !std::fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .any(|entry| entry.file_name() == root_parent.to_string().as_str())
-    );
+    assert!(matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EACCES)));
+    assert!(!std::fs::read_dir("/proc").unwrap().flatten()
+        .any(|entry| entry.file_name() == root_parent.to_string().as_str()));
     let mut inherited = std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .flatten()
