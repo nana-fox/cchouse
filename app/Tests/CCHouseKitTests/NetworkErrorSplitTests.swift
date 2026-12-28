@@ -101,6 +101,7 @@ final class NetworkErrorSplitTests: XCTestCase {
         XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting)
         XCTAssertTrue(rt.showsConnecting)
         XCTAssertFalse(rt.showsConnectingBanner)
+        XCTAssertEqual(WorkspaceBanner.pick(for: rt, servicePage: true), .connecting)
         XCTAssertFalse(rt.showsDisconnect)
         XCTAssertEqual(rt.accountStatus.dot, .neutral)
         XCTAssertEqual(rt.accountStatus.short, "正在启动…")
@@ -163,10 +164,8 @@ final class NetworkErrorSplitTests: XCTestCase {
         XCTAssertEqual(rt.fixedNetworkDisplayState, .disconnected)
         XCTAssertTrue(rt.showsDisconnect)
         XCTAssertEqual(WorkspaceBanner.pick(for: rt), .disconnect)
-        XCTAssertEqual(
-            DisconnectBanner.detailText(reconnecting: rt.reconnecting, retryCount: rt.retryCount, lastError: rt.networkError),
-            " · 代理连接失败"
-        )
+        XCTAssertFalse(rt.networkNotice().lineTitle.contains("代理连接失败"))
+        XCTAssertEqual(rt.networkError, "代理连接失败")
 
         // Guest startup timeout still takes top priority over disconnect.
         rt.guestStartup = .timedOut(.ordinary)
@@ -393,6 +392,7 @@ final class NetworkErrorSplitTests: XCTestCase {
             XCTAssertTrue(returned?.contains("198.51.100.77") == true, String(describing: returned))
             XCTAssertEqual(rt.lastError, folderReason)
             XCTAssertTrue(rt.holdForUser)
+            XCTAssertEqual(rt.networkNotice(), .changed(baseline.ip, "198.51.100.77"))
         }
 
         // Case B: .holdForUser (fake-ip DNS hijack)
@@ -420,6 +420,7 @@ final class NetworkErrorSplitTests: XCTestCase {
             XCTAssertTrue(returned?.hasPrefix("检测失败：") == true, String(describing: returned))
             XCTAssertEqual(rt.lastError, folderReason)
             XCTAssertTrue(rt.holdForUser)
+            XCTAssertEqual(rt.networkNotice(), .dns)
         }
 
         // Case C: .reconnect (transient manual recheck failure)
@@ -448,6 +449,9 @@ final class NetworkErrorSplitTests: XCTestCase {
             XCTAssertTrue(returned?.hasPrefix("检测失败：") == true, String(describing: returned))
             XCTAssertEqual(rt.lastError, folderReason)
             XCTAssertTrue(rt.reconnecting)
+            let deadline = try XCTUnwrap(rt.noticeState.deadline)
+            XCTAssertEqual(rt.networkNotice(at: deadline - .seconds(1)), .reconnecting)
+            XCTAssertEqual(rt.networkNotice(at: deadline), .failed)
         }
     }
 

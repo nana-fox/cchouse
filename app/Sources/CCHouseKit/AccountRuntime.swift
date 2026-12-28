@@ -113,6 +113,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         didSet {
             publishHostRevocation()
             if oldValue != vmState {
+                if vmState == .stopped { noticeState = .init() }
                 if vmState == .running, !desktopMaintenance, activeBootNetworkOverride == nil,
                    case .skipNextOrdinaryBoot(let target, false) = upgradeRetryLock {
                     upgradeRetryLock = .skipNextOrdinaryBoot(target: target, ordinaryBootActive: true)
@@ -258,9 +259,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private let diagnosticsCoalescer = DiagnosticsRefreshCoalescer()
     var upstream: UpstreamEndpoint?
     var hasNetworkActivity = false
+    @Published var noticeState = NetworkNoticeState()
     @Published var netConnected = false {
         didSet {
             if netConnected != oldValue {
+                if netConnected {
+                    noticeState = .init()
+                } else if isFixedNetworkBlocked {
+                    noticeState.begin(at: currentMonotonicNow())
+                }
                 desktopApps.permissionChanged()
                 if netConnected {
                     refreshNetworkDegraded()

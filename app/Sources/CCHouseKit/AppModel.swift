@@ -1309,9 +1309,7 @@ final class AppModel: ObservableObject {
         // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
         if t == .browser || t == .terminal {
             if rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) {
-                if !byUser || !requestDesktopGrant(rt, action: .workspace) {
-                    startFromInterface(rt, announce: false)
-                }
+                startFromInterface(rt, announce: false)
             }
         }
         if t == .terminal { rt.terminal.openIfNeeded() }
@@ -1412,7 +1410,7 @@ final class AppModel: ObservableObject {
         guard canPresentGlobalSheet, runtime(rt.id) === rt else { return }
         if rt.vmState != .stopped { requestPowerAction(.shutdown, for: rt); return }
         if let reason = rt.powerControl.startRefusal { showToast(reason); return }
-        if !requestDesktopGrant(rt, action: .power) { startFromInterface(rt, announce: true) }
+        startFromInterface(rt, announce: true)
     }
 
     /// The switch beside the environment name: `powerToggle`, except that an unbound environment goes straight to binding.
@@ -1425,30 +1423,28 @@ final class AppModel: ObservableObject {
         powerToggle(rt)
     }
 
-    @discardableResult
-    func requestDesktopGrant(_ rt: AccountRuntime, action: DesktopGrantPrompt.Action) -> Bool {
-        guard !isQuitting, runtime(rt.id) === rt, canPresentGlobalSheet else { return false }
-        rt.desktopApps.refreshRegistration()
-        guard let grant = rt.desktopApps.presentation.grant, rt.lifecycleRefusal == nil,
-              action == .overview || !grant.previous.apps.isEmpty else { return false }
-        dialog = .desktopGrant(.init(runtime: rt, grant: grant, action: action, running: rt.vmState != .stopped))
-        return true
-    }
-
-    func acceptDesktopGrant(_ prompt: DesktopGrantPrompt, allow: Bool) {
+    func acceptDesktopGrant(_ prompt: DesktopGrantPrompt) {
         let rt = prompt.runtime
-        guard !isQuitting, runtime(rt.id) === rt, sheet == nil else { return }
-        if allow {
-            do { try rt.authorizeDesktop(prompt.grant) }
-            catch { showToast(DesktopAppUX.grantFailure); return }
-            if rt.deferredDesktopGrant != nil {
-                showToast("已安排，下次关机后启用")
-                return
-            }
+        guard !isQuitting, selected === rt, sheet == nil else { return }
+        do { try rt.authorizeDesktop(prompt.grant) }
+        catch { showToast(DesktopAppUX.grantFailure); return }
+        if rt.deferredDesktopGrant != nil {
+            showToast("已安排，下次关机后启用")
+            return
         }
-        guard prompt.action != .overview, rt.vmState == .stopped else { return }
-        if let reason = rt.powerControl.startRefusal { showToast(reason); return }
-        startFromInterface(rt, announce: prompt.action == .power)
+        // A running environment may have stopped during the alert. Permission to enable
+        // on shutdown is never a request to start it again.
+        guard !prompt.running, rt.vmState == .stopped else { return }
+        guard let row = desktopRow(for: rt), let installed = desktopPresentation(for: rt).installed,
+              row.spec.open == .current || row.spec.open == .chooseUpdate,
+              store.desktopCatalog.revocations?.contains(where: {
+                  $0.matches(id: DesktopGuest.appID, version: installed.version)
+              }) == false else {
+            showToast(desktopRow(for: rt)?.spec.text ?? DesktopAppUX.grantFailure)
+            return
+        }
+        // This click was for the installed version only. Preserve disk-space and guest checks.
+        openDesktop(rt, replacing: nil)
     }
 
     /// SwiftUI clears the alert binding after the button action returns.

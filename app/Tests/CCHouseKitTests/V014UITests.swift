@@ -59,7 +59,8 @@ final class V014UITests: XCTestCase {
         // Stale token wording is no longer special-cased; real pause failures come through exportCleanupFailed(.pauseBrowser, ...) or chromiumPause.
         let staleLiteral = AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
         XCTAssertEqual(ExportBackupSheet.exportError(staleLiteral), "账号环境未返回有效的浏览器暂停令牌")
-        XCTAssertEqual(DisconnectBanner.restartMessage, "网络异常，已暂停联网，请先保存工作。")
+        XCTAssertEqual(NetworkNotice.restart.title, "网络异常，请先保存工作")
+        XCTAssertEqual(NetworkNotice.restart.subtitle, AccountPhase.pausedDisconnected.label)
         XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的网络链接。")
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "环境内存不足")
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(stopped: true)).text, "环境已关机")

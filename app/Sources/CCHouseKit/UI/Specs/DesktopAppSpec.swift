@@ -57,7 +57,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         case start
         case restart
         case shutdown
-        case grantDesktop, scheduleDesktop
+        case grantDesktop
         case exportBackup
         case checkUpdate
         case reload
@@ -73,8 +73,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case .start: "启动"
             case .restart: "重启"
             case .shutdown: "关机"
-            case .grantDesktop: "允许使用"
-            case .scheduleDesktop: "下次关机后启用"
+            case .grantDesktop: "打开"
             case .exportBackup: "导出备份…"
             case .checkUpdate: "检查更新"
             case .reload, .retryBase, .retryUpgrade: "重试"
@@ -97,8 +96,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case "启动": self = .start
             case "重启": self = .restart
             case "关机": self = .shutdown
-            case "允许使用": self = .grantDesktop
-            case "下次关机后启用": self = .scheduleDesktop
+            case "打开": self = .grantDesktop
             case "导出备份…": self = .exportBackup
             case "检查更新": self = .checkUpdate
             case "重试": self = .reload
@@ -138,7 +136,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.diskMismatch, f.operation == nil {
             if f.canGrant {
                 if f.grantScheduled { return row("已安排，下次关机后启用") }
-                return row("需要重新允许 Claude Desktop", remedy: f.stopped ? .grantDesktop : .scheduleDesktop)
+                return row("尚未授权", remedy: .grantDesktop)
             }
             return row(DesktopAppUX.diskMismatch, red: true, note: DesktopAppUX.diskMismatchScope,
                        remedy: f.stopped ? .exportBackup : .shutdown)
@@ -277,11 +275,11 @@ enum DesktopAppUX {
     static let upgradeSkippedFailed = "自动更新未完成，暂无法安装"
     static let unsupported = "暂无兼容版本"
     static let grantFailure = "未能启用 Claude Desktop，请在概览中重试。"
-    static let grantAndStart = "允许并启动"
-    static let environmentOnly = "仅启动环境"
+    static let allowOpen = "允许并打开"
+    static let enableOnStop = "下次关机后启用"
     static let grantTitle = "允许此环境使用 Claude Desktop？"
     static func grantMessage(_ account: String) -> String {
-        "无法核对「\(account)」以前的应用记录。允许后，Claude Desktop 可在当前环境中使用。现有资料会保留，打开前会重新检查应用。" + permissionNote
+        "Claude Desktop 可访问「\(account)」中的浏览器、Claude Code 数据和已授权的项目文件夹。"
     }
     /// The usual cause on an external volume: a parent directory that others in the group may write to.
     static let libraryUnreadable = "无法读取已安装的应用，请检查数据目录和上级目录的权限"

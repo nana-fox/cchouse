@@ -773,8 +773,11 @@ final class SocksAuthRuntimePolicyTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 2.0) { rt.holdForUser })
         XCTAssertEqual(launches.count, 2)
 
+        XCTAssertEqual(rt.networkNotice(), .authentication)
         // User fixes upstream and clicks Retry -> clears holdForUser and connects cleanly.
         rt.reconnectNow(userInitiated: true)
+        XCTAssertEqual(rt.networkNotice(), .retrying)
+        XCTAssertNil(rt.noticeState.problem)
         // The fake port refuses the probe, so automatic retries keep counting up right after the third launch.
         XCTAssertTrue(waitUntil(timeout: 2.0) { launches.count >= 3 && rt.upstream?.port == 18583 })
         XCTAssertFalse(rt.holdForUser)

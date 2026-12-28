@@ -317,6 +317,25 @@ final class UXMatrixTests: XCTestCase {
         }.joined())
     }
 
+    func testNetworkNoticeMatrix() throws {
+        struct Row: Codable, Equatable {
+            let title: String
+            let detail: String
+            let line: String
+            let retry: String
+        }
+        let states: [NetworkNotice] = [.connecting, .wake, .reconnecting, .failed, .retrying, .authentication,
+                                       .dns, .changed("192.0.2.1", "192.0.2.2"), .flagged("192.0.2.2", "已封禁"),
+                                       .settings, .missingComponent, .hostOffline, .restart]
+        let rows = states.map { Row(title: $0.title, detail: $0.subtitle,
+                                    line: $0.lineTitle + " · " + AccountPhase.pausedDisconnected.label,
+                                    retry: $0.retryTitle ?? "—") }
+        try assertSheetMatrix("network-notice", title: "独立网络暂停提示", rows: rows,
+                              headers: ["网络卡", "说明", "其他页面", "重试操作"]) {
+            [$0.title, $0.detail, $0.line, $0.retry]
+        }
+    }
+
     @MainActor func testWorkspaceStartupMatrix() throws {
         struct Row: Encodable {
             let id: String
@@ -355,9 +374,9 @@ final class UXMatrixTests: XCTestCase {
                                         error: runtime.lastError,
                                         startupError: runtime.guestStartupError) {
             case .startupError(let error), .error(let error): banner = error
-            case .wakeVerifying: banner = WakeVerifyingBanner.message
-            case .connecting: banner = ConnectingBanner.message
-            case .disconnect: banner = DisconnectBanner.title
+            case .wakeVerifying: banner = NetworkNotice.wake.title
+            case .connecting: banner = NetworkNotice.connecting.title
+            case .disconnect: banner = runtime.networkNotice().lineTitle
             case .hostSpace(let message): banner = message
             case .baseSetup: banner = "系统组件未就绪"
             case nil: banner = "—"
@@ -397,7 +416,7 @@ final class UXMatrixTests: XCTestCase {
         let header = """
             # 环境启动状态
 
-            由 UXMatrixTests 生成。示例为离线环境，固定节点断开时横幅为「\(DisconnectBanner.title)」。启动失败和一般错误最多两行，悬停可看全文，其他横幅保持一行。横幅优先级和整窗布局由 UXSnapshotTests 与 WindowChromeLayoutTests 校验。
+            由 UXMatrixTests 生成。示例为离线环境，独立网络断开时概览只显示网络卡，其他页面显示一行状态和「已暂停联网」。启动失败和一般错误最多两行，悬停可看全文，其他横幅保持一行。横幅优先级和整窗布局由 UXSnapshotTests 与 WindowChromeLayoutTests 校验。
 
             | 启动状态 | 侧栏 | 工具栏 | 状态点 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
             | --- | --- | --- | --- | --- | --- | --- |
@@ -663,14 +682,11 @@ final class UXMatrixTests: XCTestCase {
                 message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.shutdown.rawValue, secondaryAction: nil),
             Row(surface: "重启", title: DialogsModifier.confirmationTitle("重启", "示例环境"),
                 message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.restart.rawValue, secondaryAction: nil),
-            Row(surface: "启动环境 · 旧应用登记", title: DesktopAppUX.grantTitle,
-                message: DesktopAppUX.grantMessage("示例环境"), action: DesktopAppUX.grantAndStart,
-                secondaryAction: DesktopAppUX.environmentOnly),
             Row(surface: "概览 · 关机时授权", title: DesktopAppUX.grantTitle,
-                message: DesktopAppUX.grantMessage("示例环境"), action: DesktopAppRowSpec.Remedy.grantDesktop.title,
+                message: DesktopAppUX.grantMessage("示例环境"), action: DesktopAppUX.allowOpen,
                 secondaryAction: "取消"),
             Row(surface: "概览 · 运行中授权", title: DesktopAppUX.grantTitle,
-                message: DesktopAppUX.grantMessage("示例环境"), action: DesktopAppRowSpec.Remedy.scheduleDesktop.title,
+                message: DesktopAppUX.grantMessage("示例环境"), action: DesktopAppUX.enableOnStop,
                 secondaryAction: "取消"),
             Row(surface: "启动环境 · Mac 空间不足", title: DialogsModifier.confirmationTitle("启动", "示例环境"),
                 message: DialogsModifier.lowSpaceMessage(1 << 30), action: DialogsModifier.continueStart, secondaryAction: "取消"),
@@ -1612,7 +1628,8 @@ final class UXMatrixTests: XCTestCase {
             Row(concept: "环境的出口设置", surface: "概览控件", text: OverviewSpec.Control.network.rawValue),
             Row(concept: "环境网络断开", surface: "侧栏 / 环境菜单 / 菜单栏", text: paused),
             Row(concept: "环境网络断开", surface: "浏览器遮罩", text: paused),
-            Row(concept: "环境网络断开", surface: "工作区横幅", text: DisconnectBanner.title),
+            Row(concept: "环境网络断开", surface: "网络卡", text: NetworkNotice.reconnecting.subtitle),
+            Row(concept: "环境网络断开", surface: "工作区细条", text: NetworkNotice.reconnecting.lineTitle + " · " + paused),
             Row(concept: "环境关机", surface: "环境菜单 / 侧栏右键", text: PowerControlSpec.title(.running)),
             Row(concept: "环境关机", surface: "确认框", text: AppModel.ActiveTerminalAction.shutdown.rawValue),
             Row(concept: "环境已关机", surface: "浏览器 / 终端 / 桌面工作区", text: StoppedPage.title),
@@ -1621,7 +1638,7 @@ final class UXMatrixTests: XCTestCase {
             Row(concept: "通用错误", surface: "错误弹窗标题", text: DialogsModifier.errorTitle),
         ]
         XCTAssertEqual(paused, "已暂停联网")
-        XCTAssertTrue(DisconnectBanner.title.hasSuffix(paused))
+        XCTAssertTrue(NetworkNotice.failed.subtitle.hasPrefix(paused))
         XCTAssertEqual(Set(rows.filter { $0.concept == "环境关机" }.map(\.text)), ["关机"])
         XCTAssertEqual(Set(rows.filter { $0.concept == "给环境绑定网络" }.map(\.text)), ["绑定网络"])
         try assertSheetMatrix("terminology", title: "术语一致性", rows: rows, headers: ["概念", "界面", "用语"]) {

@@ -38,6 +38,7 @@ final class BindingRetryFeedbackTests: XCTestCase {
         try withRollback { model, rt in
             let gate = rt.hostRevocation.netGate
             let revoked = gate.current
+            XCTAssertEqual(rt.networkNotice(), .settings)
             rt.reconnectNow(userInitiated: false)
             XCTAssertFalse(gate.acceptsTraffic)
             XCTAssertEqual(gate.current, revoked)

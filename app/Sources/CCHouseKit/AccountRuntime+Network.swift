@@ -310,6 +310,7 @@ extension AccountRuntime {
     }
 
     func markNodeReplaced() {
+        noticeState = .init()
         nodeReplacementGeneration &+= 1
         dismissedDegradedBannerGeneration = nil
         clearSocksAuthRejectionStreak()
@@ -388,6 +389,7 @@ extension AccountRuntime {
         networkLog.record(reason == .sleep ? .hostSleepGated : .hostNetworkInvalidated)
         upstream = nil
         pauseNetwork(revokeGate: false, pauseGateway: !revokedOffMain)
+        if reason == .sleep && !holdForUser { noticeState = .init() }
         reconnecting = false
     }
 
@@ -537,6 +539,7 @@ extension AccountRuntime {
             holdForUser = true
             reconnecting = false
             networkError = Self.gatewayDnsHijackFailure
+            noticeState.problem = .dns
             pauseNetwork()
         case .failedProxyAuth:
             guard vmState == .running || vmState == .starting else { return }
@@ -552,6 +555,7 @@ extension AccountRuntime {
             holdForUser = true
             reconnecting = false
             networkError = Self.gatewayProxyAuthFailure
+            noticeState.problem = .authentication
             pauseNetwork()
         }
     }
@@ -573,7 +577,7 @@ extension AccountRuntime {
         return Self.defaultInitialConnectTimeout
     }
 
-    private func currentMonotonicNow() -> ContinuousClock.Instant {
+    func currentMonotonicNow() -> ContinuousClock.Instant {
         #if DEBUG
         if let override = monotonicNowForTesting { return override() }
         #endif
@@ -707,6 +711,7 @@ extension AccountRuntime {
         pendingExitConfirmation = readyVM.map {
             PendingExitConfirmation(vmID: $0, nodeBindingGeneration: nodeReplacementGeneration, observedIP: observed)
         }
+        noticeState.problem = .changed(expected, observed)
         networkLog.record(.exitIPChanged)
         hostOutageReason = nil
         networkError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「重试」。"
@@ -728,6 +733,7 @@ extension AccountRuntime {
         clearSocksAuthRejectionStreak()
         hostOutageReason = nil
         holdForUser = true
+        noticeState.problem = .flagged(ip, reason.shortLabel)
         networkError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
         pauseNetwork()
         reconnecting = false
@@ -832,6 +838,7 @@ extension AccountRuntime {
             }
             clearSocksAuthRejectionStreak()
             networkError = Self.socksAuthRejectedHoldFailure
+            noticeState.problem = .authentication
             holdForUser = true
             reconnecting = false
             pauseNetwork()
@@ -920,6 +927,9 @@ extension AccountRuntime {
         let startUpstreamSession = startUpstreamSessionForTesting
         let onSetProxy = onGatewaySetProxyForTesting
         #endif
+        if noticeState.problem != nil || initialIntent { noticeState = .init() }
+        if hostOutageReason != .sleep { noticeState.begin(at: currentMonotonicNow()) }
+        noticeState.manualGeneration = userInitiated ? gen : nil
         if initialIntent, let vmID {
             beginInitialConnectWatchdog(vmID: vmID, generation: gen)
         }
@@ -955,6 +965,7 @@ extension AccountRuntime {
                 guard let self, self.netGeneration == gen else { return }
                 switch outcome {
                 case .failure(is CancellationError):
+                    self.noticeState.manualGeneration = nil
                     self.pendingConnectProbe = nil
                     self.clearInitialConnect(matchingGeneration: gen)
                     return
@@ -979,6 +990,7 @@ extension AccountRuntime {
                         // unsupported SOCKS auth method); wait for the user.
                         self.clearPendingAcceptedIP()
                         self.clearPendingExitConfirmation()
+                        self.noticeState.problem = refinedAuth?.kind == .socksAuthMethodUnsupported ? .settings : .problem(for: pe)
                         self.holdForUser = true
                         self.reconnecting = false
                         self.pauseNetwork()
@@ -1123,6 +1135,8 @@ extension AccountRuntime {
         guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, !holdForUser else { return }
         pauseNetwork(revokeGate: revokeGate)
         guard !gatewayFlushFailed, !hostRevocation.isFlushFailed(for: readyVM), gateway?.hasFlushFailed != true else { return }
+        noticeState.begin(at: currentMonotonicNow())
+        noticeState.manualGeneration = nil
         reconnecting = true
         let delay = reconnectBackoff.failed()
         retryCount = reconnectBackoff.attempts
@@ -1192,10 +1206,15 @@ extension AccountRuntime {
             }
         }
         guard userInitiated || !holdForUser else { return nil }
-        guard !store.bindingPending(id) else { pauseNetwork(); return nil }
+        guard !store.bindingPending(id) else {
+            noticeState.problem = .settings
+            pauseNetwork()
+            return nil
+        }
         let secret: ProxySecret
         if netGate.acceptsTraffic {
             guard let active = try? store.secrets.load(id) else {
+                noticeState.problem = .settings
                 networkError = "没有找到该环境的代理信息（\(store.secrets.kind.label)）"
                 return nil
             }
@@ -1301,6 +1320,7 @@ extension AccountRuntime {
                     self.clearPendingExitConfirmation()
                     self.clearSocksAuthRejectionStreak()
                     self.networkLog.record(.recheckNeedsAction)
+                    if case .failure(let error) = r { self.noticeState.problem = .problem(for: error) }
                     self.networkError = "检测失败：\(reason)"
                     self.holdForUser = true
                     self.reconnecting = false
