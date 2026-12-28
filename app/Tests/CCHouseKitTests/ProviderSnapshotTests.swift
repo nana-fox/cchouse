@@ -22,6 +22,7 @@ final class ProviderSnapshotTests: XCTestCase {
             ("刷新成功", .init(directory: known, notice: "已更新")),
             ("刷新失败", .init(directory: known, notice: "刷新失败")),
             ("首次失败", .init(notice: "刷新失败")),
+            ("空列表后刷新失败，提示已消失", .init()),
             ("旧版本", .init(unsupported: true)),
         ]
     }

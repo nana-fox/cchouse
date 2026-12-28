@@ -117,6 +117,8 @@ final class ProviderDetailModel: ObservableObject {
             timer?.cancel()
             display = ProviderDisplay(unsupported: true)
         case .failure:
+            // Retain known providers, but only a successful read can confirm absence.
+            if display.rows.isEmpty { display.directory = nil }
             display.notice = "刷新失败"
         }
         if display.notice != nil {
