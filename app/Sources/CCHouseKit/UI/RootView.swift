@@ -625,9 +625,11 @@ struct WorkspaceView: View {
     private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
         HStack(spacing: 12) {
             Text(error).font(.cc(.footnote)).foregroundStyle(Palette.dangerText)
+                .lineLimit(2).truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled).help(error)
-            Spacer()
-            action()
+            Spacer(minLength: 0)
+            action().fixedSize()
         }
         .workspaceBanner(background: Palette.dangerBg, divider: Palette.dangerBorder)
     }

@@ -76,6 +76,41 @@ final class WindowChromeLayoutTests: XCTestCase {
                 XCTAssertEqual(WorkspaceBanner.pick(for: rt), .disconnect)
                 XCTAssertNotEqual(normal.row, blocked.row, "Banner must actually render")
                 XCTAssertEqual(normal.title, blocked.title, "Banner tinted the title bar")
+
+                let message = FolderCheckError.changed(String(repeating: "示例项目", count: 20)).description
+                rt.lastError = message
+                let error = try sample(disconnected: false)
+                XCTAssertEqual(WorkspaceBanner.pick(for: rt), .error(message))
+                XCTAssertNotEqual(normal.row, error.row, "Error must actually render")
+                XCTAssertEqual(normal.title, error.title, "Long error tinted the title bar")
+                rt.lastError = nil
+            }
+        }
+    }
+
+    func testOnlyLongErrorsTakeTwoLinesBelowTitleBar() throws {
+        let rt = try XCTUnwrap(model.selected)
+        let long = FolderCheckError.changed(String(repeating: "示例项目", count: 20)).description
+        for dark in [false, true] {
+            let window = mainWindow(CGSize(width: 940, height: 600), dark: dark)
+            defer { window.close() }
+            let content = try XCTUnwrap(window.contentView)
+            for collapsed in [false, true] {
+                if collapsed { try collapseSidebar(in: content) }
+                func availableHeight(_ error: String?) throws -> CGFloat {
+                    rt.lastError = error
+                    settle(0.2)
+                    if let error { XCTAssertEqual(WorkspaceBanner.pick(for: rt), .error(error)) }
+                    return try overviewScroll(in: content).frame.height
+                }
+                let normal = try availableHeight(nil)
+                let short = try availableHeight("请重新授权")
+                let wrapped = try availableHeight(long)
+                XCTAssertLessThan(short, normal)
+                XCTAssertLessThan(wrapped, short)
+                XCTAssertEqual(try availableHeight("第一行\n第二行"), wrapped, accuracy: 1)
+                XCTAssertEqual(try availableHeight("第一行\n第二行\n第三行"), wrapped, accuracy: 1)
+                XCTAssertEqual(try availableHeight(nil), normal, accuracy: 1)
             }
         }
     }

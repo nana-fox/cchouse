@@ -51,6 +51,9 @@ pub fn run() -> io::Result<()> {
         .build()?
         .block_on(async {
             let maintenance = desktop_apps::maintenance();
+            if !maintenance {
+                chromium_policy::ensure_start_page();
+            }
             refresh::refresh_stock_files(&user, maintenance);
             if !maintenance {
                 chromium_policy::ensure_managed_policy();
