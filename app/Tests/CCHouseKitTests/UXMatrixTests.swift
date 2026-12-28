@@ -353,13 +353,12 @@ final class UXMatrixTests: XCTestCase {
                                         wakeVerifying: runtime.showsWakeVerification,
                                         connecting: runtime.showsConnectingBanner,
                                         error: runtime.lastError,
-                                        browserOpened: false, startupError: runtime.guestStartupError) {
+                                        startupError: runtime.guestStartupError) {
             case .startupError(let error), .error(let error): banner = error
             case .wakeVerifying: banner = WakeVerifyingBanner.message
             case .connecting: banner = ConnectingBanner.message
             case .disconnect: banner = DisconnectBanner.title
             case .hostSpace(let message): banner = message
-            case .browserOpened: banner = "已打开网页"
             case .baseSetup: banner = "系统组件未就绪"
             case nil: banner = "—"
             }

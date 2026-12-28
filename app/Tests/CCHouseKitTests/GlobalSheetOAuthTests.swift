@@ -222,56 +222,6 @@ final class GlobalSheetOAuthTests: XCTestCase {
         }
     }
 
-    func testBrowserNoticeKeepsTheOtherAccountsCurrentTab() throws {
-        try withModel { model in
-            let original = try addAccount("cc01", to: model)
-            original.browserOpened = true
-            let other = try addAccount("cc02", to: model)
-            model.tab = .browser
-
-            model.returnToTerminal(from: original)
-
-            XCTAssertTrue(model.selected === other)
-            XCTAssertEqual(model.tab, .browser)
-            XCTAssertTrue(original.browserOpened)
-        }
-    }
-
-    func testBrowserNoticeDoesNotNavigateAReplacementRuntimeWithTheSameID() throws {
-        try withModel { model in
-            let original = try addAccount("cc01", to: model)
-            original.browserOpened = true
-            model.delete(original)
-            XCTAssertNil(model.runtime(original.id))
-            let replacement = try addAccount("cc01", to: model)
-            replacement.browserOpened = true
-            XCTAssertFalse(original === replacement)
-            XCTAssertEqual(model.selectedID, original.id)
-            model.tab = .browser
-
-            model.returnToTerminal(from: original)
-
-            XCTAssertTrue(model.selected === replacement)
-            XCTAssertEqual(model.tab, .browser)
-            model.dismissBrowserOpened(original)
-            XCTAssertTrue(replacement.browserOpened)
-        }
-    }
-
-    func testBrowserNoticeReturnsToTerminalForTheOriginalSelectedRuntime() throws {
-        try withModel { model in
-            let account = try addAccount("cc01", to: model)
-            account.applyUIPreviewState(mode: .hostDirect, claude: nil)
-            account.browserOpened = true
-            model.tab = .browser
-
-            model.returnToTerminal(from: account)
-
-            XCTAssertEqual(model.tab, .terminal)
-            XCTAssertFalse(account.browserOpened)
-        }
-    }
-
     private func withModel(ready: Bool = false, updater: (any AppUpdating)? = nil, _ test: (AppModel) throws -> Void) throws {
         let root = URL(fileURLWithPath: "/tmp/cch290-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: root) }

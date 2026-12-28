@@ -802,12 +802,6 @@ final class ClipboardBridgeTests: XCTestCase {
     func testSourceLintAppModelClipboardWiring() throws {
         let kit = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
         let model = try String(contentsOf: kit.appendingPathComponent("ClipboardOAuthCoordinator.swift"), encoding: .utf8)
-        let notice = try XCTUnwrap(model.range(of: "case .browserOpened:"))
-        let next = try XCTUnwrap(model.range(of: "case .guiReady", range: notice.upperBound..<model.endIndex))
-        let action = model[notice.upperBound..<next.lowerBound]
-        XCTAssertFalse(action.contains("setTab"))
-        XCTAssertFalse(action.contains("pushHostClipboard"))
-        XCTAssertFalse(action.contains("refreshClaudeStatus"))
         let link = try XCTUnwrap(model.range(of: "func showGuestBrowser(for rt: AccountRuntime)"))
         let branch = String(model[link.upperBound...].prefix(600))
         XCTAssertTrue(branch.contains("programmaticFocus(rt)"))

@@ -841,7 +841,6 @@ extension AccountRuntime {
         readyVM = nil
         healthTimer?.invalidate(); healthTimer = nil
         statusTimer?.invalidate(); statusTimer = nil
-        browserOpened = false
         guest.close()
         terminal.close()
         netGate.close()

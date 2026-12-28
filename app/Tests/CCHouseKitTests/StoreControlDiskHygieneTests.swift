@@ -285,23 +285,6 @@ final class StoreControlDiskHygieneTests: XCTestCase {
                              "introducing a new colliding shareName must still be rejected")
     }
 
-    // MARK: - M-37: delete clears browser notice and releases runtime
-
-    func testDeleteClearsBrowserNotice() throws {
-        let (paths, store) = try makeStoreWithBase()
-        _ = try store.create(id: AccountID("oauth-del")!, displayName: "OAuthDel",
-                             network: .offline, node: nil, secret: nil, probe: nil)
-        let model = try AppModel(paths: paths, secrets: MemorySecretStore())
-        defer { model.shutdownControl() }
-
-        let rt = try XCTUnwrap(model.runtime(AccountID("oauth-del")!))
-        rt.browserOpened = true
-
-        model.delete(rt)
-        XCTAssertNil(model.runtime(rt.id), "deleted runtime must be removed from AppModel")
-        XCTAssertFalse(rt.browserOpened, "delete() must clear browser notice for the deleted account")
-    }
-
     // MARK: - M-40: ControlServer no process-global umask + SO_RCVTIMEO + DiagnosticsExporter atomic replace
 
     func testControlServerRemovesProcessGlobalUmaskAndBackupLinkClientRemovesAsyncBytes() throws {

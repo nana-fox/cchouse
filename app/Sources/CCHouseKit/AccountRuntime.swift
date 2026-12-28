@@ -329,8 +329,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: guest engine state
 
-    /// A page was opened by this guest connection. Only the initiating app knows why.
-    @Published var browserOpened = false
     var onGuestEvent: ((AccountRuntime, GuestProtocol.Event) -> Void)?
     var onExternalSessionsRevoked: (() -> Void)?
     @Published var guestBuild: String?

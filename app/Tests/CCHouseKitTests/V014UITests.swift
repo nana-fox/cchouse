@@ -192,18 +192,4 @@ final class V014UITests: XCTestCase {
         XCTAssertFalse(terminal.contains("ClaudeLoginGuide"), "no banner above the terminal")
         XCTAssertFalse(terminal.contains("内置终端"))
     }
-
-    func testStaleBrowserNoticeDoesNotStartStoppedAccount() throws {
-        let (model, rt, root) = try makeModel()
-        defer { dispose(model, root) }
-        model.selectedID = rt.id
-        model.tab = .browser
-        rt.browserOpened = true
-        model.returnToTerminal(from: rt)
-        XCTAssertEqual(rt.vmState, .stopped)
-        XCTAssertEqual(model.tab, .browser)
-        model.dismissBrowserOpened(rt)
-        XCTAssertFalse(rt.browserOpened)
-        XCTAssertNil(model.toast)
-    }
 }
