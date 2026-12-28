@@ -1230,8 +1230,7 @@ struct BrowserDegradedBanner: View {
             Text(Self.message)
                 .font(.cc(.footnote))
                 .foregroundStyle(Palette.natText)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+                .help(Self.message)
             Spacer(minLength: 8)
             HStack(spacing: 6) {
                 Button(rt.checking ? "检测中…" : "检测") {

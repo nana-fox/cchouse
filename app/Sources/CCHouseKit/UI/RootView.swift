@@ -490,7 +490,10 @@ struct WorkspaceView: View {
 
     // Keep the traffic lights clear when collapsed. Banners above the guest retain their own space.
     private var fullHeightGuest: Bool {
-        sidebarExpanded && GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: model.visibleTab)
+        let tab = model.visibleTab
+        guard sidebarExpanded, GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: tab) else { return false }
+        // The weak-network warning is inset inside the browser, so it inherits the surface's safe area.
+        return tab != .browser || !BrowserView.showsDegradedBanner(for: rt, in: model)
     }
 
     /// The terminal's colors while they also paint the title bar.
