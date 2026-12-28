@@ -30,7 +30,7 @@ struct ProviderDisplay: Equatable {
     var canRefresh: Bool { !unsupported && !loading }
     var title: String {
         if unsupported { return "当前版本无法显示供应商" }
-        if !rows.isEmpty { return "供应商" }
+        if let directory, !rows.isEmpty { return "已识别到 \(directory.total) 家供应商" }
         if loading && directory == nil { return "正在检测供应商…" }
         return directory?.complete == true ? "未识别到供应商" : "暂时无法读取供应商"
     }
@@ -129,14 +129,31 @@ final class ProviderDetailModel: ObservableObject {
     func waitUntilIdle() async { while let query { await query.value } }
 }
 
-/// One model per visible service instance. Removing the view retires any pending read.
-struct ProviderPanel: View {
+struct ProviderPresentation {
+    let display: ProviderDisplay
+    let refresh: @MainActor () -> Void
+}
+
+private struct ProviderPresentationKey: EnvironmentKey {
+    static let defaultValue: ProviderPresentation? = nil
+}
+
+extension EnvironmentValues {
+    var providerPresentation: ProviderPresentation? {
+        get { self[ProviderPresentationKey.self] }
+        set { self[ProviderPresentationKey.self] = newValue }
+    }
+}
+
+/// The panel lives only while the selected service can accept reads.
+struct ProviderPanel<Header: View>: View {
     let read: ProviderDetailModel.Read
     var visible: @MainActor () -> Bool = { true }
+    @ViewBuilder let header: () -> Header
     @StateObject private var model = ProviderDetailModel()
 
     var body: some View {
-        ProviderList(display: model.display, refresh: model.refresh)
+        ProviderContent(display: model.display, refresh: model.refresh, header: header)
             .onAppear { model.start(visible: visible, read: read) }
             .onDisappear { model.stop() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -145,38 +162,42 @@ struct ProviderPanel: View {
     }
 }
 
-struct ProviderList: View {
+struct ProviderRefresh: View {
+    let presentation: ProviderPresentation
+    var body: some View {
+        let display = presentation.display
+        if !display.unsupported {
+            if !display.loading, let feedback = display.feedback {
+                if feedback == display.title {
+                    Image(systemName: "checkmark").foregroundStyle(Palette.ink2)
+                        .accessibilityLabel(feedback)
+                } else {
+                    Text(feedback).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                }
+            }
+            Button { presentation.refresh() } label: {
+                if display.loading {
+                    ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: "arrow.clockwise").frame(width: 16, height: 16)
+                }
+            }
+            .buttonStyle(.ccLinkQuiet)
+            .disabled(!display.canRefresh)
+            .accessibilityLabel("重新检测供应商")
+            .help("重新检测供应商")
+        }
+    }
+}
+
+struct ProviderContent<Header: View>: View {
     let display: ProviderDisplay
-    let refresh: () -> Void
+    let refresh: @MainActor () -> Void
+    @ViewBuilder let header: () -> Header
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Text(display.title)
-                    .font(.cc(.emphasis, weight: .semibold))
-                    .foregroundStyle(Palette.ink)
-                if display.notice == display.title {
-                    Image(systemName: "checkmark").foregroundStyle(Palette.ink2)
-                        .accessibilityHidden(true)
-                }
-                Spacer()
-                if !display.loading, let feedback = display.feedback, feedback != display.title {
-                    Text(feedback).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                }
-                if !display.unsupported {
-                    Button(action: refresh) {
-                        if display.loading {
-                            ProgressView().controlSize(.small).frame(width: 16, height: 16)
-                        } else {
-                            Image(systemName: "arrow.clockwise").frame(width: 16, height: 16)
-                        }
-                    }
-                    .buttonStyle(.ccLinkQuiet)
-                    .disabled(!display.canRefresh)
-                    .accessibilityLabel("重新检测供应商")
-                    .help("重新检测供应商")
-                }
-            }
+            header().environment(\.providerPresentation, ProviderPresentation(display: display, refresh: refresh))
             ForEach(display.rows) { row in
                 Divider()
                 HStack(spacing: 12) {

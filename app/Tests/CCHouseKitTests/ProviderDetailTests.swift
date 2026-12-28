@@ -86,7 +86,7 @@ final class ProviderDetailTests: XCTestCase {
         window.alphaValue = 0
         window.ignoresMouseEvents = true
         defer { window.close() }
-        let host = NSHostingView(rootView: AnyView(ProviderPanel(read: fake.read)))
+        let host = NSHostingView(rootView: AnyView(ProviderPanel(read: fake.read) { Text("Magpie") }))
         window.contentView = host
         window.orderBack(nil)
         try await fake.wait(1)
@@ -98,7 +98,7 @@ final class ProviderDetailTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
         fake.pending.removeFirst().resume(throwing: ProviderReadError.unavailable)
-        host.rootView = AnyView(ProviderPanel(read: fake.read))
+        host.rootView = AnyView(ProviderPanel(read: fake.read) { Text("Magpie") })
         try await fake.wait(3)
         XCTAssertEqual(fake.calls, [.recheck, .recheck, .recheck])
         fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [], total: 0))
