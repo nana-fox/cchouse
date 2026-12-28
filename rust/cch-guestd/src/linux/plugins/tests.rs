@@ -409,12 +409,13 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
         &leaf,
         Program {
             management: None,
-            id: "hello-http",
+            // argv[0] selects the applet when the test image uses BusyBox.
+            id: "sh",
             executable: &File::open("/bin/sh").unwrap(),
             // Only the transient directory used by the glob may appear beyond stdio.
             args: &[
                 "-c".into(),
-                r#"for fd in /proc/self/fd/*; do case "$fd" in */0|*/1|*/2) ;; *) [ ! -L "$fd" ] || exit 41 ;; esac; done; kill -s PIPE "$$"; exit 42"#.into(),
+                r#"for fd in /proc/self/fd/*; do case "$fd" in */0|*/1|*/2) ;; *) [ ! -L "$fd" ] || exit 41 ;; esac; done; kill -PIPE "$$"; exit 42"#.into(),
             ],
             home: &home,
             socket: "/unused",
@@ -438,7 +439,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
         )
     })
     .unwrap();
-    assert_eq!(info.si_code, libc::CLD_KILLED);
+    assert_eq!(info.si_code, libc::CLD_KILLED, "shell status {}", unsafe { info.si_status() });
     assert_eq!(unsafe { info.si_status() }, libc::SIGPIPE);
     pipe_child.reap().unwrap();
     leaf.remove().unwrap();
