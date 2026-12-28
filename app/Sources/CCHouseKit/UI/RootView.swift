@@ -442,11 +442,10 @@ enum WorkspaceBanner: Equatable {
     case startupError(String)
     case error(String)
     case hostSpace(String)
-    case browserOpened
     case baseSetup
 
     static func pick(disconnected: Bool, wakeVerifying: Bool = false, connecting: Bool = false,
-                     error: String?, browserOpened: Bool,
+                     error: String?,
                      startupError: String? = nil, baseNeedsSetup: Bool = false, hostSpace: String? = nil) -> WorkspaceBanner? {
         if let startupError { return .startupError(startupError) }
         if wakeVerifying { return .wakeVerifying }
@@ -454,7 +453,6 @@ enum WorkspaceBanner: Equatable {
         if disconnected { return .disconnect }
         if let error { return .error(error) }
         if let hostSpace { return .hostSpace(hostSpace) }
-        if browserOpened { return .browserOpened }
         return baseNeedsSetup ? .baseSetup : nil
     }
 
@@ -465,7 +463,6 @@ enum WorkspaceBanner: Equatable {
              wakeVerifying: rt.showsWakeVerification,
              connecting: rt.showsConnectingBanner,
              error: rt.workspaceBannerError,
-             browserOpened: rt.browserOpened,
              startupError: rt.guestStartupError,
              baseNeedsSetup: baseNeedsSetup, hostSpace: hostSpace)
     }
@@ -493,7 +490,10 @@ struct WorkspaceView: View {
 
     // Keep the traffic lights clear when collapsed. Banners above the guest retain their own space.
     private var fullHeightGuest: Bool {
-        sidebarExpanded && GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: model.visibleTab)
+        let tab = model.visibleTab
+        guard sidebarExpanded, GuestDisplayHostCoordinator.isDisplayBranchActive(for: rt, tab: tab) else { return false }
+        // The weak-network warning is inset inside the browser, so it inherits the surface's safe area.
+        return tab != .browser || !BrowserView.showsDegradedBanner(for: rt, in: model)
     }
 
     /// The terminal's colors while they also paint the title bar.
@@ -525,7 +525,7 @@ struct WorkspaceView: View {
                     .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                     .padding(.horizontal, 18)
             }
-            // At most one banner: 网关终态 > 启动未确认 > 唤醒核对 > 首连中 > 断开 > 错误 > 已打开网页 > 系统组件.
+            // At most one banner: 网关终态 > 启动未确认 > 唤醒核对 > 首连中 > 断开 > 错误 > Mac 空间不足 > 系统组件.
             if model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
                 DisconnectBanner(rt: rt, restartRequired: true)
             } else {
@@ -553,8 +553,6 @@ struct WorkspaceView: View {
                     }
                 case .hostSpace(let message)?:
                     HostSpaceBanner(message: message)
-                case .browserOpened?:
-                    BrowserOpenedBanner(rt: rt)
                 case .baseSetup?:
                     HStack(spacing: 12) {
                         Text(model.baseSetup.isWorking ? "正在准备系统组件…" : "系统组件未就绪，暂无法新建、恢复或重置环境。")
@@ -627,7 +625,7 @@ struct WorkspaceView: View {
     private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
         HStack(spacing: 12) {
             Text(error).font(.cc(.footnote)).foregroundStyle(Palette.dangerText)
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled).help(error)
             Spacer()
             action()
         }
@@ -881,37 +879,12 @@ struct ConnectingBanner: View {
     }
 }
 
-struct BrowserOpenedBanner: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var rt: AccountRuntime
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text("已在此环境的浏览器中打开网页")
-            Spacer()
-            if model.visibleTab != .browser {
-                Button("查看浏览器") { model.viewOpenedBrowser(rt) }.buttonStyle(.cc)
-            }
-            if model.visibleTab != .terminal {
-                Button("返回终端") { model.returnToTerminal(from: rt) }.buttonStyle(.cc)
-            }
-            Button { model.dismissBrowserOpened(rt) } label: {
-                Image(systemName: "xmark")
-            }
-            .buttonStyle(CCLinkButtonStyle(tint: Palette.infoText))
-            .accessibilityLabel("关闭网页提示")
-        }
-        .font(.cc(.footnote))
-        .foregroundStyle(Palette.infoText)
-        .workspaceBanner(background: Palette.infoBg, divider: Palette.infoBorder)
-    }
-}
-
 extension View {
     /// Every workspace banner: 22pt sides, 9pt top and bottom, a hairline underneath.
     func workspaceBanner(background: Color, divider: Color) -> some View {
-        padding(.horizontal, 22).padding(.vertical, 9)
-            .background(background)
+        lineLimit(1)
+            .padding(.horizontal, 22).padding(.vertical, 9)
+            .background(background, ignoresSafeAreaEdges: [])
             .overlay(alignment: .bottom) { Rectangle().fill(divider).frame(height: 0.5) }
     }
 }

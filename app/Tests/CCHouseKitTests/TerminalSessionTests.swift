@@ -1008,13 +1008,11 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(spin {
             rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("Enter authorization code:") }
         })
-        model.tab = .browser
         rt.applyUIPreviewState(mode: .hostDirect, claude: nil)
-        rt.browserOpened = true
-        model.returnToTerminal(from: rt)
-        XCTAssertFalse(rt.browserOpened)
+        model.setTab(.browser)
+        model.setTab(.terminal)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast(nil, model: model, matrixRow: "返回终端，当前环境的主会话仍打开")
+        try assertLoginToast(nil, model: model, matrixRow: "从侧栏选择终端，当前环境的主会话仍打开")
         try verifyLoginShot("terminal-login-return", model: model, runtime: rt)
 
         model.setTab(.overview)

@@ -502,7 +502,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertFalse(rt.showsWakeVerification)
         XCTAssertEqual(
             WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 error: rt.lastError, browserOpened: false),
+                                 error: rt.lastError),
             .disconnect
         )
         XCTAssertEqual(rt.accountStatus.dot, .disconnected)
@@ -989,7 +989,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertTrue(reconnected)
         XCTAssertFalse(rt.showsWakeVerification)
         XCTAssertNil(WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                          error: rt.lastError, browserOpened: false))
+                                          error: rt.lastError))
 
         let logURL = store.paths.logsDir(rt.id).appendingPathComponent("network.log")
         let sanitized = try XCTUnwrap(NetworkEventLog.readSanitized(at: logURL))
@@ -1008,7 +1008,7 @@ final class WakeGateTests: XCTestCase {
         XCTAssertFalse(rt.showsWakeVerification)
         XCTAssertEqual(
             WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 error: rt.lastError, browserOpened: false),
+                                 error: rt.lastError),
             .disconnect
         )
         XCTAssertEqual(rt.accountStatus.dot, .disconnected)

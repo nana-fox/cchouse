@@ -44,6 +44,66 @@ final class WindowChromeLayoutTests: XCTestCase {
         if let root { try? FileManager.default.removeItem(at: root) }
     }
 
+    /// The title-bar safe area is absent when a banner is rendered on its own.
+    func testWorkspaceBannerStopsBelowTitleBar() throws {
+        let rt = try XCTUnwrap(model.selected)
+        rt.applyUIPreviewState(mode: .fixedNode, claude: nil)
+        for dark in [false, true] {
+            let window = mainWindow(CGSize(width: 940, height: 600), dark: dark)
+            defer { window.close() }
+            let content = try XCTUnwrap(window.contentView)
+            for collapsed in [false, true] {
+                if collapsed { try collapseSidebar(in: content) }
+                let top = content.bounds.height - window.contentLayoutRect.height
+                XCTAssertGreaterThan(top, 0)
+                var rowTop = top
+                // Without the toolbar bridge, the collapsed environment control occupies a separate row.
+                if #unavailable(macOS 15), collapsed { rowTop += 38 }
+                // Sample the empty right margin, clear of text, buttons and the scroller.
+                func sample(disconnected: Bool) throws -> (title: NSColor, row: NSColor) {
+                    rt.netConnected = !disconnected
+                    settle(0.2)
+                    let rep = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+                    content.cacheDisplay(in: content.bounds, to: rep)
+                    let scale = CGFloat(rep.pixelsHigh) / content.bounds.height
+                    func pixel(_ y: CGFloat) throws -> NSColor {
+                        try XCTUnwrap(rep.colorAt(x: rep.pixelsWide - Int(32 * scale), y: Int(y * scale)))
+                    }
+                    return try (pixel(top / 2), pixel(rowTop + 5))
+                }
+                let normal = try sample(disconnected: false)
+                let blocked = try sample(disconnected: true)
+                XCTAssertEqual(WorkspaceBanner.pick(for: rt), .disconnect)
+                XCTAssertNotEqual(normal.row, blocked.row, "Banner must actually render")
+                XCTAssertEqual(normal.title, blocked.title, "Banner tinted the title bar")
+            }
+        }
+    }
+
+    /// Unlike the workspace banners, this one is inset inside the full-height browser surface.
+    func testDegradedBrowserBannerStopsBelowTitleBar() throws {
+        let rt = try XCTUnwrap(model.selected)
+        rt.config.network = .fixedNode
+        rt.config.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                                keychainRef: AccountConfig.keychainRef(for: rt.id))
+        rt.applyUIPreviewState(mode: .fixedNode, claude: nil)
+        model.tab = .browser
+        rt.networkDegraded = true
+        XCTAssertTrue(BrowserView.showsDegradedBanner(for: rt, in: model))
+        let window = mainWindow(CGSize(width: 940, height: 600), dark: false)
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        let top = content.bounds.height - window.contentLayoutRect.height
+        let rep = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+        content.cacheDisplay(in: content.bounds, to: rep)
+        let scale = CGFloat(rep.pixelsHigh) / content.bounds.height
+        let x = rep.pixelsWide * 2 / 3
+        let title = try XCTUnwrap(rep.colorAt(x: x, y: Int(top / 2 * scale)))
+        let row = try XCTUnwrap(rep.colorAt(x: x, y: Int((top + 5) * scale)))
+        XCTAssertGreaterThan(row.redComponent, row.blueComponent, "Expected the amber warning below the toolbar")
+        XCTAssertLessThanOrEqual(title.redComponent, title.blueComponent, "Warning overlaps the title bar")
+    }
+
     func testCollapsedOverviewNeverDrawsUnderTheWindowControls() throws {
         for dark in [false, true] {
             for size in [CGSize(width: 940, height: 600), CGSize(width: 1180, height: 760)] {

@@ -97,19 +97,15 @@ final class AppModelCoordinatorTests: XCTestCase {
         XCTAssertEqual(log.showMainWindow, 0)
         XCTAssertEqual(model.selectedID, current.id)
         XCTAssertEqual(model.tab, .terminal)
-        XCTAssertTrue(rt.browserOpened)
-        XCTAssertFalse(current.browserOpened)
         XCTAssertTrue(model.clipboardPaused.isEmpty)
         XCTAssertNil(model.toast)
         deliver(current, .browserOpened)
-        model.viewOpenedBrowser(current)
-        XCTAssertEqual(model.tab, .browser)
-        XCTAssertTrue(current.browserOpened)
-        model.returnToTerminal(from: current)
-        XCTAssertFalse(current.browserOpened)
-        XCTAssertTrue(rt.browserOpened)
+        XCTAssertEqual(log.showMainWindow, 0)
+        XCTAssertEqual(model.selectedID, current.id)
         XCTAssertEqual(model.tab, .terminal)
+        XCTAssertTrue(model.clipboardPaused.isEmpty)
         XCTAssertNil(model.toast)
+        XCTAssertNil(WorkspaceBanner.pick(for: current))
     }
 
     func testTerminalLinkOnlyLatestAcceptedClickNavigates() throws {
@@ -195,18 +191,19 @@ final class AppModelCoordinatorTests: XCTestCase {
         }
     }
 
-    func testOrdinaryPageNoticeNeverReopensAndExpiresOnDisconnect() throws {
+    func testCurrentAndLegacyPageEventsAreIgnoredWhileTerminalLinkIsPending() throws {
         try withTerminal { model, rt, peer in
             let id = try peer.click()
-            rt.guest.handle(Data(#"{"event":"oauth_url","url":"https://example.invalid/ordinary"}"#.utf8))
-            XCTAssertTrue(rt.browserOpened)
-            model.dismissBrowserOpened(rt)
-            rt.guest.handle(Data(#"{"event":"browser_opened"}"#.utf8))
-            XCTAssertTrue(rt.browserOpened)
-            XCTAssertEqual(model.tab, .terminal)
+            for event in [#"{"event":"oauth_url","url":"https://example.invalid/ordinary"}"#,
+                          #"{"event":"browser_opened"}"#] {
+                rt.guest.handle(Data(event.utf8))
+                XCTAssertEqual(model.tab, .terminal)
+                XCTAssertNil(WorkspaceBanner.pick(for: rt))
+                XCTAssertNil(model.toast)
+                XCTAssertTrue(model.clipboardPaused.isEmpty)
+            }
             XCTAssertTrue(try peer.drain().isEmpty, "No second open, status probe or clipboard traffic")
             rt.guest.dropConnection()
-            XCTAssertFalse(rt.browserOpened)
             rt.guest.adopt(writer: SerialFDWriter(fd: peer.fd, generation: 2))
             try peer.reply(id)
             XCTAssertEqual(model.tab, .terminal)
@@ -395,9 +392,6 @@ final class AppModelCoordinatorTests: XCTestCase {
         model.noteUserGesture(rt)
         XCTAssertTrue(model.clipboardPaused.isEmpty)
 
-        rt.browserOpened = true
-        model.dismissBrowserOpened(rt)
-        XCTAssertFalse(rt.browserOpened)
         XCTAssertNil(model.toast)
     }
 

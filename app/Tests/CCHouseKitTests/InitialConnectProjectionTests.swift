@@ -280,7 +280,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertEqual(rt.accountStatus.short, "正在连接…")
         XCTAssertEqual(
             WorkspaceBanner.pick(disconnected: rt.showsDisconnect, wakeVerifying: rt.showsWakeVerification,
-                                 connecting: rt.showsConnecting, error: rt.lastError, browserOpened: false),
+                                 connecting: rt.showsConnecting, error: rt.lastError),
             .connecting
         )
 

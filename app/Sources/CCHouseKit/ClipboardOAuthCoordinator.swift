@@ -176,40 +176,12 @@ final class ClipboardOAuthCoordinator {
             let pb = hostPasteboard()
             guard let changeCount = Self.writeGuestText(text, to: pb) else { return }
             clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: changeCount) // don't echo it back
-        case .browserOpened:
-            // The guest already opened the page in its own browser. Without a user click the host only notes it
-            // for that environment: no window, account, tab or clipboard change, and no login inference.
-            guard model.runtime(rt.id) === rt, rt.lifecycleRefusal == nil else { return }
-            rt.browserOpened = true
-        case .guiReady, .imeState, .pluginForward, .pluginState, .unknown:
+        case .browserOpened, .guiReady, .imeState, .pluginForward, .pluginState, .unknown:
             break
         }
     }
 
     // MARK: guest browser navigation
-
-    /// Browser notice 「查看浏览器」: a user choice, so it counts as a gesture like any tab click.
-    func viewOpenedBrowser(_ rt: AccountRuntime) {
-        guard canUseNotice(rt) else { return }
-        model.setTab(.browser)
-    }
-
-    /// Browser notice 「返回终端」 (manual return: the host never decides a login has finished).
-    func returnToTerminal(from rt: AccountRuntime) {
-        guard canUseNotice(rt) else { return }
-        rt.browserOpened = false
-        model.setTab(.terminal)
-    }
-
-    private func canUseNotice(_ rt: AccountRuntime) -> Bool {
-        model.selected === rt && rt.browserOpened && rt.vmState == .running
-            && rt.lifecycleRefusal == nil && model.canPresentGlobalSheet && !model.isQuitting
-    }
-
-    func dismissBrowserOpened(_ rt: AccountRuntime) {
-        guard model.selected === rt else { return }
-        rt.browserOpened = false
-    }
 
     /// A link the user clicked in `rt`'s built-in terminal: one open request in the same guest. The browser is
     /// shown only for the latest click, once guestd accepts it on the same VM, control connection and PTY, and

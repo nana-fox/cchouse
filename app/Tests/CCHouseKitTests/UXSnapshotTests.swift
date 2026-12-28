@@ -661,22 +661,21 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// The workspace shows at most one banner: 未响应 > 唤醒核对 > 首连中 > 断开 > 错误 > 已打开网页 > 系统组件.
+    /// The workspace shows at most one banner: 未响应 > 唤醒核对 > 首连中 > 断开 > 错误 > Mac 空间不足 > 系统组件.
     func testOneBannerAtATime() {
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, connecting: true,
-                                           error: "x", browserOpened: true,
+                                           error: "x",
                                            startupError: "未响应", baseNeedsSetup: true), .startupError("未响应"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: true, connecting: true,
-                                           error: "x", browserOpened: true, baseNeedsSetup: true),
+                                           error: "x", baseNeedsSetup: true),
                        .wakeVerifying)
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, wakeVerifying: false, connecting: true,
-                                           error: "x", browserOpened: true, baseNeedsSetup: true),
+                                           error: "x", baseNeedsSetup: true),
                        .connecting)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", browserOpened: true, baseNeedsSetup: true), .disconnect)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", browserOpened: true, baseNeedsSetup: true), .error("x"))
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, browserOpened: true, baseNeedsSetup: true), .browserOpened)
-        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, browserOpened: false, baseNeedsSetup: true), .baseSetup)
-        XCTAssertNil(WorkspaceBanner.pick(disconnected: false, error: nil, browserOpened: false))
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", baseNeedsSetup: true), .disconnect)
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", baseNeedsSetup: true), .error("x"))
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, baseNeedsSetup: true), .baseSetup)
+        XCTAssertNil(WorkspaceBanner.pick(disconnected: false, error: nil))
     }
 
     // MARK: offscreen layout
@@ -2547,11 +2546,10 @@ final class UXSnapshotTests: XCTestCase {
 
         model.tab = .browser
         model.noteUserGesture(rt)
-        rt.browserOpened = true
+        rt.onGuestEvent?(rt, .browserOpened)
         receive(.appActivated)
-        XCTAssertEqual(model.tab, .application, "An ordinary page notice never supersedes Desktop activation")
+        XCTAssertEqual(model.tab, .application, "An ordinary page event never supersedes Desktop activation")
         XCTAssertTrue(model.clipboardPaused.contains(rt.id))
-        rt.browserOpened = false
 
         model.tab = .application
         model.noteUserGesture(rt)
@@ -3653,11 +3651,6 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         let runtime = try XCTUnwrap(model.selected)
         XCTAssertEqual(runtime.vmState, .stopped)
-        model.tab = .terminal
-        try shot("browser-opened-terminal", BrowserOpenedBanner(rt: runtime).frame(width: 640), model: model)
-        model.tab = .browser
-        try shot("browser-opened-browser-dark", BrowserOpenedBanner(rt: runtime).frame(width: 640), model: model, dark: true)
-        model.tab = .overview
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         let disconnected = AccountRuntime(config: fixed, store: model.store)
         disconnected.networkError = AccountRuntime.gatewayProbeFailure

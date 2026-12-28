@@ -1768,7 +1768,6 @@ final class AppModel: ObservableObject {
                 cleanupError = error
             }
             rt.finishOperation(owner)
-            rt.browserOpened = false
             self.forgetSidebarPreferences(for: rt)
             self.runtimes.removeAll { $0.id == rt.id }
             self.baseSetup?.notifyResourceAvailabilityChanged()
@@ -2064,11 +2063,6 @@ final class AppModel: ObservableObject {
 
     /// 「在终端中登录」 (#17, #233).
     func loginInTerminal(_ rt: AccountRuntime) { clipboardOAuthCoordinator.loginInTerminal(rt) }
-
-    /// Browser notice actions (Issue #551): view the guest browser, go back to the terminal by hand, or dismiss.
-    func viewOpenedBrowser(_ rt: AccountRuntime) { clipboardOAuthCoordinator.viewOpenedBrowser(rt) }
-    func returnToTerminal(from rt: AccountRuntime) { clipboardOAuthCoordinator.returnToTerminal(from: rt) }
-    func dismissBrowserOpened(_ rt: AccountRuntime) { clipboardOAuthCoordinator.dismissBrowserOpened(rt) }
 
     /// Links clicked in the built-in terminal open in the guest browser.
     func openTerminalLink(_ url: String, from rt: AccountRuntime) { clipboardOAuthCoordinator.openTerminalLink(url, from: rt) }

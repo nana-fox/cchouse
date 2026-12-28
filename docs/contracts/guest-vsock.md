@@ -84,9 +84,9 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 | `clipboard_changed` | `text: string`（≤1 MiB） | 客机内用户复制新纯文本（排除宿主刚通过 `clipboard_set` / `paste_text` 写入的内容，防回环） |
 | `plugin_state` | `guestd_boot_id: string`、`sync_generation: uint64`、`id: string`、`state: string`、`code?: string` | 扩展运行状态变化（`starting`、`running`、`stopped`、`failed`），`running` 附 `instance_id?: string`。每次状态变化或实例更换时发送，`sync_generation` 为发送时已接受的代次；`stopped` 附被停实例的 `instance_id`，即其关闭回执（连接表已空、监听已关闭、叶子已删除）。宿主只采纳当前 `guestd_boot_id` 且 `sync_generation` 不小于已确认代次的事件 |
 | `plugin_forward` | `guestd_boot_id: string`、`ready: bool` | `1028` 监听可用性变化（绑定失败后每 5 秒重试） |
-| `browser_opened` | 无 | 客机已受理通用网页打开，宿主仅在相应环境显示手动查看和返回入口 |
+| `browser_opened` | 无 | 客机已受理通用网页打开，宿主忽略此通知 |
 
-> `cch-open-url <url>` 经客机本地 Unix socket 让客机打开一次网页。新通知不传 URL，旧宿主视作未知事件。新宿主收到旧 `oauth_url` 也只提示，忽略内容，不重放。终端显式点击链接通过 `open_url` 请求同一客机，宿主等对应应答再判断是否仍可展示，超时不重发。受理只说明打开请求已处理，授权是否完成由原应用确认。
+> `cch-open-url <url>` 经客机本地 Unix socket 让客机打开一次网页。新通知不传 URL，旧宿主视作未知事件。宿主也忽略旧版 `oauth_url`，不保存或重放其中的 URL。终端显式点击链接通过 `open_url` 请求同一客机，宿主等对应应答再判断是否仍可展示，超时不重发。受理只说明打开请求已处理，授权是否完成由原应用确认。
 
 在 IBus 报告普通可编辑上下文聚焦时 `active: true`。桥每次收到普通可编辑焦点进入回调或从密码用途切回普通输入时分配一个递增的 `generation`。当 `!available || !active || password` 时，`generation` 为 0。IBus 输入用途为 `8` 或 `9` 的聚焦上下文报告 `password: true`、`active: false`。客机依赖输入客户端上报的 IBus 用途。Chromium 的 X11/GTK 路径通过简单输入上下文处理密码框，忽略私有 IBus 的提交，且不发送密码用途。光标矩形以 X11 左上角为原点，单位为物理像素。客户端尚未送出坐标时报告四个零。桥断开后 `available`、`active`、`password` 全部重置为 `false`，世代和矩形字段全部为零。
 
