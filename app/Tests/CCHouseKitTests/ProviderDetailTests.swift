@@ -61,6 +61,33 @@ final class ProviderDetailTests: XCTestCase {
         XCTAssertEqual(data.display.rows, [configured])
     }
 
+    func testAppearForegroundLeaveAndReturn() async throws {
+        _ = NSApplication.shared
+        let fake = Fake()
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 560, height: 240),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        defer { window.close() }
+        let host = NSHostingView(rootView: AnyView(ProviderPanel(read: fake.read)))
+        window.contentView = host
+        window.orderBack(nil)
+        try await fake.wait(1)
+        fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [], total: 0))
+        try await Task.sleep(for: .milliseconds(100))
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try await fake.wait(2)
+        host.rootView = AnyView(EmptyView())
+        try await Task.sleep(for: .milliseconds(100))
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        fake.pending.removeFirst().resume(throwing: ProviderReadError.unavailable)
+        host.rootView = AnyView(ProviderPanel(read: fake.read))
+        try await fake.wait(3)
+        XCTAssertEqual(fake.calls, [.recheck, .recheck, .recheck])
+        fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [], total: 0))
+    }
+
     func testSingleFlightPeriodicReadReturnAndLateReply() async throws {
         let a = Fake(), b = Fake()
         let data = ProviderDetailModel()
