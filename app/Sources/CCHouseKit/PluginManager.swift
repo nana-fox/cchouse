@@ -265,34 +265,152 @@ final class PluginManager {
         let listening: Bool
     }
 
-    /// `replacingLoopback` confirms replacing the user's local address (see `PluginHostActivation.use`).
-    func use(_ id: String, selection: PluginAccountSelection, replacingLoopback expected: String? = nil) throws
-        -> (account: AccountID, waitingForVM: Bool, replacedLoopback: String?, stashedKeys: [String]) {
-        let change = try beginChange(id, selection: selection, action: .enable(hostUse: true))
-        defer { change.runtime.finishPluginEdit(change.owner) }
-        guard let credential = change.credential else { throw PluginControlError.writeFailed }
-        let reference = PluginHostActivation.Reference(account: change.runtime.id,
-                                                       accountInstanceUUID: credential.accountInstanceUUID,
-                                                       pluginID: id, tokenVersion: credential.tokenVersion)
-        let paths = model.store.paths
-        let activation: PluginHostActivation.Activation
-        do {
-            activation = try model.store.hostActivation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
-                                                          lookup: { active in
-                guard let library, library.plugins.contains(where: { entry in
-                    entry.id == active.pluginID && entry.state == .installed
-                }) else { return nil }
-                return HostPluginActivation.endpoint(for: active, in: paths)
-            }, replacingLoopback: expected)
-        } catch let reason as PluginHostActivation.Failure {
-            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
-                                                      account: change.runtime.id)
+    private final class Attempt {
+        let account: AccountID
+        let plugin: String
+        var request: Task<Data, Error>?
+
+        init(_ account: AccountID, _ plugin: String) {
+            self.account = account
+            self.plugin = plugin
         }
-        return (change.runtime.id, change.initialState != .running, activation.replacedLoopback, activation.stashedKeys)
     }
 
-    func unuse() throws -> PluginHostActivation.Restoration? {
-        try model.store.hostActivation.unuse()
+    private var testing: Attempt?
+
+    func testing(_ id: String, in account: AccountID) -> Bool {
+        testing?.account == account && testing?.plugin == id
+    }
+
+    func cancelUse() {
+        guard let attempt = testing else { return }
+        testing = nil
+        attempt.request?.cancel()
+        model.objectWillChange.send()
+    }
+
+    private func checkedEntry(_ id: String) throws -> PluginLibrary.Entry {
+        let lease = try lock()
+        defer { withExtendedLifetime(lease) {} }
+        let library = try read(lease)
+        guard let entry = library.plugins.first(where: { $0.id == id }) else { throw PluginControlError.pluginNotFound }
+        guard entry.state == .installed else { throw PluginControlError.libraryBusy }
+        let http = try PluginArtifactStore.manifest(for: entry, in: model.store.paths).http
+        guard HostPluginActivation.canUse(http) else { throw PluginControlError.hostInterfaceUnavailable }
+        guard http.methods.contains("GET"), http.pathPrefixes.contains(where: "/v1/models".hasPrefix),
+              http.responseTypes.contains("application/json") else { throw PluginConnectionTest.Failure.unsupported }
+        return entry
+    }
+
+    typealias UseResult = (account: AccountID, waitingForVM: Bool, replacedLoopback: String?, stashedKeys: [String])
+
+    /// Shared by the checkbox and control socket. No locks or edit permits survive an await.
+    func use(_ id: String, selection: PluginAccountSelection, replacingLoopback expected: String? = nil,
+             connected: () -> Bool = { true }) async throws -> UseResult {
+        typealias Failure = PluginConnectionTest.Failure
+        let paths = model.store.paths
+        let account = try selection.resolve(accounts: model.store.pluginAccountIDs(), defaultAccount: model.defaultID)
+        guard !testing(id, in: account) else { throw PluginControlError.busy }
+        cancelUse()
+        let entry = try checkedEntry(id)
+        guard let rt = model.runtime(account) else { throw PluginControlError.notFound }
+        guard rt.mode == .fixedNode, rt.config.proxy?.isPendingBinding != true,
+              rt.activeBootNetworkOverride == nil else { throw PluginControlError.notAllowed }
+        guard rt.vmState == .running else { throw Failure.stopped }
+        let attempt = Attempt(account, id)
+        testing = attempt
+        model.objectWillChange.send()
+        defer { if testing === attempt { cancelUse() } }
+        let boot = rt.readyVM
+        let generation = rt.netGeneration
+        let attachment = rt.plugins.attachment
+        let deadline = ContinuousClock.now + .seconds(50)
+        func checkRuntime() throws {
+            try Task.checkCancellation()
+            guard testing === attempt, connected(), !model.isQuitting else { throw CancellationError() }
+            guard ContinuousClock.now < deadline else { throw Failure.timeout }
+            guard rt.vmState == .running else { throw Failure.stopped }
+            guard rt.netConnected, !rt.pluginNetworkPaused, rt.netGate.forwardingIsCurrent(generation) else { throw Failure.offline }
+            guard rt.bootedMode == .fixedNode, rt.pluginDeviceAttached, rt.guest.isConnected else { throw Failure.inactive }
+            guard model.runtime(account) === rt, rt.readyVM == boot, rt.plugins.attachment == attachment,
+                  rt.activeBootNetworkOverride == nil, !rt.pluginAdmissionClosed, rt.operation == nil,
+                  rt.pluginBeingEdited == nil, library?.plugins.contains(entry) == true else { throw Failure.changed }
+        }
+        try checkRuntime()
+        let activation = model.store.hostActivation
+        func lookup(_ reference: PluginHostActivation.Reference) -> PluginHostActivation.Endpoint? {
+            guard library?.plugins.contains(where: { $0.id == reference.pluginID && $0.state == .installed }) == true
+            else { return nil }
+            return HostPluginActivation.endpoint(for: reference, in: paths)
+        }
+        do {
+            let proof = try activation.prepareUse(lookup: lookup, replacingLoopback: expected)
+            let initial = AccountPluginSettings.read(account, in: paths)
+            if case .available(let settings) = initial, settings.plugins[id]?.enabled == true {
+                if proof.active?.account == account, proof.active?.pluginID == id {
+                    return (account, false, nil, [])
+                }
+            } else {
+                let change = try beginChange(id, selection: selection, action: .enable(hostUse: true))
+                rt.finishPluginEdit(change.owner)
+            }
+            let intent = AccountPluginSettings.read(account, in: paths)
+            guard case .available(let config) = intent, config.plugins[id]?.enabled == true,
+                  let credential = try PluginSecrets(paths: paths).load(account, plugin: id),
+                  credential.accountInstanceUUID == config.accountInstanceUUID else { throw Failure.inactive }
+            let proxy = rt.plugins.proxy
+            let readyBy = ContinuousClock.now + .seconds(30)
+            while rt.plugins.runtimeAvailability(entry) != .forwarding {
+                try checkRuntime()
+                guard rt.plugins.projection(entry).phase == .starting, ContinuousClock.now < readyBy else {
+                    throw Failure.inactive
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard let revision = proxy.revision(for: credential) else { throw Failure.inactive }
+            let probe = PluginConnectionTest(credential: credential, proxy: proxy, revision: revision)
+            func validate() throws {
+                try checkRuntime()
+                guard rt.plugins.runtimeAvailability(entry) == .forwarding,
+                      AccountPluginSettings.read(account, in: paths) == intent,
+                      try PluginSecrets(paths: paths).load(account, plugin: id) == credential,
+                      proxy.revision(for: credential) == revision else { throw Failure.changed }
+            }
+            func request(_ modelID: String?, seconds: Int) async throws -> Data {
+                try validate()
+                guard try checkedEntry(id) == entry else { throw Failure.changed }
+                try activation.check(proof)
+                let until = min(deadline, ContinuousClock.now + .seconds(seconds))
+                let task = Task { try await probe.request(model: modelID, deadline: until) }
+                attempt.request = task
+                return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            }
+            let modelID = try PluginConnectionTest.chooseModel(await request(nil, seconds: 5))
+            try PluginConnectionTest.verifyAnswer(await request(modelID, seconds: 15))
+
+            // The main actor serializes account edits. Taking an edit permit here would revoke
+            // the very route just tested. Keep the library lease through the atomic rename.
+            let lease = try lock()
+            defer { withExtendedLifetime(lease) {} }
+            guard try read(lease).plugins.contains(entry),
+                  try selection.resolve(accounts: model.store.pluginAccountIDs(), defaultAccount: model.defaultID) == account
+            else { throw Failure.changed }
+            try validate()
+            let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: config.accountInstanceUUID,
+                                                           pluginID: id, tokenVersion: credential.tokenVersion)
+            let result = try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
+                                            lookup: lookup, replacingLoopback: expected,
+                                            verified: (proof, modelID), validate: validate)
+            return (account, false, result.replacedLoopback, result.stashedKeys)
+        } catch let reason as PluginHostActivation.Failure {
+            guard let credential = try? PluginSecrets(paths: paths).load(account, plugin: id) else { throw reason }
+            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id, account: account)
+        }
+    }
+
+    func unuse(if matches: (PluginHostActivation.Reference) -> Bool = { _ in true }) throws -> PluginHostActivation.Restoration? {
+        cancelUse()
+        return try model.store.hostActivation.unuse(if: matches)
     }
 
     func enable(_ id: String, selection: PluginAccountSelection) async throws -> Enabled {
@@ -486,6 +604,7 @@ final class PluginManager {
     }
 
     func cancelRecovery() {
+        cancelUse()
         recoveryTask?.cancel()
         iconPrefetchTask?.cancel()
         startupIndexRefreshTask?.cancel()
@@ -503,6 +622,10 @@ final class PluginManager {
     }
 
     static func errorCode(_ error: Error) -> PluginControlError {
+        if let problem = error as? PluginConnectionTest.Failure {
+            if case .timeout = problem { return .timeout }
+            return .notAllowed
+        }
         if let control = error as? PluginControlError { return control }
         if let store = error as? PluginStoreError {
             switch store {
@@ -517,6 +640,8 @@ final class PluginManager {
     }
 
     static func errorMessage(_ error: Error) -> String {
+        if let problem = error as? PluginConnectionTest.Failure { return problem.message }
+        if error is CancellationError { return "已取消测试" }
         if error is HostRestoreFailure {
             return "扩展已停止，原设置未恢复。请检查本机 Claude Code 设置。"
         }

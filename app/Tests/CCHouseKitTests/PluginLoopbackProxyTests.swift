@@ -99,6 +99,60 @@ final class PluginLoopbackProxyTests: XCTestCase {
         }
     }
 
+    func test503AttributionUsesAuthenticatedResponsePathOnly() async throws {
+        let fixture = try fixture { socket, _, _, _ in
+            try socket.write(Data("HTTP/1.1 503 Busy\r\nContent-Type: text/plain\r\nX-CCHouse-Reason: offline\r\nContent-Length: 4\r\n\r\nbusy".utf8))
+        }
+        defer { fixture.proxy.closeAll() }
+        func get(_ authenticated: Bool = true) async throws -> String {
+            let client = try fixture.client()
+            try fixture.write(client, path: "/v1/models", authenticate: authenticated, extra: "Connection: close\r\n")
+            return try await Task.detached { try Self.readAll(client) }.value
+        }
+        let upstream = try await get()
+        XCTAssertTrue(upstream.hasPrefix("http/1.1 503 ") && upstream.hasSuffix("busy"))
+        XCTAssertFalse(upstream.contains(PluginHTTP.Unavailable.header))
+        XCTAssertEqual(fixture.proxy.incident(Self.id)?.reason, .upstream)
+        fixture.proxy.setGuests([:])
+        let denied = try await get(false)
+        XCTAssertTrue(denied.hasPrefix("http/1.1 401 "))
+        XCTAssertFalse(denied.contains(PluginHTTP.Unavailable.header))
+        XCTAssertEqual(fixture.proxy.incident(Self.id)?.reason, .upstream)
+        for reason in [PluginHTTP.Unavailable.inactive, .switching, .stopped, .offline] {
+            if reason == .offline { fixture.gate.close() }
+            else { fixture.proxy.setGuests([:], unavailable: reason) }
+            let local = try await get()
+            XCTAssertTrue(local.hasPrefix("http/1.1 503 "))
+            XCTAssertTrue(local.contains("x-cchouse-reason: " + reason.rawValue))
+            XCTAssertEqual(fixture.proxy.incident(Self.id)?.reason, reason)
+            XCTAssertEqual(fixture.proxy.incident(Self.id)?.stage, .models)
+        }
+    }
+
+    func testValidationDeadlineAndModelSelection() async throws {
+        let fixture = try fixture { _, _, _, _ in Thread.sleep(forTimeInterval: 0.4) }
+        defer { fixture.proxy.closeAll() }
+        let revision = try XCTUnwrap(fixture.proxy.revision(for: fixture.credential))
+        let test = PluginConnectionTest(credential: fixture.credential, proxy: fixture.proxy, revision: revision)
+        do {
+            _ = try await test.request(deadline: .now + .milliseconds(100))
+            XCTFail("hung list accepted")
+        } catch PluginConnectionTest.Failure.timeout {}
+        let models = Data(#"{"data":[{"id":"claude-opus-4-5"},{"id":"gateway/claude-sonnet-5-1"}]}"#.utf8)
+        XCTAssertEqual(try PluginConnectionTest.chooseModel(models), "gateway/claude-sonnet-5-1")
+        for (older, newer) in [("claude-sonnet-4-20250514", "claude-sonnet-4-5"),
+                               ("claude-3-5-sonnet-20241022", "claude-sonnet-4.5"),
+                               ("claude-3-sonnet-20240229", "claude-3-5-sonnet-20241022")] {
+            for pair in [[newer, older], [older, newer]] {
+                let list = try JSONSerialization.data(withJSONObject: ["data": pair.map { ["id": $0] }])
+                XCTAssertEqual(try PluginConnectionTest.chooseModel(list), newer)
+            }
+        }
+        let capped = PluginTestService.answer.replacingOccurrences(of: "end_turn", with: "max_tokens")
+        XCTAssertThrowsError(try PluginConnectionTest.verifyAnswer(Data(capped.utf8)))
+        try PluginConnectionTest.verifyAnswer(Data(capped.replacingOccurrences(of: #""1""#, with: #""OK""#).utf8))
+    }
+
     func testKeepAliveAuthenticatesEachRequestAndStripsBothDirections() async throws {
         let fixture = try fixture { socket, _, _, fields in
             let names = Set(fields.map(\.name))

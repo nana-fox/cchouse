@@ -18,7 +18,7 @@ final class AccountPlugins {
     private var generationBoot: String?
     private var sent: UInt64 = 0
     private var snapshot: GuestPluginProtocol.Snapshot?
-    private var attachment = UUID()
+    private(set) var attachment = UUID()
     private var probeDeadline: ContinuousClock.Instant?
     private var reconcileTask: Task<Void, Never>?
     private var consecutiveReconcileFailures = 0
@@ -46,7 +46,9 @@ final class AccountPlugins {
         self.maxRetryDelay = maxRetryDelay
         self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
         self.settings = AccountPluginSettings.read(runtime.id, in: runtime.paths)
-        let proxy = PluginLoopbackProxy { [weak runtime] complete in
+        let proxy = PluginLoopbackProxy(changed: { [weak runtime] in
+            Task { @MainActor in runtime?.objectWillChange.send() }
+        }) { [weak runtime] complete in
             guard let vm = runtime?.vm else { complete(nil); return }
             Vsock.connect(vm, port: VsockPort.plugin) { result in
                 guard case .success(let connection) = result else { complete(nil); return }
@@ -176,7 +178,9 @@ final class AccountPlugins {
     /// The acknowledged generation may change without replacing an instance or cutting its streams.
     private func refreshForwarding() {
         guard let runtime, let snapshot = readySession else {
-            proxy.setGuests([:])
+            let reason: PluginHTTP.Unavailable = runtime?.vmState != .running ? .stopped
+                : (runtime?.operation != nil ? .switching : .inactive)
+            proxy.setGuests([:], unavailable: reason)
             return
         }
         var guests: [String: PluginLoopbackProxy.GuestRoute] = [:]
@@ -185,7 +189,7 @@ final class AccountPlugins {
             else { continue }
             guests[entry.id] = .init(bootID: snapshot.bootID, instanceID: instance, generation: snapshot.generation)
         }
-        proxy.setGuests(guests)
+        proxy.setGuests(guests, switching: runtime.pluginBeingEdited)
     }
 
     /// The run switch may retain its last phase during an edit. Never reuse it for host routing.

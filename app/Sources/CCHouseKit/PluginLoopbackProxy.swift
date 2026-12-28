@@ -108,6 +108,7 @@ final class PluginLoopbackProxy: @unchecked Sendable {
     private final class Listener {
         let socket: PluginSocket
         let route: Route
+        var revision = UUID()
         var registration: Int?
         var guest: GuestRoute?
         var sessions: [UUID: Session] = [:]
@@ -124,13 +125,15 @@ final class PluginLoopbackProxy: @unchecked Sendable {
         let client: PluginSocket
         let ticket: String?
         let limited: Bool
+        let refusal: PluginHTTP.Unavailable?
         var upstream: PluginDial?
         var streaming = false
 
-        init(client: PluginSocket, ticket: String?, limited: Bool) {
+        init(client: PluginSocket, ticket: String?, limited: Bool, refusal: PluginHTTP.Unavailable?) {
             self.client = client
             self.ticket = ticket
             self.limited = limited
+            self.refusal = refusal
         }
     }
 
@@ -142,9 +145,43 @@ final class PluginLoopbackProxy: @unchecked Sendable {
     private var listeners: [String: Listener] = [:]
     private var network: Int?
     private var guests: [String: GuestRoute] = [:]
+    struct Incident: Equatable, Sendable {
+        enum Stage: String { case models = "查询模型", messages = "发送消息", other = "转发请求" }
+        let time = Date()
+        let stage: Stage
+        let status = 503
+        let reason: PluginHTTP.Unavailable
+    }
+
+    private var switching: String?
+    private var unavailable: PluginHTTP.Unavailable = .inactive
+    private var incidents: [String: Incident] = [:]
+    private let changed: @Sendable () -> Void
     private let acceptQueue = PluginAcceptQueue.shared
 
-    init(connect: @escaping Connect) { self.connect = connect }
+    init(changed: @escaping @Sendable () -> Void = {}, connect: @escaping Connect) {
+        self.connect = connect
+        self.changed = changed
+    }
+
+    func incident(_ id: String) -> Incident? { lock.withLock { incidents[id] } }
+
+    private func record(_ id: String, stage: Incident.Stage, reason: PluginHTTP.Unavailable) {
+        lock.withLock {
+            guard listeners[id] != nil else { return }
+            incidents[id] = Incident(stage: stage, reason: reason)
+        }
+        changed()
+    }
+
+    /// Revocation changes the revision even if the same endpoint is admitted again.
+    func revision(for credential: PluginCredential) -> UUID? {
+        lock.withLock {
+            guard network != nil, let listener = listeners[credential.pluginID],
+                  listener.route.credential == credential, listener.guest != nil else { return nil }
+            return listener.revision
+        }
+    }
 
     deinit { closeAll() }
 
@@ -172,14 +209,17 @@ final class PluginLoopbackProxy: @unchecked Sendable {
     func withdrawGuestsIfIdle() -> Bool {
         lock.withLock {
             guard !hasAdmittedClientsLocked else { return false }
-            for listener in listeners.values { listener.guest = nil }
+            for listener in listeners.values { listener.revision = UUID(); listener.guest = nil }
             guests.removeAll()
             return true
         }
     }
 
-    func setGuests(_ states: [String: GuestRoute]) {
+    func setGuests(_ states: [String: GuestRoute], switching: String? = nil,
+                   unavailable: PluginHTTP.Unavailable = .inactive) {
         lock.withLock {
+            self.switching = switching
+            self.unavailable = unavailable
             for (id, listener) in listeners {
                 let next = states[id]
                 if let old = listener.guest, old.identity != next?.identity { revoke(listener) }
@@ -222,12 +262,14 @@ final class PluginLoopbackProxy: @unchecked Sendable {
 
     private func closeListener(_ id: String) {
         guard let listener = listeners.removeValue(forKey: id) else { return }
+        incidents[id] = nil
         if let registration = listener.registration { acceptQueue.unregister(registration) }
         listener.socket.close()
         revoke(listener)
     }
 
     private func revoke(_ listener: Listener) {
+        listener.revision = UUID()
         for session in listener.sessions.values { dispose(session) }
         listener.sessions.removeAll()
         listener.sse = 0
@@ -255,7 +297,8 @@ final class PluginLoopbackProxy: @unchecked Sendable {
             guard listener.sessions.count < 36, acceptQueue.reserveClient() else { socket.close(); return nil }
             let limited = listener.sessions.count >= 32
             let ticket = network == nil ? nil : listener.guest?.identity
-            let session = Session(client: socket, ticket: ticket, limited: limited)
+            let reason: PluginHTTP.Unavailable = network == nil ? .offline : (switching == id ? .switching : unavailable)
+            let session = Session(client: socket, ticket: ticket, limited: limited, refusal: ticket == nil ? reason : nil)
             listener.sessions[session.id] = session
             return session
         }
@@ -347,6 +390,8 @@ final class PluginLoopbackProxy: @unchecked Sendable {
         while true {
             var head = false
             var responseStarted = false
+            var stage: Incident.Stage = .other
+            var upstream503 = false
             do {
                 let started = ContinuousClock.now
                 let firstByte = try reader.readExactly(1, by: started.advanced(by: .seconds(first ? 10 : 30)))
@@ -358,7 +403,16 @@ final class PluginLoopbackProxy: @unchecked Sendable {
                 let headers = try reader.headers(budget: PluginHTTP.maxHead - lineBytes.count - 2, by: deadline)
                 let request = try PluginHTTP.Request(line: line, headers: headers, port: route.credential.hostPort,
                                                      token: route.credential.token, policy: route.policy)
-                if session.ticket == nil { throw PluginHTTP.Failure.unavailable }
+                switch line.target.split(separator: "?").first {
+                case "/v1/models": stage = .models
+                case "/v1/messages": stage = .messages
+                default: break
+                }
+                if let refusal = session.refusal {
+                    record(id, stage: stage, reason: refusal)
+                    try client.write(PluginHTTP.Failure.unavailable.wire(head: head, reason: refusal))
+                    return
+                }
                 if request.continueExpected { try client.write(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) }
                 let noBody = line.method == "GET" || line.isHead
                 if noBody, request.framing == .chunked {
@@ -375,11 +429,12 @@ final class PluginLoopbackProxy: @unchecked Sendable {
                 let upstreamReader = PluginSocketReader(upstream)
                 let reply: PluginHTTP.Response
                 do {
-                    reply = try Self.response(upstreamReader, head: head, request: request, policy: route.policy)
+                    reply = try Self.response(upstreamReader, head: head, request: request, policy: route.policy, upstream503: &upstream503)
                     if reply.requiresEmptyBody { try Self.verifyEmptyBody(reply, reader: upstreamReader) }
                 }
                 catch PluginSocket.Failure.timeout { throw PluginHTTP.Failure.timeout }
                 catch { throw PluginHTTP.Failure.badGateway }
+                if reply.status == 503 { record(id, stage: stage, reason: .upstream) }
                 if reply.sse { try reserveSSE(id, session) }
                 if case .none = reply.body { finishRequest(id, session) }
                 responseStarted = true
@@ -390,7 +445,10 @@ final class PluginLoopbackProxy: @unchecked Sendable {
                 if request.close { return }
                 first = false
             } catch {
-                if !responseStarted, let failure = error as? PluginHTTP.Failure {
+                if !responseStarted, upstream503 {
+                    record(id, stage: stage, reason: .unsupportedResponse)
+                    try? client.write(PluginHTTP.Failure.badGateway.wire(head: head, reason: .unsupportedResponse))
+                } else if !responseStarted, let failure = error as? PluginHTTP.Failure {
                     try? client.write(failure.wire(head: head))
                 } else if !responseStarted, case PluginSocket.Failure.malformed = error {
                     try? client.write(PluginHTTP.Failure.badRequest.wire(head: head))
@@ -432,11 +490,12 @@ final class PluginLoopbackProxy: @unchecked Sendable {
     }
 
     private static func response(_ reader: PluginSocketReader, head: Bool, request: PluginHTTP.Request,
-                                 policy: PluginManifest.HTTP) throws -> PluginHTTP.Response {
+                                 policy: PluginManifest.HTTP, upstream503: inout Bool) throws -> PluginHTTP.Response {
         let deadline = ContinuousClock.now.advanced(by: .seconds(60))
         var remaining = PluginHTTP.maxHead
         while true {
             let line = try reader.httpLine(limit: remaining, by: deadline, exact: true)
+            upstream503 = line.starts(with: "HTTP/1.1 503 ".utf8)
             let headers = try reader.headers(budget: remaining - line.count - 2, by: deadline, exact: true)
             let reply = try PluginHTTP.Response(line: line, headers: headers, isHead: head, close: request.close, policy: policy)
             if !reply.interim { return reply }

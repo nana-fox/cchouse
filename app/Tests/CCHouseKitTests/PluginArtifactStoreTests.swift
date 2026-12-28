@@ -630,6 +630,128 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testHostUseRefusesStoppedEnvironmentEvenWithForce() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (entry, _) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true)
+        let home = paths.root.appendingPathComponent("home")
+        let settings = home.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(at: settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = Data(#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9898"},"model":"old"}"#.utf8)
+        try original.write(to: settings)
+        let model = try updateModel(in: paths, hostActivation: PluginHostActivation(paths: paths, home: home))
+        defer { model.shutdownControl() }
+        do {
+            _ = try await model.plugins.use(entry.id, selection: .init(accountFlag: Self.pluginID), replacingLoopback: "*")
+            XCTFail("A stopped service cannot answer a test message")
+        } catch {
+            XCTAssertTrue(PluginManager.errorMessage(error).contains("打开环境"))
+        }
+        XCTAssertTrue(try Data(contentsOf: settings) == original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
+    }
+
+    @MainActor
+    func testVerifiedUseAndFailedSwitchPreserveOwnerAndStash() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (entry, _) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true)
+        let home = paths.root.appendingPathComponent("home")
+        let file = home.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = Data(#"{"env":{"ANTHROPIC_MODEL":"old","ANTHROPIC_API_KEY":"example"},"model":"old"}"#.utf8)
+        try original.write(to: file)
+        let host = PluginHostActivation(paths: paths, home: home)
+        let model = try updateModel(in: paths, hostActivation: host)
+        defer { model.shutdownControl() }
+        let manager = model.plugins
+        let a = PluginAccountSelection(accountFlag: Self.pluginID)
+        let b = PluginAccountSelection(accountFlag: "hello-http-other")
+        let ra = try XCTUnwrap(model.runtime(XCTUnwrap(AccountID(Self.pluginID))))
+        let rb = try XCTUnwrap(model.runtime(XCTUnwrap(AccountID("hello-http-other"))))
+        let first = PluginTestService(), second = PluginTestService()
+        defer { first.stop(ra); second.stop(rb) }
+        _ = try await manager.enable(entry.id, selection: a)
+        _ = try await manager.enable(entry.id, selection: b)
+        try await first.start(ra, entry: entry)
+        try await second.start(rb, entry: entry)
+        typealias Reply = PluginTestService.Reply
+        for reply in [Reply(models: #"{"data":[]}"#), Reply(listCode: 404),
+                      Reply(models: #"{"data":[{"id":"other"}]}"#),
+                      Reply(models: #"{"error":{},"data":[{"id":"claude-sonnet-4-6"}]}"#)] {
+            second.respond(reply)
+            do {
+                _ = try await manager.use(entry.id, selection: b)
+                XCTFail("unusable list accepted")
+            } catch {}
+            XCTAssertEqual(second.counts.0, 1)
+            XCTAssertEqual(second.counts.1, 0)
+            XCTAssertTrue(try Data(contentsOf: file) == original)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
+        }
+        // No guest login or profile was supplied.
+        _ = try await manager.use(entry.id, selection: a)
+        XCTAssertEqual(first.counts.1, 1)
+        let applied = try Data(contentsOf: file)
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: applied) as? [String: Any])
+        XCTAssertEqual((doc["env"] as? [String: String])?["ANTHROPIC_MODEL"], "claude-sonnet-4-6")
+        let saved = try Data(contentsOf: paths.pluginHostActivationFile)
+        func unchanged() throws {
+            XCTAssertTrue(try Data(contentsOf: file) == applied)
+            XCTAssertTrue(try Data(contentsOf: paths.pluginHostActivationFile) == saved)
+            XCTAssertTrue(ra.plugins.proxy.forwarding(entry.id))
+        }
+        let answer = PluginTestService.answer
+        let failures = [Reply(answer: ""), Reply(answer: String(answer.dropLast(10))),
+                        Reply(answer: answer.replacingOccurrences(of: #""text":"1""#, with: #""text":""#)),
+                        Reply(answer: answer + "event: error\ndata: {\"type\":\"error\"}\n\n")]
+            + [401, 402, 403, 429, 503].map { Reply(code: $0) }
+        for reply in failures {
+            second.respond(reply)
+            do {
+                _ = try await manager.use(entry.id, selection: b)
+                XCTFail("bad reply accepted")
+            } catch {
+                if reply.code == 503 { XCTAssertTrue(PluginManager.errorMessage(error).contains("上游")) }
+            }
+            XCTAssertEqual(second.counts.1, 1)
+            try unchanged()
+        }
+        for action in ["duplicate", "cancel", "node", "instance", "package", "manual", "shutdown"] {
+            second.respond(Reply(delay: 0.2))
+            let pending = Task { try await manager.use(entry.id, selection: b) }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while second.counts.1 == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(second.counts.1, 1, action)
+            switch action {
+            case "duplicate":
+                do {
+                    _ = try await manager.use(entry.id, selection: b)
+                    XCTFail("duplicate accepted")
+                } catch {}
+                pending.cancel()
+            case "cancel": manager.cancelUse()
+            case "node": rb.plugins.networkChanged(generation: rb.netGate.advance())
+            case "instance":
+                rb.plugins.proxy.setGuests([:])
+                rb.plugins.proxy.setGuests([entry.id: .init(bootID: String(repeating: "a", count: 32),
+                                                           instanceID: String(repeating: "b", count: 32), generation: 1)])
+            case "package":
+                let permit = try XCTUnwrap(rb.beginPluginEdit(entry.id))
+                rb.finishPluginEdit(permit)
+            case "manual": try applied.write(to: file, options: .atomic)
+            default: rb.vmState = .stopped
+            }
+            if case .success = await pending.result { XCTFail(action) }
+            XCTAssertEqual(second.counts.1, 1, action)
+            try unchanged()
+        }
+        _ = try manager.unuse()
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: original) as? NSDictionary)
+    }
+
+    @MainActor
     func testHostUseStashesModelSettingsUntilDisableOrRemove() async throws {
         let paths = try paths()
         let artifacts = store(paths)
@@ -650,13 +772,15 @@ final class PluginArtifactStoreTests: XCTestCase {
             try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? NSDictionary
         }
 
-        XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
+        let seed0 = try await PluginTestService.seedActivation(manager, model: model, id: entry.id, selection: selection)
+        XCTAssertEqual(seed0.stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
         XCTAssertNil(try settings()?["modelPicker"])
         let disabled = try await manager.disable(entry.id, selection: selection)
         XCTAssertEqual(PluginRowSpec.disconnectionFeedback(disabled.hostRestore), "已断开接入，原设置已恢复")
         XCTAssertEqual(try settings(), original as NSDictionary)
 
-        XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
+        let seed1 = try await PluginTestService.seedActivation(manager, model: model, id: entry.id, selection: selection)
+        XCTAssertEqual(seed1.stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
         let applied = try Data(contentsOf: settingsURL)
         let stateURL = paths.pluginHostActivationFile
         let state = try Data(contentsOf: stateURL)
@@ -692,7 +816,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(try settings(), original as NSDictionary)
 
         for external: Data? in [Data(#"{"env":{},"editor":true}"#.utf8), nil] {
-            _ = try manager.use(entry.id, selection: selection)
+            _ = try await PluginTestService.seedActivation(manager, model: model, id: entry.id, selection: selection)
             if let external { try FileOps.writeAtomically(external, to: settingsURL, mode: 0o600) }
             else { try FileManager.default.removeItem(at: settingsURL) }
             let detached = try await manager.disable(entry.id, selection: selection)
@@ -709,7 +833,8 @@ final class PluginArtifactStoreTests: XCTestCase {
         }
 
         try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: original), to: settingsURL, mode: 0o600)
-        XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
+        let seed2 = try await PluginTestService.seedActivation(manager, model: model, id: entry.id, selection: selection)
+        XCTAssertEqual(seed2.stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
         _ = try await manager.remove(entry.id)
         XCTAssertEqual(try settings(), original as NSDictionary)
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
@@ -729,7 +854,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
         let account = try XCTUnwrap(AccountID(Self.pluginID))
         let selection = PluginAccountSelection(accountFlag: account.rawValue)
-        _ = try manager.use(old.id, selection: selection)
+        _ = try await PluginTestService.seedActivation(manager, model: model, id: old.id, selection: selection)
         let settingsURL = home.appendingPathComponent(".claude/settings.json")
         let settings = try Data(contentsOf: settingsURL)
         let activationRecord = try Data(contentsOf: paths.pluginHostActivationFile)
@@ -768,8 +893,11 @@ final class PluginArtifactStoreTests: XCTestCase {
             let item = try await manager.update(old.id, from: index, appVersion: "1.0.0")
             XCTAssertEqual(item.sha256, proposed.sha256)
             XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
-            XCTAssertThrowsError(try manager.use(old.id, selection: selection)) {
-                XCTAssertEqual($0 as? PluginControlError, .hostInterfaceUnavailable)
+            do {
+                _ = try await manager.use(old.id, selection: selection)
+                XCTFail("Incompatible replacement accepted")
+            } catch {
+                XCTAssertEqual(error as? PluginControlError, .hostInterfaceUnavailable)
             }
         }
     }
@@ -1461,7 +1589,7 @@ final class PluginArtifactStoreTests: XCTestCase {
                              supportsHost: Bool = false) throws -> (URL, Data) {
         let detail = description.map { #","description":"\#($0)""# } ?? ""
         let policy = supportsHost
-            ? #"{"methods":["POST"],"path_prefixes":["/v1/"],"response_types":["text/event-stream"],"extra_request_headers":["anthropic-version"]}"#
+            ? #"{"methods":["GET","POST"],"path_prefixes":["/v1/"],"response_types":["application/json","text/event-stream"],"extra_request_headers":["anthropic-version"]}"#
             : #"{"methods":["GET"],"path_prefixes":["/"],"response_types":["text/plain"]}"#
         let capabilities = supportsHost ? #"["http","sse"]"# : #"["http"]"#
         let manifest = #"{"schema":0,"id":"hello-http","name":"\#(name)","version":"\#(version)","arch":"linux-arm64","entry":"\#(manifestEntry)","health":{"path":"/healthz"},"http":\#(policy),"capabilities":\#(capabilities)\#(detail)}"#

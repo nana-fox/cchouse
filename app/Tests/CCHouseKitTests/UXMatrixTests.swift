@@ -1120,7 +1120,7 @@ final class UXMatrixTests: XCTestCase {
             ("host-switch-off", F(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true, otherActiveAccount: "工作环境"),
              nil, []),
             ("host-use-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true),
-             .init(isOn: false), []),
+             .init(isOn: false, disabledReason: "请先打开环境", status: "请先打开环境"), []),
             ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
                                          ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true),
              .init(isOn: true, status: "暂不可用"), []),
@@ -1274,6 +1274,9 @@ final class UXMatrixTests: XCTestCase {
             var host = "—"
             if let checkbox = spec.hostCheckbox {
                 host = checkbox.isOn ? "已勾选" : "未勾选"
+                if !checkbox.isOn && checkbox.isEnabled {
+                    host += " · \(checkbox.actionTitle) · \(PluginRowSpec.HostCheckbox.testNotice)"
+                }
                 if let reason = checkbox.disabledReason { host += reason == checkbox.status ? "、禁用" : "、禁用（\(reason)）" }
                 if let other = checkbox.otherAccountLabel { host += " · \(other)" }
                 if let status = checkbox.status { host += " · \(status)" }
@@ -1297,8 +1300,8 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(row.spec.currentConnectionLabel, "当前连接")
         XCTAssertEqual(row.spec.currentAddress, address)
         XCTAssertEqual(row.spec.cancelTitle, "取消")
-        XCTAssertEqual(row.spec.confirmTitle, "备份并接入")
-        XCTAssertEqual(row.spec.message, "新会话将使用环境「工作环境」的 Hello HTTP。原设置会自动备份，断开后恢复。")
+        XCTAssertEqual(row.spec.confirmTitle, "测试并接入")
+        XCTAssertEqual(row.spec.message, "新会话将使用环境「工作环境」的 Hello HTTP。测试会发一条短消息，可能计费。通过后备份原设置，断开后恢复。")
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: false) == ("已接入本机 Claude Code", 1.5))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: true) == ("已接入，原设置已备份", 3))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: "cc02", backedUp: true) == ("已从 cc02 切换接入", 1.5))

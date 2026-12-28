@@ -1,0 +1,128 @@
+import CCHCore
+import Darwin
+import Foundation
+import XCTest
+@testable import CCHouseKit
+
+/// Exercises real listener, authentication, HTTP framing, and guest admission without a VM.
+final class PluginTestService: @unchecked Sendable {
+    static let models = #"{"data":[{"id":"other"},{"id":"claude-sonnet-4-6"}]}"#
+    static let answer = [
+        #"{"type":"message_start","message":{"type":"message","role":"assistant","content":[]}}"#,
+        #"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        #"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"1"}}"#,
+        #"{"type":"content_block_stop","index":0}"#,
+        #"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+        #"{"type":"message_stop"}"#
+    ].map { "data: \($0)\n\n" }.joined()
+
+    struct Reply {
+        var models = PluginTestService.models
+        var listCode = 200
+        var answer = PluginTestService.answer
+        var code = 200
+        var delay: TimeInterval = 0
+    }
+
+    private let lock = NSLock()
+    private var response = Reply()
+    private var messages = 0
+    private var lists = 0
+    var counts: (Int, Int) { lock.withLock { (lists, messages) } }
+    func respond(_ reply: Reply) { lock.withLock { response = reply; lists = 0; messages = 0 } }
+
+    /// Existing restore/update tests start with an already configured, powered-off account.
+    @MainActor
+    static func seedActivation(_ manager: PluginManager, model: AppModel, id: String,
+                               selection: PluginAccountSelection) async throws -> PluginHostActivation.Activation {
+        let enabled = try await manager.enable(id, selection: selection)
+        let paths = model.store.paths
+        let credential = try XCTUnwrap(PluginSecrets(paths: paths).load(enabled.account, plugin: id))
+        let ref = PluginHostActivation.Reference(account: enabled.account, accountInstanceUUID: credential.accountInstanceUUID,
+                                                 pluginID: id, tokenVersion: credential.tokenVersion)
+        return try model.store.hostActivation.use(ref, endpoint: .init(port: credential.hostPort, token: credential.token),
+                                                  lookup: { HostPluginActivation.endpoint(for: $0, in: paths) })
+    }
+
+    private var control: PluginSocket?
+    private var writer: Int32 = -1
+
+    @MainActor
+    func stop(_ rt: AccountRuntime) {
+        rt.guest.close()
+        rt.vmState = .stopped
+        rt.netGate.close()
+        control?.close()
+        if writer >= 0 { close(writer); writer = -1 }
+    }
+
+    @MainActor
+    func start(_ rt: AccountRuntime, entry: PluginLibrary.Entry) async throws {
+        var pair: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw PluginSocket.Failure.io }
+        let peer = try PluginSocket(pair[1])
+        control = peer
+        writer = pair[0]
+        rt.guest.adopt(writer: SerialFDWriter(fd: pair[0], generation: 1))
+        rt.pluginShareRoot = try PluginArtifactStore.prepareShare(in: rt.paths)
+        rt.readyVM = UUID()
+        rt.bootedMode = .fixedNode
+        rt.vmState = .running
+        rt.setNetConnectedForTesting(true)
+        rt.plugins.networkChanged(generation: rt.netGate.open())
+        let boot = String(repeating: "a", count: 32)
+        rt.plugins.receivePing(["guestd_boot_id": .string(boot), "plugin_sync_generation": .unsigned(0),
+                                "plugin_sweep_state": .string("clean"), "capabilities": .array([.string("plugin_host")])])
+        let line = try await Task.detached {
+            try PluginSocketReader(peer).line(limit: 4096, by: .now + .seconds(3))
+        }.value
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        rt.guest.handle(try JSONSerialization.data(withJSONObject: [
+            "id": try XCTUnwrap(request["id"]), "ok": true, "guestd_boot_id": boot,
+            "sync_generation": try XCTUnwrap(request["sync_generation"]), "forward_ready": true,
+            "plugin_sweep_state": "clean", "results": [["id": entry.id, "state": "running",
+                                                       "instance_id": String(repeating: "b", count: 32)]]
+        ]))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !rt.plugins.proxy.forwarding(entry.id) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(rt.plugins.proxy.forwarding(entry.id))
+        rt.plugins.proxy.connectForTests = { [self] complete in
+            var pair: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { complete(nil); return }
+            let guest = try? PluginSocket(pair[1])
+            complete(.init(pair[0]))
+            guard let guest else { return }
+            Thread.detachNewThread { [self] in try? serve(guest) }
+        }
+    }
+
+    private func serve(_ socket: PluginSocket) throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        let reader = PluginSocketReader(socket)
+        _ = try reader.line(limit: 1024, by: deadline)
+        try socket.write(Data("{\"ok\":true}\n".utf8))
+        let line = String(decoding: try reader.httpLine(limit: 1024, by: deadline), as: UTF8.self)
+        let headers = try reader.headers(budget: 2048, by: deadline)
+        XCTAssertFalse(headers.contains { $0.name == "authorization" })
+        let listing = line == "GET /v1/models HTTP/1.1"
+        if !listing {
+            XCTAssertEqual(line, "POST /v1/messages HTTP/1.1")
+            guard case .length(let n) = try PluginHTTP.Framing(headers) else { return XCTFail() }
+            let body = try reader.readExactly(n, by: deadline)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            XCTAssertEqual(request["model"] as? String, "claude-sonnet-4-6")
+            XCTAssertEqual(request["stream"] as? Bool, true)
+        }
+        let reply = lock.withLock {
+            if listing { lists += 1 } else { messages += 1 }
+            return response
+        }
+        if !listing { Thread.sleep(forTimeInterval: reply.delay) }
+        let code = listing ? reply.listCode : reply.code
+        let type = listing || code != 200 ? "application/json" : "text/event-stream"
+        let data = listing ? reply.models : reply.answer
+        try socket.write(Data("HTTP/1.1 \(code) Response\r\nContent-Type: \(type)\r\nContent-Length: \(data.utf8.count)\r\n\r\n\(data)".utf8))
+    }
+}

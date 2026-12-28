@@ -509,7 +509,7 @@ d<NUL>share/empty<NUL>0555<NUL>0<NUL><LF>
 **行为**：L 不成立时关闭 listener（连接被拒绝）。两者都成立才转发。L 成立而 F 不成立时，按两条互相独立的判据处理：
 
 - **判据一（旧连接）**：F 由成立变为不成立的事件按 §5.6 在 ≤ 1 秒内关闭全部已登记连接，包括空闲 keep-alive、静默 SSE 与正在握手的连接。这些连接**不写** `503`，直接关闭。若某个已有连接上的请求在撤流动作之前开始、核对票据时已失效，同样直接关闭，不写响应。
-- **判据二（新连接）**：F 不成立期间 accept 的新连接，读取并校验第一个请求后返回 `503 {"error":"unavailable"}`（`HEAD` 请求按 §5.5 不带正文）并关闭，不打开 `1028`。
+- **判据二（新连接）**：F 不成立期间 accept 的新连接，读取并校验第一个请求后返回 `503`（`HEAD` 请求按 §5.5 不带正文）并关闭，不打开 `1028`。本地原因见 §5.5。
 
 L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何字节；F 为假时新连接收到 `503`，listener 仍在监听。
 
@@ -571,7 +571,9 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | 每方向待写缓冲 | 256 KiB，满则停止读取对端 |
 | 慢客户端单次写入停滞 | 15 秒后断开两端 |
 
-**错误响应**：代理自产的错误（含 `503`、`502`、`504`、`4xx`）对非 `HEAD` 请求固定 `Content-Type: application/json`、`Content-Length` 与正文 `{"error":"<code>"}`；对 `HEAD` 请求发送相同的状态行，并保留该状态在本节规定的全部响应头（如 `Content-Type`、`401` 的 `WWW-Authenticate: Bearer`），只省略 `Content-Length`、`Transfer-Encoding` 与正文，然后关闭连接。正文中的 `code` 取 `bad_request`、`unauthorized`、`forbidden`、`not_found`、`method_not_allowed`、`misdirected`、`expectation_failed`、`too_large`、`too_many`、`unavailable`、`bad_gateway`、`timeout`。错误正文、日志与诊断绝不反射令牌、请求路径、查询参数、请求头值或请求体。
+**503 来源**。代理在鉴权、来源和路径校验之后才暴露拒绝原因。本机 503 带 `X-CCHouse-Reason`，正文含 `error=unavailable`、`source=cchouse` 和 `reason`。原因限定为 `offline`、`inactive`、`switching`、`stopped` 或 `unknown`。关机已撤掉监听时没有 HTTP 回包。上游同名头剥除，符合策略的上游 503 维持状态码、正文和既有响应过滤。上游 503 格式不支持时仍拒绝转发，回 502 并标注 `unsupported_response`。每个监听仅在内存保留最近一次 503 的时间、阶段、状态码与枚举原因，不保存地址、头、正文、凭据或对话。无法判定时显示未知。
+
+**错误响应**（上述 503 及格式不支持的附加说明除外）。代理自产的错误（含 `502`、`504`、`4xx`）对非 `HEAD` 请求固定 `Content-Type: application/json`、`Content-Length` 与正文 `{"error":"<code>"}`；对 `HEAD` 请求发送相同的状态行，并保留该状态在本节规定的全部响应头（如 `Content-Type`、`401` 的 `WWW-Authenticate: Bearer`），只省略 `Content-Length`、`Transfer-Encoding` 与正文，然后关闭连接。正文中的 `code` 取 `bad_request`、`unauthorized`、`forbidden`、`not_found`、`method_not_allowed`、`misdirected`、`expectation_failed`、`too_large`、`too_many`、`unavailable`、`bad_gateway`、`timeout`。错误正文、日志与诊断绝不反射令牌、请求路径、查询参数、请求头值或请求体。
 
 ### 5.6 撤销域与撤流
 
@@ -768,7 +770,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_list` | 无 | `{plugins:[{id, name, version, source, state:"installed"\|"removing", accounts:[{account, enabled, state, active:bool, ownership?, runtime_availability?}]}]}`，**不含**端口与令牌 |
 | `plugin_on` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state, host:"127.0.0.1", port, listening:bool}`，不含令牌 |
 | `plugin_off` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state:"stopped"}` |
-| `plugin_use` | `plugin`、`account_flag?`、`env_account?`、`replace_loopback?`（确认替换的本机地址，`*` 表示任意；省略或 `null` 为不替换） | `{account, plugin, waiting_for_vm:bool, replaced_loopback?, stashed_keys:[…]}`，`replaced_loopback` 为已备份并替换的本机地址，`stashed_keys` 为本次暂存的模型设置键名（§8.4） |
+| `plugin_use` | `plugin`、`account_flag?`、`env_account?`、`replace_loopback?`（确认替换的本机地址，`*` 表示任意；省略或 `null` 为不替换） | `{account, plugin, waiting_for_vm:bool, replaced_loopback?, stashed_keys:[…]}`，新接入须在线，`waiting_for_vm` 恒为 false，`replaced_loopback` 为已备份并替换的本机地址，`stashed_keys` 为本次暂存的模型设置键名（§8.4） |
 | `plugin_unuse` | 无 | `{kept_keys:[…]}`，列出保留的手动修改键名。解除失效记录时也报告未还原的两项连接设置键名 |
 | `plugin_add` | `path`（本机绝对路径，由宿主以 `O_NOFOLLOW` 打开） | `{plugin, version, sha256}` |
 | `plugin_rm` | `plugin` | `{plugin, pending_accounts?}` |
@@ -827,7 +829,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 cch plugin ls                                    列出已安装扩展与各账号状态（不输出令牌）
 cch plugin on <扩展> [-a <账号>]                  在账号启用扩展，输出 127.0.0.1:<端口>
 cch plugin off <扩展> [-a <账号>]                 停用
-cch plugin use <扩展> [-a <账号>] [--force]       为宿主 Claude Code 配置扩展
+cch plugin use <扩展> [-a <账号>] [--force]       测试并接入宿主 Claude Code，会发一条可能计费的短消息
 cch plugin unuse                                 还原宿主 Claude Code 设置，支持 App 退出后执行
 cch plugin add <本地包>                           本地开发安装（.tar.gz），不冒充官方
 cch plugin rm <扩展>                              全局卸载
@@ -871,17 +873,20 @@ cch plugin rm <扩展>                              全局卸载
 | 19 | 实例 `running` 且 L、F 均成立 | `running` | 运行中 | 开 |
 | 20 | 其他（含实例 `starting`、尚未收到当前代次结果） | `starting` | 正在启动… | 开 |
 
-概览首行显示图标、名称、上表状态与运行开关（无障碍名称「启动 <名称>」）。第 19 行通过「更多操作」复制回环地址与令牌。令牌经私有剪贴板标记复制，60 秒后清除。支持宿主接入的已安装扩展根据 manifest 保留第二行「接入本机 Claude Code」复选框。运行开关关闭时置灰，已接入时保持勾选，VM 关机或暂时无法读取 manifest 时仍可取消勾选并按 §8.4 还原。主开关开启且可接入时，其他账号的激活显示为「当前：<账号>」。
+概览首行显示图标、名称、上表状态与运行开关（无障碍名称「启动 <名称>」）。第 19 行通过「更多操作」复制回环地址与令牌。令牌经私有剪贴板标记复制，60 秒后清除。支持宿主接入的已安装扩展根据 manifest 显示「测试并接入本机 Claude Code」并提示短消息可能计费。运行开关关闭时不提供新接入，关机时提示先打开环境。已接入时保持勾选，VM 关机或暂时无法读取 manifest 时仍可取消勾选并按 §8.4 还原。主开关开启且可接入时，其他账号的激活显示为「当前：<账号>」。
 
-复选框旁、无障碍名称和 CLI 同时表达配置与服务状态。已核实的接入在关机后仍可取消勾选，显示「本机已配置 · 账号已关机，服务不可用」。启动、停止、暂停、端口占用或失败时说明具体原因。确认转发后才显示「本机已配置 · 服务可用」。仅一项匹配时取消勾选态并显示「本机设置部分变更，请核对」，提供核对指引。两项均不匹配或文件已删除时显示「本机设置已更改 · 有还原记录」，可点「断开接入」。无法核实或还原未完成时显示「接入待核对」或「原设置待恢复」，保留重试、核对或解除入口。
+测试期间显示「正在测试」并可取消。已经配置的服务显示「接入本机 Claude Code」，可随时取消勾选。只有配置核实且当前允许转发时显示「已接入」，否则显示「暂不可用」。需要核对或恢复时显示「需要处理」并保留恢复入口。
 
 ### 8.4 宿主 Claude Code 激活
 
-- `cch plugin use <id> [-a <account>] [--force]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
+- `cch plugin use <id> [-a <account>] [--force]` 和界面共用判定。沿用 `on` 的账号解析和服务启用意图，仅允许已开机、独立网络已连通的环境新接入。不以环境内 Claude Code 登录为前提。等待就绪不持有编辑许可或文件锁，最多 30 秒。失败保留运行意图，既有接入不因关机或断网自动解除。
+- 明确操作后，先核对宿主设置和替换确认，再经同一回环端口、Bearer、转发准入和客机路由请求 `GET /v1/models`（5 秒）。要求清单允许该路径和 `application/json`，并支持 `POST /v1/messages`、`text/event-stream` 和 `anthropic-version`。仅匹配 `data[].id` 中的 Claude 型号，可含服务商前缀，按 Sonnet、Haiku、Opus、Fable 顺序选择，族内优先较高数字版本。列表缺失、空或无匹配即停止。
+- 再核验后仅 POST 一次，流式发送「只回复 OK」，最多 64 token、15 秒，不重试、不带项目或对话。总预算 50 秒。要求 200、完整 HTTP 分帧、SSE 消息和非空文本块正常起止、有停止原因且无错误。因长度停止时仅接受已答完整 OK。测试通过后设置同一 `env.ANTHROPIC_MODEL`，不另设备用模型。其他模型、外部覆盖设置和工具不在验证范围内。
+- 同一目标并发请求拒绝，其他目标取代旧操作。提交时重取库锁，在状态锁与设置目录锁内比对设置、记录与操作标识，在原子替换前再核对环境身份、启动、网络、转发实例、服务意图、凭据、操作和取消状态。测试过程不落接入记录。状态锁文件中的随机操作标识用于识别跨进程断开，包括无接入记录时的断开。
 - 配置目标为宿主的 `~/.claude/settings.json`。此版本按 home 定位，忽略 `CLAUDE_CONFIG_DIR`。拒绝符号链接、非普通文件、非当前 UID 所有的文件、大于 1 MiB 的文件，以及包含注释、尾逗号、同一对象内仅按 Unicode 规范等价区分的重复键名或其他格式错误的 JSON。发生文件安全错误时，CLI 提示手动配置的回环地址和从 App 复制令牌的位置。
 - 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示对应配置与扩展冲突，并附手动配置的回环地址。
-- 已有接入记录时，当前地址、令牌须同时匹配已应用的指纹，记录也须匹配对应账号实例与当前扩展凭据。已移除的 API Key 若被重新加入，接入或切换时保留该值并报错。文件缺失或两项连接设置均已离开旧接入时，本次 `use` 按解除失效记录的规则处理原暂存数据，并提示重新发起接入。仅一项仍匹配或设置无法安全读取时，保留文件及记录并报错。`--force` 也遵循这些校验。再次接入同一端点为幂等操作。切换到经核验的新端点时沿用原快照，新出现且尚未暂存的受管设置补入暂存，已有暂存的设置若被重新写入则保留原位。
-- 首次接入时，`env.ANTHROPIC_AUTH_TOKEN` 以 `cchp_` 开头表示其他数据根的接入，须先在原数据根执行 `cch plugin unuse`。若设置的是其他本机地址（`127.0.0.1`、`[::1]` 或 `localhost`），默认拒绝并只展示清洗后的 `scheme://host[:port]`。App 的「备份并接入」确认指定地址，CLI 的 `--force` 接受任一本机地址。确认的地址发生变化时，宿主按最新设置重新判断。确认后以当前设置建立原值快照。设置改写保留无关 JSON 键值，输出带缩进、按键名排序且以换行结尾的 JSON，并去除组和其他用户的权限。新文件为 `0600`。
+- 已有接入记录时，当前地址、令牌须同时匹配已应用的指纹，记录也须匹配对应账号实例与当前扩展凭据。已移除的 API Key 若被重新加入，接入或切换时保留该值并报错。文件缺失、接入中断、两项连接均被改动或托管模型冲突时拒绝接入，须先核对或断开。仅一项仍匹配或设置无法安全读取时，保留文件及记录并报错。`--force` 也遵循这些校验。再次接入同一端点为幂等操作。切换到经核验的新端点时沿用原快照，新出现且尚未暂存的受管设置补入暂存，已有暂存的设置若被重新写入则拒绝切换。
+- 首次接入时，`env.ANTHROPIC_AUTH_TOKEN` 以 `cchp_` 开头表示其他数据根的接入，须先在原数据根执行 `cch plugin unuse`。若设置的是其他本机地址（`127.0.0.1`、`[::1]` 或 `localhost`），默认拒绝并只展示清洗后的 `scheme://host[:port]`。App 的「测试并接入」确认指定地址，CLI 的 `--force` 接受任一本机地址。确认的地址发生变化时，宿主按最新设置重新判断。确认后以当前设置建立原值快照。设置改写保留无关 JSON 键值，输出带缩进、按键名排序且以换行结尾的 JSON，并去除组和其他用户的权限。新文件为 `0600`。
 - 命令同时暂存并移除当前存在的受管模型设置，只按键名判断，不看值，也不区分原地址是否为本机地址。这些设置为原端点指定模型、`/model` 选单或路由，留在设置中会让新会话请求扩展不支持的模型。受管键为：
   - `env` 固定键 `ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_MODEL`、`ANTHROPIC_SMALL_FAST_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`、`CLAUDE_CODE_AUTO_MODE_MODEL`、`CLAUDE_CODE_MAX_CONTEXT_TOKENS`；
   - `env` 键名族 `ANTHROPIC_DEFAULT_<档位>_MODEL`（档位为大写字母或数字，覆盖以后新增的档位）与 `ANTHROPIC_CUSTOM_MODEL_OPTION`，各自连同 `_NAME`、`_DESCRIPTION`、`_SUPPORTED_CAPABILITIES` 后缀；
@@ -889,9 +894,9 @@ cch plugin rm <扩展>                              全局卸载
 
   键名按字节比较，须为纯 ASCII 且不超过 128 字节；含非 ASCII 字符（如与 `K` 规范等价的 U+212A）或更长的键名不受管理，原样保留。一次激活连同沿用的暂存最多 256 项，超出时按不安全文件拒绝，不改写任何文件。
 
-  不管理 `modelSettings`、`availableModels`、`deniedModels` 等策略与展示设置，以及 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 等不指定模型的变量，均原样保留。项目级 `.claude/settings.json`、`settings.local.json`、托管设置与 shell 导出不在范围内。成功时 App 行内提示暂存数量（「已设为本机使用，暂存 N 项模型设置」），CLI 输出列出全部暂存键名（不含值）。
+  不管理 `modelSettings`、`availableModels`、`deniedModels` 等策略与展示设置，以及 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 等不指定模型的变量，均原样保留。项目级 `.claude/settings.json`、`settings.local.json`、托管设置与 shell 导出不在范围内。成功时 App 提示已接入或已切换，CLI 输出列出全部暂存键名（不含值）。
 - 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键或受管模型变量，成功时只提示键名；shell 导出的模型变量会绕过已暂存的设置。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
-- `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。有暂存时写版本 2：在版本 1 全部字段之外增加 `stash: {env:{…}, settings:{…}}`，只列激活前存在的受管设置及其原样 JSON 值（可能是对象、数组或 `null`）；临时状态含切换前记录时同时写 `pending.fallback_stash`。暂存键的已应用值恒为缺失，不另存指纹。无暂存时继续写版本 1，结构与旧版一致。读取时版本 1 不得含 `stash` 或 `fallback_stash`，版本 2 须含合法 `stash`，且 `fallback_stash` 与 `pending.fallback` 同时存在或同时缺失；`pending.fallback` 存在时须为对象，否则视为无法读取。旧版读到版本 2 会拒绝操作，而不是丢弃暂存。
+- `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。旧版有暂存时写版本 2：在版本 1 全部字段之外增加 `stash: {env:{…}, settings:{…}}`，只列激活前存在的受管设置及其原样 JSON 值（可能是对象、数组或 `null`）；临时状态含切换前记录时同时写 `pending.fallback_stash`。暂存键的已应用值恒为缺失，不另存指纹。无暂存时继续写版本 1，结构与旧版一致。读取时版本 1 不得含 `stash` 或 `fallback_stash`，版本 2 须含合法 `stash`，且 `fallback_stash` 与 `pending.fallback` 同时存在或同时缺失；`pending.fallback` 存在时须为对象，否则视为无法读取。新验证通过的接入写版本 3，沿用版本 2 的暂存结构，并在目标中增加 `model_digest` 保存测试模型的指纹。回退目标保留各自的指纹。切换或恢复先排除仍匹配的托管模型，避免把它暂存为原值。断开时保留手改值，恢复缺失的原值。兼读版本 1、2。仅支持旧格式的版本遇到版本 3 拒绝操作。
 - 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时拒绝本次改写。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。临时状态还记录设置目录内暂存文件的名称 `staged_name`（纯 ASCII，恰为 `.host-activation-<UUID>.tmp`，否则视为无法读取），写入临时状态前先同步设置目录。核对时该文件仍在且 inode 与记录一致，说明替换未执行，回退到切换前的记录；文件已不在说明替换已执行，提交目标。查询该名称遇到文件缺失以外的错误时报 `io`，该名称被 inode 不同的文件或符号链接占据时报 `invalid_state`，两者都不改动临时状态与该目录项，留待重试。回退提交之后、再次确认 inode 一致才删除残留的暂存文件；`use` 改写失败时同样先还原激活记录再删除暂存文件。旧版临时状态没有 `staged_name`，仍按 inode 与地址、令牌指纹判断。`use` 只在内存中核对遗留的临时状态；设置在核验期间发生变化时，保留设置文件和激活记录。只有写操作及恢复流程可提交核对结果。
 - 卡片与 `plugin_list` 对宿主接入只读核验。以非阻塞方式取得已有锁，只在内存中判断临时状态，不创建目录、文件或锁，不改写记录，不删除暂存文件。记录存在而锁缺失、锁忙、文件身份或内容在复读时改变均视为待核对。卡片监测设置文件与父目录的原地修改、替换、删除和重建，合并短时间内的事件，在后台复读并丢弃过期结果。显示卡片、激活 App、切换账号及接入写操作后刷新。所有写入仍须在写锁下独立复核。
 - `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。文件或其目录已删除时，清除失效记录，保留文件缺失状态。文件可安全读写且地址和令牌均已离开旧接入时，保留两项当前的值或缺失状态，并报告其键名。两项均匹配时还原原地址和令牌。两种还原路径均将仍缺失的原 API Key 和暂存模型设置写回，保留现有值，并报告已存在的 API Key 与不同于暂存值的模型设置键名。仅一项连接设置仍匹配、设置不可安全读取、核验期间文件变化或写回将超过 1 MiB 时，拒绝改写并保留记录。还原成功后移除激活记录。
