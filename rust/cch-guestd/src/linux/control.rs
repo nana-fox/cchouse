@@ -230,8 +230,12 @@ impl Control {
                 } else {
                     ""
                 };
-                responses.send(line(&Supervisor::error(safe_id, code), 65535)).await
-                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed"))?;
+                responses
+                    .send(line(&Supervisor::error(safe_id, code), 65535))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed")
+                    })?;
                 continue;
             }
             if message["op"] == "plugin_sync" {
@@ -1155,17 +1159,31 @@ mod tests {
         let request = json!({"id":"1","op":"plugin_manage","plugin_id":"magpie",
             "instance_id":"1".repeat(32),"action":"inspect","body":{}});
         for invalid in [
-            request.to_string().replace("inspect","save"),
-            request.to_string().replace("{}","[]"),
-            request.to_string().replace("{}",r#"{"secret":true}"#),
-            request.to_string().replace("\"action\":", "\"action\":\"recheck\",\"action\":"),
+            request.to_string().replace("inspect", "save"),
+            request.to_string().replace("{}", "[]"),
+            request
+                .to_string()
+                .replace("{}", r#"{"secret":true}"#),
+            request
+                .to_string()
+                .replace("\"action\":", "\"action\":\"recheck\",\"action\":"),
             format!("{}{}", " ".repeat(16384), request),
         ] {
-            connection.client.write_all(format!("{invalid}\n").as_bytes()).await.unwrap();
-            assert_eq!(connection.receive().await,Supervisor::error("1","invalid"));
+            connection
+                .client
+                .write_all(format!("{invalid}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                connection.receive().await,
+                Supervisor::error("1", "invalid")
+            );
         }
         connection.send(request).await;
-        assert_eq!(connection.receive().await,Supervisor::error("1","unavailable"));
+        assert_eq!(
+            connection.receive().await,
+            Supervisor::error("1", "unavailable")
+        );
     }
 
     #[tokio::test]

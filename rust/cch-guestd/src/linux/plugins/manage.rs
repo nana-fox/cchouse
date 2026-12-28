@@ -54,10 +54,13 @@ impl Request {
         let request: Self = serde_json::from_slice(bytes).ok()?;
         let Empty {} = request.body;
         (request.op == "plugin_manage"
-            && request.id.parse::<u64>().is_ok_and(|id| id > 0 && id.to_string() == request.id)
+            && request
+                .id
+                .parse::<u64>()
+                .is_ok_and(|id| id > 0 && id.to_string() == request.id)
             && wire::plugin_id(&request.plugin_id)
             && wire::hex(&request.instance_id, 32))
-            .then_some(request)
+        .then_some(request)
     }
 }
 
@@ -100,12 +103,31 @@ struct Provider {
 
 fn allowed_name(name: &str) -> bool {
     let base = match name.rsplit_once(' ') {
-        Some((base, n)) if n.parse::<u8>().is_ok_and(|i| (1..=32).contains(&i) && i.to_string() == n) => base,
+        Some((base, n))
+            if n.parse::<u8>()
+                .is_ok_and(|i| (1..=32).contains(&i) && i.to_string() == n) =>
+        {
+            base
+        }
         _ => name,
     };
-    matches!(base, "Claude Code" | "ChatGPT" | "Codex" | "Copilot" | "GitHub Copilot"
-        | "Gemini" | "Gemini CLI" | "Anthropic" | "OpenAI" | "Google" | "OpenRouter"
-        | "DeepSeek" | "自定义服务" | "其他扩展来源")
+    matches!(
+        base,
+        "Claude Code"
+            | "ChatGPT"
+            | "Codex"
+            | "Copilot"
+            | "GitHub Copilot"
+            | "Gemini"
+            | "Gemini CLI"
+            | "Anthropic"
+            | "OpenAI"
+            | "Google"
+            | "OpenRouter"
+            | "DeepSeek"
+            | "自定义服务"
+            | "其他扩展来源"
+    )
 }
 
 type Response = Result<Value, &'static str>;
@@ -131,16 +153,19 @@ fn decode(bytes: &[u8]) -> Option<(u64, Response)> {
         return None;
     }
     let Success { seq, ok, body } = serde_json::from_slice(bytes).ok()?;
-    if !ok || !wire::hex(&body.revision, 32)
+    if !ok
+        || !wire::hex(&body.revision, 32)
         || !matches!(body.models.as_str(), "unknown" | "empty" | "available")
-        || body.total > i32::MAX as u32 || body.total.min(32) as usize != rows.len()
+        || body.total > i32::MAX as u32
+        || body.total.min(32) as usize != rows.len()
     {
         return None;
     }
     let mut ids = BTreeSet::new();
     let mut providers = Vec::new();
     for row in body.providers {
-        if !wire::hex(&row.id, 32) || !ids.insert(row.id.clone())
+        if !wire::hex(&row.id, 32)
+            || !ids.insert(row.id.clone())
             || !allowed_name(&row.name)
             || !matches!(row.source.as_str(), "configured" | "discovered")
             || !matches!(row.kind.as_str(), "subscription" | "api" | "other")
@@ -151,8 +176,11 @@ fn decode(bytes: &[u8]) -> Option<(u64, Response)> {
         providers.push(json!({"id":row.id,"name":row.name,"source":row.source,
             "kind":row.kind,"model_count":row.model_count,"enabled":row.enabled}));
     }
-    Some((seq,Ok(json!({"revision":body.revision,"models":body.models,
-        "complete":body.complete,"total":body.total,"providers":providers}))))
+    Some((
+        seq,
+        Ok(json!({"revision":body.revision,"models":body.models,
+        "complete":body.complete,"total":body.total,"providers":providers})),
+    ))
 }
 
 struct Session {
@@ -170,22 +198,33 @@ pub(super) struct Channel {
 impl Channel {
     fn new(stream: UnixStream) -> Self {
         Self {
-            io: Mutex::new(Some(Session { stream: BufReader::new(stream), sent: 0, received: 0, reading: Vec::new() })),
+            io: Mutex::new(Some(Session {
+                stream: BufReader::new(stream),
+                sent: 0,
+                received: 0,
+                reading: Vec::new(),
+            })),
             epoch: watch::channel(true).0,
         }
     }
 
     pub(super) fn open(args: &[String]) -> (Option<Self>, Option<OwnedFd>) {
         if !args.iter().any(|arg| arg == "--cch-manage-v1") {
-            return (None,None);
+            return (None, None);
         }
         let pair = Socket::pair().and_then(|(host, plugin)| {
             host.set_nonblocking(true)?;
-            Ok((UnixStream::from_std(host)?,plugin))
+            Ok((UnixStream::from_std(host)?, plugin))
         });
         match pair {
-            Ok((host,plugin)) => (Some(Self::new(host)), Some(plugin.into())),
-            Err(_) => (Some(Self { io: Mutex::new(None), epoch: watch::channel(false).0 }), None),
+            Ok((host, plugin)) => (Some(Self::new(host)), Some(plugin.into())),
+            Err(_) => (
+                Some(Self {
+                    io: Mutex::new(None),
+                    epoch: watch::channel(false).0,
+                }),
+                None,
+            ),
         }
     }
 
@@ -196,22 +235,37 @@ impl Channel {
         }
     }
 
-    async fn query(&self, action: Action, budget: Duration, current: impl Fn() -> bool) -> Response {
+    async fn query(
+        &self,
+        action: Action,
+        budget: Duration,
+        current: impl Fn() -> bool,
+    ) -> Response {
         let deadline = Instant::now() + budget;
         let mut epoch = self.epoch.subscribe();
-        let mut slot = timeout_at(deadline, self.io.lock()).await.map_err(|_| FAILED)?;
+        let mut slot = timeout_at(deadline, self.io.lock())
+            .await
+            .map_err(|_| FAILED)?;
         if !*epoch.borrow() || epoch.has_changed().unwrap_or(true) || !current() {
             return Err(FAILED);
         }
         // Taking the stream makes partial writes, cancellation, EOF, bad frames
         // and truncated replies terminal for management only.
         let mut io = slot.take().ok_or(FAILED)?;
-        if !io.reading.is_empty() { return Err(FAILED); }
+        if !io.reading.is_empty() {
+            return Err(FAILED);
+        }
         io.sent = io.sent.checked_add(1).ok_or(FAILED)?;
-        let action = match action { Action::Inspect => "inspect", Action::Recheck => "recheck" };
-        let bytes = line(&json!({"seq":io.sent,"action":action,"body":{}}),16383).map_err(|_| FAILED)?;
-        timeout_at(deadline, io.stream.get_mut().write_all(&bytes)).await
-            .map_err(|_| FAILED)?.map_err(|_| FAILED)?;
+        let action = match action {
+            Action::Inspect => "inspect",
+            Action::Recheck => "recheck",
+        };
+        let bytes =
+            line(&json!({"seq":io.sent,"action":action,"body":{}}), 16383).map_err(|_| FAILED)?;
+        timeout_at(deadline, io.stream.get_mut().write_all(&bytes))
+            .await
+            .map_err(|_| FAILED)?
+            .map_err(|_| FAILED)?;
         // Disconnect may cancel the reader. A clean boundary permits the next
         // connection to drain the late reply, while a partial frame cannot resume.
         *slot = Some(io);
@@ -238,7 +292,9 @@ impl Channel {
             io.received = seq;
             let done = seq == io.sent;
             *slot = Some(io);
-            if done { return response; }
+            if done {
+                return response;
+            }
         }
     }
 }
@@ -248,16 +304,19 @@ impl Supervisor {
         let inner = self.inner.lock().unwrap();
         let slot = inner.ledger.get(&request.plugin_id)?;
         let instance = slot.instance.as_ref()?;
-        (inner.forward_ready == Some(true) && slot.status == Status::Running
-            && slot.desired.is_some() && instance.id == request.instance_id && instance.alive())
-            .then(|| instance.clone())
+        (inner.forward_ready == Some(true)
+            && slot.status == Status::Running
+            && slot.desired.is_some()
+            && instance.id == request.instance_id
+            && instance.alive())
+        .then(|| instance.clone())
     }
 
     pub(crate) async fn manage(self: Arc<Self>, request: Request) -> Value {
         let response = self.read_directory(&request).await;
         match response {
             Ok(body) => json!({"id":request.id,"ok":true,"body":body}),
-            Err(code) => Self::error(&request.id,code),
+            Err(code) => Self::error(&request.id, code),
         }
     }
 
@@ -265,11 +324,22 @@ impl Supervisor {
         let instance = self.target(request).ok_or(FAILED)?;
         let channel = instance.management.as_ref().ok_or("unsupported")?;
         let epoch = channel.epoch.subscribe();
-        let current = || self.target(request).is_some_and(|active| Arc::ptr_eq(&active,&instance))
-            && !epoch.has_changed().unwrap_or(true) && *epoch.borrow();
-        let budget = match request.action { Action::Inspect => 5, Action::Recheck => 10 };
-        let result = channel.query(request.action,Duration::from_secs(budget),current).await;
-        if !current() { return Err(FAILED); }
+        let current = || {
+            self.target(request)
+                .is_some_and(|active| Arc::ptr_eq(&active, &instance))
+                && !epoch.has_changed().unwrap_or(true)
+                && *epoch.borrow()
+        };
+        let budget = match request.action {
+            Action::Inspect => 5,
+            Action::Recheck => 10,
+        };
+        let result = channel
+            .query(request.action, Duration::from_secs(budget), current)
+            .await;
+        if !current() {
+            return Err(FAILED);
+        }
         result
     }
 }

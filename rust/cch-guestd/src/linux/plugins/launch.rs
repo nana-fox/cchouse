@@ -120,8 +120,11 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
                 && libc::dup2(null.as_raw_fd(), 0) == 0
                 && libc::dup2(log_write.as_raw_fd(), 1) == 1
                 && libc::dup2(log_write.as_raw_fd(), 2) == 2
-        } && retain_fds(&mut exec, &mut status, program.management.as_ref().map(AsRawFd::as_raw_fd))
-            && reset_sigpipe()
+        } && retain_fds(
+            &mut exec,
+            &mut status,
+            program.management.as_ref().map(AsRawFd::as_raw_fd),
+        ) && reset_sigpipe()
             && drop_privileges(uid, gid, cap_last);
         if !ok {
             fail(status, SPAWN_ERROR);
@@ -216,7 +219,9 @@ fn install_socket(exec: &mut RawFd, status: &mut RawFd, source: RawFd, target: R
         for fd in [exec, status] {
             if *fd == target {
                 let copy = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, target + 1);
-                if copy < 0 { return false; }
+                if copy < 0 {
+                    return false;
+                }
                 *fd = copy;
             }
         }
