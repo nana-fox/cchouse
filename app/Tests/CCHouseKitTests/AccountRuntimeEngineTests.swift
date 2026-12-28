@@ -167,8 +167,11 @@ final class AccountRuntimeEngineTests: XCTestCase {
         }
         let window = makeDetailWindow()
         defer { window.close() }
-        func row(_ rt: AccountRuntime) -> AnyView {
-            AnyView(ServiceLoginStatus(rt: rt, ready: false, interval: .milliseconds(250)))
+        let hidden = makeDetailWindow()
+        defer { hidden.close() }
+        func row(_ rt: AccountRuntime, covered: Bool = false) -> AnyView {
+            AnyView(ServiceLoginStatus(rt: rt, ready: false, window: { covered ? hidden : nil },
+                                       interval: .milliseconds(250)))
         }
         let host = NSHostingView(rootView: row(first))
         window.contentView = host
@@ -184,11 +187,15 @@ final class AccountRuntimeEngineTests: XCTestCase {
         XCTAssertEqual(second.claude?.login, false)
         XCTAssertNil(second.claude?.email)
         XCTAssertTrue(try sentClaudeStatusIDs(first, peerFD: a).isEmpty)
-        host.rootView = row(first)
+        host.rootView = row(first, covered: true)
         let returning = try await nextLoginRequest(first, a)
         reply(first, returning, email: "changed@example.invalid")
         XCTAssertEqual(first.claude?.email, "changed@example.invalid")
         XCTAssertEqual(second.claude?.login, false)
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertTrue(try sentClaudeStatusIDs(first, peerFD: a).isEmpty)
+        host.rootView = row(second)
+        reply(second, try await nextLoginRequest(second, b), email: "second@example.invalid")
         host.rootView = AnyView(EmptyView())
         try await Task.sleep(for: .milliseconds(550))
         XCTAssertTrue(try sentClaudeStatusIDs(first, peerFD: a).isEmpty)
