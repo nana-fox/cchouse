@@ -9,7 +9,7 @@ die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
   echo '       release.sh VERSION [--resume [--resubmit-notary] | --abort] --out EXISTING_DIR'
-  echo '       [--tier heavy | --tier light --reason REASON] [--run-tests] [--clean] [--with-smoke]'
+  echo '       [--tier heavy | --tier light --reason REASON] [--run-tests | --test-record FILE] [--clean] [--with-smoke]'
   echo '       [--prev-appcast FILE] [--phased-rollout SECONDS] [--evidence-timeout SECONDS (default 3600)]'
   echo '       [--auto-l2]'
   echo '       --publish requires --notes-file FILE and SPARKLE_ED_KEY_FILE (0600); heavy also requires --wait-for-m1 --m1-evidence PRIVATE_DIR'
@@ -22,16 +22,17 @@ version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
 mode="" out="" evidence="" notes="" prev_appcast="" phased_rollout="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
-tier_reason="" clean=no with_smoke=no auto_l2=no resubmit=no
+test_record="" force_tests=no tier_reason="" clean=no with_smoke=no auto_l2=no resubmit=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
       [ -z "$mode" ] || die 'select one release mode'
       mode="$1"; shift ;;
-    --out|--m1-evidence|--notes-file|--prev-appcast)
+    --out|--test-record|--m1-evidence|--notes-file|--prev-appcast)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 requires a path"
       case "$1" in
         --out) out="$2" ;;
+        --test-record) test_record="$2" ;;
         --m1-evidence) evidence="$2" ;;
         --notes-file) notes="$2" ;;
         --prev-appcast) prev_appcast="$2" ;;
@@ -51,7 +52,7 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] && LC_ALL=C grep -q '[^[:space:]]' <<<"$2" &&
         [[ "$2" != *$'\n'* && "$2" != *$'\r'* ]] || die '--reason requires a non-empty single line'
       tier_reason="$2"; shift 2 ;;
-    --run-tests) shift ;; # Compatibility flag. Every new build runs the local tests.
+    --run-tests) force_tests=yes; shift ;;
     --clean) clean=yes; shift ;;
     --with-smoke) with_smoke=yes; shift ;;
     --auto-l2) auto_l2=yes; shift ;;
@@ -73,6 +74,10 @@ case "$mode" in
 esac
 sparkle_key_file="${SPARKLE_ED_KEY_FILE:-}"
 gate_nodes="${CCH_GATE_NODES:-}"
+if [ -n "$test_record" ]; then
+  [ "$recovery" = no ] && [ "$force_tests" = no ] || die '--test-record requires a new build without --run-tests'
+  case "$test_record" in /*) ;; *) test_record="$PWD/$test_record" ;; esac
+fi
 case "$out" in ''|/*) ;; *) out="$PWD/$out" ;; esac
 case "$evidence" in ''|/*) ;; *) evidence="$PWD/$evidence" ;; esac
 case "$notes" in ''|/*) ;; *) notes="$PWD/$notes" ;; esac
@@ -806,25 +811,28 @@ if [ "$recovery" = no ]; then
   export CCHOUSE_HOME="$build_work/test-home"
 
   begin_phase tests
-  swift_mode=incremental
-  if [ "$tier" = heavy ] || [ "$clean" = yes ]; then swift_mode=clean; fi
-  stage_args=("--$swift_mode")
-  # Any doubt about the verified baseline prints nothing, so both release-script tests run.
-  skipped_tests="$(python3 -I "$ROOT/scripts/release-acceptance.py" skipped-tests "$commit" <<<"$classification")" ||
-    skipped_tests=""
-  if [ -n "$skipped_tests" ]; then
-    stage_args+=(--skip-release-script-tests)
-    printf 'Skipping unchanged release script tests %s\n' "$skipped_tests" | tee -a "$release_log"
+  swift_mode=clean
+  if [ -n "$test_record" ] && reused="$(python3 -I "$ROOT/scripts/release-acceptance.py" check-record "$commit" "$test_record")" && [ -n "$reused" ]; then
+    echo '== Reusing verified full test record' | tee -a "$release_log"
+    bash "$ROOT/scripts/privacy-audit.sh"
+  else
+    reused=""
+    if [ "$publish" = no ] && [ "$tier" = light ] && [ "$clean" = no ]; then swift_mode=incremental; fi
+    echo "== Local release tests and privacy audit (Swift $swift_mode)"
+    set -m
+    bash "$ROOT/scripts/release-test-stage.sh" "--$swift_mode" </dev/null &
+    tests_pid=$!
+    set +m
+    tests_rc=0
+    wait "$tests_pid" || tests_rc=$?
+    tests_pid=""
+    [ "$tests_rc" -eq 0 ] || exit "$tests_rc"
   fi
-  echo "== Local release tests and privacy audit (Swift $swift_mode)"
-  set -m
-  bash "$ROOT/scripts/release-test-stage.sh" "${stage_args[@]}" </dev/null &
-  tests_pid=$!
-  set +m
-  tests_rc=0
-  wait "$tests_pid" || tests_rc=$?
-  tests_pid=""
-  [ "$tests_rc" -eq 0 ] || exit "$tests_rc"
+  # No Swift products from tests or a previous release may enter a formal build.
+  if [ "$publish" = yes ] || [ -n "$reused" ]; then
+    swift package --package-path app clean
+    swift package --package-path cli clean
+  fi
   begin_phase app-build
   echo "== Fresh App build ($version)"
   # The App version comes from the committed Info.plist on every tier.
@@ -861,7 +869,7 @@ write_checkpoint() {
 }
 record_tests() {
   python3 -I "$ROOT/scripts/release-acceptance.py" tests-receipt "$1/release-tests.json" \
-    "$commit" "$digest" "$tier" "$swift_mode" "$skipped_tests"
+    "$commit" "$digest" "$tier" "$swift_mode" "$reused"
   tests_sha256="$(sha256 "$1/release-tests.json")"
 }
 if [ -n "$notary_action" ]; then
@@ -878,9 +886,9 @@ if [ -n "$notary_action" ]; then
     test_args="$(python3 -I -c '
 import json, sys
 receipt = json.load(sys.stdin)
-print(receipt["swift_mode"], json.dumps(receipt.get("skipped")))
+print(receipt["swift_mode"], json.dumps(receipt.get("reused")))
 ' <"$pending/release-tests.json")"
-    read -r swift_mode skipped_tests <<<"$test_args"
+    read -r swift_mode reused <<<"$test_args"
   fi
   python3 -I "$ROOT/scripts/release-network.py" notarize "$dmg" "$profile" "$notary_action" "$digest" | tee -a "$release_log"
   [ -f "$dmg" ] && [ ! -L "$dmg" ] && [ "$(sha256 "$dmg")" = "$digest" ] || die 'DMG changed while awaiting notarization'

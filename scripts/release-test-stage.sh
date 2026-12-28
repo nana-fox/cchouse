@@ -4,11 +4,9 @@
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-skip_script_tests=no
 case "$*" in
   --clean|--incremental) ;;
-  "--clean --skip-release-script-tests"|"--incremental --skip-release-script-tests") skip_script_tests=yes ;;
-  *) echo 'usage: release-test-stage.sh --clean|--incremental [--skip-release-script-tests]' >&2; exit 2 ;;
+  *) echo 'usage: release-test-stage.sh --clean|--incremental' >&2; exit 2 ;;
 esac
 : "${CCH_GATEWAY_LIB_DIR:?set the fresh Rust artifact directory}"
 : "${CCHOUSE_HOME:?set a private test data directory}"
@@ -73,10 +71,6 @@ for test_dir in guest-image/tests scripts/tests; do
     exit 1
   fi
 done
-shell_args=(--lane all --fail-fast)
-if [ "$skip_script_tests" = yes ]; then
-  shell_args+=(--exclude scripts/tests/test-install-sh.sh --exclude scripts/tests/test-release.sh)
-fi
 swift_options=(--force-resolved-versions -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)
 # Plugin archive fixtures require a 0644 manifest. Keep the build root private
 # and scope the normal file creation mask to the App build and test processes.
@@ -87,7 +81,7 @@ swift build --build-tests --package-path cli "${swift_options[@]}"
 mkdir "$test_work/t"
 set -m
 # Script tests yield the CPU so the time-limited App and CLI tests keep their pace.
-TMPDIR="$test_work/t" PATH="$test_work:$PATH" CCH_HOSTILE=1 nice -n 10 python3 -I scripts/run-shell-tests.py "${shell_args[@]}" \
+TMPDIR="$test_work/t" PATH="$test_work:$PATH" CCH_HOSTILE=1 nice -n 10 python3 -I scripts/run-shell-tests.py --lane all --fail-fast \
   </dev/null >"$shell_log" 2>&1 &
 shell_pid=$!
 (

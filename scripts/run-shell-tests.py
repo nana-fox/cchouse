@@ -30,7 +30,7 @@ LINUX_LANE_TESTS = frozenset({
     "scripts/tests/test-release-network.sh",
     "scripts/tests/test-release-readme.sh",
     "scripts/tests/test-release-review-evidence.sh",
-    "scripts/tests/test-release-test-skip.sh",
+    "scripts/tests/test-release-record.sh",
     "scripts/tests/test-release-tier.sh",
     "scripts/tests/test-run-shell-tests.sh",
     "guest-image/tests/test-color-scheme.sh",
@@ -254,13 +254,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="print selected test scripts (sorted) without running them",
     )
     parser.add_argument(
-        "--exclude",
-        action="append",
-        default=[],
-        metavar="PATH",
-        help="drop a selected test script (repo-relative); unknown paths are an error",
-    )
-    parser.add_argument(
         "--fail-fast",
         action="store_true",
         help="stop the remaining tests after the first failure",
@@ -295,13 +288,6 @@ def main(argv: list[str]) -> int:
         return 2
 
     selected = filter_by_lane(paths, lane)
-    excluded = {normalize_repo_path(path) for path in args.exclude}
-    unknown = excluded - {normalize_repo_path(path) for path in selected}
-    if unknown:
-        for path in sorted(unknown):
-            print(f"excluded test script not selected: {path}", file=sys.stderr)
-        return 2
-    selected = [path for path in selected if normalize_repo_path(path) not in excluded]
     if args.list:
         for path in sorted(selected):
             print(path)
