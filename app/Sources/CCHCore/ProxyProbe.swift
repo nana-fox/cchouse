@@ -3,7 +3,7 @@ import Foundation
 
 /// Node checks through a SOCKS5 upstream (the gateway's numeric IPv4 proxy: local Xray or a direct node).
 ///
-/// `cch-nethelper` is the only authority (m1-retake-plan.md §2.2 item 4); Swift opens no socket of
+/// `cch-nethelper` is the only authority; Swift opens no socket of
 /// its own. Every check is a *complete* exchange, never a first-byte heuristic:
 /// - `exitIP` → `probe-exit`: SOCKS5 CONNECT by name (remote DNS), a full TLS handshake with
 ///   certificate verification (rustls, system roots), then the HTTPS exit lookup. A local Xray accepts

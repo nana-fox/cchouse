@@ -2,7 +2,7 @@ import Darwin
 import XCTest
 @testable import CCHCore
 
-/// m1-retake-plan.md §1: `layout-version` marker and the refusal to touch old cchouse-cli data.
+/// `layout-version` marker and the refusal to touch old cchouse-cli data.
 final class DataLayoutTests: XCTestCase {
     var base: URL!
     let fm = FileManager.default

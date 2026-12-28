@@ -1,7 +1,6 @@
 # cchouse · 产品交互与 UI 规格（L1 意图与冻结项）
 
-> 唯一真相层级：**L1 意图与冻结项（本文件）** > **L2 状态矩阵（`docs/ux/matrix/*.md|json`，由测试生成）** > **L3 离屏渲染校验与真机截图（`UXSnapshotTests` 只写临时目录，不提交 PNG；真机截图由 `scripts/ux-live-audit.sh` 采集并附在 PR 中）**。
-> 原 `docs/design-demo.html` 已归档为历史概念稿，不再作为开发依据。
+> 唯一真相层级：**L1 意图与冻结项（本文件）** > **L2 状态矩阵（`docs/ux/matrix/*.md`，由测试生成）** > **L3 离屏渲染校验与真机截图（`UXSnapshotTests` 只写临时目录，不提交 PNG；真机截图由 `scripts/ux-live-audit.sh` 采集并附在 PR 中）**。
 >
 > **UI 改动硬流程（四步，缺一不可）**：
 >

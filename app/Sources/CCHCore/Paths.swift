@@ -124,7 +124,7 @@ public struct CCHPaths: Sendable, Equatable {
     }
 }
 
-/// `layout-version` marker + refusal to touch an old `cchouse-cli` tree (m1-retake-plan.md §1).
+/// `layout-version` marker + refusal to touch an old `cchouse-cli` tree.
 ///
 /// The default root `~/Library/Application Support/cchouse/` used to belong to the shell-based
 /// cchouse-cli (`<id>/instance.env`, `front.env`, …). This app must never read, migrate or overwrite

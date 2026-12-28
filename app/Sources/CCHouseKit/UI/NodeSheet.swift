@@ -183,7 +183,7 @@ final class NodeWizard: ObservableObject {
             .store(in: &bag)
     }
 
-    /// The wizard an existing account's 网络 card opens (docs/ux/matrix/overview-actions.*).
+    /// The wizard an existing account's 网络 card opens (docs/ux/matrix/overview-actions.md).
     static func flavor(for mode: NetworkMode, needsBinding: Bool) -> Flavor {
         switch mode {
         case .fixedNode: return needsBinding ? .configure : .replace
@@ -224,7 +224,7 @@ final class NodeWizard: ObservableObject {
         return "当前出口（保持不变）"
     }
 
-    /// Title, warning and ready-page buttons: the same derivation docs/ux/matrix/node-sheet.* is generated from.
+    /// Title, warning and ready-page buttons: the same derivation docs/ux/matrix/node-sheet.md is generated from.
     var canApplyNodeBinding: Bool {
         guard case .replace(let rt) = kind else { return true }
         return rt.canApplyNodeBinding

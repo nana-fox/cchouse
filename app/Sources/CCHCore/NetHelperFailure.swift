@@ -31,7 +31,7 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
     public var message: String
     public var kind: Kind
 
-    /// Code → kind. Includes the codes planned in m1-retake-plan.md §2.1 item 2 (separate upstream /
+    /// Code → kind. Includes codes the helper may add later (separate upstream /
     /// TLS-REALITY / auth / DNS / fake-ip errors) so they light up the right wizard step as soon as
     /// the helper emits them.
     static let codes: [String: Kind] = [

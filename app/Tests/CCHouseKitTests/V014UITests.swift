@@ -13,7 +13,7 @@ final class V014UITests: XCTestCase {
             .appendingPathComponent("../../Sources/CCHouseKit/\(path)").standardizedFileURL, encoding: .utf8)
     }
 
-    /// User-facing wording the app no longer uses (docs/contracts/v0.1.2-plan.md · 统一用词).
+    /// User-facing wording the app no longer uses.
     private let jargon = ["客机", "虚拟机", "宿主机", "底包", "OAuth", "VM"]
 
     func testDesktopUpdateNamesAccountAndBothVersions() {

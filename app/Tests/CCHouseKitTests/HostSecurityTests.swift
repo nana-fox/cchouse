@@ -423,7 +423,7 @@ final class VMShareTests: XCTestCase {
     }
 }
 
-/// Release builds only trust helpers sealed in the .app bundle (m1-retake-plan.md §2.2 item 4).
+/// Release builds only trust helpers sealed in the .app bundle.
 final class HelperLookupTests: XCTestCase {
     func testDevelopmentFallbacksAreDebugOnly() throws {
         let src = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
