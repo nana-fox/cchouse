@@ -230,7 +230,7 @@ final class DesktopOpenWaitTests: XCTestCase {
             let action = DesktopAppAction(work: .upgrading)
             model.desktopActions[ObjectIdentifier(rt)] = action
             do {
-                try await model.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(3)) {
+                try await model.desktopCoordinator.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(3)) {
                     guard recovers else { return } // Fire the deadline without a readiness signal.
                     rt.guest.handle(ready)
                     try? await Task.sleep(until: $0, clock: .continuous)
@@ -251,7 +251,7 @@ final class DesktopOpenWaitTests: XCTestCase {
         model.desktopActions[ObjectIdentifier(rt)] = action
         let started = expectation(description: "subscribed")
         let wait = Task {
-            try await model.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(5)) {
+            try await model.desktopCoordinator.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(5)) {
                 started.fulfill()
                 try? await Task.sleep(until: $0, clock: .continuous)
             }
@@ -267,11 +267,11 @@ final class DesktopOpenWaitTests: XCTestCase {
         try FileManager.default.removeItem(at: marker)
         try await makeReady(f)
         try await wait.value
-        try await model.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(5)) { _ in
+        try await model.desktopCoordinator.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(5)) { _ in
             XCTFail("Already ready")
         }
         do {
-            try await model.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now) { _ in
+            try await model.desktopCoordinator.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now) { _ in
                 XCTFail("Already expired")
             }
             XCTFail("Readiness cannot override the deadline")
@@ -376,7 +376,7 @@ final class DesktopOpenWaitTests: XCTestCase {
         model.desktopActions[ObjectIdentifier(rt)] = action
         let started = expectation(description: "subscribed"), cancelled = expectation(description: "disarmed")
         let wait = Task {
-            try await model.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(20)) {
+            try await model.desktopCoordinator.waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now + .seconds(20)) {
                 started.fulfill()
                 try? await Task.sleep(until: $0, clock: .continuous)
                 if Task.isCancelled { cancelled.fulfill() }

@@ -94,7 +94,7 @@ final class Issue412CoreUXDeadendsTests: XCTestCase {
         _ = altOff.withUnsafeBytes { write(peer, $0.baseAddress!, altOff.count) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        XCTAssertFalse(session.changeDirectory("/home/claude/share/proj"))
+        XCTAssertEqual(session.requestChangeDirectory("/home/claude/share/proj"), .copyCommand("cd '/home/claude/share/proj'"))
         XCTAssertEqual(session.cwd, "/home/claude/share")
         XCTAssertTrue(drainFrames(from: peer, count: 1, timeout: 0.25).isEmpty)
     }

@@ -115,9 +115,6 @@ final class PluginArtifactStoreTests: XCTestCase {
         let local = try await store.addLocal(archiveURL)
         XCTAssertEqual(local.source, .local)
         XCTAssertEqual(try Data(contentsOf: paths.pluginIndexStateFile), broken)
-        let removed = try await store.markRemoving(Self.pluginID)
-        XCTAssertEqual(removed.state, .removing)
-        await assertFailure(.pluginBusy) { _ = try await store.addLocal(archiveURL) }
 
         try FileOps.writeAtomically(broken, to: paths.pluginLibraryFile, mode: 0o600)
         await assertFailure(.settingsUnreadable) { _ = try await store.addLocal(archiveURL) }
@@ -243,6 +240,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         await model.plugins.resumePendingRemovals()
         let removing = try XCTUnwrap(model.plugins.library?.plugins.first)
         XCTAssertEqual(removing.state, .removing)
+        await assertFailure(.pluginBusy) { _ = try await self.store(paths).addLocal(archive) }
         XCTAssertNil(removing.pendingAccounts)
         XCTAssertEqual(revoked, 0)
         XCTAssertNotNil(try PluginSecrets(paths: paths).load(id, plugin: entry.id))

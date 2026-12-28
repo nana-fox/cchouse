@@ -198,7 +198,6 @@ final class NodeWizard: ObservableObject {
 
     var isReplace: Bool { if case .replace = kind { return true }; return false }
     var isSwapRelayOnly: Bool { flavor == .replace && canSwapRelayOnly && replacePath == .swapRelay }
-    private var targetName: String { if case .replace(let rt) = kind { return rt.config.displayName }; return "" }
 
     /// Previous exit IP of the environment being replaced (for swap-relay drift verification).
     var previousExitIP: String? {
@@ -257,13 +256,6 @@ final class NodeWizard: ObservableObject {
         ))
     }
     var title: String { spec.title }
-
-    var targetDisplayName: String { targetName }
-
-    /// Footer 「已锁定入口 IP」: the first hop is pinned to a resolved / given `dial_ip`.
-    var lockedEntry: Bool {
-        firstHop?.dialIP != nil || dial.resolvedIP(for: firstHopDomain) != nil
-    }
 
     /// 新建 with 本机网络: no node at all.
     var createsWithoutNode: Bool { flavor == .new && netMode != .fixedNode }

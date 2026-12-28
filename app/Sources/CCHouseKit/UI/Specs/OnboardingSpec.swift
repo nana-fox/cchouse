@@ -1,7 +1,7 @@
 import Foundation
 
-struct OnboardingSpec: Equatable, Encodable {
-    enum Slide: String, CaseIterable, Identifiable, Codable {
+struct OnboardingSpec: Equatable {
+    enum Slide: String, CaseIterable, Identifiable {
         case isolation
         case network
         case start
@@ -24,19 +24,19 @@ struct OnboardingSpec: Equatable, Encodable {
         }
     }
 
-    enum Surface: String, CaseIterable, Codable {
+    enum Surface: String, CaseIterable {
         case setup
         case welcome
         case guideSheet
     }
 
-    struct Bullet: Equatable, Encodable {
+    struct Bullet: Equatable {
         let icon: String
         let title: String
         let detail: String
     }
 
-    struct NetworkCard: Equatable, Encodable {
+    struct NetworkCard: Equatable {
         let title: String
         let badge: String
         let detail: String

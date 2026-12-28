@@ -1403,12 +1403,6 @@ struct IMEBar: View {
 
 // MARK: 终端
 
-/// What a first `claude` run asks for (Issue #11). Frozen (docs/ux/README.md §4): not shown above the
-/// terminal nor on the 新建账号 ready page — Claude Code's own screen asks for the theme and the login.
-enum ClaudeLoginGuide {
-    static let firstRun = "首次运行 Claude Code 时，在终端按回车接受默认主题，再选择已有的 Claude 订阅账号登录，等待内置浏览器自动打开即可。"
-}
-
 @MainActor
 final class TerminalFontPreference: ObservableObject {
     static let shared = TerminalFontPreference()

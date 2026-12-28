@@ -2099,7 +2099,7 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertEqual(f.runtime.upgradeModifiedPaths, ["/home/claude/.config/openbox/autostart"])
 
             // Clicking retry opens the consolidated confirmation WITHOUT clearing skip/paths yet (N2).
-            f.model.retryAccountUpgrade(for: f.runtime)
+            f.model.desktopCoordinator.retryAccountUpgrade(for: f.runtime)
             XCTAssertEqual(f.runtime.systemUpgradeSkip, .modified)
             XCTAssertEqual(f.runtime.upgradeModifiedPaths, ["/home/claude/.config/openbox/autostart"])
             guard case .desktopOpen(let retryPrompt)? = f.model.dialog else {
@@ -2125,7 +2125,7 @@ final class AccountUpgradeTests: XCTestCase {
                 completion?(.failure(CancellationError()))
                 return true
             }
-            f.model.retryAccountUpgrade(for: f.runtime)
+            f.model.desktopCoordinator.retryAccountUpgrade(for: f.runtime)
             guard case .desktopOpen(let confirmedPrompt)? = f.model.dialog else {
                 return XCTFail("Expected retry prompt again after cancel")
             }

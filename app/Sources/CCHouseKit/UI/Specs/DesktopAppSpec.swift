@@ -1,9 +1,9 @@
 import CCHCore
 import Foundation
 
-struct DesktopAppRowSpec: Equatable, Codable {
-    enum Open: String, Codable { case disabled, progress, reconnect, current, firstInstall, chooseUpdate }
-    enum Exit: String, Codable { case hidden, disabled, available, progress }
+struct DesktopAppRowSpec: Equatable {
+    enum Open: String { case disabled, progress, reconnect, current, firstInstall, chooseUpdate }
+    enum Exit: String { case hidden, disabled, available, progress }
     enum Work: String { case opening, installing, upgrading, exiting }
     enum SpaceFailure: Equatable {
         enum CheckScope: Equatable { case mac, account }
@@ -52,7 +52,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         var reinstall = false
     }
 
-    enum Remedy: Equatable, Codable {
+    enum Remedy: Equatable {
         case bind
         case start
         case restart
@@ -80,31 +80,6 @@ struct DesktopAppRowSpec: Equatable, Codable {
             case .recheckCatalog: "重新检查"
             case .openBrowser: "使用浏览器"
             case .revealUpgradeLog: "查看日志"
-            }
-        }
-
-        func encode(to encoder: Encoder) throws {
-            var container = encoder.singleValueContainer()
-            try container.encode(title)
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            let value = try container.decode(String.self)
-            switch value {
-            case "绑定网络": self = .bind
-            case "启动": self = .start
-            case "重启": self = .restart
-            case "关机": self = .shutdown
-            case "打开": self = .grantDesktop
-            case "导出备份…": self = .exportBackup
-            case "检查更新": self = .checkUpdate
-            case "重试": self = .reload
-            case "重新检查": self = .recheckCatalog
-            case "使用浏览器": self = .openBrowser
-            case "查看日志": self = .revealUpgradeLog
-            default:
-                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown Remedy: \(value)")
             }
         }
     }

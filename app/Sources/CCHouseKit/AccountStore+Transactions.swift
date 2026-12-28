@@ -391,14 +391,6 @@ extension AccountStore {
         }
     }
 
-    func deleteBackupLinkRecord(for id: AccountID, expectedMachineIDB64: String) throws {
-        try withAccountLock {
-            try ensureLayout()
-            try requireWritesOpen()
-            try BackupLinkStore(paths: paths).deleteIfMatches(id, machineIdB64: expectedMachineIDB64)
-        }
-    }
-
     /// Deletes one downloaded copy the user picked and confirmed.
     func deleteBackupLinkCopy(_ copy: BackupLinkDownloadStore.LocalCopy) throws {
         try ensureLayout()

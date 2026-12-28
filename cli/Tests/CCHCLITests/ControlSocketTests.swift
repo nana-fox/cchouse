@@ -619,6 +619,8 @@ final class ControlSocketTests: XCTestCase {
                 guard case .attachV2(_, let confirmed) = try receiveRequest(retry) else { return XCTFail() }
                 let allow = AttachShare.allow(FolderIdentity(dev: 1, ino: 2), readOnly: readOnly)
                 XCTAssertEqual(confirmed.share, answer == "y" ? allow : .skip)
+                XCTAssertEqual(confirmed.cwd, session.cwd)
+                XCTAssertEqual(confirmed.exec, ["pwd"])
                 XCTAssertTrue(IO.writeAll(retry, ControlResponse.error("done", code: "folder_changed")))
                 wait(for: [ended], timeout: 3)
             }
@@ -649,6 +651,7 @@ final class ControlSocketTests: XCTestCase {
                     return XCTFail("Expected direct attach to the chosen account")
                 }
                 XCTAssertEqual(account.rawValue, "chosen")
+                XCTAssertEqual(session.exec, ["claude", "-p", "hi"])
                 XCTAssertEqual(session.env, ["LANG": "C"])
                 XCTAssertTrue(IO.writeAll(peer, error))
                 wait(for: [ended], timeout: 3)
@@ -810,6 +813,7 @@ final class ControlSocketTests: XCTestCase {
             let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
             p.standardInput = terminal
             p.standardOutput = terminal
+            p.standardError = terminal
             let ended = observe(p)
             try p.run()
             defer { killIfRunning(p) }
@@ -818,8 +822,12 @@ final class ControlSocketTests: XCTestCase {
             guard case .attachV2(_, let session) = try receiveRequest(peer) else { return XCTFail("Missing PTY request") }
             XCTAssertTrue(session.tty)
             let modes = Data("\u{1b}[?1049h\u{1b}[>5u\u{1b}[>4;2m".utf8)
-            XCTAssertTrue(IO.writeAll(peer, response(tty: true) + PTYFrame(.window, Data(#"{"bytes":1}"#.utf8)).encoded()
+            let accepted = ControlResponse.ok(["mode": "pty", "caps": AttachV2.baseCaps, "cgroup_reap": false,
+                                               "notice": "已在环境家目录运行"])
+            XCTAssertTrue(IO.writeAll(peer, accepted + PTYFrame(.window, Data(#"{"bytes":1}"#.utf8)).encoded()
                                       + PTYFrame.data(modes).encoded()))
+            let notice = Data("cch: 已在环境家目录运行\r\n".utf8)
+            XCTAssertEqual(try readExactly(master, notice.count), notice)
             let ptyOutput = try readExactly(master, modes.count)
             XCTAssertEqual(ptyOutput, modes)
             XCTAssertTrue(IO.writeAll(master, Data([3, 120])))
@@ -955,15 +963,20 @@ final class ControlSocketTests: XCTestCase {
             var master: Int32 = -1, slave: Int32 = -1
             guard openpty(&master, &slave, nil, nil, nil) == 0 else { throw POSIXError(.ENOTTY) }
             defer { close(master); close(slave) }
-            let p = process(root, ["-T", "--guest-cwd", "/work", "claude", "-p", "hi"],
-                            environment: ["CCH_ACCOUNT": "chosen"])
+            let p = process(root, ["-T", "--guest-cwd", "/work", "claude", "-p", "hi"])
             p.standardError = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
             let ended = observe(p)
             try p.run()
             defer { killIfRunning(p) }
+            let query = try acceptPeer(listener)
+            defer { close(query) }
+            XCTAssertEqual(try receiveRequest(query), .getDefault)
+            XCTAssertTrue(IO.writeAll(query, ControlResponse.ok(["account": "chosen"])))
             let peer = try acceptPeer(listener)
             defer { close(peer) }
-            guard case .attachV2(_, let session) = try receiveRequest(peer) else { return XCTFail("Missing pipe request") }
+            guard case .attachV2(let account, let session) = try receiveRequest(peer) else { return XCTFail("Missing pipe request") }
+            XCTAssertEqual(account.rawValue, "chosen")
+            XCTAssertEqual(session.exec, ["claude", "-p", "hi"])
             XCTAssertFalse(session.tty)
             let accepted = ControlResponse.ok(["mode": "pipe", "caps": AttachV2.baseCaps, "cgroup_reap": false,
                                                "notice": "interactive-only notice"])

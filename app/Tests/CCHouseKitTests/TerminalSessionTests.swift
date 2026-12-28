@@ -460,7 +460,7 @@ final class TerminalSessionTests: XCTestCase {
         // Anything after close: no crash, no bytes, no second release.
         session.send(source: session.view, data: ArraySlice(Array("rm -rf x\r".utf8)))
         session.sizeChanged(source: session.view, newCols: 80, newRows: 24)
-        session.changeDirectory("/tmp")
+        XCTAssertEqual(session.requestChangeDirectory("/tmp"), .opened)
         session.close()
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         XCTAssertTrue(drainPeer().isEmpty)

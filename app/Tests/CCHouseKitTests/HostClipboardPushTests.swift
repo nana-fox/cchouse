@@ -430,8 +430,8 @@ final class HostClipboardPushTests: XCTestCase {
         }
 
         func push(context: ClipboardPolicy.Context? = nil, completion: (() -> Void)? = nil) {
-            model.sendHostClipboard(to: runtime, context: context ?? self.context,
-                                    pasteboard: pasteboard, completion: completion)
+            model.clipboardOAuthCoordinator.sendHostClipboard(to: runtime, context: context ?? self.context,
+                                                             pasteboard: pasteboard, beforePaste: completion)
         }
 
         func copyInTerminal() {

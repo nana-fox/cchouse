@@ -3,7 +3,7 @@ import CCHCore
 import SwiftUI
 
 struct AccountStatusSpec: Equatable {
-    enum Dot: String, Encodable {
+    enum Dot: String {
         case neutral, online, degraded, disconnected
 
         var sidebarColor: Color {

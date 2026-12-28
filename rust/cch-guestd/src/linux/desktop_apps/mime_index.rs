@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     ffi::{CStr, CString},
     fs::{self, File},
     io::{self, Read},
@@ -8,28 +7,21 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
-use serde::Deserialize;
-
-use super::{process, session, store, wire};
+use super::store;
 use crate::linux::{
     fs_safe::{self, DirSync, Replace, TempName},
     plugins::fs as safe_fs,
-    user::GuestUser,
 };
 
 const SYS_APPS_DIR: &str = "/usr/share/applications";
 const LOCAL_APPS_DIR: &str = "/usr/local/share/applications";
 const CLAUDE_DESKTOP_FILE: &CStr = c"com.anthropic.Claude.desktop";
 const MIMEINFO_CACHE_FILE: &CStr = c"mimeinfo.cache";
-const SESSION_JSON_FILE: &CStr = c"session.json";
-const ENVIRON_FILE: &CStr = c"environ";
 
 const MIME_CACHE_HEADER: &str = "[MIME Cache]";
 const CLAUDE_MIME: &str = "x-scheme-handler/claude";
-const CLAUDE_DESKTOP_ID: &str = "com.anthropic.Claude.desktop";
 const CCH_DESKTOP_ID: &str = "cch-desktop.desktop";
 const TARGET_CLAUDE_LINE: &str = "x-scheme-handler/claude=com.anthropic.Claude.desktop;\n";
 const MINIMAL_MIME_CACHE: &str =
@@ -37,8 +29,6 @@ const MINIMAL_MIME_CACHE: &str =
 
 const MAX_DESKTOP_BYTES: u64 = 256 * 1024;
 const MAX_CACHE_BYTES: u64 = 1024 * 1024;
-const MAX_SESSION_BYTES: u64 = 1024;
-const MAX_ENVIRON_BYTES: u64 = 1024 * 1024;
 
 const SYS_TEMP: TempName<'static> = TempName {
     prefix: ".mimeinfo.cache.cch.",
@@ -67,11 +57,6 @@ pub(super) enum DiagCode {
     LocalAppsDirUntrusted,
     LocalMimeCacheUntrusted,
     LocalMimeCacheWriteFailed,
-    UserMimeFileUntrusted,
-    MergedRegistryMismatch,
-    PortalMissingXdgCurrentDesktop,
-    PortalEnvironUnreadable,
-    PermissionStoreResidual,
 }
 
 impl DiagCode {
@@ -92,11 +77,6 @@ impl DiagCode {
             Self::LocalAppsDirUntrusted => "local_apps_dir_untrusted",
             Self::LocalMimeCacheUntrusted => "local_mime_cache_untrusted",
             Self::LocalMimeCacheWriteFailed => "local_mime_cache_write_failed",
-            Self::UserMimeFileUntrusted => "user_mime_file_untrusted",
-            Self::MergedRegistryMismatch => "merged_registry_mismatch",
-            Self::PortalMissingXdgCurrentDesktop => "portal_missing_xdg_current_desktop",
-            Self::PortalEnvironUnreadable => "portal_environ_unreadable",
-            Self::PermissionStoreResidual => "permission_store_residual",
         }
     }
 }
@@ -128,31 +108,21 @@ impl Report {
 pub(super) struct Paths {
     pub(super) sys_apps_dir: PathBuf,
     pub(super) local_apps_dir: PathBuf,
-    pub(super) user_apps_dir: PathBuf,
-    pub(super) user_mimeapps: PathBuf,
     pub(super) entry_path: PathBuf,
     pub(super) real_entry_path: PathBuf,
-    pub(super) session_dir: PathBuf,
-    pub(super) proc_root: PathBuf,
     pub(super) root_uid: u32,
     pub(super) root_gid: u32,
-    pub(super) user_uid: u32,
 }
 
 impl Paths {
-    pub(super) fn system(user: &GuestUser) -> Self {
+    pub(super) fn system() -> Self {
         Self {
             sys_apps_dir: PathBuf::from(SYS_APPS_DIR),
             local_apps_dir: PathBuf::from(LOCAL_APPS_DIR),
-            user_apps_dir: user.home.join(".local/share/applications"),
-            user_mimeapps: user.home.join(".config/mimeapps.list"),
             entry_path: PathBuf::from(store::ENTRY),
             real_entry_path: PathBuf::from(store::REAL_ENTRY),
-            session_dir: session::user_runtime(user).join("cch-desktop"),
-            proc_root: PathBuf::from("/proc"),
             root_uid: 0,
             root_gid: 0,
-            user_uid: user.uid(),
         }
     }
 }
@@ -178,23 +148,11 @@ pub(super) trait WriteGate {
     fn begin_write(&self) -> Option<WriteGuard<'_>>;
 }
 
-pub(super) fn reconcile_system(
-    user: &GuestUser,
-    installed: bool,
-    gate: &dyn WriteGate,
-) -> Report {
-    let paths = Paths::system(user);
-    reconcile(&paths, installed, gate, &|| {
-        probe_permission_store_system(user)
-    })
+pub(super) fn reconcile_system(installed: bool, gate: &dyn WriteGate) -> Report {
+    reconcile(&Paths::system(), installed, gate)
 }
 
-pub(super) fn reconcile(
-    paths: &Paths,
-    installed: bool,
-    gate: &dyn WriteGate,
-    permission_store_probe: &dyn Fn() -> Option<bool>,
-) -> Report {
+pub(super) fn reconcile(paths: &Paths, installed: bool, gate: &dyn WriteGate) -> Report {
     let mut report = Report::default();
 
     if !gate.is_open() {
@@ -235,19 +193,6 @@ pub(super) fn reconcile(
     // Step 2 (I-18): Clean conflicting cch-desktop.desktop from /usr/local/share/applications/mimeinfo.cache.
     let local_action = clean_local_mime_cache(paths, gate, &mut report);
     report.local_action = Some(local_action);
-
-    // Step 3 (I-18): Read-only merged registration diagnostic (only check strict singleton when installed).
-    if installed {
-        check_merged_registration(paths, &mut report);
-    }
-
-    // Step 4 (I-18): Portal /proc/<pid>/environ & PermissionStore read-only diagnostics.
-    if let Some(portal_pid) = read_verified_portal_pid(paths) {
-        check_portal_environ(paths, portal_pid, &mut report);
-        if let Some(true) = permission_store_probe() {
-            report.diag(DiagCode::PermissionStoreResidual);
-        }
-    }
 
     report
 }
@@ -845,263 +790,6 @@ fn edit_strip_cch_desktop(current: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-fn read_optional_regular_utf8(
-    parent_path: &Path,
-    leaf_name: &CStr,
-    max_bytes: u64,
-) -> Result<Option<String>, ()> {
-    let dir = match safe_fs::open_absolute(parent_path) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    let file = match fs_safe::open_leaf(&dir, leaf_name) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    let meta = file.metadata().map_err(|_| ())?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return Err(());
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(());
-    }
-    String::from_utf8(bytes).map(Some).map_err(|_| ())
-}
-
-fn parse_mime_section_entries(content: &str, target_section: &str, mime: &str) -> Vec<String> {
-    let mut entries = Vec::new();
-    let mut in_section = false;
-    for raw in content.split('\n') {
-        let body = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = body.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(header) = is_section_header(body) {
-            in_section = header == target_section;
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        if let Some((key, val)) = body.split_once('=')
-            && key.trim() == mime
-        {
-            for item in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                entries.push(item.to_owned());
-            }
-        }
-    }
-    entries
-}
-
-fn check_merged_registration(paths: &Paths, report: &mut Report) {
-    let mut registered = BTreeSet::new();
-
-    for cache_dir in [
-        &paths.sys_apps_dir,
-        &paths.local_apps_dir,
-        &paths.user_apps_dir,
-    ] {
-        match read_optional_regular_utf8(cache_dir, MIMEINFO_CACHE_FILE, MAX_CACHE_BYTES) {
-            Ok(Some(content)) => {
-                for id in parse_mime_section_entries(&content, MIME_CACHE_HEADER, CLAUDE_MIME) {
-                    registered.insert(id);
-                }
-            }
-            Ok(None) => {}
-            Err(()) => {
-                if cache_dir == &paths.user_apps_dir {
-                    report.diag(DiagCode::UserMimeFileUntrusted);
-                }
-            }
-        }
-    }
-
-    if let (Some(parent), Some(name)) = (
-        paths.user_mimeapps.parent(),
-        paths
-            .user_mimeapps
-            .file_name()
-            .and_then(|n| CString::new(n.as_bytes()).ok()),
-    ) {
-        match read_optional_regular_utf8(parent, &name, MAX_CACHE_BYTES) {
-            Ok(Some(content)) => {
-                for id in
-                    parse_mime_section_entries(&content, "[Added Associations]", CLAUDE_MIME)
-                {
-                    registered.insert(id);
-                }
-                for id in
-                    parse_mime_section_entries(&content, "[Removed Associations]", CLAUDE_MIME)
-                {
-                    registered.remove(&id);
-                }
-            }
-            Ok(None) => {}
-            Err(()) => report.diag(DiagCode::UserMimeFileUntrusted),
-        }
-    }
-
-    let expected = BTreeSet::from([CLAUDE_DESKTOP_ID.to_owned()]);
-    if registered != expected {
-        report.diag(DiagCode::MergedRegistryMismatch);
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SessionRecord {
-    token: String,
-    #[allow(dead_code)]
-    keyring: bool,
-    portal: i32,
-    #[allow(dead_code)]
-    gtk: i32,
-    #[allow(dead_code)]
-    secret: i32,
-    #[allow(dead_code)]
-    dbus: i32,
-    #[allow(dead_code)]
-    ibus: i32,
-}
-
-fn read_verified_portal_pid(paths: &Paths) -> Option<i32> {
-    let dir = safe_fs::open_absolute(&paths.session_dir).ok()?;
-    let dir_meta = dir.metadata().ok()?;
-    if !dir_meta.is_dir()
-        || dir_meta.uid() != paths.user_uid
-        || dir_meta.mode() & 0o7777 != 0o700
-    {
-        return None;
-    }
-    let file = fs_safe::open_leaf(&dir, SESSION_JSON_FILE).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file()
-        || meta.uid() != paths.user_uid
-        || meta.mode() & 0o7777 != 0o600
-        || meta.len() > MAX_SESSION_BYTES
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_SESSION_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_SESSION_BYTES {
-        return None;
-    }
-    let record: SessionRecord = serde_json::from_slice(&bytes).ok()?;
-    if !wire::hex(&record.token, 32) || record.portal < 1 {
-        return None;
-    }
-    let proc_dir = paths.proc_root.join(record.portal.to_string());
-    let proc_meta = fs::metadata(&proc_dir).ok()?;
-    if !proc_meta.is_dir() || proc_meta.uid() != paths.user_uid {
-        return None;
-    }
-    let exe = fs::read_link(proc_dir.join("exe")).ok()?;
-    if exe.file_name().is_none_or(|name| name != "xdg-desktop-portal") {
-        return None;
-    }
-    if paths.proc_root == Path::new("/proc") {
-        let group = process::cgroup(record.portal).ok()?;
-        if process::under(&group, &process::slice(paths.user_uid)) {
-            return None;
-        }
-    }
-    Some(record.portal)
-}
-
-fn check_portal_environ(paths: &Paths, portal_pid: i32, report: &mut Report) {
-    let proc_dir_path = paths.proc_root.join(portal_pid.to_string());
-    let Ok(proc_dir) = safe_fs::open_absolute(&proc_dir_path) else {
-        report.diag(DiagCode::PortalEnvironUnreadable);
-        return;
-    };
-    let Ok(file) = fs_safe::open_leaf(&proc_dir, ENVIRON_FILE) else {
-        report.diag(DiagCode::PortalEnvironUnreadable);
-        return;
-    };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_ENVIRON_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MAX_ENVIRON_BYTES
-    {
-        report.diag(DiagCode::PortalEnvironUnreadable);
-        return;
-    }
-    if !environ_has_openbox_desktop(&bytes) {
-        report.diag(DiagCode::PortalMissingXdgCurrentDesktop);
-    }
-}
-
-fn environ_has_openbox_desktop(environ: &[u8]) -> bool {
-    environ
-        .split(|&byte| byte == 0)
-        .any(|entry| entry == b"XDG_CURRENT_DESKTOP=Openbox")
-}
-
-/// Read-only bounded query of `xdg-permission-store` for `desktop-used-apps` / `x-scheme-handler/claude`.
-/// Returns `Some(true)` if a non-`cch-desktop` preference exists, `Some(false)` if clean, or `None` on probe error.
-fn probe_permission_store_system(user: &GuestUser) -> Option<bool> {
-    if !Path::new("/usr/bin/busctl").is_file() {
-        return None;
-    }
-    let output = session::user_command(user, "/usr/bin/timeout")
-        .args([
-            "2",
-            "/usr/bin/busctl",
-            "--user",
-            "--json=short",
-            "call",
-            "org.freedesktop.impl.portal.PermissionStore",
-            "/org/freedesktop/impl/portal/PermissionStore",
-            "org.freedesktop.impl.portal.PermissionStore",
-            "Lookup",
-            "ss",
-            "desktop-used-apps",
-            CLAUDE_MIME,
-        ])
-        .stdout(Stdio::piped())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        // NotFound / No table / service unavailable is normal when no preference is stored.
-        return Some(false);
-    }
-    parse_permission_store_lookup(&output.stdout)
-}
-
-/// Parses `busctl --json=short call ... PermissionStore.Lookup` output (`{"type":"a{sas}v","data":[{...}, ...]}`).
-/// Returns `Some(true)` when any stored preference for `x-scheme-handler/claude` chooses an app other than `cch-desktop`.
-fn parse_permission_store_lookup(stdout: &[u8]) -> Option<bool> {
-    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
-    let perms_map = value.get("data")?.as_array()?.first()?.as_object()?;
-    for entry in perms_map.values() {
-        let Some(chosen) = entry
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|item| item.as_str())
-        else {
-            continue;
-        };
-        let normalized = chosen.strip_suffix(".desktop").unwrap_or(chosen);
-        if !normalized.is_empty() && normalized != "cch-desktop" {
-            return Some(true);
-        }
-    }
-    Some(false)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1149,38 +837,20 @@ mod tests {
 
             let sys_apps_dir = root.join("usr/share/applications");
             let local_apps_dir = root.join("usr/local/share/applications");
-            let user_apps_dir = root.join("home/user/.local/share/applications");
-            let user_config_dir = root.join("home/user/.config");
             let bin_dir = root.join("usr/bin");
-            let session_dir = root.join("run/user/cch-desktop");
-            let proc_root = root.join("proc");
 
-            for dir in [
-                &sys_apps_dir,
-                &local_apps_dir,
-                &user_apps_dir,
-                &user_config_dir,
-                &bin_dir,
-                &proc_root,
-            ] {
+            for dir in [&sys_apps_dir, &local_apps_dir, &bin_dir] {
                 fs::create_dir_all(dir).unwrap();
                 fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
             }
-            fs::create_dir_all(&session_dir).unwrap();
-            fs::set_permissions(&session_dir, Permissions::from_mode(0o700)).unwrap();
 
             let paths = Paths {
                 sys_apps_dir,
                 local_apps_dir,
-                user_apps_dir,
-                user_mimeapps: user_config_dir.join("mimeapps.list"),
                 entry_path: bin_dir.join("claude-desktop"),
                 real_entry_path: bin_dir.join("claude-desktop.cch-real"),
-                session_dir,
-                proc_root,
                 root_uid: uid,
                 root_gid: gid,
-                user_uid: uid,
             };
             Self { root, paths }
         }
@@ -1210,30 +880,6 @@ mod tests {
         fn local_cache_path(&self) -> PathBuf {
             self.paths.local_apps_dir.join("mimeinfo.cache")
         }
-
-        fn setup_portal(&self, pid: i32, environ: &[u8]) {
-            let session_json = self.paths.session_dir.join("session.json");
-            let body = serde_json::json!({
-                "token": "a".repeat(32),
-                "keyring": true,
-                "portal": pid,
-                "gtk": pid + 1,
-                "secret": pid + 2,
-                "dbus": pid + 3,
-                "ibus": pid + 4,
-            });
-            fs::write(&session_json, serde_json::to_vec(&body).unwrap()).unwrap();
-            fs::set_permissions(&session_json, Permissions::from_mode(0o600)).unwrap();
-
-            let proc_pid = self.paths.proc_root.join(pid.to_string());
-            fs::create_dir_all(&proc_pid).unwrap();
-            fs::set_permissions(&proc_pid, Permissions::from_mode(0o755)).unwrap();
-            let fake_portal_bin = self.root.join("usr/libexec/xdg-desktop-portal");
-            fs::create_dir_all(fake_portal_bin.parent().unwrap()).unwrap();
-            fs::write(&fake_portal_bin, b"").unwrap();
-            symlink(&fake_portal_bin, proc_pid.join("exe")).unwrap();
-            fs::write(proc_pid.join("environ"), environ).unwrap();
-        }
     }
 
     impl Drop for Fixture {
@@ -1254,7 +900,7 @@ mod tests {
         )
         .unwrap();
         fx.write_desktop("[Desktop Entry]\nName=Claude\nExec=/var/evil %U\n");
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryInvalidExec));
         assert_eq!(report.sys_action, Some(CacheAction::Written));
         assert_eq!(
@@ -1269,7 +915,7 @@ mod tests {
         fx.write_desktop(
             "[Desktop Entry]\nName=Claude\nExec=\"claude-desktop\" %u\nDBusActivatable = True \r\n",
         );
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(
             report
                 .diagnostics
@@ -1283,7 +929,7 @@ mod tests {
         fx.install_valid_claude();
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         fs::write(&fx.paths.entry_path, b"#!/bin/sh\nexec /bin/evil \"$@\"\n").unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::WrapperMismatch));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1296,7 +942,7 @@ mod tests {
         fs::write(&decoy, store::ENTRY_WRAPPER).unwrap();
         fs::remove_file(&fx.paths.entry_path).unwrap();
         symlink(&decoy, &fx.paths.entry_path).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::WrapperUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1306,7 +952,7 @@ mod tests {
         fx.install_valid_claude();
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         fs::remove_file(&fx.paths.real_entry_path).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::DiversionMissing));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1324,7 +970,7 @@ mod tests {
         let desktop = fx.paths.sys_apps_dir.join("com.anthropic.Claude.desktop");
         fs::remove_file(&desktop).unwrap();
         symlink(&target, &desktop).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1335,7 +981,7 @@ mod tests {
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         let desktop = fx.paths.sys_apps_dir.join("com.anthropic.Claude.desktop");
         fs::hard_link(&desktop, fx.root.join("extra-link.desktop")).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1391,7 +1037,7 @@ mod tests {
         fs::write(&outside, b"do-not-touch\n").unwrap();
         symlink(&outside, fx.sys_cache_path()).unwrap();
 
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert_eq!(report.writes, 0);
         assert!(report.diagnostics.contains(&DiagCode::SysMimeCacheUntrusted));
@@ -1404,7 +1050,7 @@ mod tests {
         fs::write(fx.sys_cache_path(), b"[MIME Cache]\ntext/html=chromium.desktop;\n").unwrap();
         fs::hard_link(fx.sys_cache_path(), fx.root.join("mime-hardlink")).unwrap();
 
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert_eq!(report.writes, 0);
         assert!(report.diagnostics.contains(&DiagCode::SysMimeCacheUntrusted));
@@ -1422,7 +1068,7 @@ mod tests {
         let initial = "# header comment\n[MIME Cache]\ntext/html=chromium.desktop;\nimage/png=viewer.desktop;\n\n[Other Section]\nx-scheme-handler/claude=untouched.desktop;\n";
         fs::write(fx.sys_cache_path(), initial).unwrap();
 
-        let first = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let first = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(first.sys_action, Some(CacheAction::Written));
         assert_eq!(first.writes, 1);
         assert!(first.diagnostics.is_empty());
@@ -1432,14 +1078,14 @@ mod tests {
         assert_eq!(meta1.mode() & 0o7777, 0o644);
 
         // Second run must be completely zero-write (same inode and 0 writes).
-        let second = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let second = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(second.sys_action, Some(CacheAction::Unchanged));
         assert_eq!(second.writes, 0);
         let meta2 = fs::symlink_metadata(fx.sys_cache_path()).unwrap();
         assert_eq!(meta1.ino(), meta2.ino());
 
         // Uninstall cleanup on mixed file preserves all other lines byte-for-byte.
-        let uninstall = reconcile(&fx.paths, false, &OPEN_GATE, &|| Some(false));
+        let uninstall = reconcile(&fx.paths, false, &OPEN_GATE);
         assert_eq!(uninstall.sys_action, Some(CacheAction::Written));
         assert_eq!(uninstall.writes, 1);
         assert_eq!(fs::read_to_string(fx.sys_cache_path()).unwrap(), initial);
@@ -1447,7 +1093,7 @@ mod tests {
         // Fresh install creates minimal file; uninstall deletes minimal file completely.
         let fx_min = Fixture::new("i17-minimal");
         fx_min.install_valid_claude();
-        let created = reconcile(&fx_min.paths, true, &OPEN_GATE, &|| Some(false));
+        let created = reconcile(&fx_min.paths, true, &OPEN_GATE);
         assert_eq!(created.sys_action, Some(CacheAction::Written));
         assert_eq!(created.writes, 1);
         assert_eq!(
@@ -1455,24 +1101,24 @@ mod tests {
             MINIMAL_MIME_CACHE
         );
         let meta_a = fs::symlink_metadata(fx_min.sys_cache_path()).unwrap();
-        let noop = reconcile(&fx_min.paths, true, &OPEN_GATE, &|| Some(false));
+        let noop = reconcile(&fx_min.paths, true, &OPEN_GATE);
         assert_eq!(noop.writes, 0);
         assert_eq!(meta_a.ino(), fs::symlink_metadata(fx_min.sys_cache_path()).unwrap().ino());
 
-        let removed = reconcile(&fx_min.paths, false, &OPEN_GATE, &|| Some(false));
+        let removed = reconcile(&fx_min.paths, false, &OPEN_GATE);
         assert_eq!(removed.sys_action, Some(CacheAction::Removed));
         assert_eq!(removed.writes, 1);
         assert!(!fx_min.sys_cache_path().exists());
 
         // Second uninstall on already-absent file does 0 writes.
-        let removed_again = reconcile(&fx_min.paths, false, &OPEN_GATE, &|| Some(false));
+        let removed_again = reconcile(&fx_min.paths, false, &OPEN_GATE);
         assert_eq!(removed_again.sys_action, Some(CacheAction::Unchanged));
         assert_eq!(removed_again.writes, 0);
     }
 
-    // I-18: Local conflict cleanup, merged registration uniqueness, Portal environ, and PermissionStore diagnostics.
+    // I-18: Local conflict cleanup.
     #[test]
-    fn i18_cleans_local_conflict_and_reports_merged_portal_and_permission_store_diagnostics() {
+    fn i18_cleans_local_conflict_preserving_other_handlers() {
         // 1a. Local mimeinfo.cache with only cch-desktop.desktop; is removed cleanly.
         let fx = Fixture::new("i18-local-remove");
         fx.install_valid_claude();
@@ -1486,7 +1132,7 @@ mod tests {
         fs::write(&cch_desktop, "[Desktop Entry]\nName=cch\n").unwrap();
         let cch_ino = fs::symlink_metadata(&cch_desktop).unwrap().ino();
 
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.local_action, Some(CacheAction::Removed));
         assert!(!fx.local_cache_path().exists());
         assert!(report.diagnostics.is_empty());
@@ -1500,87 +1146,12 @@ mod tests {
             "[MIME Cache]\ntext/plain=editor.desktop;\nx-scheme-handler/claude=cch-desktop.desktop;extra.desktop;\n",
         )
         .unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.local_action, Some(CacheAction::Written));
         assert_eq!(
             fs::read_to_string(fx.local_cache_path()).unwrap(),
             "[MIME Cache]\ntext/plain=editor.desktop;\nx-scheme-handler/claude=extra.desktop;\n"
         );
-        // Because extra.desktop remains registered alongside com.anthropic.Claude.desktop, merged diagnostic fires.
-        assert!(
-            report
-                .diagnostics
-                .contains(&DiagCode::MergedRegistryMismatch)
-        );
-
-        // 2. User-dir dual registration and Portal missing XDG_CURRENT_DESKTOP=Openbox + PermissionStore residual.
-        let fx = Fixture::new("i18-diag");
-        fx.install_valid_claude();
-        let user_cache = fx.paths.user_apps_dir.join("mimeinfo.cache");
-        fs::write(
-            &user_cache,
-            "[MIME Cache]\nx-scheme-handler/claude=custom-claude.desktop;\n",
-        )
-        .unwrap();
-        let user_cache_before = fs::read(&user_cache).unwrap();
-        fx.setup_portal(4242, b"HOME=/home/claude\0DISPLAY=:0\0");
-
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(true));
-        assert!(
-            report
-                .diagnostics
-                .contains(&DiagCode::MergedRegistryMismatch)
-        );
-        assert!(
-            report
-                .diagnostics
-                .contains(&DiagCode::PortalMissingXdgCurrentDesktop)
-        );
-        assert!(
-            report
-                .diagnostics
-                .contains(&DiagCode::PermissionStoreResidual)
-        );
-        // Never writes under user home!
-        assert_eq!(fs::read(&user_cache).unwrap(), user_cache_before);
-
-        // 3. Healthy Portal environ + clean user dir + clean PermissionStore -> zero diagnostics.
-        let fx = Fixture::new("i18-healthy");
-        fx.install_valid_claude();
-        fx.setup_portal(
-            4243,
-            b"HOME=/home/claude\0XDG_CURRENT_DESKTOP=Openbox\0DISPLAY=:0\0",
-        );
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
-        assert!(report.diagnostics.is_empty());
-
-        // 4. ~/.config/mimeapps.list [Removed Associations] removing Claude triggers MergedRegistryMismatch.
-        fs::write(
-            &fx.paths.user_mimeapps,
-            "[Removed Associations]\nx-scheme-handler/claude=com.anthropic.Claude.desktop;\n",
-        )
-        .unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
-        assert!(
-            report
-                .diagnostics
-                .contains(&DiagCode::MergedRegistryMismatch)
-        );
-    }
-
-    #[test]
-    fn permission_store_lookup_parser_detects_non_cch_desktop_residuals() {
-        let residual = br#"{"type":"a{sas}v","data":[{"":["com.anthropic.Claude","1","3"]},{"type":"b","data":false}]}"#;
-        assert_eq!(parse_permission_store_lookup(residual), Some(true));
-
-        let clean = br#"{"type":"a{sas}v","data":[{"":["cch-desktop","1","3"]},{"type":"b","data":false}]}"#;
-        assert_eq!(parse_permission_store_lookup(clean), Some(false));
-
-        let clean_suffix = br#"{"type":"a{sas}v","data":[{"":["cch-desktop.desktop","1","3"]},{"type":"b","data":false}]}"#;
-        assert_eq!(parse_permission_store_lookup(clean_suffix), Some(false));
-
-        let empty = br#"{"type":"a{sas}v","data":[{},{"type":"b","data":false}]}"#;
-        assert_eq!(parse_permission_store_lookup(empty), Some(false));
     }
 
     // I-17 / I-19 Gate: zero writes when gate is closed.
@@ -1594,7 +1165,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = reconcile(&fx.paths, true, &CLOSED_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &CLOSED_GATE);
         assert_eq!(report.writes, 0);
         assert_eq!(report.sys_action, Some(CacheAction::GateBlocked));
         assert_eq!(report.local_action, Some(CacheAction::GateBlocked));
@@ -1604,12 +1175,12 @@ mod tests {
     }
 
     #[test]
-    fn i16_i17_i18_reject_wrong_uid_world_writable_dir_oversized_invalid_utf8_and_added_assoc() {
+    fn i16_i17_i18_reject_wrong_uid_world_writable_dir_oversized_and_invalid_utf8() {
         // World-writable /usr/share/applications -> refused without creating mimeinfo.cache.
         let fx = Fixture::new("dir-mode");
         fx.install_valid_claude();
         fs::set_permissions(&fx.paths.sys_apps_dir, Permissions::from_mode(0o777)).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert!(report.diagnostics.contains(&DiagCode::SysAppsDirUntrusted));
         assert!(!fx.sys_cache_path().exists());
@@ -1619,7 +1190,7 @@ mod tests {
         let mut fx = Fixture::new("wrong-uid");
         fx.install_valid_claude();
         fx.paths.root_uid = fx.paths.root_uid.wrapping_add(1);
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.sys_action, Some(CacheAction::Refused));
         assert!(report.diagnostics.contains(&DiagCode::SysAppsDirUntrusted));
         assert!(!fx.sys_cache_path().exists());
@@ -1633,7 +1204,7 @@ mod tests {
             "x".repeat(MAX_DESKTOP_BYTES as usize)
         );
         fx.write_desktop(&big);
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
         assert!(!fx.sys_cache_path().exists());
 
@@ -1643,7 +1214,7 @@ mod tests {
             b"[Desktop Entry]\nExec=/usr/bin/claude-desktop\n\xff\xfe\n",
         )
         .unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryInvalidUtf8));
         assert!(!fx.sys_cache_path().exists());
 
@@ -1657,27 +1228,12 @@ mod tests {
         )
         .unwrap();
         symlink(&outside, fx.local_cache_path()).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.local_action, Some(CacheAction::Refused));
         assert!(report.diagnostics.contains(&DiagCode::LocalMimeCacheUntrusted));
         assert_eq!(
             fs::read_to_string(&outside).unwrap(),
             "[MIME Cache]\nx-scheme-handler/claude=cch-desktop.desktop;\n"
-        );
-
-        // ~/.config/mimeapps.list [Added Associations] introducing second handler -> MergedRegistryMismatch.
-        let fx = Fixture::new("added-assoc");
-        fx.install_valid_claude();
-        fs::write(
-            &fx.paths.user_mimeapps,
-            "[Added Associations]\nx-scheme-handler/claude=other.desktop;\n",
-        )
-        .unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
-        assert!(
-            report
-                .diagnostics
-                .contains(&DiagCode::MergedRegistryMismatch)
         );
     }
 
@@ -1690,7 +1246,7 @@ mod tests {
             fx.write_desktop(&format!(
                 "[Desktop Entry]\nExec=/usr/bin/claude-desktop %u\nDBusActivatable={bad_val}\n"
             ));
-            let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+            let report = reconcile(&fx.paths, true, &OPEN_GATE);
             assert!(
                 report
                     .diagnostics
@@ -1707,7 +1263,7 @@ mod tests {
         fx.write_desktop(
             "[Desktop Entry]\nExec=/usr/bin/claude-desktop %u\nDBusActivatable=0\n",
         );
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert_eq!(report.sys_action, Some(CacheAction::Written));
         assert!(report.diagnostics.is_empty());
         assert_eq!(
@@ -1724,7 +1280,7 @@ mod tests {
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         let desktop = fx.paths.sys_apps_dir.join("com.anthropic.Claude.desktop");
         fs::set_permissions(&desktop, Permissions::from_mode(0o664)).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::DesktopEntryUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1734,7 +1290,7 @@ mod tests {
         fx.install_valid_claude();
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         fs::set_permissions(&fx.paths.entry_path, Permissions::from_mode(0o775)).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::WrapperUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());
@@ -1744,7 +1300,7 @@ mod tests {
         fx.install_valid_claude();
         fs::write(fx.sys_cache_path(), MINIMAL_MIME_CACHE).unwrap();
         fs::hard_link(&fx.paths.entry_path, fx.root.join("wrapper-hardlink")).unwrap();
-        let report = reconcile(&fx.paths, true, &OPEN_GATE, &|| Some(false));
+        let report = reconcile(&fx.paths, true, &OPEN_GATE);
         assert!(report.diagnostics.contains(&DiagCode::WrapperUntrusted));
         assert_eq!(report.sys_action, Some(CacheAction::Removed));
         assert!(!fx.sys_cache_path().exists());

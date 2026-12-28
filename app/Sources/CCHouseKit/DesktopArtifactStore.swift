@@ -126,14 +126,6 @@ struct DesktopArtifactStore: Sendable {
         return try withExtendedLifetime(lock) { try body(apps) }
     }
 
-    func fetchIndex(deadline: ContinuousClock.Instant) async throws -> DesktopAppIndex {
-        let data = try await https.desktop(url: DesktopAppIndex.officialURL, limit: DesktopAppIndex.maxBytes,
-                                           deadline: deadline)
-        try Task.checkCancellation()
-        guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
-        return try accept(data)
-    }
-
     func accept(_ envelope: Data) throws -> DesktopAppIndex {
         let index = try DesktopAppIndex.verify(envelope, keys: keys, now: now())
         return try locked { apps in
@@ -213,24 +205,6 @@ struct DesktopArtifactStore: Sendable {
             }
             for (name, directory) in directories { try Self.remove(name, directory: directory, from: root) }
             try save(.init(), in: apps)
-        }
-    }
-
-    func sweepOrphans() throws {
-        try locked { apps in
-            let library = try readLibrary(in: apps)
-            guard var protected = try referencedBundles() else { return }
-            protected.formUnion(library.entries.flatMap { $0.bundles.map(\.digest) })
-            guard let root = try apps.openDirectory("sha256", mode: 0o755) else { return }
-            for bytes in try root.names(limit: 65_536) {
-                let name = String(decoding: bytes, as: UTF8.self)
-                guard PluginRules.validDigest(name), !protected.contains(name),
-                      let directory = try root.openDirectory(name),
-                      flock(directory.fd, LOCK_EX | LOCK_NB) == 0 else { continue }
-                let info = try PluginFiles.stat(directory.fd)
-                guard info.st_uid == geteuid(), [0o555, 0o700].contains(info.st_mode & 0o7777) else { continue }
-                try Self.remove(name, directory: directory, from: root)
-            }
         }
     }
 

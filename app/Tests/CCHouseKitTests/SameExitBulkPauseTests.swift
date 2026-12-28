@@ -75,7 +75,7 @@ final class SameExitBulkPauseTests: XCTestCase {
         makeOnline(rt3)
         makeOnline(rt4)
 
-        XCTAssertTrue(model.otherOnlineFixedRuntimesSharingExitIP("198.51.100.10", excluding: rt1.id).isEmpty)
+        XCTAssertTrue(model.networkPolicyCoordinator.otherOnlineFixedRuntimesSharingExitIP("198.51.100.10", excluding: rt1.id).isEmpty)
 
         model.requestFlagExitIP("198.51.100.10", reason: .kyc, from: rt1)
         XCTAssertNil(model.dialog, "no confirmation prompt when no other online environment shares the IP")
@@ -119,7 +119,7 @@ final class SameExitBulkPauseTests: XCTestCase {
         // stoppedPeer stays stopped
         makeOnline(otherIP)
 
-        let detected = model.otherOnlineFixedRuntimesSharingExitIP(sharedIP, excluding: src.id)
+        let detected = model.networkPolicyCoordinator.otherOnlineFixedRuntimesSharingExitIP(sharedIP, excluding: src.id)
         XCTAssertEqual(Set(detected.map(\.id)), Set([peerA.id, peerB.id]))
 
         model.requestFlagExitIP(sharedIP, reason: .banned, from: src)

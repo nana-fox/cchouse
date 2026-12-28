@@ -261,7 +261,7 @@ final class TerminalFolderMenuTests: XCTestCase {
         XCTAssertEqual(message, "无法进入「odd」，终端仍在原目录")
         XCTAssertNil(model.toast)
         for path in ["/home/claude/share/a\rb", "/home/claude/share/a\u{0}b"] {
-            XCTAssertFalse(rt.terminal.changeDirectory(path))
+            XCTAssertEqual(rt.terminal.requestChangeDirectory(path), .invalidPath)
         }
         XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
         XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "nothing reaches the shell")

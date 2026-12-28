@@ -22,7 +22,6 @@ struct CLIInstaller {
     static let systemLink = "/usr/local/bin/cch"
     static var userLink: String { NSHomeDirectory() + "/.local/bin/cch" }
     static let systemClaudeLink = "/usr/local/bin/cch-claude"
-    static var userClaudeLink: String { NSHomeDirectory() + "/.local/bin/cch-claude" }
 
     static func claudeLink(for cchLink: String) -> String {
         ((cchLink as NSString).deletingLastPathComponent as NSString).appendingPathComponent("cch-claude")

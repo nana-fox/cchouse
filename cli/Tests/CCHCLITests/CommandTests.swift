@@ -119,7 +119,7 @@ final class CommandTests: XCTestCase {
     func testVersionUnknownOptionsSubcommandHelpAndCCHTTYScope() throws {
         XCTAssertEqual(try Command.parse(["--version"]).get(), .version)
         XCTAssertEqual(try Command.parse(["-v"]).get(), .version)
-        XCTAssertNil(Command.version.request(cols: 80, rows: 24, cwd: nil))
+        XCTAssertNil(Command.version.request())
 
         for unknown in [["--unknown"], ["-x"], ["start", "--foo"], ["list", "--foo"], ["use", "--foo"]] {
             if case .failure(.invalidOption(let message)) = Command.parse(unknown) {
@@ -332,21 +332,22 @@ final class CommandTests: XCTestCase {
         // Accounts literally named `use` / `claude` stay reachable through `attach`.
         XCTAssertEqual(try Command.parse(["attach", "claude"]).get(), .attach(id("claude"), exec: []))
 
-        XCTAssertEqual(Command.use(id("cc01")).request(cols: 80, rows: 24, cwd: nil), .setDefault(id("cc01")))
-        XCTAssertEqual(Command.use(nil).request(cols: 80, rows: 24, cwd: nil), .getDefault)
-        XCTAssertEqual(Command.claude(["-c"]).request(cols: 80, rows: 24, cwd: nil), .getDefault)
-        let attach = Command.claudeAttach(id("cc01"), args: ["-c"], cols: 120, rows: 40, cwd: "/Users/x/p")
-        XCTAssertEqual(attach, .attach(id("cc01"), cols: 120, rows: 40, cwd: "/Users/x/p", exec: ["claude", "-c"]))
-        XCTAssertEqual(try ControlRequest.parse(attach.line().dropLast()).get(), attach)
+        XCTAssertEqual(Command.use(id("cc01")).request(), .setDefault(id("cc01")))
+        XCTAssertEqual(Command.use(nil).request(), .getDefault)
         XCTAssertEqual(try ControlRequest.parse(ControlRequest.setDefault(id("cc01")).line().dropLast()).get(), .setDefault(id("cc01")))
     }
 
     func testRequestCarriesCwdAndClampsSize() throws {
-        let r = Command.attach(id("cc01"), exec: ["bash"]).request(cols: 5000, rows: 0, cwd: "/Users/x/code")
-        XCTAssertEqual(r, .attach(id("cc01"), cols: 1000, rows: 1, cwd: "/Users/x/code", exec: ["bash"]))
-        let parsed = try ControlRequest.parse(r!.line().dropLast()).get()
-        XCTAssertEqual(parsed, r)
-        XCTAssertNil(Command.help.request(cols: 80, rows: 24, cwd: nil))
+        let command = try Command.Invocation(argv: ["cch", "attach", "cc01", "--", "bash"], environment: [:],
+                                             stdinIsTTY: true, stdoutIsTTY: true)
+        let session = try XCTUnwrap(command.session(cols: 5000, rows: 0, hostCwd: "/repo"))
+        XCTAssertEqual(session.cols, 1000)
+        XCTAssertEqual(session.rows, 1)
+        XCTAssertEqual(session.cwd, .host("/repo"))
+        XCTAssertEqual(session.exec, ["bash"])
+        let request = ControlRequest.attachV2(id("cc01"), session)
+        XCTAssertEqual(try ControlRequest.parse(request.line().dropLast()).get(), request)
+        XCTAssertNil(Command.help.request())
     }
 
     func testDevSocketLocatorNeverReachesTheReleaseRoot() {
@@ -547,16 +548,6 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(StartFormat.render(id: id("legacy"), state: nil), "legacy 已开机")
     }
 
-    func testUnsharedCwdNotice() {
-        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，已在环境的家目录（~）运行")
-        XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app"))
-        XCTAssertNil(AttachHint.cwdNotice(sentCwd: nil, guestCwd: nil))
-        XCTAssertNil(AttachHint.cwdNotice(sentCwd: "", guestCwd: nil))
-        // The app's own explanation wins (home directory, credential folder, "n").
-        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x", guestCwd: nil, serverNotice: "「~」是你的整个家目录"), "「~」是你的整个家目录")
-        XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app", serverNotice: ""))
-    }
-
     func testAttachHintNoLongerMentionsAWindow() {
         XCTAssertEqual(AttachHint.waitingForBoot, "正在启动环境…")
         XCTAssertFalse(AttachHint.waitingForBoot.contains("窗口"))
@@ -577,22 +568,17 @@ final class CommandTests: XCTestCase {
 
     func testAttachRequestCarriesShareAnswer() throws {
         let identity = FolderIdentity(dev: 16_777_234, ino: UInt64(Int64.max) + 7)
-        let cmd = Command.attach(id("cc01"), exec: ["claude"])
-        for share in [AttachShare.ask, .skip, .allow(identity)] {
-            let req = try XCTUnwrap(cmd.request(cols: 80, rows: 24, cwd: "/Users/x/code", share: share))
-            XCTAssertEqual(try ControlRequest.parse(req.line()).get(), req)
-            guard case .attach(_, _, _, let cwd, _, let sent) = req else { return XCTFail("\(req)") }
-            XCTAssertEqual(sent, share)
-            XCTAssertEqual(cwd, share == .skip ? nil : "/Users/x/code")
+        let invocation = try Command.Invocation(argv: ["cch", "claude", "-c"], environment: [:],
+                                                stdinIsTTY: true, stdoutIsTTY: true)
+        var session = try XCTUnwrap(invocation.session(cols: 120, rows: 40, hostCwd: "/repo"))
+        XCTAssertEqual(session.exec, ["claude", "-c"])
+        XCTAssertEqual(session.share, .ask)
+        for (answer, expected) in [("n", AttachShare.skip), ("y", .allow(identity))] {
+            session.share = SharePrompt.reply(answer, identity: identity)
+            let request = ControlRequest.attachV2(id("cc01"), session)
+            XCTAssertEqual(try ControlRequest.parse(request.line()).get(), request)
+            XCTAssertEqual(session.share, expected)
         }
-        // Default: ask (no share field on the wire).
-        let first = try XCTUnwrap(cmd.request(cols: 80, rows: 24, cwd: "/x"))
-        XCTAssertFalse(String(decoding: first.line(), as: UTF8.self).contains("share"))
-        let decline = SharePrompt.reply("n", identity: identity)
-        let retry = Command.claudeAttach(id("cc01"), args: ["-c"], cols: 80, rows: 24, cwd: "/x", share: decline)
-        XCTAssertEqual(try ControlRequest.parse(retry.line()).get(),
-                       .attach(id("cc01"), cols: 80, rows: 24, cwd: nil, exec: ["claude", "-c"], share: .skip))
-        XCTAssertEqual(SharePrompt.reply("y", identity: identity), .allow(identity))
     }
 
     func testCandidateSocketRequiresExpectedPeerPID() throws {

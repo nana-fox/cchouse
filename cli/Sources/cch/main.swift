@@ -219,7 +219,7 @@ default:
     break
 }
 
-guard let request = command.request(cols: 80, rows: 24, cwd: nil) else { exit(0) }
+guard let request = command.request() else { exit(0) }
 let connection = connect()
 do { try connection.send(request.line()) } catch { fail("\(error)") }
 

@@ -133,27 +133,17 @@ public enum Command: Equatable {
         return .success(.attach(id, exec: rest))
     }
 
-    /// The first request line for account commands. Plugin commands build their requests separately
-    /// with the caller's working directory and account selection.
-    public func request(cols: Int, rows: Int, cwd: String?, share: AttachShare = .ask) -> ControlRequest? {
+    /// Attach and Claude sessions use attach_v2. Plugin commands build their own requests.
+    public func request() -> ControlRequest? {
         switch self {
-        case .help, .version, .plugin: return nil
+        case .help, .version, .plugin, .attach, .claude: return nil
         case .list: return .list
         case .start(let a): return .start(a)
         case .stop(let a): return .stop(a)
         case .sshProxy(let a): return .sshProxy(a)
-        case .attach(let a, let exec):
-            return .attach(a, cols: min(max(cols, 1), 1000), rows: min(max(rows, 1), 1000),
-                           cwd: share == .skip ? nil : cwd, exec: exec, share: share)
         case .use(let a?): return .setDefault(a)
-        case .use(nil), .claude: return .getDefault
+        case .use(nil): return .getDefault
         }
-    }
-
-    /// `cch claude`'s second request, once the default account is known.
-    public static func claudeAttach(_ account: AccountID, args: [String], cols: Int, rows: Int, cwd: String?,
-                                    share: AttachShare = .ask) -> ControlRequest {
-        Command.attach(account, exec: ["claude"] + args).request(cols: cols, rows: rows, cwd: cwd, share: share)!
     }
 }
 
@@ -273,15 +263,6 @@ public enum AppLauncher {
 public enum AttachHint {
     public static let delay: Double = 2
     public static let waitingForBoot = "正在启动环境…"
-    public static let unsharedCwd = "提示：当前目录未共享，已在环境的家目录（~）运行"
-
-    /// What to print before the session: the app's own explanation, or (older app) the generic one
-    /// when a host cwd was sent but mapped to no guest directory.
-    public static func cwdNotice(sentCwd: String?, guestCwd: String?, serverNotice: String? = nil) -> String? {
-        if let serverNotice, !serverNotice.isEmpty { return serverNotice }
-        guard let sentCwd, !sentCwd.isEmpty, guestCwd == nil else { return nil }
-        return unsharedCwd
-    }
 }
 
 /// 「共享当前目录？[Y/n]」, asked by `cch` itself in the user's terminal (no app window, no timeout).

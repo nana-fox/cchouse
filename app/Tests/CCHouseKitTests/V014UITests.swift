@@ -26,8 +26,8 @@ final class V014UITests: XCTestCase {
             XCTAssertTrue(message.contains("备份不含桌面应用资料"))
             XCTAssertTrue(message.contains("其他文件"))
         }
-        let standard = ExportSheetSpec.summaryNote(mode: .offline, needsBinding: false)
-        let withNode = ExportSheetSpec.summaryNote(mode: .fixedNode, needsBinding: false)
+        let standard = ExportSheetSpec.standardNote
+        let withNode = ExportSheetSpec.nodeSecretNote
         XCTAssertEqual(standard, "备份保留环境配置、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
         XCTAssertEqual(withNode, "备份保留环境配置（含加密的网络凭据）、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。")
         XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, nil)
@@ -174,14 +174,6 @@ final class V014UITests: XCTestCase {
 
     // MARK: #11 first-run Claude Code hint (frozen off: docs/ux/README.md §4 「终端登录指引条」)
 
-    func testFirstRunHintSaysWhatToPress() {
-        let hint = ClaudeLoginGuide.firstRun
-        for word in ["首次运行 Claude Code", "回车", "默认主题", "Claude 订阅账号", "内置浏览器", "自动打开"] {
-            XCTAssertTrue(hint.contains(word), word)
-        }
-        for word in jargon { XCTAssertFalse(hint.contains(word), word) }
-    }
-
     func testSourceLintNoLoginGuideOnTheReadyPageOrAboveTheTerminal() throws {
         let sheet = try source("UI/NodeSheet.swift")
         let ready = try XCTUnwrap(sheet.components(separatedBy: "case .ready(let id):").dropFirst().first?
@@ -192,5 +184,6 @@ final class V014UITests: XCTestCase {
             .components(separatedBy: "struct TerminalDirectoryMenu").first)
         XCTAssertFalse(terminal.contains("ClaudeLoginGuide"), "no banner above the terminal")
         XCTAssertFalse(terminal.contains("内置终端"))
+        for text in [ready, terminal] { XCTAssertFalse(text.contains("首次运行 Claude Code")) }
     }
 }
