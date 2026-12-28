@@ -64,6 +64,20 @@ final class NetworkErrorSplitTests: XCTestCase {
         return (rt, store, instance)
     }
 
+    func testFailedCredentialReadCannotTurnExitConfirmationIntoOrdinaryRetry() throws {
+        let (rt, _, instance) = try makeFixedRuntime(root: makeRoot("cch-exit"), saveSecret: false)
+        defer { rt.teardown(error: nil) }
+        rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.netGate.open()
+        rt.requireExitConfirmation(expected: "192.0.2.1", observed: "192.0.2.2")
+        rt.reconnectNow()
+        XCTAssertEqual(rt.pendingExitConfirmation?.observedIP, "192.0.2.2")
+        XCTAssertEqual(rt.networkNotice(), .changed("192.0.2.1", "192.0.2.2"))
+        XCTAssertEqual(rt.networkNotice().retryTitle, "确认并重连")
+        XCTAssertTrue(rt.holdForUser)
+        XCTAssertFalse(rt.netConnected)
+    }
+
     // MARK: 1. Shared folder rejection across starting / running (with & without overlay) / connected / dismiss
 
     func testSharedFolderRejectionAcrossBootInitialConnectAndOnline() throws {
