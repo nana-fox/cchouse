@@ -292,7 +292,7 @@ final class InitialConnectProjectionTests: XCTestCase {
         XCTAssertNil(NodeCard.highLatencyNote(mode: .fixedNode, probe: probe, pendingBinding: false, networkDisplay: .connecting))
 
         let wakeCard = NodeCard.fixedCardDisplay(pendingBinding: false, networkDisplay: .wakeVerifying, probe: probe)
-        XCTAssertEqual(wakeCard.primaryText, WakeVerifyingBanner.message)
+        XCTAssertEqual(wakeCard.primaryText, NetworkNotice.wake.title)
         XCTAssertFalse(wakeCard.showsLastChecked)
         XCTAssertFalse(wakeCard.showsLatency)
         XCTAssertNil(NodeCard.highLatencyNote(mode: .fixedNode, probe: probe, pendingBinding: false, networkDisplay: .wakeVerifying))
@@ -480,12 +480,15 @@ final class InitialConnectProjectionTests: XCTestCase {
         let initialGen = rt.netGeneration
         XCTAssertEqual(rt.fixedNetworkDisplayState, .connecting)
 
+        let originalDeadline = try XCTUnwrap(rt.noticeState.deadline)
         let timedOut = await waitUntil(timeout: .seconds(2)) {
             rt.networkError == AccountRuntime.initialConnectTimeoutFailure
         }
         XCTAssertTrue(timedOut)
         XCTAssertNil(rt.initialConnectAttempt)
         XCTAssertEqual(rt.fixedNetworkDisplayState, .disconnected)
+        XCTAssertEqual(rt.noticeState.deadline, originalDeadline)
+        XCTAssertEqual(rt.networkNotice(at: originalDeadline), .failed)
         XCTAssertEqual(rt.retryCount, 1, "timeout must increment backoff attempts exactly once")
         XCTAssertEqual(rt.netGeneration, initialGen + 1, "timeout must revoke the timed-out generation once")
         XCTAssertEqual(setProxyCount.value, 0, "timed-out attempt must never arm setProxy")

@@ -280,6 +280,91 @@ final class VMResourcePlanTests: XCTestCase {
 
     // MARK: 5. Full AppModel desktop on-demand flows (stopped & running)
 
+    func testEnvironmentStartsWithoutGrantAndOnlyExplicitOpenPrompts() throws {
+        for kind in ["installed", "empty", "new"] {
+            let fixture = try makeDesktopAppModelFixture(cpus: 2, memoryMiB: 3072)
+            defer { fixture.dispose() }
+            let model = fixture.model, rt = fixture.runtime
+            let file = rt.paths.accountDesktopAppsFile(rt.id)
+            if kind != "new" {
+                var old = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: rt.paths.disk(rt.id)),
+                                                 neverAdmitted: kind == "empty")
+                if kind == "installed" {
+                    old.apps = [.init(version: "1.0", digest: String(repeating: "a", count: 64))]
+                }
+                try old.writeRenumberedLegacy(to: file)
+            }
+            rt.desktopApps.refreshRegistration()
+            let before = try? Data(contentsOf: file)
+            var boots = [VMBootPurpose]()
+            rt.hostMemoryPressure = { .normal }
+            rt.onStartVMForTesting = { _, purpose, completion in
+                boots.append(purpose)
+                completion?(.failure(CancellationError()))
+                return true
+            }
+            model.powerSwitch(rt)
+            XCTAssertNil(model.dialog, kind)
+            model.setTab(.browser)
+            XCTAssertNil(model.dialog, kind)
+            model.setTab(.terminal)
+            XCTAssertNil(model.dialog, kind)
+            XCTAssertEqual(boots, [.standard, .standard, .standard], kind)
+            model.setTab(.overview)
+            if kind == "installed" {
+                let action = try XCTUnwrap(model.desktopRow(for: rt)?.spec.remedy)
+                XCTAssertEqual(action.title, "打开")
+                model.performDesktopRemedy(action, for: rt)
+                guard case .desktopGrant = model.dialog else { return XCTFail("Missing explicit grant") }
+            } else {
+                model.requestDesktopOpen(rt)
+                guard case .desktopOpen(let prompt) = model.dialog else { return XCTFail("Missing installation") }
+                XCTAssertEqual(prompt.grant != nil, kind == "empty")
+            }
+            model.dialog = nil // Native Cancel just clears the alert binding.
+            XCTAssertEqual(boots.count, 3, kind)
+            XCTAssertNil(rt.deferredDesktopGrant, kind)
+            XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)], kind)
+            XCTAssertEqual(try? Data(contentsOf: file), before, kind)
+        }
+    }
+
+    func testGrantOpensCurrentVersionOnlyWhenAdmittedEvenIfUpdateExists() async throws {
+        for scenario in ["update", "revoked", "offline"] {
+            let fixture = try makeDesktopAppModelFixture(cpus: 2, memoryMiB: 3072, revokeOld: scenario == "revoked")
+            defer { fixture.dispose() }
+            let rt = fixture.runtime, model = fixture.model
+            var record = DesktopAppRegistration(disk: try DesktopDiskIdentity(disk: rt.paths.disk(rt.id)),
+                                                neverAdmitted: false)
+            record.apps = [.init(version: "1.0", digest: String(repeating: "a", count: 64))]
+            try record.writeRenumberedLegacy(to: rt.paths.accountDesktopAppsFile(rt.id))
+            rt.desktopApps.refreshRegistration()
+            if scenario == "offline" { rt.config.network = .offline }
+            rt.hostMemoryPressure = { .normal }
+            var boots = [VMBootPurpose]()
+            rt.onStartVMForTesting = { _, purpose, completion in
+                boots.append(purpose)
+                completion?(.failure(CancellationError()))
+                return true
+            }
+            model.performDesktopRemedy(.grantDesktop, for: rt)
+            guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("Missing grant") }
+            model.acceptDesktopGrant(prompt)
+            XCTAssertEqual(model.dialog?.id, prompt.id.uuidString)
+            model.dialog = nil
+            if scenario == "update" {
+                XCTAssertEqual(model.desktopActions[ObjectIdentifier(rt)]?.work, .opening)
+                for _ in 0..<100 where boots.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(boots, [.desktopApp])
+            } else {
+                XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)], scenario)
+                XCTAssertTrue(boots.isEmpty)
+            }
+            XCTAssertNil(model.dialog)
+            XCTAssertEqual(rt.desktopApps.presentation.installed, record.apps.first)
+        }
+    }
+
     func testLegacyEmptyRegistrationOnlyGrantsOnExplicitInstallation() async throws {
         for running in [false, true] {
             let fixture = try makeDesktopAppModelFixture(cpus: 2, memoryMiB: 3072)
@@ -659,7 +744,7 @@ final class VMResourcePlanTests: XCTestCase {
         }
     }
 
-    private func makeDesktopAppModelFixture(cpus: Int, memoryMiB: Int) throws -> DesktopFixture {
+    private func makeDesktopAppModelFixture(cpus: Int, memoryMiB: Int, revokeOld: Bool = false) throws -> DesktopFixture {
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-df-\(UUID().uuidString.prefix(8))")
         let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths, secrets: MemorySecretStore())
@@ -700,7 +785,7 @@ final class VMResourcePlanTests: XCTestCase {
             "issued_at": iso.string(from: now.addingTimeInterval(-60)),
             "expires_at": iso.string(from: now.addingTimeInterval(86_400)),
             "apps": [app],
-            "revoked": [],
+            "revoked": revokeOld ? [["id": DesktopGuest.appID, "version": "1.0"]] : [],
         ], options: .sortedKeys)
         let sig = try key.signature(for: Data("cchouse-desktop-app-index-v1\0".utf8) + payload)
         let envelopeData = try JSONSerialization.data(withJSONObject: [

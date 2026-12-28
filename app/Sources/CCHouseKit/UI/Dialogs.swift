@@ -56,11 +56,7 @@ struct DialogsModifier: ViewModifier {
                 Button("好", role: .cancel) {}
             case .desktopGrant(let prompt):
                 Button("取消", role: .cancel) {}
-                if prompt.action != .overview {
-                    Button(DesktopAppUX.environmentOnly) { model.acceptDesktopGrant(prompt, allow: false) }
-                        .keyboardShortcut(.defaultAction)
-                }
-                Button(prompt.confirm) { model.acceptDesktopGrant(prompt, allow: true) }
+                Button(prompt.confirm) { model.acceptDesktopGrant(prompt) }
             case .desktopOpen(let prompt):
                 Button("取消", role: .cancel) {}
                 if prompt.kind == .chooseUpdate {

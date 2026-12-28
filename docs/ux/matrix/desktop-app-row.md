@@ -14,8 +14,8 @@
 | upgrading | 1 | 正在更新… | — | progress | hidden | 0 |
 | install-failed | 1 | 安装失败 | — | firstInstall | hidden | 1 |
 | upgrade-failed | 1 | 更新失败 | — | chooseUpdate | hidden | 1 |
-| desktop-grant-stopped | 1 | 需要重新允许 Claude Desktop | 允许使用 | disabled | hidden | 0 |
-| desktop-grant-running | 1 | 需要重新允许 Claude Desktop | 下次关机后启用 | disabled | hidden | 0 |
+| desktop-grant-stopped | 1 | 尚未授权 | 打开 | disabled | hidden | 0 |
+| desktop-grant-running | 1 | 尚未授权 | 打开 | disabled | hidden | 0 |
 | desktop-grant-scheduled | 1 | 已安排，下次关机后启用 | — | disabled | hidden | 0 |
 | desktop-install-incomplete | 1 | 应用安装未完成，暂不可用 | — | disabled | hidden | 0 |
 | desktop-install-conflict | 1 | 无法核对已安装的版本 | — | disabled | hidden | 1 |

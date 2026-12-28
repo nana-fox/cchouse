@@ -2,16 +2,13 @@ import CCHCore
 import SwiftUI
 
 struct DesktopGrantPrompt {
-    enum Action { case power, workspace, overview }
     let id = UUID()
     let runtime: AccountRuntime
     let grant: DesktopAppRegistration.Grant
-    let action: Action
     let running: Bool
 
     var confirm: String {
-        if action != .overview { return DesktopAppUX.grantAndStart }
-        return (running ? DesktopAppRowSpec.Remedy.scheduleDesktop : .grantDesktop).title
+        running ? DesktopAppUX.enableOnStop : DesktopAppUX.allowOpen
     }
 }
 

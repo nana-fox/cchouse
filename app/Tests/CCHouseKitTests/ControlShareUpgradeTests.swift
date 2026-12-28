@@ -136,7 +136,7 @@ final class ControlShareUpgradeTests: XCTestCase {
             completion?(.failure(RuntimeError("启动替身")))
             return true
         }
-        model.powerToggle(rt)
+        model.performDesktopRemedy(.grantDesktop, for: rt)
         guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing confirmation") }
         let session = AttachV2(cols: 80, rows: 24, tty: true, stdin: nil, cwd: .guestHome, exec: [])
         let account = id
@@ -148,8 +148,9 @@ final class ControlShareUpgradeTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertEqual(model.dialog?.id, prompt.id.uuidString)
         model.dialog = nil
-        model.acceptDesktopGrant(prompt, allow: true)
-        XCTAssertEqual(purposes.last, .desktopApp)
+        model.acceptDesktopGrant(prompt)
+        XCTAssertNotNil(rt.desktopApps.presentation.installed)
+        XCTAssertNotEqual(try Data(contentsOf: file), original)
     }
 
     // MARK: - M-04: ControlServer.withRunningVM error propagation & start/stop refusals

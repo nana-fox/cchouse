@@ -108,8 +108,8 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "remedy" : "允许使用",
-      "text" : "需要重新允许 Claude Desktop"
+      "remedy" : "打开",
+      "text" : "尚未授权"
     }
   },
   {
@@ -119,8 +119,8 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "remedy" : "下次关机后启用",
-      "text" : "需要重新允许 Claude Desktop"
+      "remedy" : "打开",
+      "text" : "尚未授权"
     }
   },
   {

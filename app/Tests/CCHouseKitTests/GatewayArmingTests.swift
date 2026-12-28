@@ -393,10 +393,10 @@ final class BrowserChromeTests: XCTestCase {
         XCTAssertNil(BrowserChrome.networkScrimTitle(for: .none))
         XCTAssertFalse(AccountRuntime.FixedNetworkDisplayState.none.blocksGuestSurface)
 
-        XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .wakeVerifying), WakeVerifyingBanner.message)
+        XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .wakeVerifying), NetworkNotice.wake.title)
         XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.wakeVerifying.blocksGuestSurface)
 
-        XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .connecting), ConnectingBanner.message)
+        XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .connecting), NetworkNotice.connecting.title)
         XCTAssertTrue(AccountRuntime.FixedNetworkDisplayState.connecting.blocksGuestSurface)
 
         XCTAssertEqual(BrowserChrome.networkScrimTitle(for: .disconnected), AccountPhase.pausedDisconnected.label)

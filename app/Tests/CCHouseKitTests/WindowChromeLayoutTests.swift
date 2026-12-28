@@ -47,6 +47,9 @@ final class WindowChromeLayoutTests: XCTestCase {
     /// The title-bar safe area is absent when a banner is rendered on its own.
     func testWorkspaceBannerStopsBelowTitleBar() throws {
         let rt = try XCTUnwrap(model.selected)
+        rt.config.network = .fixedNode
+        rt.config.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                                keychainRef: AccountConfig.keychainRef(for: rt.id))
         rt.applyUIPreviewState(mode: .fixedNode, claude: nil)
         for dark in [false, true] {
             let window = mainWindow(CGSize(width: 940, height: 600), dark: dark)
@@ -71,17 +74,35 @@ final class WindowChromeLayoutTests: XCTestCase {
                     }
                     return try (pixel(top / 2), pixel(rowTop + 5))
                 }
+                var canvasTitle: NSColor?
+                for tab in [AppModel.Tab.overview, .browser, .terminal] {
+                    model.tab = tab
+                    settle(0.2)
+                    let normal = try sample(disconnected: false)
+                    let blocked = try sample(disconnected: true)
+                    if tab == .overview {
+                        canvasTitle = normal.title
+                        XCTAssertNil(WorkspaceBanner.pick(for: rt, networkInCard: true))
+                        XCTAssertEqual(normal.row, blocked.row, "Network state belongs in the card")
+                    } else {
+                        XCTAssertEqual(WorkspaceBanner.pick(for: rt), .disconnect)
+                        XCTAssertNotEqual(normal.row, blocked.row, "Banner must actually render")
+                    }
+                    // The expanded browser normally draws the guest under the title bar.
+                    // A banner moves that surface down, revealing the plain window canvas.
+                    let expectedTitle = tab == .browser && !collapsed ? try XCTUnwrap(canvasTitle) : normal.title
+                    XCTAssertEqual(expectedTitle, blocked.title, "Banner tinted the title bar on \(tab)")
+                }
+                model.tab = .overview
+                settle(0.2)
                 let normal = try sample(disconnected: false)
-                let blocked = try sample(disconnected: true)
-                XCTAssertEqual(WorkspaceBanner.pick(for: rt), .disconnect)
-                XCTAssertNotEqual(normal.row, blocked.row, "Banner must actually render")
-                XCTAssertEqual(normal.title, blocked.title, "Banner tinted the title bar")
-
                 let message = FolderCheckError.changed(String(repeating: "示例项目", count: 20)).description
                 rt.lastError = message
                 let error = try sample(disconnected: false)
                 XCTAssertEqual(WorkspaceBanner.pick(for: rt), .error(message))
                 XCTAssertNotEqual(normal.row, error.row, "Error must actually render")
+                XCTAssertEqual(error.row.redComponent, error.row.blueComponent, accuracy: 0.04,
+                               "Long errors use a neutral background")
                 XCTAssertEqual(normal.title, error.title, "Long error tinted the title bar")
                 rt.lastError = nil
             }
@@ -135,7 +156,8 @@ final class WindowChromeLayoutTests: XCTestCase {
         let x = rep.pixelsWide * 2 / 3
         let title = try XCTUnwrap(rep.colorAt(x: x, y: Int(top / 2 * scale)))
         let row = try XCTUnwrap(rep.colorAt(x: x, y: Int((top + 5) * scale)))
-        XCTAssertGreaterThan(row.redComponent, row.blueComponent, "Expected the amber warning below the toolbar")
+        XCTAssertEqual(row.redComponent, row.blueComponent, accuracy: 0.04, "Neutral surface below toolbar")
+        XCTAssertNotEqual(row, title)
         XCTAssertLessThanOrEqual(title.redComponent, title.blueComponent, "Warning overlaps the title bar")
     }
 

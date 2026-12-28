@@ -975,7 +975,7 @@ final class WakeGateTests: XCTestCase {
             WorkspaceBanner.pick(for: rt),
             .wakeVerifying
         )
-        XCTAssertEqual(WakeVerifyingBanner.message, "正在核对出口…")
+        XCTAssertEqual(NetworkNotice.wake.title, "正在核对出口…")
         XCTAssertEqual(rt.accountStatus.dot, .neutral)
         XCTAssertEqual(rt.accountStatus.short, "正在核对出口…")
 

@@ -1431,7 +1431,7 @@ final class UXSnapshotTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(DisconnectBanner.title, "网络已断开，\(AccountPhase.pausedDisconnected.label)")
+        XCTAssertTrue(NetworkNotice.reconnecting.subtitle.hasPrefix(AccountPhase.pausedDisconnected.label))
         XCTAssertEqual(StoppedPage.bindTitle, "绑定网络")
         XCTAssertEqual(StoppedPage.pendingTitle, "待绑定网络")
         XCTAssertEqual(RestoreFlow.ProbeState.idle.nodeLine(endpoint: nil), "备份中的网络")
@@ -3654,20 +3654,30 @@ final class UXSnapshotTests: XCTestCase {
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         let disconnected = AccountRuntime(config: fixed, store: model.store)
         disconnected.networkError = AccountRuntime.gatewayProbeFailure
-        try shot("banner-disconnect", DisconnectBanner(rt: disconnected).frame(width: 720), model: model)
-        try shot("banner-connecting", ConnectingBanner(rt: disconnected).frame(width: 720), model: model)
-        try shot("banner-connecting-dark", ConnectingBanner(rt: disconnected).frame(width: 720), model: model, dark: true)
+        let notices: [NetworkNotice] = [.connecting, .wake, .reconnecting, .failed, .authentication, .dns,
+                                        .changed("198.51.100.111", "198.51.100.233"), .flagged("192.0.2.2", "已封禁"),
+                                        .settings, .hostOffline, .missingComponent, .retrying, .restart]
+        for (index, notice) in notices.enumerated() {
+            for dark in [false, true] {
+                let key = "network-\(index)-\(dark ? "dark" : "light")"
+                try shot(key + "-line", NetworkNoticeContent(rt: disconnected, notice: notice, inCard: false)
+                    .frame(width: 660), model: model, dark: dark)
+                try shot(key + "-card", Card(label: "网络") {
+                    EmptyView()
+                } content: {
+                    NetworkNoticeContent(rt: disconnected, notice: notice, inCard: true)
+                }.frame(width: 340), model: model, dark: dark)
+            }
+        }
         for dark in [false, true] {
             try shot(dark ? "banner-host-space-dark" : "banner-host-space",
                      HostSpaceBanner(message: "Mac 可用空间仅剩 1.0 GiB，文件可能无法保存。请释放空间。")
                          .frame(width: 720), model: model, dark: dark)
         }
-        try shot("banner-wake-verifying", WakeVerifyingBanner().frame(width: 720), model: model)
         let running = AccountRuntime(config: fixed, store: model.store)
         running.setVMStateForTesting(.running)
         XCTAssertEqual(running.vmState, .running)
         XCTAssertNil(running.powerControl.restartRefusal, "running account enables gateway restart button")
-        try shot("banner-gateway-restart", DisconnectBanner(rt: running, restartRequired: true).frame(width: 720), model: model)
         try shot("banner-degraded", BrowserDegradedBanner(rt: running).frame(width: 720), model: model)
         try shot("banner-degraded-dark", BrowserDegradedBanner(rt: running).frame(width: 720), model: model, dark: true)
 

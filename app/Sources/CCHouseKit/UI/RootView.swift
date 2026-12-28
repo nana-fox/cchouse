@@ -458,10 +458,11 @@ enum WorkspaceBanner: Equatable {
 
     @MainActor
     static func pick(for rt: AccountRuntime,
-                     baseNeedsSetup: Bool = false, hostSpace: String? = nil) -> WorkspaceBanner? {
-        pick(disconnected: rt.showsDisconnect,
-             wakeVerifying: rt.showsWakeVerification,
-             connecting: rt.showsConnectingBanner,
+                     baseNeedsSetup: Bool = false, hostSpace: String? = nil,
+                     networkInCard: Bool = false, servicePage: Bool = false) -> WorkspaceBanner? {
+        pick(disconnected: !networkInCard && rt.showsDisconnect,
+             wakeVerifying: !networkInCard && rt.showsWakeVerification,
+             connecting: !networkInCard && (servicePage ? rt.showsConnecting : rt.showsConnectingBanner),
              error: rt.workspaceBannerError,
              startupError: rt.guestStartupError,
              baseNeedsSetup: baseNeedsSetup, hostSpace: hostSpace)
@@ -473,10 +474,10 @@ struct HostSpaceBanner: View {
     var body: some View {
         Text(message)
             .font(.cc(.footnote))
-            .foregroundStyle(Palette.natText)
+            .foregroundStyle(Palette.ink)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .workspaceBanner(background: Palette.natBg, divider: Palette.natBorder)
+            .workspaceBanner()
     }
 }
 
@@ -525,20 +526,20 @@ struct WorkspaceView: View {
                     .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                     .padding(.horizontal, 18)
             }
-            // At most one banner: 网关终态 > 启动未确认 > 唤醒核对 > 首连中 > 断开 > 错误 > Mac 空间不足 > 系统组件.
-            if model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
-                DisconnectBanner(rt: rt, restartRequired: true)
+            // A service detail shares the overview tab but has no network card.
+            let servicePage = model.visibleTab == .overview && model.serviceID != nil
+            let networkInCard = model.visibleTab == .overview && !servicePage && !rt.isBindingFixedNode
+            if !networkInCard, model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
+                NetworkNoticeContent(rt: rt, notice: .restart, inCard: false)
             } else {
                 switch WorkspaceBanner.pick(for: rt,
-                                            baseNeedsSetup: model.baseNeedsSetup, hostSpace: model.hostDiskSpaceWarning) {
-                case .wakeVerifying?:
-                    WakeVerifyingBanner()
-                case .connecting?:
-                    ConnectingBanner(rt: rt)
-                case .disconnect?:
-                    DisconnectBanner(rt: rt)
+                                            baseNeedsSetup: model.baseNeedsSetup, hostSpace: model.hostDiskSpaceWarning,
+                                            networkInCard: networkInCard, servicePage: servicePage) {
+                case .wakeVerifying?, .connecting?, .disconnect?:
+                    NetworkNoticeView(rt: rt, inCard: false)
                 case .startupError(let err)?:
-                    errorBanner(err) {
+                    let paused = !networkInCard && rt.isFixedNetworkBlocked
+                    errorBanner(paused ? AccountPhase.pausedDisconnected.label + " · " + err : err) {
                         let refusal = rt.powerControl.restartRefusal
                         Button("重启") { model.restart(rt) }.buttonStyle(.cc)
                             .disabled(refusal != nil)
@@ -557,7 +558,7 @@ struct WorkspaceView: View {
                     HStack(spacing: 12) {
                         Text(model.baseSetup.isWorking ? "正在准备系统组件…" : "系统组件未就绪，暂无法新建、恢复或重置环境。")
                             .font(.cc(.footnote))
-                            .foregroundStyle(Palette.natText)
+                            .foregroundStyle(Palette.ink)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button(model.baseSetup.isWorking ? "查看进度…" : "准备系统组件…") {
@@ -566,7 +567,7 @@ struct WorkspaceView: View {
                         .buttonStyle(.cc)
                         .disabled(!model.canPresentGlobalSheet)
                     }
-                    .workspaceBanner(background: Palette.natBg, divider: Palette.natBorder)
+                    .workspaceBanner()
                 case nil:
                     EmptyView()
                 }
@@ -590,7 +591,7 @@ struct WorkspaceView: View {
                 case .application: DesktopAppWorkspace(rt: rt)
                 }
                 if let text = rt.workspaceBootOverlay(for: visibleTab) {
-                    BootOverlay(text: text)
+                    BootOverlay(text: rt.showsConnecting ? text + " · " + AccountPhase.pausedDisconnected.label : text)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -624,14 +625,14 @@ struct WorkspaceView: View {
 
     private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
         HStack(spacing: 12) {
-            Text(error).font(.cc(.footnote)).foregroundStyle(Palette.dangerText)
+            Text(error).font(.cc(.footnote)).foregroundStyle(Palette.ink)
                 .lineLimit(2).truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled).help(error)
             Spacer(minLength: 0)
             action().fixedSize()
         }
-        .workspaceBanner(background: Palette.dangerBg, divider: Palette.dangerBorder)
+        .workspaceBanner()
     }
 }
 
@@ -753,141 +754,111 @@ struct MoreMenu: View {
     }
 }
 
-/// Same banner across 概览 / 浏览器 / 终端.
-struct DisconnectBanner: View {
-    @EnvironmentObject var model: AppModel
+/// The view owns only the wake-up for the deadline, never the outage or the retry loop.
+struct NetworkNoticeView: View {
     @ObservedObject var rt: AccountRuntime
-    var restartRequired = false
+    let inCard: Bool
+    @State private var elapsed: ContinuousClock.Instant?
 
     var body: some View {
-        HStack(spacing: 12) {
-            if restartRequired {
-                Text(Self.restartMessage)
-                    .foregroundStyle(Palette.dangerStrong)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            } else {
-                let detail = Self.detailText(reconnecting: rt.reconnecting,
-                                             retryCount: rt.retryCount,
-                                             lastError: rt.networkError)
-                (Text(Self.title).bold().foregroundStyle(Palette.dangerStrong)
-                 + Text(detail).foregroundStyle(Palette.dangerText))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(rt.networkError ?? "")
+        let deadline = rt.noticeState.deadline
+        let notice = rt.networkNotice(at: max(elapsed ?? .now, .now))
+        NetworkNoticeContent(rt: rt, notice: notice, inCard: inCard)
+            .id(notice)
+            .task(id: deadline) {
+                guard let deadline else { return }
+                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                if !Task.isCancelled, rt.noticeState.deadline == deadline { elapsed = deadline }
             }
-            Spacer(minLength: 0)
-            if restartRequired {
+    }
+}
+
+struct NetworkNoticeContent: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+    let notice: NetworkNotice
+    let inCard: Bool
+    @State private var showReason = false
+
+    var body: some View {
+        if inCard {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 9) {
+                    indicator
+                    Text(notice.title).font(.cc(.display, weight: .semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(Palette.ink)
+                Text(notice.subtitle).font(.cc(.body)).foregroundStyle(Palette.ink2)
+                actions.padding(.top, 9)
+            }
+        } else {
+            HStack(spacing: 9) {
+                indicator
+                Text(notice.lineTitle).font(.cc(.footnote, weight: .medium))
+                    .foregroundStyle(Palette.ink).minimumScaleFactor(0.85)
+                Text(AccountPhase.pausedDisconnected.label)
+                    .font(.cc(.footnote)).foregroundStyle(Palette.ink2).fixedSize()
+                Spacer(minLength: 0)
+                actions
+            }
+            .workspaceBanner()
+        }
+    }
+
+    @ViewBuilder private var indicator: some View {
+        if notice.busy { ProgressView().controlSize(.mini) }
+        else { StatusDot(color: Palette.red, size: 8) }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 7) {
+            if notice == .restart {
                 let refusal = rt.powerControl.restartRefusal
                 Button("重启") { model.restart(rt) }.buttonStyle(.cc)
-                    .fixedSize()
-                    .disabled(refusal != nil)
-                    .help(refusal ?? "重启环境")
-            } else {
-                HStack(spacing: 7) {
-                    Button("更换") { model.sheet = .replaceNode(rt) }
-                        .buttonStyle(.cc)
-                        .fixedSize()
-                        .gated(.network, by: rt.overview)
-                    Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary).fixedSize()
+                    .disabled(refusal != nil).help(refusal ?? "重启环境")
+            } else if notice != .wake {
+                if case .flagged = notice {
+                    replacement.buttonStyle(.ccPrimary)
+                    retry.buttonStyle(.cc)
+                } else {
+                    retry.buttonStyle(.ccPrimary)
+                    replacement.buttonStyle(CCButtonStyle(overview: true))
                 }
-                .fixedSize()
+                if notice == .failed || notice == .authentication || notice == .dns || notice == .settings {
+                    Button("查看原因") { showReason.toggle() }
+                        .buttonStyle(.ccLink)
+                        .popover(isPresented: $showReason) {
+                            let detail = rt.networkError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            Text(detail.isEmpty ? "暂时无法确定原因，请稍后重试。" : detail)
+                                .textSelection(.enabled).lineLimit(nil)
+                                .frame(width: 300, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true).padding()
+                        }
+                }
             }
         }
-        .font(.cc(.footnote))
-        .foregroundStyle(Palette.dangerText)
-        .workspaceBanner(background: Palette.dangerBg, divider: Palette.dangerBorder)
+        .fixedSize()
     }
 
-    /// Concise single-line failure reason extracted from `lastError`, or `nil` when empty.
-    /// Deduplicates redundant phrases already stated by the banner title.
-    static func inlineReason(from lastError: String?) -> String? {
-        guard let lastError else { return nil }
-        let pausedMarker = "，" + AccountPhase.pausedDisconnected.label
-        for line in lastError.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if trimmed == AccountRuntime.gatewayProbeFailure {
-                return "代理连接超时或无响应"
-            }
-            if let range = trimmed.range(of: pausedMarker) {
-                let prefix = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-                return prefix.isEmpty ? nil : prefix
-            }
-            return trimmed
-        }
-        return nil
+    private var replacement: some View {
+        Button("更换网络") { model.sheet = .replaceNode(rt) }
+            .gated(.network, by: rt.overview)
     }
 
-    /// Trailing status suffix appended after `title` (retrying count and/or concise failure reason).
-    static func detailText(reconnecting: Bool, retryCount: Int, lastError: String?) -> String {
-        var parts: [String] = []
-        if reconnecting, retryCount > 0 {
-            parts.append("重试中（\(retryCount)）")
+    @ViewBuilder private var retry: some View {
+        if let title = notice.retryTitle {
+            Button(title) { model.retryNetwork(rt, for: notice) }
         }
-        if let reason = inlineReason(from: lastError) {
-            parts.append(reason)
-        }
-        return parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
-    }
-
-    /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
-    static let restartMessage = "网络异常，" + AccountPhase.pausedDisconnected.label + "，请先保存工作。"
-    static let title = "网络已断开，" + AccountPhase.pausedDisconnected.label
-}
-
-/// Neutral workspace banner shown while verifying the exit IP across Mac sleep/wake.
-struct WakeVerifyingBanner: View {
-    static let message = "正在核对出口…"
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.mini)
-            Text(Self.message)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 0)
-        }
-        .font(.cc(.footnote))
-        .foregroundStyle(Palette.infoText)
-        .workspaceBanner(background: Palette.infoBg, divider: Palette.infoBorder)
-    }
-}
-
-/// Neutral workspace banner shown during initial connection after booting or hot-binding a fixed node.
-struct ConnectingBanner: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var rt: AccountRuntime
-
-    static let message = "正在连接网络…"
-
-    var body: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.mini)
-                Text(Self.message)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 0)
-            Button("更换") { model.sheet = .replaceNode(rt) }
-                .buttonStyle(.cc)
-                .fixedSize()
-                .gated(.network, by: rt.overview)
-        }
-        .font(.cc(.footnote))
-        .foregroundStyle(Palette.infoText)
-        .workspaceBanner(background: Palette.infoBg, divider: Palette.infoBorder)
     }
 }
 
 extension View {
-    /// Every workspace banner: 22pt sides, 9pt top and bottom, a hairline underneath.
-    func workspaceBanner(background: Color, divider: Color) -> some View {
+    func workspaceBanner() -> some View {
         lineLimit(1)
-            .padding(.horizontal, 22).padding(.vertical, 9)
-            .background(background, ignoresSafeAreaEdges: [])
-            .overlay(alignment: .bottom) { Rectangle().fill(divider).frame(height: 0.5) }
+            .padding(.horizontal, 18).padding(.vertical, 7)
+            .background(Palette.cardSurface, ignoresSafeAreaEdges: [])
+            .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
     }
 }
 

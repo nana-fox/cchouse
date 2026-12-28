@@ -408,7 +408,16 @@ struct NodeCard: View {
             switch rt.mode {
             case .offline: offlineCard
             case .hostDirect: hostDirectCard
-            case .fixedNode: fixedCard
+            case .fixedNode:
+                if rt.isFixedNetworkBlocked {
+                    Card(label: "网络", fillHeight: compact) {
+                        EmptyView()
+                    } content: {
+                        NetworkNoticeView(rt: rt, inCard: true)
+                    }
+                } else {
+                    fixedCard
+                }
             }
         }
     }
@@ -471,7 +480,7 @@ struct NodeCard: View {
             return .init(primaryText: probe?.ip ?? "—", usesStatusStyle: false,
                          showsLastChecked: true, showsLatency: probe != nil)
         case .wakeVerifying:
-            return .init(primaryText: WakeVerifyingBanner.message, usesStatusStyle: true,
+            return .init(primaryText: NetworkNotice.wake.title, usesStatusStyle: true,
                          showsLastChecked: false, showsLatency: false)
         case .connecting:
             return .init(primaryText: "正在连接…", usesStatusStyle: true,
@@ -753,6 +762,8 @@ struct NodeProbeButton: View {
             return
         }
         rt.recheck { error in
+            // A paused connection already has a recovery action and a details popover.
+            if rt.showsDisconnect { return }
             if let error { model.dialog = .error(error) }
             else { model.showToast("检测正常") }
         }
@@ -1217,7 +1228,7 @@ struct BrowserView: View {
     }
 }
 
-/// Lowest-priority dismissible amber banner on the browser tab for active high-frequency upstream failures.
+/// Lowest-priority dismissible banner on the browser tab for active high-frequency upstream failures.
 struct BrowserDegradedBanner: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -1226,17 +1237,16 @@ struct BrowserDegradedBanner: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            WarnIcon()
             Text(Self.message)
                 .font(.cc(.footnote))
-                .foregroundStyle(Palette.natText)
+                .foregroundStyle(Palette.ink)
                 .help(Self.message)
             Spacer(minLength: 8)
             HStack(spacing: 6) {
                 Button(rt.checking ? "检测中…" : "检测") {
                     NodeProbeButton.runRecheck(for: rt, model: model)
                 }
-                .buttonStyle(CCLinkButtonStyle(tint: Palette.amberButton))
+                .buttonStyle(.ccLink)
                 .fixedSize()
                 .gated(.probe, by: rt.overview)
                 Button("更换网络") { model.sheet = .replaceNode(rt) }
@@ -1252,7 +1262,7 @@ struct BrowserDegradedBanner: View {
             }
             .fixedSize()
         }
-        .workspaceBanner(background: Palette.natBg, divider: Palette.natBorder)
+        .workspaceBanner()
     }
 }
 
@@ -1262,13 +1272,13 @@ enum BrowserChrome {
     static func networkScrimTitle(for displayState: AccountRuntime.FixedNetworkDisplayState) -> String? {
         switch displayState {
         case .none: return nil
-        case .wakeVerifying: return WakeVerifyingBanner.message
-        case .connecting: return ConnectingBanner.message
+        case .wakeVerifying: return NetworkNotice.wake.title
+        case .connecting: return NetworkNotice.connecting.title
         case .disconnected: return AccountPhase.pausedDisconnected.label
         }
     }
 
-    /// Lowest-priority browser amber banner: active high-frequency upstream failure on a running, online
+    /// Lowest-priority browser banner: active high-frequency upstream failure on a running, online
     /// bound environment, never overriding disconnect/startup/stopped overlays or higher-priority banners.
     static func showsDegradedBanner(
         vmState: AccountRuntime.VMState,

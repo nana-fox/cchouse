@@ -1200,8 +1200,15 @@ final class DesktopAppCoordinator {
         case .start: model.powerToggle(rt)
         case .restart: model.restart(rt)
         case .shutdown: model.shutdown(rt)
-        case .grantDesktop, .scheduleDesktop:
-            if !model.requestDesktopGrant(rt, action: .overview) { model.showToast("环境状态已变化，请重试") }
+        case .grantDesktop:
+            guard model.selected === rt, model.canPresentGlobalSheet, !model.isQuitting else { return }
+            rt.desktopApps.refreshRegistration()
+            guard desktopRow(for: rt)?.spec.remedy == .grantDesktop,
+                  let grant = rt.desktopApps.presentation.grant, rt.lifecycleRefusal == nil else {
+                model.showToast("环境状态已变化，请重试")
+                return
+            }
+            model.dialog = .desktopGrant(.init(runtime: rt, grant: grant, running: rt.vmState != .stopped))
         case .exportBackup: model.presentGlobalSheet(.exportBackup(rt))
         case .reload: model.store.desktopCatalog.reload()
         case .retryBase: model.retryBackgroundBaseUpdate()

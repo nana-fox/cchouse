@@ -110,7 +110,7 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertEqual(try DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id)), record)
     }
 
-    func testLegacyStoppedAuthorizationRetainsDesktopResources() throws {
+    func testLegacyStoppedAuthorizationRetainsDesktopResources() async throws {
         let (model, root, rt, old, bytes) = try makeAccountFixture(legacy: true)
         defer { dispose(model, root) }
         let file = rt.paths.accountDesktopAppsFile(rt.id)
@@ -123,12 +123,21 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: cached.path))
         XCTAssertEqual(try Data(contentsOf: file), bytes)
         let remedy = try XCTUnwrap(model.desktopRow(for: rt)?.spec.remedy)
-        XCTAssertEqual(remedy.title, "允许使用")
+        XCTAssertEqual(remedy.title, "打开")
         model.performDesktopRemedy(remedy, for: rt)
         guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing confirmation") }
         model.dialog = nil
         XCTAssertEqual(try Data(contentsOf: file), bytes)
-        model.acceptDesktopGrant(prompt, allow: true)
+        XCTAssertEqual(prompt.confirm, "允许并打开")
+        var plans = [VMResourcePlan]()
+        rt.hostMemoryPressure = { .normal }
+        rt.onStartVMForTesting = { plan, _, completion in
+            plans.append(plan)
+            completion?(.failure(CancellationError()))
+            return true
+        }
+        model.acceptDesktopGrant(prompt)
+        for _ in 0..<100 where plans.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         let fresh = try XCTUnwrap(DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id)))
         XCTAssertEqual(fresh.accountInstance, old.accountInstance)
         XCTAssertNotEqual(fresh.diskGeneration, old.diskGeneration)
@@ -143,10 +152,6 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertEqual(model.store.prepareDesktopRegistration(rt.id), .matched(fresh))
         try artifacts.sweepOrphans()
         XCTAssertTrue(FileManager.default.fileExists(atPath: cached.path))
-        var plans = [VMResourcePlan]()
-        rt.hostMemoryPressure = { .normal }
-        rt.onStartVMForTesting = { plan, _, _ in plans.append(plan); return true }
-        model.powerToggle(rt)
         XCTAssertNil(model.dialog)
         XCTAssertEqual(plans, [.init(cpus: 4, memoryMiB: 6144)])
     }
@@ -157,11 +162,12 @@ final class DesktopDiskMismatchTests: XCTestCase {
         let file = rt.paths.accountDesktopAppsFile(rt.id)
         rt.vmState = .running
         let remedy = try XCTUnwrap(model.desktopRow(for: rt)?.spec.remedy)
-        XCTAssertEqual(remedy.title, "下次关机后启用")
+        XCTAssertEqual(remedy.title, "打开")
         model.performDesktopRemedy(remedy, for: rt)
         guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing confirmation") }
         model.dialog = nil
-        model.acceptDesktopGrant(prompt, allow: true)
+        XCTAssertEqual(prompt.confirm, "下次关机后启用")
+        model.acceptDesktopGrant(prompt)
         XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "已安排，下次关机后启用")
         XCTAssertEqual(try Data(contentsOf: file), bytes)
         XCTAssertTrue(rt.desktopApps.presentation.diskMismatch)
@@ -174,7 +180,7 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertNotEqual(try DesktopAppRegistration.read(in: rt.paths.accountDir(rt.id))?.diskGeneration, old.diskGeneration)
     }
 
-    func testLowSpaceAfterGrantDismissalAllowsEnvironmentOnly() async throws {
+    func testLowSpaceStartPromptsOnlyForDiskRisk() throws {
         let (model, root, rt, _, bytes) = try makeAccountFixture(legacy: true)
         defer { dispose(model, root) }
         model.store.availableBytes = { _ in 1 << 30 }
@@ -182,10 +188,6 @@ final class DesktopDiskMismatchTests: XCTestCase {
         var boots = [VMBootPurpose]()
         rt.onStartVMForTesting = { _, purpose, _ in boots.append(purpose); return true }
         model.powerToggle(rt)
-        guard case .desktopGrant(let grant) = model.dialog else { return XCTFail("missing grant") }
-        model.acceptDesktopGrant(grant, allow: false)
-        model.dialog = nil
-        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         guard case .lowDiskSpaceStart(let target, _, let action) = model.dialog else { return XCTFail("missing risk prompt") }
         XCTAssertTrue(boots.isEmpty)
         model.confirmLowDiskSpaceStart(target, action: action)
@@ -194,36 +196,58 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: rt.paths.accountDesktopAppsFile(rt.id)), bytes)
     }
 
-    func testLegacyPowerCancelEnvironmentOnlyAndConcurrentStartThenRestart() throws {
+    func testOnlyExplicitOpenCanGrantDuringConcurrentStart() throws {
         let (model, root, rt, _, bytes) = try makeAccountFixture(legacy: true)
         defer { dispose(model, root) }
         let file = rt.paths.accountDesktopAppsFile(rt.id)
         var purposes = [VMBootPurpose]()
         rt.hostMemoryPressure = { .normal }
         rt.onStartVMForTesting = { _, purpose, _ in purposes.append(purpose); return true }
-        model.setTab(.browser)
-        guard case .desktopGrant = model.dialog else { return XCTFail("missing workspace confirmation") }
-        model.dialog = nil
-        XCTAssertTrue(purposes.isEmpty)
         model.powerToggle(rt)
-        guard case .desktopGrant(let first) = model.dialog else { return XCTFail("missing power confirmation") }
-        model.dialog = nil
-        model.acceptDesktopGrant(first, allow: false)
+        XCTAssertNil(model.dialog)
         XCTAssertEqual(purposes, [.standard])
-        model.powerToggle(rt)
-        guard case .desktopGrant(let second) = model.dialog else { return XCTFail("missing power confirmation") }
+        model.performDesktopRemedy(.grantDesktop, for: rt)
+        guard case .desktopGrant(let second) = model.dialog else { return XCTFail("missing grant") }
         // Noninteractive start while the alert is open.
         rt.start(bootPurpose: .desktopApp)
         XCTAssertEqual(purposes, [.standard, .standard])
         rt.vmState = .starting
         model.dialog = nil
-        model.acceptDesktopGrant(second, allow: true)
+        model.acceptDesktopGrant(second)
         XCTAssertEqual(try Data(contentsOf: file), bytes)
         rt.vmState = .running
         rt.onStopForTesting = { $0() }
         XCTAssertTrue(rt.runStoppedOperation(.restart, onFailure: { _ in XCTFail() }) { _ in rt.start() })
         XCTAssertEqual(purposes, [.standard, .standard, .desktopApp])
         XCTAssertNil(rt.deferredDesktopGrant)
+    }
+
+    func testScheduledGrantCannotLaunchAfterConcurrentStop() throws {
+        let (model, root, rt, _, _) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        rt.vmState = .running
+        model.performDesktopRemedy(.grantDesktop, for: rt)
+        guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing grant") }
+        rt.vmState = .stopped
+        model.dialog = nil
+        model.acceptDesktopGrant(prompt)
+        XCTAssertNotNil(rt.desktopApps.presentation.installed)
+        XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
+        XCTAssertNil(model.dialog)
+    }
+
+    func testExplicitOpenStillChecksLowSpaceAfterPermission() async throws {
+        let (model, root, rt, _, _) = try makeAccountFixture(legacy: true)
+        defer { dispose(model, root) }
+        model.store.availableBytes = { _ in 1 << 30 }
+        model.performDesktopRemedy(.grantDesktop, for: rt)
+        guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing grant") }
+        model.acceptDesktopGrant(prompt)
+        model.dialog = nil
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        guard case .lowDiskSpaceStart(_, _, .desktop) = model.dialog else { return XCTFail("missing risk prompt") }
+        XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
+        XCTAssertNotNil(rt.desktopApps.presentation.installed)
     }
 
     func testDeferredGrantAtFixedNodeRestartKeepsBindingExclusive() throws {
@@ -331,7 +355,7 @@ final class DesktopDiskMismatchTests: XCTestCase {
         }
     }
 
-    func testDeferredGrantExplicitStoppedConfirmationConsumesOldIntent() throws {
+    func testStoppedStartConsumesPreviouslyConfirmedGrantWithoutAnotherPrompt() throws {
         let (model, root, rt, _, _) = try makeAccountFixture(legacy: true)
         defer { dispose(model, root) }
         rt.vmState = .starting
@@ -341,9 +365,7 @@ final class DesktopDiskMismatchTests: XCTestCase {
         var boot: VMBootPurpose?
         rt.onStartVMForTesting = { _, purpose, _ in boot = purpose; return true }
         model.powerToggle(rt)
-        guard case .desktopGrant(let prompt) = model.dialog else { return XCTFail("missing prompt") }
-        model.dialog = nil
-        model.acceptDesktopGrant(prompt, allow: true)
+        XCTAssertNil(model.dialog)
         XCTAssertNil(rt.deferredDesktopGrant)
         XCTAssertEqual(boot, .desktopApp)
         rt.teardown(error: nil)
