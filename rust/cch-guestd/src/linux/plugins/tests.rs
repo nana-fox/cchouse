@@ -249,13 +249,15 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     let id = boot_id().unwrap();
     let mask_source = isolation::probe_source(&id);
     let endpoint = Endpoint::create(&id, identity.uid, identity.gid).unwrap();
+    let (management, child_fd) = manage::Channel::open(&["--cch-manage-v1".into()]);
+    assert!(child_fd.is_some());
     let instance = Arc::new(Instance {
         id,
         started_generation: 1,
         group,
         endpoint,
         child: OnceLock::new(),
-        management: None,
+        management,
     });
     instance.group.limits(&wire::Resources::default()).unwrap();
     let executable = File::open(std::env::current_exe().unwrap()).unwrap();
@@ -266,7 +268,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     let (child, startup) = launch::start(
         &instance.group,
         Program {
-            management: None,
+            management: child_fd,
             id: "hello-http",
             executable: &executable,
             args: &args,
@@ -315,14 +317,27 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     );
     isolation::verify_probe_namespace(child.pid, &mask_source).unwrap();
     assert!(forward::healthy(&instance, "/healthz").await.unwrap());
-    let supervisor = Supervisor::new(BOOT.into(), None);
+    let supervisor = Arc::new(Supervisor::new(BOOT.into(), None));
     seeded(&supervisor, Status::Running);
     {
         let mut inner = supervisor.inner.lock().unwrap();
         inner.generation = 1;
         inner.ledger.get_mut("hello-http").unwrap().instance = Some(instance.clone());
     }
+    let read = |id: &str| {
+        let request = json!({"id":"1","op":"plugin_manage","plugin_id":"hello-http",
+            "instance_id":id,"action":"recheck","body":{}});
+        supervisor
+            .clone()
+            .manage(Manage::parse(request.to_string().as_bytes(), &request).unwrap())
+    };
     supervisor.forward_ready(true);
+    assert_eq!(read(&"f".repeat(32)).await["code"], "unavailable");
+    supervisor.forward_ready(false);
+    assert_eq!(read(&instance.id).await["code"], "unavailable");
+    supervisor.forward_ready(true);
+    // Only the correct, running instance reaches the post-exec child.
+    assert_eq!(read(&instance.id).await["code"], "storage");
     let (client, guest) = tokio::net::UnixStream::pair().unwrap();
     let permits = Arc::new(Semaphore::new(1));
     let handshake = permits.clone().acquire_owned().await.unwrap();
@@ -373,7 +388,16 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     })
     .await
     .unwrap();
+    let pending = tokio::spawn(read(&instance.id));
+    timeout(Duration::from_secs(2), async {
+        while !identity.home.join("received").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     instance.stop(Duration::ZERO, PROBE_CLEANUP).await.unwrap();
+    assert_eq!(pending.await.unwrap()["code"], "unavailable");
     isolation::verify_no_probe_mounts(&mask_source).unwrap();
     assert!(!instance.group.path.exists());
     assert!(!instance.endpoint.socket_path().parent().unwrap().exists());
@@ -441,9 +465,16 @@ fn hello_http_fixture_child() {
     }
     let root_parent = unsafe { libc::getppid() };
     let error = std::fs::read(format!("/proc/{root_parent}/cmdline")).unwrap_err();
-    assert!(matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EACCES)));
-    assert!(!std::fs::read_dir("/proc").unwrap().flatten()
-        .any(|entry| entry.file_name() == root_parent.to_string().as_str()));
+    assert!(matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::EACCES)
+    ));
+    assert!(
+        !std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name() == root_parent.to_string().as_str())
+    );
     let mut inherited = std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .flatten()
@@ -453,7 +484,50 @@ fn hello_http_fixture_child() {
         })
         .collect::<Vec<_>>();
     inherited.sort();
-    assert_eq!(inherited, ["0", "1", "2"]);
+    assert_eq!(inherited, ["0", "1", "2", "3"]);
+    use std::os::fd::FromRawFd;
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
+    assert_eq!(
+        unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) },
+        0
+    );
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of_val(&cred) as libc::socklen_t;
+    assert_eq!(
+        unsafe {
+            libc::getsockopt(
+                3,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::addr_of_mut!(cred).cast(),
+                &mut size,
+            )
+        },
+        0
+    );
+    assert_eq!(cred.uid, 0);
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut peer = BufReader::new(stream);
+        for seq in 1..=2 {
+            let mut request = String::new();
+            peer.read_line(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap(),
+                json!({"seq":seq,"action":"recheck","body":{}})
+            );
+            if seq == 2 {
+                std::fs::write("received", b"").unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            writeln!(
+                peer.get_mut(),
+                "{}",
+                json!({"seq":seq,"ok":false,"code":"storage"})
+            )
+            .unwrap();
+        }
+    });
     assert!(
         std::process::Command::new("/usr/bin/setsid")
             .args(["-f", "/bin/sleep", "30"])

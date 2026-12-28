@@ -159,7 +159,7 @@ async fn probe_and_legacy_artifacts_have_no_private_channel() {
 }
 
 #[tokio::test]
-async fn overlapping_queries_serialize_and_revocation_retires_queued_work() {
+async fn overlapping_queries_are_rejected_without_waiting_for_the_channel() {
     let (host, peer) = UnixStream::pair().unwrap();
     let channel = Arc::new(Channel::new(host));
     let mut peer = BufReader::new(peer);
@@ -170,7 +170,14 @@ async fn overlapping_queries_serialize_and_revocation_retires_queued_work() {
     };
     let first = query(Action::Recheck);
     assert!(read_line(&mut peer, &mut bytes, 16383).await.unwrap());
-    let second = query(Action::Inspect);
+    for _ in 0..16 {
+        let second = query(Action::Inspect);
+        let rejected = tokio::time::timeout(Duration::from_millis(250), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected, Err(FAILED));
+    }
     assert!(
         tokio::time::timeout(
             Duration::from_millis(35),
@@ -181,7 +188,6 @@ async fn overlapping_queries_serialize_and_revocation_retires_queued_work() {
     );
     channel.invalidate(true);
     assert!(first.await.unwrap().is_err());
-    assert!(second.await.unwrap().is_err());
     assert!(!read_line(&mut peer, &mut bytes, 16383).await.unwrap());
 }
 

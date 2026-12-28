@@ -77,6 +77,53 @@ final class ProviderDetailTests: XCTestCase {
         XCTAssertEqual(data.display.rows, [known])
     }
 
+    func testManualFeedbackSurvivesForegroundRecheck() async throws {
+        let fake = Fake()
+        let data = ProviderDetailModel()
+        defer { data.stop() }
+        data.start(read: fake.read)
+        try await fake.wait(1)
+        fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [], total: 0))
+        await data.waitUntilIdle()
+        data.refresh()
+        data.returned()
+        try await fake.wait(2)
+        fake.pending.removeFirst().resume(throwing: ProviderReadError.unavailable)
+        try await fake.wait(3)
+        fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [known], total: 1))
+        await data.waitUntilIdle()
+        XCTAssertEqual(data.display.feedback, "已更新")
+    }
+
+    private struct Card: View {
+        @State private var identity = UUID()
+        let seen: (UUID) -> Void
+        var body: some View { Text("Magpie").onAppear { seen(identity) } }
+    }
+
+    func testChangingProviderAccessKeepsCardState() async throws {
+        _ = NSApplication.shared
+        var appearances = [UUID]()
+        let window = NSWindow(contentRect: .init(x: -10000, y: -10000, width: 560, height: 240),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        defer { window.close() }
+        func panel(_ key: Int?) -> some View {
+            ProviderPanel(key: key, read: { _ in throw ProviderReadError.unsupported }) {
+                Card { appearances.append($0) }
+            }
+        }
+        let host = NSHostingView(rootView: panel(nil))
+        window.contentView = host
+        window.orderBack(nil)
+        for key in [nil, 1, 2, nil, 3] {
+            host.rootView = panel(key)
+            try await Task.sleep(for: .milliseconds(55))
+        }
+        XCTAssertEqual(appearances.count, 1)
+    }
+
     func testAppearForegroundLeaveAndReturn() async throws {
         _ = NSApplication.shared
         let fake = Fake()
@@ -86,7 +133,7 @@ final class ProviderDetailTests: XCTestCase {
         window.alphaValue = 0
         window.ignoresMouseEvents = true
         defer { window.close() }
-        let host = NSHostingView(rootView: AnyView(ProviderPanel(read: fake.read) { Text("Magpie") }))
+        let host = NSHostingView(rootView: AnyView(ProviderPanel(key: 1, read: fake.read) { Text("Magpie") }))
         window.contentView = host
         window.orderBack(nil)
         try await fake.wait(1)
@@ -98,7 +145,7 @@ final class ProviderDetailTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
         fake.pending.removeFirst().resume(throwing: ProviderReadError.unavailable)
-        host.rootView = AnyView(ProviderPanel(read: fake.read) { Text("Magpie") })
+        host.rootView = AnyView(ProviderPanel(key: 1, read: fake.read) { Text("Magpie") })
         try await fake.wait(3)
         XCTAssertEqual(fake.calls, [.recheck, .recheck, .recheck])
         fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [], total: 0))

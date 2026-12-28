@@ -425,6 +425,13 @@ final class GuestChannel {
     func providers(_ request: GuestPluginProtocol.Management, timeout: TimeInterval? = nil,
                    admit: @escaping @Sendable () -> Bool) async throws -> GuestPluginProtocol.Management.Directory {
         typealias Manage = GuestPluginProtocol.Management
+        // A committed read still occupies the plugin even if its view left.
+        // Keep its deadline and drain its response before starting the next one.
+        let original = generation
+        while !providerResponses.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+            guard generation == original, interactionsAllowed, admit() else { throw Manage.Failure.unavailable }
+        }
         try Task.checkCancellation()
         guard let writer, !writer.isCancelled, interactionsAllowed, admit() else { throw Manage.Failure.unavailable }
         let id = String(nextID)
@@ -448,8 +455,9 @@ final class GuestChannel {
                         admit: { admit() && delivery.commit() })
             }
         } onCancel: {
-            _ = delivery.cancelBeforeCommit()
-            Task { @MainActor [weak self] in self?.cancelPending(id) }
+            if delivery.cancelBeforeCommit() {
+                Task { @MainActor [weak self] in self?.cancelPending(id) }
+            }
         }
     }
 

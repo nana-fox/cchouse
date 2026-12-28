@@ -68,6 +68,32 @@ final class ProviderWireTests: XCTestCase {
         }
     }
 
+    func testReentryWaitsForCommittedReadWithoutConsumingNextDeadline() async throws {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail() }
+        let guest = GuestChannel(writer: SerialFDWriter(fd: fds[0], generation: 1))
+        defer { guest.close(); close(fds[0]); close(fds[1]) }
+        let request = Manage(pluginID: "magpie", instanceID: instance, action: .recheck)
+        let prior = Task { try await guest.providers(request, admit: { true }) }
+        var poller = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
+        var bytes = [UInt8](repeating: 0, count: 16384)
+        for _ in 0..<100 where !guest.hasPendingRequests { try await Task.sleep(for: .milliseconds(5)) }
+        guard poll(&poller, 1, 1000) == 1 else { return XCTFail() }
+        XCTAssertGreaterThan(read(fds[1], &bytes, bytes.count), 0)
+        prior.cancel()
+        let next = Task { try await guest.providers(request, timeout: 0.25, admit: { true }) }
+        try await Task.sleep(for: .milliseconds(310))
+        XCTAssertEqual(poll(&poller, 1, 0), 0)
+        guest.handle(Data(valid.utf8))
+        _ = await prior.result
+        for _ in 0..<100 where !guest.hasPendingRequests { try await Task.sleep(for: .milliseconds(5)) }
+        guard poll(&poller, 1, 1000) == 1 else { return XCTFail() }
+        XCTAssertGreaterThan(read(fds[1], &bytes, bytes.count), 0)
+        guest.handle(Data(valid.replacingOccurrences(of: #""id":"1""#, with: #""id":"2""#).utf8))
+        let answer = try await next.value
+        XCTAssertEqual(answer.providers.count, 1)
+    }
+
     func testQueuedTimeoutDoesNotCommitAfterRecovery() async throws {
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail() }

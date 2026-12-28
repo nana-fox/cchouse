@@ -243,9 +243,7 @@ impl Channel {
     ) -> Response {
         let deadline = Instant::now() + budget;
         let mut epoch = self.epoch.subscribe();
-        let mut slot = timeout_at(deadline, self.io.lock())
-            .await
-            .map_err(|_| FAILED)?;
+        let mut slot = self.io.try_lock().map_err(|_| FAILED)?;
         if !*epoch.borrow() || epoch.has_changed().unwrap_or(true) || !current() {
             return Err(FAILED);
         }

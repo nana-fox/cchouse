@@ -97,7 +97,7 @@ final class ProviderDetailModel: ObservableObject {
             self.query = nil
             if self.needsRecheck {
                 self.needsRecheck = false
-                self.returned()
+                self.request(.recheck, feedback: feedback)
                 return
             }
             self.finish(result, feedback: feedback)
@@ -145,19 +145,30 @@ extension EnvironmentValues {
     }
 }
 
-/// The panel lives only while the selected service can accept reads.
-struct ProviderPanel<Header: View>: View {
+/// Keep the header mounted across route changes. It owns activation feedback
+/// and conflict sheets independently of provider discovery.
+struct ProviderPanel<Key: Equatable, Header: View>: View {
+    let key: Key?
     let read: ProviderDetailModel.Read
     var visible: @MainActor () -> Bool = { true }
     @ViewBuilder let header: () -> Header
     @StateObject private var model = ProviderDetailModel()
+    @State private var active: Key?
+
+    private func update() {
+        active = key
+        if key != nil { model.start(visible: visible, read: read) }
+        else { model.stop() }
+    }
 
     var body: some View {
-        ProviderContent(display: model.display, refresh: model.refresh, header: header)
-            .onAppear { model.start(visible: visible, read: read) }
-            .onDisappear { model.stop() }
+        let display = key == nil ? nil : (active == key ? model.display : ProviderDisplay(loading: true))
+        ProviderContent(display: display, refresh: model.refresh, header: header)
+            .onAppear { update() }
+            .onChange(of: key) { _, _ in update() }
+            .onDisappear { active = nil; model.stop() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if visible() { model.returned() }
+                model.returned()
             }
     }
 }
@@ -191,14 +202,16 @@ struct ProviderRefresh: View {
 }
 
 struct ProviderContent<Header: View>: View {
-    let display: ProviderDisplay
+    let display: ProviderDisplay?
     let refresh: @MainActor () -> Void
     @ViewBuilder let header: () -> Header
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            header().environment(\.providerPresentation, ProviderPresentation(display: display, refresh: refresh))
-            ForEach(display.rows) { row in
+            header().environment(\.providerPresentation, display.map {
+                ProviderPresentation(display: $0, refresh: refresh)
+            })
+            ForEach(display?.rows ?? []) { row in
                 Divider()
                 HStack(spacing: 12) {
                     Text(row.name).font(.cc(.body)).foregroundStyle(Palette.ink)
@@ -207,7 +220,7 @@ struct ProviderContent<Header: View>: View {
                         .fixedSize()
                 }
             }
-            if let directory = display.directory, directory.total > directory.rows.count {
+            if let directory = display?.directory, directory.total > directory.rows.count {
                 Text("另有 \(directory.total - directory.rows.count) 家供应商")
                     .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             }
@@ -228,17 +241,15 @@ struct ServiceDetail: View {
     private var card: some View { ExtensionsCard(rt: rt, serviceID: id) }
 
     var body: some View {
-        if id == "magpie", selected, let source = access(), source.matches(rt) {
-            ProviderPanel(read: { action in
-                try await source.read(action, from: rt) {
-                    selected && access()?.key == source.key
-                }
-            }, visible: {
-                selected && model.hostHooks.mainWindow()?.occlusionState.contains(.visible) != false
-            }) { card }
-            .id(source.key)
-        } else {
-            card
-        }
+        let candidate = id == "magpie" && selected ? access() : nil
+        let source = candidate.flatMap { $0.matches(rt) ? $0 : nil }
+        ProviderPanel(key: source?.key, read: { action in
+            guard let source else { throw ProviderReadError.unavailable }
+            return try await source.read(action, from: rt) {
+                selected && access()?.key == source.key
+            }
+        }, visible: {
+            selected && model.hostHooks.mainWindow()?.occlusionState.contains(.visible) != false
+        }) { card }
     }
 }
