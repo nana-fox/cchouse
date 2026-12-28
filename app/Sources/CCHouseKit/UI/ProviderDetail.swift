@@ -47,12 +47,11 @@ final class ProviderDetailModel: ObservableObject {
     private var query: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var clearNotice: Task<Void, Never>?
-    private var recheckAfterInspect = false
-    private var inspecting = false
+    private var needsRecheck = false
 
-    // Inspect only the plugin's current list. 20 s leaves room for a full 13 s
-    // recheck and avoids starting an account discovery on every tick.
-    func start(interval: Duration = .seconds(20), visible: @escaping @MainActor () -> Bool = { true },
+    // Inspect only the plugin's current list. 60 s exceeds the upstream 30 s
+    // identity cache and avoids continuously scheduling background lookups.
+    func start(interval: Duration = .seconds(60), visible: @escaping @MainActor () -> Bool = { true },
                read: @escaping Read) {
         stop()
         self.read = read
@@ -72,19 +71,19 @@ final class ProviderDetailModel: ObservableObject {
         clearNotice?.cancel()
         read = nil
         query = nil
-        recheckAfterInspect = false
+        needsRecheck = false
         display = ProviderDisplay()
     }
 
+    func returned() { request(.recheck) }
     func refresh() { request(.recheck, feedback: true) }
 
     private func request(_ action: ProviderQuery, feedback: Bool = false) {
         guard let read, !display.unsupported else { return }
         guard query == nil else {
-            if inspecting && action == .recheck { recheckAfterInspect = true }
+            if !feedback && action == .recheck { needsRecheck = true }
             return
         }
-        inspecting = action == .inspect
         clearNotice?.cancel()
         display.notice = nil
         display.loading = true
@@ -95,9 +94,9 @@ final class ProviderDetailModel: ObservableObject {
             catch { result = .failure(error) }
             guard !Task.isCancelled, let self else { return }
             self.query = nil
-            if self.recheckAfterInspect {
-                self.recheckAfterInspect = false
-                self.refresh()
+            if self.needsRecheck {
+                self.needsRecheck = false
+                self.returned()
                 return
             }
             self.finish(result, feedback: feedback)
@@ -140,7 +139,7 @@ struct ProviderPanel: View {
             .onAppear { model.start(visible: visible, read: read) }
             .onDisappear { model.stop() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                model.refresh()
+                if visible() { model.returned() }
             }
     }
 }

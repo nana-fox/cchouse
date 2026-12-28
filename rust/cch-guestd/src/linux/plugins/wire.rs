@@ -113,7 +113,7 @@ pub(super) fn hex(value: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn plugin_id(value: &str) -> bool {
+pub(super) fn plugin_id(value: &str) -> bool {
     let mut bytes = value.bytes();
     value.len() <= 32
         && bytes.next().is_some_and(alphanumeric)

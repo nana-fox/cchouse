@@ -24,7 +24,7 @@ use super::{
     desktop_apps,
     geo,
     ime::{ImeBridge, ImeState},
-    plugins::{Supervisor, Sync as PluginSync},
+    plugins::{Manage, Supervisor, Sync as PluginSync},
     scroll::ScrollDevice,
     state::{self, GuestState},
     user::{GuestUser, Spawn, bounded_output},
@@ -208,6 +208,30 @@ impl Control {
                         policy: message["op"] == "desktop_policy",
                     })
                     .map_err(|_| io::Error::other("desktop request queue unavailable"))?;
+                continue;
+            }
+            if message["op"] == "plugin_manage" {
+                while status_tasks.try_join_next().is_some() {}
+                let code = if let Some(request) = Manage::parse(&bytes, &message) {
+                    if let Ok(slot) = responses.clone().try_reserve_owned() {
+                        let plugins = plugins.clone();
+                        status_tasks.spawn(async move {
+                            let reply = plugins.manage(request).await;
+                            slot.send(line(&reply, 65535));
+                        });
+                        continue;
+                    }
+                    "unavailable"
+                } else {
+                    "invalid"
+                };
+                let safe_id = if id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) {
+                    &id
+                } else {
+                    ""
+                };
+                responses.send(line(&Supervisor::error(safe_id, code), 65535)).await
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed"))?;
                 continue;
             }
             if message["op"] == "plugin_sync" {

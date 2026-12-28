@@ -132,6 +132,7 @@ async fn an_unchanged_enabled_item_keeps_its_instance_across_generations() {
         group: Group::test_group(true),
         endpoint: forward::test_endpoint(&root),
         child: OnceLock::new(),
+        management: None,
     });
     plugins
         .inner
@@ -254,6 +255,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
         group,
         endpoint,
         child: OnceLock::new(),
+        management: None,
     });
     instance.group.limits(&wire::Resources::default()).unwrap();
     let executable = File::open(std::env::current_exe().unwrap()).unwrap();
@@ -264,6 +266,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     let (child, startup) = launch::start(
         &instance.group,
         Program {
+            management: None,
             id: "hello-http",
             executable: &executable,
             args: &args,
@@ -381,6 +384,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     let (pipe_child, pipe_startup) = launch::start(
         &leaf,
         Program {
+            management: None,
             id: "hello-http",
             executable: &File::open("/bin/sh").unwrap(),
             args: &["-c".into(), "kill -s PIPE \"$$\"; exit 42".into()],
