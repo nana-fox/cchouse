@@ -80,6 +80,35 @@ final class WindowChromeLayoutTests: XCTestCase {
         }
     }
 
+    func testOnlyLongErrorsTakeTwoLinesBelowTitleBar() throws {
+        let rt = try XCTUnwrap(model.selected)
+        let long = FolderCheckError.changed(String(repeating: "示例项目", count: 20)).description
+        for dark in [false, true] {
+            let window = mainWindow(CGSize(width: 940, height: 600), dark: dark)
+            defer { window.close() }
+            let content = try XCTUnwrap(window.contentView)
+            for collapsed in [false, true] {
+                if collapsed { try collapseSidebar(in: content) }
+                func availableHeight(_ error: String?) throws -> CGFloat {
+                    rt.lastError = error
+                    settle(0.2)
+                    if let error { XCTAssertEqual(WorkspaceBanner.pick(for: rt), .error(error)) }
+                    return try overviewScroll(in: content).frame.height
+                }
+                let normal = try availableHeight(nil)
+                let title = try titleBarColors(of: window)
+                let short = try availableHeight("请重新授权")
+                let wrapped = try availableHeight(long)
+                XCTAssertLessThan(short, normal)
+                XCTAssertLessThan(wrapped, short)
+                XCTAssertEqual(try titleBarColors(of: window), title)
+                XCTAssertEqual(try availableHeight("第一行\n第二行"), wrapped, accuracy: 1)
+                XCTAssertEqual(try availableHeight("第一行\n第二行\n第三行"), wrapped, accuracy: 1)
+                XCTAssertEqual(try availableHeight(nil), normal, accuracy: 1)
+            }
+        }
+    }
+
     /// Unlike the workspace banners, this one is inset inside the full-height browser surface.
     func testDegradedBrowserBannerStopsBelowTitleBar() throws {
         let rt = try XCTUnwrap(model.selected)

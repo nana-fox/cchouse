@@ -140,6 +140,53 @@ PY
   then
     set -- --profile-directory=Default --hide-crash-restore-bubble --restore-last-session about:blank
   fi
+  # Only replace a plain blank launch. In particular, the last argument
+  # of the empty crash restore above must stay about:blank.
+  if [ "$last_status" = 0 ] && [ "$#" = 1 ] && [ "$1" = about:blank ]; then
+    page=/etc/chromium/cchouse-start.html
+    choice=$(/usr/bin/python3 -I - "$profile/Default" 2>/dev/null <<'PYSTART'
+import json, os, stat, sys
+
+profile = sys.argv[1]
+path = os.path.join(profile, "Preferences")
+if os.path.lexists(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+            sys.exit(1)
+        prefs = json.load(f)
+    exit_type = prefs["profile"]["exit_type"]
+    if exit_type not in ("Normal", "SessionEnded"):
+        sys.exit(1)
+    session = prefs.get("session", {})
+    if "restore_on_startup" in session:
+        # Honor explicit URLs or a new tab. Never reopen the last tab
+        # the user just closed ("continue where you left off").
+        if session["restore_on_startup"] in (4, 5):
+            print("user")
+        sys.exit()
+    if exit_type == "Normal":
+        print("start")
+        sys.exit()
+
+# With a missing profile or signal exit, a leftover snapshot in either
+# store makes this an uncertain restore, not a fresh launch.
+for store in ("Sessions", "Sessions_Encrypted"):
+    folder = os.path.join(profile, store)
+    if os.path.lexists(folder) and any(n.startswith("Session_") for n in os.listdir(folder)):
+        sys.exit(1)
+print("start")
+PYSTART
+    ) || choice=
+    case "$choice" in
+      user) set -- ;;
+      start)
+        if [ -f "$page" ] && [ ! -L "$page" ] && [ -s "$page" ] && [ -r "$page" ]; then
+          set -- "file://$page"
+        fi ;;
+    esac
+  fi
   /usr/lib/chromium/chromium --no-first-run --no-default-browser-check \
     --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \
     --disable-domain-reliability --disable-sync \

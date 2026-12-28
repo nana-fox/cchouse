@@ -2,6 +2,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
+import base64
+from html.parser import HTMLParser
 import os
 from pathlib import Path
 import shutil
@@ -19,6 +21,36 @@ xsession = files / "cch-x-session"
 
 for script in (netmode, chromium, xsession):
     assert script.is_file(), f"missing {script}"
+
+# No external subresources or speculative navigation on the offline start page.
+class StartPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.icons = []
+        self.meta = {}
+
+    def handle_starttag(self, tag, attrs):
+        assert tag in {"html", "head", "meta", "title", "style", "body", "main", "img", "h1", "nav", "a"}, tag
+        attrs = dict(attrs)
+        if tag == "a":
+            self.links.append(attrs["href"])
+        if tag == "img":
+            self.icons.append(base64.b64decode(attrs["src"].split("data:image/png;base64,")[1], validate=True))
+        if tag == "meta" and "http-equiv" in attrs:
+            self.meta[attrs["http-equiv"].lower()] = attrs["content"]
+
+html = chromium.with_name("start.html").read_text()
+page_info = StartPage()
+page_info.feed(html)
+assert page_info.links == ["https://claude.ai/", "https://cchouse.app/docs/"]
+assert len(page_info.icons) == 1 and page_info.icons[0].startswith(b"\x89PNG")
+assert page_info.meta == {
+    "content-security-policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    "x-dns-prefetch-control": "off",
+}
+assert "prefers-color-scheme: dark" in html
+assert "打开 Claude" in html and "使用教程" in html
 
 # 1. Syntax checks on all three shipped scripts.
 assert subprocess.run(["sh", "-n", str(netmode)], check=False).returncode == 0
@@ -110,8 +142,11 @@ exit 0
     assert "export CHROME_WRAPPER=/usr/bin/chromium" in chromium_src
     assert "TMPDIR" not in chromium_src
 
+    page = tmp / "start.html"
+    start = "file://" + str(page)
     chromium_isolated = (
         chromium_src
+        .replace("/etc/chromium/cchouse-start.html", str(page))
         .replace("/usr/lib/chromium/chromium", str(fake_chromium_bin))
         .replace("/etc/chromium.d/apikeys", str(fake_apikeys))
     )
@@ -230,6 +265,7 @@ fi
     sequence_copy = tmp / "cch-chromium-sequence"
     sequence_copy.write_text(
         chromium_src
+        .replace("/etc/chromium/cchouse-start.html", str(page))
         .replace("/usr/lib/chromium/chromium", str(sequence_stub))
         .replace("/etc/chromium.d/apikeys", str(tmp / "missing-apikeys"))
     )
@@ -274,8 +310,32 @@ fi
         return tail_args
 
     ended = '{"profile":{"exit_type":"SessionEnded","exited_cleanly":true}}'
-    # New environment: no profile yet keeps the about:blank start.
+    # A missing or unusable page must never prevent launching the browser.
     assert launches(None, []) == ["about:blank"]
+    page.touch()
+    assert launches(None, []) == ["about:blank"]
+    page.unlink()
+    page.mkdir()
+    assert launches(None, []) == ["about:blank"]
+    page.rmdir()
+    page.symlink_to(chromium)
+    assert launches(None, []) == ["about:blank"]
+    page.unlink()
+    page.write_text("<!doctype html><title>cchouse</title>")
+    if os.getuid() != 0:
+        page.chmod(0)
+        assert launches(None, []) == ["about:blank"]
+        page.chmod(0o644)
+    # Keep the page present throughout the restore and crash cases below.
+    assert launches(None, []) == [start], "new profile must open the local page"
+    assert launches(None, ["Session_1"]) == ["about:blank"]
+    assert launches('{"profile":{"exit_type":"Normal"}', []) == ["about:blank"]
+    assert launches('{}', []) == ["about:blank"]
+    for choice, expected in [(1, "about:blank"), (4, ""), (5, "")]:
+        custom = '{"profile":{"exit_type":"Normal"},"session":{"restore_on_startup":%d}}' % choice
+        assert launches(custom, ["Session_1"]) == [expected]
+        assert prefs.read_text() == custom
+    assert launches(None, [], exits=("startup-crash",)) == [start, "about:blank"]
     # Upgraded environment with a saved session after poweroff/restart/app quit: native restore, no extra blank tab.
     assert launches(ended, ["Session_13370000000000000", "Tabs_13370000000000000"]) == ["--restore-last-session"]
     # Spaced JSON is accepted too.
@@ -283,27 +343,27 @@ fi
     # A crash must not replay a page. Only request native session cookies
     # once the browser has no old session it could possibly load.
     fresh = "--profile-directory=Default --hide-crash-restore-bubble --restore-last-session about:blank"
-    assert launches('{"profile":{"exit_type":"Normal"}}', ["Session_1"]) == ["about:blank"]
+    assert launches('{"profile":{"exit_type":"Normal"}}', ["Session_1"]) == [start]
     assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"]) == [fresh]
     assert not list(sessions.glob("Session_*"))
     # A controlled exit is Normal, just like a user closing the last tab. Only restore once.
     normal = '{"profile":{"exit_type":"Normal"}}'
-    assert launches(normal, ["Session_1"], exits=("Normal",), controlled=True) == ["--restore-last-session", "about:blank"]
+    assert launches(normal, ["Session_1"], exits=("Normal",), controlled=True) == ["--restore-last-session", start]
     assert not marker.exists()
     for failure in ("startup-crash", "killed"):
         assert launches(normal, ["Session_1"], exits=(failure,), controlled=True) == [
             "--restore-last-session", "about:blank"]
-        assert run_sequence() == ["about:blank"]
+        assert run_sequence() == [start]
     assert launches(normal, ["Session_1"], exits=("poweroff",), controlled=True) == ["--restore-last-session"]
     assert (tmp / "at-launch").read_text().splitlines() == [str(marker) + ".pending"]
     assert prefs.read_text() == normal
     assert run_sequence(("poweroff",)) == ["--restore-last-session"]
     assert run_sequence() == ["--restore-last-session"]
-    assert run_sequence() == ["about:blank"]
+    assert run_sequence() == [start]
     # A different browser updated Preferences after the interrupted launch.
     assert launches(normal, ["Session_1"], exits=("poweroff",), controlled=True) == ["--restore-last-session"]
     prefs.write_text(normal)
-    assert run_sequence() == ["about:blank"]
+    assert run_sequence() == [start]
     assert launches(normal, ["Session_1"], exits=("new-marker",), controlled=True) == ["--restore-last-session"]
     assert marker.is_dir()
     assert run_sequence() == ["--restore-last-session"]
@@ -313,29 +373,29 @@ fi
     marker.mkdir()
     os.utime(marker, ns=(prefs.stat().st_mtime_ns,) * 2)
     assert run_sequence() == ["--restore-last-session"]
-    assert run_sequence() == ["about:blank"]
-    assert launches(normal, [], controlled=True) == ["about:blank"]
+    assert run_sequence() == [start]
+    assert launches(normal, [], controlled=True) == [start]
     assert launches('{"profile":{"exit_type":"Crashed"}}', ["Session_1"], controlled=True) == [fresh]
     assert not list(sessions.glob("Session_*"))
     assert launches('{"profile":{"exit_type":"Normal"},"session":{"restore_on_startup":4}}',
                     ["Session_1"], controlled=True) == [""]
     marker.mkdir()
     os.utime(marker, (1, 1))
-    assert launches(normal, ["Session_1"]) == ["about:blank"]
+    assert launches(normal, ["Session_1"]) == [start]
     assert not marker.exists()
-    # Signal exit without any saved session file (e.g. only Tabs_ or nothing) stays blank.
-    assert launches(ended, []) == ["about:blank"]
-    assert launches(ended, ["Tabs_1"]) == ["about:blank"]
+    # Signal exit without any saved session file (e.g. only Tabs_ or nothing) uses the local page.
+    assert launches(ended, []) == [start]
+    assert launches(ended, ["Tabs_1"]) == [start]
     # Explicit startup choice in Chromium settings: no forced flag and no blank tab, Chromium follows the user.
     assert launches('{"profile":{"exit_type":"SessionEnded"},"session":{"restore_on_startup":4}}', ["Session_1"]) == [""]
     # A tracked-pref MAC string is not a user choice.
     assert launches('{"profile":{"exit_type":"SessionEnded"},"protection":{"macs":{"session":{"restore_on_startup":"AB"}}}}',
                     ["Session_1"]) == ["--restore-last-session"]
-    # Restart loop: boot restore -> user closes last tab (Normal) -> blank -> backup pause SIGTERM (SessionEnded)
-    # -> restore -> crash -> blank. No old page after Normal/Crashed, even with a saved session.
+    # Restart loop: boot restore -> user closes last tab (Normal) -> start page -> backup pause SIGTERM (SessionEnded)
+    # -> restore -> crash -> empty restore. No old page after Normal/Crashed, even with a saved session.
     assert launches(ended, ["Session_1"], exits=("Normal", "SessionEnded", "Crashed")) == [
         "--restore-last-session",
-        "about:blank",
+        start,
         "--restore-last-session",
         fresh,
     ]
@@ -355,6 +415,7 @@ fi
         (encrypted / "Session_3").write_bytes(b"SNSS")
         history.write_bytes(b"history")
 
+    assert launches(ended, [], setup=mixed_files) == ["about:blank"]
     assert launches(crashed, ["Session_1", "Session_2", "Tabs_1"], controlled=True, setup=mixed_files) == [fresh]
     assert list(sessions.iterdir()) == [sessions / "Tabs_1"]
     assert not list(encrypted.iterdir())
@@ -394,7 +455,7 @@ case "$1" in
 esac
 """)
     readlink.chmod(0o755)
-    assert launches(normal, ["Session_1"], controlled=True) == ["about:blank"]
+    assert launches(normal, ["Session_1"], controlled=True) == [start]
     assert (tmp / "waited").exists()
     readlink.unlink()
 

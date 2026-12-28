@@ -1,4 +1,6 @@
 use std::{
+    ffi::CStr,
+    fs::File,
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -11,7 +13,38 @@ use super::{
 use crate::chromium_meta::MANAGED_POLICY_CONTENT;
 
 const POLICY_DIR: &str = "/etc/chromium";
-const POLICY_FILE: &std::ffi::CStr = c"cchouse.json";
+const POLICY_FILE: &CStr = c"cchouse.json";
+const START_PAGE: &[u8] = include_bytes!("start.html");
+const HOME_POLICY: &[u8] = br#"{
+  "HomepageLocation": "file:///etc/chromium/cchouse-start.html",
+  "HomepageIsNewTabPage": false,
+  "ShowHomeButton": true
+}
+"#;
+
+/// Install the local page before publishing the new launcher. These defaults
+/// are independent of the managed policy and never write profile preferences.
+pub(super) fn ensure_start_page() {
+    // SAFETY: geteuid() has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    if let Err(error) = ensure_start_page_at(Path::new(POLICY_DIR), 0, 0) {
+        eprintln!("cch-guestd: could not ensure Chromium start page: {error}");
+    }
+}
+
+fn ensure_start_page_at(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let etc = configuration_dir(path, uid, gid)?;
+    let page = ensure_file(&etc, c"cchouse-start.html", START_PAGE, uid, gid);
+    let policies = ensure_dir(&etc, c"policies", uid, gid, 0o755, false)?;
+    let recommended = ensure_dir(&policies, c"recommended", uid, gid, 0o755, false)?;
+    // Withdraw our recommendation if an earlier boot installed the page
+    // but this boot could not repair it.
+    let content = if page.is_ok() { HOME_POLICY } else { b"{}\n" };
+    ensure_file(&recommended, POLICY_FILE, content, uid, gid)?;
+    page
+}
 
 /// Idempotently ensures `/etc/chromium/policies/managed/cchouse.json` matches the curated managed
 /// policy on normal boot, atomically replacing the file whenever its content or mode differs.
@@ -27,7 +60,7 @@ pub(super) fn ensure_managed_policy() {
     }
 }
 
-fn ensure_managed_policy_at(etc_chromium: &Path, owner_uid: u32, owner_gid: u32) -> io::Result<()> {
+fn configuration_dir(etc_chromium: &Path, owner_uid: u32, owner_gid: u32) -> io::Result<File> {
     let etc = open_absolute(etc_chromium)?;
     let etc_meta = etc.metadata()?;
     if !etc_meta.is_dir()
@@ -41,11 +74,32 @@ fn ensure_managed_policy_at(etc_chromium: &Path, owner_uid: u32, owner_gid: u32)
         ));
     }
 
+    Ok(etc)
+}
+
+fn ensure_managed_policy_at(etc_chromium: &Path, owner_uid: u32, owner_gid: u32) -> io::Result<()> {
+    let etc = configuration_dir(etc_chromium, owner_uid, owner_gid)?;
     let policies = ensure_dir(&etc, c"policies", owner_uid, owner_gid, 0o755, false)?;
     let managed = ensure_dir(&policies, c"managed", owner_uid, owner_gid, 0o755, false)?;
 
-    // Check existing policy file without following symlinks.
-    match fs_safe::open_leaf(&managed, POLICY_FILE) {
+    ensure_file(
+        &managed,
+        POLICY_FILE,
+        MANAGED_POLICY_CONTENT,
+        owner_uid,
+        owner_gid,
+    )
+}
+
+fn ensure_file(
+    dir: &File,
+    name: &CStr,
+    content: &[u8],
+    owner_uid: u32,
+    owner_gid: u32,
+) -> io::Result<()> {
+    // Check existing file without following symlinks.
+    match fs_safe::open_leaf(dir, name) {
         Ok(file) => {
             let meta = file.metadata()?;
             if !meta.is_file()
@@ -55,14 +109,14 @@ fn ensure_managed_policy_at(etc_chromium: &Path, owner_uid: u32, owner_gid: u32)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "unsafe Chromium managed policy file",
+                    "unsafe Chromium configuration file",
                 ));
             }
-            if meta.mode() & 0o7777 == 0o644 && meta.len() == MANAGED_POLICY_CONTENT.len() as u64 {
-                let mut bytes = Vec::with_capacity(MANAGED_POLICY_CONTENT.len() + 1);
-                file.take(MANAGED_POLICY_CONTENT.len() as u64 + 1)
+            if meta.mode() & 0o7777 == 0o644 && meta.len() == content.len() as u64 {
+                let mut bytes = Vec::with_capacity(content.len() + 1);
+                file.take(content.len() as u64 + 1)
                     .read_to_end(&mut bytes)?;
-                if bytes == MANAGED_POLICY_CONTENT {
+                if bytes == content {
                     return Ok(());
                 }
             }
@@ -72,11 +126,11 @@ fn ensure_managed_policy_at(etc_chromium: &Path, owner_uid: u32, owner_gid: u32)
     }
 
     // The owner is set explicitly and 0644 applied via fchmod so process umask cannot hide the
-    // policy from the guest user.
+    // file from the guest user.
     fs_safe::replace_file(
-        &managed,
-        POLICY_FILE,
-        MANAGED_POLICY_CONTENT,
+        dir,
+        name,
+        content,
         &Replace {
             temp: TempName {
                 prefix: ".cchouse.json.tmp.",
@@ -126,6 +180,55 @@ mod tests {
     fn current_owner() -> (u32, u32) {
         // SAFETY: getuid() and getgid() have no preconditions.
         unsafe { (libc::getuid(), libc::getgid()) }
+    }
+
+    #[test]
+    fn start_page_and_recommended_home_are_independent_of_managed_settings() {
+        let root = TempDir::new("home");
+        let (uid, gid) = current_owner();
+        let etc = &root.0;
+        let page = etc.join("cchouse-start.html");
+        let home = etc.join("policies/recommended/cchouse.json");
+        let managed = etc.join("policies/managed/cchouse.json");
+        ensure_managed_policy_at(etc, uid, gid).unwrap();
+        fs::remove_file(&managed).unwrap();
+        symlink(&page, &managed).unwrap();
+        assert!(ensure_managed_policy_at(etc, uid, gid).is_err());
+        ensure_start_page_at(etc, uid, gid).unwrap();
+        assert_eq!(fs::read(&page).unwrap(), START_PAGE);
+        let policy: serde_json::Value = serde_json::from_slice(&fs::read(&home).unwrap()).unwrap();
+        assert_eq!(
+            policy,
+            serde_json::json!({
+                "HomepageLocation": "file:///etc/chromium/cchouse-start.html",
+                "HomepageIsNewTabPage": false,
+                "ShowHomeButton": true
+            })
+        );
+        for path in [&page, &home] {
+            let before = fs::metadata(path).unwrap();
+            assert_eq!(before.mode() & 0o7777, 0o644);
+            ensure_start_page_at(etc, uid, gid).unwrap();
+            assert_eq!(fs::metadata(path).unwrap().ino(), before.ino());
+            fs::write(path, b"stale").unwrap();
+            ensure_start_page_at(etc, uid, gid).unwrap();
+        }
+        assert_eq!(fs::read(&page).unwrap(), START_PAGE);
+        assert_eq!(fs::read(&home).unwrap(), HOME_POLICY);
+        assert!(managed.is_symlink());
+
+        let decoy = etc.join("decoy");
+        fs::write(&decoy, b"untouched").unwrap();
+        fs::remove_file(&page).unwrap();
+        symlink(&decoy, &page).unwrap();
+        assert!(ensure_start_page_at(etc, uid, gid).is_err());
+        assert_eq!(fs::read(&home).unwrap(), b"{}\n");
+        fs::remove_file(&page).unwrap();
+        fs::remove_file(&home).unwrap();
+        fs::hard_link(&decoy, &home).unwrap();
+        assert!(ensure_start_page_at(etc, uid, gid).is_err());
+        assert_eq!(fs::read(&page).unwrap(), START_PAGE);
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
     }
 
     #[test]
