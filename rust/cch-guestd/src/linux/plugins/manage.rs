@@ -260,17 +260,39 @@ impl Channel {
         };
         let bytes =
             line(&json!({"seq":io.sent,"action":action,"body":{}}), 16383).map_err(|_| FAILED)?;
-        timeout_at(deadline, io.stream.get_mut().write_all(&bytes))
-            .await
-            .map_err(|_| FAILED)?
-            .map_err(|_| FAILED)?;
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() {
+            tokio::select! {
+                biased;
+                _ = epoch.changed() => {
+                    if *epoch.borrow() && remaining.len() == bytes.len() {
+                        io.sent -= 1;
+                        *slot = Some(io);
+                    }
+                    return Err(FAILED);
+                }
+                write = timeout_at(deadline, io.stream.get_mut().write(remaining)) => {
+                    let n = write.map_err(|_| FAILED)?.map_err(|_| FAILED)?;
+                    if n == 0 { return Err(FAILED); }
+                    remaining = &remaining[n..];
+                }
+            }
+        }
         // Disconnect may cancel the reader. A clean boundary permits the next
         // connection to drain the late reply, while a partial frame cannot resume.
         *slot = Some(io);
         loop {
             let io = slot.as_mut().ok_or(FAILED)?;
             let read = tokio::select! {
-                _ = epoch.wait_for(|active| !active) => { slot.take(); return Err(FAILED); },
+                biased;
+                _ = epoch.changed() => {
+                    // Temporary withdrawal invalidates the pending result too.
+                    // Resume only at a frame boundary and drain by sequence.
+                    if !*epoch.borrow() || !io.reading.is_empty() {
+                        slot.take();
+                    }
+                    return Err(FAILED);
+                },
                 read = timeout_at(deadline,read_line(&mut io.stream,&mut io.reading,LIMIT)) => read,
             };
             let mut io = slot.take().ok_or(FAILED)?;

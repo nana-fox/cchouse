@@ -95,6 +95,7 @@ final class ProviderDetailModel: ObservableObject {
             catch { result = .failure(error) }
             guard !Task.isCancelled, let self else { return }
             self.query = nil
+            if case .failure(ProviderReadError.unsupported) = result { self.needsRecheck = false }
             if self.needsRecheck {
                 self.needsRecheck = false
                 self.request(.recheck, feedback: feedback)
@@ -154,8 +155,10 @@ struct ProviderPanel<Key: Equatable, Header: View>: View {
     @ViewBuilder let header: () -> Header
     @StateObject private var model = ProviderDetailModel()
     @State private var active: Key?
+    @State private var waitingForVisibility = false
 
     private func update() {
+        waitingForVisibility = false
         active = key
         if key != nil { model.start(visible: visible, read: read) }
         else { model.stop() }
@@ -166,9 +169,16 @@ struct ProviderPanel<Key: Equatable, Header: View>: View {
         ProviderContent(display: display, refresh: model.refresh, header: header)
             .onAppear { update() }
             .onChange(of: key) { _, _ in update() }
-            .onDisappear { active = nil; model.stop() }
+            .onDisappear { waitingForVisibility = false; active = nil; model.stop() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                model.returned()
+                waitingForVisibility = !visible()
+                if !waitingForVisibility { model.returned() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
+                if waitingForVisibility && visible() {
+                    waitingForVisibility = false
+                    model.returned()
+                }
             }
     }
 }

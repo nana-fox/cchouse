@@ -230,3 +230,39 @@ async fn reconnect_drops_previous_complete_response_and_checks_admission_at_send
     let (result, ()) = tokio::join!(channel.query(Action::Recheck, budget, || true), plugin);
     assert_eq!(result, Err("storage"));
 }
+
+#[tokio::test]
+async fn temporary_revocation_releases_the_slot_and_discards_the_old_reply() {
+    let (host, peer) = UnixStream::pair().unwrap();
+    let channel = Arc::new(Channel::new(host));
+    let mut peer = BufReader::new(peer);
+    let mut bytes = Vec::new();
+    let active = channel.clone();
+    let first = tokio::spawn(async move {
+        active
+            .query(Action::Recheck, Duration::from_secs(10), || true)
+            .await
+    });
+    assert!(read_line(&mut peer, &mut bytes, 16383).await.unwrap());
+    channel.invalidate(false);
+    let cancelled = tokio::time::timeout(Duration::from_millis(500), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled, Err(FAILED));
+    let plugin = async {
+        assert!(read_line(&mut peer, &mut bytes, 16383).await.unwrap());
+        for seq in [1, 2] {
+            peer.get_mut()
+                .write_all(&line(&reply(seq), 65535).unwrap())
+                .await
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(
+        channel.query(Action::Recheck, Duration::from_secs(1), || true),
+        plugin
+    );
+    assert!(result.is_ok());
+    assert_eq!(channel.io.lock().await.as_ref().unwrap().received, 2);
+}

@@ -399,11 +399,21 @@ mod tests {
         for collision in 0..3 {
             let a = File::open("/dev/null").unwrap();
             let b = File::open("/dev/null").unwrap();
-            let (socket, _peer) = UnixStream::pair().unwrap();
+            let (socket, peer) = UnixStream::pair().unwrap();
             let (mut exec, mut status, source) = (a.as_raw_fd(), b.as_raw_fd(), socket.as_raw_fd());
             let target = [exec, status, source][collision];
             assert!(install_socket(&mut exec, &mut status, source, target));
             assert_eq!(unsafe { libc::fcntl(target, libc::F_GETFD) }, 0);
+            let mut byte = 0u8;
+            assert_eq!(
+                unsafe { libc::write(peer.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+                1
+            );
+            assert_eq!(
+                unsafe { libc::recv(target, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) },
+                1
+            );
+            assert_eq!(byte, b'x');
             for fd in [exec, status] {
                 assert_ne!(fd, target);
                 assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);

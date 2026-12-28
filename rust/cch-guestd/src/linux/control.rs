@@ -108,10 +108,10 @@ impl Control {
         let requests = Self::requests(
             BufReader::new(reader),
             responses,
-            &self.claude_status_run,
-            &self.claude_status_slots,
+            (&self.claude_status_run, &self.claude_status_slots),
             &self.state.plugins,
             Some(desktop),
+            Supervisor::manage,
             |request| {
                 let control = Arc::clone(&self);
                 async move { control.respond(request).await }
@@ -120,13 +120,17 @@ impl Control {
         serve_connection(requests, output).await
     }
 
-    async fn requests<R: AsyncRead + Unpin, Response: Future<Output = Value> + Send + 'static>(
+    async fn requests<
+        R: AsyncRead + Unpin,
+        Response: Future<Output = Value> + Send + 'static,
+        Directory: Future<Output = Value> + Send + 'static,
+    >(
         mut reader: BufReader<R>,
         responses: mpsc::Sender<io::Result<Vec<u8>>>,
-        claude_status_run: &Arc<Semaphore>,
-        claude_status_slots: &Arc<Semaphore>,
+        (claude_status_run, claude_status_slots): (&Arc<Semaphore>, &Arc<Semaphore>),
         plugins: &Arc<Supervisor>,
         desktop: Option<Arc<desktop_apps::Connection>>,
+        manage: impl Fn(Arc<Supervisor>, Manage) -> Directory,
         respond: impl Fn(Request) -> Response,
     ) -> io::Result<()> {
         let mut bytes = Vec::new();
@@ -216,11 +220,11 @@ impl Control {
                 while status_tasks.try_join_next().is_some() {}
                 let code = if let Some(request) = Manage::parse(&bytes, &message) {
                     if let Ok(slot) = manage_slots.clone().try_acquire_owned() {
-                        let plugins = plugins.clone();
+                        let directory = manage(plugins.clone(), request);
                         let responses = responses.clone();
                         status_tasks.spawn(async move {
                             let _slot = slot;
-                            let reply = plugins.manage(request).await;
+                            let reply = directory.await;
                             let _ = responses.send(line(&reply, 65535)).await;
                         });
                         continue;
@@ -830,6 +834,19 @@ mod tests {
             desktop: Option<Arc<desktop_apps::Connection>>,
             respond: impl Fn(Request) -> Response + Send + 'static,
         ) -> Self {
+            Self::with_management(run, slots, desktop, Supervisor::manage, respond)
+        }
+
+        fn with_management<
+            Response: Future<Output = Value> + Send + 'static,
+            Directory: Future<Output = Value> + Send + 'static,
+        >(
+            run: Arc<Semaphore>,
+            slots: Arc<Semaphore>,
+            desktop: Option<Arc<desktop_apps::Connection>>,
+            manage: impl Fn(Arc<Supervisor>, Manage) -> Directory + Send + 'static,
+            respond: impl Fn(Request) -> Response + Send + 'static,
+        ) -> Self {
             let (client, server) = tokio::io::duplex(512);
             let task = tokio::spawn(async move {
                 let (reader, writer) = split(server);
@@ -842,10 +859,10 @@ mod tests {
                     Control::requests(
                         BufReader::new(reader),
                         responses,
-                        &run,
-                        &slots,
+                        (&run, &slots),
                         &plugins,
                         desktop,
+                        manage,
                         respond,
                     ),
                     write_output(
@@ -1192,27 +1209,38 @@ mod tests {
 
     #[tokio::test]
     async fn burst_of_management_requests_leaves_control_ping_responsive() {
-        let mut connection = Connection::start(
+        let started = Arc::new(Semaphore::new(0));
+        let signal = started.clone();
+        let mut connection = Connection::with_management(
             Arc::new(Semaphore::new(1)),
             Arc::new(Semaphore::new(2)),
+            None,
+            move |_, _| {
+                signal.add_permits(1);
+                std::future::pending::<Value>()
+            },
             |request| async move { json!({"id":request.id,"ok":true}) },
         );
-        for id in 1..=12 {
-            connection.send(json!({"id":id.to_string(),"op":"plugin_manage","plugin_id":"magpie",
-                "instance_id":"a".repeat(32),"action":"recheck","body":{}})).await;
+        let query = |id: u32| {
+            json!({"id":id.to_string(),"op":"plugin_manage","plugin_id":format!("test-{id}"),
+                "instance_id":"a".repeat(32),"action":"recheck","body":{}})
+        };
+        connection.send(query(1)).await;
+        connection.send(query(2)).await;
+        let _both = timeout(RESPONSE_TIMEOUT, started.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap();
+        // Both slots stay occupied until disconnect. No read can finish.
+        for id in 3..=14 {
+            connection.send(query(id)).await;
+            assert_eq!(
+                connection.receive().await,
+                Supervisor::error(&id.to_string(), "unavailable")
+            );
         }
         connection.send(json!({"id":"ping","op":"ping"})).await;
-        let mut ping = false;
-        for _ in 0..13 {
-            let response = connection.receive().await;
-            if response["id"] == "ping" {
-                assert_eq!(response["ok"], true);
-                ping = true;
-            } else {
-                assert_eq!(response["code"], "unavailable");
-            }
-        }
-        assert!(ping);
+        connection.expect_ok("ping").await;
         connection.finish().await.unwrap();
     }
 

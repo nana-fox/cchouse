@@ -124,6 +124,8 @@ final class ProviderDetailTests: XCTestCase {
         XCTAssertEqual(appearances.count, 1)
     }
 
+    private final class Visibility { var shown = false }
+
     func testAppearForegroundLeaveAndReturn() async throws {
         _ = NSApplication.shared
         let fake = Fake()
@@ -133,13 +135,20 @@ final class ProviderDetailTests: XCTestCase {
         window.alphaValue = 0
         window.ignoresMouseEvents = true
         defer { window.close() }
-        let host = NSHostingView(rootView: AnyView(ProviderPanel(key: 1, read: fake.read) { Text("Magpie") }))
+        let visibility = Visibility()
+        let host = NSHostingView(rootView: AnyView(ProviderPanel(key: 1, read: fake.read, visible: {
+            visibility.shown
+        }) { Text("Magpie") }))
         window.contentView = host
         window.orderBack(nil)
         try await fake.wait(1)
         fake.pending.removeFirst().resume(returning: .init(complete: true, rows: [], total: 0))
         try await Task.sleep(for: .milliseconds(100))
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(fake.calls.count, 1)
+        visibility.shown = true
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
         try await fake.wait(2)
         host.rootView = AnyView(EmptyView())
         try await Task.sleep(for: .milliseconds(100))
@@ -175,6 +184,7 @@ final class ProviderDetailTests: XCTestCase {
         data.start(read: a.read)
         XCTAssertTrue(data.display.rows.isEmpty)
         try await a.wait(3)
+        data.returned()
         a.pending.removeFirst().resume(throwing: ProviderReadError.unsupported)
         await data.waitUntilIdle()
         XCTAssertFalse(data.display.canRefresh)

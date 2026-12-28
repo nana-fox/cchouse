@@ -411,7 +411,11 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
             management: None,
             id: "hello-http",
             executable: &File::open("/bin/sh").unwrap(),
-            args: &["-c".into(), "kill -s PIPE \"$$\"; exit 42".into()],
+            // Only the transient directory used by the glob may appear beyond stdio.
+            args: &[
+                "-c".into(),
+                r#"for fd in /proc/self/fd/*; do case "$fd" in */0|*/1|*/2) ;; *) [ ! -L "$fd" ] || exit 41 ;; esac; done; kill -s PIPE "$$"; exit 42"#.into(),
+            ],
             home: &home,
             socket: "/unused",
             identity: &identity,
