@@ -475,6 +475,12 @@ private struct ExtensionRow: View {
                 hostAction(checkbox)
                     .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
             }
+            if let incident = rt.plugins.proxy.incident(id) {
+                Text("最近一次 \(incident.status) · \(incident.time.formatted(date: .omitted, time: .standard)) · \(incident.stage.rawValue) · \(incident.reason.message)")
+                    .font(.cc(.caption)).foregroundStyle(Palette.ink2)
+                    .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, ExtensionRowMetrics.verticalPadding)
         .frame(minHeight: 65)
@@ -491,7 +497,8 @@ private struct ExtensionRow: View {
     }
 
     private func hostAction(_ checkbox: PluginRowSpec.HostCheckbox) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let testing = model.plugins.testing(id, in: rt.id)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Toggle(isOn: Binding(
                     get: { checkbox.isOn },
@@ -501,17 +508,20 @@ private struct ExtensionRow: View {
                         if !changed { checkboxRevision += 1 }
                     }
                 )) {
-                    Text(PluginRowSpec.HostCheckbox.title)
+                    Text(checkbox.actionTitle)
                         .font(.cc(.footnote))
                 }
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
-                .disabled(!checkbox.isEnabled)
+                .disabled(!checkbox.isEnabled || testing)
                 .help(checkbox.disabledReason ?? checkbox.otherAccountLabel ?? "")
                 .accessibilityLabel(checkbox.accessibilityLabel)
                 .fixedSize()
                 .id(checkboxRevision)
-                if let status = checkbox.status {
+                if testing {
+                    Text("正在测试…").font(.cc(.caption)).foregroundStyle(Palette.ink2)
+                    Button("取消") { model.plugins.cancelUse() }.buttonStyle(.ccLink)
+                } else if let status = checkbox.status {
                     Text(status)
                         .font(.cc(.caption))
                         .foregroundStyle(checkbox.guidance != nil ? Palette.amber : (checkbox.recovery == nil ? Palette.ink2 : Palette.red))
@@ -534,6 +544,11 @@ private struct ExtensionRow: View {
                         recoveryButton.buttonStyle(.ccLink)
                     }
                 }
+            }
+            if !checkbox.isOn && checkbox.isEnabled {
+                Text(PluginRowSpec.HostCheckbox.testNotice)
+                    .font(.cc(.caption)).foregroundStyle(Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let guidance = checkbox.guidance {
                 hostGuidanceBanner(guidance)
@@ -650,6 +665,12 @@ private struct ExtensionRow: View {
     /// `expected` is the local address the user confirmed; the write is refused again if it changed meanwhile.
     private func use(replacingLoopback expected: String? = nil) -> Bool {
         guard model.runtime(rt.id) === rt, model.canOpenExtensions, let entry else { return false }
+        Task { await testAndConnect(entry, expected: expected) }
+        return false
+    }
+
+    private func testAndConnect(_ entry: PluginLibrary.Entry, expected: String?) async {
+        guard model.runtime(rt.id) === rt, !model.plugins.testing(id, in: rt.id) else { return }
         defer { refresh() }
         let active = activation.ownership == .verified ? activation.reference : nil
         let switchedFrom = active.flatMap { reference -> String? in
@@ -658,13 +679,14 @@ private struct ExtensionRow: View {
         }
         let facts = ExtensionsCard.facts(entry, rt: rt, activation: activation)
         guard let checkbox = PluginRowSpec.derive(facts, name: name).hostCheckbox,
-              checkbox.isEnabled, !checkbox.isOn else { return false }
+              checkbox.isEnabled, !checkbox.isOn else { return }
         do {
-            let result = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
+            let result = try await model.plugins.use(id, selection: selection, replacingLoopback: expected)
             let feedback = HostConnectConfirmationSpec.feedback(switchedFrom: switchedFrom,
                                                                  backedUp: result.replacedLoopback != nil || !result.stashedKeys.isEmpty)
             flash(feedback.message, seconds: feedback.seconds)
-            return true
+        } catch is CancellationError {
+            return
         } catch let failure as HostPluginActivation.UseFailure {
             if case .loopbackInUse(let currentAddress, _) = failure.reason {
                 let spec = HostConnectConfirmationSpec(pluginName: name, currentAddress: currentAddress,
@@ -678,7 +700,6 @@ private struct ExtensionRow: View {
         } catch {
             model.dialog = .error("使用扩展失败：\(PluginManager.errorMessage(error))")
         }
-        return false
     }
 
     private func stopUse() -> Bool {
@@ -686,7 +707,7 @@ private struct ExtensionRow: View {
         defer { refresh() }
         do {
             // Match the row under the activation lock in case the CLI has changed the target.
-            let result = try model.store.hostActivation.unuse { $0.account == rt.id && $0.pluginID == id }
+            let result = try model.plugins.unuse { $0.account == rt.id && $0.pluginID == id }
             guard let message = PluginRowSpec.disconnectionFeedback(.success(result)) else { return false }
             flash(message)
             return true

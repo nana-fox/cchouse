@@ -103,7 +103,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
         let cred2Before = try XCTUnwrap(try PluginSecrets(paths: paths).load(acct2, plugin: entry.id))
 
         // Activate host Claude Code for acct1 so per-account remove must auto-restore it.
-        _ = try model.plugins.use(entry.id, selection: .init(accountFlag: acct1.rawValue))
+        _ = try await PluginTestService.seedActivation(model.plugins, model: model, id: entry.id, selection: .init(accountFlag: acct1.rawValue))
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
 
         let removed = try await model.plugins.remove(entry.id, from: .init(accountFlag: acct1.rawValue))
@@ -173,7 +173,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
         let entry = try await model.plugins.addLocal(archive.path)
 
         _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: acct1.rawValue))
-        _ = try model.plugins.use(entry.id, selection: .init(accountFlag: acct1.rawValue))
+        _ = try await PluginTestService.seedActivation(model.plugins, model: model, id: entry.id, selection: .init(accountFlag: acct1.rawValue))
 
         // Tamper host Claude Code settings.json so automatic restore refuses to overwrite it.
         let settingsURL = home.appendingPathComponent(".claude/settings.json")

@@ -7,6 +7,24 @@ enum PluginHTTP {
     static let maxRequest = 8 * 1024 * 1024
     static let maxResponse = 32 * 1024 * 1024
 
+    enum Unavailable: String, Sendable {
+        case stopped, offline, inactive, switching, upstream, unsupportedResponse = "unsupported_response", unknown
+
+        var message: String {
+            switch self {
+            case .stopped: return "cchouse 拦截，环境没开机"
+            case .offline: return "cchouse 拦截，环境没联网"
+            case .inactive: return "cchouse 拦截，扩展没运行"
+            case .switching: return "cchouse 拦截，正在切换"
+            case .upstream: return "上游返回"
+            case .unsupportedResponse: return "上游返回，响应格式不支持"
+            case .unknown: return "来源未知"
+            }
+        }
+
+        static let header = "x-cchouse-reason"
+    }
+
     enum Failure: Int, Error {
         case badRequest = 400, unauthorized = 401, forbidden = 403, notFound = 404, method = 405
         case tooLarge = 413, expectation = 417, misdirected = 421, tooMany = 429
@@ -29,9 +47,10 @@ enum PluginHTTP {
             }
         }
 
-        func wire(head: Bool) -> Data {
-            let body = "{\"error\":\"\(code)\"}"
+        func wire(head: Bool, reason: Unavailable? = nil) -> Data {
+            let body = reason.map { #"{"error":"unavailable","source":"cchouse","reason":"\#($0.rawValue)"}"# } ?? "{\"error\":\"\(code)\"}"
             var headers = [Header("Content-Type", "application/json"), Header("Connection", "close")]
+            if let reason { headers.append(Header(Unavailable.header, reason.rawValue)) }
             if !head { headers.append(Header("Content-Length", String(body.utf8.count))) }
             if self == .unauthorized { headers.append(Header("WWW-Authenticate", "Bearer")) }
             var data = serialize("HTTP/1.1 \(rawValue) \(code)", headers)
@@ -158,6 +177,7 @@ enum PluginHTTP {
 
     struct Response {
         enum Body { case none, fixed(Int), chunked, untilEOF }
+        let status: Int
         let interim: Bool
         let sse: Bool
         let body: Body
@@ -172,6 +192,7 @@ enum PluginHTTP {
                   validFieldBytes(fields[2]), code != 101, !(300...399).contains(code),
                   !headers.contains(where: { $0.name == "upgrade" }) else { throw Failure.badGateway }
             let framing = try Framing(headers)
+            status = code
             interim = code < 200
             if interim || code == 204 {
                 guard framing == .none else { throw Failure.badGateway }
@@ -192,7 +213,7 @@ enum PluginHTTP {
                 "content-length", "cache-control", "x-content-type-options", "authorization", "cookie", "x-api-key"
             ]
             var retained = headers.filter {
-                !dynamic.contains($0.name) && !fixedForbidden.contains($0.name)
+                !dynamic.contains($0.name) && !fixedForbidden.contains($0.name) && $0.name != Unavailable.header
                     && !$0.name.hasPrefix("proxy-") && !$0.name.hasPrefix("access-control-")
             }
             if code == 204 || interim {

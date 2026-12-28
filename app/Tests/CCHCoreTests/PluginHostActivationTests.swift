@@ -15,6 +15,92 @@ final class PluginHostActivationTests: XCTestCase {
     private let firstEndpoint = PluginHostActivation.Endpoint(port: 41001, token: "cchp_" + String(repeating: "A", count: 43))
     private let secondEndpoint = PluginHostActivation.Endpoint(port: 41002, token: "cchp_" + String(repeating: "B", count: 43))
 
+    func testVerifiedSwitchRestoresOriginalModelAndPreservesEdits() throws {
+        for edit in [false, true] {
+            try withFixture { fixture in
+                let host = fixture.activation
+                let key = "ANTHROPIC_MODEL"
+                try fixture.writeSettings(["env": [key: "original", api: "example"]])
+                let a = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+                try host.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), verified: (a, "tested-a"))
+                let state = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+                XCTAssertEqual((try JSONSerialization.jsonObject(with: state) as? [String: Any])?["version"] as? Int, 3)
+                let b = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+                try host.use(second, endpoint: secondEndpoint, lookup: endpoint(for:), verified: (b, "tested-b"))
+                var env = try XCTUnwrap(fixture.readSettings()["env"] as? [String: String])
+                XCTAssertEqual(env[key], "tested-b")
+                if edit {
+                    env[key] = "manual"
+                    try fixture.writeSettings(["env": env])
+                    XCTAssertThrowsError(try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)) {
+                        XCTAssertEqual($0 as? PluginHostActivation.Failure, .modelChanged)
+                    }
+                }
+                let offline = PluginHostActivation(paths: fixture.paths, home: fixture.home)
+                XCTAssertEqual(try offline.unuse()?.keptKeys, edit ? [key] : [])
+                XCTAssertEqual(try fixture.readSettings()["env"] as? [String: String],
+                               [key: edit ? "manual" : "original", api: "example"])
+            }
+        }
+    }
+
+    func testVerifiedSwitchRechecksAfterStagingAndRecoversBothSidesOfRename() throws {
+        for cancel in [true, false] {
+            try withFixture { fixture in
+                let host = fixture.activation
+                let original = ["ANTHROPIC_MODEL": "original", api: "example"]
+                try fixture.writeSettings(["env": original])
+                let a = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+                try host.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), verified: (a, "tested-a"))
+                let file = fixture.paths.pluginHostActivationFile
+                let state = try Data(contentsOf: file)
+                let settings = try Data(contentsOf: fixture.settings)
+                var pending: Data?
+                let writer = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                    pending = try Data(contentsOf: file)
+                }
+                let b = try writer.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+                do {
+                    try writer.use(second, endpoint: secondEndpoint, lookup: endpoint(for:), verified: (b, "tested-b")) {
+                        if cancel && pending != nil { throw CancellationError() }
+                    }
+                    XCTAssertFalse(cancel)
+                } catch is CancellationError {
+                    XCTAssertTrue(cancel)
+                    XCTAssertTrue(try Data(contentsOf: file) == state)
+                    XCTAssertTrue(try Data(contentsOf: fixture.settings) == settings)
+                    let retry = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+                    pending = try stopBeforeRename(fixture) {
+                        try $0.use(second, endpoint: secondEndpoint, lookup: endpoint(for:), verified: (retry, "tested-b"))
+                    }
+                }
+                try FileOps.writeAtomically(XCTUnwrap(pending), to: file, mode: 0o600)
+                XCTAssertEqual(try host.active(lookup: endpoint(for:)), cancel ? first : second)
+                try host.unuse()
+                XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], original)
+            }
+        }
+    }
+
+    func testUnuseWithNoRecordAndDetachedPreflightNeverAllowLateUse() throws {
+        try withFixture { fixture in
+            let host = fixture.activation
+            let offline = PluginHostActivation(paths: fixture.paths, home: fixture.home)
+            let proof = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+            XCTAssertNil(try offline.unuse())
+            XCTAssertThrowsError(try host.check(proof))
+            XCTAssertThrowsError(try host.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), verified: (proof, "late")))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.settings.path))
+            try host.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            try fixture.writeSettings(["env": [base: "manual", auth: "manual"]])
+            let settings = try Data(contentsOf: fixture.settings)
+            let record = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            XCTAssertThrowsError(try host.prepareUse(lookup: endpoint(for:), replacingLoopback: "*"))
+            XCTAssertTrue(try Data(contentsOf: fixture.settings) == settings)
+            XCTAssertTrue(try Data(contentsOf: fixture.paths.pluginHostActivationFile) == record)
+        }
+    }
+
     func testSnapshotNeverChangesEntriesOrMtimesEvenDuringRecovery() throws {
         try withFixture { fixture in
             let root = fixture.home.deletingLastPathComponent()

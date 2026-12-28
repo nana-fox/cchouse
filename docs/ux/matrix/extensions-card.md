@@ -32,12 +32,12 @@
 | unsupported-upgradeable | rows | 13 | unsupported | 重启更新后可用 | 0 | — | upgrade | 开、禁用 | — | 0 | — | — |
 | failed-retry | rows | 17 | failed | 启动失败 | 1 | — | retry | 开 | — | 0 | — | — |
 | host-switch-off | rows | 7 | stopped | 未启动 | 0 | — | — | 关 | — | 0 | — | — |
-| host-use-vm-stopped | rows | 8 | waiting_vm | 开机后启动 | 0 | — | — | 开 | 未勾选 | 0 | — | — |
+| host-use-vm-stopped | rows | 8 | waiting_vm | 开机后启动 | 0 | — | — | 开 | 未勾选、禁用 · 请先打开环境 | 0 | — | — |
 | host-active-vm-stopped | rows | 8 | waiting_vm | 开机后启动 | 0 | — | — | 开 | 已勾选 · 暂不可用 | 1 | — | — |
 | host-active-manifest-unavailable | rows | 8 | waiting_vm | 开机后启动 | 0 | — | — | 开 | 已勾选 · 暂不可用 | 1 | — | — |
-| host-use-running | rows | 19 | running | 运行中 | 0 | — | — | 开 | 未勾选 | 0 | 127.0.0.1:43125 | 复制地址、复制令牌 |
+| host-use-running | rows | 19 | running | 运行中 | 0 | — | — | 开 | 未勾选 · 测试并接入本机 Claude Code · 会发一条短消息，可能计费。 | 0 | 127.0.0.1:43125 | 复制地址、复制令牌 |
 | host-active-running | rows | 19 | running | 运行中 | 0 | — | — | 开 | 已勾选 · 已接入 | 1 | 127.0.0.1:43125 | 复制地址、复制令牌 |
-| host-active-elsewhere | rows | 19 | running | 运行中 | 0 | — | — | 开 | 未勾选 · 已接入「工作环境」 | 0 | 127.0.0.1:43125 | 复制地址、复制令牌 |
+| host-active-elsewhere | rows | 19 | running | 运行中 | 0 | — | — | 开 | 未勾选 · 测试并接入本机 Claude Code · 会发一条短消息，可能计费。 · 已接入「工作环境」 | 0 | 127.0.0.1:43125 | 复制地址、复制令牌 |
 | host-gated | rows | 6 | waiting_vm | 正在重启环境… | 0 | — | — | 开、禁用 | 未勾选、禁用（正在重启环境…） · 暂不可用 | 0 | — | — |
 | host-configured-starting | rows | 6 | running | 环境操作进行中 | 0 | — | — | 开、禁用 | 已勾选 · 暂不可用 | 1 | — | — |
 | host-configured-stopping | rows | 6 | running | 环境操作进行中 | 0 | — | — | 开、禁用 | 已勾选 · 暂不可用 | 1 | — | — |

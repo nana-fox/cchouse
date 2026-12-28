@@ -432,6 +432,8 @@ struct PluginRowSpec: Equatable {
 
     struct HostCheckbox: Equatable {
         static let title = "接入本机 Claude Code"
+        static let testNotice = "会发一条短消息，可能计费。"
+        var actionTitle: String { !isOn && isEnabled ? "测试并接入本机 Claude Code" : Self.title }
         static let partialGuidance = "请在本机 Claude Code 设置中核对并修正连接地址和令牌。"
         static let interruptedUseGuidance = "上次接入中断，无法确定环境。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
 
@@ -471,7 +473,7 @@ struct PluginRowSpec: Equatable {
 
         var isEnabled: Bool { disabledReason == nil }
         var accessibilityLabel: String {
-            [Self.title, status, otherAccountLabel].compactMap { $0 }.joined(separator: "，")
+            [actionTitle, status, otherAccountLabel].compactMap { $0 }.joined(separator: "，")
         }
     }
 
@@ -525,6 +527,8 @@ struct PluginRowSpec: Equatable {
                 checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery, guidance: guidance)
             } else if !f.hostEligible || !on {
                 checkbox = nil
+            } else if enabled && f.phase == .waitingVM {
+                checkbox = .init(isOn: false, disabledReason: "请先打开环境", status: "请先打开环境")
             } else if !enabled {
                 checkbox = .init(isOn: false, disabledReason: help ?? text, status: "暂不可用")
             } else {
@@ -605,14 +609,14 @@ struct HostConnectConfirmationSpec: Equatable {
     let currentConnectionLabel = "当前连接"
     let message: String
     let cancelTitle = "取消"
-    let confirmTitle = "备份并接入"
+    let confirmTitle = "测试并接入"
 
     init(pluginName: String, currentAddress: String, accountDisplayName: String) {
         self.pluginName = pluginName
         self.currentAddress = currentAddress
         accountLabel = "目标环境：\(accountDisplayName)"
         title = "本机 Claude Code 接入 \(pluginName)？"
-        message = "新会话将使用环境「\(accountDisplayName)」的 \(pluginName)。原设置会自动备份，断开后恢复。"
+        message = "新会话将使用环境「\(accountDisplayName)」的 \(pluginName)。测试会发一条短消息，可能计费。通过后备份原设置，断开后恢复。"
     }
 
     static func feedback(switchedFrom: String?, backedUp: Bool) -> (message: String, seconds: Double) {
