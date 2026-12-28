@@ -293,7 +293,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var initialConnectWatchdog: Task<Void, Never>?
     /// Probe result for the current in-flight connect generation, committed only upon `.connected`.
     var pendingConnectProbe: PendingConnectProbe?
-    /// Observed exit IP awaiting explicit user confirmation via「重试」.
+    /// Observed exit IP awaiting explicit user confirmation via「确认并重连」.
     var pendingExitConfirmation: PendingExitConfirmation?
     /// Exact exit IP approved by the user for the current VM, binding generation, and host path epoch.
     var pendingAcceptedIP: PendingAcceptedIP?
@@ -547,12 +547,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var showsWakeVerification: Bool { fixedNetworkDisplayState == .wakeVerifying }
     /// Neutral initial-connect state for a newly booted or freshly hot-bound fixed node.
     var showsConnecting: Bool { fixedNetworkDisplayState == .connecting }
-    /// Workspace-level `ConnectingBanner`: suppressed while the initial boot overlay (`bootText != nil`)
+    /// Workspace connection notice: suppressed while the initial boot overlay (`bootText != nil`)
     /// is still covering the workspace so two neutral progress indicators never stack on screen.
     /// Real failures (`showsDisconnect` / `guestStartupError`) still surface immediately.
     var showsConnectingBanner: Bool { showsConnecting && bootText == nil }
     /// True while a fixed-node environment is starting or in its neutral initial-connect phase
-    /// with `bootText` suppressing `ConnectingBanner`; non-network `lastError` banners are deferred
+    /// with `bootText` suppressing the connection notice; non-network `lastError` banners are deferred
     /// so boot/initial-connect never flashes red for a non-network notice (e.g. a rejected shared folder).
     /// Real disconnects (`showsDisconnect`), startup errors (`guestStartupError`), gateway restart notices,
     /// and non-fixed-node modes are never suppressed.

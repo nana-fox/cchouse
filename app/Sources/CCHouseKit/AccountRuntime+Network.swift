@@ -714,7 +714,7 @@ extension AccountRuntime {
         noticeState.problem = .changed(expected, observed)
         networkLog.record(.exitIPChanged)
         hostOutageReason = nil
-        networkError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「重试」。"
+        networkError = "出口 IP 已变化（\(expected) → \(observed)），\(AccountPhase.pausedDisconnected.label)。确认无误后点「确认并重连」。"
         holdForUser = true
         pauseNetwork()
         reconnecting = false
@@ -734,7 +734,7 @@ extension AccountRuntime {
         hostOutageReason = nil
         holdForUser = true
         noticeState.problem = .flagged(ip, reason.shortLabel)
-        networkError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「重试」。"
+        networkError = "出口 IP（\(ip)）已标记为「\(reason.shortLabel)」，\(AccountPhase.pausedDisconnected.label)。请更换网络，或确认风险后点「仍要重连」。"
         pauseNetwork()
         reconnecting = false
         return true
@@ -1206,15 +1206,16 @@ extension AccountRuntime {
             }
         }
         guard userInitiated || !holdForUser else { return nil }
+        // A failed attempt to read the node must not turn explicit exit consent into a generic retry.
         guard !store.bindingPending(id) else {
-            noticeState.problem = .settings
+            if !holdForUser { noticeState.problem = .settings }
             pauseNetwork()
             return nil
         }
         let secret: ProxySecret
         if netGate.acceptsTraffic {
             guard let active = try? store.secrets.load(id) else {
-                noticeState.problem = .settings
+                if !holdForUser { noticeState.problem = .settings }
                 networkError = "没有找到该环境的代理信息（\(store.secrets.kind.label)）"
                 return nil
             }
