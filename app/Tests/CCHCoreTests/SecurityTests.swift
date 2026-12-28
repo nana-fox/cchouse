@@ -2,7 +2,7 @@ import Darwin
 import XCTest
 @testable import CCHCore
 
-// Regression tests for the M1b security review (app/M1B-REVIEW.md, Codex P1 items).
+// Regression tests for the M1b security review.
 
 final class SecretStorePolicyTests: XCTestCase {
     func testXCTestAlwaysUsesMemory() {

@@ -1,8 +1,8 @@
 import Foundation
 
 /// Swift-side guard rails for the Xray config. The config itself is produced only by
-/// `cch-nethelper xray-config` (the single authority for node links → Xray JSON, m1-retake-plan.md
-/// §2.2 item 4); there is no Swift fallback builder. This file keeps:
+/// `cch-nethelper xray-config` (the single authority for node links → Xray JSON);
+/// there is no Swift fallback builder. This file keeps:
 /// - the one-time loopback inbound credentials handed to nethelper;
 /// - `validate`: independent re-check of the hard invariants on whatever nethelper returned;
 /// - `withDiagnosticsLogging`: Xray logs at `info` to its stdout/stderr, which the supervisor reduces

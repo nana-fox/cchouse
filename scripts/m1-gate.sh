@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M1 no-mock integration gate (docs/contracts/m1-retake-plan.md §2.2 item 6, §3 gate B: L0–L2).
+# M1 no-mock integration gate (L0–L2).
 #
 #   L0  build + every unit test: rust (cargo build/test --release), app swift build/test, cli swift test,
 #       guest-image + scripts test-*.sh, app/scripts/build-app.sh (bundled cch / cch-nethelper / pinned xray).

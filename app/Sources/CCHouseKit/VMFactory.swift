@@ -2,7 +2,7 @@ import CCHCore
 import Foundation
 import Virtualization
 
-/// Builds the per-account VZ configuration (m1-plan.md §3, gateway-ffi.md §1).
+/// Builds the per-account VZ configuration (gateway-ffi.md §1).
 enum VMFactory {
     static let shareTag = "cchshare"
     static let claudeCacheTag = "cchclaude"

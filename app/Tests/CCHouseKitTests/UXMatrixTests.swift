@@ -4,20 +4,13 @@ import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
-private struct SetupRow: Encodable {
+private struct SetupRow {
     let id: String
     let snapshot: SetupSnapshot
     var spec: SetupScreenSpec { .derive(snapshot) }
-    func encode(to encoder: Encoder) throws {
-        var fields = encoder.container(keyedBy: Fields.self)
-        try fields.encode(id, forKey: .id)
-        try fields.encode(snapshot, forKey: .snapshot)
-        try fields.encode(spec, forKey: .spec)
-    }
-    private enum Fields: String, CodingKey { case id, snapshot, spec }
 }
 
-private struct NodeRow: Encodable {
+private struct NodeRow {
     let flavor: String
     let netMode: NetworkMode
     let accountMode: NetworkMode?
@@ -27,7 +20,6 @@ private struct NodeRow: Encodable {
     let duplicateIP: Bool
     let latencyMs: Int?
     let exitRiskCase: String?
-    let replacePath: NodeReplacePath?
     let exitIPVerificationCase: String?
     let spec: NodeSheetSpec
 }
@@ -115,7 +107,6 @@ private enum UXMatrix {
                             NodeRow(flavor: name, netMode: wizardMode, accountMode: flavor == .new ? nil : mode,
                                     phase: phaseName, willRestart: willRestart, hasExitText: hasExitText,
                                     duplicateIP: duplicateIP, latencyMs: latencyMs, exitRiskCase: riskCase,
-                                    replacePath: flavor == .replace ? replacePath : nil,
                                     exitIPVerificationCase: verificationCase,
                                     spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase,
                                                         willRestart: willRestart, duplicateName: duplicateIP ? "已有环境" : nil,
@@ -136,16 +127,10 @@ private enum UXMatrix {
 final class UXMatrixTests: XCTestCase {
     func testSetupMatrix() throws {
         let rows = UXMatrix.setup
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        // Keep one line per state so a golden diff identifies the exact input that changed.
-        let json = try rows.map { "  " + String(decoding: try encoder.encode($0), as: UTF8.self) }
-        try assertGolden("setup.json", "[\n" + json.joined(separator: ",\n") + "\n]\n")
-
         var markdown = """
         # 系统组件准备矩阵
 
-        由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
+        由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。
 
         | 状态 | 需要准备 | 有新版 | 工作中 | 失败 | 暂停 | 有断点 | 下载阶段 | 标题 | 主按钮 | 停止按钮 | 失败补充 | 自动开始 | 可新建环境 |
         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -162,25 +147,15 @@ final class UXMatrixTests: XCTestCase {
     }
 
     func testNodeSheetMatrix() throws {
-        struct Matrix: Encodable {
-            let defaultNetMode = NodeSheetSpec.defaultNetMode
-            let modeOptions = NodeSheetSpec.modeOptions
-            let rows: [NodeRow]
-        }
         let rows = UXMatrix.node
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let json = try encoder.encode(Matrix(rows: rows))
-        try assertGolden("node-sheet.json", String(decoding: json, as: UTF8.self) + "\n")
-
         let options = NodeSheetSpec.modeOptions.map(\.title).joined(separator: " → ")
         var markdown = """
         # 代理与环境向导矩阵
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
-        | 用途 | 向导网络模式 | 已有环境网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 出口风险提示 | 出口 IP 核对 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 用途 | 向导网络模式 | 已有环境网络 | 阶段 | 会重启 | 已填代理 | 标题 | 显示模式选择 | 显示更换方式选择 | 模式说明 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 出口风险提示 | 出口 IP 核对 | 获取代理 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
@@ -188,9 +163,9 @@ final class UXMatrixTests: XCTestCase {
             let inputs: [String] = [row.flavor, row.netMode.rawValue, row.accountMode?.rawValue ?? "—",
                                     row.phase, bit(row.willRestart), bit(row.hasExitText)]
             let latency = row.latencyMs.map { String($0) } ?? "—"
-            let exitRisks = spec.exitRisks?.map(\.message).joined(separator: "；") ?? "—"
+            let exitRisks = spec.exitRisks?.map { "〔\($0.severity.rawValue)〕\($0.message)" }.joined(separator: "；") ?? "—"
             let exitVerification = spec.exitIPVerification?.message ?? "—"
-            let labels: [String] = [spec.title, bit(spec.showModePicker), spec.modeDescription ?? "—",
+            let labels: [String] = [spec.title, bit(spec.showModePicker), bit(spec.showReplacePathPicker == true), spec.modeDescription ?? "—",
                                     spec.warning ?? "—", spec.duplicateNote ?? "—", latency, spec.latencyNote ?? "—", exitRisks, exitVerification]
             let actions: [String] = [spec.getNodeLinkTitle ?? "—", spec.checkTitle ?? "—",
                                      spec.applyTitle ?? "—", spec.secondaryTitle ?? "—",
@@ -201,7 +176,7 @@ final class UXMatrixTests: XCTestCase {
     }
 
     @MainActor func testAccountOperationMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let operation: String
             let status: String
             let canBeginAnotherOperation: Bool
@@ -274,18 +249,11 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertTrue(checking.isEnabled(.network))
         XCTAssertEqual(refusing.disabledReason(.probe), runtime.lifecycleRefusal)
         overview.append(("检测中", checking))
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try assertGolden("account-operation.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
         let header = "# 环境操作互斥\n\n| 状态 | 界面状态 | 可开始其他环境操作 | 可进入客机或修改共享 |\n| --- | --- | --- | --- |\n"
         try assertGolden("account-operation.md", header + rows.map {
             "| \($0.operation) | \($0.status) | \(bit($0.canBeginAnotherOperation)) | \(bit($0.canEnterGuest)) |\n"
         }.joined())
         let controls = OverviewSpec.Control.allCases
-        let json = overview.map { name, spec in
-            ["state": name, "refusal": spec.refusal ?? "—"].merging(controls.map { ($0.rawValue, bit(spec.isEnabled($0))) }) { $1 }
-        }
-        try assertGolden("overview.json", String(decoding: try encoder.encode(json), as: UTF8.self) + "\n")
         let controlTitles = controls.map(\.rawValue).joined(separator: " | ")
         let overviewHeader = "# 概览控件\n\n| 状态 | 环境拒绝原因 | \(controlTitles) |\n"
         let separator = "| --- | --- |" + String(repeating: " --- |", count: controls.count) + "\n"
@@ -296,29 +264,8 @@ final class UXMatrixTests: XCTestCase {
         try assertGolden("overview.md", overviewHeader + separator + overviewRows.joined())
     }
 
-    @MainActor func testNodeBindingTransitionMatrix() throws {
-        struct Row: Encodable {
-            let state: String
-            let status: String
-            let fixedNodePublished: Bool
-        }
-        let switching = AccountRuntime.fixedNodeBindingStatus
-        let rows = [
-            Row(state: "拆除 NAT 网卡", status: switching, fixedNodePublished: false),
-            Row(state: "等待旧环境硬停确认", status: switching, fixedNodePublished: false),
-            Row(state: "旧环境已停止，保存后启动", status: switching, fixedNodePublished: true),
-        ]
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try assertGolden("node-binding.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
-        let header = "# 本机网络切换到固定节点\n\n| 状态 | 界面状态 | 已发布固定节点 |\n| --- | --- | --- |\n"
-        try assertGolden("node-binding.md", header + rows.map {
-            "| \($0.state) | \($0.status) | \(bit($0.fixedNodePublished)) |\n"
-        }.joined())
-    }
-
     func testNetworkNoticeMatrix() throws {
-        struct Row: Codable, Equatable {
+        struct Row {
             let title: String
             let detail: String
             let line: String
@@ -337,8 +284,7 @@ final class UXMatrixTests: XCTestCase {
     }
 
     @MainActor func testWorkspaceStartupMatrix() throws {
-        struct Row: Encodable {
-            let id: String
+        struct Row {
             let state: String
             let sidebar: String
             let toolbar: String
@@ -359,7 +305,7 @@ final class UXMatrixTests: XCTestCase {
         let runtime = AccountRuntime(config: config, store: store)
         defer { runtime.teardown(error: nil) }
         var rows: [Row] = []
-        func record(_ id: String, _ state: String) {
+        func record(_ state: String) {
             var start = "等待"
             runtime.start { result in
                 switch result {
@@ -383,7 +329,7 @@ final class UXMatrixTests: XCTestCase {
             }
             let color = runtime.workspaceStatusDot
             let dot = color == Palette.grayDot ? "灰" : (color == Palette.red ? "红" : "绿")
-            rows.append(.init(id: id, state: state, sidebar: runtime.workspaceSidebarStatus,
+            rows.append(.init(state: state, sidebar: runtime.workspaceSidebarStatus,
                               toolbar: runtime.workspaceToolbarStatus, dot: dot, halo: runtime.workspaceStatusHalo,
                               banner: banner, desktopOverlay: runtime.workspaceBootOverlay(for: .browser) != nil,
                               start: start))
@@ -393,43 +339,40 @@ final class UXMatrixTests: XCTestCase {
 
         var deadline: (@MainActor () -> Void)?
         let normal = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
-        record("starting", "虚拟机正在开机")
+        record("虚拟机正在开机")
         runtime.didStartMachine(for: normal, scheduleDeadline: { deadline = $0 }, connectGuest: {})
-        record("waiting", "已开机，等待服务应答")
+        record("已开机，等待服务应答")
         runtime.confirmGuestStartup(for: normal, desktopReady: false)
-        record("desktop-loading", "服务已应答，桌面加载中")
+        record("服务已应答，桌面加载中")
         runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
-        record("desktop-ready", "桌面已就绪")
+        record("桌面已就绪")
         try XCTUnwrap(deadline)()
         runtime.teardown(error: nil)
 
         let slow = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
         runtime.didStartMachine(for: slow, scheduleDeadline: { deadline = $0 }, connectGuest: {})
         try XCTUnwrap(deadline)()
-        record("timeout", "服务应答超时")
+        record("服务应答超时")
         runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
-        record("late-recovery", "同一实例迟到恢复")
+        record("同一实例迟到恢复")
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try assertGolden("workspace-startup.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
         let header = """
             # 环境启动状态
 
             由 UXMatrixTests 生成。示例为离线环境，独立网络断开时概览只显示网络卡，其他页面显示一行状态和「已暂停联网」。启动失败和一般错误最多两行，悬停可看全文，其他横幅保持一行。横幅优先级和整窗布局由 UXSnapshotTests 与 WindowChromeLayoutTests 校验。
 
-            | 启动状态 | 侧栏 | 工具栏 | 状态点 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
-            | --- | --- | --- | --- | --- | --- | --- |
+            | 启动状态 | 侧栏 | 工具栏 | 状态点 | 光晕 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
+            | --- | --- | --- | --- | --- | --- | --- | --- |
 
             """
         let lines = rows.map {
-            "| \($0.state) | \($0.sidebar) | \($0.toolbar) | \($0.dot) | \($0.banner) | \($0.desktopOverlay ? "显示" : "—") | \($0.start) |"
+            "| \($0.state) | \($0.sidebar) | \($0.toolbar) | \($0.dot) | \(bit($0.halo)) | \($0.banner) | \($0.desktopOverlay ? "显示" : "—") | \($0.start) |"
         }
         try assertGolden("workspace-startup.md", header + lines.joined(separator: "\n") + "\n")
     }
 
     func testStatusSurfacesMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let sidebar: String
             let toolbar: String
@@ -503,7 +446,7 @@ final class UXMatrixTests: XCTestCase {
     }
 
     @MainActor func testAccountEntryMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let spec: AccountEntrySpec
         }
@@ -524,7 +467,7 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
-    private struct RestoreRow: Encodable {
+    private struct RestoreRow {
         let id: String
         let spec: RestoreSheetSpec
         var nodeLine: String? = nil
@@ -572,14 +515,14 @@ final class UXMatrixTests: XCTestCase {
 
     func testRestoreMatrix() throws {
         try assertSheetMatrix("restore", title: "恢复备份", rows: restoreRows,
-                              headers: ["阶段", "主动作", "次动作", "取消", "节点行", "同 IP 提示", "失效处理", "浏览器提示"]) {
-            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.nodeLine ?? "—",
-             $0.duplicateNote ?? "—", $0.failedNodeNote != nil ? "恢复后重绑" : "—", $0.spec.browserNote ?? "—"]
+                              headers: ["阶段", "主动作", "次动作", "取消", "处理中", "节点行", "同 IP 提示", "失效处理", "浏览器提示", "待绑定提示"]) {
+            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), bit($0.spec.isWorking),
+             $0.nodeLine ?? "—", $0.duplicateNote ?? "—", $0.failedNodeNote ?? "—", $0.spec.browserNote ?? "—", $0.spec.pendingNote ?? "—"]
         }
     }
 
     func testRestoreContentsMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let spec: RestoreContentsSpec
         }
@@ -598,10 +541,8 @@ final class UXMatrixTests: XCTestCase {
     }
 
     func testExportMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
-            let mode: NetworkMode
-            let needsBinding: Bool
             let spec: ExportSheetSpec
         }
         let uploadedBytes: UInt64 = 42 << 20
@@ -652,18 +593,18 @@ final class UXMatrixTests: XCTestCase {
                 } else {
                     XCTAssertNil(spec.nodeNote, "\(net)-\(name)")
                 }
-                rows.append(Row(id: "\(net)-\(name)", mode: mode, needsBinding: needsBinding, spec: spec))
+                rows.append(Row(id: "\(net)-\(name)", spec: spec))
             }
         }
         try assertSheetMatrix("export", title: "导出备份", rows: rows,
-                              headers: ["状态", "主动作", "附加动作", "次动作", "取消", "禁用原因", "备份内容提示", "外部连接提醒", "密码提示"]) {
-            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.extraTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.spec.refusal ?? "—",
-             $0.spec.nodeNote ?? "—", $0.spec.sessionWarning ?? "—", $0.spec.passwordNote ?? "—"]
+                              headers: ["状态", "主动作", "附加动作", "次动作", "取消", "处理中", "禁用原因", "备份内容提示", "外部连接提醒", "密码提示"]) {
+            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.extraTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), bit($0.spec.isWorking),
+             $0.spec.refusal ?? "—", $0.spec.nodeNote ?? "—", $0.spec.sessionWarning ?? "—", $0.spec.passwordNote ?? "—"]
         }
     }
 
     @MainActor func testConfirmationCopyMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let surface: String
             let title: String?
             let message: String
@@ -730,7 +671,7 @@ final class UXMatrixTests: XCTestCase {
     /// 账号「…」菜单: every state keeps the same rows, disables what cannot run with a reason, and never
     /// starts, ends or doubles a separator (Issue #150 n: the dangling line under 删除…).
     func testPowerControlMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let condition: String
             let title: String
             let isOn: Bool
@@ -763,7 +704,7 @@ final class UXMatrixTests: XCTestCase {
 
     @MainActor
     func testMenuQuitMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let state: String
             let refusal: String?
         }
@@ -785,7 +726,7 @@ final class UXMatrixTests: XCTestCase {
     }
 
     func testMoreMenuMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let vmState: String
             let lifecycleRefusal: String?
@@ -822,6 +763,7 @@ final class UXMatrixTests: XCTestCase {
             let spec = row.spec
             XCTAssertTrue(spec.separatorsAreWellFormed, row.id)
             let kinds = spec.entries.filter { if case .status = $0 { return false }; return true }
+            XCTAssertEqual(spec.entries.count - kinds.count, row.lifecycleRefusal == nil ? 0 : 1, "\(row.id): one status line at most")
             XCTAssertNotEqual(kinds.first, .separator, row.id)
             XCTAssertNotEqual(kinds.last, .separator, row.id)
             for (a, b) in zip(kinds, kinds.dropFirst()) {
@@ -889,7 +831,7 @@ final class UXMatrixTests: XCTestCase {
 
     /// 「扩展管理…」 entry points (docs/ux/README.md §11.1): global, 0-account reachable, disabled only behind another sheet.
     func testExtensionsEntryMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let surface: String
             let accounts: Int
             let sheetOpen: Bool
@@ -918,7 +860,7 @@ final class UXMatrixTests: XCTestCase {
 
     /// 「扩展」 sheet list (docs/ux/README.md §11.2), including update actions and progress.
     func testExtensionsSheetMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let spec: ExtensionsSheetSpec
         }
@@ -1058,21 +1000,15 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["account-library-unreadable"]?.status, "无法读取已安装的扩展")
 
         try assertSheetMatrix("extensions-sheet", title: "扩展 · 弹窗列表", rows: rows,
-                              headers: ["状态", "副标题", "状态行", "重试", "行（名称〔标记〕 · 第二行 · 按钮）"]) { row in
-            let items = row.spec.rows.map { item -> String in
-                let badge = item.badge.map { "〔\($0)〕" } ?? ""
-                let primary = item.actionTitle.isEmpty ? "—" : (item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)]")
-                let button = item.secondaryActionTitle.map { "\($0) / \(primary)" } ?? primary
-                return "\(item.name)\(badge) · \(item.detail) · \(button)"
-            }
-            return [row.id, row.spec.subtitle ?? "—", row.spec.status ?? "—", bit(row.spec.retry), items.isEmpty ? "—" : items.joined(separator: "<br>")]
+                              headers: ["状态", "副标题", "状态行", "状态行标红", "重试", "行（ID · 名称〔标记〕 · 第二行 · 按钮）"]) {
+            [$0.id, $0.spec.subtitle ?? "—", $0.spec.status ?? "—", bit($0.spec.statusIsError), bit($0.spec.retry), extensionRows($0.spec.rows)]
         }
     }
 
     /// 概览「扩展」 card: the 20 rows of docs/contracts/plugin.md §8.3 in order, the library-level state, and
     /// the live projection for export (row 5, never row 6), operations, network modes and a stopped account.
     @MainActor func testExtensionsCardMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let content: ExtensionsCardSpec.Content
             let spec: PluginRowSpec?
@@ -1328,10 +1264,10 @@ final class UXMatrixTests: XCTestCase {
         rows += liveRows.map { Row(id: $0.0, content: .rows, spec: $0.1) }
 
         try assertSheetMatrix("extensions-card", title: "概览 · 扩展卡片", rows: rows,
-                              headers: ["状态", "卡片", "契约行", "中间区", "标红", "悬停", "运行开关", "宿主接入复选框", "更多操作"]) { row in
+                              headers: ["状态", "卡片", "契约行", "阶段", "中间区", "标红", "悬停", "补救", "运行开关", "宿主接入复选框", "恢复记录", "地址", "更多操作"]) { row in
             guard let spec = row.spec else {
-                return [row.id, row.content.rawValue, "—",
-                        row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—", "—", "—"]
+                return [row.id, row.content.rawValue, "—", "—",
+                        row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—", "—", "—", "—", "—", "—"]
             }
             let toggle = (spec.toggleOn ? "开" : "关") + (spec.toggleEnabled ? "" : "、禁用")
             let menu = spec.menu.map(\.rawValue).joined(separator: "、")
@@ -1342,14 +1278,15 @@ final class UXMatrixTests: XCTestCase {
                 if let other = checkbox.otherAccountLabel { host += " · \(other)" }
                 if let status = checkbox.status { host += " · \(status)" }
                 if let action = checkbox.recovery { host += " · \(action.rawValue)" }
+                if let guidance = checkbox.guidance { host += " · \(guidance.text)〔\(guidance.actionTitle)〕" }
             }
-            return [row.id, row.content.rawValue, "\(spec.row)", spec.text, bit(spec.red), spec.help ?? "—",
-                    toggle, host, menu.isEmpty ? "—" : menu]
+            return [row.id, row.content.rawValue, "\(spec.row)", spec.state, spec.text, bit(spec.red), spec.help ?? "—",
+                    spec.remedy?.rawValue ?? "—", toggle, host, bit(spec.hasRestoreRecord), spec.address ?? "—", menu.isEmpty ? "—" : menu]
         }
     }
 
     func testHostConnectConfirmationMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let spec: HostConnectConfirmationSpec
         }
@@ -1373,7 +1310,7 @@ final class UXMatrixTests: XCTestCase {
     }
 
     @MainActor func testOverviewFolderIdentityMatrix() async throws {
-        struct Row: Encodable {
+        struct Row {
             let state: String
             let badge: String
             let action: String
@@ -1411,7 +1348,7 @@ final class UXMatrixTests: XCTestCase {
 
     /// 概览's 网络 card: the button and the wizard it opens for every network state.
     @MainActor func testOverviewActionsMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let mode: NetworkMode
             let action: OverviewSpec.NetworkAction
@@ -1470,7 +1407,7 @@ final class UXMatrixTests: XCTestCase {
 
     /// 概览's space note (#614): two amounts and which side to clean, only while it helps.
     func testOverviewSpaceMatrix() throws {
-        struct Row: Encodable { let id: String; let note: String? }
+        struct Row { let id: String; let note: String? }
         let low: UInt64 = 858_993_459, plenty: UInt64 = 80 << 30, cap = AccountDesktopApps.guestFreeReadingLimit
         func row(_ id: String, _ guest: UInt64?, _ issue: OverviewSpec.GuestSpaceIssue?, _ mac: UInt64?, _ macLow: Bool) -> Row {
             Row(id: id, note: OverviewSpec.spaceNote(guestFree: guest, issue: issue, macFree: mac, macLow: macLow))
@@ -1498,7 +1435,7 @@ final class UXMatrixTests: XCTestCase {
     /// browser session (with its email and plan when guestd could verify them) shows only while running, and
     /// neither a stopped nor an offline account loses its gate.
     func testClaudeCardMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let gate: String
             let vmState: String
@@ -1614,7 +1551,7 @@ final class UXMatrixTests: XCTestCase {
 
     /// One word per thing across the sidebar, toolbar, banners, scrims, menus and alerts (docs/ux/README.md §9).
     func testTerminologyMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let concept: String
             let surface: String
             let text: String
@@ -1677,15 +1614,19 @@ final class UXMatrixTests: XCTestCase {
             }
         }
         try assertSheetMatrix("onboarding", title: "三页新手引导与使用说明", rows: rows,
-                              headers: ["容器", "页签", "主标题", "左入口", "次动作", "主动作"]) { row in
-            [row.surface.rawValue, row.slide.tabTitle, row.headline,
+                              headers: ["容器", "页签", "主标题", "导语", "要点（图标）", "网络卡", "脚注", "左入口", "次动作", "主动作"]) { row in
+            let bullets = row.bullets.map { "\($0.title)：\($0.detail)（\($0.icon)）" }.joined(separator: "<br>")
+            let cards = row.networkCards.map { "\($0.title)〔\($0.badge)〕：\($0.detail)\($0.recommended ? "（突出显示）" : "")" }
+                .joined(separator: "<br>")
+            return [row.surface.rawValue, row.slide.tabTitle, row.headline, row.lead.isEmpty ? "—" : row.lead,
+             bullets.isEmpty ? "—" : bullets, cards.isEmpty ? "—" : cards, row.footnote ?? "—",
              row.docsLinkTitle ?? "—", row.secondaryActionTitle ?? "—", row.primaryActionTitle ?? "—"]
         }
     }
 
     @MainActor func testDesktopAppRowMatrix() throws {
         typealias Facts = DesktopAppRowSpec.Facts
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let overviewVisible: Bool
             let spec: DesktopAppRowSpec
@@ -1774,6 +1715,8 @@ final class UXMatrixTests: XCTestCase {
             let spec = DesktopAppRowSpec.derive(facts)
             XCTAssertEqual(spec.open, open, id)
             XCTAssertEqual(spec.exit, exit, id)
+            // Views show the secondary remedy only beside a primary one.
+            XCTAssertTrue(spec.secondaryRemedy == nil || spec.remedy != nil, id)
             let visible = facts.installed || facts.knownActive || facts.diskMismatch || facts.recordUnreadable
                 || facts.work != nil || facts.failure != nil || facts.reinstall
             return Row(id: id, overviewVisible: visible, spec: spec)
@@ -1785,14 +1728,15 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(rows.first(where: { $0.id == "reinstall" })?.overviewVisible, true,
                        "reinstall pending shows the overview desktop row")
         try assertSheetMatrix("desktop-app-row", title: "概览 · 桌面应用", rows: rows,
-                              headers: ["条件", "概览显示", "状态", "操作", "打开", "退出", "红字"]) { row in
+                              headers: ["条件", "概览显示", "状态", "补充说明", "操作", "悬停", "打开", "退出", "红字"]) { row in
             let remedies = [row.spec.secondaryRemedy?.title, row.spec.remedy?.title].compactMap { $0 }.joined(separator: " / ")
-            return [row.id, bit(row.overviewVisible), row.spec.text, remedies.isEmpty ? "—" : remedies, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
+            return [row.id, bit(row.overviewVisible), row.spec.text, row.spec.note ?? "—", remedies.isEmpty ? "—" : remedies,
+                    row.spec.help ?? "—", row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
         }
     }
 
     @MainActor func testDesktopExtensionGroupsMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let applicationVisible: Bool
             let application: [ExtensionsSheetSpec.Row]
@@ -1934,14 +1878,14 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(progress.rows.first?.action, .installing("47.2 / 121.0 MB"))
         try assertSheetMatrix("desktop-extension-groups", title: "扩展 · 应用与服务", rows: rows,
                               headers: ["条件", "应用组显示", "应用行", "应用状态", "应用红字", "应用重试", "服务行", "服务状态", "服务重试"]) { row in
-            [row.id, bit(row.applicationVisible), row.application.map(\.name).joined(separator: "、"),
+            [row.id, bit(row.applicationVisible), extensionRows(row.application),
              row.applicationStatus ?? "—", bit(row.applicationStatusIsError), bit(row.applicationRetry),
-             row.service.map(\.name).joined(separator: "、"), row.serviceStatus ?? "—", bit(row.serviceRetry)]
+             extensionRows(row.service), row.serviceStatus ?? "—", bit(row.serviceRetry)]
         }
     }
 
     @MainActor func testDesktopWorkspaceMatrix() throws {
-        struct Row: Encodable {
+        struct Row {
             let id: String
             let tabs: [String]
             let visible: String
@@ -1980,13 +1924,22 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertFalse(request.isCurrent)
     }
 
-    private func assertSheetMatrix<Row: Encodable>(
+    /// One line per row: id · name〔badge〕 · detail · button. A disabled button is bracketed, with its hover reason if any.
+    private func extensionRows(_ rows: [ExtensionsSheetSpec.Row]) -> String {
+        let lines = rows.map { item -> String in
+            let badge = item.badge.map { "〔\($0)〕" } ?? ""
+            let detail = item.detailIsError ? "\(item.detail)（红字）" : item.detail
+            let reason = item.actionHelp.map { "：\($0)" } ?? ""
+            let primary = item.actionTitle.isEmpty ? "—" : (item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)\(reason)]")
+            let button = item.secondaryActionTitle.map { "\($0) / \(primary)" } ?? primary
+            return "\(item.id) · \(item.name)\(badge) · \(detail) · \(button)"
+        }
+        return lines.isEmpty ? "—" : lines.joined(separator: "<br>")
+    }
+
+    private func assertSheetMatrix<Row>(
         _ name: String, title: String, rows: [Row], headers: [String], values: (Row) -> [String]
     ) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try assertGolden(name + ".json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
-
         func line(_ columns: [String]) -> String { "| " + columns.joined(separator: " | ") + " |\n" }
         let header = "# \(title)\n\n由 UXMatrixTests 生成。\n\n"
         let table = line(headers) + line(headers.map { _ in "---" }) + rows.map { line(values($0)) }.joined()

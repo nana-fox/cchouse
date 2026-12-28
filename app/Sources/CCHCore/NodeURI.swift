@@ -21,7 +21,7 @@ public struct NodeSpec: Equatable, Sendable {
     public var host: String
 
     /// Protocols the wizard accepts in this release. Hysteria2 has never been verified against a live
-    /// server end to end, so it is refused until a later version (m1-retake-plan.md §2.2 item 4).
+    /// server end to end, so it is refused until a later version.
     public static let disabledProtocols: [Proto: String] = [
         .hysteria2: "当前不支持 Hysteria2，请换用支持的网络链接。",
     ]
