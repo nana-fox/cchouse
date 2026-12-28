@@ -51,7 +51,7 @@ pub const MANAGED_POLICY_CONTENT: &[u8] = concat!(
 
 /// Core `cch-chromium` flags used if `open_url` must cold-spawn Chromium when no live singleton
 /// socket is available. Kept strictly identical to `/usr/local/bin/cch-chromium` by unit test; the
-/// wrapper alone decides between `about:blank` and session restore.
+/// wrapper alone selects the startup page or restores the session.
 pub const CHROMIUM_FALLBACK_ARGS: &[&str] = &[
     "--no-first-run",
     "--no-default-browser-check",
@@ -311,7 +311,7 @@ mod tests {
             .expect("cch-chromium must invoke CHROMIUM_BINARY directly");
         let tokens: Vec<&str> = launch_line.split_whitespace().collect();
         assert_eq!(tokens[0], CHROMIUM_BINARY);
-        // The wrapper appends `about:blank` or `--restore-last-session` (#543); cold spawns append the URL.
+        // The wrapper selects startup arguments (#543), cold spawns append the URL.
         assert_eq!(tokens.last().copied(), Some("\"$@\""));
         let script_flags = &tokens[1..tokens.len() - 1];
         assert_eq!(
