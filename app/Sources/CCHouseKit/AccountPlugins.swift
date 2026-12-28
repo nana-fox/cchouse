@@ -32,7 +32,7 @@ final class AccountPlugins {
     private var artifactFailures: Set<String> = []
     private var credentials: [String: PluginCredential] = [:]
     private var lastPhase: [String: PluginPhase] = [:]
-    private var admittedItems: Set<String> = []
+    private var admittedItems: [PluginLibrary.Entry] = []
     // Set before queuing any enabled item. A disconnect or guestd restart never erases it.
     private var mayHaveStarted = false
 
@@ -186,7 +186,7 @@ final class AccountPlugins {
             return
         }
         var guests: [String: PluginLoopbackProxy.GuestRoute] = [:]
-        for entry in eligible where entry.id != runtime.pluginBeingEdited && admittedItems.contains(entry.id) {
+        for entry in eligible where entry.id != runtime.pluginBeingEdited && admittedItems.contains(where: { $0.id == entry.id }) {
             guard let status = snapshot.results[entry.id], status.state == .running, let instance = status.instanceID
             else { continue }
             guests[entry.id] = .init(bootID: snapshot.bootID, instanceID: instance, generation: snapshot.generation)
@@ -213,9 +213,25 @@ final class AccountPlugins {
         if snapshot == nil && reconcileExhausted { return .unavailable }
         guard runtime.guest.isConnected, runtime.netConnected, snapshot != nil else { return .starting }
         guard let session = readySession else { return .unavailable }
-        guard admittedItems.contains(id), let service = session.results[id], service.state != .starting else { return .starting }
+        guard admittedItems.contains(where: { $0.id == id }), let service = session.results[id], service.state != .starting else { return .starting }
         guard service.state == .running, service.instanceID != nil else { return .unavailable }
         return proxy.forwarding(id) ? .forwarding : .unavailable
+    }
+
+    /// Match the complete acknowledged install (including source and both
+    /// digests), not just the service ID or the latest global sync generation.
+    func providerAccess() -> ProviderAccess? {
+        guard let runtime, let vm = runtime.readyVM, let peer, let session = readySession,
+              let entry = eligible.first(where: { $0.id == "magpie" }), admittedItems.contains(entry),
+              runtimeAvailability(entry) == .forwarding, let instance = session.results[entry.id]?.instanceID,
+              let credential = credentials[entry.id], let revision = proxy.revision(for: credential) else { return nil }
+        let network = runtime.netGeneration
+        let key = ProviderAccess.Key(runtime: ObjectIdentifier(runtime), vm: vm,
+                                     connection: runtime.guest.connectionGeneration, network: network,
+                                     route: revision, instance: instance, supported: peer.supportsManagement)
+        return ProviderAccess(key: key) { [proxy, gate] in
+            gate.forwardingIsCurrent(network) && proxy.revision(for: credential) == revision
+        }
     }
 
     func networkChanged(generation: Int?) {
@@ -383,7 +399,7 @@ final class AccountPlugins {
                         }
                         if reply.generation > (self.snapshot?.generation ?? 0) {
                             self.snapshot = reply
-                            self.admittedItems = Set(items.map(\.id))
+                            self.admittedItems = expected
                             self.refreshForwarding()
                             self.runtime?.objectWillChange.send()
                         }

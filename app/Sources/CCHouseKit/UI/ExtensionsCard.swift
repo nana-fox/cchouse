@@ -404,6 +404,7 @@ private struct BindNetworkButton: View {
 }
 
 private struct ExtensionRow: View {
+    @Environment(\.providerPresentation) private var providers
     @EnvironmentObject var model: AppModel
     let rt: AccountRuntime
     let id: String
@@ -421,8 +422,8 @@ private struct ExtensionRow: View {
     @State private var checkboxRevision = 0
 
     var body: some View {
-        let statusText = feedback ?? spec.text
-        let status = detail && feedback == nil && !spec.red && !statusText.isEmpty
+        let statusText = feedback ?? providers?.display.title ?? spec.text
+        let status = detail && providers == nil && feedback == nil && !spec.red && !statusText.isEmpty
             ? statusText + " · " + rt.config.displayName : statusText
         VStack(alignment: .leading, spacing: ExtensionRowMetrics.detailSpacing) {
             HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
@@ -461,6 +462,7 @@ private struct ExtensionRow: View {
                         .buttonStyle(.ccLink)
                     case nil: EmptyView()
                     }
+                    if let providers { ProviderRefresh(presentation: providers) }
                     if !spec.menu.isEmpty { overflow }
                     power
                     if specAllowsOpening {
