@@ -51,7 +51,7 @@ final class ProviderSnapshotTests: XCTestCase {
         }
     }
 
-    func testRunningCardShowsOnlyPluginResultAndRecheck() async throws {
+    func testRunningCardShowsOnlyPluginResultAndRecheck() throws {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp/cch-detail-\(UUID().uuidString.prefix(12))")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -82,11 +82,11 @@ final class ProviderSnapshotTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.contentView = nil; window.close() }
+        host.frame = window.contentLayoutRect
         var labels = Set<String>()
         func visit(_ node: AnyObject, depth: Int) {
             guard depth < 40 else { return }
-            if let label = node.accessibilityLabel?() { labels.insert(label) }
-            if let title = node.accessibilityTitle?() { labels.insert(title) }
+            if let label = node.accessibilityLabel?() ?? node.accessibilityTitle?() { labels.insert(label) }
             let value = NSSelectorFromString("accessibilityValue")
             if let element = node as? NSObject, element.responds(to: value),
                let text = element.perform(value)?.takeUnretainedValue() as? String { labels.insert(text) }
@@ -97,7 +97,7 @@ final class ProviderSnapshotTests: XCTestCase {
             labels.removeAll()
             visit(host, depth: 0)
             if labels.contains("未识别到供应商") && labels.contains("重新检测供应商") { break }
-            try await Task.sleep(for: .milliseconds(25))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.025))
         }
         XCTAssertTrue(labels.contains("Magpie"))
         XCTAssertTrue(labels.contains("未识别到供应商"), "缺少插件的空状态")
@@ -105,7 +105,7 @@ final class ProviderSnapshotTests: XCTestCase {
         XCTAssertFalse(labels.contains("运行中 · 示例环境"))
     }
 
-    func testWholeWindow() async throws {
+    func testWholeWindow() throws {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp/cch-providers-\(UUID().uuidString.prefix(12))")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -160,7 +160,7 @@ final class ProviderSnapshotTests: XCTestCase {
                 window.contentView = host
                 window.setContentSize(NSSize(width: 940, height: 600))
                 window.orderBack(nil)
-                try await Task.sleep(for: .milliseconds(output == nil ? 25 : 200))
+                RunLoop.current.run(until: Date().addingTimeInterval(output == nil ? 0.035 : 0.2))
                 let frame = try XCTUnwrap(host.superview)
                 frame.layoutSubtreeIfNeeded()
                 window.displayIfNeeded()
