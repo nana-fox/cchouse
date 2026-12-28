@@ -149,6 +149,7 @@ final class GuestChannel {
     private var splitter = LineSplitter()
     private var nextID = 1
     private var pending: [String: (Result<Body, Error>) -> Void] = [:]
+    private var providerResponses: [String: (Data) -> Void] = [:]
     private var desktopResponses: [String: DesktopGuest.Request] = [:]
     private weak var vm: VZVirtualMachine?
     private var attachment = UUID()
@@ -259,6 +260,11 @@ final class GuestChannel {
     func handle(_ line: Data) {
         switch GuestProtocol.decode(line: line) {
         case .response(let id, let ok, let body)?:
+            if let receive = providerResponses[id] {
+                pending.removeValue(forKey: id)
+                receive(line)
+                return
+            }
             if let request = desktopResponses[id] {
                 guard GuestProtocol.desktopLineIsStrict(line) else { return }
                 if !ok {
@@ -398,6 +404,12 @@ final class GuestChannel {
         } else {
             pending[id] = cb
         }
+        enqueue(line, id: id, writer: w, interaction: interaction, timeout: timeout, admit: admit)
+        return id
+    }
+
+    private func enqueue(_ line: Data, id: String, writer w: SerialFDWriter, interaction: Bool,
+                         timeout: TimeInterval, admit: (@Sendable () -> Bool)?) {
         let gen = w.generation
         w.write(line, interaction: interaction, admit: admit) { [weak self] in
             DispatchQueue.main.async { [weak self] in
@@ -408,7 +420,38 @@ final class GuestChannel {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             self?.pending.removeValue(forKey: id)?(.failure(GuestError(kind: .timedOut, message: "环境响应超时")))
         }
-        return id
+    }
+
+    func providers(_ request: GuestPluginProtocol.Management, timeout: TimeInterval? = nil,
+                   admit: @escaping @Sendable () -> Bool) async throws -> GuestPluginProtocol.Management.Directory {
+        typealias Manage = GuestPluginProtocol.Management
+        try Task.checkCancellation()
+        guard let writer, !writer.isCancelled, interactionsAllowed, admit() else { throw Manage.Failure.unavailable }
+        let id = String(nextID)
+        nextID += 1
+        let line = try request.line(id: id)
+        let delivery = DesktopDelivery()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                pending[id] = { [weak self] _ in
+                    _ = delivery.cancelBeforeCommit()
+                    self?.providerResponses.removeValue(forKey: id)
+                    continuation.resume(throwing: Manage.Failure.unavailable)
+                }
+                providerResponses[id] = { [weak self] bytes in
+                    _ = delivery.cancelBeforeCommit()
+                    self?.providerResponses.removeValue(forKey: id)
+                    guard admit() else { continuation.resume(throwing: Manage.Failure.unavailable); return }
+                    continuation.resume(with: Result { try Manage.decode(bytes, id: id) })
+                }
+                enqueue(line, id: id, writer: writer, interaction: true, timeout: timeout ?? request.timeout,
+                        admit: { admit() && delivery.commit() })
+            }
+        } onCancel: {
+            _ = delivery.cancelBeforeCommit()
+            Task { @MainActor [weak self] in self?.cancelPending(id) }
+        }
     }
 
     func sendAsync(_ req: GuestProtocol.Request, timeout: TimeInterval = 15) async throws -> Body {

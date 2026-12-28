@@ -1,8 +1,9 @@
 import AppKit
+import CCHCore
 import SwiftUI
 
-enum ProviderQuery: Equatable { case inspect, recheck }
-enum ProviderReadError: Error { case unavailable, unsupported }
+typealias ProviderQuery = GuestPluginProtocol.Management.Action
+typealias ProviderReadError = GuestPluginProtocol.Management.Failure
 
 struct ProviderDirectory: Equatable {
     struct Row: Equatable, Identifiable {
