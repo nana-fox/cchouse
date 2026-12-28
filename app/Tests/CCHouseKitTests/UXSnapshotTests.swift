@@ -31,6 +31,7 @@ final class UXSnapshotTests: XCTestCase {
         let store = AccountStore(paths: paths)
         try store.prepareDirectories()
         if let account { try store.save(account) }
+        let repoResources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources")
         if readyBase {
             let media = Data("fixture".utf8)
             let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
@@ -38,7 +39,9 @@ final class UXSnapshotTests: XCTestCase {
             try media.write(to: paths.baseEFI)
             try BaseManifest(version: "13.20261204.1", diskID: hash, diskSHA256: hash,
                              diskSize: UInt64(media.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
-            let version = "2.1.1"
+            // Keep snapshots offline even when the fixture includes a real runtime manifest.
+            let manifest = try Data(contentsOf: repoResources.appendingPathComponent("runtime-manifest.json"))
+            let version = try JSONDecoder().decode(RuntimeManifest.self, from: manifest).claudeCode.version
             let directory = paths.claudeVersionsDir.appendingPathComponent(version)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try FileOps.writeAtomically(media, to: directory.appendingPathComponent("claude"), mode: 0o700)
@@ -49,7 +52,6 @@ final class UXSnapshotTests: XCTestCase {
             let bundleURL = root.appendingPathComponent("Runtime.bundle")
             let contents = bundleURL.appendingPathComponent("Contents")
             let resources = contents.appendingPathComponent("Resources")
-            let repoResources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources")
             try FileManager.default.createDirectory(at: resources.appendingPathComponent("guest"), withIntermediateDirectories: true)
             let info: [String: Any] = ["CFBundleIdentifier": "com.cchouse.snapshot", "CFBundlePackageType": "BNDL",
                                        "CCHGuestBinChecksums": ["cch-guestd": String(repeating: "a", count: 64)]]
@@ -2119,9 +2121,9 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(updatingWelcome, updatingWelcomeRoot) }
         updatingWelcome.claudeCache.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.3))
         XCTAssertFalse(updatingWelcome.showsSetupPage)
-        XCTAssertFalse(updatingWelcome.canCreateAccount)
-        XCTAssertEqual(updatingWelcome.welcomeDisabledReason, "正在下载 Claude Code，完成后可用")
-        try shot("welcome-disabled", WelcomeView(), model: updatingWelcome, canvas: Self.pageCanvas)
+        XCTAssertTrue(updatingWelcome.canCreateAccount)
+        XCTAssertNil(updatingWelcome.welcomeDisabledReason)
+        try shot("welcome-during-update", WelcomeView(), model: updatingWelcome, canvas: Self.pageCanvas)
     }
 
     func testRestorePreviewSkipBrowser() throws {

@@ -99,15 +99,216 @@ final class ClaudeCacheTests: XCTestCase {
         try assertNoStaging(in: paths)
     }
 
+    @MainActor private func seed(_ paths: CCHPaths, version: String) async throws {
+        try DataLayout.prepare(paths.root)
+        let source = paths.root.appendingPathComponent("seed")
+        let raw = Data(version.utf8)
+        try raw.write(to: source)
+        try await makeCache(paths).installPinned(.raw(source), manifest: pinned(version, raw: raw, compressed: zstd(raw)))
+    }
+
+    @MainActor private func launch(_ paths: CCHPaths, raw: Data) throws -> AppModel {
+        _ = NSApplication.shared
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/runtime-manifest.json")
+        var data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        data["claude_code"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            pinned("2.1.358", raw: raw, compressed: zstd(raw))))
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: JSONSerialization.data(withJSONObject: data))
+        let worker = ControlledBackgroundWorker(newDiskID: manifest.diskID)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        if store.baseInfo == nil {
+            let hash = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
+            try raw.write(to: paths.baseDisk)
+            try raw.write(to: paths.baseEFI)
+            try BaseManifest(version: manifest.manifestVersion, diskID: manifest.diskID, diskSHA256: hash,
+                             diskSize: UInt64(raw.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
+            _ = try store.create(id: startupID, displayName: "已有环境", network: .offline,
+                                 node: nil, secret: nil, probe: nil)
+        }
+        return try AppModel(paths: paths, secrets: MemorySecretStore(),
+                            makeClaudeCache: { self.makeCache($0, retryDelays: [.zero]) },
+                            baseSetupInputs: .init(manifest: manifest, indexSize: 1, downloader: worker,
+                                                   provisioner: worker, guestBin: worker))
+    }
+
+    @MainActor private func waitForCache(_ model: AppModel) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.claudeCache.isWorking && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.claudeCache.isWorking)
+    }
+
+    @MainActor func testStartupFillsOnlyOlderCacheOnceWithoutBaseWork() async throws {
+        for initial in [version, "2.1.358", "2.10.1"] {
+            let paths = paths()
+            try await seed(paths, version: initial)
+            let raw = Data("new executable".utf8)
+            serve(["/claude.zst": Reply(body: zstd(raw))])
+            for _ in 0..<2 {
+                let model = try launch(paths, raw: raw)
+                defer { model.shutdownControl() }
+                model.prepareRuntimeOnFirstWindow()
+                model.prepareRuntimeOnFirstWindow()
+                try await waitForCache(model)
+                XCTAssertFalse(model.showsSetupPage)
+                XCTAssertFalse(model.baseSetup.hasActiveWork)
+                XCTAssertEqual(model.baseInfo?.diskID, model.baseSetup.manifest?.diskID)
+                XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), initial == version ? "2.1.358" : initial)
+            }
+            XCTAssertEqual(requests, initial == version ? ["/claude.zst"] : [])
+        }
+    }
+
+    @MainActor func testStartupFailureLeavesOldCacheAndNextLaunchRetries() async throws {
+        let raw = Data("new executable".utf8)
+        let compressed = zstd(raw)
+        for reply in [Reply(error: URLError(.notConnectedToInternet)), Reply(error: URLError(.timedOut)),
+                      Reply(error: POSIXError(.ENOSPC)),
+                      Reply(body: Data(repeating: 1, count: compressed.count))] {
+            let paths = paths()
+            try await seed(paths, version: version)
+            serve(["/claude.zst": reply])
+            do {
+                let model = try launch(paths, raw: raw)
+                defer { model.shutdownControl() }
+                try await waitForCache(model)
+                if case .failed = model.claudeCache.state {} else { XCTFail("Missing update failure") }
+                XCTAssertTrue(model.canCreateAccount)
+                XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), version)
+                XCTAssertEqual(requests, ["/claude.zst"])
+                try assertNoStaging(in: paths)
+            }
+            serve(["/claude.zst": Reply(body: compressed)])
+            let retried = try launch(paths, raw: raw)
+            defer { retried.shutdownControl() }
+            try await waitForCache(retried)
+            XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), "2.1.358")
+        }
+    }
+
+    @MainActor func testStartupDownloadAllowsAccountsRelaunchAndQuitThenRetries() async throws {
+        let paths = paths()
+        try await seed(paths, version: version)
+        let raw = Data("new executable".utf8)
+        let requested = expectation(description: "payload started")
+        serve(["/claude.zst": Reply(body: zstd(raw).prefix(5), onRequest: { requested.fulfill() }, hold: true)])
+        do {
+            let model = try launch(paths, raw: raw)
+            defer { model.shutdownControl() }
+            await fulfillment(of: [requested], timeout: 3)
+            XCTAssertTrue(model.claudeCache.isWorking)
+            XCTAssertTrue(model.canShowAccountEntry(.new))
+            XCTAssertTrue(model.canShowAccountEntry(.restore))
+            XCTAssertNil(model.welcomeDisabledReason)
+            XCTAssertEqual(model.newAccountHelp, "新建环境（⌘N）")
+            XCTAssertEqual(model.restoreBackupHelp, "从备份恢复环境（⇧⌘R）")
+            XCTAssertNil(try XCTUnwrap(model.runtime(startupID)).powerControl.startRefusal)
+            XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()), .allowNow)
+            XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot(forMenuQuit: true)), .allowNow)
+            model.downloadClaudeCode()
+            model.prepareRuntimeOnFirstWindow()
+            await withCheckedContinuation { continuation in model.stopAll { continuation.resume() } }
+            XCTAssertEqual(requests, ["/claude.zst"])
+            XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), version)
+            try assertNoStaging(in: paths)
+        }
+        serve(["/claude.zst": Reply(body: zstd(raw))])
+        let model = try launch(paths, raw: raw)
+        defer { model.shutdownControl() }
+        try await waitForCache(model)
+        XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), "2.1.358")
+    }
+
+    @MainActor func testMissingVersionStillBlocksDuringFirstDownload() throws {
+        let model = try launch(paths(), raw: Data("disk".utf8))
+        defer { model.shutdownControl() }
+        model.claudeCache.setStateForTesting(.working(title: "下载", detail: nil, fraction: 0))
+        XCTAssertFalse(model.canShowAccountEntry(.new))
+        XCTAssertFalse(model.canShowAccountEntry(.restore))
+        XCTAssertEqual(model.welcomeDisabledReason, "正在下载 Claude Code，完成后可用")
+        XCTAssertEqual(AppUpdateRelaunchGate.evaluate(model.updateActivitySnapshot()), .deferUntilIdle(reason: "下载 Claude Code"))
+    }
+
+    @MainActor func testBackgroundUpdateLeavesAccountStartReserve() async throws {
+        let paths = paths()
+        try await seed(paths, version: version)
+        let cache = makeCache(paths)
+        let raw = Data("new executable".utf8)
+        let pin = try pinned("2.1.358", raw: raw, compressed: zstd(raw))
+        serve([:])
+        cache.updateIfOlder(than: pin, availableBytes: HostDiskSpaceGuard.criticalBytes + pin.rawSizeBytes + pin.zstSizeBytes - 1)
+        XCTAssertFalse(cache.isWorking)
+        XCTAssertTrue(cache.isInstalled)
+        XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), version)
+        XCTAssertEqual(requests, [])
+        try assertNoStaging(in: paths)
+    }
+
+    @MainActor func testManualCheckRejectsOlderReleaseAndPrerelease() async throws {
+        let paths = paths()
+        try await seed(paths, version: version)
+        let cache = makeCache(paths)
+        for lower in ["2.1.99", "2.1.334-preview.9"] {
+            let raw = Data(lower.utf8)
+            serve(["/latest": Reply(body: raw), "/\(lower)/manifest.json": try manifest(lower, data: raw),
+                   "/\(lower)/linux-arm64/claude": Reply(body: raw)])
+            let ok = await ensure(cache)
+            XCTAssertTrue(ok)
+            XCTAssertEqual(requests, ["/latest"])
+            XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), version)
+        }
+    }
+
+    @MainActor func testManualDownloadRechecksAfterConcurrentPublication() async throws {
+        let paths = paths()
+        try await seed(paths, version: version)
+        try await seed(paths, version: "2.1.360")
+        try Data((version + "\n").utf8).write(to: paths.claudeCurrentFile)
+        let cache = makeCache(paths)
+        let raw = Data("manual".utf8)
+        serve(["/latest": Reply(body: Data("2.1.359".utf8)),
+               "/2.1.359/manifest.json": try manifest("2.1.359", data: raw),
+               "/2.1.359/linux-arm64/claude": Reply(body: raw, onRequest: {
+                   // Another writer switches current while the manual response is still in flight.
+                   do { try FileOps.writeAtomically(Data("2.1.360\n".utf8), to: paths.claudeCurrentFile) }
+                   catch { XCTFail("Marker switch failed: \(error)") }
+               })])
+        let ok = await ensure(cache)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), "2.1.360")
+        XCTAssertFalse(fm.fileExists(atPath: binary("2.1.359", in: paths).path))
+        try assertNoStaging(in: paths)
+    }
+
+    @MainActor func testConcurrentPinnedWritersKeepHighestAndCleanStaging() async throws {
+        let paths = paths()
+        try await seed(paths, version: version)
+        let source = paths.root.appendingPathComponent("seed")
+        let raw = Data(version.utf8)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for patch in (340...359).reversed() {
+                let pin = try pinned("2.1.\(patch)", raw: raw, compressed: zstd(raw))
+                group.addTask { try await ClaudeCacheStorage.installPinned(.raw(source), manifest: pin, in: paths) }
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(ClaudeCacheVerification.verifiedCurrent(in: paths), "2.1.359")
+        XCTAssertEqual(try Data(contentsOf: binary(version, in: paths)), raw)
+        try assertNoStaging(in: paths)
+    }
+
     private func pinned(_ version: String, raw: Data, compressed: Data) throws -> ClaudeCodePinned {
         func hash(_ bytes: Data) -> String {
             SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         }
         return try JSONDecoder().decode(ClaudeCodePinned.self, from: JSONSerialization.data(withJSONObject: [
             "version": version, "allowed_hosts": ["downloads.claude.ai"],
-            "zst_url": "https://downloads.claude.ai/claude.zst", "zst_size_bytes": compressed.count,
+            "zst_url": "https://downloads.claude.ai/claude-code-releases/claude.zst", "zst_size_bytes": compressed.count,
             "zst_sha256": hash(compressed),
-            "raw_url": "https://downloads.claude.ai/claude", "raw_size_bytes": raw.count, "raw_sha256": hash(raw),
+            "raw_url": "https://downloads.claude.ai/claude-code-releases/claude", "raw_size_bytes": raw.count, "raw_sha256": hash(raw),
         ]))
     }
 
@@ -362,7 +563,12 @@ final class ClaudeCacheTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: binary(tag, in: paths)), raw)
             XCTAssertEqual(requests.last, "/\(tag)/linux-arm64/claude")
         }
-        XCTAssertEqual(try fm.contentsOfDirectory(atPath: paths.claudeVersionsDir.path).sorted(), ["2.1.333", version])
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: paths.claudeVersionsDir.path).sorted(), ["2.1.332", "2.1.333", version])
+        // Only startup recovery under the single-instance lock knows no guest can still use either version.
+        try Data("partial".utf8).write(to: paths.claudeCacheDir.appendingPathComponent(".current.123.456.tmp"))
+        ClaudeCacheStorage.cleanOrphanInstalls(in: paths)
+        try assertNoStaging(in: paths)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: paths.claudeVersionsDir.path), [version])
 
         let badVersion = "2.1.335"
         let raw = Data("future release".utf8)
