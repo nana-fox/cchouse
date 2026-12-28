@@ -61,6 +61,38 @@ final class ProviderDetailTests: XCTestCase {
         XCTAssertEqual(data.display.rows, [configured])
     }
 
+    func testFailureAfterCompleteEmptyDoesNotLeaveAnEmptyConclusion() async throws {
+        let fake = Fake()
+        let data = ProviderDetailModel()
+        defer { data.stop() }
+        data.start(read: fake.read)
+        try await fake.wait(1)
+        let empty = ProviderDirectory(complete: true, rows: [], total: 0)
+        fake.pending.removeFirst().resume(returning: empty)
+        await data.waitUntilIdle()
+        XCTAssertEqual(data.display.title, "未识别到供应商")
+
+        data.refresh()
+        try await fake.wait(2)
+        fake.pending.removeFirst().resume(throwing: ProviderReadError.unavailable)
+        await data.waitUntilIdle()
+        XCTAssertEqual(data.display.feedback, "刷新失败")
+        XCTAssertEqual(data.display.title, "暂时无法读取供应商")
+        let deadline = ContinuousClock.now + .seconds(4)
+        while data.display.feedback != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNil(data.display.feedback)
+        XCTAssertEqual(data.display.title, "暂时无法读取供应商")
+        XCTAssertTrue(data.display.canRefresh)
+
+        data.refresh()
+        try await fake.wait(3)
+        fake.pending.removeFirst().resume(returning: empty)
+        await data.waitUntilIdle()
+        XCTAssertEqual(data.display.title, "未识别到供应商")
+    }
+
     func testReturningDuringDiscoveryRunsOneFreshCheckAndSuppressesOldResult() async throws {
         let fake = Fake()
         let data = ProviderDetailModel()
