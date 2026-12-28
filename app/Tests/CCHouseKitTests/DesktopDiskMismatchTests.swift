@@ -115,11 +115,16 @@ final class DesktopDiskMismatchTests: XCTestCase {
         defer { dispose(model, root) }
         let file = rt.paths.accountDesktopAppsFile(rt.id)
         let artifacts = model.store.desktopCatalog.artifacts
+        await model.store.desktopCatalog.startupSweep?.value
         _ = try DesktopArtifactStore.prepareShare(in: rt.paths)
         let cached = rt.paths.appSHA256Dir.appendingPathComponent(old.apps[0].digest)
         try FileManager.default.createDirectory(at: cached, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        try artifacts.sweepOrphans()
+        let orphan = rt.paths.appSHA256Dir.appendingPathComponent(String(repeating: "b", count: 64))
+        try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(try artifacts.reclaimOrphanBundles(), [orphan.lastPathComponent])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: cached.path))
         XCTAssertEqual(try Data(contentsOf: file), bytes)
         let remedy = try XCTUnwrap(model.desktopRow(for: rt)?.spec.remedy)
@@ -150,7 +155,10 @@ final class DesktopDiskMismatchTests: XCTestCase {
         XCTAssertNil(rt.operation)
         XCTAssertThrowsError(try rt.authorizeDesktop(prompt.grant))
         XCTAssertEqual(model.store.prepareDesktopRegistration(rt.id), .matched(fresh))
-        try artifacts.sweepOrphans()
+        try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(try artifacts.reclaimOrphanBundles(), [orphan.lastPathComponent])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: cached.path))
         XCTAssertNil(model.dialog)
         XCTAssertEqual(plans, [.init(cpus: 4, memoryMiB: 6144)])
@@ -503,12 +511,14 @@ final class DesktopDiskMismatchTests: XCTestCase {
         ))
 
         // Export sheet scope note explicitly states coverage for both normal and fixed-node accounts.
-        let plainExportNote = ExportSheetSpec.summaryNote(mode: .offline, needsBinding: false)
+        let plainExportNote = ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false,
+                                                     lifecycleRefusal: nil, stopping: false).nodeNote ?? ExportSheetSpec.standardNote
         XCTAssertTrue(plainExportNote.contains("Claude Code 和浏览器资料"))
         XCTAssertTrue(plainExportNote.contains("配置"))
         XCTAssertTrue(plainExportNote.contains("桌面应用"))
         XCTAssertTrue(plainExportNote.contains("不包含"))
-        let fixedExportNote = ExportSheetSpec.summaryNote(mode: .fixedNode, needsBinding: false)
+        let fixedExportNote = try XCTUnwrap(ExportSheetSpec.derive(phase: .form, mode: .fixedNode, needsBinding: false,
+                                                                  lifecycleRefusal: nil, stopping: false).nodeNote)
         XCTAssertTrue(fixedExportNote.contains("含加密的网络凭据"))
         XCTAssertTrue(fixedExportNote.contains("Claude Code 和浏览器资料"))
         XCTAssertTrue(fixedExportNote.contains("桌面应用"))

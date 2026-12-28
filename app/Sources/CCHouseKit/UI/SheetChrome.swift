@@ -11,7 +11,6 @@ enum SheetLayout {
     /// Room kept free below the sheet inside its parent window.
     static let parentMargin: CGFloat = 24
     static let horizontalPadding: CGFloat = 22
-    static let footerBackground = Palette.controlSurface
 }
 
 /// Left-side navigation and right-side cancel/primary actions for workflow sheets.

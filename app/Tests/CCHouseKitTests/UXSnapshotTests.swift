@@ -2046,8 +2046,8 @@ final class UXSnapshotTests: XCTestCase {
         slow.steps = [.ok("2500ms"), .ok("Boston"), .ok("正常")]
         try shot("node-passed-high-latency", AccountEntrySheet(wizard: slow, restoreFlow: RestoreFlow(model: ready)), model: ready)
         let riskDate = ISO8601DateFormatter().date(from: "2026-12-01T00:00:00Z")!
-        ready.commitFlagExitIP(ip: "198.51.100.7", reason: .banned, sourceEnvName: "示例环境",
-                               affectedIDs: [], pauseAffected: false, at: riskDate)
+        ready.networkPolicyCoordinator.commitFlagExitIP(ip: "198.51.100.7", reason: .banned, sourceEnvName: "示例环境",
+                                                        affectedIDs: [], pauseAffected: false, at: riskDate)
         let risky = NodeWizard(model: ready, kind: .new, prefill: "socks5://192.0.2.10:1080",
                                result: .init(ip: "198.51.100.7", location: "Hong Kong", isp: "DigitalOcean, LLC",
                                              latencyMs: 142, countryCode: "HK"))
@@ -2255,7 +2255,9 @@ final class UXSnapshotTests: XCTestCase {
             let reopened = ExportBackupSheet(rt: runtime)
             XCTAssertLessThanOrEqual(fitting(reopened, model: model).height, Self.sheetLimit)
             try shot("export-form-previous-link\(suffix)", reopened, model: model, dark: dark)
-            try model.store.deleteBackupLinkRecord(for: runtime.id, expectedMachineIDB64: runtime.config.machineIdB64)
+            let links = BackupLinkStore(paths: runtime.paths)
+            try links.deleteIfMatches(runtime.id, machineIdB64: runtime.config.machineIdB64)
+            XCTAssertEqual(links.read(runtime.id), .missing)
 
             let wrongPw = RestoreFlow(model: model)
             wrongPw.sourceInput = sampleReceipt.url
@@ -3693,8 +3695,8 @@ final class UXSnapshotTests: XCTestCase {
                                      latencyMs: 118, checkedAt: Date())
         let flaggedRuntime = AccountRuntime(config: flaggedCfg, store: model.store)
         flaggedRuntime.setVMStateForTesting(.running)
-        model.commitFlagExitIP(ip: "198.51.100.77", reason: .banned, sourceEnvName: flaggedCfg.displayName,
-                               affectedIDs: [], pauseAffected: false)
+        model.networkPolicyCoordinator.commitFlagExitIP(ip: "198.51.100.77", reason: .banned, sourceEnvName: flaggedCfg.displayName,
+                                                        affectedIDs: [], pauseAffected: false)
         try shot("node-card-flagged-exit", NodeCard(rt: flaggedRuntime, compact: true).frame(width: 420), model: model)
         try shot("node-card-flagged-exit-dark", NodeCard(rt: flaggedRuntime, compact: true).frame(width: 420), model: model, dark: true)
         model.unflagExitIP("198.51.100.77")

@@ -460,11 +460,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         return .opened
     }
 
-    @discardableResult
-    func changeDirectory(_ guestPath: String) -> Bool {
-        requestChangeDirectory(guestPath) == .opened
-    }
-
     /// Only through the live link's own writer: after close nothing reaches the (possibly reused) fd.
     private func write(_ frame: PTYFrame) {
         guard runtime?.lifecycleRefusal == nil else { return }

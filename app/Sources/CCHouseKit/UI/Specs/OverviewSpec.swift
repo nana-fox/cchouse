@@ -54,7 +54,7 @@ struct OverviewSpec: Equatable {
 extension OverviewSpec {
     /// The 网络 card's button: 绑定网络 wherever a network is still missing (docs/ux/README.md §9),
     /// 更换出口网络 once one is bound. Only the unbound fixed-network account, which cannot start without it, makes it primary.
-    struct NetworkAction: Encodable, Equatable {
+    struct NetworkAction: Equatable {
         let title: String
         let primary: Bool
     }

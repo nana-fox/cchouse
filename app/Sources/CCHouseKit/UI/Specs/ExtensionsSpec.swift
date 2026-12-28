@@ -12,7 +12,7 @@ enum ExtensionsEntrySpec {
 
 /// The 「扩展」 sheet's list (docs/ux/README.md §11.2): official index rows in index order, then installed
 /// official extensions missing from this index result, then locally installed ones. One row per `id`.
-struct ExtensionsSheetSpec: Encodable, Equatable {
+struct ExtensionsSheetSpec: Equatable {
     static let title = "扩展"
     static let loading = "正在读取扩展列表…"
     static let libraryUnreadable = ExtensionsCardSpec.libraryUnreadable
@@ -86,7 +86,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         case unsupported
     }
 
-    struct Row: Encodable, Equatable {
+    struct Row: Equatable {
         let id: String
         let name: String
         let detail: String
@@ -94,22 +94,6 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         /// 11pt `ink3` after the name: 已下架 or 本地.
         let badge: String?
         let action: Action
-
-        func encode(to encoder: Encoder) throws {
-            var c = encoder.container(keyedBy: Keys.self)
-            try c.encode(id, forKey: .id)
-            try c.encode(name, forKey: .name)
-            try c.encode(detail, forKey: .detail)
-            if detailIsError { try c.encode(true, forKey: .detailIsError) }
-            try c.encodeIfPresent(badge, forKey: .badge)
-            try c.encode(actionTitle, forKey: .action)
-            try c.encode(actionEnabled, forKey: .actionEnabled)
-            try c.encodeIfPresent(actionHelp, forKey: .actionHelp)
-            try c.encodeIfPresent(secondaryActionTitle, forKey: .secondaryAction)
-        }
-        private enum Keys: String, CodingKey {
-            case id, name, detail, detailIsError, badge, action, actionEnabled, actionHelp, secondaryAction
-        }
 
         var actionTitle: String {
             switch action {
@@ -379,7 +363,7 @@ enum ExtensionsCardSpec {
         library == nil ? libraryUnreadable : settingsUnreadable
     }
 
-    enum Content: String, Encodable {
+    enum Content: String {
         /// No extension installed: the overview is unchanged.
         case hidden
         /// The library cannot be read: one red line, no switches. Same for every account.
@@ -415,7 +399,7 @@ enum ExtensionsCardSpec {
 
 /// One 「账号 × 扩展」 row of the 概览 card, row by row as docs/contracts/plugin.md §8.3 (first match wins).
 /// A network pause is never shown as the user turning the extension off.
-struct PluginRowSpec: Encodable, Equatable {
+struct PluginRowSpec: Equatable {
     /// What the projection in `AccountPlugins` reports, plus the account context the card needs for wording.
     struct Facts: Equatable {
         var phase: PluginPhase
@@ -446,13 +430,13 @@ struct PluginRowSpec: Encodable, Equatable {
 
     static let gateFallback = "环境操作进行中"
 
-    struct HostCheckbox: Encodable, Equatable {
+    struct HostCheckbox: Equatable {
         static let title = "接入本机 Claude Code"
         static let partialGuidance = "请在本机 Claude Code 设置中核对并修正连接地址和令牌。"
         static let interruptedUseGuidance = "上次接入中断，无法确定环境。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
 
-        struct InlineGuidance: Encodable, Equatable {
-            enum Action: String, Encodable {
+        struct InlineGuidance: Equatable {
+            enum Action: String {
                 case openSettings = "打开设置文件"
                 case copyCommand = "复制命令"
             }
@@ -469,7 +453,7 @@ struct PluginRowSpec: Encodable, Equatable {
         var recovery: Recovery? = nil
         var guidance: InlineGuidance? = nil
 
-        enum Recovery: String, Encodable {
+        enum Recovery: String {
             case disconnect = "断开接入"
             case check = "查看原因"
             case restore = "恢复原设置"
@@ -491,14 +475,14 @@ struct PluginRowSpec: Encodable, Equatable {
         }
     }
 
-    enum MenuItem: String, Encodable {
+    enum MenuItem: String {
         case copyAddress = "复制地址"
         case copyToken = "复制令牌"
     }
 
     /// 1…20, the contract row this state hit.
     let row: Int
-    enum Remedy: String, Encodable { case bind, restart, upgrade, retry }
+    enum Remedy: String { case bind, restart, upgrade, retry }
     let remedy: Remedy?
     let state: String
     let text: String
@@ -610,7 +594,7 @@ struct PluginRowSpec: Encodable, Equatable {
 }
 
 /// The loopback address is already sanitized by HostPluginActivation before it reaches the UI.
-struct HostConnectConfirmationSpec: Encodable, Equatable {
+struct HostConnectConfirmationSpec: Equatable {
     static let width: CGFloat = 356
     static let sourceLabel = "本机 Claude Code"
 

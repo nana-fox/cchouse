@@ -148,8 +148,8 @@ final class DesktopArtifactStoreTests: XCTestCase {
     }
 
     /// SU-6: Pre-desktop legacy accounts without `desktop-apps.json` must not wedge `finishRemoval()`
-    /// or `sweepOrphans()`, while corrupt `desktop-apps.json` must still fail closed.
-    func testFinishRemovalAndSweepOrphansHandlePreDesktopLegacyAccountWithoutRegistration() async throws {
+    /// or `reclaimOrphanBundles()`, while corrupt `desktop-apps.json` must still fail closed.
+    func testFinishRemovalAndReclaimOrphanBundlesHandlePreDesktopLegacyAccountWithoutRegistration() async throws {
         let (store, _) = try await cachedStore()
         let legacyID = try XCTUnwrap(AccountID("legacy"))
         let legacyDir = store.paths.accountDir(legacyID)
@@ -163,9 +163,20 @@ final class DesktopArtifactStoreTests: XCTestCase {
         try Data("{}".utf8).write(to: orphanDir.appendingPathComponent("manifest.json"))
         XCTAssertEqual(chmod(orphanDir.path, 0o555), 0)
 
-        try store.sweepOrphans()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanDir.path),
-                       "sweepOrphans must reclaim orphan bundle when a legacy account has no desktop-apps.json")
+        // The very same orphan must survive missing configuration or an unreadable registration.
+        XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanDir.path))
+        let accounts = AccountStore(paths: store.paths, secrets: MemorySecretStore())
+        try accounts.save(AccountConfig(id: legacyID, displayName: "Legacy", macAddress: "02:11:22:33:44:55",
+                                        cpus: 2, memoryMiB: 4096, network: .offline, proxy: nil,
+                                        machineIdB64: "AAAA", baseDiskID: Self.base))
+        let registration = store.paths.accountDesktopAppsFile(legacyID)
+        try FileOps.writeAtomically(Data("not-json".utf8), to: registration, mode: 0o600)
+        XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanDir.path))
+        try FileManager.default.removeItem(at: registration)
+        XCTAssertEqual(try store.reclaimOrphanBundles(), [orphanDigest])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanDir.path))
 
         XCTAssertEqual(try store.beginRemoval(), [legacyID])
         try store.settledRemoval(legacyID)
@@ -195,7 +206,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
         XCTAssertEqual(try store.beginRemoval(), [])
         XCTAssertEqual(chmod(directory.path, 0o700), 0)
         try FileManager.default.removeItem(at: directory.appendingPathComponent(Self.pkg + ".deb"))
-        try store.sweepOrphans()
+        XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty)
         let reader = open(directory.path, O_RDONLY | O_DIRECTORY)
         XCTAssertGreaterThanOrEqual(reader, 0)
         defer { close(reader) }
@@ -932,6 +943,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
         reg.pending = .init(jobID: DesktopGuest.newID(), kind: .install)
         try reg.write(in: acctDir, root: store.paths.root)
         XCTAssertTrue(try store.reclaimOrphanBundles().isEmpty, "Pending job must abort orphan reclamation")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.paths.appSHA256Dir.appendingPathComponent(secondDigest).path))
         reg.pending = nil
         try reg.write(in: acctDir, root: store.paths.root)
 

@@ -327,17 +327,6 @@ enum AccountBackupCoordinator {
         return .offline
     }
 
-    static func suggestedRestoreID(from suggestedID: AccountID, taken: Set<String>) -> AccountID {
-        if !taken.contains(suggestedID.rawValue) { return suggestedID }
-        for n in 2...999 {
-            let suffix = "-\(n)"
-            var head = String(suggestedID.rawValue.prefix(32 - suffix.count))
-            while head.hasSuffix("-") { head.removeLast() }
-            if let id = AccountID(head + suffix), !taken.contains(id.rawValue) { return id }
-        }
-        return AccountID.fallback(taken: taken)
-    }
-
     static func suggestedDisplayName(from base: String, existing: [String]) -> String {
         let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = trimmed.isEmpty ? "恢复的环境" : trimmed

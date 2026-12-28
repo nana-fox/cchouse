@@ -1052,7 +1052,7 @@ final class BackupLinkClientTests: XCTestCase {
             )
             XCTFail("expected protocol violation")
         } catch let err as BackupLinkError {
-            XCTAssertEqual(err.categoryCode, "protocol_violation")
+            XCTAssertEqual(err, .serviceUnavailable(category: "protocol_violation"))
         }
         server.extraUploadHeader = nil
 
@@ -1068,7 +1068,7 @@ final class BackupLinkClientTests: XCTestCase {
             )
             XCTFail("expected redirect rejected")
         } catch let err as BackupLinkError {
-            XCTAssertEqual(err.categoryCode, "redirect_rejected")
+            XCTAssertEqual(err, .serviceUnavailable(category: "redirect_rejected"))
             XCTAssertEqual(err.userMessage, "暂时连不上备份服务，请稍后再试。")
         }
     }
@@ -1331,7 +1331,7 @@ final class BackupLinkClientTests: XCTestCase {
             _ = try await client.downloadAndVerify(linkID: badRangeID, passphrase: "order-pass-1234", paths: paths, onPhase: { _ in })
             XCTFail("expected protocol violation")
         } catch let err as BackupLinkError {
-            XCTAssertEqual(err.categoryCode, "protocol_violation")
+            XCTAssertEqual(err, .serviceUnavailable(category: "protocol_violation"))
         }
         XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: badRangeID)), 0)
     }

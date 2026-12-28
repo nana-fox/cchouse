@@ -4,7 +4,7 @@ enum AccountEntryMode {
     case new, restore
 }
 
-struct AccountEntrySpec: Encodable {
+struct AccountEntrySpec {
     let title: String
     let restoreLink: String?
     let backLabel: String?
@@ -19,7 +19,7 @@ struct AccountEntrySpec: Encodable {
     }
 }
 
-struct RestoreSheetSpec: Encodable {
+struct RestoreSheetSpec {
     static let failedNodeNote = "备份中的网络不可用，恢复后需重新绑定。"
     static let downloadingNote = "密码正确。中途断开也能接着下载。"
     static let pendingNodeNote = "绑定独立网络后即可启动。"
@@ -50,7 +50,7 @@ struct RestoreSheetSpec: Encodable {
 }
 
 /// Settings or bookmarks alone can produce an archive. Its presence says nothing about sign-in.
-struct RestoreContentsSpec: Encodable {
+struct RestoreContentsSpec {
     let claudeLabel: String
     let browserLabel: String
     let restoreBrowserState: Bool
@@ -66,7 +66,7 @@ struct RestoreContentsSpec: Encodable {
     }
 }
 
-struct ExportSheetSpec: Encodable {
+struct ExportSheetSpec {
     /// Combined standing note on the export form (docs/ux/README.md §8).
     private static let scope = "、已有的 Claude Code 和浏览器资料，不包含桌面应用的资料和登录状态、服务扩展数据或其他工作文件，恢复后可能需要重新登录。"
     static let standardNote = "备份保留环境配置" + scope
@@ -96,10 +96,6 @@ struct ExportSheetSpec: Encodable {
     /// Only a bound fixed node has connection details to export; pending binding, host-direct and offline do not.
     static func includesNodeSecret(mode: NetworkMode, needsBinding: Bool) -> Bool {
         mode == .fixedNode && !needsBinding
-    }
-
-    static func summaryNote(mode: NetworkMode, needsBinding: Bool) -> String {
-        includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : standardNote
     }
 
     static func derive(phase: ExportBackupSheet.Phase, mode: NetworkMode, needsBinding: Bool,

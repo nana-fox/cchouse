@@ -121,26 +121,6 @@ enum BackupLinkError: Error, Equatable, Sendable {
     case revokeFailed(category: String)
     case diskFull
 
-    /// Safe category code for logs/diagnostics (never includes URLs, tokens, or raw URLError text).
-    var categoryCode: String {
-        switch self {
-        case .invalidLink: return "invalid_link"
-        case .linkExpiredOrUsed: return "link_expired_or_used"
-        case .linkInUse: return "link_in_use"
-        case .wrongPassword: return "wrong_password"
-        case .corruptDownloadRetryable: return "corrupt_download_retryable"
-        case .corruptDownloadUnrecoverable: return "corrupt_download_unrecoverable"
-        case .downloadInterrupted: return "download_interrupted"
-        case .uploadInterrupted: return "upload_interrupted"
-        case .activationUnconfirmed: return "activation_unconfirmed"
-        case .payloadTooLarge: return "payload_too_large"
-        case .serviceUnavailable(let cat): return cat
-        case .revokeUsed: return "revoke_used"
-        case .revokeFailed(let cat): return cat
-        case .diskFull: return "disk_full"
-        }
-    }
-
     var userMessage: String {
         switch self {
         case .invalidLink:
@@ -322,7 +302,6 @@ private final class ChunkedDownloadStream: @unchecked Sendable {
 
 private final class NoRedirectSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private var rejectedRedirectTaskIDs: Set<Int> = []
     private var uploadProgressHandlers: [Int: @Sendable (UInt64, UInt64) -> Void] = [:]
     private var downloadStreams: [Int: ChunkedDownloadStream] = [:]
 
@@ -337,7 +316,6 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionDataDelegate,
     func unregister(taskID: Int) {
         let stream: ChunkedDownloadStream? = lock.withLock {
             uploadProgressHandlers.removeValue(forKey: taskID)
-            rejectedRedirectTaskIDs.remove(taskID)
             return downloadStreams.removeValue(forKey: taskID)
         }
         stream?.complete(error: CancellationError())
@@ -350,7 +328,6 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionDataDelegate,
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        lock.withLock { _ = rejectedRedirectTaskIDs.insert(task.taskIdentifier) }
         completionHandler(nil)
     }
 
@@ -712,7 +689,6 @@ final class BackupLinkClient: @unchecked Sendable {
         }
         // Unified pre-complete cleanup: any exit before /complete is sent (failure, cancellation,
         // protocol error, or max_size_bytes mismatch) sends one best-effort DELETE (detached, 5s timeout).
-        var completeSent = false
         var record = existingRecord ?? BackupLinkRecord(
             accountMachineIDB64: accountMachineIDB64,
             active: nil,
@@ -749,16 +725,13 @@ final class BackupLinkClient: @unchecked Sendable {
             )
             try store.saveBackupLinkRecord(record, for: accountID)
         } catch {
-            if !completeSent {
-                await bestEffortDeleteUnactivatedLink(linkID: created.linkID, revokeToken: created.revokeToken)
-            }
+            await bestEffortDeleteUnactivatedLink(linkID: created.linkID, revokeToken: created.revokeToken)
             throw error
         }
 
         // P1-1 & P1-3: Unified classification across first attempt and automatic replay (max 2 attempts).
         // Definitive 4xx rejection (except 429) sends best-effort DELETE, clears activationPending, and preserves prior active.
         // Network/5xx/429 indeterminate outcomes do NOT DELETE and keep activationPending.
-        completeSent = true
         var completedReceipt: BackupLinkReceipt?
         for attempt in 0..<2 {
             do {

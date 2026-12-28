@@ -2,10 +2,10 @@ import CCHCore
 
 /// 账号「…」菜单 (Issue #150 T3 / n): every applicable row is always listed. A row that cannot run right
 /// now is disabled and says why, so the groups never change shape and separators cannot dangle.
-struct MoreMenuSpec: Encodable, Equatable {
+struct MoreMenuSpec: Equatable {
     static let managementActions: [Action] = [.rename, .exportBackup, .copyCommand, .setDefault, .reset, .delete]
 
-    enum Action: String, Encodable {
+    enum Action: String {
         case copyCommand, setDefault, rename, restart, exportBackup, extensions, preferences, reset, delete
 
         var title: String {
@@ -25,7 +25,7 @@ struct MoreMenuSpec: Encodable, Equatable {
 
     static let mainMenuActions: [Action] = [.restart, .rename, .exportBackup, .reset, .delete]
 
-    struct Item: Encodable, Equatable {
+    struct Item: Equatable {
         let action: Action
         let title: String
         var disabledReason: String? = nil
@@ -111,17 +111,6 @@ extension AppModel {
         case .extensions: presentGlobalSheet(.extensions)
         case .preferences: presentGlobalSheet(.preferences)
         case .delete: dialog = .delete(rt)
-        }
-    }
-}
-
-extension MoreMenuSpec.Entry: Encodable {
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.singleValueContainer()
-        switch self {
-        case .status(let text): try c.encode(["status": text])
-        case .separator: try c.encode("—")
-        case .item(let item): try c.encode(item)
         }
     }
 }

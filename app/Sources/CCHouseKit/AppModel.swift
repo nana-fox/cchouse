@@ -876,11 +876,6 @@ final class AppModel: ObservableObject {
 
     func flaggedExitRecord(for ip: String?) -> FlaggedExitRecord? { networkPolicyCoordinator.flaggedExitRecord(for: ip) }
 
-    /// Other running online `fixed_node` environments sharing the exact same exit IP.
-    func otherOnlineFixedRuntimesSharingExitIP(_ ip: String, excluding sourceID: AccountID) -> [AccountRuntime] {
-        networkPolicyCoordinator.otherOnlineFixedRuntimesSharingExitIP(ip, excluding: sourceID)
-    }
-
     /// Flags `ip` as risky, first asking whether to pause other online environments on the same exit IP.
     func requestFlagExitIP(_ ip: String, reason: FlaggedExitReason, from source: AccountRuntime, note: String? = nil) {
         networkPolicyCoordinator.requestFlagExitIP(ip, reason: reason, from: source, note: note)
@@ -889,20 +884,6 @@ final class AppModel: ObservableObject {
     @discardableResult
     func commitFlagExitIP(_ prompt: FlagExitIPPrompt, pauseAffected: Bool) -> Int {
         networkPolicyCoordinator.commitFlagExitIP(prompt, pauseAffected: pauseAffected)
-    }
-
-    @discardableResult
-    func commitFlagExitIP(
-        ip: String,
-        reason: FlaggedExitReason,
-        note: String? = nil,
-        sourceEnvName: String? = nil,
-        affectedIDs: [AccountID] = [],
-        pauseAffected: Bool,
-        at date: Date = Date()
-    ) -> Int {
-        networkPolicyCoordinator.commitFlagExitIP(ip: ip, reason: reason, note: note, sourceEnvName: sourceEnvName,
-                                                  affectedIDs: affectedIDs, pauseAffected: pauseAffected, at: date)
     }
 
     func unflagExitIP(_ ip: String) { networkPolicyCoordinator.unflagExitIP(ip) }
@@ -1358,12 +1339,6 @@ final class AppModel: ObservableObject {
         desktopCoordinator.desktopRow(for: rt)
     }
 
-    func recheckDesktopCatalog(for rt: AccountRuntime) { desktopCoordinator.recheckDesktopCatalog(for: rt) }
-
-    func retryAccountUpgrade(for rt: AccountRuntime) { desktopCoordinator.retryAccountUpgrade(for: rt) }
-
-    func revealUpgradeLog(for rt: AccountRuntime) { desktopCoordinator.revealUpgradeLog(for: rt) }
-
     /// Read-only precondition check shared by `requestDesktopOpen` and `DesktopExtensionsCatalog.handoffFirstInstall`.
     func desktopFirstInstallTarget(for rt: AccountRuntime) -> DesktopFirstInstallTarget? {
         desktopCoordinator.desktopFirstInstallTarget(for: rt)
@@ -1373,11 +1348,6 @@ final class AppModel: ObservableObject {
 
     func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
         desktopCoordinator.acceptDesktopOpen(prompt, install: install)
-    }
-
-    func waitForDesktopOpen(_ rt: AccountRuntime, vm: UUID, action: UUID, until deadline: ContinuousClock.Instant,
-                            sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void) async throws {
-        try await desktopCoordinator.waitForDesktopOpen(rt, vm: vm, action: action, until: deadline, sleepUntil: sleepUntil)
     }
 
     func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?,
@@ -2044,11 +2014,6 @@ final class AppModel: ObservableObject {
     /// Supply a continuation only for a queued paste key. Focus and timer pushes are automatic.
     func pushHostClipboard(to rt: AccountRuntime, beforePaste: (() -> Void)?) {
         clipboardOAuthCoordinator.pushHostClipboard(to: rt, beforePaste: beforePaste)
-    }
-
-    func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
-                           completion: (() -> Void)?) {
-        clipboardOAuthCoordinator.sendHostClipboard(to: rt, context: context, pasteboard: pasteboard, beforePaste: completion)
     }
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.

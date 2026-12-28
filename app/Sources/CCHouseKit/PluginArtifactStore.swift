@@ -235,20 +235,6 @@ struct PluginArtifactStore: Sendable {
         try await withLibraryLock { try readLibrary(in: $0) }
     }
 
-    /// Persists the uninstall freeze before the runtime obtains account stop proofs.
-    func markRemoving(_ id: String) async throws -> PluginLibrary.Entry {
-        try await withLibraryLock { directory in
-            var library = try readLibrary(in: directory)
-            guard let offset = library.plugins.firstIndex(where: { $0.id == id })
-            else { throw PluginStoreError.pluginNotFound }
-            if library.plugins[offset].state != .removing {
-                library.plugins[offset].state = .removing
-                try writeLibrary(library, in: directory)
-            }
-            return library.plugins[offset]
-        }
-    }
-
     func readLibrary(in directory: PluginDirectory) throws -> PluginLibrary {
         do {
             guard let data = try directory.readPrivate(paths.pluginLibraryFile.lastPathComponent,

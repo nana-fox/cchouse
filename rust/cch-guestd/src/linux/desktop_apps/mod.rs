@@ -844,7 +844,7 @@ impl Runtime {
         }
     }
 
-    /// I-16..I-19: Runs mimeinfo.cache hot-heal & read-only Portal diagnostics strictly outside `inner` lock.
+    /// I-16..I-19: Runs mimeinfo.cache hot-heal strictly outside `inner` lock.
     fn maybe_heal_mime_index(&self) {
         let Ok(_heal_guard) = self.mime_heal_lock.lock() else {
             return;
@@ -894,7 +894,7 @@ impl Runtime {
             inner.mime_heal_pending = false;
             inner.mime_heal_backoff_until = None;
         }
-        let report = mime_index::reconcile_system(&self.user, installed, &gate);
+        let report = mime_index::reconcile_system(installed, &gate);
         if report.sys_action == Some(mime_index::CacheAction::GateBlocked)
             || report.local_action == Some(mime_index::CacheAction::GateBlocked)
         {

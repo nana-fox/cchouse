@@ -69,15 +69,12 @@ enum Palette {
     static let accent = Color.accentColor
     static let accentHover = Color.accentColor.opacity(0.86)
     static let accentSoft = Color.accentColor.opacity(0.14)
-    static let defaultPillDarkInk = Color(hex: 0xD5E9FF)
-    static let defaultPillDarkSurface = Color(hex: 0x244568)
     static let green = Color(nsColor: .systemGreen)
     static let greenText = Color.dynamic(light: 0x15803D, dark: 0x4ADE80)
     static let red = Color(nsColor: .systemRed)
     static let amber = Color.dynamic(light: 0xB45309, dark: 0xFBBF24)
     static let hostConnectTerminalInk = Color(hex: 0xFFD49A)
     static let hostConnectTerminalSurface = Color(hex: 0x53341E)
-    static let amberSoft = Color.dynamic(light: 0xF59E0B, lightAlpha: 0.12, dark: 0xF59E0B, darkAlpha: 0.18)
     static let grayDot = Color(nsColor: .tertiaryLabelColor)
     static let canvas = Color.dynamic(light: 0xF7F7F8, dark: 0x141518)
     static let cardSurface = Color.dynamic(light: 0xFFFFFF, dark: 0x24262B)
@@ -96,10 +93,8 @@ enum Palette {
     static let dangerBg = Color.dynamic(light: 0xFEF2F2, dark: 0x3A1718)
     static let dangerBorder = Color.dynamic(light: 0xFECACA, dark: 0x7F1D1D)
     static let dangerText = Color.dynamic(light: 0x991B1B, dark: 0xFCA5A5)
-    static let dangerStrong = Color.dynamic(light: 0x7F1D1D, dark: 0xFECACA)
     static let infoBg = Color.dynamic(light: 0xEFF6FF, dark: 0x172540)
     static let infoBorder = Color.dynamic(light: 0xBFDBFE, dark: 0x1E3A8A)
-    static let infoText = Color.dynamic(light: 0x1E40AF, dark: 0x93C5FD)
     static let natBg = Color.dynamic(light: 0xFFFBEB, dark: 0x2F2411)
     static let natBorder = Color.dynamic(light: 0xFDE68A, dark: 0x78350F)
     static let natText = Color.dynamic(light: 0x92400E, dark: 0xFDE68A)
@@ -342,48 +337,6 @@ private struct CCLinkLabelStyle: LabelStyle {
     }
 }
 
-/// Translucent `.sb-add` button at the bottom of the sidebar.
-struct SidebarAddButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        SidebarAddButtonBody(configuration: configuration)
-    }
-}
-
-private struct SidebarAddButtonBody: View {
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovered = false
-    let configuration: ButtonStyle.Configuration
-
-    var body: some View {
-        let activeHover = hovered && isEnabled
-        let label = configuration.label
-            .font(.cc(.footnote, weight: .medium))
-            .foregroundStyle(Palette.ink)
-            .frame(maxWidth: .infinity)
-            .frame(height: 32)
-
-        Group {
-            if #available(macOS 26.0, *) {
-                label
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .contentShape(Capsule())
-            } else {
-                label
-                    .background(
-                        Capsule()
-                            .fill(configuration.isPressed || activeHover ? AnyShapeStyle(Palette.controlSurface) : AnyShapeStyle(.regularMaterial))
-                    )
-                    .hairlineBorder(Capsule())
-                    .contentShape(Capsule())
-            }
-        }
-        .scaleEffect(configuration.isPressed ? 0.985 : 1)
-        .opacity(isEnabled ? 1.0 : 0.45)
-        .onHover { hovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-}
-
 /// Quiet 28×28 icon button (toolbar ellipsis, sheet close). Always visible; callers add `.help` and
 /// `.accessibilityLabel`.
 struct IconButtonStyle: ButtonStyle {
@@ -557,21 +510,6 @@ struct WarnIcon: View {
         Image(systemName: "exclamationmark.triangle")
             .font(.cc(.control, weight: .medium))
             .foregroundStyle(Palette.amberButton)
-    }
-}
-
-/// `.default-pill` 「默认」 in the sidebar row.
-struct DefaultPill: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        Text("默认")
-            .font(.cc(.micro, weight: .semibold))
-            .foregroundStyle(colorScheme == .dark ? Palette.defaultPillDarkInk : Palette.accent)
-            .padding(.horizontal, 5.5)
-            .frame(height: 16)
-            .background(Capsule().fill(colorScheme == .dark ? Palette.defaultPillDarkSurface : Palette.accentSoft))
-            .fixedSize()
     }
 }
 

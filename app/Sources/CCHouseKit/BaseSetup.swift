@@ -177,13 +177,6 @@ final class BaseSetup: ObservableObject {
         if case .working = state { return true }
         return false
     }
-    /// Silent background download, idle wait, backoff retry, or idle provisioning.
-    var isBackgroundWorking: Bool {
-        switch backgroundPhase {
-        case .downloading, .waitingForIdle, .provisioning, .retryScheduled: return true
-        case .idle, .pausedInsufficientDiskSpace, .failed: return false
-        }
-    }
     /// Any live task (foreground or background) that quit must cancel and drain, and that
     /// `discardResume()` must not race against.
     var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil || browserDownload != nil || accountDownloads > 0 }
@@ -233,10 +226,6 @@ final class BaseSetup: ObservableObject {
             return true
         }
         return false
-    }
-    var needsAttention: Bool {
-        if case .failed = state { return true }
-        return downloadPaused
     }
     private var pauseFile: URL { store.paths.runDir.appendingPathComponent("base-paused") }
 

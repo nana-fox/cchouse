@@ -129,7 +129,7 @@ final class BackupPassphraseClipboardTests: XCTestCase {
         let runtime = AccountRuntime(config: config, store: model.store, guest: GuestChannel(writer: writer))
         let context = ClipboardPolicy.Context(syncEnabled: true, appActive: true, windowKey: true,
                                               isSelectedAccount: true, browserVisible: true)
-        model.sendHostClipboard(to: runtime, context: context, pasteboard: pasteboard, completion: nil)
+        model.clipboardOAuthCoordinator.sendHostClipboard(to: runtime, context: context, pasteboard: pasteboard, beforePaste: nil)
 
         // The ping marks the end of the FIFO without relying on a timeout to detect absence.
         runtime.guest.send(.ping)

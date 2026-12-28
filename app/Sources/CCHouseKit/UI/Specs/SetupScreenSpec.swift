@@ -1,9 +1,9 @@
-enum Surface: String, CaseIterable, Encodable {
+enum Surface: String, CaseIterable {
     case page
     case sheet
 }
 
-struct SetupSnapshot: Encodable {
+struct SetupSnapshot {
     let surface: Surface
     let needsSetup: Bool
     var updating = false
@@ -15,8 +15,7 @@ struct SetupSnapshot: Encodable {
     var downloading = false
 }
 
-struct SetupScreenSpec: Equatable, Encodable {
-    let surface: Surface
+struct SetupScreenSpec: Equatable {
     let title: String
     let primaryTitle: String
     let stopTitle: String
@@ -33,7 +32,7 @@ struct SetupScreenSpec: Equatable, Encodable {
         else if paused { primaryTitle = "重新下载" }
         else { primaryTitle = snapshot.updating ? "更新" : "下载" }
 
-        return Self(surface: snapshot.surface, title: title, primaryTitle: primaryTitle,
+        return Self(title: title, primaryTitle: primaryTitle,
                     stopTitle: snapshot.downloading ? "暂停下载" : "取消",
                     failureNote: snapshot.failed && snapshot.downloading && snapshot.hasPartial ? "已保留未完成的下载。" : nil,
                     autoStart: snapshot.surface == .page && snapshot.needsSetup && !snapshot.updating

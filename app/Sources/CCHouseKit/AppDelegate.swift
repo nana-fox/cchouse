@@ -770,7 +770,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
               let action = MoreMenuSpec.Action(rawValue: raw) else { return nil }
         return model.moreMenuSpec(for: rt).items.first { $0.action == action }
     }
-    static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
     @objc func openGuide() {
         guard model?.presentGlobalSheet(.guide) == true else { return }
         showMainWindow()
