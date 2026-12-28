@@ -51,17 +51,73 @@ final class ProviderSnapshotTests: XCTestCase {
         }
     }
 
+    func testRunningCardShowsOnlyPluginResultAndRecheck() async throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp/cch-detail-\(UUID().uuidString.prefix(12))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let activation = PluginHostActivation(paths: paths, home: root.appendingPathComponent("home"))
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: activation)
+        try store.prepareDirectories()
+        let account = AccountConfig(id: try XCTUnwrap(AccountID("demo")), displayName: "示例环境",
+                                    macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
+                                    network: .offline, proxy: nil, machineIdB64: "AAAA")
+        _ = try store.save(account)
+        let model = try AppModel(paths: paths, secrets: store.secrets, hostActivation: activation)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let facts = PluginRowSpec.Facts(phase: .running, enabled: true, toggleAllowed: true,
+                                        guestReady: true, port: 12345)
+        let preview = ExtensionsCard.Preview.rows([("Magpie", .derive(facts, name: "Magpie"))])
+        let display = ProviderDisplay(directory: .init(complete: true, rows: [], total: 0))
+        let view = ProviderContent(display: display, refresh: {}) {
+            ExtensionsCard(rt: rt, serviceID: "magpie", preview: preview)
+        }
+        let host = NSHostingView(rootView: view.environmentObject(model))
+        let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 540, height: 250),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        var labels = Set<String>()
+        func visit(_ node: AnyObject, depth: Int) {
+            guard depth < 40 else { return }
+            if let label = node.accessibilityLabel?() { labels.insert(label) }
+            if let title = node.accessibilityTitle?() { labels.insert(title) }
+            if let value = node.accessibilityValue?() as? String { labels.insert(value) }
+            for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+        }
+        for _ in 0..<40 {
+            host.layoutSubtreeIfNeeded()
+            labels.removeAll()
+            visit(host, depth: 0)
+            if labels.contains("未识别到供应商") && labels.contains("重新检测供应商") { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(labels.contains("Magpie"))
+        XCTAssertTrue(labels.contains("未识别到供应商"), "缺少插件的空状态")
+        XCTAssertTrue(labels.contains("重新检测供应商"), "缺少供应商重检按钮")
+        XCTAssertFalse(labels.contains("运行中 · 示例环境"))
+    }
+
     func testWholeWindow() async throws {
         _ = NSApplication.shared
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = URL(fileURLWithPath: "/tmp/cch-providers-\(UUID().uuidString.prefix(12))")
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
+        let paths = CCHPaths(root: root)
+        let home = root.appendingPathComponent("host-home")
+        let activation = PluginHostActivation(paths: paths, home: home)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: activation)
         try store.prepareDirectories()
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
         let id = try XCTUnwrap(AccountID("demo"))
         let config = AccountConfig(id: id, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
         _ = try store.save(config)
-        let model = try AppModel(paths: store.paths, secrets: store.secrets)
+        let model = try AppModel(paths: store.paths, secrets: store.secrets, hostActivation: activation)
         defer { model.shutdownControl() }
         model.selectedID = id
         let rt = try XCTUnwrap(model.selected)
