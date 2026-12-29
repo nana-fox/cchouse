@@ -326,6 +326,45 @@ with tempfile.TemporaryDirectory() as tmpdir:
     assert verify_tampered.returncode != 0, verify_tampered
     print("PASS plain-text notes, safe filtering, CDATA boundaries and real sign_update feed signing")
 
+    # The distribution feed checks markup-like text even inside plain-text CDATA.
+    sample = tmp / "sample.md"
+    sample_xml = tmp / "sample.xml"
+
+    def generate_sample(text):
+        sample.write_text(text, encoding="utf-8")
+        sample_xml.unlink(missing_ok=True)
+        return run_appcast("--version", "0.1.31", "--build", "32", "--dmg", str(dmg1),
+                           "--ed-signature", sig1, "--notes-file", str(sample), "--out", str(sample_xml))
+
+    literal = 'cch sh <env> <path>\n1 < 2，3 > 2，A & B，]]>\n<a href="https://example.org/"> <a href="#notes">'
+    clean = generate_sample(literal)
+    assert clean.returncode == 0, clean
+    assert ET.parse(sample_xml).findtext("./channel/item/description") == "cchouse v0.1.31\n\n" + literal
+    for text, reason in [
+        ("<a href=notes.html>", "href"),
+        ("<div onclick=x>", "event"),
+        ("<p background=y>", "resource"),
+        ("<math>", "tag"),
+        ("</PORTAL>", "tag"),
+        ("< math", "tag"),
+        ('<a title="a > b" HREF="http://example.org/">', "href"),
+        ("<p\nonClick=x>", "event"),
+        ("<p/style='background:url(test)'>", "style"),
+        (r"<p style='background:\75 rl(test)'>", "style"),
+        ("<p title='data&colon;test'>", "scheme"),
+        ("<p title='data&#58;test'>", "scheme"),
+    ]:
+        refused = generate_sample(text)
+        assert refused.returncode != 0 and not sample_xml.exists(), (text, refused)
+        assert "release notes" in refused.stderr and reason in refused.stderr, refused
+    sample_xml.write_text(xml1_unsigned.replace("末行", "<portal>"), encoding="utf-8")
+    rejected_history = run_appcast("--version", "0.1.32", "--build", "33", "--dmg", str(dmg1),
+                                   "--ed-signature", sig1, "--previous-appcast", str(sample_xml),
+                                   "--out", str(tmp / "rejected-history.xml"))
+    assert rejected_history.returncode and "release notes" in rejected_history.stderr, rejected_history
+    assert not (tmp / "rejected-history.xml").exists()
+    print("PASS incompatible plain-text markup is rejected without altering ordinary text")
+
     # 3. Prepend new cchouse.app item onto a legacy GitHub-URL signed appcast (mixed history) + re-sign.
     legacy_appcast = tmp / "appcast-legacy.xml"
     res_legacy = run_appcast(
