@@ -652,6 +652,73 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testPluginUseControlErrorsPreserveHostSettings() async throws {
+        let paths = try paths(in: URL(fileURLWithPath: "/private/tmp"))
+        let (entry, _) = try await officialUpdateFixture(paths, artifacts: store(paths), originalSupportsHost: true)
+        let home = paths.root.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let file = home.appendingPathComponent(".claude/settings.json")
+        let model = try updateModel(in: paths, hostActivation: PluginHostActivation(paths: paths, home: home))
+        defer { model.shutdownControl() }
+        _ = try await PluginTestService.seedActivation(model.plugins, model: model, id: entry.id,
+                                                       selection: .init(accountFlag: Self.pluginID))
+        let settings = try Data(contentsOf: file)
+        let record = try Data(contentsOf: paths.pluginHostActivationFile)
+        let target = PluginAccountSelection(accountFlag: "hello-http-other")
+        let enabled = try await model.plugins.enable(entry.id, selection: target)
+        let runtime = try XCTUnwrap(model.runtime(enabled.account))
+        let service = PluginTestService()
+        defer { service.stop(runtime) }
+        func use() async throws -> ControlResponse.Parsed {
+            try await PluginTestService.command(.pluginUse(entry.id, target), socket: paths.controlSocket.path)
+        }
+        func check(_ reply: ControlResponse.Parsed, _ code: String, _ message: String) throws {
+            XCTAssertFalse(reply.ok)
+            XCTAssertEqual(reply.code, code, message)
+            XCTAssertEqual(reply.error, message)
+            XCTAssertTrue(try Data(contentsOf: file) == settings)
+            XCTAssertTrue(try Data(contentsOf: paths.pluginHostActivationFile) == record)
+        }
+
+        runtime.activeBootNetworkOverride = .offline
+        try check(await use(), "plugin_not_allowed", "此扩展需要独立网络")
+        runtime.activeBootNetworkOverride = nil
+        try check(await use(), "plugin_test_failed", "请先打开环境")
+        try await service.start(runtime, entry: entry)
+        service.respond(.init(models: #"{"data":[]}"#))
+        try check(await use(), "plugin_test_failed", "扩展没有可用模型，请先检查服务配置")
+        XCTAssertEqual(service.counts.0, 1)
+        XCTAssertEqual(service.counts.1, 0)
+        service.respond(.init(code: 503))
+        try check(await use(), "plugin_test_failed", "503 · 上游返回")
+        XCTAssertEqual(service.counts.1, 1)
+
+        // Keep the control client connected while cancelling the in-flight message.
+        service.respond(.init(delay: 1))
+        let pending = Task { try await use() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while service.counts.1 == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(service.counts.1, 1)
+        model.plugins.cancelUse()
+        try check(await pending.value, "plugin_cancelled", "已取消测试")
+    }
+
+    @MainActor
+    func testPluginUseErrorCodes() {
+        typealias Failure = PluginConnectionTest.Failure
+        for problem in [Failure.stopped, .offline, .inactive, .changed, .interrupted, .empty,
+                        .unsupported, .noMatch, .invalidReply, .http(401, nil), .http(503, .offline)] {
+            XCTAssertEqual(PluginManager.errorCode(problem).rawValue, "plugin_test_failed")
+            XCTAssertEqual(PluginManager.errorMessage(problem), problem.message)
+        }
+        XCTAssertEqual(PluginManager.errorCode(Failure.timeout).rawValue, "timeout")
+        XCTAssertEqual(PluginManager.errorMessage(Failure.timeout), "测试超时，请检查扩展和网络")
+        XCTAssertEqual(PluginManager.errorCode(PluginControlError.writeFailed).rawValue, "state_write_failed")
+    }
+
+    @MainActor
     func testVerifiedUseAndFailedSwitchPreserveOwnerAndStash() async throws {
         // Keep the control socket within sockaddr_un.sun_path even under a long build root.
         let paths = try paths(in: URL(fileURLWithPath: "/private/tmp"))

@@ -85,6 +85,23 @@ final class ControlSocketTests: XCTestCase {
         }
     }
 
+    func testPluginUsePreservesServerDiagnostics() throws {
+        try withSocketRoot { root in
+            for (code, message) in [("plugin_test_failed", "扩展没有可用模型，请先检查服务配置"),
+                                    ("plugin_cancelled", "已取消测试"),
+                                    ("plugin_not_allowed", "此扩展需要独立网络"),
+                                    ("timeout", "测试超时，请检查扩展和网络")] {
+                let result = try runPlugin(root, ["plugin", "use", "hello-http"],
+                                           request: .pluginUse("hello-http", .init()),
+                                           reply: ControlResponse.error(message, code: code))
+                XCTAssertEqual(result.status, 1)
+                XCTAssertTrue(result.output.isEmpty)
+                XCTAssertTrue(result.error.contains("会发一条短消息，可能计费"))
+                XCTAssertTrue(result.error.contains(message))
+            }
+        }
+    }
+
     func testPluginUseForceSendsWildcardAndReportsTheBackup() throws {
         try withSocketRoot { root in
             let local = "http://127.0.0.1:3425"

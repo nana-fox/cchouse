@@ -578,7 +578,7 @@ struct WorkspaceView: View {
                 case .overview:
                     if let id = model.serviceID {
                         ScrollView {
-                            ExtensionsCard(rt: rt, serviceID: id)
+                            ServiceDetail(rt: rt, id: id, access: rt.plugins.providerAccess)
                                 .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
                         }
                         .titleBarCover(!sidebarExpanded)

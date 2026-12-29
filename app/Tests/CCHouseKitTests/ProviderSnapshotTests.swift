@@ -1,0 +1,182 @@
+import AppKit
+import CCHCore
+import SwiftUI
+import XCTest
+@testable import CCHouseKit
+
+@MainActor
+final class ProviderSnapshotTests: XCTestCase {
+    private var cases: [(String, ProviderDisplay)] {
+        let rows = [ProviderDirectory.Row(id: "a", name: "Claude Code", kind: .subscription, models: nil),
+                    ProviderDirectory.Row(id: "b", name: "Anthropic", kind: .api, models: 3)]
+        let known = ProviderDirectory(complete: true, rows: rows, total: 2)
+        let empty = ProviderDirectory(complete: true, rows: [], total: 0)
+        return [
+            ("正在检测", .init(loading: true)),
+            ("确认空", .init(directory: empty)),
+            ("刷新后仍为空", .init(directory: empty, notice: "未识别到供应商")),
+            ("读取不全且为空", .init(directory: .init(complete: false, rows: [], total: 0))),
+            ("读取不全", .init(directory: .init(complete: false, rows: rows, total: 2))),
+            ("识别成功", .init(directory: known)),
+            ("正在刷新", .init(directory: known, loading: true)),
+            ("刷新成功", .init(directory: known, notice: "已更新")),
+            ("刷新失败", .init(directory: known, notice: "刷新失败")),
+            ("首次失败", .init(notice: "刷新失败")),
+            ("空列表后刷新失败，提示已消失", .init()),
+            ("旧版本", .init(unsupported: true)),
+        ]
+    }
+
+    func testProviderMatrix() throws {
+        var matrix = """
+        # Magpie 供应商详情
+
+        由 ProviderSnapshotTests 生成。仅在服务运行且可通信时显示。
+
+        | 情况 | 主状态 | 列表 | 右侧刷新 | 反馈 |
+        | --- | --- | --- | --- | --- |
+
+        """
+        for (name, display) in cases {
+            let entries = display.rows.map { $0.name + " " + $0.detail }.joined(separator: "、")
+            let button = display.unsupported ? "隐藏" : (display.canRefresh ? "可用" : "转圈，禁用")
+            let feedback = display.notice == display.title && display.notice != nil ? "勾号" : display.feedback ?? "—"
+            matrix += "| \(name) | \(display.title) | \(entries.isEmpty ? "—" : entries) | \(button) | \(feedback) |\n"
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../docs/ux/matrix/providers.md").standardizedFileURL
+        if ProcessInfo.processInfo.environment["CCH_UPDATE_GOLDEN"] == "1" {
+            try Data(matrix.utf8).write(to: url, options: .atomic)
+        } else {
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), matrix)
+        }
+    }
+
+    func testRunningCardShowsOnlyPluginResultAndRecheck() throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp/cch-detail-\(UUID().uuidString.prefix(12))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let activation = PluginHostActivation(paths: paths, home: root.appendingPathComponent("home"))
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: activation)
+        try store.prepareDirectories()
+        let account = AccountConfig(id: try XCTUnwrap(AccountID("demo")), displayName: "示例环境",
+                                    macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
+                                    network: .offline, proxy: nil, machineIdB64: "AAAA")
+        _ = try store.save(account)
+        let model = try AppModel(paths: paths, secrets: store.secrets, hostActivation: activation)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let facts = PluginRowSpec.Facts(phase: .running, enabled: true, toggleAllowed: true,
+                                        guestReady: true, port: 12345)
+        let preview = ExtensionsCard.Preview.rows([("Magpie", .derive(facts, name: "Magpie"))])
+        let display = ProviderDisplay(directory: .init(complete: true, rows: [], total: 0))
+        let view = ProviderContent(display: display, refresh: {}) {
+            ExtensionsCard(rt: rt, serviceID: "magpie", preview: preview)
+        }
+        let host = NSHostingView(rootView: view.environmentObject(model))
+        let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 540, height: 250),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        host.frame = window.contentLayoutRect
+        var labels = Set<String>()
+        func visit(_ node: AnyObject, depth: Int) {
+            guard depth < 40 else { return }
+            if let label = node.accessibilityLabel?() ?? node.accessibilityTitle?() { labels.insert(label) }
+            let value = NSSelectorFromString("accessibilityValue")
+            if let element = node as? NSObject, element.responds(to: value),
+               let text = element.perform(value)?.takeUnretainedValue() as? String { labels.insert(text) }
+            for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+        }
+        for _ in 0..<40 {
+            host.layoutSubtreeIfNeeded()
+            labels.removeAll()
+            visit(host, depth: 0)
+            if labels.contains("未识别到供应商") && labels.contains("重新检测供应商") { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.025))
+        }
+        XCTAssertTrue(labels.contains("Magpie"))
+        XCTAssertTrue(labels.contains("未识别到供应商"), "缺少插件的空状态")
+        XCTAssertTrue(labels.contains("重新检测供应商"), "缺少供应商重检按钮")
+        XCTAssertFalse(labels.contains("运行中 · 示例环境"))
+    }
+
+    func testWholeWindow() throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp/cch-providers-\(UUID().uuidString.prefix(12))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let home = root.appendingPathComponent("host-home")
+        let activation = PluginHostActivation(paths: paths, home: home)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: activation)
+        try store.prepareDirectories()
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let id = try XCTUnwrap(AccountID("demo"))
+        let config = AccountConfig(id: id, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
+                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+        _ = try store.save(config)
+        let model = try AppModel(paths: store.paths, secrets: store.secrets, hostActivation: activation)
+        defer { model.shutdownControl() }
+        model.selectedID = id
+        let rt = try XCTUnwrap(model.selected)
+        let output = ProcessInfo.processInfo.environment["CCH_PROVIDER_SHOTS"]
+        let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 940, height: 600),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.title = "cchouse"
+        defer { window.close() }
+        for dark in [false, true] {
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let states = cases.map { ($0.0, Optional($0.1), PluginPhase.running) }
+                + [("服务未运行", nil, .stopped), ("环境未开", nil, .waitingVM), ("网络暂停", nil, .paused)]
+            for (name, display, phase) in states {
+                let facts = PluginRowSpec.Facts(phase: phase, enabled: phase != .stopped, toggleAllowed: true,
+                                                guestReady: true, port: 12345, hostEligible: true,
+                                                runtimeAvailability: phase == .running ? .forwarding : .unavailable)
+                let card = ExtensionsCard(rt: rt, serviceID: "magpie",
+                                          preview: .rows([("Magpie", .derive(facts, name: "Magpie"))]))
+                let view = NavigationSplitView {
+                    SidebarView().navigationSplitViewColumnWidth(min: 168, ideal: 184, max: 250)
+                } detail: {
+                    ScrollView {
+                        Group {
+                            if let display {
+                                ProviderContent(display: display, refresh: {}) { card }
+                            } else {
+                                card
+                            }
+                        }
+                        .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
+                    }.background(Palette.canvas)
+                }
+                let host = NSHostingView(rootView: view.environmentObject(model)
+                    .environment(\.colorScheme, dark ? .dark : .light))
+                host.appearance = window.appearance
+                window.contentView = host
+                window.setContentSize(NSSize(width: 940, height: 600))
+                window.orderBack(nil)
+                RunLoop.current.run(until: Date().addingTimeInterval(output == nil ? 0.035 : 0.2))
+                let frame = try XCTUnwrap(host.superview)
+                frame.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                let rep = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+                frame.effectiveAppearance.performAsCurrentDrawingAppearance {
+                    frame.cacheDisplay(in: frame.bounds, to: rep)
+                }
+                let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                XCTAssertGreaterThan(png.count, 5000)
+                if let output {
+                    let file = (dark ? "深色-" : "浅色-") + name + ".png"
+                    try png.write(to: URL(fileURLWithPath: output).appendingPathComponent(file))
+                }
+            }
+        }
+    }
+}

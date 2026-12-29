@@ -5,6 +5,8 @@ mod group;
 mod identity;
 mod isolation;
 mod launch;
+mod manage;
+pub(super) use manage::Request as Manage;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -89,6 +91,7 @@ struct Instance {
     group: Group,
     endpoint: Arc<Endpoint>,
     child: OnceLock<Child>,
+    management: Option<manage::Channel>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,7 +185,7 @@ impl Supervisor {
             response["capabilities"]
                 .as_array_mut()
                 .expect("ping capabilities")
-                .push(json!("plugin_host"));
+                .extend([json!("plugin_host"), json!("plugin_manage_v1")]);
         }
     }
 
@@ -255,7 +258,7 @@ impl Supervisor {
                     continue;
                 }
                 if let Some(instance) = &slot.instance {
-                    instance.endpoint.revoke();
+                    instance.revoke();
                 }
                 let worker = slot.worker.take();
                 if let Some(worker) = &worker {
@@ -388,6 +391,9 @@ impl Supervisor {
             for slot in inner.ledger.values() {
                 if let Some(instance) = &slot.instance {
                     instance.endpoint.close_forwarding();
+                    if let Some(channel) = &instance.management {
+                        channel.invalidate(false);
+                    }
                 }
             }
         }
@@ -490,6 +496,7 @@ impl Supervisor {
                 group,
                 endpoint,
                 child: OnceLock::new(),
+                management: None,
             }));
             active.group.limits(&wire::Resources::default())?;
             let args = [
@@ -501,6 +508,7 @@ impl Supervisor {
             let (child, startup) = launch::start(
                 &active.group,
                 Program {
+                    management: None,
                     id: "cch-plugin-probe",
                     executable: &executable,
                     args: &args,
@@ -617,7 +625,7 @@ impl Supervisor {
             if let Some(instance) = &instance {
                 // Close forwarding before publishing any failed state, even
                 // when the process tree takes the full stop deadline to exit.
-                instance.endpoint.revoke();
+                instance.revoke();
             }
             self.status(&spec.id, Status::Failed(failure));
             if let Some(instance) = instance {
@@ -661,7 +669,9 @@ impl Supervisor {
                 return Err("spawn_failed");
             }
         };
+        let (management, plugin_fd) = manage::Channel::open(&manifest.args);
         let instance = Arc::new(Instance {
+            management,
             id,
             started_generation: generation,
             endpoint,
@@ -683,6 +693,7 @@ impl Supervisor {
         let (child, startup) = launch::start(
             &instance.group,
             Program {
+                management: plugin_fd,
                 id: &spec.id,
                 executable: &executable,
                 args: &manifest.args,
@@ -747,6 +758,13 @@ impl Supervisor {
 }
 
 impl Instance {
+    fn revoke(&self) {
+        self.endpoint.revoke();
+        if let Some(channel) = &self.management {
+            channel.invalidate(true);
+        }
+    }
+
     fn alive(&self) -> bool {
         self.child.get().is_some_and(Child::alive)
     }
@@ -754,7 +772,7 @@ impl Instance {
     async fn stop(&self, grace: Duration, budget: Duration) -> io::Result<()> {
         let started = Instant::now();
         let deadline = started + budget;
-        self.endpoint.revoke();
+        self.revoke();
         timeout_at(deadline, async {
             if !grace.is_zero() {
                 let _ = self.group.term();

@@ -126,6 +126,7 @@ final class PluginLoopbackProxy: @unchecked Sendable {
         let ticket: String?
         let limited: Bool
         let refusal: PluginHTTP.Unavailable?
+        var probe: PluginSocket?
         var upstream: PluginDial?
         var streaming = false
 
@@ -376,15 +377,65 @@ final class PluginLoopbackProxy: @unchecked Sendable {
         }
     }
 
-    private func serve(_ id: String, session: Session, route: Route) {
-        defer {
-            lock.withLock {
-                if let listener = listeners[id], listener.sessions.removeValue(forKey: session.id) != nil {
-                    dispose(session)
-                    if session.streaming { listener.sse -= 1 }
+    private static func loopbackPort(_ socket: PluginSocket, peer: Bool) throws -> UInt16 {
+        try socket.withFD { fd in
+            var address = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let result = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    peer ? getpeername(fd, $0, &length) : getsockname(fd, $0, &length)
                 }
             }
+            guard result == 0, address.sin_family == AF_INET,
+                  address.sin_addr.s_addr == in_addr_t(INADDR_LOOPBACK).bigEndian else {
+                throw PluginSocket.Failure.closed
+            }
+            return UInt16(bigEndian: address.sin_port)
         }
+    }
+
+    /// connect can complete before accept. Bind the two live loopback endpoints before
+    /// sending any request bytes. Only the in-process probe owns this cancellation handle.
+    func bindProbe(_ socket: PluginSocket, credential: PluginCredential, revision: UUID,
+                   by deadline: ContinuousClock.Instant) async throws {
+        while ContinuousClock.now < deadline {
+            let bound = try lock.withLock {
+                guard let listener = listeners[credential.pluginID], listener.revision == revision,
+                      listener.route.credential == credential, network != nil, listener.guest != nil else {
+                    throw PluginConnectionTest.Failure.changed
+                }
+                let port = try Self.loopbackPort(socket, peer: false)
+                guard try Self.loopbackPort(socket, peer: true) == credential.hostPort else {
+                    throw PluginSocket.Failure.closed
+                }
+                guard let session = listener.sessions.values.first(where: {
+                    (try? Self.loopbackPort($0.client, peer: true)) == port
+                }) else { return false }
+                session.probe = socket
+                return true
+            }
+            if bound { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw PluginSocket.Failure.timeout
+    }
+
+    func endProbe(_ socket: PluginSocket, pluginID: String) {
+        lock.withLock {
+            guard let session = listeners[pluginID]?.sessions.values.first(where: { $0.probe === socket }) else { return }
+            finishSession(pluginID, session)
+        }
+    }
+
+    /// Called under lock. Removal wins exactly once against probe cancellation and revocation.
+    private func finishSession(_ id: String, _ session: Session) {
+        guard let listener = listeners[id], listener.sessions.removeValue(forKey: session.id) != nil else { return }
+        dispose(session)
+        if session.streaming { listener.sse -= 1 }
+    }
+
+    private func serve(_ id: String, session: Session, route: Route) {
+        defer { lock.withLock { finishSession(id, session) } }
         let client = session.client
         let reader = PluginSocketReader(client)
         var first = true

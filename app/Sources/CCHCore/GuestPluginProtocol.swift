@@ -11,6 +11,7 @@ public enum GuestPluginProtocol {
         public let sweep: Sweep
         public let generation: UInt64
         public let supportsSync: Bool
+        public let supportsManagement: Bool
 
         public init?(_ body: [String: SendableJSON]) {
             guard let boot = body["guestd_boot_id"]?.string, Self.validInstance(boot) else { return nil }
@@ -18,6 +19,7 @@ public enum GuestPluginProtocol {
             host = body["capabilities"]?.strings?.contains("plugin_host") == true
             sweep = body["plugin_sweep_state"]?.string.flatMap(Sweep.init(rawValue:)) ?? .unknown
             generation = body["plugin_sync_generation"]?.uint64 ?? 0
+            supportsManagement = host && body["capabilities"]?.strings?.contains("plugin_manage_v1") == true
             supportsSync = body["plugin_sync_generation"]?.uint64 != nil || host
         }
 
@@ -177,6 +179,98 @@ public enum GuestPluginProtocol {
             init(from decoder: Decoder) throws {
                 ok = try PluginJSON.closed(decoder, keys: Keys.self).decode(Bool.self, forKey: .ok)
             }
+        }
+    }
+}
+
+extension GuestPluginProtocol {
+    public struct Management: Sendable {
+        public enum Action: String, Sendable { case inspect, recheck }
+        public enum Failure: Error { case unavailable, unsupported }
+        public let pluginID: String
+        public let instanceID: String
+        public let action: Action
+        public var timeout: TimeInterval { action == .recheck ? 13 : 8 }
+
+        public init(pluginID: String, instanceID: String, action: Action) {
+            self.pluginID = pluginID
+            self.instanceID = instanceID
+            self.action = action
+        }
+
+        public func line(id: String) throws -> Data {
+            guard let number = UInt64(id), number > 0, String(number) == id,
+                  PluginRules.validID(pluginID), Peer.validInstance(instanceID) else { throw Failure.unavailable }
+            var data = try JSONSerialization.data(withJSONObject: [
+                "id": id, "op": "plugin_manage", "plugin_id": pluginID, "instance_id": instanceID,
+                "action": action.rawValue, "body": [String: String]()
+            ], options: .sortedKeys)
+            data.append(10)
+            guard data.count <= 16384 else { throw Failure.unavailable }
+            return data
+        }
+
+        public struct Directory: Sendable {
+            public let complete: Bool
+            public let total: Int
+            public let providers: [Provider]
+        }
+
+        public struct Provider: Sendable {
+            public enum Kind: String, Sendable { case subscription, api, other }
+            public let id: String
+            public let name: String
+            public let kind: Kind
+            public let modelCount: Int?
+        }
+
+        private static let names: Set<String> = [
+            "Claude Code", "ChatGPT", "Codex", "Copilot", "GitHub Copilot", "Gemini", "Gemini CLI",
+            "Anthropic", "OpenAI", "Google", "OpenRouter", "DeepSeek", "自定义服务", "其他扩展来源"
+        ]
+
+        private static func allowed(_ name: String) -> Bool {
+            if names.contains(name) { return true }
+            guard let space = name.lastIndex(of: " "), names.contains(String(name[..<space])) else { return false }
+            let suffix = name[name.index(after: space)...]
+            guard let number = Int(suffix) else { return false }
+            return (1...32).contains(number) && String(number) == suffix
+        }
+
+        /// Validate the original frame. No free-form account, error or configuration
+        /// fields are carried into the presentation layer.
+        public static func decode(_ line: Data, id: String) throws -> Directory {
+            guard line.count < 65536, (try? PluginJSON.rejectDuplicateKeys(line, allowNull: true)) != nil,
+                  let raw = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                throw Failure.unavailable
+            }
+            let fields = raw.mapValues(SendableJSON.init)
+            guard fields["id"]?.string == id, let ok = fields["ok"]?.bool else { throw Failure.unavailable }
+            if !ok {
+                if fields.count == 4, fields["code"]?.string == "unsupported", fields["error"] == fields["code"] {
+                    throw Failure.unsupported
+                }
+                throw Failure.unavailable
+            }
+            guard fields.count == 3, case .object(let body) = fields["body"], body.count == 5,
+                  let revision = body["revision"]?.string, Peer.validInstance(revision),
+                  let state = body["models"]?.string, ["unknown", "empty", "available"].contains(state),
+                  let complete = body["complete"]?.bool, let total = body["total"]?.uint64, total <= Int32.max,
+                  case .array(let rows) = body["providers"], rows.count == min(Int(total), 32) else {
+                throw Failure.unavailable
+            }
+            var ids = Set<String>()
+            let providers = try rows.map { row -> Provider in
+                guard case .object(let item) = row, item.count == 6,
+                      let id = item["id"]?.string, Peer.validInstance(id), ids.insert(id).inserted,
+                      let name = item["name"]?.string, allowed(name),
+                      let kind = item["kind"]?.string.flatMap(Provider.Kind.init(rawValue:)),
+                      let source = item["source"]?.string, ["configured", "discovered"].contains(source),
+                      item["enabled"]?.bool != nil, let count = item["model_count"],
+                      count == .null || (count.uint64 ?? .max) <= Int32.max else { throw Failure.unavailable }
+                return Provider(id: id, name: name, kind: kind, modelCount: count.uint64.map(Int.init))
+            }
+            return Directory(complete: complete, total: Int(total), providers: providers)
         }
     }
 }
