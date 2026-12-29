@@ -44,6 +44,7 @@ struct CloneArgs {
 }
 
 pub(super) struct Program<'a> {
+    pub management: Option<OwnedFd>,
     pub id: &'a str,
     pub executable: &'a File,
     pub args: &'a [String],
@@ -108,19 +109,22 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         )
     } as i32;
     if pid == 0 {
-        let status = status_write.as_raw_fd();
+        let mut status = status_write.as_raw_fd();
         if !isolation::apply(program.masks, program.mask_source, &mut buffer) {
             fail(status, MASK_ERROR);
         }
-        let exec = program.executable.as_raw_fd();
+        let mut exec = program.executable.as_raw_fd();
         let ok = unsafe {
             libc::fchdir(program.home.as_raw_fd()) == 0
                 && libc::setsid() >= 0
                 && libc::dup2(null.as_raw_fd(), 0) == 0
                 && libc::dup2(log_write.as_raw_fd(), 1) == 1
                 && libc::dup2(log_write.as_raw_fd(), 2) == 2
-        } && close_other_fds(exec, status)
-            && reset_sigpipe()
+        } && retain_fds(
+            &mut exec,
+            &mut status,
+            program.management.as_ref().map(AsRawFd::as_raw_fd),
+        ) && reset_sigpipe()
             && drop_privileges(uid, gid, cap_last);
         if !ok {
             fail(status, SPAWN_ERROR);
@@ -142,6 +146,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         }
         fail(status, SPAWN_ERROR);
     }
+    drop(program.management);
     safe::checked(pid)?;
     let pidfd = safe::owned(pidfd)?;
     drop(status_write);
@@ -197,13 +202,44 @@ fn fail(status: RawFd, code: u8) -> ! {
     }
 }
 
-fn close_other_fds(exec: RawFd, status: RawFd) -> bool {
+// Called only in the forked child, after changing directory and replacing stdio.
+// If the optional socket cannot be installed, keep the original exec path.
+fn retain_fds(exec: &mut RawFd, status: &mut RawFd, socket: Option<RawFd>) -> bool {
+    let installed = socket.is_some_and(|source| install_socket(exec, status, source, 3));
+    close_other_fds(*exec, *status, if installed { 4 } else { 3 })
+}
+
+fn install_socket(exec: &mut RawFd, status: &mut RawFd, source: RawFd, target: RawFd) -> bool {
+    if source < 3 || *exec < 3 || *status < 3 || *exec == *status {
+        return false;
+    }
+    // SAFETY: fcntl and dup2 are async-signal-safe. Move either collision
+    // first, retaining CLOEXEC on both internal descriptors.
+    unsafe {
+        for fd in [exec, status] {
+            if *fd == target {
+                let copy = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, target + 1);
+                if copy < 0 {
+                    return false;
+                }
+                *fd = copy;
+            }
+        }
+        if source == target {
+            libc::fcntl(source, libc::F_SETFD, 0) == 0
+        } else {
+            libc::dup2(source, target) == target
+        }
+    }
+}
+
+fn close_other_fds(exec: RawFd, status: RawFd, first: u32) -> bool {
     if exec < 3 || status < 3 || exec == status {
         return false;
     }
     let low = exec.min(status) as u32;
     let high = exec.max(status) as u32;
-    let ranges = [(3, low - 1), (low + 1, high - 1), (high + 1, u32::MAX)];
+    let ranges = [(first, low - 1), (low + 1, high - 1), (high + 1, u32::MAX)];
     ranges.into_iter().all(|(first, last)| {
         first > last || unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) == 0 }
     })
@@ -351,4 +387,41 @@ async fn drain_log(read: AsyncFd<OwnedFd>) {
     // Logs remain private even if the process closes its stdio before stopping.
     std::future::pending::<()>().await;
     drop(recent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::{fd::FromRawFd, unix::net::UnixStream};
+
+    #[test]
+    fn management_fd_preserves_exec_status_and_clears_cloexec_even_in_place() {
+        for collision in 0..3 {
+            let a = File::open("/dev/null").unwrap();
+            let b = File::open("/dev/null").unwrap();
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let (mut exec, mut status, source) = (a.as_raw_fd(), b.as_raw_fd(), socket.as_raw_fd());
+            let target = [exec, status, source][collision];
+            assert!(install_socket(&mut exec, &mut status, source, target));
+            assert_eq!(unsafe { libc::fcntl(target, libc::F_GETFD) }, 0);
+            let mut byte = 0u8;
+            assert_eq!(
+                unsafe { libc::write(peer.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+                1
+            );
+            assert_eq!(
+                unsafe { libc::recv(target, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) },
+                1
+            );
+            assert_eq!(byte, b'x');
+            for fd in [exec, status] {
+                assert_ne!(fd, target);
+                assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+                if fd != a.as_raw_fd() && fd != b.as_raw_fd() {
+                    // SAFETY: install_socket created this new descriptor with F_DUPFD_CLOEXEC.
+                    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                }
+            }
+        }
+    }
 }

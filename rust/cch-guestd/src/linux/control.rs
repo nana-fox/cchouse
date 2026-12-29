@@ -24,7 +24,7 @@ use super::{
     desktop_apps,
     geo,
     ime::{ImeBridge, ImeState},
-    plugins::{Supervisor, Sync as PluginSync},
+    plugins::{Manage, Supervisor, Sync as PluginSync},
     scroll::ScrollDevice,
     state::{self, GuestState},
     user::{GuestUser, Spawn, bounded_output},
@@ -108,10 +108,10 @@ impl Control {
         let requests = Self::requests(
             BufReader::new(reader),
             responses,
-            &self.claude_status_run,
-            &self.claude_status_slots,
+            (&self.claude_status_run, &self.claude_status_slots),
             &self.state.plugins,
             Some(desktop),
+            Supervisor::manage,
             |request| {
                 let control = Arc::clone(&self);
                 async move { control.respond(request).await }
@@ -120,18 +120,24 @@ impl Control {
         serve_connection(requests, output).await
     }
 
-    async fn requests<R: AsyncRead + Unpin, Response: Future<Output = Value> + Send + 'static>(
+    async fn requests<
+        R: AsyncRead + Unpin,
+        Response: Future<Output = Value> + Send + 'static,
+        Directory: Future<Output = Value> + Send + 'static,
+    >(
         mut reader: BufReader<R>,
         responses: mpsc::Sender<io::Result<Vec<u8>>>,
-        claude_status_run: &Arc<Semaphore>,
-        claude_status_slots: &Arc<Semaphore>,
+        (claude_status_run, claude_status_slots): (&Arc<Semaphore>, &Arc<Semaphore>),
         plugins: &Arc<Supervisor>,
         desktop: Option<Arc<desktop_apps::Connection>>,
+        manage: impl Fn(Arc<Supervisor>, Manage) -> Directory,
         respond: impl Fn(Request) -> Response,
     ) -> io::Result<()> {
         let mut bytes = Vec::new();
         // Dropping the connection's tasks cancels both running and queued status requests.
         let mut status_tasks = JoinSet::new();
+        // Slow reads must never hold response slots needed by ping and sync.
+        let manage_slots = Arc::new(Semaphore::new(2));
         let mut export_pause = JoinSet::new();
         let mut scale_reply: Option<(String, std::pin::Pin<Box<Response>>)> = None;
         let desktop = desktop.map(|connection| {
@@ -208,6 +214,36 @@ impl Control {
                         policy: message["op"] == "desktop_policy",
                     })
                     .map_err(|_| io::Error::other("desktop request queue unavailable"))?;
+                continue;
+            }
+            if message["op"] == "plugin_manage" {
+                while status_tasks.try_join_next().is_some() {}
+                let code = if let Some(request) = Manage::parse(&bytes, &message) {
+                    if let Ok(slot) = manage_slots.clone().try_acquire_owned() {
+                        let directory = manage(plugins.clone(), request);
+                        let responses = responses.clone();
+                        status_tasks.spawn(async move {
+                            let _slot = slot;
+                            let reply = directory.await;
+                            let _ = responses.send(line(&reply, 65535)).await;
+                        });
+                        continue;
+                    }
+                    "unavailable"
+                } else {
+                    "invalid"
+                };
+                let safe_id = if id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) {
+                    &id
+                } else {
+                    ""
+                };
+                responses
+                    .send(line(&Supervisor::error(safe_id, code), 65535))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed")
+                    })?;
                 continue;
             }
             if message["op"] == "plugin_sync" {
@@ -798,6 +834,19 @@ mod tests {
             desktop: Option<Arc<desktop_apps::Connection>>,
             respond: impl Fn(Request) -> Response + Send + 'static,
         ) -> Self {
+            Self::with_management(run, slots, desktop, Supervisor::manage, respond)
+        }
+
+        fn with_management<
+            Response: Future<Output = Value> + Send + 'static,
+            Directory: Future<Output = Value> + Send + 'static,
+        >(
+            run: Arc<Semaphore>,
+            slots: Arc<Semaphore>,
+            desktop: Option<Arc<desktop_apps::Connection>>,
+            manage: impl Fn(Arc<Supervisor>, Manage) -> Directory + Send + 'static,
+            respond: impl Fn(Request) -> Response + Send + 'static,
+        ) -> Self {
             let (client, server) = tokio::io::duplex(512);
             let task = tokio::spawn(async move {
                 let (reader, writer) = split(server);
@@ -810,10 +859,10 @@ mod tests {
                     Control::requests(
                         BufReader::new(reader),
                         responses,
-                        &run,
-                        &slots,
+                        (&run, &slots),
                         &plugins,
                         desktop,
+                        manage,
                         respond,
                     ),
                     write_output(
@@ -1118,6 +1167,80 @@ mod tests {
             assert_eq!(response["id"], id);
             assert_eq!(response["ok"], true);
         }
+        connection.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_accepts_only_read_actions_and_never_echoes_parameters() {
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            |request| async move { json!({"id": request.id, "ok": true}) },
+        );
+        let request = json!({"id":"1","op":"plugin_manage","plugin_id":"magpie",
+            "instance_id":"1".repeat(32),"action":"inspect","body":{}});
+        for invalid in [
+            request.to_string().replace("inspect", "save"),
+            request.to_string().replace("{}", "[]"),
+            request
+                .to_string()
+                .replace("{}", r#"{"secret":true}"#),
+            request
+                .to_string()
+                .replace("\"action\":", "\"action\":\"recheck\",\"action\":"),
+            format!("{}{}", " ".repeat(16384), request),
+        ] {
+            connection
+                .client
+                .write_all(format!("{invalid}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                connection.receive().await,
+                Supervisor::error("1", "invalid")
+            );
+        }
+        connection.send(request).await;
+        assert_eq!(
+            connection.receive().await,
+            Supervisor::error("1", "unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn burst_of_management_requests_leaves_control_ping_responsive() {
+        let started = Arc::new(Semaphore::new(0));
+        let signal = started.clone();
+        let mut connection = Connection::with_management(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            None,
+            move |_, _| {
+                signal.add_permits(1);
+                std::future::pending::<Value>()
+            },
+            |request| async move { json!({"id":request.id,"ok":true}) },
+        );
+        let query = |id: u32| {
+            json!({"id":id.to_string(),"op":"plugin_manage","plugin_id":format!("test-{id}"),
+                "instance_id":"a".repeat(32),"action":"recheck","body":{}})
+        };
+        connection.send(query(1)).await;
+        connection.send(query(2)).await;
+        let _both = timeout(RESPONSE_TIMEOUT, started.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap();
+        // Both slots stay occupied until disconnect. No read can finish.
+        for id in 3..=14 {
+            connection.send(query(id)).await;
+            assert_eq!(
+                connection.receive().await,
+                Supervisor::error(&id.to_string(), "unavailable")
+            );
+        }
+        connection.send(json!({"id":"ping","op":"ping"})).await;
+        connection.expect_ok("ping").await;
         connection.finish().await.unwrap();
     }
 

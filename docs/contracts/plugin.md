@@ -54,7 +54,7 @@ Phase 1 的回环代理可供客户端手动连接。Phase 2 增加宿主 Claude
 | `description` | string | 否 | ≤ 200 个 Unicode 标量，字符约束同 `name` |
 | `arch` | string | 是 | 恰为 `linux-arm64` |
 | `entry` | string | 是 | 制品内相对路径，按 §4.4 的组件规则逐组件校验，原始字节须与归档中某个普通文件条目的路径完全一致（不经大小写或 Unicode 折叠匹配），该条目归档模式为 `0755` |
-| `args` | [string] | 否 | ≤ 32 项，每项 ≤ 256 UTF-8 字节，禁止 NUL。按字面传入，**不做任何模板、变量或 shell 展开** |
+| `args` | [string] | 否 | ≤ 32 项，每项 ≤ 256 UTF-8 字节，禁止 NUL。按字面传入，**不做任何模板、变量或 shell 展开**。独立参数 `--cch-manage-v1` 同时声明只读通道（§5.7） |
 | `health.path` | string | 是 | 满足 §5.5 的路径规则，≤ 128 字节，不含查询串 |
 | `health.interval_ms` | integer | 否 | `1000..=60000`，缺省 `5000` |
 | `http.methods` | [string] | 是 | 非空子集，取自 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`，不重复 |
@@ -156,7 +156,7 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 1. 新建挂载命名空间，递归设为私有传播，按 §3.5 完成遮蔽、安装过滤后的 procfs，并读取 `/proc/self/mountinfo` 核验。
 2. `fchdir` 到数据目录 fd。
-3. 关闭 fd：保留 0（`/dev/null`）、1 和 2（supervisor 的有界日志管道）、状态管道写端和执行文件 fd，其余全部关闭。保留的两个 fd 都带 `O_CLOEXEC`，`execveat` 成功时自动关闭。
+3. 关闭 fd：保留 0（`/dev/null`）、1 和 2（supervisor 的有界日志管道）、状态管道写端和执行文件 fd。仅为声明 §5.7 能力的扩展额外保留管理套接字 fd 3，其余全部关闭。状态管道写端和执行文件 fd 都带 `O_CLOEXEC`，`execveat` 成功时自动关闭。
 4. 仍为 root 时，用 `PR_CAPBSET_DROP` 逐项清空 bounding set，清空 ambient 集，并确认 `PR_SET_KEEPCAPS` 为 0。
 5. `setgroups(0, NULL)`、`setresgid`、`setresuid` 降为专属 UID/GID。
 6. 复核：`getresuid`/`getresgid` 三项都等于目标 ID，`getgroups` 为空，`capget` 的 effective/permitted/inheritable 为空，所有能力的 `PR_CAP_AMBIENT_IS_SET` 与 `PR_CAPBSET_READ` 均为 0。
@@ -608,6 +608,14 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 
 **永不启动扩展的状态**：`host_direct`、`offline`、待绑定代理、备份/恢复的离线临时启动、持有扩展启动禁令的在线导出窗口。运行中的账号切换为 `host_direct` 前，必须先撤流并下发空 `plugin_sync`，取得停止证明（§5.1）。
 
+### 5.7 供应商只读查询（vsock `1024`）
+
+- 新 guestd 在报告 `plugin_host` 时一并报告 `plugin_manage_v1`。扩展通过清单参数 `--cch-manage-v1` 声明支持。启动器为每个实例创建独立的 Unix 流套接字对，子端为 fd 3，父端只在 guestd 内持有。扩展先确认对端为 UID 0，再设 `FD_CLOEXEC`。探针及未声明的包没有这个通道。旧组件仍可推理，旧包查询返回 `unsupported`。推理端口不接受管理操作。
+- 外层请求为 `{"id":"1","op":"plugin_manage","plugin_id":"magpie","instance_id":"0123456789abcdef0123456789abcdef","action":"recheck","body":{}}`。动作只有 `inspect`（读取）和 `recheck`（重新检测）。guestd 核对当前可转发实例，把前四个字段换成每实例递增的正整数 `seq`。UTF-8 单行 JSON，含换行请求最多 16 KiB、响应最多 64 KiB，拒绝重复键及未知字段。
+- 成功回包示例为 `{"seq":1,"ok":true,"body":{"revision":"0123456789abcdef0123456789abcdef","models":"empty","complete":true,"total":0,"providers":[]}}`。失败回包只有 `seq`、`ok:false` 和 `code`（`storage` 或 `unavailable`）。外层将 `seq` 换回 `id`，失败另带同值 `error`，允许 `invalid`、`unsupported`。不回传错误原文。
+- `revision` 与行 `id` 为 32 位小写十六进制，修订号随手动配置变化，行标识在实例内稳定。行仅含唯一 `id`、内置名称 `name`、`source`（configured / discovered）、`kind`（api / subscription / other）、布尔 `enabled` 和 `model_count`（非负 Int32，未知为 null）。不传账号、地址、密钥、用户填写的名称。按固定顺序返回前 min(total, 32) 项，`total` 为非负 Int32。`models` 只能是 unknown / empty / available。只有 `complete` 为真且列表为空才能确认未识别到供应商。识别结果不替代接入测试。
+- 每实例最多一个在途请求。guestd 的读取、重检时限分别为 5、10 秒，应用为 8、13 秒。应用离开页面时取消未提交请求，已发出时丢弃结果，下一笔在前一笔结束后开始计时。发送和回包时均核对连接及实例，转发撤销后不接受旧结果。迟到的完整帧按序丢弃，残帧超时、错序、未知序号及非法帧只停用本实例的管理通道。
+
 ## 6. 数据布局与凭据
 
 ### 6.1 布局策略（冻结：保留 `layout-version = 3`）
@@ -816,6 +824,8 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_busy` | 扩展正在安装或卸载，或另一操作持有库锁 |
 | `plugin_unsupported` | 账号环境不支持扩展（无 `plugin_host`） |
 | `plugin_not_allowed` | 账号网络模式不是独立代理，或处于待绑定 |
+| `plugin_test_failed` | `plugin_use` 接入测试失败，如环境未就绪、没有可用模型或回答无效。具体原因见 `error`，超时仍返回 `timeout` |
+| `plugin_cancelled` | 扩展操作被取消，例如在 `plugin_use` 测试期间取消接入 |
 | `plugin_host_interface_unavailable` | 清单的 HTTP 策略不提供 Claude Code 接口 |
 | `plugin_settings_unreadable` | 该账号 `plugins.json` 或 `library.json` 无法读取 |
 | `port_in_use` | 稳定端口被占用 |
