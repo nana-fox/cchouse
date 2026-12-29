@@ -3454,7 +3454,7 @@ final class UXSnapshotTests: XCTestCase {
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: []),
                                  applicationPreview: loadingApps), model: empty)
 
-        // Account mode: subtitle「当前环境「工作环境」」with mixed install/remove/update buttons and desktop app group.
+        // Account mode: subtitle「安装到「工作环境」」with mixed install/remove/update buttons and desktop app group.
         let cachedOther = ExtensionsSheetSpec.InstalledItem(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0",
                                                             description: "已缓存未装入此环境", local: false)
         let desktopAppItem = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0", description: nil)

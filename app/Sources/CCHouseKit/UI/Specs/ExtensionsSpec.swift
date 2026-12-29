@@ -132,7 +132,7 @@ struct ExtensionsSheetSpec: Equatable {
         }
     }
 
-    /// Account-mode subtitle (`当前环境「<显示名称>」`); nil in 0-account global mode.
+    /// Account-mode subtitle (`安装到「<显示名称>」`); nil in 0-account global mode.
     var subtitle: String? = nil
     /// The line under the list header: loading or the failure reason (with 重试), else nothing.
     let status: String?
@@ -332,7 +332,7 @@ struct ExtensionsSheetSpec: Equatable {
         }
     }
 
-    static func subtitle(accountName: String) -> String { "当前环境「\(accountName)」" }
+    static func subtitle(accountName: String) -> String { "安装到「\(accountName)」" }
 
     /// Removal confirmation (native alert, `.destructive`).
     static func removeTitle(_ name: String) -> String { "移除「\(name)」？" }

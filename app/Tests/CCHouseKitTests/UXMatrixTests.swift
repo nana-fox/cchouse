@@ -985,7 +985,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(ExtensionsSheetSpec.removeTitle("Hello HTTP"), "移除「Hello HTTP」？")
         XCTAssertEqual(ExtensionsSheetSpec.accountRemoveTitle(account: "工作环境", name: "Hello HTTP"), "从「工作环境」移除「Hello HTTP」？")
         XCTAssertEqual(ExtensionsSheetSpec.accountRemoveMessage, "此环境将停止并移除该扩展，其他环境不受影响。")
-        XCTAssertEqual(ExtensionsSheetSpec.subtitle(accountName: "工作环境"), "当前环境「工作环境」")
+        XCTAssertEqual(ExtensionsSheetSpec.subtitle(accountName: "工作环境"), "安装到「工作环境」")
         XCTAssertEqual(ExtensionsSheetSpec.updateTitle("Hello HTTP"), "更新 Hello HTTP？")
         for running in [false, true] {
             for imported in [false, true] {
@@ -999,7 +999,7 @@ final class UXMatrixTests: XCTestCase {
             }
         }
         let accountMixed = try XCTUnwrap(byID["account-mixed"])
-        XCTAssertEqual(accountMixed.subtitle, "当前环境「工作环境」")
+        XCTAssertEqual(accountMixed.subtitle, "安装到「工作环境」")
         XCTAssertEqual(accountMixed.rows.map(\.action), [.update, .install, .install, .updateRequired, .remove, .install])
         XCTAssertEqual(accountMixed.rows.map(\.badge), [nil, nil, nil, nil, "已下架", nil])
         let accountRemoving = try XCTUnwrap(byID["account-removing"])
@@ -1008,7 +1008,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(accountUnreadableSpec.rows.map(\.action), [.unsupported, .unsupported])
         XCTAssertTrue(accountUnreadableSpec.rows.allSatisfy { $0.detail == "此环境扩展设置无法读取" && $0.detailIsError })
         let accountDisallowedSpec = try XCTUnwrap(byID["account-disallowed"])
-        XCTAssertEqual(accountDisallowedSpec.subtitle, "当前环境「离线环境」")
+        XCTAssertEqual(accountDisallowedSpec.subtitle, "安装到「离线环境」")
         XCTAssertEqual(accountDisallowedSpec.rows.map(\.action), [
             .removeDisabled(ExtensionsSheetSpec.networkRequiredHelp),
             .installDisabled(ExtensionsSheetSpec.networkRequiredHelp),
@@ -1018,7 +1018,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(accountDisallowedSpec.rows.first?.actionTitle, "移除")
         XCTAssertEqual(accountDisallowedSpec.rows.first?.actionHelp, ExtensionsSheetSpec.networkRequiredHelp)
         XCTAssertTrue(accountDisallowedSpec.rows.prefix(3).allSatisfy { $0.detail.contains("需要独立网络") && !$0.actionEnabled })
-        XCTAssertEqual(byID["account-library-unreadable"]?.subtitle, "当前环境「工作环境」")
+        XCTAssertEqual(byID["account-library-unreadable"]?.subtitle, "安装到「工作环境」")
         XCTAssertEqual(byID["account-library-unreadable"]?.status, "无法读取已安装的扩展")
 
         try assertSheetMatrix("extensions-sheet", title: "扩展 · 弹窗列表", rows: rows,
