@@ -8,6 +8,37 @@ import Virtualization
 @MainActor
 private final class EnvironmentTerminalView: TerminalView {
     var copySelection: ((String) -> Void)?
+    private var needsFirstPaint = true
+    private var paintScheduled = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsFirstPaint = true
+        scheduleFirstPaint()
+    }
+
+    // SwiftTerm pauses its frame driver in fully occluded windows. AppKit can still
+    // draw the window, but needsDisplay alone only repaints the previous snapshot.
+    func scheduleFirstPaint() {
+        guard needsFirstPaint, !paintScheduled, let window else { return }
+        guard !window.occlusionState.contains(.visible) else { needsFirstPaint = false; return }
+        paintScheduled = true
+        // Coalesce the initial reads and let SwiftTerm consume its dirty signal
+        // outside the frame driver's 16 ms resume limit.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(32)) { [weak self] in
+            guard let self else { return }
+            self.paintScheduled = false
+            guard let window = self.window, !window.occlusionState.contains(.visible),
+                  !window.isMiniaturized, !self.isHiddenOrHasHiddenAncestor, !self.bounds.isEmpty,
+                  self.suspendsRenderingWhenNotVisible else { return }
+            // Control-only output can arrive well before the first printable row.
+            guard self.visibleRowsText(0..<self.terminalDimensions.rows).contains(where: { !$0.isEmpty }) else { return }
+            self.needsFirstPaint = false
+            self.suspendsRenderingWhenNotVisible = false
+            self.suspendsRenderingWhenNotVisible = true
+            self.needsDisplay = true
+        }
+    }
 
     override func copy(_ sender: Any) {
         guard let text = getSelection() else { return }
@@ -88,7 +119,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     private var previewSeeded = false
     #endif
 
-    private var currentView: TerminalView?
+    private var currentView: EnvironmentTerminalView?
     /// Where the tab mounts the view, so a replaced view swaps in place without a SwiftUI update.
     private weak var container: NSView?
 
@@ -101,7 +132,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         return v
     }
 
-    private func makeView(frame: NSRect, font: NSFont) -> TerminalView {
+    private func makeView(frame: NSRect, font: NSFont) -> EnvironmentTerminalView {
         let v = EnvironmentTerminalView(frame: frame, font: font)
         v.copySelection = { [weak self] text in self?.copyToHost(text) }
         v.terminalDelegate = self
@@ -317,6 +348,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         case .data:
             sawOutput = true
             view.feed(byteArray: ArraySlice(f.payload))
+            currentView?.scheduleFirstPaint()
         case .exit: finish(.exited(code: f.exitCode ?? 1))
         case .error:
             let reason = Self.sanitizedReason(f.errorMessage)

@@ -525,6 +525,7 @@ final class AccountUpgradeTests: XCTestCase {
                 return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
             }
             await ordinaryBoot(rt)
+            XCTAssertNil(rt.browserUpdateNote)
             XCTAssertEqual(runs, actual == previous ? 1 : 0)
             let current = try store.load(id)
             XCTAssertEqual(current.browserVersion, actual == previous ? latest : actual)
@@ -560,8 +561,40 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertFalse(store.transactionPending(id))
             XCTAssertNil(rt.systemUpgradeSkip)
             XCTAssertEqual(runs, attempt >= 3 ? 1 : 0)
+            switch attempt {
+            case 2:
+                XCTAssertEqual(rt.browserUpdateNote, OverviewSpec.browserUpdateNote(.macSpace))
+                // No installation attempt was recorded during package preparation.
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(id)
+                    .appendingPathComponent("browser-attempt.json").path))
+            case 3: XCTAssertEqual(rt.browserUpdateNote, OverviewSpec.browserUpdateNote(.installation))
+            default: XCTAssertNil(rt.browserUpdateNote) // A retry marker alone does not imply failure.
+            }
         }
         XCTAssertEqual(probes, 3)
+    }
+
+    @MainActor
+    func testBrowserSpaceNotesAfterAnAttemptRespectRetryInterval() async throws {
+        for guest in [false, true] {
+            let store = try upgradedFixture(), rt = try runtime(store)
+            var runs = 0
+            rt.readBrowserVersion = { _ in self.previous }
+            rt.browserPackagesReady = { _ in true }
+            rt.runUpgradeForTesting = { _ in
+                runs += 1
+                if guest { throw AccountUpgrade.Outcome.guestSpace(2) }
+                throw ComponentDownloader.Failure.insufficientDiskSpace(required: 2, available: 1)
+            }
+            for _ in 1...2 {
+                await ordinaryBoot(rt)
+                XCTAssertEqual(runs, 1)
+                let note = try XCTUnwrap(rt.browserUpdateNote)
+                XCTAssertTrue(note.contains(guest ? "清理环境内" : "清理 Mac"))
+                XCTAssertTrue(note.contains("24 小时"))
+                XCTAssertTrue(note.contains("重启环境"))
+            }
+        }
     }
 
     @MainActor
@@ -596,6 +629,8 @@ final class AccountUpgradeTests: XCTestCase {
         }
         await ordinaryBoot(rt)
         XCTAssertEqual(runs, 2)
+        XCTAssertEqual(rt.systemUpdateNote(remedy: nil), OverviewSpec.systemUpdateNote(.modified))
+        XCTAssertNil(rt.browserUpdateNote)
         XCTAssertEqual(rt.systemUpgradeSkip, .modified)
         XCTAssertNil(try store.load(id).effectiveBaseDiskID)
         XCTAssertEqual(try store.load(id).browserVersion, latest)
@@ -640,6 +675,7 @@ final class AccountUpgradeTests: XCTestCase {
         }
         await ordinaryBoot(rt, allowed: false)
         await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertNil(rt.browserUpdateNote)
         XCTAssertEqual(rt.vmState, .stopped)
         XCTAssertNil(rt.operation)
         XCTAssertEqual(try store.load(id), config)
@@ -666,6 +702,7 @@ final class AccountUpgradeTests: XCTestCase {
                 throw ProvisioningError.timedOut
             }
             await ordinaryBoot(rt, allowed: false)
+            XCTAssertNil(rt.browserUpdateNote)
             XCTAssertTrue(store.transactionPending(id))
             if claimed {
                 XCTAssertTrue(rt.stopWedged)
@@ -673,6 +710,233 @@ final class AccountUpgradeTests: XCTestCase {
                 MediaOccupancy.shared.refresh()
                 XCTAssertFalse(store.transactionPending(id))
             }
+        }
+    }
+
+    @MainActor
+    func testBrowserCacheMissThenReadyOnNextBoot() async throws {
+        let store = try upgradedFixture()
+        let clean = try Data(contentsOf: store.paths.disk(id))
+        var runs = 0
+        for ready in [false, true] {
+            let rt = try runtime(store)
+            rt.readBrowserVersion = { _ in self.first }
+            rt.browserPackagesReady = { _ in ready }
+            rt.runUpgradeForTesting = { _ in
+                runs += 1
+                return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+            }
+            await ordinaryBoot(rt)
+            XCTAssertNil(rt.browserUpdateNote)
+            XCTAssertEqual(runs, ready ? 1 : 0)
+            XCTAssertEqual(try store.load(id).browserVersion, ready ? latest : first)
+            XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), clean)
+            XCTAssertNil(rt.workspaceBannerError)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: store.paths.accountDir(id)
+                .appendingPathComponent("browser-attempt.json").path), ready)
+        }
+    }
+
+    @MainActor
+    func testBrowserNoteRequiresVerifiedPairAndSurvivesOnlyItsOwnBackoff() async throws {
+        for blocked in [true, false] {
+            let store = try upgradedFixture(), rt = try runtime(store)
+            var installed = previous, runs = 0
+            rt.readBrowserVersion = { _ in installed }
+            rt.browserPackagesReady = { _ in true }
+            rt.runUpgradeForTesting = { _ in
+                runs += 1
+                return .init(sawCompletionMarker: false, scriptExitCode: blocked ? 78 : 1, didShutDownCleanly: true)
+            }
+            for _ in 1...2 {
+                await ordinaryBoot(rt)
+                XCTAssertEqual(runs, 1)
+                XCTAssertEqual(rt.browserUpdateNote, OverviewSpec.browserUpdateNote(blocked ? .blocked : .installation))
+                XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+                XCTAssertNil(rt.workspaceBannerError)
+            }
+            let manifest = rt.upgradeManifest
+            rt.upgradeManifest = { nil }
+            XCTAssertNil(rt.browserUpdateNote)
+            rt.upgradeManifest = manifest
+            installed = latest
+            await ordinaryBoot(rt)
+            XCTAssertNil(rt.browserUpdateNote)
+            XCTAssertEqual(runs, 1)
+        }
+    }
+
+    @MainActor
+    func testSystemNoteClearsOnNextCheckAndDoesNotReplaceRecovery() async throws {
+        let store = try fixture(), rt = try runtime(store)
+        rt.prepareUpgradePackages = { _ in throw URLError(.notConnectedToInternet) }
+        await ordinaryBoot(rt)
+        XCTAssertEqual(rt.systemUpdateNote(remedy: nil), OverviewSpec.systemUpdateNote(.download))
+        let manifest = rt.upgradeManifest
+        rt.upgradeManifest = { nil }
+        XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+        rt.upgradeManifest = manifest
+        rt.prepareUpgradePackages = { _ in false }
+        await ordinaryBoot(rt)
+        XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+        rt.prepareUpgradePackages = { _ in throw URLError(.cancelled) }
+        await ordinaryBoot(rt, allowed: false)
+        XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+        try FileOps.writeAtomically(Data("pending".utf8), to: store.restorePendingFile(id), mode: 0o600)
+        rt.refreshRestoreMarkers()
+        XCTAssertFalse(rt.beginUpgradeIfReady(registration: .unreadable, displayPixels: nil, bootLabel: nil,
+                                              bootPurpose: .standard, completion: nil))
+        XCTAssertTrue(rt.showsRestorePendingNote)
+        XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+    }
+
+    @MainActor
+    func testRegistrationMaintenanceMatrix() async throws {
+        for system in [true, false] {
+            for sample in MaintenanceRegistrationSample.allCases {
+                try await withOverviewRowFixture(
+                    accountBaseVersion: system ? "13.20261204.1" : "13.20261215.1",
+                    accountBaseDiskID: system ? nil : target
+                ) { f in
+                    let rt = f.runtime, model = f.model, store = model.store
+                    let file = rt.paths.accountDesktopAppsFile(id), disk = rt.paths.disk(id)
+                    try sample.prepare(rt)
+                    let bytes = try? Data(contentsOf: file)
+                    let digest = SHA256.hash(data: try Data(contentsOf: disk))
+                    let before = try store.load(id)
+                    XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+                    XCTAssertNil(rt.browserUpdateNote)
+                    XCTAssertEqual(rt.systemUpgradeTarget != nil, system)
+                    XCTAssertEqual(rt.desktopApps.presentation.grant != nil, sample.canRequestGrant)
+                    let source = system ? first : previous
+                    var actual = source, reads = 0, preparations = 0, runs = 0
+                    rt.hostMemoryPressure = { .normal }
+                    rt.prepareUpgradePackages = { _ in
+                        XCTAssertTrue(system)
+                        preparations += 1
+                        return true
+                    }
+                    rt.readBrowserVersion = { _ in reads += 1; return actual }
+                    rt.browserPackagesReady = { _ in
+                        XCTAssertFalse(system)
+                        preparations += 1
+                        return true
+                    }
+                    rt.runUpgradeForTesting = { _ in
+                        XCTAssertTrue(store.transactionPending(self.id))
+                        XCTAssertEqual(try store.journal(self.id).browser != nil, !system)
+                        runs += 1
+                        actual = self.latest
+                        return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+                    }
+                    for boot in 1...(sample.canRequestGrant ? 3 : 2) {
+                        if boot == 3 {
+                            // Only simulate the existing, explicitly confirmed, stopped-account grant.
+                            try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+                            XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+                        }
+                        await ordinaryBoot(rt)
+                        let admitted = sample.admitsMaintenance || boot == 3
+                        let current = try store.load(id)
+                        let row = model.desktopRowVisible(for: rt) ? model.desktopRow(for: rt)?.spec : nil
+                        let context = "sample=\(sample) system=\(system) boot=\(boot)"
+                        let expected: String?
+                        if !system || admitted {
+                            expected = nil
+                        } else {
+                            switch sample {
+                            case .movedInstalled: expected = OverviewSpec.systemUpdateNote(.diskMismatch, canGrant: true)
+                            case .movedEmpty, .replaced, .movedPending: expected = OverviewSpec.systemUpdateNote(.diskMismatch)
+                            case .corrupt: expected = OverviewSpec.systemUpdateNote(.unreadable)
+                            case .pending: expected = OverviewSpec.systemUpdateNote(.pending)
+                            default: return XCTFail(context)
+                            }
+                        }
+                        XCTAssertEqual(rt.systemUpdateNote(remedy: row?.remedy), expected, context)
+                        XCTAssertNil(rt.browserUpdateNote, context)
+                        // Project a running account as well. The boot hook never starts a real VM.
+                        rt.vmState = .running
+                        let running = model.desktopRowVisible(for: rt) ? model.desktopRow(for: rt)?.spec : nil
+                        XCTAssertNil(rt.workspaceBannerError)
+                        XCTAssertEqual(rt.systemUpdateNote(remedy: running?.remedy), expected, context)
+                        XCTAssertNil(rt.browserUpdateNote, context)
+                        if sample == .movedEmpty && !admitted {
+                            XCTAssertNil(running)
+                            if system {
+                                let note = try XCTUnwrap(rt.systemUpdateNote(remedy: nil))
+                                XCTAssertTrue(note.contains("关机后导出备份，再恢复到新环境"))
+                                XCTAssertTrue(note.contains("仅含配置、Claude Code 和浏览器资料"))
+                            }
+                        }
+                        rt.vmState = .stopped
+                        if !admitted { XCTAssertEqual(reads, 0, context) }
+                        XCTAssertEqual(preparations, admitted ? 1 : 0)
+                        XCTAssertEqual(runs, admitted ? 1 : 0)
+                        XCTAssertEqual(actual, admitted ? latest : source)
+                        XCTAssertFalse(store.transactionPending(id))
+                        XCTAssertEqual(SHA256.hash(data: try Data(contentsOf: disk)), digest)
+                        XCTAssertNil(rt.workspaceBannerError)
+                        XCTAssertNil(rt.upgradeRetryLock)
+                        XCTAssertNil(model.dialog)
+                        if admitted {
+                            XCTAssertEqual(current.effectiveBaseDiskID, system ? AccountUpgrade.legacyDiskID : nil)
+                            XCTAssertEqual(current.baseDiskID, before.baseDiskID)
+                            if !system { XCTAssertEqual(current.browserVersion, latest) }
+                            if sample != .absent {
+                                XCTAssertEqual(getxattr(file.path, "com.cchouse.disk-volume-uuid", nil, 0, 0, 0), 36)
+                            }
+                        } else {
+                            XCTAssertEqual(current, before)
+                            XCTAssertEqual(try Data(contentsOf: file), bytes)
+                            if sample.canRequestGrant {
+                                let count = getxattr(file.path, "com.cchouse.disk-volume-uuid", nil, 0, 0, 0)
+                                let code = errno
+                                XCTAssertEqual(count, -1)
+                                XCTAssertEqual(code, ENOATTR)
+                            }
+                            XCTAssertFalse(FileManager.default.fileExists(atPath: rt.paths.accountDir(id)
+                                .appendingPathComponent("browser-attempt.json").path))
+                            switch sample {
+                            case .movedEmpty:
+                                XCTAssertNil(row)
+                                XCTAssertNil(model.spaceNote(for: rt))
+                                XCTAssertFalse(rt.showsRestorePendingNote)
+                                XCTAssertNil(model.toast)
+                            case .movedInstalled: XCTAssertEqual(row?.remedy, .grantDesktop)
+                            case .replaced, .movedPending: XCTAssertEqual(row?.remedy, .exportBackup)
+                            case .corrupt: XCTAssertEqual(row?.text, "应用状态无法读取")
+                            case .pending: XCTAssertNotNil(row)
+                            default: XCTFail("unexpected block")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testRegistrationStaleBrowserHints() async throws {
+        for (hint, actual) in [(nil, previous), (nil, latest), (latest, previous), (previous, latest)] {
+            let store = try upgradedFixture()
+            var config = try store.load(id)
+            config.browserVersion = hint
+            try FileOps.writeAtomically(config.encoded(), to: store.paths.configFile(id), mode: 0o600)
+            let file = store.paths.accountDesktopAppsFile(id)
+            let record = try XCTUnwrap(DesktopAppRegistration.read(in: store.paths.accountDir(id)))
+            try record.writeRenumberedLegacy(to: file)
+            let rt = try runtime(store)
+            XCTAssertNil(rt.systemUpgradeTarget)
+            XCTAssertNotNil(rt.desktopApps.presentation.grant)
+            var reads = 0
+            rt.readBrowserVersion = { _ in reads += 1; return actual }
+            rt.browserPackagesReady = { _ in XCTFail("registration blocked"); return true }
+            await ordinaryBoot(rt)
+            XCTAssertEqual(reads, 0)
+            XCTAssertNil(rt.systemUpdateNote(remedy: nil))
+            XCTAssertNil(rt.browserUpdateNote)
+            XCTAssertNil(rt.workspaceBannerError)
+            XCTAssertEqual(try store.load(id), config)
         }
     }
 
@@ -791,6 +1055,14 @@ final class AccountUpgradeTests: XCTestCase {
                 throw ProvisioningError.invalidComponents
             }
             await ordinaryBoot(rt)
+            let reason: AccountRuntime.SystemUpdateIssue
+            switch failure {
+            case ComponentDownloader.Failure.invalidCacheEntry: reason = .preparation
+            case is POSIXError, ComponentDownloader.Failure.insufficientDiskSpace: reason = .macSpace
+            default: reason = .download
+            }
+            XCTAssertEqual(rt.systemUpdateNote(remedy: nil), OverviewSpec.systemUpdateNote(reason))
+            XCTAssertNil(rt.browserUpdateNote)
             XCTAssertTrue(rt.canAutoUpgradeSystem)
             XCTAssertFalse(store.transactionPending(id))
             XCTAssertNil(try store.load(id).effectiveBaseDiskID)
@@ -981,6 +1253,7 @@ final class AccountUpgradeTests: XCTestCase {
             firstDone.fulfill()
         }
         await fulfillment(of: [firstDone], timeout: 5)
+        XCTAssertEqual(rt.systemUpdateNote(remedy: nil), OverviewSpec.systemUpdateNote(.guestSpace))
         XCTAssertEqual(rt.lastError, "环境磁盘空间不足，还需 1 GB")
         XCTAssertNil(rt.systemUpgradeSkip)
         XCTAssertEqual(prepareCalls, 1)
@@ -1070,6 +1343,7 @@ final class AccountUpgradeTests: XCTestCase {
             let permit = try XCTUnwrap(rt.beginOperation(.reset))
             defer { rt.finishOperation(permit) }
             try await rt.resetDisks(owner: permit)
+            XCTAssertNil(rt.systemUpdateNote(remedy: nil))
             XCTAssertNil(rt.systemUpgradeSkip)
         }
 
@@ -1095,6 +1369,7 @@ final class AccountUpgradeTests: XCTestCase {
                 firstDone.fulfill()
             }
             await fulfillment(of: [firstDone], timeout: 5)
+            XCTAssertEqual(rt.systemUpdateNote(remedy: nil), OverviewSpec.systemUpdateNote(.installation))
             XCTAssertEqual(rt.systemUpgradeSkip, .failed, name)
             XCTAssertEqual(prepareCalls, 1, name)
 
@@ -1224,6 +1499,7 @@ final class AccountUpgradeTests: XCTestCase {
             }
             await fulfillment(of: [done], timeout: 5)
             XCTAssertEqual(downloads, attempt)
+            XCTAssertNil(rt.systemUpdateNote(remedy: nil))
             XCTAssertEqual(runs, attempt - 1)
             XCTAssertNil(rt.systemUpgradeSkip)
             XCTAssertEqual(try store.load(id).effectiveBaseDiskID, attempt == 1 ? nil : AccountUpgrade.legacyDiskID)

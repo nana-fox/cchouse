@@ -1088,6 +1088,71 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCancelledUpdateOnlyWaitsForEnabledServicesAndWarnsIfUnconfirmed() async throws {
+        for restored in [true, false] {
+            let paths = try paths()
+            let artifacts = store(paths)
+            let (old, _) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true)
+            let model = try updateModel(in: paths)
+            defer { model.shutdownControl() }
+            model.plugins = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+            let catalog = ExtensionsCatalog(model: model)
+            let accounts = model.runtimes.sorted { $0.id < $1.id }
+            let first = try XCTUnwrap(accounts.first)
+            let second = try XCTUnwrap(accounts.last)
+            for rt in accounts {
+                _ = try await model.plugins.enable(old.id, selection: .init(accountFlag: rt.id.rawValue))
+            }
+            let a = PluginTestService(), b = PluginTestService()
+            defer { a.stop(first); b.stop(second) }
+            try await a.start(first, entry: old)
+            try await b.start(second, entry: old)
+            let disable = Task { @MainActor in
+                try await model.plugins.disable(old.id, selection: .init(accountFlag: first.id.rawValue))
+            }
+            defer { disable.cancel() }
+            let stop = try await a.nextSync()
+            try a.acknowledge(stop, in: first, id: old.id, running: false)
+            _ = try await disable.value
+            let disabled = try await a.nextSync()
+            try a.acknowledge(disabled, in: first, id: old.id, running: false)
+            XCTAssertFalse(first.plugins.proxy.forwarding(old.id))
+
+            model.sheet = .extensions
+            catalog.update(old.id)
+            defer { catalog.cancelDownload(old.id) }
+            XCTAssertNotNil(catalog.updating[old.id])
+            // Even the disabled service needs a stop proof before replacing its files.
+            let proof = try await a.nextSync()
+            XCTAssertEqual(proof["stop_ids"] as? [String], [old.id])
+            try a.acknowledge(proof, in: first, id: old.id, running: false)
+            let pending = try await b.nextSync()
+            XCTAssertEqual(pending["stop_ids"] as? [String], [old.id])
+            catalog.cancelDownload(old.id)
+            let idle = try await a.nextSync()
+            XCTAssertTrue(try XCTUnwrap(idle["plugins"] as? [[String: Any]]).isEmpty)
+            let retry = try await b.nextSync()
+            XCTAssertEqual((retry["plugins"] as? [[String: Any]])?.first?["version"] as? String, old.version)
+            if restored { try b.acknowledge(retry, in: second, id: old.id, running: true) }
+            let deadline = ContinuousClock.now + .seconds(4)
+            while catalog.updating[old.id] != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(catalog.updating[old.id])
+            XCTAssertFalse(first.plugins.proxy.forwarding(old.id))
+            XCTAssertEqual(second.plugins.proxy.forwarding(old.id), restored)
+            XCTAssertEqual(model.plugins.library?.plugins, [old])
+            if restored {
+                XCTAssertNil(catalog.notice)
+            } else {
+                let notice = try XCTUnwrap(catalog.notice)
+                XCTAssertEqual(notice.color, Palette.amber)
+                XCTAssertEqual(notice.text, "更新已取消，尚未确认旧版恢复，请检查扩展状态。")
+            }
+        }
+    }
+
+    @MainActor
     func testUpgradeEntryPreviouslyStartedServiceStillNeedsStopProof() async throws {
         let paths = try paths()
         let artifacts = store(paths)

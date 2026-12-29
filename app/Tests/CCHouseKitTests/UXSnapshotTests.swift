@@ -2410,6 +2410,48 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testRenderOverviewMaintenanceNotes() throws {
+        var account = fixtureAccount(.hostDirect)
+        account.baseVersion = "13.20261204.1"
+        account.baseDiskSHA256 = String(repeating: "a", count: 64)
+        let (model, root) = try makeModel(readyBase: true, account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/runtime-manifest.json")
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: file))
+        rt.upgradeManifest = { manifest }
+        let target = try XCTUnwrap(rt.systemUpgradeTarget)
+        let browser = try XCTUnwrap(AccountUpgrade(manifest: manifest, paths: rt.paths, id: rt.id).browserTarget)
+        model.tab = .overview
+        func render(_ state: String) throws {
+            for dark in [false, true] {
+                let suffix = dark ? "-dark" : "-light"
+                try shot("overview-maintenance-\(state)-wide\(suffix)", RootView(), model: model,
+                         canvas: CGSize(width: 1180, height: 700), dark: dark)
+                try shot("overview-maintenance-\(state)-minimum\(suffix)", RootView(), model: model,
+                         canvas: CGSize(width: 940, height: 600), dark: dark)
+            }
+        }
+        rt.systemUpdateIssue = (target, .modified)
+        rt.browserUpdateIssue = (.init(source: "156.0.8078.114-1~deb13u1", target: browser), .blocked)
+        XCTAssertNotNil(rt.systemUpdateNote(remedy: nil))
+        XCTAssertNotNil(rt.browserUpdateNote)
+        try render("both")
+
+        rt.browserUpdateIssue = (.init(source: "156.0.8078.114-1~deb13u1", target: browser), .macSpace)
+        XCTAssertTrue(try XCTUnwrap(rt.browserUpdateNote).contains("24 小时"))
+        try render("browser-space")
+
+        try Data("fixture".utf8).write(to: rt.paths.disk(rt.id))
+        try MaintenanceRegistrationSample.movedEmpty.prepare(rt)
+        rt.browserUpdateIssue = nil
+        rt.systemUpdateIssue = (target, .diskMismatch)
+        XCTAssertFalse(model.desktopRowVisible(for: rt))
+        XCTAssertNotNil(rt.systemUpdateNote(remedy: nil))
+        try render("registration")
+    }
+
     func testRenderOverviewShots() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
