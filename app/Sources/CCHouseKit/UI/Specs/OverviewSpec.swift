@@ -104,9 +104,9 @@ extension OverviewSpec {
         case .modified:
             "系统组件未更新，系统文件检查未通过。请联系支持核对改动。"
         case .macSpace:
-            "系统组件未更新，Mac 空间不足。请清理 Mac 上的文件。"
+            "系统组件未更新，Mac 空间不足。请清理 Mac 上的文件后启动或重启环境。"
         case .guestSpace:
-            "系统组件未更新，环境空间不足。请在环境内清理文件。"
+            "系统组件未更新，环境空间不足。请启动环境清理文件，再重启环境。"
         case .download:
             "系统组件未更新，下载失败。请检查网络后重启环境。"
         case .preparation:
