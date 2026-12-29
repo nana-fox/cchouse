@@ -92,6 +92,7 @@ struct DesktopAppRowSpec: Equatable {
     let exit: Exit
     let red: Bool
     let help: String?
+    var canUpdate = false
 
     static func derive(_ f: Facts) -> Self {
         let exit: Exit = if f.work == .exiting { .progress }
@@ -176,7 +177,11 @@ struct DesktopAppRowSpec: Equatable {
             let status = f.hasWindow ? "运行中" : "后台运行中"
             return row(f.update ? "退出后可更新" : status, .current)
         }
-        if f.update { return row("有可用更新", .chooseUpdate) }
+        if f.update {
+            var result = row("有可用更新", .current)
+            result.canUpdate = true
+            return result
+        }
         if f.stopped { return row("环境已关机", f.installed ? .current : .firstInstall) }
         if f.installed { return row("未运行", .current) }
         return row(f.reinstall ? "打开时重新安装" : "打开时安装", .firstInstall)

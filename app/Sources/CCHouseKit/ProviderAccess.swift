@@ -27,7 +27,7 @@ struct ProviderAccess {
     func read(_ action: ProviderQuery, from rt: AccountRuntime,
               current: @MainActor () -> Bool) async throws -> ProviderDirectory {
         guard matches(rt), current() else { throw ProviderReadError.unavailable }
-        guard key.supported else { throw ProviderReadError.unsupported }
+        guard key.supported else { throw ProviderReadError.environmentUnsupported }
         let request = GuestPluginProtocol.Management(pluginID: "magpie", instanceID: key.instance, action: action)
         let directory = try await rt.guest.providers(request, admit: admit)
         try Task.checkCancellation()
@@ -40,6 +40,6 @@ struct ProviderAccess {
             }
             return .init(id: provider.id, name: provider.name, kind: kind, models: provider.modelCount)
         }
-        return ProviderDirectory(complete: directory.complete, rows: rows, total: directory.total)
+        return ProviderDirectory(complete: directory.complete, rows: rows, total: directory.total, models: directory.models)
     }
 }

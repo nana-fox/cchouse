@@ -1023,6 +1023,34 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     #if DEBUG
     @MainActor
+    func testUpgradeEntryPreviouslyStartedServiceStillNeedsStopProof() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let first = try XCTUnwrap(model.runtimes.first)
+        let other = try XCTUnwrap(model.runtimes.last)
+        for rt in [first, other] {
+            _ = try await manager.enable(old.id, selection: .init(accountFlag: rt.id.rawValue))
+        }
+        let service = PluginTestService()
+        defer { service.stop(first) }
+        try await service.start(first, entry: old)
+        for enabled in [false, nil] as [Bool?] {
+            var settings = AccountPluginSettings()
+            settings.plugins[old.id] = enabled.map { .init(enabled: $0) }
+            try settings.write(first.id, in: paths)
+            do {
+                try await manager.update(old.id, from: index, appVersion: "1.0.0", stopTimeout: .milliseconds(40))
+                return XCTFail("Old process may still be running after disabled or removed intent")
+            } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion) }
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        }
+    }
+
+    @MainActor
     func testUpdateStopTimeoutDiscardsStagedArtifactAndReleasesPermits() async throws {
         let paths = try paths()
         let artifacts = store(paths)
@@ -1161,6 +1189,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let local = PluginLibrary.Entry(manifest: manifest, sha256: old.sha256, treeSHA256: old.treeSHA256,
                                        source: .local, now: Self.fixedNow)
         XCTAssertFalse(entry.canUpdate(local, appVersion: "1.10.0"))
+        XCTAssertNil(LocalReplacement(local, entry, appVersion: "1.9.9"))
         let sameHash = PluginLibrary.Entry(manifest: manifest, sha256: entry.sha256, treeSHA256: old.treeSHA256,
                                           source: .official, now: Self.fixedNow)
         XCTAssertFalse(entry.canUpdate(sameHash, appVersion: "1.10.0"))
@@ -1191,6 +1220,176 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testUpgradeEntryLocalReplacementBindsBothArtifacts() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, local: true)
+        let target = try XCTUnwrap(index.plugins.first)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let bytes = try Data(contentsOf: paths.pluginLibraryFile)
+        XCTAssertFalse(manager.isRunning(old.id))
+        let catalog = model.extensionsCatalog
+        catalog.artifactsOverride = artifacts
+        XCTAssertFalse(catalog.hasKnownUpdate(old.id))
+        model.plugins.didAcceptIndex(index)
+        XCTAssertTrue(catalog.hasKnownUpdate(old.id))
+        XCTAssertFalse(target.canUpdate(old, appVersion: "1.0.0"))
+        await assertFailure(.alreadyInstalled) {
+            try await manager.update(old.id, from: index, appVersion: "1.0.0")
+        }
+        let approval = try XCTUnwrap(LocalReplacement(old, target, appVersion: "1.0.0"))
+        XCTAssertEqual(approval.title, "把「Hello HTTP」换成官方版？")
+        XCTAssertTrue(approval.message.contains("手动安装的 0.2.0 将换成官方版 0.10.0"))
+        for version in ["0.1.0", old.version, target.version] {
+            let raw = try signed(payload(Data([4]), serial: 3, version: version))
+            let candidate = try XCTUnwrap(PluginIndex.verify(raw, keys: [signingKey.publicKey], now: Self.fixedNow).plugins.first)
+            let other = LocalReplacement(old, candidate, appVersion: "1.0.0")
+            if version != target.version { XCTAssertNil(other); continue }
+            let wrong = try XCTUnwrap(other)
+            await assertFailure(.indexUpdated) {
+                try await manager.update(old.id, from: index, appVersion: "1.0.0", confirmed: wrong)
+            }
+        }
+        XCTAssertTrue(try Data(contentsOf: paths.pluginLibraryFile) == bytes)
+        for field in ["sha256", "tree_sha256", "version", "state", "source"] {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            var entries = try XCTUnwrap(object["plugins"] as? [[String: Any]])
+            entries[0][field] = ["version": "0.1.0", "state": "removing", "source": "official"][field]
+                ?? String(repeating: "c", count: 64)
+            object["plugins"] = entries
+            try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: object), to: paths.pluginLibraryFile, mode: 0o600)
+            await assertFailure(.indexUpdated) {
+                try await manager.update(old.id, from: index, appVersion: "1.0.0", confirmed: approval)
+            }
+            manager.cancelRecovery()
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        }
+        try FileOps.writeAtomically(bytes, to: paths.pluginLibraryFile, mode: 0o600)
+        _ = try await artifacts.acceptSignedIndex(signed(payload(Data([1]), serial: 3)))
+        await assertFailure(.indexUpdated) {
+            try await manager.update(old.id, from: index, appVersion: "1.0.0", confirmed: approval)
+        }
+        XCTAssertTrue(try Data(contentsOf: paths.pluginLibraryFile) == bytes)
+    }
+
+    private enum Outcome: CaseIterable {
+        case success, download, corrupt, incompatible, cancel, stop, quit, write, rollback, uncertain, disconnect
+    }
+
+    @MainActor
+    func testUpgradeEntryLocalReplacementPreservesOriginalConnection() async throws {
+        for outcome in Outcome.allCases {
+            do { try await exerciseReplacement(outcome) }
+            catch { XCTFail("Replacement scenario \(outcome) threw \(error)") }
+        }
+    }
+
+    @MainActor
+    private func exerciseReplacement(_ outcome: Outcome) async throws {
+        let paths = try paths()
+        var artifacts = store(paths, downloadRetryDelays: [])
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true,
+                                                           replacementSupportsHost: outcome != .incompatible, local: true)
+        let target = try XCTUnwrap(index.plugins.first)
+        let approval = try XCTUnwrap(LocalReplacement(old, target, appVersion: "1.0.0"))
+        let home = paths.root.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let host = PluginHostActivation(paths: paths, home: home)
+        let model = try updateModel(in: paths, hostActivation: host)
+        defer { model.shutdownControl() }
+        let writer = artifacts
+        if [.write, .rollback, .uncertain].contains(outcome) {
+            artifacts.writeLibraryForTesting = { library, directory in
+                if outcome == .write || (outcome == .uncertain && library.plugins == [old]) {
+                    throw PluginStoreError.storeUnavailable
+                }
+                try writer.writeLibrary(library, in: directory)
+                if library.plugins != [old] { throw PluginStoreError.storeUnavailable }
+            }
+        }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let rt = try XCTUnwrap(model.runtimes.first)
+        _ = try await PluginTestService.seedActivation(manager, model: model, id: old.id,
+                                                       selection: .init(accountFlag: rt.id.rawValue))
+        let secrets = PluginSecrets(paths: paths)
+        let credential = try XCTUnwrap(secrets.load(rt.id, plugin: old.id))
+        let files = [home.appendingPathComponent(".claude/settings.json"), paths.pluginHostActivationFile,
+                     paths.accountPluginsFile(rt.id)]
+        let before = try files.map { try Data(contentsOf: $0) }
+        let library = try Data(contentsOf: paths.pluginLibraryFile)
+        if outcome == .download { FixtureProtocol.handle = { _ in .init(status: 404, body: Data()) } }
+        if outcome == .corrupt { FixtureProtocol.handle = { _ in .init(body: Data(repeating: 0, count: target.size)) } }
+        if outcome == .stop {
+            let other = try XCTUnwrap(model.runtimes.last)
+            _ = try await manager.enable(old.id, selection: .init(accountFlag: other.id.rawValue))
+            other.setVMStateForTesting(.running)
+        }
+        let job = Task { @MainActor in
+            try await manager.update(old.id, from: index, appVersion: "1.0.0", confirmed: approval,
+                                     stopTimeout: .milliseconds(50)) {
+                if outcome == .cancel { withUnsafeCurrentTask { $0?.cancel() } }
+                if outcome == .quit { model.stopAll {} }
+                if outcome == .disconnect { _ = try? manager.unuse() }
+                if outcome == .incompatible { XCTFail("Should reject before stopping") }
+            }
+        }
+        let success = outcome == .success || outcome == .disconnect
+        do {
+            let item = try await job.value
+            XCTAssertTrue(success, "\(outcome)")
+            XCTAssertEqual(item.source, .official)
+            XCTAssertEqual(item.sha256, target.sha256)
+        } catch {
+            XCTAssertFalse(success, "\(outcome)")
+            switch outcome {
+            case .incompatible: XCTAssertEqual(error as? PluginManager.UpdateFailure, .activeHostInterfaceUnavailable)
+            case .download: XCTAssertEqual(error as? PluginStoreError, .invalidDownload)
+            case .corrupt: XCTAssertEqual(error as? PluginStoreError, .pluginInvalid)
+            case .uncertain: XCTAssertNil(manager.library)
+            case .quit: XCTAssertTrue(model.isQuitting)
+            case .cancel: XCTAssertTrue(job.isCancelled)
+            default: XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion)
+            }
+        }
+        XCTAssertEqual(try artifactExists(old.sha256, in: paths), !success)
+        XCTAssertEqual(try artifactExists(target.sha256, in: paths), success || outcome == .uncertain)
+        if outcome == .disconnect {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
+            return
+        }
+        XCTAssertTrue(try files.map { try Data(contentsOf: $0) } == before)
+        XCTAssertTrue(try secrets.load(rt.id, plugin: old.id) == credential)
+        if outcome == .uncertain || outcome == .quit {
+            var failures = [Error]()
+            // Quitting closes account writes on the old store. Launch uses a fresh one.
+            let reopened = AccountStore(paths: paths, secrets: model.store.secrets, hostActivation: host)
+            try reopened.prepareDirectories()
+            PluginManager.recoverAtLaunch(store: reopened, failures: &failures)
+            XCTAssertTrue(failures.isEmpty, "\(outcome)")
+            XCTAssertTrue(try files.map { try Data(contentsOf: $0) } == before)
+            XCTAssertTrue(try secrets.load(rt.id, plugin: old.id) == credential)
+            XCTAssertEqual(reopened.pluginLibrary?.plugins.first?.sha256, outcome == .quit ? old.sha256 : target.sha256)
+            XCTAssertEqual(try artifactExists(old.sha256, in: paths), outcome == .quit)
+            if outcome == .quit { return }
+            _ = try manager.list()
+        } else if !success {
+            XCTAssertEqual(manager.library?.plugins, [old])
+            if outcome != .rollback { XCTAssertTrue(try Data(contentsOf: paths.pluginLibraryFile) == library) }
+        }
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        try await service.start(rt, entry: XCTUnwrap(manager.library?.plugins.first))
+        let proxy = rt.plugins.proxy
+        let probe = PluginConnectionTest(credential: credential, proxy: proxy,
+                                         revision: try XCTUnwrap(proxy.revision(for: credential)))
+        let modelID = try PluginConnectionTest.chooseModel(await probe.request(deadline: .now + .seconds(3)))
+        try PluginConnectionTest.verifyAnswer(await probe.request(model: modelID, deadline: .now + .seconds(3)))
+        XCTAssertEqual(service.counts.1, 1)
+    }
+
+    @MainActor
     private func updateModel(in paths: CCHPaths, hostActivation: PluginHostActivation? = nil) throws -> AppModel {
         _ = NSApplication.shared
         let accountStore = AccountStore(paths: paths, secrets: MemorySecretStore())
@@ -1203,11 +1402,12 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     private func officialUpdateFixture(_ paths: CCHPaths, artifacts: PluginArtifactStore,
                                        minAppVersion: String? = nil, originalSupportsHost: Bool = false,
-                                       replacementSupportsHost: Bool = false) async throws -> (PluginLibrary.Entry, PluginIndex) {
-        let (_, archive) = try makeArchive(in: paths, version: "0.2.0", supportsHost: originalSupportsHost)
+                                       replacementSupportsHost: Bool = false, local: Bool = false) async throws -> (PluginLibrary.Entry, PluginIndex) {
+        let (url, archive) = try makeArchive(in: paths, version: "0.2.0", supportsHost: originalSupportsHost)
         FixtureProtocol.handle = { _ in .init(body: archive) }
         let index = try await artifacts.acceptSignedIndex(signed(payload(archive, serial: 1, version: "0.2.0")))
-        let item = try await artifacts.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        let item = local ? try await artifacts.addLocal(url)
+            : try await artifacts.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
         let (_, update) = try makeArchive(in: paths, manifestEntry: "bin/hello-http-next", executablePath: "bin/hello-http-next",
                                           version: "0.10.0",
                                           name: "Hello HTTP Next", description: "新版示例", supportsHost: replacementSupportsHost)

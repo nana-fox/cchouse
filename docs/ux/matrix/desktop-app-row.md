@@ -72,7 +72,7 @@
 | window | 1 | 运行中 | — | — | — | current | available | 0 |
 | window-update | 1 | 退出后可更新 | — | — | — | current | available | 0 |
 | windowless-update | 1 | 退出后可更新 | — | — | — | current | available | 0 |
-| update | 1 | 有可用更新 | — | — | — | chooseUpdate | hidden | 0 |
+| update | 1 | 有可用更新 | — | 更新… | — | current | hidden | 0 |
 | shutdown-open | 1 | 环境已关机 | — | — | — | current | hidden | 0 |
 | cached | 0 | 打开时安装 | — | — | — | firstInstall | hidden | 0 |
 | reinstall | 1 | 打开时重新安装 | — | — | — | firstInstall | hidden | 0 |

@@ -10,7 +10,7 @@ final class ProviderSnapshotTests: XCTestCase {
         let rows = [ProviderDirectory.Row(id: "a", name: "Claude Code", kind: .subscription, models: nil),
                     ProviderDirectory.Row(id: "b", name: "Anthropic", kind: .api, models: 3)]
         let known = ProviderDirectory(complete: true, rows: rows, total: 2)
-        let empty = ProviderDirectory(complete: true, rows: [], total: 0)
+        let empty = ProviderDirectory(complete: true, rows: [], total: 0, models: .empty)
         return [
             ("正在检测", .init(loading: true)),
             ("确认空", .init(directory: empty)),
@@ -24,6 +24,9 @@ final class ProviderSnapshotTests: XCTestCase {
             ("首次失败", .init(notice: "刷新失败")),
             ("空列表后刷新失败，提示已消失", .init()),
             ("旧版本", .init(unsupported: true)),
+            ("有兼容更新", .init(unsupported: true, updateAvailable: true)),
+            ("环境组件旧", .init(unsupported: true, environmentUnsupported: true)),
+            ("无供应商但模型可用", .init(directory: .init(complete: true, rows: [], total: 0, models: .available))),
         ]
     }
 
@@ -33,15 +36,16 @@ final class ProviderSnapshotTests: XCTestCase {
 
         由 ProviderSnapshotTests 生成。仅在服务运行且可通信时显示。
 
-        | 情况 | 主状态 | 列表 | 右侧刷新 | 反馈 |
-        | --- | --- | --- | --- | --- |
+        | 情况 | 主状态 | 列表 | 右侧操作 | 反馈 | 新接入 |
+        | --- | --- | --- | --- | --- | --- |
 
         """
         for (name, display) in cases {
             let entries = display.rows.map { $0.name + " " + $0.detail }.joined(separator: "、")
-            let button = display.unsupported ? "隐藏" : (display.canRefresh ? "可用" : "转圈，禁用")
+            let button = display.actionTitle ?? (display.canRefresh ? "刷新" : "转圈，禁用")
             let feedback = display.notice == display.title && display.notice != nil ? "勾号" : display.feedback ?? "—"
-            matrix += "| \(name) | \(display.title) | \(entries.isEmpty ? "—" : entries) | \(button) | \(feedback) |\n"
+            let access = display.blocks(.init(isOn: false)) ? "识别到供应商后可接入。" : "照常"
+            matrix += "| \(name) | \(display.title) | \(entries.isEmpty ? "—" : entries) | \(button) | \(feedback) | \(access) |\n"
         }
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../docs/ux/matrix/providers.md").standardizedFileURL
@@ -118,12 +122,26 @@ final class ProviderSnapshotTests: XCTestCase {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
         let id = try XCTUnwrap(AccountID("demo"))
         let config = AccountConfig(id: id, displayName: "示例环境", macAddress: "02:11:22:33:44:55",
-                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+                                   cpus: 2, memoryMiB: 2048, network: .fixedNode,
+                                   proxy: .init(mode: "single", proto: "socks5", endpointLabel: "示例",
+                                                keychainRef: AccountConfig.keychainRef(for: id)), machineIdB64: "AAAA")
         _ = try store.save(config)
         let model = try AppModel(paths: store.paths, secrets: store.secrets, hostActivation: activation)
         defer { model.shutdownControl() }
         model.selectedID = id
         let rt = try XCTUnwrap(model.selected)
+        let manifest = try PluginManifest.decode(Data(#"""
+        {"schema":0,"id":"magpie","name":"Magpie","version":"0.1.6069","arch":"linux-arm64",
+         "entry":"bin/magpie","health":{"path":"/healthz"},"capabilities":["http"],
+         "http":{"methods":["GET"],"path_prefixes":["/v1/"],"response_types":["text/plain"]}}
+        """#.utf8))
+        let digest = String(repeating: "a", count: 64)
+        model.store.pluginLibrary?.plugins = [.init(manifest: manifest, sha256: digest, treeSHA256: digest,
+                                                    source: .local, now: Date())]
+        var settings = AccountPluginSettings()
+        settings.plugins["magpie"] = .init(enabled: false)
+        try settings.write(rt.id, in: paths)
+        rt.plugins.refreshListeners()
         let output = ProcessInfo.processInfo.environment["CCH_PROVIDER_SHOTS"]
         let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 940, height: 600),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -134,6 +152,9 @@ final class ProviderSnapshotTests: XCTestCase {
         defer { window.close() }
         for dark in [false, true] {
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            model.extensionsCatalog.beginSheetSession(target: rt)
+            rt.config = config
+            model.desktopPreview = .init(account: rt.id, installed: true, window: false)
             let states = cases.map { ($0.0, Optional($0.1), PluginPhase.running) }
                 + [("服务未运行", nil, .stopped), ("环境未开", nil, .waitingVM), ("网络暂停", nil, .paused)]
             for (name, display, phase) in states {
@@ -156,26 +177,93 @@ final class ProviderSnapshotTests: XCTestCase {
                         .frame(maxWidth: 680).padding(32).frame(maxWidth: .infinity)
                     }.background(Palette.canvas)
                 }
-                let host = NSHostingView(rootView: view.environmentObject(model)
+                try render(view, name: name, dark: dark)
+            }
+            let app = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
+                                                    version: "2.0.0", description: nil)
+            let item = ExtensionsSheetSpec.IndexItem(id: "magpie", name: "Magpie", version: "0.1.6071", description: nil)
+            let desktop = DesktopAppRowSpec.derive(.init(installed: true, update: true))
+            let overview = NavigationSplitView {
+                SidebarView().navigationSplitViewColumnWidth(min: 168, ideal: 184, max: 250)
+            } detail: {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        NodeCard(rt: rt, compact: false)
+                        ClaudeCard(rt: rt, compact: false)
+                        FoldersCard(rt: rt)
+                        ExtensionsCard(rt: rt, preview: .rows([]), application: ("Claude", desktop))
+                    }.padding(20)
+                }.background(Palette.canvas)
+            }
+            try render(overview, name: "概览更新", dark: dark)
+            for (name, local, hasKey) in [("手动安装", true, true), ("官方更新", false, true),
+                                          ("尚未安装", true, false), ("离线", true, false)] {
+                let offline = name == "离线"
+                if !hasKey { model.extensionsCatalog.endSheetSession() }
+                if offline {
+                    rt.config.network = .offline
+                    rt.config.proxy = nil
+                    model.desktopPreview = nil
+                }
+                let services = ExtensionsSheetSpec.derive(
+                    listing: .loaded([item]),
+                    library: [.init(id: item.id, name: item.name, version: "0.1.6069", description: nil, local: local)],
+                    updateVersions: [item.id: item.version],
+                    account: .init(name: config.displayName,
+                                   access: offline ? .disallowed(ExtensionsSheetSpec.networkRequiredHelp) : .allowed,
+                                   installedPluginIDs: hasKey ? [item.id] : []))
+                let apps = DesktopExtensionsCatalog.spec(
+                    listing: .loaded([app]),
+                    library: hasKey ? [.init(id: app.id, name: app.name, version: "1.0.0", description: nil, local: false)] : [],
+                    account: .init(state: hasKey ? .update(current: "1.0.0", target: app.version)
+                                     : offline ? .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false)
+                                     : .notCached))
+                let sheet = ExtensionsSheet(catalog: model.extensionsCatalog, preview: services, applicationPreview: apps)
+                // Render the actual sheet in a separate host so its window sizer never resizes the parent.
+                let panel = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 456, height: 340),
+                                     styleMask: .borderless, backing: .buffered, defer: false)
+                panel.isReleasedWhenClosed = false
+                panel.ignoresMouseEvents = true
+                panel.appearance = window.appearance
+                panel.animationBehavior = .none
+                defer { panel.close() }
+                let content = NSHostingView(rootView: sheet.environmentObject(model)
                     .environment(\.colorScheme, dark ? .dark : .light))
-                host.appearance = window.appearance
-                window.contentView = host
-                window.setContentSize(NSSize(width: 940, height: 600))
-                window.orderBack(nil)
-                RunLoop.current.run(until: Date().addingTimeInterval(output == nil ? 0.035 : 0.2))
-                let frame = try XCTUnwrap(host.superview)
-                frame.layoutSubtreeIfNeeded()
-                window.displayIfNeeded()
-                let rep = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
-                frame.effectiveAppearance.performAsCurrentDrawingAppearance {
-                    frame.cacheDisplay(in: frame.bounds, to: rep)
-                }
-                let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                XCTAssertGreaterThan(png.count, 5000)
-                if let output {
-                    let file = (dark ? "深色-" : "浅色-") + name + ".png"
-                    try png.write(to: URL(fileURLWithPath: output).appendingPathComponent(file))
-                }
+                panel.contentView = content
+                content.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+                content.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+                content.cacheDisplay(in: content.bounds, to: bitmap)
+                let image = NSImage(size: content.bounds.size)
+                image.addRepresentation(bitmap)
+                try render(OverviewView(rt: rt).overlay {
+                    Color.black.opacity(0.22)
+                    Image(nsImage: image).background(Palette.canvas).clipShape(RoundedRectangle(cornerRadius: 14))
+                }, name: name, dark: dark)
+            }
+        }
+
+        func render<V: View>(_ view: V, name: String, dark: Bool) throws {
+            let host = NSHostingView(rootView: view.environmentObject(model)
+                .environment(\.colorScheme, dark ? .dark : .light))
+            host.appearance = window.appearance
+            window.contentView = host
+            window.setContentSize(NSSize(width: 940, height: 600))
+            window.orderBack(nil)
+            RunLoop.current.run(until: Date().addingTimeInterval(output == nil ? 0.035 : 0.2))
+            let frame = try XCTUnwrap(host.superview)
+            frame.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            let rep = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+            frame.effectiveAppearance.performAsCurrentDrawingAppearance {
+                frame.cacheDisplay(in: frame.bounds, to: rep)
+            }
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(png.count, 5000)
+            if let output {
+                let file = (dark ? "深色-" : "浅色-") + name + ".png"
+                try png.write(to: URL(fileURLWithPath: output).appendingPathComponent(file))
             }
         }
     }

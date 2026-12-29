@@ -743,6 +743,18 @@ final class DesktopAppCoordinator {
         return DesktopFirstInstallTarget(name: row.name, selection: selection, needsSystemUpgrade: needsSystemUpgrade)
     }
 
+    func availableUpdate(for rt: AccountRuntime) -> DesktopOpenPrompt? {
+        guard model.selected === rt, model.runtime(rt.id) === rt, model.dialog == nil, !model.isQuitting,
+              rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
+              desktopRow(for: rt)?.spec.canUpdate == true else { return nil }
+        return desktopOpenPrompt(for: rt)
+    }
+
+    func requestDesktopUpdate(_ rt: AccountRuntime) {
+        guard model.sheet == nil, let prompt = availableUpdate(for: rt) else { return }
+        model.dialog = .desktopOpen(prompt)
+    }
+
     func requestDesktopOpen(_ rt: AccountRuntime) {
         guard model.selected === rt, model.sheet == nil, model.dialog == nil, !model.isQuitting,
               let row = desktopRow(for: rt) else { return }
@@ -793,10 +805,10 @@ final class DesktopAppCoordinator {
         if let target = currentFirstInstallTarget(for: rt) {
             return firstInstall(target, currentVersion: version, allowCurrent: allowCurrent)
         }
-        guard let row = desktopRow(for: rt), row.spec.open == .chooseUpdate,
+        guard let row = desktopRow(for: rt), row.spec.open == .chooseUpdate || row.spec.canUpdate,
               let selection = desktopSelection(for: rt) else { return nil }
         return .init(runtime: rt, name: row.name, selection: selection,
-                     kind: .chooseUpdate, currentVersion: version, allowCurrent: allowCurrent,
+                     kind: .chooseUpdate, currentVersion: version, allowCurrent: allowCurrent && !row.spec.canUpdate,
                      sourceVM: rt.vmState == .running ? rt.readyVM : nil)
     }
 
@@ -838,7 +850,8 @@ final class DesktopAppCoordinator {
             guard stillDescribesCurrentState(prompt) else { return }
         }
         let row = desktopRow(for: rt)
-        let rowMatches = prompt.clearsUpgradeSkip ? row?.spec.remedy == .retryUpgrade : row?.spec.open == prompt.kind
+        let rowMatches = prompt.clearsUpgradeSkip ? row?.spec.remedy == .retryUpgrade :
+            (row?.spec.open == prompt.kind || (prompt.kind == .chooseUpdate && row?.spec.canUpdate == true && !prompt.allowCurrent))
         guard model.selected === rt, model.sheet == nil, !model.isQuitting else { return }
         guard rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
               desktopPresentation(for: rt).installed?.version == prompt.currentVersion,
@@ -863,7 +876,7 @@ final class DesktopAppCoordinator {
             openDesktop(rt, replacing: prompt.selection, restartForDesktop: prompt.needsRestart,
                         expectSystemUpgrade: prompt.needsSystemUpgrade, grant: prompt.grant)
         } else {
-            guard let version = desktopPresentation(for: rt).installed?.version,
+            guard prompt.allowCurrent, let version = desktopPresentation(for: rt).installed?.version,
                   model.store.desktopCatalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: version) }) == false
             else { return }
             openDesktop(rt, replacing: nil)

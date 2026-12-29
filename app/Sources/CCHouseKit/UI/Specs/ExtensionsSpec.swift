@@ -81,6 +81,8 @@ struct ExtensionsSheetSpec: Equatable {
         case removing
         case resumeRemoval
         case update
+        case replaceLocal(install: Bool)
+        case updateApplication
         case updating(String)
         case updateRequired
         case unsupported
@@ -103,6 +105,8 @@ struct ExtensionsSheetSpec: Equatable {
             case .removing: return ExtensionsSheetSpec.removing
             case .resumeRemoval: return "继续移除"
             case .update: return "更新"
+            case .replaceLocal: return "换成官方版…"
+            case .updateApplication: return "更新…"
             case .updating(let progress): return "正在更新 \(progress)"
             case .updateRequired: return "检查更新"
             case .unsupported: return ""
@@ -116,8 +120,14 @@ struct ExtensionsSheetSpec: Equatable {
             }
         }
 
-        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update || action == .updateRequired }
-        var secondaryActionTitle: String? { action == .update ? "移除" : nil }
+        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || secondaryActionTitle != nil || action == .updateRequired }
+        var secondaryActionTitle: String? {
+            switch action {
+            case .replaceLocal(true): "安装"
+            case .update, .replaceLocal(false), .updateApplication: "移除"
+            default: nil
+            }
+        }
     }
 
     /// Account-mode subtitle (`安装到「<显示名称>」`); nil in 0-account global mode.
@@ -163,11 +173,11 @@ struct ExtensionsSheetSpec: Equatable {
             } else if let progress = updating[item.id] {
                 (action, version) = (.updating(progress), updateVersion.map { "\(item.version) → \($0)" } ?? item.version)
             } else if let updateVersion {
-                (action, version) = (.update, "\(item.version) → \(updateVersion)")
+                (action, version) = (item.local ? .replaceLocal(install: false) : .update, "\(item.version) → \(updateVersion)")
             } else {
                 (action, version) = (.remove, item.version)
             }
-            return Row(id: item.id, name: item.name, detail: detail(version, item.description), badge: badge, action: action)
+            return Row(id: item.id, name: item.name, detail: detail(version, updateVersion == nil ? item.description : nil), badge: badge, action: action)
         }
 
         func accountRow(id: String, name: String, version: String, description: String?,
@@ -189,7 +199,7 @@ struct ExtensionsSheetSpec: Equatable {
             }
             if let installed, let progress = updating[id] {
                 let shownVersion = updateVersion.map { "\(installed.version) → \($0)" } ?? installed.version
-                return Row(id: id, name: name, detail: detail(shownVersion, installed.description),
+                return Row(id: id, name: name, detail: detail(shownVersion, nil),
                            badge: badge, action: .updating(progress))
             }
             if let progress = installing[id] {
@@ -219,13 +229,13 @@ struct ExtensionsSheetSpec: Equatable {
                            detail: detail(installed?.version ?? version, networkRequired),
                            badge: badge, action: .installDisabled(reason))
             }
+            let hasKey = account.installedPluginIDs.contains(id)
+            if let installed, let updateVersion, hasKey || installed.local {
+                return Row(id: id, name: name, detail: detail("\(installed.version) → \(updateVersion)", nil),
+                           badge: badge, action: installed.local ? .replaceLocal(install: !hasKey) : .update)
+            }
             // Rule 4: account already has a key (enabled true or false) and artifact is installed.
-            if let installed, account.installedPluginIDs.contains(id) {
-                if let updateVersion {
-                    return Row(id: id, name: name,
-                               detail: detail("\(installed.version) → \(updateVersion)", installed.description),
-                               badge: badge, action: .update)
-                }
+            if let installed, hasKey {
                 return Row(id: id, name: name, detail: detail(installed.version, installed.description),
                            badge: badge, action: .remove)
             }
@@ -277,12 +287,13 @@ struct ExtensionsSheetSpec: Equatable {
         }
         for item in library where item.local && !seen.contains(item.id) {
             seen.insert(item.id)
+            let version = indexKnown ? updateVersions[item.id] : nil
             if let account {
                 rows.append(accountRow(id: item.id, name: item.name, version: item.version,
                                        description: item.description, badge: local, installed: item,
-                                       account: account))
+                                       updateVersion: version, account: account))
             } else {
-                rows.append(globalInstalledRow(item, badge: local))
+                rows.append(globalInstalledRow(item, badge: local, updateVersion: version))
             }
         }
 

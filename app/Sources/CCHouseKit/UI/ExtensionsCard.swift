@@ -367,6 +367,9 @@ private struct DesktopExtensionRow: View {
                 .buttonStyle(.cc)
                 .accessibilityLabel("安装并打开 \(name)")
         } else if spec.open != .disabled {
+            if spec.canUpdate {
+                Button("更新…") { model.desktopCoordinator.requestDesktopUpdate(rt) }.buttonStyle(.ccLink)
+            }
             DesktopAppOpenButton(name: name, spec: spec, overview: true) { model.requestDesktopOpen(rt) }
         }
     }
@@ -463,7 +466,14 @@ private struct ExtensionRow: View {
                         .buttonStyle(.ccLink)
                     case nil: EmptyView()
                     }
-                    if let providers { ProviderRefresh(presentation: providers) }
+                    if let providers {
+                        if let title = providers.display.actionTitle {
+                            Button(title) {
+                                if providers.display.environmentUnsupported { model.restart(rt) }
+                                else { _ = model.presentGlobalSheet(.extensions) }
+                            }.buttonStyle(.ccLink)
+                        } else { ProviderRefresh(presentation: providers) }
+                    }
                     if !spec.menu.isEmpty { overflow }
                     power
                     if specAllowsOpening {
@@ -501,6 +511,8 @@ private struct ExtensionRow: View {
 
     private func hostAction(_ checkbox: PluginRowSpec.HostCheckbox) -> some View {
         let testing = model.plugins.testing(id, in: rt.id)
+        let blocked = providers?.display.blocks(checkbox) == true
+        let hint = blocked ? "识别到供应商后可接入。" : PluginRowSpec.HostCheckbox.testNotice
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Toggle(isOn: Binding(
@@ -516,9 +528,10 @@ private struct ExtensionRow: View {
                 }
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
-                .disabled(!checkbox.isEnabled || testing)
+                .disabled(!checkbox.isEnabled || testing || blocked)
                 .help(checkbox.disabledReason ?? checkbox.otherAccountLabel ?? "")
                 .accessibilityLabel(checkbox.accessibilityLabel)
+                .accessibilityHint(blocked ? hint : "")
                 .fixedSize()
                 .id(checkboxRevision)
                 if testing {
@@ -549,7 +562,7 @@ private struct ExtensionRow: View {
                 }
             }
             if !checkbox.isOn && checkbox.isEnabled {
-                Text(PluginRowSpec.HostCheckbox.testNotice)
+                Text(hint)
                     .font(.cc(.caption)).foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -782,6 +782,93 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.accountPluginsFile(rt1.id).path))
     }
 
+    func testUpgradeEntryBlocksColdDownloadAndRechecksNetwork() async throws {
+        let (model, _, _) = try makeModel(accounts: [("example", .hostDirect, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let rt = try XCTUnwrap(model.runtimes.first)
+        let apps = model.extensionsCatalog.applications
+        let index = try DesktopAppIndex.verify(signedDesktopIndex(serial: 1, diskIDs: [Self.diskA]),
+                                               keys: [signer.publicKey], now: Self.now)
+        apps.apply(index: index, hostVersion: "0.1.36")
+        XCTAssertEqual(apps.visibleSpec(for: rt)?.rows.first?.action, .install)
+        for mode in [NetworkMode.offline, .fixedNode] {
+            rt.config.network = mode
+            rt.config.proxy = mode == .fixedNode ? .pendingBinding(for: rt.id) : nil
+            let row = try XCTUnwrap(apps.visibleSpec(for: rt)?.rows.first)
+            XCTAssertEqual(row.detail, DesktopAppUX.binding)
+            XCTAssertEqual(row.action, .installDisabled(DesktopAppUX.binding))
+            apps.install(target: rt)
+            XCTAssertNil(apps.progress)
+            apps.cancelDownload()
+        }
+    }
+
+    func testUpgradeEntryCancellationKeepsUpdateBusyUntilCompletion() throws {
+        let (model, _, _) = try makeModel(accounts: [])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let catalog = model.extensionsCatalog
+        let token = catalog.beginTrackedDownload(id: Self.pluginID, updating: true, initialProgress: "0 MB")
+        catalog.cancelDownload(Self.pluginID)
+        XCTAssertNotNil(catalog.updating[Self.pluginID])
+        XCTAssertTrue(catalog.finishTrackedDownload(id: Self.pluginID, token: token))
+        XCTAssertNil(catalog.updating[Self.pluginID])
+    }
+
+    func testUpgradeEntryDesktopPromptAfterDismissRequiresSameTarget() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("example", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let rt = try XCTUnwrap(model.runtimes.first)
+        model.selectedID = rt.id
+        try await seedCachedDesktopApp(model: model, paths: paths, diskIDs: [Self.diskA])
+        var record = try DesktopAppRegistration(disk: DesktopDiskIdentity(disk: paths.disk(rt.id)), neverAdmitted: false)
+        record.apps = [.init(version: "1.0", digest: Self.diskA)]
+        try record.write(in: paths.accountDir(rt.id), root: paths.root)
+        rt.desktopApps.refreshRegistration()
+        let apps = model.extensionsCatalog.applications
+        let row = try XCTUnwrap(model.desktopRow(for: rt)?.spec)
+        XCTAssertEqual(row.open, .current)
+        XCTAssertTrue(row.canUpdate)
+        let item = try XCTUnwrap(apps.visibleSpec(for: rt)?.rows.first)
+        XCTAssertEqual(item.detail, "版本 1.0 → 1:2.0~rc1-1")
+        XCTAssertEqual(item.actionTitle, "更新…")
+        XCTAssertEqual(item.secondaryActionTitle, "移除")
+        for change in ["selection", "none", "target"] {
+            XCTAssertTrue(model.presentGlobalSheet(.extensions))
+            XCTAssertTrue(apps.handoffUpdate(for: rt))
+            XCTAssertNil(model.sheet)
+            XCTAssertNil(model.dialog)
+            if change == "selection" { model.selectedID = nil }
+            if change == "target" { model.desktopHostVersion = { "invalid" } }
+            model.runPendingAfterSheetDismiss()
+            if change == "none" {
+                guard case .desktopOpen(let prompt) = model.dialog else { return XCTFail("No update prompt") }
+                XCTAssertFalse(prompt.allowCurrent)
+                XCTAssertEqual(prompt.currentVersion, "1.0")
+                XCTAssertEqual(prompt.selection.app.version, "1:2.0~rc1-1")
+                model.dialog = nil
+            } else { XCTAssertNil(model.dialog) }
+            model.selectedID = rt.id
+        }
+        model.desktopHostVersion = { "0.1.36" }
+        model.desktopActions[ObjectIdentifier(rt)] = .init(failure: .upgrade)
+        model.requestDesktopOpen(rt)
+        guard case .desktopOpen(let retry) = model.dialog else { return XCTFail("No retry prompt") }
+        XCTAssertTrue(retry.allowCurrent)
+        model.dialog = nil
+        model.desktopActions[ObjectIdentifier(rt)] = nil
+        var ledger = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: paths.appIndexStateFile)) as? [String: Any])
+        ledger["revoked"] = [["id": DesktopGuest.appID, "version": "1.0"]]
+        try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: ledger), to: paths.appIndexStateFile, mode: 0o600)
+        model.store.desktopCatalog.reload()
+        model.requestDesktopOpen(rt)
+        XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
+        if case .desktopOpen(let prompt) = model.dialog { XCTAssertFalse(prompt.allowCurrent) }
+        model.acceptDesktopOpen(retry, install: false)
+        XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
+    }
+
     func testDesktopHandoffClosesSheetSwitchesTabAndEntersDesktopOpenDialog() async throws {
         let (model, paths, _) = try makeModel(accounts: [
             ("fixed1", .fixedNode, Self.diskA),
@@ -1018,7 +1105,9 @@ final class ExtensionsPerAccountTests: XCTestCase {
             "http": http,
         ]
         let manifestData = try JSONSerialization.data(withJSONObject: manifestObj, options: .sortedKeys)
-        try manifestData.write(to: staging.appendingPathComponent("plugin.json"))
+        let manifest = staging.appendingPathComponent("plugin.json")
+        try manifestData.write(to: manifest)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: manifest.path)
         let archive = makeTempDir(prefix: "cch-tar").appendingPathComponent("\(id).tar.gz")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
