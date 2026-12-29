@@ -677,6 +677,134 @@ final class AccountUpgradeTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserCacheMissThenReadyOnNextBoot() async throws {
+        let store = try upgradedFixture()
+        let clean = try Data(contentsOf: store.paths.disk(id))
+        var runs = 0
+        for ready in [false, true] {
+            let rt = try runtime(store)
+            rt.readBrowserVersion = { _ in self.first }
+            rt.browserPackagesReady = { _ in ready }
+            rt.runUpgradeForTesting = { _ in
+                runs += 1
+                return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+            }
+            await ordinaryBoot(rt)
+            XCTAssertEqual(runs, ready ? 1 : 0)
+            XCTAssertEqual(try store.load(id).browserVersion, ready ? latest : first)
+            XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), clean)
+            XCTAssertNil(rt.workspaceBannerError)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: store.paths.accountDir(id)
+                .appendingPathComponent("browser-attempt.json").path), ready)
+        }
+    }
+
+    @MainActor
+    func testRegistrationMaintenanceMatrix() async throws {
+        for system in [true, false] {
+            for sample in MaintenanceRegistrationSample.allCases {
+                try await withOverviewRowFixture(accountEffectiveBaseDiskID: system ? nil : target) { f in
+                    let rt = f.runtime, model = f.model, store = model.store
+                    let file = rt.paths.accountDesktopAppsFile(id), disk = rt.paths.disk(id)
+                    try sample.prepare(rt)
+                    let bytes = try? Data(contentsOf: file)
+                    let digest = SHA256.hash(data: try Data(contentsOf: disk))
+                    let before = try store.load(id)
+                    XCTAssertEqual(rt.systemUpgradeTarget != nil, system)
+                    XCTAssertEqual(rt.desktopApps.presentation.grant != nil, sample.canRequestGrant)
+                    var actual = previous, reads = 0, preparations = 0, runs = 0
+                    rt.hostMemoryPressure = { .normal }
+                    rt.prepareUpgradePackages = { _ in
+                        XCTAssertTrue(system)
+                        preparations += 1
+                        return true
+                    }
+                    rt.readBrowserVersion = { _ in reads += 1; return actual }
+                    rt.browserPackagesReady = { _ in
+                        XCTAssertFalse(system)
+                        preparations += 1
+                        return true
+                    }
+                    rt.runUpgradeForTesting = { _ in
+                        XCTAssertTrue(store.transactionPending(self.id))
+                        XCTAssertEqual(try store.journal(self.id).browser != nil, !system)
+                        runs += 1
+                        actual = self.latest
+                        return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+                    }
+                    for boot in 1...(sample.canRequestGrant ? 3 : 2) {
+                        if boot == 3 {
+                            // Only simulate the existing, explicitly confirmed, stopped-account grant.
+                            try rt.authorizeDesktop(XCTUnwrap(rt.desktopApps.presentation.grant))
+                        }
+                        await ordinaryBoot(rt)
+                        let admitted = sample.admitsMaintenance || boot == 3
+                        let current = try store.load(id)
+                        let row = model.desktopRowVisible(for: rt) ? model.desktopRow(for: rt)?.spec : nil
+                        print("sample=\(sample) system=\(system) boot=\(boot) reads=\(reads) prepared=\(preparations) runs=\(runs) pair=\(actual) row=\(row?.text ?? "-") banner=\(rt.workspaceBannerError ?? "-")")
+                        XCTAssertEqual(preparations, admitted ? 1 : 0)
+                        XCTAssertEqual(runs, admitted ? 1 : 0)
+                        XCTAssertEqual(actual, admitted ? latest : previous)
+                        XCTAssertFalse(store.transactionPending(id))
+                        XCTAssertEqual(SHA256.hash(data: try Data(contentsOf: disk)), digest)
+                        XCTAssertNil(rt.workspaceBannerError)
+                        XCTAssertNil(rt.upgradeRetryLock)
+                        XCTAssertNil(model.dialog)
+                        if admitted {
+                            XCTAssertEqual(current.effectiveBaseDiskID, system ? AccountUpgrade.legacyDiskID : target)
+                            if !system { XCTAssertEqual(current.browserVersion, latest) }
+                            if sample != .absent {
+                                XCTAssertEqual(getxattr(file.path, "com.cchouse.disk-volume-uuid", nil, 0, 0, 0), 36)
+                            }
+                        } else {
+                            XCTAssertEqual(current, before)
+                            XCTAssertEqual(try Data(contentsOf: file), bytes)
+                            XCTAssertFalse(FileManager.default.fileExists(atPath: rt.paths.accountDir(id)
+                                .appendingPathComponent("browser-attempt.json").path))
+                            switch sample {
+                            case .movedEmpty:
+                                XCTAssertNil(row)
+                                XCTAssertNil(model.spaceNote(for: rt))
+                                XCTAssertFalse(rt.showsRestorePendingNote)
+                                XCTAssertNil(model.toast)
+                            case .movedInstalled: XCTAssertEqual(row?.remedy, .grantDesktop)
+                            case .replaced, .movedPending: XCTAssertEqual(row?.remedy, .exportBackup)
+                            case .corrupt: XCTAssertEqual(row?.text, "应用状态无法读取")
+                            case .pending: XCTAssertNotNil(row)
+                            default: XCTFail("unexpected block")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testRegistrationStaleBrowserHints() async throws {
+        for (hint, actual) in [(nil, previous), (nil, latest), (latest, previous), (previous, latest)] {
+            let store = try upgradedFixture()
+            var config = try store.load(id)
+            config.browserVersion = hint
+            try FileOps.writeAtomically(config.encoded(), to: store.paths.configFile(id), mode: 0o600)
+            let file = store.paths.accountDesktopAppsFile(id)
+            let record = try XCTUnwrap(DesktopAppRegistration.read(in: store.paths.accountDir(id)))
+            try record.writeRenumberedLegacy(to: file)
+            let rt = try runtime(store)
+            XCTAssertNil(rt.systemUpgradeTarget)
+            XCTAssertNotNil(rt.desktopApps.presentation.grant)
+            var reads = 0
+            rt.readBrowserVersion = { _ in reads += 1; return actual }
+            rt.browserPackagesReady = { _ in XCTFail("registration blocked"); return true }
+            await ordinaryBoot(rt)
+            print("hint=\(hint ?? "-") pair=\(actual) reads=\(reads) banner=\(rt.workspaceBannerError ?? "-")")
+            XCTAssertEqual(reads, 0)
+            XCTAssertNil(rt.workspaceBannerError)
+            XCTAssertEqual(try store.load(id), config)
+        }
+    }
+
+    @MainActor
     func testMismatchedRegistrationSkipsUpgradeWithoutLockingOrFailingBoot() async throws {
         let store = try fixture(), rt = try runtime(store)
         try Data("replacement".utf8).write(to: store.paths.disk(id), options: .atomic)
