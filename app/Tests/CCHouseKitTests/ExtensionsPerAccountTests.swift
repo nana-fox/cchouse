@@ -281,6 +281,9 @@ final class ExtensionsPerAccountTests: XCTestCase {
 
         window.press(.down)
         XCTAssertEqual(starts, 0)
+        window.press(.enter, beforeSettling: { model.setTab(.overview) })
+        XCTAssertEqual(model.tab, .overview)
+        XCTAssertEqual(starts, 0, "A superseded key press must not start the environment")
         window.press(.enter)
         XCTAssertEqual(model.tab, .browser)
         XCTAssertEqual(starts, 1, "Return enters like a click, including the start")
@@ -854,8 +857,9 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertEqual(starts, 0)
         XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
         XCTAssertNil(model.dialog)
-        model.desktopCoordinator.requestDesktopUpdate(rt)
+        try window.pressWorkspaceUpdate(model: model, rt: rt)
         guard case .desktopOpen(let prompt) = model.dialog else { return XCTFail("Expected update confirmation") }
+        XCTAssertTrue(prompt.runtime === rt)
         XCTAssertFalse(prompt.allowCurrent)
         XCTAssertEqual(prompt.currentVersion, "1.0")
         XCTAssertEqual(prompt.selection.app.version, "1:2.0~rc1-1")
@@ -1389,6 +1393,31 @@ private final class SidebarKeyWindow {
 
     func close() { window.close() }
 
+    /// Exercise the actual button, including its visibility and action, without activating the app.
+    func pressWorkspaceUpdate(model: AppModel, rt: AccountRuntime) throws {
+        let selector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(selector, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(selector, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let host = NSHostingView(rootView: DesktopAppWorkspace(rt: rt).environmentObject(model))
+        window.setContentSize(NSSize(width: 720, height: 600))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        settle()
+        var buttons: [AnyObject] = []
+        func visit(_ node: AnyObject, depth: Int) {
+            guard depth < 40 else { return }
+            if node.accessibilityRole?() == .button, (node.accessibilityLabel?() ?? node.accessibilityTitle?()) == "更新…" {
+                buttons.append(node)
+            }
+            for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+        }
+        visit(host, depth: 0)
+        XCTAssertEqual(buttons.count, 1)
+        let button = try XCTUnwrap(buttons.first)
+        XCTAssertTrue(button.accessibilityPerformPress?() ?? false)
+        settle()
+    }
+
     func settle() {
         for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     }
@@ -1405,7 +1434,7 @@ private final class SidebarKeyWindow {
         settle()
     }
 
-    func press(_ key: Key) {
+    func press(_ key: Key, beforeSettling: () -> Void = {}) {
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: key == .down || key == .up ? [.function, .numericPad] : [],
                                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -1414,6 +1443,7 @@ private final class SidebarKeyWindow {
                                                keyCode: key.rawValue) else { return XCTFail("key event") }
             window.sendEvent(event)
         }
+        beforeSettling()
         settle()
     }
 }

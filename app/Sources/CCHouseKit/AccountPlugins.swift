@@ -430,12 +430,14 @@ final class AccountPlugins {
 
     /// Cancelling the wait cannot recall a stop already delivered to the guest.
     /// Don't route to the pre-stop instance while permit release queues a fresh sync.
-    func recoveryAfterCancelledStop(of entry: PluginLibrary.Entry) -> @MainActor () -> Bool {
+    func recoveryAfterCancelledStop(of entry: PluginLibrary.Entry, wasEnabled: Bool) -> (@MainActor () -> Bool)? {
+        admittedItems.removeAll { $0.id == entry.id }
+        // A previously started but disabled service still needs a stop proof, never a restart.
+        guard wasEnabled else { return nil }
         let connection = attachment
         let generation = sent
         let original = settings
         let credential = credentials[entry.id]
-        admittedItems.removeAll { $0.id == entry.id }
         return { [self] in
             attachment == connection && (readySession?.generation ?? 0) > generation
                 && admittedItems.contains(entry) && settings == original && credentials[entry.id] == credential
