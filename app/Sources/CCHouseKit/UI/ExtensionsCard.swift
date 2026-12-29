@@ -406,7 +406,8 @@ private struct BindNetworkButton: View {
 private struct ExtensionRow: View {
     @Environment(\.providerPresentation) private var providers
     @EnvironmentObject var model: AppModel
-    let rt: AccountRuntime
+    // A new proxy incident can change the diagnosis without changing the row spec.
+    @ObservedObject var rt: AccountRuntime
     let id: String
     let name: String
     let entry: PluginLibrary.Entry?

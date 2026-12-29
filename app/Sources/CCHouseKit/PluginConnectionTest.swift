@@ -37,14 +37,18 @@ struct PluginConnectionTest: Sendable {
 
     func request(model: String? = nil, deadline: ContinuousClock.Instant) async throws -> Data {
         let socket = try PluginSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0))
+        @Sendable func finish() {
+            socket.close()
+            proxy.endProbe(socket, pluginID: credential.pluginID)
+        }
         return try await withTaskCancellationHandler {
-            defer { socket.close() }
+            defer { finish() }
             do {
                 try Task.checkCancellation()
                 return try await Task.detached {
                     try connect(socket, by: deadline)
                     // A closed/rebound port must never receive the credential.
-                    guard proxy.revision(for: credential) == revision else { throw Failure.changed }
+                    try await proxy.bindProbe(socket, credential: credential, revision: revision, by: deadline)
                     let body: Data
                     if let model {
                         let schema: [String: Any] = ["type": "object", "properties": [String: String]()]
@@ -71,7 +75,7 @@ struct PluginConnectionTest: Sendable {
                 try Task.checkCancellation()
                 throw Failure.interrupted
             }
-        } onCancel: { socket.close() }
+        } onCancel: { finish() }
     }
 
     private func connect(_ socket: PluginSocket, by deadline: ContinuousClock.Instant) throws {
