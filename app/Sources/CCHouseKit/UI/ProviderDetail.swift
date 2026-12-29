@@ -19,17 +19,42 @@ struct ProviderDirectory: Equatable {
     let complete: Bool
     let rows: [Row]
     let total: Int
+    var models: GuestPluginProtocol.Management.Models = .unknown
 }
 
 struct ProviderDisplay: Equatable {
     var directory: ProviderDirectory?
     var loading = false
     var unsupported = false
+    var environmentUnsupported = false
+    var canAutoUpgrade = true
+    var updateAvailable = false
     var notice: String?
     var rows: [ProviderDirectory.Row] { directory?.rows ?? [] }
+    var actionTitle: String? {
+        if environmentUnsupported { return "重启" }
+        guard unsupported else { return nil }
+        return updateAvailable ? "更新…" : "检查更新…"
+    }
+
+    func blocks(_ checkbox: PluginRowSpec.HostCheckbox) -> Bool {
+        guard !checkbox.isOn, !unsupported, let directory else { return false }
+        return directory.complete && directory.total == 0 && directory.models == .empty
+    }
+
+    func presented(updateAvailable: Bool, canAutoUpgrade: @autoclosure () -> Bool) -> Self {
+        var result = self
+        result.updateAvailable = updateAvailable
+        if environmentUnsupported { result.canAutoUpgrade = canAutoUpgrade() }
+        return result
+    }
+
     var canRefresh: Bool { !unsupported && !loading }
     var title: String {
-        if unsupported { return "当前版本无法显示供应商" }
+        if environmentUnsupported {
+            return canAutoUpgrade ? "请重启环境后再试" : "环境组件过旧，无法显示供应商"
+        }
+        if unsupported { return updateAvailable ? "更新 Magpie 后可显示供应商" : "这个 Magpie 版本不能显示供应商" }
         if let directory, !rows.isEmpty { return "已识别到 \(directory.total) 家供应商" }
         if loading && directory == nil { return "正在检测供应商…" }
         return directory?.complete == true ? "未识别到供应商" : "暂时无法读取供应商"
@@ -95,7 +120,7 @@ final class ProviderDetailModel: ObservableObject {
             catch { result = .failure(error) }
             guard !Task.isCancelled, let self else { return }
             self.query = nil
-            if case .failure(ProviderReadError.unsupported) = result { self.needsRecheck = false }
+            if case .failure(let error as ProviderReadError) = result, error != .unavailable { self.needsRecheck = false }
             if self.needsRecheck {
                 self.needsRecheck = false
                 self.request(.recheck, feedback: feedback)
@@ -113,6 +138,9 @@ final class ProviderDetailModel: ObservableObject {
             if feedback && directory.complete {
                 display.notice = directory.rows.isEmpty ? "未识别到供应商" : "已更新"
             }
+        case .failure(ProviderReadError.environmentUnsupported):
+            timer?.cancel()
+            display = ProviderDisplay(unsupported: true, environmentUnsupported: true)
         case .failure(ProviderReadError.unsupported):
             timer?.cancel()
             display = ProviderDisplay(unsupported: true)
@@ -154,6 +182,8 @@ struct ProviderPanel<Key: Equatable, Header: View>: View {
     let key: Key?
     let read: ProviderDetailModel.Read
     var visible: @MainActor () -> Bool = { true }
+    var updateAvailable = false
+    var canAutoUpgrade: () -> Bool = { true }
     @ViewBuilder let header: () -> Header
     @StateObject private var model = ProviderDetailModel()
     @State private var active: Key?
@@ -166,8 +196,13 @@ struct ProviderPanel<Key: Equatable, Header: View>: View {
         else { model.stop() }
     }
 
+    private var display: ProviderDisplay? {
+        guard key != nil else { return nil }
+        guard active == key else { return ProviderDisplay(loading: true) }
+        return model.display.presented(updateAvailable: updateAvailable, canAutoUpgrade: canAutoUpgrade())
+    }
+
     var body: some View {
-        let display = key == nil ? nil : (active == key ? model.display : ProviderDisplay(loading: true))
         ProviderContent(display: display, refresh: model.refresh, header: header)
             .onAppear { update() }
             .onChange(of: key) { _, _ in update() }
@@ -262,6 +297,6 @@ struct ServiceDetail: View {
             }
         }, visible: {
             selected && model.hostHooks.mainWindow()?.occlusionState.contains(.visible) != false
-        }) { card }
+        }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id), canAutoUpgrade: { rt.canAutoUpgradeSystem }) { card }
     }
 }

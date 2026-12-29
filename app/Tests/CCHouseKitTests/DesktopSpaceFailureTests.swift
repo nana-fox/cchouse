@@ -486,7 +486,15 @@ final class DesktopSpaceFailureTests: XCTestCase {
         try await harness.retryInstallAndAssertSuccess()
     }
 
+    func testLowSpaceWhenOpeningCurrentVersionDirectly() async throws {
+        try await checkLowSpaceOpeningCurrentVersion(afterFailure: false)
+    }
+
     func testLowSpaceAfterOpeningCurrentVersionDismissal() async throws {
+        try await checkLowSpaceOpeningCurrentVersion(afterFailure: true)
+    }
+
+    private func checkLowSpaceOpeningCurrentVersion(afterFailure: Bool) async throws {
         let h = try InstallHarness()
         defer { h.close() }
         let rt = h.rt
@@ -498,18 +506,23 @@ final class DesktopSpaceFailureTests: XCTestCase {
         rt.desktopApps.refreshRegistration()
         h.model.store.availableBytes = { _ in 1 << 30 }
         rt.onStartVMForTesting = { _, _, _ in XCTFail("unexpected boot"); return true }
+        if afterFailure { h.model.desktopActions[ObjectIdentifier(rt)] = .init(failure: .upgrade) }
         h.model.requestDesktopOpen(rt)
-        guard case .desktopOpen(let prompt) = h.model.dialog, prompt.allowCurrent else {
-            return XCTFail("missing version choice")
+        if afterFailure {
+            guard case .desktopOpen(let prompt) = h.model.dialog, prompt.allowCurrent else {
+                return XCTFail("missing version choice")
+            }
+            h.model.acceptDesktopOpen(prompt, install: false)
+            h.model.dialog = nil
+        } else if case .desktopOpen = h.model.dialog {
+            return XCTFail("Unexpected version choice for a direct open")
         }
-        h.model.acceptDesktopOpen(prompt, install: false)
-        h.model.dialog = nil
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         guard case .lowDiskSpaceStart(let target, _, .desktop) = h.model.dialog else {
             return XCTFail("missing risk prompt")
         }
         XCTAssertTrue(rt === target)
-        XCTAssertNil(h.model.desktopActions[ObjectIdentifier(rt)])
+        XCTAssertNil(h.model.desktopActions[ObjectIdentifier(rt)]?.work)
     }
 
     func testInsufficientHeadroomDoesNotStopCurrentVMForInstall() async throws {

@@ -34,7 +34,7 @@ final class AccountPlugins {
     private var lastPhase: [String: PluginPhase] = [:]
     private var admittedItems: [PluginLibrary.Entry] = []
     // Set before queuing any enabled item. A disconnect or guestd restart never erases it.
-    private var mayHaveStarted = false
+    private(set) var mayHaveStarted: Set<String> = []
 
     init(runtime: AccountRuntime, gate: NetGate, probeWindow: Duration = .seconds(6),
          baseRetryDelay: Duration = .milliseconds(500),
@@ -129,7 +129,7 @@ final class AccountPlugins {
         disconnected()
         generationBoot = nil
         sent = 0
-        mayHaveStarted = false
+        mayHaveStarted.removeAll()
     }
 
     func pluginEditBegan() {
@@ -363,7 +363,7 @@ final class AccountPlugins {
             GuestPluginProtocol.Item(id: $0.id, version: $0.version, sha256: $0.sha256,
                                      treeSHA256: $0.treeSHA256, entry: $0.entry, enabled: true)
         }
-        if !items.isEmpty { mayHaveStarted = true }
+        mayHaveStarted.formUnion(expected.map(\.id))
         sent += 1
         let command = GuestPluginProtocol.Sync(bootID: peer.bootID, generation: sent, items: items, stopIDs: stop.map { [$0] } ?? [])
         let connection = attachment
@@ -428,6 +428,21 @@ final class AccountPlugins {
         try await proveStopped(id, owner: owner, timeout: PluginManager.disableTimeout(vm: runtime.vmState))
     }
 
+    /// Cancelling the wait cannot recall a stop already delivered to the guest.
+    /// Don't route to the pre-stop instance while permit release queues a fresh sync.
+    func recoveryAfterCancelledStop(of entry: PluginLibrary.Entry) -> @MainActor () -> Bool {
+        let connection = attachment
+        let generation = sent
+        let original = settings
+        let credential = credentials[entry.id]
+        admittedItems.removeAll { $0.id == entry.id }
+        return { [self] in
+            attachment == connection && (readySession?.generation ?? 0) > generation
+                && admittedItems.contains(entry) && settings == original && credentials[entry.id] == credential
+                && runtimeAvailability(entry) == .forwarding
+        }
+    }
+
     func proveStopped(_ plugin: String?, owner: AccountTxn.Permit, timeout: Duration) async throws {
         cancelUnsent()
         let deadline = ContinuousClock.now.advanced(by: timeout)
@@ -439,7 +454,7 @@ final class AccountPlugins {
                 // With a device present, capability absence alone is insufficient after a
                 // guestd restart. A VM which never received any enabled item cannot hold an
                 // instance, even on a legacy guest that cannot prove a clean cgroup sweep.
-                if owner.kind == .exportBackup, runtime.pluginDeviceAttached, supportsGuest == false, !mayHaveStarted {
+                if owner.kind == .exportBackup, runtime.pluginDeviceAttached, supportsGuest == false, mayHaveStarted.isEmpty {
                     guard runtime.ownsPluginStopPermit(owner), !runtime.pluginAdmissionClosed else {
                         throw PluginControlError.busy
                     }

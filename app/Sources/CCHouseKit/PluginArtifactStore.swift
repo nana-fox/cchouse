@@ -150,9 +150,16 @@ struct PluginArtifactStore: Sendable {
     }
 
     func stageOfficialUpdate(replacing installed: PluginLibrary.Entry, from index: PluginIndex, appVersion: String,
-                             lease: LibraryLease) async throws -> PluginLibrary.Entry {
+                             lease: LibraryLease, confirmed: LocalReplacement? = nil) async throws -> PluginLibrary.Entry {
+        if let confirmed, confirmed.installed != installed { throw PluginStoreError.indexUpdated }
         let entry = try authorizedEntry(installed.id, from: index, appVersion: appVersion, in: lease.directory)
-        guard entry.canUpdate(installed, appVersion: appVersion) else { throw PluginStoreError.alreadyInstalled }
+        if let confirmed {
+            guard LocalReplacement(installed, entry, appVersion: appVersion) == confirmed else {
+                throw PluginStoreError.indexUpdated
+            }
+        } else if !entry.canUpdate(installed, appVersion: appVersion) {
+            throw PluginStoreError.alreadyInstalled
+        }
         defer { withExtendedLifetime(lease) {} }
         return try await publishOfficial(entry, from: index, in: lease.directory)
     }
@@ -244,7 +251,14 @@ struct PluginArtifactStore: Sendable {
         } catch { throw PluginStoreError.settingsUnreadable }
     }
 
+    #if DEBUG
+    var writeLibraryForTesting: (@Sendable (PluginLibrary, PluginDirectory) throws -> Void)?
+    #endif
+
     func writeLibrary(_ library: PluginLibrary, in directory: PluginDirectory) throws {
+        #if DEBUG
+        if let writeLibraryForTesting { return try writeLibraryForTesting(library, directory) }
+        #endif
         let data = try JSONEncoder().encode(library)
         guard data.count <= PluginLibrary.maxBytes else { throw PluginStoreError.storeUnavailable }
         try directory.writePrivate(data, to: paths.pluginLibraryFile.lastPathComponent)
@@ -513,9 +527,33 @@ struct PluginArtifactStore: Sendable {
     }
 }
 
+/// Captured before the alert appears. Only its affirmative action passes this to update.
+struct LocalReplacement: Equatable {
+    let installed: PluginLibrary.Entry
+    let version: String
+    let sha256: String
+
+    init?(_ installed: PluginLibrary.Entry, _ target: PluginIndex.Entry, appVersion: String) {
+        guard installed.source == .local, target.isNewerCompatibleVersion(of: installed, appVersion: appVersion) else { return nil }
+        self.installed = installed
+        version = target.version
+        sha256 = target.sha256
+    }
+
+    var title: String { "把「\(installed.name)」换成官方版？" }
+    var message: String {
+        "手动安装的 \(installed.version) 将换成官方版 \(version)，使用它的环境都会改用官方版。" +
+        "运行中的扩展会重启，进行中的请求可能中断。现有配置和本机接入设置会保留。"
+    }
+}
+
 extension PluginIndex.Entry {
     func canUpdate(_ installed: PluginLibrary.Entry, appVersion: String) -> Bool {
-        guard id == installed.id, installed.source == .official, installed.state == .installed,
+        installed.source == .official && isNewerCompatibleVersion(of: installed, appVersion: appVersion)
+    }
+
+    func isNewerCompatibleVersion(of installed: PluginLibrary.Entry, appVersion: String) -> Bool {
+        guard id == installed.id, installed.state == .installed,
               sha256 != installed.sha256, isInstallable(appVersion: appVersion) else { return false }
         // Same numeric component ordering as isInstallable, including components larger than UInt64.
         return installed.version.split(separator: ".").lexicographicallyPrecedes(version.split(separator: ".")) {

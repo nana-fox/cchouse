@@ -135,7 +135,7 @@ private struct WorkspaceSidebar: View {
             guard model.canSelectWorkspaceTab(tab) else { return }
             model.setTab(tab)
             if tab == .application, rt.desktopAppProjection.installed?.hasWindow != true,
-               model.desktopRow(for: rt)?.spec.open == .current {
+               model.desktopRow(for: rt)?.spec.shouldAutoOpen == true {
                 model.requestDesktopOpen(rt)
             }
         case .service(let id): model.showService(id, in: rt)

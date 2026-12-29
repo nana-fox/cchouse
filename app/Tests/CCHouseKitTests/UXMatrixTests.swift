@@ -901,6 +901,11 @@ final class UXMatrixTests: XCTestCase {
                                  updateVersions: [official.id: official.version],
                                  updating: [official.id: ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)])),
             ("delisted-and-local", .derive(listing: .loaded([official]), library: [local, delisted, installed])),
+            ("account-local-update", .derive(listing: .loaded([official]), library: [localMatchingIndex],
+                                             updateVersions: [official.id: official.version], account: accountAllowed)),
+            ("account-local-install", .derive(listing: .loaded([official]), library: [localMatchingIndex],
+                                              updateVersions: [official.id: official.version],
+                                              account: .init(name: "示例", access: .allowed, installedPluginIDs: []))),
             ("local-matches-index", .derive(listing: .loaded([official, next]), library: [localMatchingIndex, delisted])),
             ("removing", .derive(listing: .loaded([official]), library: [removing])),
             ("removing-in-flight", .derive(listing: .loaded([official]), library: [installed], removing: ["hello-http"])),
@@ -925,7 +930,7 @@ final class UXMatrixTests: XCTestCase {
         for row in rows {
             XCTAssertEqual(Set(row.spec.rows.map(\.id)).count, row.spec.rows.count, "\(row.id): one row per id")
             for item in row.spec.rows {
-                XCTAssertTrue(item.action == .unsupported || ["安装", "移除", "更新", "检查更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
+                XCTAssertTrue(item.action == .unsupported || ["安装", "移除", "更新", "换成官方版…", "检查更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
                               "\(row.id): store action or progress")
                 XCTAssertFalse(item.detail.contains("://"), "\(row.id): never a URL")
             }
@@ -937,6 +942,12 @@ final class UXMatrixTests: XCTestCase {
             }
         }
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.spec) })
+        for (id, secondary) in [("account-local-update", "移除"), ("account-local-install", "安装")] {
+            let row = try XCTUnwrap(byID[id]?.rows.first)
+            XCTAssertEqual(row.detail, "版本 0.1.0 → 0.2.0")
+            XCTAssertEqual(row.actionTitle, "换成官方版…")
+            XCTAssertEqual(row.secondaryActionTitle, secondary)
+        }
         // Index order first, then delisted official, then local.
         XCTAssertEqual(byID["delisted-and-local"]?.rows.map(\.id), ["hello-http", "hello-http-legacy", "hello-http-dev"])
         XCTAssertEqual(byID["delisted-and-local"]?.rows.map(\.badge), [nil, "已下架", "本地"])
@@ -949,7 +960,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["official"]?.rows[1].detail, "版本 0.3.0", "no description: version only")
         XCTAssertEqual(byID["installing"]?.rows[1].actionTitle, "1.2 / 3.4 MB")
         let update = try XCTUnwrap(byID["update-available"]?.rows.first)
-        XCTAssertEqual(update.detail, "版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展")
+        XCTAssertEqual(update.detail, "版本 0.1.0 → 0.2.0")
         XCTAssertEqual(update.action, .update)
         XCTAssertEqual(update.secondaryActionTitle, "移除")
         XCTAssertTrue(update.actionEnabled)
@@ -1708,7 +1719,8 @@ final class UXMatrixTests: XCTestCase {
             ("window", .init(installed: true, knownActive: true, hasWindow: true, canExit: true), .current, .available),
             ("window-update", .init(installed: true, knownActive: true, hasWindow: true, canExit: true, update: true), .current, .available),
             ("windowless-update", .init(installed: true, knownActive: true, canExit: true, update: true), .current, .available),
-            ("update", .init(installed: true, update: true), .chooseUpdate, .hidden),
+            ("update", .init(installed: true, update: true), .current, .hidden),
+            ("shutdown-update", .init(installed: true, update: true, stopped: true), .current, .hidden),
             ("shutdown-open", .init(installed: true, stopped: true), .current, .hidden),
             ("cached", .init(), .firstInstall, .hidden),
             ("reinstall", .init(reinstall: true), .firstInstall, .hidden),
@@ -1717,6 +1729,10 @@ final class UXMatrixTests: XCTestCase {
         let rows = states.map { id, facts, open, exit in
             let spec = DesktopAppRowSpec.derive(facts)
             XCTAssertEqual(spec.open, open, id)
+            let choice = ["update", "shutdown-update"].contains(id)
+            XCTAssertEqual(spec.canUpdate, choice, id)
+            XCTAssertEqual(spec.shouldAutoOpen, open == .current && !choice, id)
+            XCTAssertEqual(spec.updateTiming == .afterExit, ["window-update", "windowless-update"].contains(id), id)
             XCTAssertEqual(spec.exit, exit, id)
             // Views show the secondary remedy only beside a primary one.
             XCTAssertTrue(spec.secondaryRemedy == nil || spec.remedy != nil, id)
@@ -1731,10 +1747,10 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(rows.first(where: { $0.id == "reinstall" })?.overviewVisible, true,
                        "reinstall pending shows the overview desktop row")
         try assertSheetMatrix("desktop-app-row", title: "概览 · 桌面应用", rows: rows,
-                              headers: ["条件", "概览显示", "状态", "补充说明", "操作", "悬停", "打开", "退出", "红字"]) { row in
-            let remedies = [row.spec.secondaryRemedy?.title, row.spec.remedy?.title].compactMap { $0 }.joined(separator: " / ")
+                              headers: ["条件", "概览显示", "状态", "补充说明", "操作", "悬停", "打开", "退出", "红字", "无窗时侧栏自动打开"]) { row in
+            let remedies = [row.spec.secondaryRemedy?.title, row.spec.remedy?.title, row.spec.canUpdate ? "更新…" : nil].compactMap { $0 }.joined(separator: " / ")
             return [row.id, bit(row.overviewVisible), row.spec.text, row.spec.note ?? "—", remedies.isEmpty ? "—" : remedies,
-                    row.spec.help ?? "—", row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
+                    row.spec.help ?? "—", row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red), bit(row.spec.shouldAutoOpen)]
         }
     }
 
@@ -1810,6 +1826,26 @@ final class UXMatrixTests: XCTestCase {
                 available, installing: true),
             row("apps-notice", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: []), available,
                 notice: "应用列表已更新"),
+            row("account-app-update",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .now))),
+                available),
+            row("account-app-update-after-exit",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .afterExit))),
+                available),
+            row("account-app-uncached-update",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .now))),
+                available),
+            row("account-app-uncached-after-exit",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .afterExit))),
+                available),
+            row("account-app-uncached-blocked",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
+                                              account: .init(state: .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false))),
+                available),
             row("account-app-installed",
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
                                               account: .init(state: .hasRecord(detail: "版本 1.0.0 · 已装入此环境", isError: false))),
@@ -1856,6 +1892,10 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(item.detail, id == "apps-unsupported" ? "暂无兼容版本" : "需要更新 cchouse")
         }
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
+        let active = try XCTUnwrap(byID["account-app-update-after-exit"]?.application.first)
+        XCTAssertEqual(active.detail, "版本 0.9.0 → 1.0.0 · 退出后可更新")
+        XCTAssertEqual(active.action, .remove)
+        XCTAssertNil(active.secondaryActionTitle)
         XCTAssertEqual(byID["account-app-installed"]?.application.first?.action, .remove)
         XCTAssertEqual(byID["account-app-installed"]?.application.first?.detail, "版本 1.0.0 · 已装入此环境")
         XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.action, .remove)

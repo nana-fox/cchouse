@@ -7,13 +7,15 @@ struct DesktopUXPreview {
     let account: AccountID
     let installed: Bool
     let window: Bool
+    var active = true
 
     var presentation: AccountDesktopApps.Presentation {
         .init(installed: installed ? .init(version: "1.0.0", digest: String(repeating: "a", count: 64)) : nil)
     }
 
     var row: DesktopAppRowSpec {
-        .derive(.init(installed: installed, knownActive: installed, hasWindow: window, canExit: installed, update: installed))
+        .derive(.init(installed: installed, knownActive: installed && active, hasWindow: window,
+                      canExit: installed && active, update: installed))
     }
 
     static func service() throws -> PluginLibrary.Entry {

@@ -1,4 +1,5 @@
 import AppKit
+import CCHCore
 import SwiftUI
 import XCTest
 @testable import CCHouseKit
@@ -22,6 +23,33 @@ final class ProviderDetailTests: XCTestCase {
             }
             throw ProviderReadError.unavailable
         }
+    }
+
+    func testUpgradeEntryOnlyKnownEmptyBlocksNewConnections() async throws {
+        let checkbox = PluginRowSpec.HostCheckbox(isOn: false)
+        for state in ["empty", "available", "unknown"] {
+            for complete in [true, false] {
+                let json = #"{"id":"1","ok":true,"body":{"complete":\#(complete),"total":0,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","models":"\#(state)","providers":[]}}"#
+                let answer = try GuestPluginProtocol.Management.decode(Data(json.utf8), id: "1")
+                XCTAssertEqual(answer.models.rawValue, state)
+                let display = ProviderDisplay(directory: .init(complete: complete, rows: [], total: 0, models: answer.models))
+                XCTAssertEqual(display.blocks(checkbox), complete && state == "empty")
+                XCTAssertFalse(display.blocks(.init(isOn: true)))
+            }
+        }
+        XCTAssertFalse(ProviderDisplay(loading: true).blocks(checkbox))
+        XCTAssertFalse(ProviderDisplay(unsupported: true).blocks(checkbox))
+        XCTAssertFalse(ProviderDisplay(notice: "刷新失败").blocks(checkbox))
+        let model = ProviderDetailModel()
+        defer { model.stop() }
+        model.start { _ in throw ProviderReadError.environmentUnsupported }
+        await model.waitUntilIdle()
+        XCTAssertEqual(model.display.title, "请重启环境后再试")
+        XCTAssertEqual(model.display.actionTitle, "重启")
+        XCTAssertEqual(ProviderDisplay(unsupported: true).actionTitle, "检查更新…")
+        let upgrade = ProviderDisplay(unsupported: true, updateAvailable: true)
+        XCTAssertEqual(upgrade.title, "更新 Magpie 后可显示供应商")
+        XCTAssertEqual(upgrade.actionTitle, "更新…")
     }
 
     func testCompleteAndIncompleteResultsAndFailure() async throws {
@@ -51,6 +79,7 @@ final class ProviderDetailTests: XCTestCase {
         try await fake.wait(4)
         fake.pending.removeFirst().resume(throwing: ProviderReadError.unavailable)
         await data.waitUntilIdle()
+        XCTAssertFalse(data.display.blocks(.init(isOn: false)))
         XCTAssertEqual(data.display.feedback, "刷新失败")
         XCTAssertEqual(data.display.rows, [known])
         data.refresh()
@@ -67,7 +96,7 @@ final class ProviderDetailTests: XCTestCase {
         defer { data.stop() }
         data.start(read: fake.read)
         try await fake.wait(1)
-        let empty = ProviderDirectory(complete: true, rows: [], total: 0)
+        let empty = ProviderDirectory(complete: true, rows: [], total: 0, models: .empty)
         fake.pending.removeFirst().resume(returning: empty)
         await data.waitUntilIdle()
         XCTAssertEqual(data.display.title, "未识别到供应商")
@@ -76,6 +105,7 @@ final class ProviderDetailTests: XCTestCase {
         try await fake.wait(2)
         fake.pending.removeFirst().resume(throwing: ProviderReadError.unavailable)
         await data.waitUntilIdle()
+        XCTAssertFalse(data.display.blocks(.init(isOn: false)))
         XCTAssertEqual(data.display.feedback, "刷新失败")
         XCTAssertEqual(data.display.title, "暂时无法读取供应商")
         let deadline = ContinuousClock.now + .seconds(4)
@@ -220,7 +250,7 @@ final class ProviderDetailTests: XCTestCase {
         a.pending.removeFirst().resume(throwing: ProviderReadError.unsupported)
         await data.waitUntilIdle()
         XCTAssertFalse(data.display.canRefresh)
-        XCTAssertEqual(data.display.title, "当前版本无法显示供应商")
+        XCTAssertEqual(data.display.title, "这个 Magpie 版本不能显示供应商")
         data.refresh()
         XCTAssertFalse(data.display.loading)
     }

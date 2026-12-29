@@ -737,6 +737,11 @@ final class AppModel: ObservableObject {
         if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {
             selectedID = rt.id
         }
+        if let variant = env["CCH_PREVIEW_DESKTOP"], ["update", "update-stopped"].contains(variant),
+           let rt = selected {
+            if variant == "update" { rt.applyUIPreviewState(mode: .fixedNode, claude: nil) }
+            desktopPreview = DesktopUXPreview(account: rt.id, installed: true, window: false, active: false)
+        }
         if let variant = env["CCH_PREVIEW_DESKTOP"], ["cached", "installed", "window"].contains(variant),
            let id = AccountID("cc01"), let rt = runtime(id) {
             desktopPreview = DesktopUXPreview(account: rt.id, installed: variant != "cached", window: variant == "window")

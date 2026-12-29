@@ -156,7 +156,7 @@ final class ExtensionsCatalog: ObservableObject {
     }
 
     func install(_ id: String) {
-        guard case .extensions? = model.sheet, installing[id] == nil, !enabling.contains(id) else { return }
+        guard case .extensions? = model.sheet, installing[id] == nil, updating[id] == nil, !enabling.contains(id) else { return }
         let capturedTarget = targetAccount
         let capturedSession = sheetSessionID
         if let capturedTarget {
@@ -225,21 +225,42 @@ final class ExtensionsCatalog: ObservableObject {
         refreshLibrary()
     }
 
+    func hasKnownUpdate(_ id: String) -> Bool {
+        if case .failed = listing { return false }
+        guard let index = model.plugins.cachedIndex, !artifacts.isExpired(index),
+              let entry = index.plugins.first(where: { $0.id == id }),
+              let item = model.store.pluginLibrary?.plugins.first(where: { $0.id == id }) else { return false }
+        return entry.isNewerCompatibleVersion(of: item, appVersion: Self.appVersion)
+    }
+
     var updateVersions: [String: String] {
-        guard let index, let library = model.store.pluginLibrary else { return [:] }
+        guard let index, !artifacts.isExpired(index), let library = model.store.pluginLibrary else { return [:] }
         let installed = Dictionary(uniqueKeysWithValues: library.plugins.map { ($0.id, $0) })
         let appVersion = Self.appVersion
         return Dictionary(uniqueKeysWithValues: index.plugins.compactMap { entry in
-            guard let item = installed[entry.id], entry.canUpdate(item, appVersion: appVersion) else { return nil }
+            guard let item = installed[entry.id], entry.isNewerCompatibleVersion(of: item, appVersion: appVersion) else { return nil }
             return (entry.id, entry.version)
         })
     }
 
     func isRunning(_ id: String) -> Bool { model.plugins.isRunning(id) }
 
-    func update(_ id: String) {
-        guard case .extensions? = model.sheet, let index, updating[id] == nil, !removing.contains(id),
-              updateVersions[id] != nil, let entry = index.plugins.first(where: { $0.id == id }) else { return }
+    func replacement(for installed: PluginLibrary.Entry) -> LocalReplacement? {
+        guard let entry = index?.plugins.first(where: { $0.id == installed.id }) else { return nil }
+        return LocalReplacement(installed, entry, appVersion: Self.appVersion)
+    }
+
+    func update(_ id: String, confirmed: LocalReplacement? = nil) {
+        guard case .extensions? = model.sheet, updating[id] == nil, installing[id] == nil,
+              !enabling.contains(id), !removing.contains(id) else { return }
+        guard let index, let entry = index.plugins.first(where: { $0.id == id }),
+              let installed = model.store.pluginLibrary?.plugins.first(where: { $0.id == id }),
+              confirmed.map({ replacement(for: installed) == $0 }) ?? entry.canUpdate(installed, appVersion: Self.appVersion)
+        else {
+            notice = .advisory(ExtensionsSheetSpec.indexUpdated)
+            load()
+            return
+        }
         notice = nil
         let token = beginTrackedDownload(id: id, updating: true,
                                          initialProgress: ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size)))
@@ -252,7 +273,7 @@ final class ExtensionsCatalog: ObservableObject {
             guard let self else { return }
             var failure: Error?
             do {
-                try await self.model.plugins.update(id, from: index, appVersion: Self.appVersion) {
+                try await self.model.plugins.update(id, from: index, appVersion: Self.appVersion, confirmed: confirmed) {
                     meter.cancel()
                     guard self.downloadTokens[id] == token else { return }
                     let total = Int64(entry.size)
@@ -272,8 +293,13 @@ final class ExtensionsCatalog: ObservableObject {
                 case PluginStoreError.indexExpired:
                     self.notice = .advisory(ExtensionsSheetSpec.indexExpired)
                     self.reloadAfterDownload = true
+                case PluginStoreError.settingsUnreadable where self.model.store.pluginLibrary == nil:
+                    self.reloadAfterDownload = false
+                    return
                 case PluginManager.UpdateFailure.accountBusy:
                     self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。环境正在执行其他操作。")
+                case PluginManager.UpdateFailure.cancelledUnconfirmed:
+                    self.notice = .advisory("更新已取消，尚未确认旧版恢复，请检查扩展状态。")
                 case PluginManager.UpdateFailure.retainedOldVersion:
                     self.notice = .failure(ExtensionsSheetSpec.updateFailed)
                 case PluginManager.UpdateFailure.activeHostInterfaceUnavailable:
@@ -310,8 +336,10 @@ final class ExtensionsCatalog: ObservableObject {
     }
 
     func cancelDownload(_ id: String) {
-        downloadTokens[id] = nil
         downloadTasks[id]?.cancel()
+        // An update may still be stopping instances or unwinding its library lease.
+        if updating[id] != nil { return }
+        downloadTokens[id] = nil
         downloadTasks[id] = nil
         installing[id] = nil
         updating[id] = nil
@@ -397,6 +425,7 @@ struct ExtensionsSheet: View {
     private enum Confirmation {
         case remove(ExtensionsSheetSpec.Row, application: Bool, account: AccountRuntime?)
         case update(ExtensionsSheetSpec.Row)
+        case replace(LocalReplacement)
 
         @MainActor var title: String {
             switch self {
@@ -404,6 +433,7 @@ struct ExtensionsSheet: View {
                 ExtensionsSheetSpec.accountRemoveTitle(account: account.config.displayName, name: row.name)
             case let .remove(row, _, _):
                 ExtensionsSheetSpec.removeTitle(row.name)
+            case .replace(let replacement): replacement.title
             case let .update(row):
                 ExtensionsSheetSpec.updateTitle(row.name)
             }
@@ -415,6 +445,7 @@ struct ExtensionsSheet: View {
             case let .remove(_, false, account) where account != nil: ExtensionsSheetSpec.accountRemoveMessage
             case .remove: ExtensionsSheetSpec.removeMessage
             case .update: ExtensionsSheetSpec.updateMessage
+            case .replace(let replacement): replacement.message
             }
         }
     }
@@ -496,6 +527,8 @@ struct ExtensionsSheet: View {
                 }
             case let .update(row):
                 Button("更新") { catalog.update(row.id) }
+            case .replace(let replacement):
+                Button("换成官方版") { catalog.update(replacement.installed.id, confirmed: replacement) }
             }
         } message: { action in
             Text(action.message)
@@ -581,8 +614,14 @@ struct ExtensionsSheet: View {
                     if application && row.action == .resumeRemoval { applications.remove() }
                     else { confirmation = .remove(row, application: application, account: application ? nil : catalog.targetAccount) }
                 }, update: {
-                    if catalog.isRunning(row.id) { confirmation = .update(row) }
-                    else { catalog.update(row.id) }
+                    if application {
+                        applications.handoffUpdate(for: target)
+                    } else if case .replaceLocal = row.action {
+                        guard let artifact, let replacement = catalog.replacement(for: artifact) else { return }
+                        confirmation = .replace(replacement)
+                    } else if catalog.isRunning(row.id) {
+                        confirmation = .update(row)
+                    } else { catalog.update(row.id) }
                 }, cancel: {
                     if application { applications.cancelDownload() } else { catalog.cancelDownload(row.id) }
                 })
@@ -632,20 +671,23 @@ private struct ExtensionsSheetRow: View {
                     .font(.cc(.footnote)).foregroundStyle(row.detailIsError ? Palette.red : Palette.ink2)
                     .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
+                if row.secondaryActionTitle != nil, let sidebar { visibility(sidebar) }
                 if let progress {
                     Text(progress).font(.cc(.footnote)).monospacedDigit()
                         .foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
-            if let sidebar {
-                Toggle("在侧栏显示", isOn: sidebar)
-                    .toggleStyle(.checkbox).controlSize(.small).fixedSize()
-                    .accessibilityLabel("在侧栏显示 " + displayName)
-            }
+            if row.secondaryActionTitle == nil, let sidebar { visibility(sidebar) }
             action
         }
         .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)
+    }
+
+    private func visibility(_ sidebar: Binding<Bool>) -> some View {
+        Toggle("在侧栏显示", isOn: sidebar)
+            .toggleStyle(.checkbox).controlSize(.small).fixedSize()
+            .accessibilityLabel("在侧栏显示 " + displayName)
     }
 
     @ViewBuilder private var action: some View {
@@ -664,11 +706,15 @@ private struct ExtensionsSheetRow: View {
                 .buttonStyle(.cc)
                 .disabled(true)
                 .help(reason)
-        case .update:
-            CCActionMenu("操作", accessibilityLabel: "\(displayName) 操作") {
-                Button(row.actionTitle, action: update)
-                if let title = row.secondaryActionTitle { Button(title, action: remove) }
-            }
+        case .update, .replaceLocal, .updateApplication:
+            HStack(spacing: 8) {
+                if case .replaceLocal(true) = row.action {
+                    Button("安装", action: install).buttonStyle(.cc)
+                } else if row.secondaryActionTitle != nil {
+                    Button("移除", action: remove).buttonStyle(.ccLinkQuiet)
+                }
+                Button(row.actionTitle, action: update).buttonStyle(.cc)
+            }.fixedSize()
         case .unsupported:
             EmptyView()
         case .updateRequired:

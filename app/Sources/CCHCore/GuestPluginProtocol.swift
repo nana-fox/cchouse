@@ -186,7 +186,7 @@ public enum GuestPluginProtocol {
 extension GuestPluginProtocol {
     public struct Management: Sendable {
         public enum Action: String, Sendable { case inspect, recheck }
-        public enum Failure: Error { case unavailable, unsupported }
+        public enum Failure: Error { case unavailable, unsupported, environmentUnsupported }
         public let pluginID: String
         public let instanceID: String
         public let action: Action
@@ -210,7 +210,10 @@ extension GuestPluginProtocol {
             return data
         }
 
+        public enum Models: String, Sendable { case unknown, empty, available }
+
         public struct Directory: Sendable {
+            public let models: Models
             public let complete: Bool
             public let total: Int
             public let providers: [Provider]
@@ -254,7 +257,7 @@ extension GuestPluginProtocol {
             }
             guard fields.count == 3, case .object(let body) = fields["body"], body.count == 5,
                   let revision = body["revision"]?.string, Peer.validInstance(revision),
-                  let state = body["models"]?.string, ["unknown", "empty", "available"].contains(state),
+                  let models = body["models"]?.string.flatMap(Models.init(rawValue:)),
                   let complete = body["complete"]?.bool, let total = body["total"]?.uint64, total <= Int32.max,
                   case .array(let rows) = body["providers"], rows.count == min(Int(total), 32) else {
                 throw Failure.unavailable
@@ -270,7 +273,7 @@ extension GuestPluginProtocol {
                       count == .null || (count.uint64 ?? .max) <= Int32.max else { throw Failure.unavailable }
                 return Provider(id: id, name: name, kind: kind, modelCount: count.uint64.map(Int.init))
             }
-            return Directory(complete: complete, total: Int(total), providers: providers)
+            return Directory(models: models, complete: complete, total: Int(total), providers: providers)
         }
     }
 }

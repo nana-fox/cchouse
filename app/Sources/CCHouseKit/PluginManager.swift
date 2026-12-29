@@ -697,6 +697,7 @@ final class PluginManager {
 extension PluginManager {
     enum UpdateFailure: Error {
         case retainedOldVersion
+        case cancelledUnconfirmed
         case accountBusy
         case activeHostInterfaceUnavailable
     }
@@ -708,18 +709,19 @@ extension PluginManager {
 
     @discardableResult
     func update(_ id: String, from index: PluginIndex, appVersion: String,
-                stopTimeout: Duration = .seconds(30), onStaged: () -> Void = {}) async throws -> PluginLibrary.Entry {
+                confirmed: LocalReplacement? = nil, stopTimeout: Duration = .seconds(30), onStaged: () -> Void = {}) async throws -> PluginLibrary.Entry {
         // Keep the same lease across staging, stop proofs, commit and cleanup. Another library
         // writer cannot remove the target or take an account permit between these phases.
         let lease = try lock()
         defer { withExtendedLifetime(lease) {} }
         let original = try read(lease)
         guard let offset = original.plugins.firstIndex(where: { $0.id == id }) else {
+            if confirmed != nil { throw PluginStoreError.indexUpdated }
             throw PluginControlError.pluginNotFound
         }
         let previous = original.plugins[offset]
         let replacement = try await artifacts.stageOfficialUpdate(replacing: previous, from: index,
-                                                                  appVersion: appVersion, lease: lease)
+                                                                  appVersion: appVersion, lease: lease, confirmed: confirmed)
         var permits: [(AccountRuntime, AccountTxn.Permit)] = []
         func releasePermits() {
             for (runtime, permit) in permits.reversed() { runtime.finishPluginEdit(permit) }
@@ -739,31 +741,49 @@ extension PluginManager {
             guard HostPluginActivation.canUse(manifest.http) else { throw UpdateFailure.activeHostInterfaceUnavailable }
         }
         onStaged()
+        try Task.checkCancellation()
 
         for runtime in model.runtimes.sorted(by: { $0.id < $1.id }) {
             guard !model.isQuitting, let permit = runtime.beginPluginEdit(id) else { throw UpdateFailure.accountBusy }
             permits.append((runtime, permit))
         }
+        var stopping: [AccountPlugins] = []
         do {
             for (runtime, permit) in permits where runtime.vmState != .stopped {
                 switch AccountPluginSettings.read(runtime.id, in: model.store.paths) {
                 case .unreadable: throw PluginControlError.settingsUnreadable
-                case .available(let settings) where settings.plugins[id]?.enabled == true:
-                    try await runtime.plugins.proveStopped(id, owner: permit, timeout: stopTimeout)
-                case .available, .missing: break
+                case .available(let settings) where settings.plugins[id]?.enabled == true: break
+                case .available, .missing:
+                    guard runtime.plugins.mayHaveStarted.contains(id) else { continue }
                 }
+                try Task.checkCancellation()
+                stopping.append(runtime.plugins)
+                try await runtime.plugins.proveStopped(id, owner: permit, timeout: stopTimeout)
             }
             try Task.checkCancellation()
             guard !model.isQuitting else { throw PluginControlError.busy }
+        } catch is CancellationError where Task.isCancelled {
+            let checks = stopping.map { $0.recoveryAfterCancelledStop(of: previous) }
+            releasePermits()
+            // Observe the regular reconciliation independently of the cancelled task.
+            // A slow guest can still recover after we return the advisory.
+            let restored = await Task { @MainActor in
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !checks.allSatisfy({ $0() }) {
+                    guard ContinuousClock.now < deadline else { return false }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                return true
+            }.value
+            guard restored else { throw UpdateFailure.cancelledUnconfirmed }
+            throw CancellationError()
         } catch { throw UpdateFailure.retainedOldVersion }
 
         var updated = original
         updated.plugins[offset] = replacement
-        let durable: Bool
         do {
             try artifacts.writeLibrary(updated, in: lease.directory)
             discardReplacement = false
-            durable = true
         } catch {
             // Directory sync can fail after the atomic rename. Roll back if the new
             // entry became visible, and retain both artifacts if durability is unknown.
@@ -774,20 +794,16 @@ extension PluginManager {
                 discardReplacement = true
                 throw UpdateFailure.retainedOldVersion
             }
-            let current = try? artifacts.readLibrary(in: lease.directory)
-            if current == original { throw UpdateFailure.retainedOldVersion }
-            guard current == updated else {
-                publish(nil)
-                throw error
-            }
-            durable = false
+            // Neither rename is known durable. Leave both trees for an explicit reload or launch.
+            publish(nil)
+            throw PluginStoreError.settingsUnreadable
         }
 
         // Releasing permits can queue reconciliation. Publish the new library in this same
         // main-actor turn so those tasks and the refreshed listeners use the new manifest.
         releasePermits()
         publish(updated)
-        if durable, !updated.plugins.contains(where: { $0.sha256 == previous.sha256 }) {
+        if !updated.plugins.contains(where: { $0.sha256 == previous.sha256 }) {
             try? artifacts.discardArtifact(previous, in: lease.directory)
         }
         return replacement

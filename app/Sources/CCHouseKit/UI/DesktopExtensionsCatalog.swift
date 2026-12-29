@@ -11,6 +11,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     @Published private(set) var progress: DesktopArtifactStore.DownloadProgress?
     @Published private(set) var removing = false
     @Published private(set) var notice: ExtensionsSheetNotice?
+    private static let environmentChanged = "环境状态已变化，请重试"
     private unowned let model: AppModel
     private var loadTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
@@ -213,6 +214,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     }
 
     func cancelLoad() {
+        if notice?.text == Self.environmentChanged { notice = nil }
         loadTask?.cancel()
         loadTask = nil
         reloadAfterDownload = false
@@ -226,6 +228,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
 
     struct AccountContext: Equatable {
         enum State: Equatable {
+            case update(current: String, target: String, timing: DesktopAppRowSpec.UpdateTiming)
             case hasRecord(detail: String, isError: Bool)
             case readyToInstall
             case blocked(reason: String, help: String, isError: Bool)
@@ -254,8 +257,42 @@ final class DesktopExtensionsCatalog: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func handoffUpdate(for rt: AccountRuntime?) -> Bool {
+        guard case .extensions? = model.sheet, let rt, model.extensionsCatalog.targetAccount === rt,
+              let prompt = model.desktopCoordinator.availableUpdate(for: rt) else {
+            notice = .advisory(Self.environmentChanged)
+            return false
+        }
+        notice = nil
+        let state = rt.vmState
+        model.scheduleAfterSheetDismiss { [weak model, weak rt] in
+            guard let model, !model.isQuitting else { return }
+            guard let rt, model.sheet == nil, model.dialog == nil, model.selected === rt,
+                  model.runtime(rt.id) === rt, rt.vmState == state,
+                  state != .running || rt.readyVM == prompt.sourceVM else {
+                model.showToast(Self.environmentChanged)
+                return
+            }
+            guard let current = model.desktopCoordinator.availableUpdate(for: rt),
+                  current.currentVersion == prompt.currentVersion, current.selection == prompt.selection else {
+                model.showToast("应用列表已更新")
+                return
+            }
+            model.setTab(.overview, byUser: false)
+            model.dialog = .desktopOpen(current)
+        }
+        model.sheet = nil
+        return true
+    }
+
+    private static func needsNetwork(_ rt: AccountRuntime) -> Bool {
+        NodeWizard.needsBinding(rt) || rt.mode == .offline
+    }
+
     func install(forDiskID targetDiskID: String? = nil, hostVersion: String? = nil,
                  target: AccountRuntime? = nil, sessionID: UUID? = nil) {
+        if let target, Self.needsNetwork(target) { return }
         let targetSelection: DesktopArtifactStore.Selection?
         if let targetDiskID {
             guard let index = catalog.index else { return }
@@ -294,6 +331,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 }
             }
             do {
+                if let target, Self.needsNetwork(target) { return }
                 try await catalog.cache(targetSelection) { [weak self] progress in
                     Task { @MainActor in
                         guard let self, self.download == token else { return }
@@ -407,9 +445,15 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 && model.capacityWarning(for: rt) == nil
                 && row?.spec.red != true
             if normalInstalled, let version = presentation.installed?.version {
+                if let timing = row?.spec.updateTiming, let target = catalog.index?.apps.first?.version {
+                    return .init(state: .update(current: version, target: target, timing: timing))
+                }
                 return .init(state: .hasRecord(detail: ExtensionsSheetSpec.detail(version, ExtensionsSheetSpec.installedInAccount), isError: false))
             }
             return .init(state: .hasRecord(detail: row?.spec.text ?? ExtensionsSheetSpec.installedInAccount, isError: row?.spec.red ?? false))
+        }
+        if Self.needsNetwork(rt) {
+            return .init(state: .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false))
         }
         guard hasCachedBundle else {
             return .init(state: .notCached)
@@ -442,6 +486,13 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 break
             }
             switch account.state {
+            case .update(let current, let target, let timing):
+                let detail = ExtensionsSheetSpec.detail("\(current) → \(target)", timing == .afterExit ? timing.rawValue : nil)
+                let cached = cachedIDs.contains(row.id)
+                let action: ExtensionsSheetSpec.Action = timing == .now
+                    ? .updateApplication(cached: cached)
+                    : (cached ? .remove : row.action)
+                return .init(id: row.id, name: row.name, detail: detail, badge: row.badge, action: action)
             case .hasRecord(let detail, let isError):
                 let action: ExtensionsSheetSpec.Action = (cachedIDs.contains(row.id) || row.action == .remove)
                     ? .remove
@@ -452,7 +503,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 guard cachedIDs.contains(row.id) else { return row }
                 return .init(id: row.id, name: row.name, detail: row.detail, badge: row.badge, action: .install)
             case .blocked(let reason, let help, let isError):
-                guard cachedIDs.contains(row.id) else { return row }
+                guard cachedIDs.contains(row.id) || row.action == .install else { return row }
                 return .init(id: row.id, name: row.name, detail: reason, detailIsError: isError,
                              badge: row.badge, action: .installDisabled(help))
             case .notCached:
