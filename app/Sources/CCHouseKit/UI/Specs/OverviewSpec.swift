@@ -96,7 +96,7 @@ extension OverviewSpec {
         case .diskMismatch where canGrant:
             "系统组件未更新，磁盘与登记不符。如需授权 Claude Desktop，请点「打开」。"
         case .diskMismatch:
-            "系统组件未更新，无法确认是原磁盘。请关机后导出备份（仅含配置、Claude Code 和浏览器资料）。"
+            "系统组件未更新，无法确认是原磁盘。请关机后导出备份，再恢复到新环境（备份仅含配置、Claude Code 和浏览器资料）。"
         case .unreadable:
             "系统组件未更新，无法核对应用登记。请检查数据目录权限。"
         case .pending:
@@ -119,8 +119,8 @@ extension OverviewSpec {
     static func browserUpdateNote(_ issue: AccountRuntime.BrowserUpdateIssue) -> String {
         switch issue {
         case .blocked: "浏览器未更新，环境未通过安装检查。请联系支持核对环境。"
-        case .macSpace: "浏览器未更新，Mac 空间不足。请清理 Mac 上的文件。"
-        case .guestSpace: "浏览器未更新，环境空间不足。请在环境内清理文件。"
+        case .macSpace: "浏览器未更新，Mac 空间不足。请清理 Mac 上的文件后重启环境（同一更新的两次安装尝试至少间隔 24 小时）。"
+        case .guestSpace: "浏览器未更新，环境空间不足。请清理环境内的文件，距上次安装尝试满 24 小时后再重启环境。"
         case .preparation: "浏览器未更新，安装准备失败。请重启环境重试。"
         case .installation: "浏览器未更新，安装失败。请在 24 小时后重启环境重试。"
         }

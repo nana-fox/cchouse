@@ -2439,6 +2439,10 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertNotNil(rt.browserUpdateNote)
         try render("both")
 
+        rt.browserUpdateIssue = (.init(source: "156.0.8078.114-1~deb13u1", target: browser), .macSpace)
+        XCTAssertTrue(try XCTUnwrap(rt.browserUpdateNote).contains("24 小时"))
+        try render("browser-space")
+
         try Data("fixture".utf8).write(to: rt.paths.disk(rt.id))
         try MaintenanceRegistrationSample.movedEmpty.prepare(rt)
         rt.browserUpdateIssue = nil

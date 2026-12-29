@@ -562,12 +562,39 @@ final class AccountUpgradeTests: XCTestCase {
             XCTAssertNil(rt.systemUpgradeSkip)
             XCTAssertEqual(runs, attempt >= 3 ? 1 : 0)
             switch attempt {
-            case 2: XCTAssertEqual(rt.browserUpdateNote, OverviewSpec.browserUpdateNote(.macSpace))
+            case 2:
+                XCTAssertEqual(rt.browserUpdateNote, OverviewSpec.browserUpdateNote(.macSpace))
+                // No installation attempt was recorded during package preparation.
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(id)
+                    .appendingPathComponent("browser-attempt.json").path))
             case 3: XCTAssertEqual(rt.browserUpdateNote, OverviewSpec.browserUpdateNote(.installation))
             default: XCTAssertNil(rt.browserUpdateNote) // A retry marker alone does not imply failure.
             }
         }
         XCTAssertEqual(probes, 3)
+    }
+
+    @MainActor
+    func testBrowserSpaceNotesAfterAnAttemptRespectRetryInterval() async throws {
+        for guest in [false, true] {
+            let store = try upgradedFixture(), rt = try runtime(store)
+            var runs = 0
+            rt.readBrowserVersion = { _ in self.previous }
+            rt.browserPackagesReady = { _ in true }
+            rt.runUpgradeForTesting = { _ in
+                runs += 1
+                if guest { throw AccountUpgrade.Outcome.guestSpace(2) }
+                throw ComponentDownloader.Failure.insufficientDiskSpace(required: 2, available: 1)
+            }
+            for _ in 1...2 {
+                await ordinaryBoot(rt)
+                XCTAssertEqual(runs, 1)
+                let note = try XCTUnwrap(rt.browserUpdateNote)
+                XCTAssertTrue(note.contains(guest ? "清理环境内" : "清理 Mac"))
+                XCTAssertTrue(note.contains("24 小时"))
+                XCTAssertTrue(note.contains("重启环境"))
+            }
+        }
     }
 
     @MainActor
@@ -833,7 +860,14 @@ final class AccountUpgradeTests: XCTestCase {
                         XCTAssertNil(rt.workspaceBannerError)
                         XCTAssertEqual(rt.systemUpdateNote(remedy: running?.remedy), expected, context)
                         XCTAssertNil(rt.browserUpdateNote, context)
-                        if sample == .movedEmpty && !admitted { XCTAssertNil(running) }
+                        if sample == .movedEmpty && !admitted {
+                            XCTAssertNil(running)
+                            if system {
+                                let note = try XCTUnwrap(rt.systemUpdateNote(remedy: nil))
+                                XCTAssertTrue(note.contains("关机后导出备份，再恢复到新环境"))
+                                XCTAssertTrue(note.contains("仅含配置、Claude Code 和浏览器资料"))
+                            }
+                        }
                         rt.vmState = .stopped
                         if !admitted { XCTAssertEqual(reads, 0, context) }
                         XCTAssertEqual(preparations, admitted ? 1 : 0)
