@@ -613,7 +613,7 @@ struct ExtensionsSheet: View {
                     else { confirmation = .remove(row, application: application, account: application ? nil : catalog.targetAccount) }
                 }, update: {
                     if application {
-                        if let target { _ = applications.handoffUpdate(for: target) }
+                        applications.handoffUpdate(for: target)
                     } else if case .replaceLocal = row.action {
                         guard let artifact, let replacement = catalog.replacement(for: artifact) else { return }
                         confirmation = .replace(replacement)

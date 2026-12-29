@@ -4,6 +4,7 @@ import Foundation
 struct DesktopAppRowSpec: Equatable {
     enum Open: String { case disabled, progress, reconnect, current, firstInstall, chooseUpdate }
     enum Exit: String { case hidden, disabled, available, progress }
+    enum UpdateTiming: String { case now = "有可用更新", afterExit = "退出后可更新" }
     enum Work: String { case opening, installing, upgrading, exiting }
     enum SpaceFailure: Equatable {
         enum CheckScope: Equatable { case mac, account }
@@ -92,7 +93,8 @@ struct DesktopAppRowSpec: Equatable {
     let exit: Exit
     let red: Bool
     let help: String?
-    var canUpdate = false
+    var updateTiming: UpdateTiming?
+    var canUpdate: Bool { updateTiming == .now }
 
     static func derive(_ f: Facts) -> Self {
         let exit: Exit = if f.work == .exiting { .progress }
@@ -173,15 +175,13 @@ struct DesktopAppRowSpec: Equatable {
         if f.upgradeInstall {
             return row(f.stopped ? DesktopAppUX.upgradeInstallStopped : DesktopAppUX.upgradeInstallRunning, .firstInstall)
         }
-        if f.knownActive {
-            let status = f.hasWindow ? "运行中" : "后台运行中"
-            return row(f.update ? "退出后可更新" : status, .current)
-        }
         if f.update {
-            var result = row("有可用更新", .current)
-            result.canUpdate = true
+            let timing: UpdateTiming = f.knownActive ? .afterExit : .now
+            var result = row(timing.rawValue, .current)
+            result.updateTiming = timing
             return result
         }
+        if f.knownActive { return row(f.hasWindow ? "运行中" : "后台运行中", .current) }
         if f.stopped { return row("环境已关机", f.installed ? .current : .firstInstall) }
         if f.installed { return row("未运行", .current) }
         return row(f.reinstall ? "打开时重新安装" : "打开时安装", .firstInstall)

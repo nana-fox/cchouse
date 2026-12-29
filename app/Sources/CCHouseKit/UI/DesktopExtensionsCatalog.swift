@@ -11,6 +11,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     @Published private(set) var progress: DesktopArtifactStore.DownloadProgress?
     @Published private(set) var removing = false
     @Published private(set) var notice: ExtensionsSheetNotice?
+    private static let environmentChanged = "环境状态已变化，请重试"
     private unowned let model: AppModel
     private var loadTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
@@ -213,6 +214,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     }
 
     func cancelLoad() {
+        if notice?.text == Self.environmentChanged { notice = nil }
         loadTask?.cancel()
         loadTask = nil
         reloadAfterDownload = false
@@ -226,7 +228,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
 
     struct AccountContext: Equatable {
         enum State: Equatable {
-            case update(current: String, target: String)
+            case update(current: String, target: String, timing: DesktopAppRowSpec.UpdateTiming)
             case hasRecord(detail: String, isError: Bool)
             case readyToInstall
             case blocked(reason: String, help: String, isError: Bool)
@@ -256,16 +258,29 @@ final class DesktopExtensionsCatalog: ObservableObject {
     }
 
     @discardableResult
-    func handoffUpdate(for rt: AccountRuntime) -> Bool {
-        guard case .extensions? = model.sheet, model.extensionsCatalog.targetAccount === rt,
-              let prompt = model.desktopCoordinator.availableUpdate(for: rt) else { return false }
+    func handoffUpdate(for rt: AccountRuntime?) -> Bool {
+        guard case .extensions? = model.sheet, let rt, model.extensionsCatalog.targetAccount === rt,
+              let prompt = model.desktopCoordinator.availableUpdate(for: rt) else {
+            notice = .advisory(Self.environmentChanged)
+            return false
+        }
+        notice = nil
+        let state = rt.vmState
         model.scheduleAfterSheetDismiss { [weak model, weak rt] in
-            guard let model, let rt, model.sheet == nil,
-                  let current = model.desktopCoordinator.availableUpdate(for: rt),
-                  current.currentVersion == prompt.currentVersion, current.selection == prompt.selection,
-                  current.sourceVM == prompt.sourceVM else { return }
+            guard let model, !model.isQuitting else { return }
+            guard let rt, model.sheet == nil, model.dialog == nil, model.selected === rt,
+                  model.runtime(rt.id) === rt, rt.vmState == state,
+                  state != .running || rt.readyVM == prompt.sourceVM else {
+                model.showToast(Self.environmentChanged)
+                return
+            }
+            guard let current = model.desktopCoordinator.availableUpdate(for: rt),
+                  current.currentVersion == prompt.currentVersion, current.selection == prompt.selection else {
+                model.showToast("应用列表已更新")
+                return
+            }
             model.setTab(.overview, byUser: false)
-            model.desktopCoordinator.requestDesktopUpdate(rt)
+            model.dialog = .desktopOpen(current)
         }
         model.sheet = nil
         return true
@@ -430,8 +445,8 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 && model.capacityWarning(for: rt) == nil
                 && row?.spec.red != true
             if normalInstalled, let version = presentation.installed?.version {
-                if row?.spec.canUpdate == true, let target = catalog.index?.apps.first?.version {
-                    return .init(state: .update(current: version, target: target))
+                if let timing = row?.spec.updateTiming, let target = catalog.index?.apps.first?.version {
+                    return .init(state: .update(current: version, target: target, timing: timing))
                 }
                 return .init(state: .hasRecord(detail: ExtensionsSheetSpec.detail(version, ExtensionsSheetSpec.installedInAccount), isError: false))
             }
@@ -471,9 +486,10 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 break
             }
             switch account.state {
-            case .update(let current, let target):
-                return .init(id: row.id, name: row.name, detail: ExtensionsSheetSpec.detail("\(current) → \(target)", nil),
-                             badge: row.badge, action: .updateApplication)
+            case .update(let current, let target, let timing):
+                let detail = ExtensionsSheetSpec.detail("\(current) → \(target)", timing == .afterExit ? timing.rawValue : nil)
+                return .init(id: row.id, name: row.name, detail: detail,
+                             badge: row.badge, action: timing == .afterExit ? .remove : .updateApplication)
             case .hasRecord(let detail, let isError):
                 let action: ExtensionsSheetSpec.Action = (cachedIDs.contains(row.id) || row.action == .remove)
                     ? .remove

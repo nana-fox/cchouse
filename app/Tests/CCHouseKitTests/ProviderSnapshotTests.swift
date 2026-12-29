@@ -196,7 +196,13 @@ final class ProviderSnapshotTests: XCTestCase {
                 }.background(Palette.canvas)
             }
             try render(overview, name: "概览更新", dark: dark)
+            for message in ["环境状态已变化，请重试", "应用列表已更新"] {
+                model.toast = .init(message: message)
+                try render(overview.overlay(alignment: .top) { ToastView() }, name: message, dark: dark)
+                model.toast = nil
+            }
             for (name, local, hasKey) in [("手动安装", true, true), ("官方更新", false, true),
+                                          ("退出后可更新", false, true),
                                           ("尚未安装", true, false), ("离线", true, false)] {
                 let offline = name == "离线"
                 if !hasKey { model.extensionsCatalog.endSheetSession() }
@@ -215,7 +221,8 @@ final class ProviderSnapshotTests: XCTestCase {
                 let apps = DesktopExtensionsCatalog.spec(
                     listing: .loaded([app]),
                     library: hasKey ? [.init(id: app.id, name: app.name, version: "1.0.0", description: nil, local: false)] : [],
-                    account: .init(state: hasKey ? .update(current: "1.0.0", target: app.version)
+                    account: .init(state: hasKey ? .update(current: "1.0.0", target: app.version,
+                                                          timing: name == "退出后可更新" ? .afterExit : .now)
                                      : offline ? .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false)
                                      : .notCached))
                 let sheet = ExtensionsSheet(catalog: model.extensionsCatalog, preview: services, applicationPreview: apps)

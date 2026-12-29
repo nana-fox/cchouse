@@ -1729,6 +1729,7 @@ final class UXMatrixTests: XCTestCase {
             let spec = DesktopAppRowSpec.derive(facts)
             XCTAssertEqual(spec.open, open, id)
             XCTAssertEqual(spec.canUpdate, id == "update", id)
+            XCTAssertEqual(spec.updateTiming == .afterExit, ["window-update", "windowless-update"].contains(id), id)
             XCTAssertEqual(spec.exit, exit, id)
             // Views show the secondary remedy only beside a primary one.
             XCTAssertTrue(spec.secondaryRemedy == nil || spec.remedy != nil, id)
@@ -1824,7 +1825,11 @@ final class UXMatrixTests: XCTestCase {
                 notice: "应用列表已更新"),
             row("account-app-update",
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
-                                              account: .init(state: .update(current: "0.9.0", target: app.version))),
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .now))),
+                available),
+            row("account-app-update-after-exit",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .afterExit))),
                 available),
             row("account-app-uncached-blocked",
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
@@ -1876,6 +1881,10 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(item.detail, id == "apps-unsupported" ? "暂无兼容版本" : "需要更新 cchouse")
         }
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
+        let active = try XCTUnwrap(byID["account-app-update-after-exit"]?.application.first)
+        XCTAssertEqual(active.detail, "版本 0.9.0 → 1.0.0 · 退出后可更新")
+        XCTAssertEqual(active.action, .remove)
+        XCTAssertNil(active.secondaryActionTitle)
         XCTAssertEqual(byID["account-app-installed"]?.application.first?.action, .remove)
         XCTAssertEqual(byID["account-app-installed"]?.application.first?.detail, "版本 1.0.0 · 已装入此环境")
         XCTAssertEqual(byID["account-app-mismatch"]?.application.first?.action, .remove)

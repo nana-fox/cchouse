@@ -815,6 +815,26 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertNil(catalog.updating[Self.pluginID])
     }
 
+    func testUpgradeEntryRunningDesktopShowsUpdateAfterExit() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("example", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let rt = try XCTUnwrap(model.runtimes.first)
+        model.selectedID = rt.id
+        try await seedCachedDesktopApp(model: model, paths: paths, diskIDs: [Self.diskA])
+        for window in [true, false] {
+            model.desktopPreview = .init(account: rt.id, installed: true, window: window)
+            let spec = try XCTUnwrap(model.desktopRow(for: rt)?.spec)
+            XCTAssertEqual(spec.text, "退出后可更新")
+            XCTAssertFalse(spec.canUpdate)
+            let app = try XCTUnwrap(model.extensionsCatalog.applications.visibleSpec(for: rt)?.rows.first)
+            XCTAssertEqual(app.detail, "版本 1.0.0 → 1:2.0~rc1-1 · 退出后可更新")
+            XCTAssertEqual(app.action, .remove)
+            XCTAssertNil(app.secondaryActionTitle)
+            XCTAssertNil(model.desktopCoordinator.availableUpdate(for: rt))
+        }
+    }
+
     func testUpgradeEntryDesktopPromptAfterDismissRequiresSameTarget() async throws {
         let (model, paths, _) = try makeModel(accounts: [("example", .fixedNode, Self.diskA)])
         defer { model.plugins.cancelRecovery(); model.shutdownControl() }
@@ -834,21 +854,38 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertEqual(item.detail, "版本 1.0 → 1:2.0~rc1-1")
         XCTAssertEqual(item.actionTitle, "更新…")
         XCTAssertEqual(item.secondaryActionTitle, "移除")
-        for change in ["selection", "none", "target"] {
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
+        rt.setVMStateForTesting(.starting)
+        XCTAssertFalse(apps.handoffUpdate(for: rt))
+        XCTAssertEqual(apps.notice?.text, "环境状态已变化，请重试")
+        XCTAssertNotNil(model.sheet)
+        XCTAssertNil(model.pendingAfterSheetDismiss)
+        rt.setVMStateForTesting(.stopped)
+        model.sheet = nil
+        XCTAssertNil(apps.notice)
+        for change in ["selection", "stopping", "none", "target"] {
+            model.toast = nil
             XCTAssertTrue(model.presentGlobalSheet(.extensions))
             XCTAssertTrue(apps.handoffUpdate(for: rt))
+            XCTAssertNil(apps.notice)
             XCTAssertNil(model.sheet)
             XCTAssertNil(model.dialog)
             if change == "selection" { model.selectedID = nil }
+            if change == "stopping" { rt.setVMStateForTesting(.stopping) }
             if change == "target" { model.desktopHostVersion = { "invalid" } }
             model.runPendingAfterSheetDismiss()
             if change == "none" {
+                XCTAssertNil(model.toast)
                 guard case .desktopOpen(let prompt) = model.dialog else { return XCTFail("No update prompt") }
                 XCTAssertFalse(prompt.allowCurrent)
                 XCTAssertEqual(prompt.currentVersion, "1.0")
                 XCTAssertEqual(prompt.selection.app.version, "1:2.0~rc1-1")
                 model.dialog = nil
-            } else { XCTAssertNil(model.dialog) }
+            } else {
+                XCTAssertNil(model.dialog)
+                XCTAssertEqual(model.toast?.message, change == "target" ? "应用列表已更新" : "环境状态已变化，请重试")
+            }
+            rt.setVMStateForTesting(.stopped)
             model.selectedID = rt.id
         }
         model.desktopHostVersion = { "0.1.36" }
