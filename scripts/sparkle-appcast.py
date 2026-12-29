@@ -280,6 +280,23 @@ def render_notes_html(raw_text: str) -> str:
     return rendered
 
 
+def render_notes_text(raw_text: str, version: str) -> str:
+    """Use Sparkle's native text view while retaining the existing Markdown sanitizer."""
+    rendered = render_notes_html(raw_text).replace("<br/>", "\n")
+    root = ET.fromstring(f"<body>{rendered}</body>")
+    blocks = []
+    for block in root:
+        if block.tag == "ul":
+            blocks.append("\n".join("• " + "".join(item.itertext()) for item in block))
+        else:
+            blocks.append("".join(block.itertext()))
+
+    # Sparkle interprets a leading HTTP(S) URL as a separate release notes link.
+    if not root[0].tag.startswith("h") or blocks[0].lower().startswith(("https://", "http://")):
+        blocks.insert(0, f"cchouse v{version}")
+    return "\n\n".join(blocks)
+
+
 def _format_qname(name: str) -> str:
     if name.startswith(SPARKLE_PREFIX):
         return f"sparkle:{name[len(SPARKLE_PREFIX):]}"
@@ -411,7 +428,7 @@ def build_new_item(
     ed_signature: str,
     min_system_version: str,
     phased_rollout: int | None,
-    description_html: str,
+    description_text: str,
     pub_date: str,
 ) -> ET.Element:
     item = ET.Element("item")
@@ -435,8 +452,8 @@ def build_new_item(
         rollout_el = ET.SubElement(item, f"{SPARKLE_PREFIX}phasedRolloutInterval")
         rollout_el.text = str(phased_rollout)
 
-    desc_el = ET.SubElement(item, "description")
-    desc_el.text = description_html
+    desc_el = ET.SubElement(item, "description", {f"{SPARKLE_PREFIX}format": "plain-text"})
+    desc_el.text = description_text
 
     ET.SubElement(
         item,
@@ -587,9 +604,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.notes_file is not None:
         if args.notes_file.is_symlink() or not args.notes_file.is_file():
             raise ValueError(f"--notes-file must be an existing regular file: {args.notes_file}")
-        description_html = render_notes_html(args.notes_file.read_text(encoding="utf-8"))
+        description_text = render_notes_text(args.notes_file.read_text(encoding="utf-8"), args.version)
     else:
-        description_html = f"<p>cchouse v{html.escape(args.version, quote=True)}</p>"
+        description_text = f"cchouse v{args.version}"
 
     previous_items: list[ET.Element] = []
     if args.previous_appcast is not None:
@@ -607,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
         ed_signature=args.ed_signature,
         min_system_version=args.min_system_version,
         phased_rollout=phased_rollout,
-        description_html=description_html,
+        description_text=description_text,
         pub_date=pub_date,
     )
 
