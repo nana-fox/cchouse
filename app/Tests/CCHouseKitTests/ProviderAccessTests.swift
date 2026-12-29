@@ -1,15 +1,13 @@
 import AppKit
 import CCHCore
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
 @MainActor
 final class ProviderAccessTests: XCTestCase {
-    /// The guest sync is simulated. The artifact, listener and generation gates are real.
-    func testAcknowledgedInstallAndLiveRouteMustBothMatch() async throws {
+    private func fixture(at root: URL) async throws -> (AppModel, AccountRuntime, PluginLibrary.Entry) {
         _ = NSApplication.shared
-        let root = URL(fileURLWithPath: "/private/tmp/cch-source-\(UUID().uuidString.prefix(12))")
-        defer { try? FileManager.default.removeItem(at: root) }
         let paths = CCHPaths(root: root)
         let host = PluginHostActivation(paths: paths, home: root.appendingPathComponent("home"))
         let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: host)
@@ -24,10 +22,20 @@ final class ProviderAccessTests: XCTestCase {
                                          cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "BBBB"))
         let entry = try await install(paths)
         let model = try AppModel(paths: paths, secrets: store.secrets, hostActivation: host)
-        defer { model.shutdownControl() }
-        let rt = try XCTUnwrap(model.runtime(id))
-        let alternate = try XCTUnwrap(model.runtime(other))
         model.selectedID = id
+        return (model, try XCTUnwrap(model.runtime(id)), entry)
+    }
+
+    /// The guest sync is simulated. The artifact, listener and generation gates are real.
+    func testAcknowledgedInstallAndLiveRouteMustBothMatch() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/cch-source-\(UUID().uuidString.prefix(12))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let (model, rt, entry) = try await fixture(at: root)
+        defer { model.shutdownControl() }
+        let id = rt.id
+        let other = try XCTUnwrap(AccountID("other"))
+        let alternate = try XCTUnwrap(model.runtime(other))
         let service = PluginTestService()
         defer { service.stop(rt) }
         _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: "demo"))
@@ -95,8 +103,85 @@ final class ProviderAccessTests: XCTestCase {
         XCTAssertNil(rt.plugins.providerAccess())
     }
 
+    func testMountedDetailTracksLatest503StageAndSource() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/cch-incident-\(UUID().uuidString.prefix(12))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, rt, entry) = try await fixture(at: root)
+        defer { model.shutdownControl() }
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: "demo"))
+        try await service.start(rt, entry: entry)
+        let proxy = rt.plugins.proxy
+        let credential = try XCTUnwrap(PluginSecrets(paths: rt.paths).load(rt.id, plugin: entry.id))
+        let probe = PluginConnectionTest(credential: credential, proxy: proxy, revision: try XCTUnwrap(proxy.revision(for: credential)))
+        service.respond(.init(listCode: 503, code: 503))
+        do {
+            _ = try await probe.request(model: "claude-sonnet-4-6", deadline: .now + .seconds(3))
+            XCTFail("expected upstream refusal")
+        } catch PluginConnectionTest.Failure.http(503, .upstream) {}
+
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let card = ExtensionsCard(rt: rt, serviceID: entry.id)
+        let host = NSHostingView(rootView: card.environmentObject(model))
+        let window = NSWindow(contentRect: .init(x: -10000, y: -10000, width: 700, height: 300),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+
+        func check(_ stage: PluginLoopbackProxy.Incident.Stage, _ reason: PluginHTTP.Unavailable) async throws {
+            XCTAssertEqual(proxy.incident(entry.id)?.stage, stage)
+            XCTAssertEqual(proxy.incident(entry.id)?.reason, reason)
+            let suffix = " · \(stage.rawValue) · \(reason.message)"
+            var lines = [String]()
+            func visit(_ node: AnyObject, depth: Int) {
+                guard depth < 40 else { return }
+                if node.accessibilityRole?() == .staticText, let element = node as? NSObject,
+                   element.responds(to: NSSelectorFromString("accessibilityValue")),
+                   let value = element.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String,
+                   value.contains("最近一次 503") { lines.append(value) }
+                for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+            }
+            for _ in 0..<60 {
+                try await Task.sleep(for: .milliseconds(50))
+                host.layoutSubtreeIfNeeded()
+                lines.removeAll()
+                visit(host, depth: 0)
+                if lines.count == 1 && lines[0].hasSuffix(suffix) { break }
+            }
+            XCTAssertEqual(lines.count, 1)
+            XCTAssertTrue(lines.first?.hasSuffix(suffix) == true, "expected \(suffix), saw \(lines)")
+        }
+
+        // A regular client can still reach the listener when a new activation test would refuse to start.
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let client = URLSession(configuration: config)
+        defer { client.invalidateAndCancel() }
+        func query(_ reason: PluginHTTP.Unavailable) async throws {
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(credential.hostPort)/v1/models"))
+            var request = URLRequest(url: url, timeoutInterval: 3)
+            request.setValue("Bearer " + credential.token, forHTTPHeaderField: "Authorization")
+            let (_, response) = try await client.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503)
+            try await check(.models, reason)
+        }
+        try await check(.messages, .upstream)
+        try await query(.upstream)
+        rt.setNetConnectedForTesting(false)
+        rt.netGate.close()
+        rt.plugins.networkChanged(generation: nil)
+        try await query(.offline)
+        rt.setNetConnectedForTesting(true)
+        rt.plugins.networkChanged(generation: rt.netGate.open())
+        try await query(.upstream)
+    }
+
     private func install(_ paths: CCHPaths) async throws -> PluginLibrary.Entry {
-        let data = #"{"schema":0,"id":"magpie","name":"Magpie","version":"0.1.0","arch":"linux-arm64","entry":"magpie","health":{"path":"/healthz"},"http":{"methods":["GET"],"path_prefixes":["/"],"response_types":["text/plain"]},"capabilities":["http"]}"#
+        let data = #"{"schema":0,"id":"magpie","name":"Magpie","version":"0.1.0","arch":"linux-arm64","entry":"magpie","health":{"path":"/healthz"},"http":{"methods":["GET","POST"],"path_prefixes":["/v1/"],"response_types":["application/json","text/event-stream"],"extra_request_headers":["anthropic-version"]},"capabilities":["http","sse"]}"#
         let root = paths.root
         let manifest = root.appendingPathComponent("plugin.json")
         try Data(data.utf8).write(to: manifest)
