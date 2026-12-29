@@ -40,7 +40,7 @@ enum MaintenanceRegistrationSample: CaseIterable {
         guard self != .absent else { return }
         let live = try DesktopDiskIdentity(disk: disk)
         let uuid = try XCTUnwrap(live.volume).uuidString
-        var record = DesktopAppRegistration(disk: live, neverAdmitted: false)
+        var record = DesktopAppRegistration(disk: live, neverAdmitted: self == .legacyEmpty || self == .movedEmpty)
         if self == .legacyInstalled || self == .movedInstalled {
             record.apps = [.init(version: "1.0.0", digest: String(repeating: "a", count: 64))]
         }

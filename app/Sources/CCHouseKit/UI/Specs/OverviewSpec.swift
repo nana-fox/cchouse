@@ -89,3 +89,64 @@ extension OverviewSpec {
         return "环境内还剩：\(guest)\nMac 还剩：\(macFree.map(HostDiskSpaceGuard.formatGiB) ?? unknown)\n\(advice)"
     }
 }
+
+extension OverviewSpec {
+    static func systemUpdateNote(_ issue: AccountRuntime.SystemUpdateIssue, canGrant: Bool = false) -> String {
+        switch issue {
+        case .diskMismatch where canGrant:
+            "系统组件未更新，磁盘与登记不符。如需授权 Claude Desktop，请点「打开」。"
+        case .diskMismatch:
+            "系统组件未更新，无法确认是原磁盘。请关机后导出备份（仅含配置、Claude Code 和浏览器资料）。"
+        case .unreadable:
+            "系统组件未更新，无法核对应用登记。请检查数据目录权限。"
+        case .pending:
+            "系统组件未更新，桌面应用操作未完成。请等操作结束后重启环境。"
+        case .modified:
+            "系统组件未更新，系统文件检查未通过。请联系支持核对改动。"
+        case .macSpace:
+            "系统组件未更新，Mac 空间不足。请清理 Mac 上的文件。"
+        case .guestSpace:
+            "系统组件未更新，环境空间不足。请在环境内清理文件。"
+        case .download:
+            "系统组件未更新，下载失败。请检查网络后重启环境。"
+        case .preparation:
+            "系统组件未更新，安装包准备失败。请重启环境重试。"
+        case .installation:
+            "系统组件未更新，安装失败。请重启 cchouse 后重试。"
+        }
+    }
+
+    static func browserUpdateNote(_ issue: AccountRuntime.BrowserUpdateIssue) -> String {
+        switch issue {
+        case .blocked: "浏览器未更新，环境未通过安装检查。请联系支持核对环境。"
+        case .macSpace: "浏览器未更新，Mac 空间不足。请清理 Mac 上的文件。"
+        case .guestSpace: "浏览器未更新，环境空间不足。请在环境内清理文件。"
+        case .preparation: "浏览器未更新，安装准备失败。请重启环境重试。"
+        case .installation: "浏览器未更新，安装失败。请在 24 小时后重启环境重试。"
+        }
+    }
+}
+
+extension AccountRuntime {
+    func systemUpdateNote(remedy: DesktopAppRowSpec.Remedy?) -> String? {
+        guard !restorePending, let issue = systemUpdateIssue, issue.target == systemUpgradeTarget else { return nil }
+        // Use the registration already projected for the desktop row. A grant or completed
+        // operation can remove a blocker before the next cold start.
+        switch issue.reason {
+        case .diskMismatch:
+            guard desktopApps.presentation.diskMismatch, deferredDesktopGrant == nil else { return nil }
+        case .pending:
+            guard desktopApps.presentation.pending != nil else { return nil }
+        default: break
+        }
+        return OverviewSpec.systemUpdateNote(issue.reason, canGrant: remedy == .grantDesktop)
+    }
+
+    var browserUpdateNote: String? {
+        guard !restorePending, let issue = browserUpdateIssue,
+              let manifest = upgradeManifest() ?? browserManifest(),
+              AccountUpgrade(manifest: manifest, paths: paths, id: id).browserTarget == issue.pair.target
+        else { return nil }
+        return OverviewSpec.browserUpdateNote(issue.reason)
+    }
+}
