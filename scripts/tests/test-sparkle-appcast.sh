@@ -24,7 +24,6 @@ tools_script = root / "scripts/sparkle-tools.sh"
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SPARKLE_PREFIX = f"{{{SPARKLE_NS}}}"
 EXPECTED_SIGN_UPDATE_SHA256 = "43c249771bafc3aa581228abae00731a012d324691b8292860896635050be76b"
-ALLOWED_TAGS = {"h2", "h3", "h4", "p", "ul", "li", "strong", "code", "br"}
 
 # RFC 8032 Ed25519 public-key derivation for ephemeral test keys (no third-party libs).
 _P = (1 << 255) - 19
@@ -218,7 +217,9 @@ with tempfile.TemporaryDirectory() as tmpdir:
     notes1.write_text(
         "## v0.1.31\n\n"
         "- 支持 **Sparkle 2** 自动更新（`appcast.xml`）\n"
-        "- 修复边界序列 `]]>` 与 `<` 转义\n"
+        "- 修复边界序列 `]]>` 与 `<` 转义\n\n"
+        "A & B，1 < 2，3 > 2，\"双引号\"、'单引号'\n"
+        "末行\n\n"
         "<script>alert(1)</script>\n"
         "<scr<script>ipt>alert(2)</script>\n"
         '<iframe src="https://evil.example/embed"></iframe>\n'
@@ -279,13 +280,17 @@ with tempfile.TemporaryDirectory() as tmpdir:
     lowered = desc1.lower()
     for forbidden in ("<script", "<iframe", "<img", "<svg", "<style", "<link", "javascript:", "onerror", "onload", "evil.example", "cchouse-release-"):
         assert forbidden not in lowered, (forbidden, desc1)
-    assert "<strong>Sparkle 2</strong>" in desc1 and "<code>appcast.xml</code>" in desc1, desc1
+    assert it1.find("description").attrib == {SPARKLE_PREFIX + "format": "plain-text"}
+    assert desc1.startswith(
+        "v0.1.31\n\n• 支持 Sparkle 2 自动更新（appcast.xml）\n"
+        "• 修复边界序列 ]]> 与 < 转义\n\n"
+        "A & B，1 < 2，3 > 2，\"双引号\"、'单引号'\n末行\n\n"
+    ), desc1
+    assert "]]]]><![CDATA[>" in xml1_unsigned
     inspector = TagInspector()
     inspector.feed(desc1)
     inspector.close()
-    assert inspector.tags, desc1
-    for tag_name, attrs in inspector.tags:
-        assert tag_name in ALLOWED_TAGS and not attrs, (tag_name, attrs, desc1)
+    assert not inspector.tags, desc1
 
     # Real Sparkle 2.10.1 feed signing & verification.
     sign_feed1 = subprocess.run(
@@ -319,7 +324,46 @@ with tempfile.TemporaryDirectory() as tmpdir:
         timeout=30,
     )
     assert verify_tampered.returncode != 0, verify_tampered
-    print("PASS single-item generation, safe HTML notes filtering, and real sign_update feed signing")
+    print("PASS plain-text notes, safe filtering, CDATA boundaries and real sign_update feed signing")
+
+    # The distribution feed checks markup-like text even inside plain-text CDATA.
+    sample = tmp / "sample.md"
+    sample_xml = tmp / "sample.xml"
+
+    def generate_sample(text):
+        sample.write_text(text, encoding="utf-8")
+        sample_xml.unlink(missing_ok=True)
+        return run_appcast("--version", "0.1.31", "--build", "32", "--dmg", str(dmg1),
+                           "--ed-signature", sig1, "--notes-file", str(sample), "--out", str(sample_xml))
+
+    literal = 'cch sh <env> <path>\n1 < 2，3 > 2，A & B，]]>\n<a href="https://example.org/"> <a href="#notes">'
+    clean = generate_sample(literal)
+    assert clean.returncode == 0, clean
+    assert ET.parse(sample_xml).findtext("./channel/item/description") == "cchouse v0.1.31\n\n" + literal
+    for text, reason in [
+        ("<a href=notes.html>", "href"),
+        ("<div onclick=x>", "event"),
+        ("<p background=y>", "resource"),
+        ("<math>", "tag"),
+        ("</PORTAL>", "tag"),
+        ("< math", "tag"),
+        ('<a title="a > b" HREF="http://example.org/">', "href"),
+        ("<p\nonClick=x>", "event"),
+        ("<p/style='background:url(test)'>", "style"),
+        (r"<p style='background:\75 rl(test)'>", "style"),
+        ("<p title='data&colon;test'>", "scheme"),
+        ("<p title='data&#58;test'>", "scheme"),
+    ]:
+        refused = generate_sample(text)
+        assert refused.returncode != 0 and not sample_xml.exists(), (text, refused)
+        assert "release notes" in refused.stderr and reason in refused.stderr, refused
+    sample_xml.write_text(xml1_unsigned.replace("末行", "<portal>"), encoding="utf-8")
+    rejected_history = run_appcast("--version", "0.1.32", "--build", "33", "--dmg", str(dmg1),
+                                   "--ed-signature", sig1, "--previous-appcast", str(sample_xml),
+                                   "--out", str(tmp / "rejected-history.xml"))
+    assert rejected_history.returncode and "release notes" in rejected_history.stderr, rejected_history
+    assert not (tmp / "rejected-history.xml").exists()
+    print("PASS incompatible plain-text markup is rejected without altering ordinary text")
 
     # 3. Prepend new cchouse.app item onto a legacy GitHub-URL signed appcast (mixed history) + re-sign.
     legacy_appcast = tmp / "appcast-legacy.xml"
@@ -335,6 +379,11 @@ with tempfile.TemporaryDirectory() as tmpdir:
         "--out", str(legacy_appcast),
     )
     assert res_legacy.returncode == 0, res_legacy
+    # Simulate a previously published HTML item without a format attribute.
+    legacy_html = "<p>保留 <strong>原说明</strong> &amp; 换行<br/>末行</p>"
+    legacy_xml = re.sub(r"<description.*?</description>", f"<description><![CDATA[{legacy_html}]]></description>",
+                        legacy_appcast.read_text(encoding="utf-8"), flags=re.DOTALL)
+    legacy_appcast.write_text(legacy_xml, encoding="utf-8")
     subprocess.check_call(
         [str(sign_update), "--ed-key-file", str(key_file), "--disable-signing-warning", str(legacy_appcast)],
         stdout=subprocess.DEVNULL,
@@ -376,6 +425,9 @@ with tempfile.TemporaryDirectory() as tmpdir:
     assert items2[0].find(f"{SPARKLE_PREFIX}phasedRolloutInterval") is None
     assert items2[1].findtext(f"{SPARKLE_PREFIX}phasedRolloutInterval") == "86400"
     assert items2[1].find("enclosure").attrib[f"{SPARKLE_PREFIX}edSignature"] == sig1
+    assert items2[0].findtext("description") == "cchouse v0.1.32\n\n• 首次通过 Sparkle 自动送达更新"
+    assert items2[1].find("description").attrib == {}
+    assert items2[1].findtext("description") == legacy_html
 
     subprocess.check_call(
         [str(sign_update), "--ed-key-file", str(key_file), "--disable-signing-warning", str(appcast2)],
@@ -391,6 +443,9 @@ with tempfile.TemporaryDirectory() as tmpdir:
         stderr=subprocess.DEVNULL,
         timeout=30,
     )
+    verified = run_appcast("verify", str(appcast2), "--version", "0.1.32", "--build", "33",
+                           "--dmg", str(dmg2), "--public-key", pub_b64)
+    assert verified.returncode == 0, verified
 
     # Prepend a third item onto the mixed (cchouse.app + GitHub) appcast and verify both historical URLs stay intact.
     dmg3 = tmp / "cchouse-v0.1.33-arm64.dmg"
@@ -412,6 +467,19 @@ with tempfile.TemporaryDirectory() as tmpdir:
     )
     assert res3.returncode == 0, res3
     items3 = ET.fromstring(appcast3.read_text(encoding="utf-8")).find("channel").findall("item")
+    assert items3[0].findtext("description") == "cchouse v0.1.33"
+    assert [it.find("description").get(SPARKLE_PREFIX + "format") for it in items3] == [
+        "plain-text", "plain-text", None,
+    ]
+    assert items3[1].findtext("description") == items2[0].findtext("description")
+    assert items3[2].findtext("description") == legacy_html
+    for prefix in ("", "## "):
+        notes2.write_text(prefix + "https://example.org/notes\n", encoding="utf-8")
+        url_feed = tmp / "url-first.xml"
+        res_url = run_appcast("--version", "0.1.32", "--build", "33", "--dmg", str(dmg2),
+                              "--ed-signature", sig2, "--notes-file", str(notes2), "--out", str(url_feed))
+        assert res_url.returncode == 0, res_url
+        assert ET.parse(url_feed).findtext("./channel/item/description") == "cchouse v0.1.32\n\nhttps://example.org/notes"
     assert [it.find("enclosure").attrib["url"] for it in items3] == [
         mirror_url("0.1.33"),
         mirror_url("0.1.32"),

@@ -872,6 +872,8 @@ STUB_PY
             notes.write_text("   \n")
         elif case == "private-notes":
             notes.write_text("private hostname under /Users/" + "fixture-notes-user/ secret checkout\n")
+        elif case == "incompatible-notes":
+            notes.write_text("## Release fixture\n\n- <a href=notes.html>\n")
         else:
             notes.write_text("## Release fixture\n\n- Tested candidate\n")
         pin = dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit)
@@ -1854,6 +1856,7 @@ STUB_PY
             (signed(unsigned.replace("<sparkle:version>8<", "<sparkle:version>9<")), "newest appcast item is not"),
             (signed(unsigned.replace('length="11"', 'length="12"')), "newest appcast item is not"),
             (signed(unsigned.replace(enclosure_sig, other_sig)), "appcast item signature does not match"),
+            (signed(unsigned.replace("Tested candidate", "<div onclick=x>")), "release notes"),
         ]:
             assert changed != good_appcast
             saved_appcast.write_text(changed)
@@ -1866,6 +1869,18 @@ STUB_PY
         refused(resume("smoke-fails", "resumed"), "candidate DMG changed during acceptance", 0)
 
     later("smoke-fails", check_smoke_fails)
+
+    def check_incompatible_notes():
+        result, output, events, state = run("incompatible-notes", publish=True, SKIP_SLEEP="1")
+        smokes = output.parent / "state.json.smokes"
+        count = len(smokes.read_text().splitlines()) if smokes.exists() else 0
+        refused((result, events, state, count), "release notes", 0)
+        assert "href" in result.stderr and not (output / "appcast.xml").exists(), result
+        refused(resume("incompatible-notes", "resumed", SPARKLE_ED_KEY_FILE=str(ed_key)), "release notes", 0)
+        assert not (output / "appcast.xml").exists()
+        print("PASS incompatible notes stop publication before upload on initial and resumed generation")
+
+    later("incompatible-notes", check_incompatible_notes)
 
     # The smoke mode chosen for the build is the one a resume runs.
     def check_light_smoke_fails():
