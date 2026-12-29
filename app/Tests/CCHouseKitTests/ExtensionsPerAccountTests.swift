@@ -815,6 +815,52 @@ final class ExtensionsPerAccountTests: XCTestCase {
         XCTAssertNil(catalog.updating[Self.pluginID])
     }
 
+    func testReviewDesktopSidebarWaitsForChoiceAndUncachedUpdateHasNoRemoval() async throws {
+        let (model, paths, _) = try makeModel(accounts: [("example", .fixedNode, Self.diskA)])
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
+        let rt = try XCTUnwrap(model.runtimes.first)
+        model.selectedID = rt.id
+        model.store.availableBytes = { _ in 1 << 40 }
+        var starts = 0
+        rt.onStartVMForTesting = { _, _, _ in starts += 1; return true }
+        try await seedCachedDesktopApp(model: model, paths: paths, diskIDs: [Self.diskA], cache: false)
+        var record = try DesktopAppRegistration(disk: DesktopDiskIdentity(disk: paths.disk(rt.id)), neverAdmitted: false)
+        record.apps = [.init(version: "1.0", digest: Self.diskA)]
+        try record.write(in: paths.accountDir(rt.id), root: paths.root)
+        rt.desktopApps.refreshRegistration()
+        let apps = model.extensionsCatalog.applications
+        apps.apply(index: try XCTUnwrap(model.store.desktopCatalog.index), hostVersion: "0.1.36")
+        XCTAssertFalse(apps.hasCachedBundle)
+        let row = try XCTUnwrap(apps.visibleSpec(for: rt)?.rows.first)
+        XCTAssertEqual(row.actionTitle, "更新…")
+        XCTAssertNil(row.secondaryActionTitle)
+        model.desktopPreview = .init(account: rt.id, installed: true, window: false)
+        let running = try XCTUnwrap(apps.visibleSpec(for: rt)?.rows.first)
+        XCTAssertEqual(running.action, .install)
+        XCTAssertTrue(running.detail.contains("退出后可更新"))
+        model.desktopPreview = nil
+        XCTAssertTrue(try XCTUnwrap(model.desktopRow(for: rt)).spec.canUpdate)
+        model.setTab(.application)
+        XCTAssertEqual(model.visibleTab, .application)
+        XCTAssertEqual(starts, 0)
+        model.setTab(.overview)
+        let window = SidebarKeyWindow(model: model)
+        defer { window.close() }
+        window.clickOverview()
+        for _ in 0..<3 { window.press(.down) }
+        window.press(.enter)
+        XCTAssertEqual(model.visibleTab, .application)
+        XCTAssertEqual(starts, 0)
+        XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
+        XCTAssertNil(model.dialog)
+        model.desktopCoordinator.requestDesktopUpdate(rt)
+        guard case .desktopOpen(let prompt) = model.dialog else { return XCTFail("Expected update confirmation") }
+        XCTAssertFalse(prompt.allowCurrent)
+        XCTAssertEqual(prompt.currentVersion, "1.0")
+        XCTAssertEqual(prompt.selection.app.version, "1:2.0~rc1-1")
+    }
+
     func testUpgradeEntryRunningDesktopShowsUpdateAfterExit() async throws {
         let (model, paths, _) = try makeModel(accounts: [("example", .fixedNode, Self.diskA)])
         defer { model.plugins.cancelRecovery(); model.shutdownControl() }
@@ -1187,7 +1233,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
         ])
     }
 
-    private func seedCachedDesktopApp(model: AppModel, paths: CCHPaths, diskIDs: [String]) async throws {
+    private func seedCachedDesktopApp(model: AppModel, paths: CCHPaths, diskIDs: [String], cache: Bool = true) async throws {
         let mA = try manifestData(baseDiskID: Self.diskA)
         let dA = DesktopAppRules.digest(mA)
         let env = try signedDesktopIndex(serial: 1, diskIDs: diskIDs)
@@ -1200,6 +1246,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
         )
         let accepted = try model.store.desktopCatalog.artifacts.accept(env)
         model.store.desktopCatalog.reload()
+        guard cache else { return }
         Origin.set { req in
             if req.url?.lastPathComponent == dA + ".json" { return (200, [:], mA) }
             if req.url?.lastPathComponent == "index.json" { return (200, [:], env) }

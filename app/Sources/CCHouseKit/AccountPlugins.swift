@@ -428,6 +428,21 @@ final class AccountPlugins {
         try await proveStopped(id, owner: owner, timeout: PluginManager.disableTimeout(vm: runtime.vmState))
     }
 
+    /// Cancelling the wait cannot recall a stop already delivered to the guest.
+    /// Don't route to the pre-stop instance while permit release queues a fresh sync.
+    func recoveryAfterCancelledStop(of entry: PluginLibrary.Entry) -> @MainActor () -> Bool {
+        let connection = attachment
+        let generation = sent
+        let original = settings
+        let credential = credentials[entry.id]
+        admittedItems.removeAll { $0.id == entry.id }
+        return { [self] in
+            attachment == connection && (readySession?.generation ?? 0) > generation
+                && admittedItems.contains(entry) && settings == original && credentials[entry.id] == credential
+                && runtimeAvailability(entry) == .forwarding
+        }
+    }
+
     func proveStopped(_ plugin: String?, owner: AccountTxn.Permit, timeout: Duration) async throws {
         cancelUnsent()
         let deadline = ContinuousClock.now.advanced(by: timeout)

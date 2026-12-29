@@ -1720,6 +1720,7 @@ final class UXMatrixTests: XCTestCase {
             ("window-update", .init(installed: true, knownActive: true, hasWindow: true, canExit: true, update: true), .current, .available),
             ("windowless-update", .init(installed: true, knownActive: true, canExit: true, update: true), .current, .available),
             ("update", .init(installed: true, update: true), .current, .hidden),
+            ("shutdown-update", .init(installed: true, update: true, stopped: true), .current, .hidden),
             ("shutdown-open", .init(installed: true, stopped: true), .current, .hidden),
             ("cached", .init(), .firstInstall, .hidden),
             ("reinstall", .init(reinstall: true), .firstInstall, .hidden),
@@ -1728,7 +1729,9 @@ final class UXMatrixTests: XCTestCase {
         let rows = states.map { id, facts, open, exit in
             let spec = DesktopAppRowSpec.derive(facts)
             XCTAssertEqual(spec.open, open, id)
-            XCTAssertEqual(spec.canUpdate, id == "update", id)
+            let choice = ["update", "shutdown-update"].contains(id)
+            XCTAssertEqual(spec.canUpdate, choice, id)
+            XCTAssertEqual(spec.shouldAutoOpen, open == .current && !choice, id)
             XCTAssertEqual(spec.updateTiming == .afterExit, ["window-update", "windowless-update"].contains(id), id)
             XCTAssertEqual(spec.exit, exit, id)
             // Views show the secondary remedy only beside a primary one.
@@ -1744,10 +1747,10 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(rows.first(where: { $0.id == "reinstall" })?.overviewVisible, true,
                        "reinstall pending shows the overview desktop row")
         try assertSheetMatrix("desktop-app-row", title: "概览 · 桌面应用", rows: rows,
-                              headers: ["条件", "概览显示", "状态", "补充说明", "操作", "悬停", "打开", "退出", "红字"]) { row in
+                              headers: ["条件", "概览显示", "状态", "补充说明", "操作", "悬停", "打开", "退出", "红字", "无窗时侧栏自动打开"]) { row in
             let remedies = [row.spec.secondaryRemedy?.title, row.spec.remedy?.title, row.spec.canUpdate ? "更新…" : nil].compactMap { $0 }.joined(separator: " / ")
             return [row.id, bit(row.overviewVisible), row.spec.text, row.spec.note ?? "—", remedies.isEmpty ? "—" : remedies,
-                    row.spec.help ?? "—", row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
+                    row.spec.help ?? "—", row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red), bit(row.spec.shouldAutoOpen)]
         }
     }
 
@@ -1829,6 +1832,14 @@ final class UXMatrixTests: XCTestCase {
                 available),
             row("account-app-update-after-exit",
                 DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [cached],
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .afterExit))),
+                available),
+            row("account-app-uncached-update",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
+                                              account: .init(state: .update(current: "0.9.0", target: app.version, timing: .now))),
+                available),
+            row("account-app-uncached-after-exit",
+                DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
                                               account: .init(state: .update(current: "0.9.0", target: app.version, timing: .afterExit))),
                 available),
             row("account-app-uncached-blocked",

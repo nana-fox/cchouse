@@ -697,6 +697,7 @@ final class PluginManager {
 extension PluginManager {
     enum UpdateFailure: Error {
         case retainedOldVersion
+        case cancelledUnconfirmed
         case accountBusy
         case activeHostInterfaceUnavailable
     }
@@ -740,11 +741,13 @@ extension PluginManager {
             guard HostPluginActivation.canUse(manifest.http) else { throw UpdateFailure.activeHostInterfaceUnavailable }
         }
         onStaged()
+        try Task.checkCancellation()
 
         for runtime in model.runtimes.sorted(by: { $0.id < $1.id }) {
             guard !model.isQuitting, let permit = runtime.beginPluginEdit(id) else { throw UpdateFailure.accountBusy }
             permits.append((runtime, permit))
         }
+        var stopping: [AccountPlugins] = []
         do {
             for (runtime, permit) in permits where runtime.vmState != .stopped {
                 switch AccountPluginSettings.read(runtime.id, in: model.store.paths) {
@@ -753,10 +756,27 @@ extension PluginManager {
                 case .available, .missing:
                     guard runtime.plugins.mayHaveStarted.contains(id) else { continue }
                 }
+                try Task.checkCancellation()
+                stopping.append(runtime.plugins)
                 try await runtime.plugins.proveStopped(id, owner: permit, timeout: stopTimeout)
             }
             try Task.checkCancellation()
             guard !model.isQuitting else { throw PluginControlError.busy }
+        } catch is CancellationError where Task.isCancelled {
+            let checks = stopping.map { $0.recoveryAfterCancelledStop(of: previous) }
+            releasePermits()
+            // Observe the regular reconciliation independently of the cancelled task.
+            // A slow guest can still recover after we return the advisory.
+            let restored = await Task { @MainActor in
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !checks.allSatisfy({ $0() }) {
+                    guard ContinuousClock.now < deadline else { return false }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                return true
+            }.value
+            guard restored else { throw UpdateFailure.cancelledUnconfirmed }
+            throw CancellationError()
         } catch { throw UpdateFailure.retainedOldVersion }
 
         var updated = original

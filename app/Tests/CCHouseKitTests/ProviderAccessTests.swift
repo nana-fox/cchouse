@@ -27,6 +27,34 @@ final class ProviderAccessTests: XCTestCase {
     }
 
     /// The guest sync is simulated. The artifact, listener and generation gates are real.
+    func testReviewLegacyEnvironmentCanServeWithoutManagement() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/cch-legacy-\(UUID().uuidString.prefix(12))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, rt, entry) = try await fixture(at: root)
+        defer { model.shutdownControl() }
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: "demo"))
+        try await service.start(rt, entry: entry)
+        let source = try XCTUnwrap(rt.plugins.providerAccess())
+        XCTAssertFalse(source.key.supported)
+        XCTAssertTrue(source.matches(rt))
+        for skip in [AccountRuntime.SystemUpgradeSkip.modified, .failed] {
+            rt.systemUpgradeSkip = skip
+            XCTAssertFalse(rt.canAutoUpgradeSystem)
+            let detail = ProviderDetailModel()
+            defer { detail.stop() }
+            detail.start { try await source.read($0, from: rt, current: { true }) }
+            await detail.waitUntilIdle()
+            let display = detail.display.presented(updateAvailable: true, canAutoUpgrade: rt.canAutoUpgradeSystem)
+            XCTAssertEqual(display.title, "环境组件过旧，无法显示供应商")
+            XCTAssertEqual(display.actionTitle, "重启")
+            XCTAssertEqual(detail.display.presented(updateAvailable: true, canAutoUpgrade: true).title, "请重启环境后再试")
+            XCTAssertFalse(detail.display.canRefresh)
+            XCTAssertTrue(rt.plugins.proxy.forwarding(entry.id))
+        }
+    }
+
     func testAcknowledgedInstallAndLiveRouteMustBothMatch() async throws {
         let root = URL(fileURLWithPath: "/private/tmp/cch-source-\(UUID().uuidString.prefix(12))")
         defer { try? FileManager.default.removeItem(at: root) }

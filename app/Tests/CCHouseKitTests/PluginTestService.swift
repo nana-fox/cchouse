@@ -123,6 +123,26 @@ final class PluginTestService: @unchecked Sendable {
         }
     }
 
+    @MainActor
+    func nextSync() async throws -> [String: Any] {
+        let socket = try XCTUnwrap(control)
+        let line = try await Task.detached {
+            try PluginSocketReader(socket).line(limit: 4096, by: .now + .seconds(5))
+        }.value
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+    }
+
+    @MainActor
+    func acknowledge(_ request: [String: Any], in rt: AccountRuntime, id: String, running: Bool) throws {
+        var status = ["id": id, "state": running ? "running" : "stopped"]
+        if running { status["instance_id"] = String(repeating: "c", count: 32) }
+        rt.guest.handle(try JSONSerialization.data(withJSONObject: [
+            "id": try XCTUnwrap(request["id"]), "ok": true, "guestd_boot_id": try XCTUnwrap(request["guestd_boot_id"]),
+            "sync_generation": try XCTUnwrap(request["sync_generation"]), "forward_ready": true,
+            "plugin_sweep_state": "clean", "results": [status]
+        ]))
+    }
+
     private func serve(_ socket: PluginSocket) throws {
         let deadline = ContinuousClock.now + .seconds(3)
         let reader = PluginSocketReader(socket)

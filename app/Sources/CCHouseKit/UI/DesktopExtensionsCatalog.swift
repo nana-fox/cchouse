@@ -488,8 +488,11 @@ final class DesktopExtensionsCatalog: ObservableObject {
             switch account.state {
             case .update(let current, let target, let timing):
                 let detail = ExtensionsSheetSpec.detail("\(current) → \(target)", timing == .afterExit ? timing.rawValue : nil)
-                return .init(id: row.id, name: row.name, detail: detail,
-                             badge: row.badge, action: timing == .afterExit ? .remove : .updateApplication)
+                let cached = cachedIDs.contains(row.id)
+                let action: ExtensionsSheetSpec.Action = timing == .now
+                    ? .updateApplication(cached: cached)
+                    : (cached ? .remove : row.action)
+                return .init(id: row.id, name: row.name, detail: detail, badge: row.badge, action: action)
             case .hasRecord(let detail, let isError):
                 let action: ExtensionsSheetSpec.Action = (cachedIDs.contains(row.id) || row.action == .remove)
                     ? .remove

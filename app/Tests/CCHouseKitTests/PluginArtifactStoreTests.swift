@@ -1023,6 +1023,71 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     #if DEBUG
     @MainActor
+    func testReviewCancelWhileStoppingRestoresOldService() async throws {
+        for restored in [true, false] {
+            let paths = try paths()
+            let artifacts = store(paths)
+            let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true,
+                                                               replacementSupportsHost: true)
+            let home = paths.root.appendingPathComponent("home")
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+            let host = PluginHostActivation(paths: paths, home: home)
+            let model = try updateModel(in: paths, hostActivation: host)
+            defer { model.shutdownControl() }
+            let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+            let accounts = model.runtimes.sorted { $0.id < $1.id }
+            let first = try XCTUnwrap(accounts.first)
+            let second = try XCTUnwrap(accounts.last)
+            _ = try await PluginTestService.seedActivation(manager, model: model, id: old.id,
+                                                            selection: .init(accountFlag: first.id.rawValue))
+            _ = try await manager.enable(old.id, selection: .init(accountFlag: second.id.rawValue))
+            let secret = try XCTUnwrap(PluginSecrets(paths: paths).load(first.id, plugin: old.id))
+            let files = [paths.pluginLibraryFile, paths.pluginHostActivationFile, home.appendingPathComponent(".claude/settings.json"),
+                         paths.accountPluginsFile(first.id), paths.accountPluginsFile(second.id)]
+            let original = try files.map { try Data(contentsOf: $0) }
+            let a = PluginTestService(), b = PluginTestService()
+            defer { a.stop(first); b.stop(second) }
+            try await a.start(first, entry: old)
+            try await b.start(second, entry: old)
+            let job = Task { @MainActor in
+                try await manager.update(old.id, from: index, appVersion: "1.0.0", stopTimeout: .seconds(4))
+            }
+            defer { job.cancel() }
+            let stop = try await a.nextSync()
+            XCTAssertEqual(stop["stop_ids"] as? [String], [old.id])
+            try a.acknowledge(stop, in: first, id: old.id, running: false)
+            let pending = try await b.nextSync()
+            XCTAssertEqual(pending["stop_ids"] as? [String], [old.id])
+            XCTAssertFalse(first.plugins.proxy.forwarding(old.id))
+            job.cancel()
+            let restore = try await a.nextSync()
+            let retry = try await b.nextSync()
+            XCTAssertFalse(second.plugins.proxy.forwarding(old.id))
+            for sync in [restore, retry] {
+                XCTAssertEqual((sync["plugins"] as? [[String: Any]])?.first?["version"] as? String, old.version)
+            }
+            try a.acknowledge(restore, in: first, id: old.id, running: true)
+            if restored { try b.acknowledge(retry, in: second, id: old.id, running: true) }
+            do {
+                _ = try await job.value
+                XCTFail("Cancelled update committed")
+            } catch {
+                if restored { XCTAssertTrue(error is CancellationError, "\(error)") }
+                else { XCTAssertEqual(error as? PluginManager.UpdateFailure, .cancelledUnconfirmed) }
+            }
+            XCTAssertTrue(try files.map { try Data(contentsOf: $0) } == original)
+            XCTAssertTrue(try PluginSecrets(paths: paths).load(first.id, plugin: old.id) == secret)
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+            XCTAssertFalse(try artifactExists(XCTUnwrap(index.plugins.first).sha256, in: paths))
+            let proxy = first.plugins.proxy
+            let probe = PluginConnectionTest(credential: secret, proxy: proxy,
+                                             revision: try XCTUnwrap(proxy.revision(for: secret)))
+            let name = try PluginConnectionTest.chooseModel(await probe.request(deadline: .now + .seconds(3)))
+            try PluginConnectionTest.verifyAnswer(await probe.request(model: name, deadline: .now + .seconds(3)))
+        }
+    }
+
+    @MainActor
     func testUpgradeEntryPreviouslyStartedServiceStillNeedsStopProof() async throws {
         let paths = try paths()
         let artifacts = store(paths)
@@ -1349,7 +1414,9 @@ final class PluginArtifactStoreTests: XCTestCase {
             case .corrupt: XCTAssertEqual(error as? PluginStoreError, .pluginInvalid)
             case .uncertain: XCTAssertNil(manager.library)
             case .quit: XCTAssertTrue(model.isQuitting)
-            case .cancel: XCTAssertTrue(job.isCancelled)
+            case .cancel:
+                XCTAssertTrue(job.isCancelled)
+                XCTAssertTrue(error is CancellationError)
             default: XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion)
             }
         }

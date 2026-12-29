@@ -95,6 +95,7 @@ struct DesktopAppRowSpec: Equatable {
     let help: String?
     var updateTiming: UpdateTiming?
     var canUpdate: Bool { updateTiming == .now }
+    var shouldAutoOpen: Bool { open == .current && !canUpdate }
 
     static func derive(_ f: Facts) -> Self {
         let exit: Exit = if f.work == .exiting { .progress }

@@ -298,6 +298,8 @@ final class ExtensionsCatalog: ObservableObject {
                     return
                 case PluginManager.UpdateFailure.accountBusy:
                     self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。环境正在执行其他操作。")
+                case PluginManager.UpdateFailure.cancelledUnconfirmed:
+                    self.notice = .advisory("更新已取消，尚未确认旧版恢复，请检查扩展状态。")
                 case PluginManager.UpdateFailure.retainedOldVersion:
                     self.notice = .failure(ExtensionsSheetSpec.updateFailed)
                 case PluginManager.UpdateFailure.activeHostInterfaceUnavailable:
@@ -708,7 +710,7 @@ private struct ExtensionsSheetRow: View {
             HStack(spacing: 8) {
                 if case .replaceLocal(true) = row.action {
                     Button("安装", action: install).buttonStyle(.cc)
-                } else {
+                } else if row.secondaryActionTitle != nil {
                     Button("移除", action: remove).buttonStyle(.ccLinkQuiet)
                 }
                 Button(row.actionTitle, action: update).buttonStyle(.cc)

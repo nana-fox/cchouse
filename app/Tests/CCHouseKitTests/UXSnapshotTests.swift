@@ -2859,6 +2859,13 @@ final class UXSnapshotTests: XCTestCase {
             }
             try shot("desktop-workspace-stopped" + suffix, DesktopAppWorkspace(rt: rt), model: model,
                      canvas: CGSize(width: 600, height: 475), dark: dark)
+            model.desktopPreview = .init(account: rt.id, installed: true, window: false, active: false)
+            for state in [AccountRuntime.VMState.stopped, .running] {
+                rt.setVMStateForTesting(state)
+                try shot("desktop-workspace-update-\(state)" + suffix, DesktopAppWorkspace(rt: rt), model: model,
+                         canvas: CGSize(width: 600, height: 475), dark: dark)
+            }
+            rt.setVMStateForTesting(.stopped)
             model.desktopPreview = nil
         }
     }

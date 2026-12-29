@@ -82,7 +82,7 @@ struct ExtensionsSheetSpec: Equatable {
         case resumeRemoval
         case update
         case replaceLocal(install: Bool)
-        case updateApplication
+        case updateApplication(cached: Bool)
         case updating(String)
         case updateRequired
         case unsupported
@@ -120,11 +120,16 @@ struct ExtensionsSheetSpec: Equatable {
             }
         }
 
-        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || secondaryActionTitle != nil || action == .updateRequired }
+        var actionEnabled: Bool {
+            switch action {
+            case .install, .remove, .resumeRemoval, .update, .replaceLocal, .updateApplication, .updateRequired: true
+            default: false
+            }
+        }
         var secondaryActionTitle: String? {
             switch action {
             case .replaceLocal(true): "安装"
-            case .update, .replaceLocal(false), .updateApplication: "移除"
+            case .update, .replaceLocal(false), .updateApplication(true): "移除"
             default: nil
             }
         }

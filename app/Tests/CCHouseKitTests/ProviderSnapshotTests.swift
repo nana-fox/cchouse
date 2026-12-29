@@ -26,6 +26,7 @@ final class ProviderSnapshotTests: XCTestCase {
             ("旧版本", .init(unsupported: true)),
             ("有兼容更新", .init(unsupported: true, updateAvailable: true)),
             ("环境组件旧", .init(unsupported: true, environmentUnsupported: true)),
+            ("无法自动升级", .init(unsupported: true, environmentUnsupported: true, canAutoUpgrade: false)),
             ("无供应商但模型可用", .init(directory: .init(complete: true, rows: [], total: 0, models: .available))),
         ]
     }
@@ -202,14 +203,15 @@ final class ProviderSnapshotTests: XCTestCase {
                 model.toast = nil
             }
             for (name, local, hasKey) in [("手动安装", true, true), ("官方更新", false, true),
-                                          ("退出后可更新", false, true),
+                                          ("退出后可更新", false, true), ("无本机缓存", false, true),
                                           ("尚未安装", true, false), ("离线", true, false)] {
                 let offline = name == "离线"
+                model.desktopPreview = hasKey ? .init(account: rt.id, installed: true, window: false,
+                                                      active: name == "退出后可更新") : nil
                 if !hasKey { model.extensionsCatalog.endSheetSession() }
                 if offline {
                     rt.config.network = .offline
                     rt.config.proxy = nil
-                    model.desktopPreview = nil
                 }
                 let services = ExtensionsSheetSpec.derive(
                     listing: .loaded([item]),
@@ -220,7 +222,7 @@ final class ProviderSnapshotTests: XCTestCase {
                                    installedPluginIDs: hasKey ? [item.id] : []))
                 let apps = DesktopExtensionsCatalog.spec(
                     listing: .loaded([app]),
-                    library: hasKey ? [.init(id: app.id, name: app.name, version: "1.0.0", description: nil, local: false)] : [],
+                    library: hasKey && name != "无本机缓存" ? [.init(id: app.id, name: app.name, version: "1.0.0", description: nil, local: false)] : [],
                     account: .init(state: hasKey ? .update(current: "1.0.0", target: app.version,
                                                           timing: name == "退出后可更新" ? .afterExit : .now)
                                      : offline ? .blocked(reason: DesktopAppUX.binding, help: DesktopAppUX.binding, isError: false)

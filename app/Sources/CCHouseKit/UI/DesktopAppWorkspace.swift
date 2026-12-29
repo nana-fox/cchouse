@@ -86,7 +86,7 @@ struct DesktopAppWorkspace: View {
             if showingGuestDisplay {
                 GuestDisplayRepresentable(rt: rt)
             } else if let row = model.desktopRow(for: rt) {
-                let showsReason = rt.vmState != .stopped || row.spec.open == .disabled
+                let showsReason = rt.vmState != .stopped || row.spec.open == .disabled || row.spec.canUpdate
                 VStack(spacing: 14) {
                     if rt.vmState == .stopped {
                         Image(systemName: "power.circle")
@@ -123,12 +123,18 @@ struct DesktopAppWorkspace: View {
                                     .buttonStyle(.cc)
                             }
                         }
-                    } else if rt.vmState == .stopped {
-                        DesktopAppOpenButton(name: DesktopAppUX.shortName, spec: row.spec, primary: true, stoppedTitle: "启动并打开") {
-                            model.requestDesktopOpen(rt)
-                        }
                     } else {
-                        DesktopAppOpenButton(name: DesktopAppUX.shortName, spec: row.spec) { model.requestDesktopOpen(rt) }
+                        HStack(spacing: 10) {
+                            DesktopAppOpenButton(name: DesktopAppUX.shortName, spec: row.spec,
+                                                 primary: rt.vmState == .stopped,
+                                                 stoppedTitle: rt.vmState == .stopped ? "启动并打开" : nil) {
+                                model.requestDesktopOpen(rt)
+                            }
+                            if row.spec.canUpdate {
+                                Button("更新…") { model.desktopCoordinator.requestDesktopUpdate(rt) }
+                                    .buttonStyle(.ccLink)
+                            }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

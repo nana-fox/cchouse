@@ -27,6 +27,8 @@
 | apps-notice | 1 | — | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |
 | account-app-update | 1 | claude-desktop · Claude Desktop · 版本 0.9.0 → 1.0.0 · 移除 / 更新… | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |
 | account-app-update-after-exit | 1 | claude-desktop · Claude Desktop · 版本 0.9.0 → 1.0.0 · 退出后可更新 · 移除 | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |
+| account-app-uncached-update | 1 | claude-desktop · Claude Desktop · 版本 0.9.0 → 1.0.0 · 更新… | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |
+| account-app-uncached-after-exit | 1 | claude-desktop · Claude Desktop · 版本 0.9.0 → 1.0.0 · 退出后可更新 · 安装 | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |
 | account-app-uncached-blocked | 1 | claude-desktop · Claude Desktop · 需绑定独立网络 · [安装：需绑定独立网络] | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |
 | account-app-installed | 1 | claude-desktop · Claude Desktop · 版本 1.0.0 · 已装入此环境 · 移除 | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |
 | account-app-mismatch | 1 | claude-desktop · Claude Desktop · 环境磁盘与桌面应用登记不一致，请关机后导出备份，再恢复到新环境。（红字） · 移除 | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 安装 | — | 0 |

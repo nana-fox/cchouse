@@ -27,6 +27,7 @@ struct ProviderDisplay: Equatable {
     var loading = false
     var unsupported = false
     var environmentUnsupported = false
+    var canAutoUpgrade = true
     var updateAvailable = false
     var notice: String?
     var rows: [ProviderDirectory.Row] { directory?.rows ?? [] }
@@ -41,9 +42,18 @@ struct ProviderDisplay: Equatable {
         return directory.complete && directory.total == 0 && directory.models == .empty
     }
 
+    func presented(updateAvailable: Bool, canAutoUpgrade: @autoclosure () -> Bool) -> Self {
+        var result = self
+        result.updateAvailable = updateAvailable
+        if environmentUnsupported { result.canAutoUpgrade = canAutoUpgrade() }
+        return result
+    }
+
     var canRefresh: Bool { !unsupported && !loading }
     var title: String {
-        if environmentUnsupported { return "请重启环境后再试" }
+        if environmentUnsupported {
+            return canAutoUpgrade ? "请重启环境后再试" : "环境组件过旧，无法显示供应商"
+        }
         if unsupported { return updateAvailable ? "更新 Magpie 后可显示供应商" : "这个 Magpie 版本不能显示供应商" }
         if let directory, !rows.isEmpty { return "已识别到 \(directory.total) 家供应商" }
         if loading && directory == nil { return "正在检测供应商…" }
@@ -173,6 +183,7 @@ struct ProviderPanel<Key: Equatable, Header: View>: View {
     let read: ProviderDetailModel.Read
     var visible: @MainActor () -> Bool = { true }
     var updateAvailable = false
+    var canAutoUpgrade: () -> Bool = { true }
     @ViewBuilder let header: () -> Header
     @StateObject private var model = ProviderDetailModel()
     @State private var active: Key?
@@ -187,9 +198,8 @@ struct ProviderPanel<Key: Equatable, Header: View>: View {
 
     private var display: ProviderDisplay? {
         guard key != nil else { return nil }
-        var result = active == key ? model.display : ProviderDisplay(loading: true)
-        result.updateAvailable = updateAvailable
-        return result
+        guard active == key else { return ProviderDisplay(loading: true) }
+        return model.display.presented(updateAvailable: updateAvailable, canAutoUpgrade: canAutoUpgrade())
     }
 
     var body: some View {
@@ -287,6 +297,6 @@ struct ServiceDetail: View {
             }
         }, visible: {
             selected && model.hostHooks.mainWindow()?.occlusionState.contains(.visible) != false
-        }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id)) { card }
+        }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id), canAutoUpgrade: { rt.canAutoUpgradeSystem }) { card }
     }
 }
