@@ -824,6 +824,8 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_busy` | 扩展正在安装或卸载，或另一操作持有库锁 |
 | `plugin_unsupported` | 账号环境不支持扩展（无 `plugin_host`） |
 | `plugin_not_allowed` | 账号网络模式不是独立代理，或处于待绑定 |
+| `plugin_test_failed` | `plugin_use` 接入测试失败，如环境未就绪、没有可用模型或回答无效。具体原因见 `error`，超时仍返回 `timeout` |
+| `plugin_cancelled` | 扩展操作被取消，例如在 `plugin_use` 测试期间取消接入 |
 | `plugin_host_interface_unavailable` | 清单的 HTTP 策略不提供 Claude Code 接口 |
 | `plugin_settings_unreadable` | 该账号 `plugins.json` 或 `library.json` 无法读取 |
 | `port_in_use` | 稳定端口被占用 |

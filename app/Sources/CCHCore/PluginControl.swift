@@ -27,6 +27,8 @@ public enum PluginControlError: String, Error, Sendable {
     case libraryBusy = "plugin_busy"
     case unsupported = "plugin_unsupported"
     case notAllowed = "plugin_not_allowed"
+    case testFailed = "plugin_test_failed"
+    case cancelled = "plugin_cancelled"
     case hostInterfaceUnavailable = "plugin_host_interface_unavailable"
     case settingsUnreadable = "plugin_settings_unreadable"
     case portInUse = "port_in_use"

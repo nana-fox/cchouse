@@ -651,8 +651,9 @@ final class PluginManager {
     static func errorCode(_ error: Error) -> PluginControlError {
         if let problem = error as? PluginConnectionTest.Failure {
             if case .timeout = problem { return .timeout }
-            return .notAllowed
+            return .testFailed
         }
+        if error is CancellationError { return .cancelled }
         if let control = error as? PluginControlError { return control }
         if let store = error as? PluginStoreError {
             switch store {
@@ -668,7 +669,6 @@ final class PluginManager {
 
     static func errorMessage(_ error: Error) -> String {
         if let problem = error as? PluginConnectionTest.Failure { return problem.message }
-        if error is CancellationError { return "已取消测试" }
         if error is HostRestoreFailure {
             return "扩展已停止，原设置未恢复。请检查本机 Claude Code 设置。"
         }
@@ -680,6 +680,8 @@ final class PluginManager {
         case .libraryBusy: return "扩展正在安装或移除"
         case .unsupported: return "这个环境建得较早，暂时用不了扩展"
         case .notAllowed: return "此扩展需要独立网络"
+        case .testFailed: return "扩展接入测试失败"
+        case .cancelled: return "已取消测试"
         case .hostInterfaceUnavailable: return "此扩展不提供 Claude Code 接口"
         case .settingsUnreadable: return "无法读取扩展或其设置"
         case .portInUse: return "扩展端口已被占用"
