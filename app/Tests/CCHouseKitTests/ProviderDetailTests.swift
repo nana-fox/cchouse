@@ -46,7 +46,7 @@ final class ProviderDetailTests: XCTestCase {
         await model.waitUntilIdle()
         XCTAssertEqual(model.display.title, "请重启环境后再试")
         XCTAssertEqual(model.display.actionTitle, "重启")
-        XCTAssertEqual(ProviderDisplay(unsupported: true).actionTitle, "扩展管理…")
+        XCTAssertEqual(ProviderDisplay(unsupported: true).actionTitle, "检查更新…")
         let upgrade = ProviderDisplay(unsupported: true, updateAvailable: true)
         XCTAssertEqual(upgrade.title, "更新 Magpie 后可显示供应商")
         XCTAssertEqual(upgrade.actionTitle, "更新…")

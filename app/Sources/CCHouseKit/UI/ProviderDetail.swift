@@ -33,7 +33,7 @@ struct ProviderDisplay: Equatable {
     var actionTitle: String? {
         if environmentUnsupported { return "重启" }
         guard unsupported else { return nil }
-        return updateAvailable ? "更新…" : "扩展管理…"
+        return updateAvailable ? "更新…" : "检查更新…"
     }
 
     func blocks(_ checkbox: PluginRowSpec.HostCheckbox) -> Bool {
