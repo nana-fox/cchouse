@@ -655,6 +655,6 @@ enum ServiceRollbackSpec {
     static func notice(_ version: String) -> String { "扩展启动失败，可回退到 \(version)" }
     static func message(from: String, to: String) -> String {
         "\(from) → \(to)\n所有已安装此扩展的环境都会回退。运行中的服务会重启，正在处理的请求可能中断。"
-            + "\n只回退扩展包，环境里的扩展数据保持原样。请核对配置和登录状态。"
+            + "\n环境里的扩展数据不会还原，新版新增的设置可能失效或丢失。"
     }
 }
