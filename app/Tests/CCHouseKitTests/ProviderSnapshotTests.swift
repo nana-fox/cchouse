@@ -1,5 +1,5 @@
 import AppKit
-import CCHCore
+@testable import CCHCore
 import SwiftUI
 import XCTest
 @testable import CCHouseKit
@@ -7,46 +7,48 @@ import XCTest
 @MainActor
 final class ProviderSnapshotTests: XCTestCase {
     private var cases: [(String, ProviderDisplay)] {
-        let rows = [ProviderDirectory.Row(id: "a", name: "Claude Code", kind: .subscription, models: nil),
-                    ProviderDirectory.Row(id: "b", name: "Anthropic", kind: .api, models: 3)]
-        let known = ProviderDirectory(complete: true, rows: rows, total: 2)
-        let empty = ProviderDirectory(complete: true, rows: [], total: 0, models: .empty)
+        typealias Provider = GuestPluginProtocol.Management.Provider
+        let rows = [Provider(id: "a", name: "Claude Code", kind: .subscription,
+                             source: .discovered, enabled: true, modelCount: 0),
+                    Provider(id: "b", name: "Anthropic", kind: .api,
+                             source: .configured, enabled: true, modelCount: 3)]
+        let known = ProviderDirectory(models: .unknown, complete: true, total: 2, providers: rows)
+        let empty = ProviderDirectory(models: .empty, complete: true, total: 0, providers: [])
         return [
             ("正在检测", .init(loading: true)),
             ("确认空", .init(directory: empty)),
-            ("刷新后仍为空", .init(directory: empty, notice: "未识别到供应商")),
-            ("读取不全且为空", .init(directory: .init(complete: false, rows: [], total: 0))),
-            ("读取不全", .init(directory: .init(complete: false, rows: rows, total: 2))),
+            ("刷新后仍为空", .init(directory: empty, notice: "已更新")),
+            ("读取不全且为空", .init(directory: .init(models: .unknown, complete: false, total: 0, providers: []))),
+            ("读取不全", .init(directory: .init(models: .unknown, complete: false, total: 2, providers: rows))),
             ("识别成功", .init(directory: known)),
             ("正在刷新", .init(directory: known, loading: true)),
             ("刷新成功", .init(directory: known, notice: "已更新")),
-            ("刷新失败", .init(directory: known, notice: "刷新失败")),
+            ("已识别后刷新失败", .init(directory: known, showingPrevious: true, notice: "刷新失败")),
             ("首次失败", .init(notice: "刷新失败")),
+            ("仅 API", .init(directory: .init(models: .available, complete: true, total: 1, providers: [rows[1]]))),
             ("空列表后刷新失败，提示已消失", .init()),
             ("旧版本", .init(unsupported: true)),
             ("有兼容更新", .init(unsupported: true, updateAvailable: true)),
             ("环境组件旧", .init(unsupported: true, environmentUnsupported: true)),
             ("无法自动升级", .init(unsupported: true, environmentUnsupported: true, canAutoUpgrade: false)),
-            ("无供应商但模型可用", .init(directory: .init(complete: true, rows: [], total: 0, models: .available))),
+            ("无供应商但模型可用", .init(directory: .init(models: .available, complete: true, total: 0, providers: []))),
         ]
     }
 
     func testProviderMatrix() throws {
         var matrix = """
-        # Magpie 供应商详情
+        # Magpie 订阅识别
 
         由 ProviderSnapshotTests 生成。仅在服务运行且可通信时显示。
 
-        | 情况 | 主状态 | 列表 | 右侧操作 | 反馈 | 新接入 |
+        | 情况 | 版本提示 | 订阅状态 | 右侧操作 | 反馈 | 新接入 |
         | --- | --- | --- | --- | --- | --- |
 
         """
         for (name, display) in cases {
-            let entries = display.rows.map { $0.name + " " + $0.detail }.joined(separator: "、")
             let button = display.actionTitle ?? (display.canRefresh ? "刷新" : "转圈，禁用")
-            let feedback = display.notice == display.title && display.notice != nil ? "勾号" : display.feedback ?? "—"
             let access = display.blocks(.init(isOn: false)) ? "识别到供应商后可接入。" : "照常"
-            matrix += "| \(name) | \(display.title) | \(entries.isEmpty ? "—" : entries) | \(button) | \(feedback) | \(access) |\n"
+            matrix += "| \(name) | \(display.title.isEmpty ? "—" : display.title) | \(display.subscriptionTitle ?? "—") | \(button) | \(display.notice ?? "—") | \(access) |\n"
         }
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../docs/ux/matrix/providers.md").standardizedFileURL
@@ -78,7 +80,7 @@ final class ProviderSnapshotTests: XCTestCase {
         let facts = PluginRowSpec.Facts(phase: .running, enabled: true, toggleAllowed: true,
                                         guestReady: true, port: 12345)
         let preview = ExtensionsCard.Preview.rows([("Magpie", .derive(facts, name: "Magpie"))])
-        let display = ProviderDisplay(directory: .init(complete: true, rows: [], total: 0))
+        let display = ProviderDisplay(directory: .init(models: .unknown, complete: true, total: 0, providers: []))
         let view = ProviderContent(display: display, refresh: {}) {
             ExtensionsCard(rt: rt, serviceID: "magpie", preview: preview)
         }
@@ -102,12 +104,12 @@ final class ProviderSnapshotTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
             labels.removeAll()
             visit(host, depth: 0)
-            if labels.contains("未识别到供应商") && labels.contains("重新检测供应商") { break }
+            if labels.contains("未识别到 Claude 订阅") && labels.contains("重新识别 Claude 订阅") { break }
             RunLoop.current.run(until: Date().addingTimeInterval(0.025))
         }
         XCTAssertTrue(labels.contains("Magpie"))
-        XCTAssertTrue(labels.contains("未识别到供应商"), "缺少插件的空状态")
-        XCTAssertTrue(labels.contains("重新检测供应商"), "缺少供应商重检按钮")
+        XCTAssertTrue(labels.contains("未识别到 Claude 订阅"), "缺少插件的空状态")
+        XCTAssertTrue(labels.contains("重新识别 Claude 订阅"), "缺少订阅重检按钮")
         XCTAssertFalse(labels.contains("运行中 · 示例环境"))
     }
 
@@ -138,7 +140,7 @@ final class ProviderSnapshotTests: XCTestCase {
         """#.utf8))
         let digest = String(repeating: "a", count: 64)
         model.store.pluginLibrary?.plugins = [.init(manifest: manifest, sha256: digest, treeSHA256: digest,
-                                                    source: .local, now: Date())]
+                                       source: .local, now: Date())]
         var settings = AccountPluginSettings()
         settings.plugins["magpie"] = .init(enabled: false)
         try settings.write(rt.id, in: paths)
