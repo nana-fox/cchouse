@@ -51,6 +51,7 @@ pub(super) struct Program<'a> {
     pub home: &'a File,
     pub socket: &'a str,
     pub identity: &'a Identity,
+    pub console: bool,
     pub masks: &'a [CString],
     pub mask_source: &'a CStr,
 }
@@ -75,7 +76,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         format!("CCH_PLUGIN_SOCKET={}", program.socket),
         format!("CCH_PLUGIN_DATA={home}"),
     ];
-    if program.id == "magpie" && program.args.iter().any(|x| x == "--cch-console") {
+    if program.console {
         environment.push("CCH_CONSOLE=1".to_owned());
         environment.push("XDG_CONFIG_HOME=/var/lib/cch-plugins/.user".to_owned());
     }

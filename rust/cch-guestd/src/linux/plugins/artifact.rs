@@ -465,6 +465,7 @@ mod tests {
             tree_sha256: vector.sha256,
             entry: vector.entry,
             enabled: true,
+            console: false,
         };
         (root, spec)
     }

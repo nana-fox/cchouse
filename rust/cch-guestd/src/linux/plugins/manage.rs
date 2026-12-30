@@ -1,4 +1,4 @@
-//! Private, read-only provider discovery. Never relay plugin bytes or error text.
+//! Private directory queries and in-guest browser launch. Never relay links or error text.
 use std::{
     collections::BTreeSet,
     os::{fd::OwnedFd, unix::net::UnixStream as Socket},
@@ -67,10 +67,10 @@ impl Request {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Success {
+struct Success<T> {
     seq: u64,
     ok: bool,
-    body: Directory,
+    body: T,
 }
 
 #[derive(Deserialize)]
@@ -149,11 +149,15 @@ fn decode(bytes: &[u8]) -> Option<(u64, Response)> {
         };
         return (!failure.ok).then_some((failure.seq, Err(code)));
     }
+    if shape["body"].is_string() {
+        let link: Success<String> = serde_json::from_slice(bytes).ok()?;
+        return link.ok.then(|| (link.seq, Ok(Value::String(link.body))));
+    }
     let rows = shape["body"]["providers"].as_array()?;
     if rows.len() > 32 || !rows.iter().all(|row| row.get("model_count").is_some()) {
         return None;
     }
-    let Success { seq, ok, body } = serde_json::from_slice(bytes).ok()?;
+    let Success { seq, ok, body }: Success<Directory> = serde_json::from_slice(bytes).ok()?;
     if !ok
         || !wire::hex(&body.revision, 32)
         || !matches!(body.models.as_str(), "unknown" | "empty" | "available")
@@ -306,19 +310,7 @@ impl Channel {
                 Ok(Ok(true)) => {}
                 _ => return Err(FAILED),
             }
-            let (seq, response) = decode(&io.reading)
-                .or_else(|| {
-                    #[derive(Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct Link {
-                        seq: u64,
-                        ok: bool,
-                        body: String,
-                    }
-                    let link: Link = serde_json::from_slice(&io.reading).ok()?;
-                    link.ok.then(|| (link.seq, Ok(Value::String(link.body))))
-                })
-                .ok_or(FAILED)?;
+            let (seq, response) = decode(&io.reading).ok_or(FAILED)?;
             io.reading.clear();
             if seq <= io.received || seq > io.sent {
                 return Err(FAILED);
@@ -340,7 +332,10 @@ impl Supervisor {
         let instance = slot.instance.as_ref()?;
         (inner.forward_ready == Some(true)
             && slot.status == Status::Running
-            && slot.desired.is_some()
+            && slot
+                .desired
+                .as_ref()
+                .is_some_and(|s| s.console || !matches!(request.action, Action::Console))
             && instance.id == request.instance_id
             && instance.alive())
         .then(|| instance.clone())
@@ -350,7 +345,7 @@ impl Supervisor {
         if matches!(request.action, Action::Console) {
             return Self::error(&request.id, FAILED);
         }
-        let response = self.read_directory(&request).await;
+        let response = self.query_plugin(&request).await;
         match response {
             Ok(body) if body.is_object() => json!({"id":request.id,"ok":true,"body":body}),
             Ok(_) => Self::error(&request.id, FAILED),
@@ -370,7 +365,7 @@ impl Supervisor {
             if request.plugin_id != "magpie" {
                 return None;
             }
-            let Value::String(link) = self.read_directory(&request).await.ok()? else {
+            let Value::String(link) = self.query_plugin(&request).await.ok()? else {
                 return None;
             };
             let instance = self.target(&request)?;
@@ -393,7 +388,7 @@ impl Supervisor {
         }
     }
 
-    async fn read_directory(&self, request: &Request) -> Response {
+    async fn query_plugin(&self, request: &Request) -> Response {
         let instance = self.target(request).ok_or(FAILED)?;
         let channel = instance.management.as_ref().ok_or("unsupported")?;
         let epoch = channel.epoch.subscribe();

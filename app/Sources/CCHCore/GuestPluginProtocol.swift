@@ -39,22 +39,24 @@ public enum GuestPluginProtocol {
         public let treeSHA256: String
         public let entry: String
         public let enabled: Bool
+        public let console: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case id, version, sha256, treeSHA256 = "tree_sha256", entry, enabled
+            case id, version, sha256, treeSHA256 = "tree_sha256", entry, enabled, console
         }
 
-        public init(id: String, version: String, sha256: String, treeSHA256: String, entry: String, enabled: Bool) {
+        public init(id: String, version: String, sha256: String, treeSHA256: String, entry: String, enabled: Bool, console: Bool? = nil) {
             self.id = id
             self.version = version
             self.sha256 = sha256
             self.treeSHA256 = treeSHA256
             self.entry = entry
             self.enabled = enabled
+            self.console = console
         }
 
         var valid: Bool {
-            PluginRules.validID(id) && PluginRules.validVersion(version) && PluginRules.validDigest(sha256)
+            (console != true || id == "magpie") && PluginRules.validID(id) && PluginRules.validVersion(version) && PluginRules.validDigest(sha256)
                 && PluginRules.validDigest(treeSHA256) && PluginRules.pathComponents(entry) != nil
         }
     }

@@ -49,33 +49,50 @@ impl Identity {
         }
         let root = artifact::data_root()?;
         let base = safe::ensure_dir(&root, c".user", 0, 0, 0o711, false)?;
-        let fresh = !safe::path(&base).join("magpie").try_exists()?;
-        let dir = safe::ensure_dir(&base, c"magpie", uid, gid, 0o700, false)?;
-        if fresh && safe::path(&root).join("magpie").try_exists()? {
-            let (old, _) = Self::plugin("magpie").map_err(|_| safe::invalid())?;
-            let path = old.home.join(".config/magpie");
-            if path.try_exists()? {
-                let src = safe::open_absolute(&path)?;
-                for name in [c"providers.json", c"providers.json.bak"] {
-                    let file = match safe::open_node(&src, name) {
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        other => other?,
-                    };
-                    let st = file.metadata()?;
-                    if !st.is_file() || st.uid() != old.uid || st.nlink() != 1 || st.len() > 8 << 20
-                    {
-                        return Err(safe::invalid());
+        let target = safe::path(&base).join("magpie");
+        if !target.try_exists()? {
+            // Only a complete directory becomes visible. A restart discards an unfinished copy.
+            safe::remove_tree(&base, c".stage", crate::linux::share::mount_id(&base)?)?;
+            let dir = safe::ensure_dir(&base, c".stage", 0, 0, 0o700, true)?;
+            if safe::path(&root).join("magpie").try_exists()? {
+                let (old, _) = Self::plugin("magpie").map_err(|_| safe::invalid())?;
+                let path = old.home.join(".config/magpie");
+                if path.try_exists()? {
+                    let src = safe::open_absolute(&path)?;
+                    for name in [c"providers.json", c"providers.json.bak"] {
+                        let file = match safe::open_node(&src, name) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            other => other?,
+                        };
+                        let st = file.metadata()?;
+                        if !st.is_file()
+                            || st.uid() != old.uid
+                            || st.nlink() != 1
+                            || st.len() > 8 << 20
+                        {
+                            return Err(safe::invalid());
+                        }
+                        let mut dst = File::options()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(safe::path(&dir).join(name.to_str().unwrap()))?;
+                        let mut input =
+                            io::Read::take(File::open(safe::path(&file))?, st.len() + 1);
+                        if io::copy(&mut input, &mut dst)? != st.len() {
+                            return Err(safe::invalid());
+                        }
+                        safe::checked(unsafe { libc::fchown(dst.as_raw_fd(), uid, gid) })?;
+                        dst.sync_all()?;
                     }
-                    let mut dst = File::options()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(safe::path(&dir).join(name.to_str().unwrap()))?;
-                    io::copy(&mut File::open(safe::path(&file))?, &mut dst)?;
-                    safe::checked(unsafe { libc::fchown(dst.as_raw_fd(), uid, gid) })?;
                 }
             }
+            safe::checked(unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) })?;
+            dir.sync_all()?;
+            fs::rename(safe::path(&base).join(".stage"), target)?;
+            base.sync_all()?;
         }
+        let dir = safe::ensure_dir(&base, c"magpie", uid, gid, 0o700, false)?;
         Ok((
             Self {
                 name: user.name,

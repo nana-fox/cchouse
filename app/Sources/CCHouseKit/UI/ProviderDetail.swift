@@ -274,7 +274,9 @@ struct ServiceDetail: View {
         !model.isQuitting && model.selected === rt && model.serviceID == id && model.visibleTab == .overview
     }
 
-    @State private var consoleFailed = false
+    static let consoleTitle = "打开控制台"
+    static let consoleFailure = "无法打开控制台，请稍后再试。"
+    @State private var failedInstance: String?
 
     var body: some View {
         let candidate = id == "magpie" && selected ? access() : nil
@@ -289,15 +291,15 @@ struct ServiceDetail: View {
         }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id), canAutoUpgrade: { rt.canAutoUpgradeSystem }) {
             ExtensionsCard(rt: rt, serviceID: id)
             if let source, source.console {
-                Button("打开控制台") {
-                    consoleFailed = false
+                Button(Self.consoleTitle) {
+                    failedInstance = nil
                     rt.guest.send(.pluginConsole(source.key.instance), timeout: 10, admit: source.admit) { result in
                         guard selected, source.matches(rt) else { return }
                         if case .success = result { model.showGuestBrowser(for: rt) }
-                        else { consoleFailed = true }
+                        else { failedInstance = source.key.instance }
                     }
                 }
-                if consoleFailed { Text("无法打开控制台，请稍后再试。") }
+                if failedInstance == source.key.instance { Text(Self.consoleFailure) }
             }
         }
     }

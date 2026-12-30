@@ -18,6 +18,17 @@ async fn reconcile(plugins: &Arc<Supervisor>, request: Value) -> Value {
     reply.unwrap()
 }
 
+#[test]
+fn console_requires_explicit_host_grant_for_magpie_only() {
+    let parse = |item| Sync::parse(sync(1, vec![item], vec![]).to_string().as_bytes());
+    let mut item = spec();
+    assert!(!parse(item.clone()).unwrap().plugins[0].console);
+    item["console"] = json!(true);
+    assert!(parse(item.clone()).is_err());
+    item["id"] = json!("magpie");
+    assert!(parse(item).unwrap().plugins[0].console);
+}
+
 fn seeded(plugins: &Supervisor, status: Status) {
     plugins.inner.lock().unwrap().ledger.insert(
         "hello-http".into(),
@@ -274,6 +285,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
             args: &args,
             home: &home,
             masks: &masks,
+            console: false,
             mask_source: &mask_source,
             socket: instance.endpoint.socket_path().to_str().unwrap(),
             identity: &identity,
@@ -421,6 +433,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
             socket: "/unused",
             identity: &identity,
             masks: &masks,
+            console: false,
             mask_source: c"tmpfs",
         },
     )

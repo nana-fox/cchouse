@@ -50,6 +50,7 @@ final class ProviderSnapshotTests: XCTestCase {
             let access = display.blocks(.init(isOn: false)) ? "识别到供应商后可接入。" : "照常"
             matrix += "| \(name) | \(display.title.isEmpty ? "—" : display.title) | \(display.subscriptionTitle ?? "—") | \(button) | \(display.notice ?? "—") | \(access) |\n"
         }
+        matrix += "\n已授权的同用户实例显示「\(ServiceDetail.consoleTitle)」，打开失败时显示「\(ServiceDetail.consoleFailure)」。其他实例隐藏入口。\n"
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../docs/ux/matrix/providers.md").standardizedFileURL
         if ProcessInfo.processInfo.environment["CCH_UPDATE_GOLDEN"] == "1" {
@@ -172,7 +173,10 @@ final class ProviderSnapshotTests: XCTestCase {
                     ScrollView {
                         Group {
                             if let display {
-                                ProviderContent(display: display, refresh: {}) { card }
+                                ProviderContent(display: display, refresh: {}) {
+                                    card
+                                    if !display.unsupported { Button(ServiceDetail.consoleTitle) {} }
+                                }
                             } else {
                                 card
                             }

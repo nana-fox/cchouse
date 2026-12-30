@@ -524,6 +524,7 @@ impl Supervisor {
                         .ok_or_else(fs::invalid)?,
                     identity: &nobody,
                     masks: &platform.masks,
+                    console: false,
                     mask_source: &mask_source,
                 },
             )?;
@@ -612,12 +613,14 @@ impl Supervisor {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let (executable, manifest) = store.lock().unwrap().prepare(mount, &spec)?;
-            let (identity, home) =
-                if spec.id == "magpie" && manifest.args.iter().any(|x| x == "--cch-console") {
-                    Identity::magpie().map_err(|_| "data_dir_invalid")?
-                } else {
-                    Identity::plugin(&spec.id)?
-                };
+            let (identity, home) = if spec.console {
+                if spec.id != "magpie" || !manifest.args.iter().any(|x| x == "--cch-console") {
+                    return Err("manifest_invalid");
+                }
+                Identity::magpie().map_err(|_| "data_dir_invalid")?
+            } else {
+                Identity::plugin(&spec.id)?
+            };
             Ok((executable, manifest, identity, home))
         })
         .await
@@ -700,13 +703,17 @@ impl Supervisor {
             .limits(&manifest.resources)
             .map_err(|_| "spawn_failed")?;
         let mut masks = platform.masks.clone();
-        if spec.id == "magpie" && manifest.args.iter().any(|x| x == "--cch-console") {
+        if spec.console {
             masks.retain(|p| {
                 p.as_c_str() != c"/mnt/cchclaude"
                     && p.as_bytes() != identity.home.as_os_str().as_encoded_bytes()
             });
-            masks.push(CString::new(identity.home.join("share").as_os_str().as_encoded_bytes())
-                .map_err(|_| "data_dir_invalid")?);
+            for child in ["share", ".config/chromium", ".cache/chromium"] {
+                masks.push(
+                    CString::new(identity.home.join(child).as_os_str().as_encoded_bytes())
+                        .map_err(|_| "data_dir_invalid")?,
+                );
+            }
         }
         let (child, startup) = launch::start(
             &instance.group,
@@ -723,6 +730,7 @@ impl Supervisor {
                     .ok_or("spawn_failed")?,
                 identity: &identity,
                 masks: &masks,
+                console: spec.console,
                 mask_source: c"tmpfs",
             },
         )
@@ -734,7 +742,7 @@ impl Supervisor {
         let failure = tokio::select! {
             biased;
             _ = child.exited() => "unhealthy",
-            code = self.monitor(&spec.id, &instance, &manifest) => code,
+            code = self.monitor(spec, &instance, &manifest) => code,
         };
         if failure == "unhealthy" {
             Ok(failure)
@@ -743,10 +751,11 @@ impl Supervisor {
         }
     }
 
-    async fn monitor(&self, id: &str, instance: &Instance, manifest: &Manifest) -> &'static str {
+    async fn monitor(&self, spec: &Spec, instance: &Instance, manifest: &Manifest) -> &'static str {
         let mut failures = 0;
         let mut running = false;
-        let console = id == "magpie" && manifest.args.iter().any(|x| x == "--cch-console");
+        let id = &spec.id;
+        let console = spec.console;
         let mut checks = tokio::time::interval(Duration::from_millis(manifest.health.interval_ms));
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
