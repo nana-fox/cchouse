@@ -87,7 +87,7 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
 
     @MainActor
     func testLaunchMigratesV3WithoutBootingOrReconnecting() async throws {
-        for selected in [true, false] {
+        for (selected, clear) in [(true, true), (false, true), (false, false)] {
             try withStore { store, settingsURL in
                 let instance = try installFixture(in: store)
                 let credential = try activate(in: store, instance: instance, settingsURL: settingsURL)
@@ -108,18 +108,18 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
                 for _ in 0..<2 { PluginManager.recoverAtLaunch(store: store, failures: &failures) }
                 XCTAssertTrue(failures.isEmpty)
                 var migrated = try settingsDocument(settingsURL)
-                XCTAssertEqual(migrated["model"] as? String, selected ? "opus" : nil)
+                XCTAssertEqual(migrated["model"] as? String, selected ? "opus" : probe)
                 XCTAssertNil(migrated["modelPicker"])
                 XCTAssertNil((migrated["env"] as? [String: String])?["ANTHROPIC_MODEL"])
                 XCTAssertTrue(try restoredToken(settingsURL) == credential.token)
                 XCTAssertNil(try settingsDocument(file)["model_digest"])
-                if selected {
+                if clear {
                     migrated["model"] = nil
                     try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: migrated), to: settingsURL, mode: 0o600)
                 }
                 try store.hostActivation.unuse()
                 var expected = hostSettings
-                if selected { expected["model"] = nil }
+                if clear { expected["model"] = nil }
                 XCTAssertTrue(try settingsDocument(settingsURL) as NSDictionary == expected as NSDictionary)
             }
         }

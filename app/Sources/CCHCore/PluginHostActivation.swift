@@ -676,9 +676,14 @@ public struct PluginHostActivation {
         guard let digest = target.modelDigest else { return }
         var (document, env) = contents
         let protected = try record.protectedKeys(document: document, env: env)
-        let next = Record(target: Target(reference: target.reference, applied: target.applied, protected: protected),
+        let owned = try Self.digestValue(env[Self.modelKey]) == digest
+        // Retain the model actually in use, never one from a previous gateway's stash.
+        // The top-level setting can be changed by /model without an env override.
+        let initialize = owned && document["model"] == nil && !protected.contains("model")
+        let next = Record(target: Target(reference: target.reference, applied: target.applied,
+                                         initialDigest: initialize ? digest : nil, protected: protected),
                           previous: record.previous, stash: record.stash)
-        guard try Self.digestValue(env[Self.modelKey]) == digest else {
+        guard owned else {
             // The user replaced or deleted the forced model. Retire its fingerprint
             // without even reformatting settings.
             try beforeCompare()
@@ -688,6 +693,7 @@ public struct PluginHostActivation {
             return
         }
         guard let value = env[Self.modelKey] as? String, !value.isEmpty else { throw Failure.invalidState }
+        if initialize { document["model"] = value }
         env[Self.modelKey] = nil
         document["env"] = env
         let before = target.applied.filter { $0.key != Key.apiKey.rawValue }
@@ -872,7 +878,7 @@ public struct PluginHostActivation {
                     if try digestValue(env[modelKey]) != digest { keys.insert(modelKey) }
                 } else if env[modelKey] != nil { keys.insert(modelKey) }
             }
-            if stash[.setting("model")] != nil, document["model"] != nil,
+            if stash[.setting("model")] != nil, target.initialDigest != nil || document["model"] != nil,
                try digestValue(document["model"]) != target.initialDigest { keys.insert("model") }
             return keys
         }

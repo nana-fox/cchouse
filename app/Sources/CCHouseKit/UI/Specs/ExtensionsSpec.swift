@@ -642,7 +642,8 @@ struct HostConnectConfirmationSpec: Equatable {
     static func feedback(switchedFrom: String?, backedUp: Bool, modelAction: PluginHostActivation.ModelAction? = nil) -> (message: String, seconds: Double) {
         if let modelAction {
             let prefix = switchedFrom == nil ? "已接入" : "已切换接入"
-            return (prefix + (modelAction == .preserved ? "，保留本机模型" : "，可用 /model 改选"), 3)
+            let backup = backedUp ? "，原设置已备份" : ""
+            return (prefix + backup + (modelAction == .preserved ? "，保留本机模型" : "，可用 /model 改选"), 3)
         }
         if let switchedFrom { return ("已从 \(switchedFrom) 切换接入", 1.5) }
         return backedUp ? ("已接入，原设置已备份", 3) : ("已接入本机 Claude Code", 1.5)

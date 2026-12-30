@@ -62,10 +62,37 @@ final class PluginHostActivationTests: XCTestCase {
         }
     }
 
+    func testV3MigrationKeepsEffectiveModelOnlyWhileAppOwned() throws {
+        let sonnet = "claude-sonnet-5-6"
+        for value in [sonnet, "manual", nil] {
+            try withFixture { fixture in
+                try installV3(fixture, forced: value, preference: nil)
+                let host = fixture.activation
+                let before = try Data(contentsOf: fixture.settings)
+                try host.unuseInvalid(lookup: endpoint(for:))
+                let migrated = try Data(contentsOf: fixture.settings)
+                try host.unuseInvalid(lookup: endpoint(for:))
+                XCTAssertTrue(try Data(contentsOf: fixture.settings) == migrated)
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, value == sonnet ? sonnet : nil)
+                XCTAssertEqual(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"] as? String, value == sonnet ? nil : value)
+                if value == sonnet {
+                    XCTAssertEqual(try fixture.readState()["version"] as? Int, 4)
+                    XCTAssertEqual(try fixture.readState()["initial_model_digest"] as? String, try digest(sonnet))
+                } else {
+                    XCTAssertTrue(before == migrated)
+                    XCTAssertNil(try fixture.readState()["initial_model_digest"])
+                }
+                try host.unuse()
+                XCTAssertNil(try fixture.readSettings()["model"])
+                XCTAssertEqual(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"] as? String, value == sonnet ? "old/route" : value)
+            }
+        }
+    }
+
     func testV3MigrationResumesEitherSideOfRenameAndHonorsAnEditor() throws {
         for renamed in [false, true] {
             try withFixture { fixture in
-                try installV3(fixture, forced: "claude-sonnet-5-6", preference: "opus")
+                try installV3(fixture, forced: "claude-sonnet-5-6", preference: nil)
                 let host = fixture.activation
                 let file = fixture.paths.pluginHostActivationFile
                 let pending: Data
@@ -83,7 +110,7 @@ final class PluginHostActivationTests: XCTestCase {
                 }
                 try FileOps.writeAtomically(pending, to: file, mode: 0o600)
                 var doc = try fixture.readSettings()
-                doc["model"] = "sonnet"
+                doc["model"] = "opus"
                 try JSONSerialization.data(withJSONObject: doc).write(to: fixture.settings, options: .atomic)
                 XCTAssertEqual(host.snapshot(lookup: endpoint(for:)).recovery, .pending)
                 XCTAssertTrue(try Data(contentsOf: file) == pending)
@@ -92,8 +119,9 @@ final class PluginHostActivationTests: XCTestCase {
                 XCTAssertNil(try fixture.readState()["pending"])
                 XCTAssertNil(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"])
                 XCTAssertEqual(try stagedFiles(fixture), [])
-                XCTAssertEqual(try fixture.readSettings()["model"] as? String, "sonnet")
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, "opus")
                 try host.unuse()
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, "opus")
                 XCTAssertEqual(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"] as? String, "old/route")
             }
         }
