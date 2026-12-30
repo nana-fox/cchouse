@@ -229,6 +229,8 @@ final class ProviderAccessTests: XCTestCase {
         let original = Data(#"{"model":"sonnet"}"#.utf8)
         try original.write(to: settings)
         let service = PluginTestService()
+        service.respond(.init(models: #"{"data":[{"id":"claude-sonnet-5-6"}]}"#,
+                              expectedProbeModel: "claude-sonnet-5-6"))
         defer { service.stop(rt) }
         _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: "demo"))
         try await service.start(rt, entry: entry)
