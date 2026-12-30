@@ -40,6 +40,8 @@ extension AccountRuntime {
             self.claudeStatusError = "环境连接已断开，等待重连"
             self.lastSyncedGuestTimeZone = nil
             self.geoSyncGeneration &+= 1
+            self.confirmedDisplayScale = nil
+            self.displayScaleGeneration &+= 1
             self.plugins.disconnected()
             self.desktopApps.disconnected()
             if self.operation?.kind == .exportBackup, self.activeBootNetworkOverride == nil {
@@ -57,7 +59,8 @@ extension AccountRuntime {
             self.shareFence.awaitingPing()
             self.syncGuestClock()
             self.syncGuestGeo(force: true)
-            self.sendDisplayScale()
+            self.syncDisplayScale()
+            self.vmView?.scheduleDisplayCheck()
             self.sendColorScheme()
             self.pingGuest(for: readyVM, epoch: self.pingEpoch)
         }
@@ -134,6 +137,7 @@ extension AccountRuntime {
     func confirmGuestStartup(for instance: UUID, desktopReady: Bool) {
         guard acceptsReadyVM(instance) else { return }
         if desktopReady {
+            if !guiReady { vmView?.scheduleDisplayCheck() }
             guiReady = true
             bootText = nil
         }
@@ -223,21 +227,44 @@ extension AccountRuntime {
     func handleHostWake() {
         guard vmState == .running || vmState == .starting else { return }
         syncGuestClockWithRetry()
+        if let vmView, vmView.window != nil {
+            vmView.scheduleDisplayCheck()
+        } else {
+            syncDisplayScale()
+        }
     }
 
     // MARK: display scale (1x / 2x)
 
     /// Window moved to another screen / the screen's scale changed (GuestDisplayView).
     func screenChanged(_ screen: NSScreen?) {
-        let s = DisplayMetrics.scale(of: screen)
-        guard s != displayScale else { return }
-        displayScale = s
-        sendDisplayScale()
+        displayScale = DisplayMetrics.scale(of: screen)
+        if confirmedDisplayScale != displayScale { syncDisplayScale() }
     }
 
-    private func sendDisplayScale() {
-        guard guest.isConnected else { return }
-        guest.send(.displayScale(displayScale))
+    /// A scale acknowledgement belongs to one connection and one target. Even an unchanged
+    /// scale is replayed after a display transition so the guest can verify its X11 mode.
+    func syncDisplayScale(attempt: Int = 0) {
+        guard guest.isConnected, vmState == .running else { return }
+        if let screen = vmView?.window?.screen { displayScale = DisplayMetrics.scale(of: screen) }
+        let scale = displayScale
+        confirmedDisplayScale = nil
+        displayScaleGeneration &+= 1
+        let generation = displayScaleGeneration
+        guest.send(.displayScale(scale), timeout: 4) { [weak self] result in
+            guard let self, self.displayScaleGeneration == generation,
+                  self.guest.isConnected, self.vmState == .running else { return }
+            if case .success = result {
+                self.confirmedDisplayScale = scale
+                return
+            }
+            let delays = [0.25, 1.0, 3.0]
+            guard attempt < delays.count else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
+                guard let self, self.displayScaleGeneration == generation else { return }
+                self.syncDisplayScale(attempt: attempt + 1)
+            }
+        }
     }
 
     // MARK: color scheme (#288)
@@ -470,6 +497,13 @@ extension AccountRuntime {
 
 /// Real pixels for the VZ scanout and the 1x / 2x scale handed to the guest.
 enum DisplayMetrics {
+    /// Unlike the boot size, a mounted view must use its actual pixels, even below the boot floor.
+    static func repairSize(backing: CGSize, current: CGSize) -> CGSize? {
+        let pixels = CGSize(width: backing.width.rounded(), height: backing.height.rounded())
+        guard pixels.width > 0, pixels.height > 0, pixels != current else { return nil }
+        return pixels
+    }
+
     static func scale(of screen: NSScreen?) -> Int {
         ((screen ?? NSScreen.main)?.backingScaleFactor ?? 2) >= 1.5 ? 2 : 1
     }

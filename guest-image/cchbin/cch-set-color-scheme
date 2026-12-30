@@ -225,13 +225,38 @@ def apply(scheme, scale, finish):
             # A failed second phase must restart from the latest revision.
             if finish:
                 raise
-            if scale:
-                publish(None, scale, finish=False, repaired=False)
-            return THEME_FAILED
+            if not scale:
+                return THEME_FAILED, False
+            _, check_mode = publish(None, scale, finish=False, repaired=False)
+            return THEME_FAILED, check_mode
     return publish(theme, scale, finish, repaired)
 
 
+def stale_output():
+    # This VM has one scanout. Compare mode sizes, not refresh rates (xrandr
+    # may put the current * and preferred + on different rates of one mode).
+    output = first = None
+    preferred = {}
+    current = {}
+    for line in run("xrandr", "--query").splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if not line[:1].isspace():
+            output = fields[0] if fields[1:2] == [b"connected"] else None
+            if output and (not first or fields[2:3] == [b"primary"]):
+                first = output
+        elif output:
+            if b"+" in line:
+                preferred.setdefault(output, fields[0])
+            if b"*" in line:
+                current[output] = fields[0]
+    check(first in preferred)
+    return os.fsdecode(first) if current.get(first) != preferred[first] else None
+
+
 def publish(theme, scale, finish, repaired):
+    """Return the appearance status and whether a live scale needs a mode check."""
     values = {}
     if scale:
         dpi = int(scale) * 96
@@ -248,7 +273,7 @@ def publish(theme, scale, finish, repaired):
         if scale or CONFIG.exists():
             merge(values)
         check(not os.environ.get("DISPLAY") or not Path("/tmp/.X11-unix/X0").exists())
-        return 0
+        return 0, False
 
     if scale and not re.search(rb"^Xft\.dpi:\s*" + str(dpi).encode() + rb"\s*$", run("xrdb", "-query"), re.M):
         run("xrdb", "-merge", data=f"Xft.dpi: {dpi}\n".encode())
@@ -269,13 +294,13 @@ def publish(theme, scale, finish, repaired):
         RECEIPT.unlink(missing_ok=True)
         reload_settings(identity, values)
         write(RECEIPT, b"sync " + receipt)
-        return SECOND_THEME
+        return SECOND_THEME, False
     merge(values)
     if finish or not confirmed or not values.items() <= observed.items():
         RECEIPT.unlink(missing_ok=True)
         reload_settings(identity, values)
         write(RECEIPT, receipt)
-    return 0
+    return 0, bool(scale)
 
 
 def dconf(scheme):
@@ -299,14 +324,21 @@ def main(args):
     scale = args[1] if len(args) == 2 else None
     if (scale is not None and scale not in ("1", "2")) or scheme == "-" and not scale:
         return 2
-    result = apply(scheme, scale, finish)
+    result, check_mode = apply(scheme, scale, finish)
     # The portal can follow the requested scheme even if GTK paths conflict.
     # For two-stage changes only the verified final phase may notify it.
     if result in (0, THEME_FAILED):
         try:
             dconf(scheme)
         except (OSError, subprocess.SubprocessError):
-            return THEME_FAILED
+            result = THEME_FAILED
+    # Reconcile missed hotplug events only after notifying the portal. A mode
+    # failure must still reach guestd even if dconf also failed.
+    if check_mode:
+        output = stale_output()
+        if output:
+            run("xrandr", "--output", output, "--preferred")
+            check(stale_output() is None)
     return result
 
 
