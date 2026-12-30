@@ -65,7 +65,24 @@ final class GuestDisplayView: VZVirtualMachineView {
     override func setFrameSize(_ newSize: NSSize) {
         let oldSize = frame.size
         super.setFrameSize(newSize)
-        if frame.size != oldSize { scheduleDisplayCheck() }
+        if Self.shouldCheckFrameChange(from: oldSize, to: frame.size, inLiveResize: inLiveResize) {
+            scheduleDisplayCheck()
+        }
+    }
+
+    static func shouldCheckFrameChange(from old: NSSize, to new: NSSize, inLiveResize: Bool) -> Bool {
+        !inLiveResize && old != new
+    }
+
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        // A pause while holding the window edge is not the end of a resize.
+        displayCheck?.cancel()
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        scheduleDisplayCheck()
     }
 
     /// Give VZ automatic resizing the first turn. A matching VZ size only confirms the
@@ -77,7 +94,7 @@ final class GuestDisplayView: VZVirtualMachineView {
         displayCheck = Task { [weak self] in
             for attempt in 0...2 {
                 do { try await Task.sleep(for: .milliseconds(attempt == 0 ? 300 : 700)) } catch { return }
-                guard let self, !Task.isCancelled, let runtime = self.attachedRuntime,
+                guard let self, !Task.isCancelled, !self.inLiveResize, let runtime = self.attachedRuntime,
                       let display = self.virtualMachine?.graphicsDevices.first?.displays.first else { return }
                 let pixels = self.convertToBacking(self.bounds).size
                 guard pixels.width > 0, pixels.height > 0 else { return }

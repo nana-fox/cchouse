@@ -236,7 +236,20 @@ cat "$2" >> "$TEST_LOG"
         assert writes == ["'default'"]
         assert apply(['dark', '2', '--finish']) == 0
         assert writes == ["'default'", "'prefer-dark'"]
-    assert observed[b'Net/ThemeName'] == b'"cchouse-dark"'
+        assert observed[b'Net/ThemeName'] == b'"cchouse-dark"'
+        # A failed modeset must still publish the final theme to the portal.
+        assert apply(['light', '2']) == 10
+        assert writes[-1] == "'prefer-dark'"
+        modes[:] = [stale, stale]
+        try:
+            apply(['light', '2', '--finish'])
+            raise AssertionError('acknowledged an uncorrected resolution')
+        except ValueError:
+            pass
+        assert writes[-1] == "'default'", 'mode failure skipped dconf'
+        assert not modes and observed[b'Net/ThemeName'] == b'"cchouse-light"'
+        assert apply(['light', '2']) == 0
+        assert writes == ["'default'", "'prefer-dark'", "'default'"]
     for invalid in ('0', '02', '3'):
         assert apply(['light', invalid]) == 2
 

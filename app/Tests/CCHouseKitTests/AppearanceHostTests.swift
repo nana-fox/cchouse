@@ -147,6 +147,14 @@ final class AppearanceHostTests: XCTestCase {
         }
     }
 
+    func testFrameChangesDeferChecksDuringLiveResize() {
+        let old = NSSize(width: 880, height: 600)
+        let new = NSSize(width: 900, height: 600)
+        XCTAssertFalse(GuestDisplayView.shouldCheckFrameChange(from: old, to: new, inLiveResize: true))
+        XCTAssertFalse(GuestDisplayView.shouldCheckFrameChange(from: old, to: old, inLiveResize: false))
+        XCTAssertTrue(GuestDisplayView.shouldCheckFrameChange(from: old, to: new, inLiveResize: false))
+    }
+
     func testRepairUsesBackingPixelsOnlyWhenScanoutIsStale() {
         let small = CGSize(width: 880, height: 600)
         let large = CGSize(width: 1760, height: 1200)
