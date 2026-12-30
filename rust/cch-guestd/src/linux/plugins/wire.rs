@@ -17,6 +17,8 @@ pub(super) struct Spec {
     pub tree_sha256: String,
     pub entry: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub console: bool,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +58,7 @@ impl Sync {
         let mut enabled = BTreeSet::new();
         for item in &request.plugins {
             if !plugin_id(&item.id)
+                || (item.console && item.id != "magpie")
                 || !version(&item.version)
                 || !hex(&item.sha256, 64)
                 || !hex(&item.tree_sha256, 64)

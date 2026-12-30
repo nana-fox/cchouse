@@ -195,7 +195,7 @@ macOS 在挂载时分配设备号，重启或重新挂载后同一卷的设备�
   - Claude Code 数据与会话：`/home/claude/.claude/` 与 `/home/claude/.claude.json`
 - **VirtioFS 共享目录仅放项目源码**：
   - 统一挂载在 `/mnt/share/<folder-name>`（单 VirtioFS `VZMultipleDirectoryShare` tag `cchshare`，在客机 `/etc/fstab` 自动挂载至 `/mnt/share`，绑定到 `/home/claude/share`）。
-  - 扩展制品走独立只读设备 `cchplugins`（`/mnt/cchplugins`，`noexec`），不进入 `cchshare` 及其共享代次和同路径绑定。扩展进程在启动时获得私有传播的挂载命名空间，遮蔽 `/home/claude`、`/mnt/share`（含 `__cchouse_transfer__`）、`/Users`、`/Volumes`、`/mnt/cchbin`、`/mnt/cchclaude`、`/mnt/cchplugins`；之后守护进程命名空间的挂载变化不传播进扩展。在线导出由账号独占许可持有扩展启动禁令，覆盖从撤流到传输共享移除并提交栅栏的整个窗口。
+  - 扩展制品走独立只读设备 `cchplugins`（`/mnt/cchplugins`，`noexec`），不进入 `cchshare` 及其共享代次和同路径绑定。扩展进程在启动时获得私有传播的挂载命名空间，默认遮蔽 `/home/claude`、`/mnt/share`（含 `__cchouse_transfer__`）、`/Users`、`/Volumes`、`/mnt/cchbin`、`/mnt/cchclaude`、`/mnt/cchplugins`；[获准的 Magpie](plugin.md#31-运行用户与数据目录) 放行用户家目录与只读 Claude 程序，单独遮蔽用户共享目录和已有的 Chromium 资料、缓存目录。之后守护进程命名空间的挂载变化不传播进扩展。在线导出由账号独占许可持有扩展启动禁令，覆盖从撤流到传输共享移除并提交栅栏的整个窗口。
   - 桌面应用制品走账号 VM 的独立只读设备 `cchapps`，客机挂载到 `/mnt/cchapps`（`ro,nosuid,nodev,noexec`）。验证挂载后以 fd 复制到客机 ext4 的 root 私有 `/var/lib/cch-desktop/staging/<job_id>/`，摘要复核后离线装包。已安装的程序、Desktop profile、钥匙环与 dpkg 状态留在该账号客机 ext4。服务对应用制品、root 工作区与统一会话运行目录按[遮蔽表](plugin.md#35-挂载遮蔽与单向隔离)拒读。
   - 禁止将整个 `$HOME`、`~/.ssh`、`~/.aws` 等敏感目录默认挂载；UI 添加目录时如用户选择家目录或 `~/.ssh` 需弹窗警示。
 

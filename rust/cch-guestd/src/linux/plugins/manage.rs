@@ -1,4 +1,4 @@
-//! Private, read-only provider discovery. Never relay plugin bytes or error text.
+//! Private directory queries and in-guest browser launch. Never relay links or error text.
 use std::{
     collections::BTreeSet,
     os::{fd::OwnedFd, unix::net::UnixStream as Socket},
@@ -33,6 +33,7 @@ struct Empty {}
 enum Action {
     Inspect,
     Recheck,
+    Console,
 }
 
 #[derive(Deserialize)]
@@ -66,10 +67,10 @@ impl Request {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Success {
+struct Success<T> {
     seq: u64,
     ok: bool,
-    body: Directory,
+    body: T,
 }
 
 #[derive(Deserialize)]
@@ -148,11 +149,15 @@ fn decode(bytes: &[u8]) -> Option<(u64, Response)> {
         };
         return (!failure.ok).then_some((failure.seq, Err(code)));
     }
+    if shape["body"].is_string() {
+        let link: Success<String> = serde_json::from_slice(bytes).ok()?;
+        return link.ok.then_some((link.seq, Ok(Value::String(link.body))));
+    }
     let rows = shape["body"]["providers"].as_array()?;
     if rows.len() > 32 || !rows.iter().all(|row| row.get("model_count").is_some()) {
         return None;
     }
-    let Success { seq, ok, body } = serde_json::from_slice(bytes).ok()?;
+    let Success { seq, ok, body }: Success<Directory> = serde_json::from_slice(bytes).ok()?;
     if !ok
         || !wire::hex(&body.revision, 32)
         || !matches!(body.models.as_str(), "unknown" | "empty" | "available")
@@ -257,6 +262,7 @@ impl Channel {
         let action = match action {
             Action::Inspect => "inspect",
             Action::Recheck => "recheck",
+            Action::Console => "console",
         };
         let bytes =
             line(&json!({"seq":io.sent,"action":action,"body":{}}), 16383).map_err(|_| FAILED)?;
@@ -326,21 +332,63 @@ impl Supervisor {
         let instance = slot.instance.as_ref()?;
         (inner.forward_ready == Some(true)
             && slot.status == Status::Running
-            && slot.desired.is_some()
+            && slot
+                .desired
+                .as_ref()
+                .is_some_and(|s| s.console || !matches!(request.action, Action::Console))
             && instance.id == request.instance_id
             && instance.alive())
         .then(|| instance.clone())
     }
 
     pub(crate) async fn manage(self: Arc<Self>, request: Request) -> Value {
-        let response = self.read_directory(&request).await;
+        if matches!(request.action, Action::Console) {
+            return Self::error(&request.id, FAILED);
+        }
+        let response = self.query_plugin(&request).await;
         match response {
-            Ok(body) => json!({"id":request.id,"ok":true,"body":body}),
+            Ok(body) if body.is_object() => json!({"id":request.id,"ok":true,"body":body}),
+            Ok(_) => Self::error(&request.id, FAILED),
             Err(code) => Self::error(&request.id, code),
         }
     }
 
-    async fn read_directory(&self, request: &Request) -> Response {
+    pub(crate) async fn manage_in_guest(
+        self: Arc<Self>,
+        request: Request,
+        desktop: Arc<crate::linux::desktop::Desktop>,
+    ) -> Value {
+        if !matches!(request.action, Action::Console) {
+            return self.manage(request).await;
+        }
+        let open = async {
+            if request.plugin_id != "magpie" {
+                return None;
+            }
+            let Value::String(link) = self.query_plugin(&request).await.ok()? else {
+                return None;
+            };
+            let instance = self.target(&request)?;
+            let uid = instance.endpoint.uid;
+            let pid = instance.child.get()?.pid;
+            let port =
+                tokio::task::spawn_blocking(move || super::isolation::tcp_listener(uid, Some(pid)))
+                    .await
+                    .ok()?
+                    .ok()??;
+            let key = link.strip_prefix(&format!("http://127.0.0.1:{port}/?k="))?;
+            if !wire::hex(key, 32) || self.target(&request).is_none() {
+                return None;
+            }
+            desktop.open_in_browser(&link, false).await.ok()
+        };
+        match open.await {
+            Some(()) => json!({"id":request.id,"ok":true}),
+            None => Self::error(&request.id, FAILED),
+        }
+    }
+
+    async fn query_plugin(&self, request: &Request) -> Response {
         let instance = self.target(request).ok_or(FAILED)?;
         let channel = instance.management.as_ref().ok_or("unsupported")?;
         let epoch = channel.epoch.subscribe();
@@ -351,7 +399,7 @@ impl Supervisor {
                 && *epoch.borrow()
         };
         let budget = match request.action {
-            Action::Inspect => 5,
+            Action::Inspect | Action::Console => 5,
             Action::Recheck => 10,
         };
         let result = channel

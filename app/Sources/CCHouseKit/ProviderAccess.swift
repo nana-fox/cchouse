@@ -14,6 +14,7 @@ struct ProviderAccess {
     }
 
     let key: Key
+    var console = false
     let admit: @Sendable () -> Bool
 
     @MainActor

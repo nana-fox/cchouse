@@ -51,6 +51,7 @@ pub(super) struct Program<'a> {
     pub home: &'a File,
     pub socket: &'a str,
     pub identity: &'a Identity,
+    pub console: bool,
     pub masks: &'a [CString],
     pub mask_source: &'a CStr,
 }
@@ -65,7 +66,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
     let (log_read, log_write) = pipe()?;
     let null = File::open("/dev/null")?;
     let home = program.identity.home.to_str().ok_or_else(safe::invalid)?;
-    let environment = [
+    let mut environment = vec![
         "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
         format!("HOME={home}"),
         format!("USER={}", program.identity.name),
@@ -74,10 +75,15 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         format!("CCH_PLUGIN_ID={}", program.id),
         format!("CCH_PLUGIN_SOCKET={}", program.socket),
         format!("CCH_PLUGIN_DATA={home}"),
-    ]
-    .map(CString::new)
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    ];
+    if program.console {
+        environment.push("CCH_CONSOLE=1".to_owned());
+        environment.push("XDG_CONFIG_HOME=/var/lib/cch-plugins/.user".to_owned());
+    }
+    let environment = environment
+        .into_iter()
+        .map(CString::new)
+        .collect::<Result<Vec<_>, _>>()?;
     let args = std::iter::once(program.id)
         .chain(program.args.iter().map(String::as_str))
         .map(CString::new)
@@ -110,7 +116,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
     } as i32;
     if pid == 0 {
         let mut status = status_write.as_raw_fd();
-        if !isolation::apply(program.masks, program.mask_source, &mut buffer) {
+        if !isolation::apply(program.masks, program.mask_source, &mut buffer, program.console) {
             fail(status, MASK_ERROR);
         }
         let mut exec = program.executable.as_raw_fd();

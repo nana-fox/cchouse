@@ -185,7 +185,11 @@ impl Supervisor {
             response["capabilities"]
                 .as_array_mut()
                 .expect("ping capabilities")
-                .extend([json!("plugin_host"), json!("plugin_manage_v1")]);
+                .extend([
+                    json!("plugin_host"),
+                    json!("plugin_manage_v1"),
+                    json!("plugin_console"),
+                ]);
         }
     }
 
@@ -520,6 +524,7 @@ impl Supervisor {
                         .ok_or_else(fs::invalid)?,
                     identity: &nobody,
                     masks: &platform.masks,
+                    console: false,
                     mask_source: &mask_source,
                 },
             )?;
@@ -608,7 +613,17 @@ impl Supervisor {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let (executable, manifest) = store.lock().unwrap().prepare(mount, &spec)?;
-            let (identity, home) = Identity::plugin(&spec.id)?;
+            let (identity, home) = if spec.console {
+                if spec.id != "magpie"
+                    || !manifest.args.iter().any(|x| x == "--cch-console")
+                    || !manifest.args.iter().any(|x| x == "--cch-manage-v1")
+                {
+                    return Err("manifest_invalid");
+                }
+                Identity::magpie().map_err(|_| "data_dir_invalid")?
+            } else {
+                Identity::plugin(&spec.id)?
+            };
             Ok((executable, manifest, identity, home))
         })
         .await
@@ -690,6 +705,19 @@ impl Supervisor {
             .group
             .limits(&manifest.resources)
             .map_err(|_| "spawn_failed")?;
+        let mut masks = platform.masks.clone();
+        if spec.console {
+            masks.retain(|p| {
+                p.as_c_str() != c"/mnt/cchclaude"
+                    && p.as_bytes() != identity.home.as_os_str().as_encoded_bytes()
+            });
+            for child in ["share", ".config/chromium", ".cache/chromium"] {
+                masks.push(
+                    CString::new(identity.home.join(child).as_os_str().as_encoded_bytes())
+                        .map_err(|_| "data_dir_invalid")?,
+                );
+            }
+        }
         let (child, startup) = launch::start(
             &instance.group,
             Program {
@@ -704,7 +732,8 @@ impl Supervisor {
                     .to_str()
                     .ok_or("spawn_failed")?,
                 identity: &identity,
-                masks: &platform.masks,
+                masks: &masks,
+                console: spec.console,
                 mask_source: c"tmpfs",
             },
         )
@@ -716,7 +745,7 @@ impl Supervisor {
         let failure = tokio::select! {
             biased;
             _ = child.exited() => "unhealthy",
-            code = self.monitor(&spec.id, &instance, &manifest) => code,
+            code = self.monitor(spec, &instance, &manifest) => code,
         };
         if failure == "unhealthy" {
             Ok(failure)
@@ -725,20 +754,27 @@ impl Supervisor {
         }
     }
 
-    async fn monitor(&self, id: &str, instance: &Instance, manifest: &Manifest) -> &'static str {
+    async fn monitor(&self, spec: &Spec, instance: &Instance, manifest: &Manifest) -> &'static str {
         let mut failures = 0;
         let mut running = false;
+        let id = &spec.id;
+        let console = spec.console;
         let mut checks = tokio::time::interval(Duration::from_millis(manifest.health.interval_ms));
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             checks.tick().await;
             let uid = instance.endpoint.uid;
-            match tokio::task::spawn_blocking(move || isolation::tcp_listener(uid)).await {
-                Ok(Ok(false)) => {}
-                _ => return "endpoint_unverified",
+            let pid = console.then(|| instance.child.get().unwrap().pid);
+            let Ok(Ok(port)) =
+                tokio::task::spawn_blocking(move || isolation::tcp_listener(uid, pid)).await
+            else {
+                return "endpoint_unverified";
+            };
+            if port.is_some() != console && (running || port.is_some()) {
+                return "endpoint_unverified";
             }
             match forward::healthy(instance, &manifest.health.path).await {
-                Ok(true) => {
+                Ok(true) if !console || port.is_some() => {
                     failures = 0;
                     if !running {
                         self.status(id, Status::Running);

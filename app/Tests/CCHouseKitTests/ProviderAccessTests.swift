@@ -6,6 +6,20 @@ import XCTest
 
 @MainActor
 final class ProviderAccessTests: XCTestCase {
+    func testConsoleRequiresTrustedInstallAndNewGuest() throws {
+        let args = ["cch-plugin", "--cch-manage-v1", "--cch-console"]
+        XCTAssertTrue(AccountPlugins.permitsConsole(id: "magpie", source: .official, args: args, dev: false))
+        XCTAssertTrue(AccountPlugins.permitsConsole(id: "magpie", source: .local, args: args, dev: true))
+        XCTAssertFalse(AccountPlugins.permitsConsole(id: "magpie", source: .local, args: args, dev: false))
+        XCTAssertFalse(AccountPlugins.permitsConsole(id: "other", source: .official, args: args, dev: true))
+        XCTAssertFalse(AccountPlugins.permitsConsole(id: "magpie", source: .official, args: [], dev: false))
+        let body: [String: SendableJSON] = ["guestd_boot_id": .string(String(repeating: "a", count: 32)),
+             "capabilities": .array([.string("plugin_host"), .string("plugin_manage_v1")])]
+        XCTAssertFalse(try XCTUnwrap(GuestPluginProtocol.Peer(body)).supportsConsole)
+        let old = GuestPluginProtocol.Item(id: "magpie", version: "0.1.6072", sha256: "", treeSHA256: "", entry: "", enabled: true)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("console"))
+    }
+
     private func fixture(at root: URL) async throws -> (AppModel, AccountRuntime, PluginLibrary.Entry) {
         _ = NSApplication.shared
         let paths = CCHPaths(root: root)

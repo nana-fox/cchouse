@@ -274,7 +274,10 @@ struct ServiceDetail: View {
         !model.isQuitting && model.selected === rt && model.serviceID == id && model.visibleTab == .overview
     }
 
-    private var card: some View { ExtensionsCard(rt: rt, serviceID: id) }
+    static let consoleTitle = "打开控制台"
+    static let consoleFailure = "无法打开控制台，请稍后再试。"
+    @State private var failedInstance: String?
+    @State private var openingConsole: Task<Void, Never>?
 
     var body: some View {
         let candidate = id == "magpie" && selected ? access() : nil
@@ -286,6 +289,28 @@ struct ServiceDetail: View {
             }
         }, visible: {
             selected && model.hostHooks.mainWindow()?.occlusionState.contains(.visible) != false
-        }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id), canAutoUpgrade: { rt.canAutoUpgradeSystem }) { card }
+        }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id), canAutoUpgrade: { rt.canAutoUpgradeSystem }) {
+            ExtensionsCard(rt: rt, serviceID: id)
+            if let source, source.console {
+                Button(Self.consoleTitle) {
+                    guard openingConsole == nil else { return }
+                    failedInstance = nil
+                    openingConsole = Task {
+                        defer { openingConsole = nil }
+                        do {
+                            try await rt.guest.openPluginConsole(source.key.instance, admit: source.admit)
+                            guard !Task.isCancelled, selected, source.matches(rt) else { return }
+                            model.showGuestBrowser(for: rt)
+                        } catch {
+                            guard !Task.isCancelled, selected, source.matches(rt) else { return }
+                            failedInstance = source.key.instance
+                        }
+                    }
+                }
+                .disabled(openingConsole != nil)
+                .onDisappear { openingConsole?.cancel() }
+                if failedInstance == source.key.instance { Text(Self.consoleFailure) }
+            }
+        }
     }
 }

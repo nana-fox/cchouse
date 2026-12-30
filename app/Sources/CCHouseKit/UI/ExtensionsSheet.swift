@@ -423,11 +423,14 @@ struct ExtensionsSheet: View {
     @State private var confirmation: Confirmation?
 
     private enum Confirmation {
+        static let magpieNotice = "Magpie 以环境用户身份运行，能读写这个环境里的 Claude 登录、设置和文件，不能直接访问 Mac 上的文件。"
+        case installMagpie
         case remove(ExtensionsSheetSpec.Row, application: Bool, account: AccountRuntime?)
         case update(ExtensionsSheetSpec.Row, replacement: LocalReplacement?, running: Bool)
 
         @MainActor var title: String {
             switch self {
+            case .installMagpie: "安装 Magpie？"
             case let .remove(row, false, account?):
                 ExtensionsSheetSpec.accountRemoveTitle(account: account.config.displayName, name: row.name)
             case let .remove(row, _, _):
@@ -439,11 +442,13 @@ struct ExtensionsSheet: View {
 
         var message: String {
             switch self {
+            case .installMagpie: Self.magpieNotice
             case .remove(_, true, _): DesktopAppUX.removeNote
             case let .remove(_, false, account) where account != nil: ExtensionsSheetSpec.accountRemoveMessage
             case .remove: ExtensionsSheetSpec.removeMessage
             case let .update(row, replacement, running):
                 ExtensionsSheetSpec.updateMessage(versions: row.detail, running: running, replacingLocal: replacement != nil)
+                    + (row.id == "magpie" ? "\n" + Self.magpieNotice : "")
             }
         }
     }
@@ -512,6 +517,8 @@ struct ExtensionsSheet: View {
                presenting: confirmation) { action in
             Button("取消", role: .cancel) {}
             switch action {
+            case .installMagpie:
+                Button("安装") { catalog.install("magpie") }
             case let .remove(row, application, account):
                 Button("移除", role: .destructive) {
                     if application {
@@ -603,6 +610,8 @@ struct ExtensionsSheet: View {
                         } else {
                             applications.install(target: catalog.targetAccount, sessionID: catalog.sheetSessionID)
                         }
+                    } else if row.id == "magpie" && artifact?.source != .local {
+                        confirmation = .installMagpie
                     } else {
                         catalog.install(row.id)
                     }

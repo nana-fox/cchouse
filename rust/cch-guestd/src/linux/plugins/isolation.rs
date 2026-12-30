@@ -96,7 +96,12 @@ pub(super) fn prepare(home: &Path) -> io::Result<Vec<CString>> {
 
 /// Between clone3 and execveat only raw syscalls and caller-owned buffers are
 /// used. This avoids inherited allocator/libc locks in the multithreaded daemon.
-pub(super) fn apply(paths: &[CString], source: &CStr, buffer: &mut [u8]) -> bool {
+pub(super) fn apply(
+    paths: &[CString],
+    source: &CStr,
+    buffer: &mut [u8],
+    allow_claude: bool,
+) -> bool {
     let private = unsafe {
         libc::unshare(libc::CLONE_NEWNS) == 0
             && libc::mount(
@@ -124,7 +129,7 @@ pub(super) fn apply(paths: &[CString], source: &CStr, buffer: &mut [u8]) -> bool
     let mut digits = [0; 20];
     let proc_id = mount_stat(c"/proc").map(|stat| decimal(stat.stx_mnt_id, &mut digits));
     proc_id.is_some_and(|id| filtered_proc(table, id))
-        && verify_table(paths, table)
+        && verify_table(paths, table, allow_claude)
         && paths.iter().all(|path| verify_mask(path, source, table))
 }
 
@@ -343,12 +348,13 @@ fn mount_stat(path: &CStr) -> Option<libc::statx> {
     (result == 0 && stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat)
 }
 
-fn verify_table(paths: &[CString], table: &[u8]) -> bool {
+fn verify_table(paths: &[CString], table: &[u8], allow_claude: bool) -> bool {
     !table.is_empty()
         && safe::mounts(table).all(|entry| {
             entry.is_some_and(|entry| {
                 !entry.propagates
                     && (entry.fs != b"virtiofs"
+                        || (allow_claude && entry.target == b"/mnt/cchclaude")
                         || paths.iter().any(|path| {
                             entry
                                 .target
@@ -361,7 +367,16 @@ fn verify_table(paths: &[CString], table: &[u8]) -> bool {
         })
 }
 
-pub(super) fn tcp_listener(uid: u32) -> io::Result<bool> {
+pub(super) fn tcp_listener(uid: u32, pid: Option<i32>) -> io::Result<Option<u16>> {
+    let mut sockets = std::collections::HashSet::new();
+    if let Some(pid) = pid {
+        for fd in fs::read_dir(format!("/proc/{pid}/fd"))? {
+            if let Ok(path) = fs::read_link(fd?.path()) {
+                sockets.insert(path);
+            }
+        }
+    }
+    let mut port = None;
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let file = match File::open(path) {
             Ok(file) => file,
@@ -375,15 +390,30 @@ pub(super) fn tcp_listener(uid: u32) -> io::Result<bool> {
         if table.len() > 8 * 1024 * 1024 {
             return Err(safe::invalid());
         }
-        if table.lines().skip(1).any(|line| {
+        for line in table.lines().skip(1) {
             let mut fields = line.split_ascii_whitespace();
-            fields.nth(3) == Some("0A")
-                && fields.nth(3).and_then(|value| value.parse::<u32>().ok()) == Some(uid)
-        }) {
-            return Ok(true);
+            let addr = fields.nth(1).ok_or_else(safe::invalid)?;
+            if fields.nth(1) != Some("0A")
+                || fields.nth(3).and_then(|v| v.parse::<u32>().ok()) != Some(uid)
+            {
+                continue;
+            }
+            if pid.is_some() {
+                let inode = fields.nth(1).ok_or_else(safe::invalid)?;
+                if !sockets.contains(Path::new(&format!("socket:[{inode}]"))) {
+                    continue;
+                }
+            }
+            let Some(value) = addr.strip_prefix("0100007F:") else {
+                return Err(safe::invalid());
+            };
+            let p = u16::from_str_radix(value, 16).map_err(|_| safe::invalid())?;
+            if p == 0 || port.replace(p).is_some() {
+                return Err(safe::invalid());
+            }
         }
     }
-    Ok(false)
+    Ok(port)
 }
 
 #[cfg(test)]
@@ -409,16 +439,23 @@ mod tests {
     fn mount_table_requires_private_propagation_and_covers_all_exports() {
         let masks = base_paths();
         let private = b"10 9 0:44 / /mnt/share/__cchouse_transfer__ ro,nosuid,nodev,noexec - virtiofs cchshare ro\n";
-        assert!(verify_table(&masks, private));
+        assert!(verify_table(&masks, private, false));
         let shared =
             b"10 9 0:44 / /mnt/share ro,nosuid,nodev,noexec shared:12 - virtiofs cchshare ro\n";
-        assert!(!verify_table(&masks, shared));
+        assert!(!verify_table(&masks, shared, false));
         let slave =
             b"10 9 0:44 / /mnt/share ro,nosuid,nodev,noexec master:12 - virtiofs cchshare ro\n";
-        assert!(!verify_table(&masks, slave));
+        assert!(!verify_table(&masks, slave, false));
         let unknown =
             b"10 9 0:44 / /mnt/share-elsewhere ro,nosuid,nodev,noexec - virtiofs cchshare ro\n";
-        assert!(!verify_table(&masks, unknown));
+        assert!(!verify_table(&masks, unknown, false));
+
+        let claude = b"10 9 0:45 / /mnt/cchclaude ro,nosuid,nodev - virtiofs cchclaude ro\n";
+        let mut unmasked = masks;
+        unmasked.retain(|path| path.as_c_str() != c"/mnt/cchclaude");
+        assert!(!verify_table(&unmasked, claude, false));
+        assert!(verify_table(&unmasked, claude, true));
+        assert!(!verify_table(&unmasked, unknown, true));
     }
 
     #[test]

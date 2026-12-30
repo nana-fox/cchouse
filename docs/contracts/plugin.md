@@ -26,7 +26,7 @@ Phase 1 的回环代理可供客户端手动连接。Phase 2 增加宿主 Claude
                      客机 cch-guestd supervisor（核验实例、代次，并以 SO_PEERCRED 证明端点归属）
                               │ AF_UNIX /run/cch-plugins/<instance_id>/http.sock
                               ▼
-                     扩展进程（专属 UID、cgroup 限额、私有挂载命名空间）──出网──▶ 账号网关（固定节点）
+                     扩展进程（按 §3.1 指定 UID、cgroup 限额、私有挂载命名空间）──出网──▶ 账号网关（固定节点）
 ```
 
 扩展只在 `fixed_node` 账号、且该次开机已附加 `cchplugins` 设备时运行。其出网与账号内其他进程一样只走 `libcch_gateway.a` 唯一网卡，撤流时一并断网。
@@ -54,7 +54,7 @@ Phase 1 的回环代理可供客户端手动连接。Phase 2 增加宿主 Claude
 | `description` | string | 否 | ≤ 200 个 Unicode 标量，字符约束同 `name` |
 | `arch` | string | 是 | 恰为 `linux-arm64` |
 | `entry` | string | 是 | 制品内相对路径，按 §4.4 的组件规则逐组件校验，原始字节须与归档中某个普通文件条目的路径完全一致（不经大小写或 Unicode 折叠匹配），该条目归档模式为 `0755` |
-| `args` | [string] | 否 | ≤ 32 项，每项 ≤ 256 UTF-8 字节，禁止 NUL。按字面传入，**不做任何模板、变量或 shell 展开**。独立参数 `--cch-manage-v1` 同时声明只读通道（§5.7） |
+| `args` | [string] | 否 | ≤ 32 项，每项 ≤ 256 UTF-8 字节，禁止 NUL。按字面传入，**不做任何模板、变量或 shell 展开**。独立参数 `--cch-manage-v1` 声明管理通道。Magpie 另以 `--cch-console` 请求同用户模式（§5.1、§5.7） |
 | `health.path` | string | 是 | 满足 §5.5 的路径规则，≤ 128 字节，不含查询串 |
 | `health.interval_ms` | integer | 否 | `1000..=60000`，缺省 `5000` |
 | `http.methods` | [string] | 是 | 非空子集，取自 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`，不重复 |
@@ -66,7 +66,7 @@ Phase 1 的回环代理可供客户端手动连接。Phase 2 增加宿主 Claude
 | `resources.cpu_max_pct` | integer | 否 | `10..=200`，写入 `cpu.max` 为 `<pct × 1000> 100000`，缺省 `100` |
 | `resources.pids_max` | integer | 否 | `16..=512`，缺省 `128` |
 
-**禁止声明**：任何环境变量名、环境模板或宿主路径（包括但不限于宿主机凭据变量与 `~/.claude` 路径）、UID/GID、挂载目标、代理目的地址、监听地址或端口（扩展只在启动器给定的 `AF_UNIX` 路径监听，§3.6）、出网白名单、宿主机配置补丁。这些字段若出现即按未知字段拒装。
+**禁止声明**：任何环境变量名、环境模板或宿主路径（包括但不限于宿主机凭据变量与 `~/.claude` 路径）、UID/GID、挂载目标、代理目的地址、监听地址或端口（模型入口由启动器指定，§3.6）、出网白名单、宿主机配置补丁。这些字段若出现即按未知字段拒装。
 
 示例（仅供夹具使用）：
 
@@ -96,18 +96,24 @@ Phase 1 的回环代理可供客户端手动连接。Phase 2 增加宿主 Claude
 | 变量 | 值 |
 |---|---|
 | `PATH` | `/usr/local/bin:/usr/bin:/bin` |
-| `HOME` | `/var/lib/cch-plugins/<id>` |
-| `USER`、`LOGNAME` | 扩展专属用户名（§3.1） |
+| `HOME` | 默认 `/var/lib/cch-plugins/<id>`，同用户模式为环境用户的家目录 |
+| `USER`、`LOGNAME` | 运行用户名（§3.1） |
 | `LANG` | `C.UTF-8` |
 | `CCH_PLUGIN_ID` | 清单 `id` |
 | `CCH_PLUGIN_SOCKET` | `/run/cch-plugins/<instance_id>/http.sock`（扩展须在此路径以 `AF_UNIX` `SOCK_STREAM` 监听 HTTP/1.1，§3.6） |
 | `CCH_PLUGIN_DATA` | 同 `HOME` |
+| `CCH_CONSOLE` | 仅获准的 Magpie 为 `1` |
+| `XDG_CONFIG_HOME` | 仅同用户模式为 `/var/lib/cch-plugins/.user` |
 
-扩展的登录态由扩展自行保存在 `CCH_PLUGIN_DATA`，不得读取 `/home/claude/.claude` 或宿主任何文件。
+扩展不得直接访问宿主文件。默认模式的登录态由扩展保存在 `CCH_PLUGIN_DATA`，禁止读取环境用户的 Claude 登录。获准的 Magpie 直接使用环境用户已有的登录和 Claude 程序，Mac 只接收目录摘要和模型响应。
 
 ## 3. 客机运行时（`cch-guestd` supervisor）
 
-### 3.1 专属用户与数据目录
+### 3.1 运行用户与数据目录
+
+仅 §5.1 授权的 Magpie 以环境用户的 UID/GID 运行。工作目录和配置目录为 `/var/lib/cch-plugins/.user/magpie`（环境用户所有，`0700`）。首次启动在 root 管理的父目录内暂存旧目录 `.config/magpie/` 中的 `providers.json` 和 `providers.json.bak`，写完并同步后原子改名。中断后清理暂存重试。插件校验主文件，损坏时用有效备份恢复。旧目录原样保留，回退只用旧配置，再升级不合并两份修改。
+
+其他情况采用以下默认规则。
 
 - 不修改 `guest-image`。随 App 更新的 `cch-guestd`（`/mnt/cchbin`）在首次需要时创建系统用户：名称为 `cchp-` + `id`（超过 32 字节时拒启并报 `uid_conflict`），系统 UID 段，锁定密码，shell 为 `/usr/sbin/nologin`，无补充组，不在 `sudo`、`adm`、`claude` 等任何组。
 - 已存在的同名用户须核验：UID 在系统段、无补充组、不在 `sudo` 组、shell 为 `nologin`、家目录为约定路径。任一不符即拒启，不修改既有用户。
@@ -158,7 +164,7 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 2. `fchdir` 到数据目录 fd。
 3. 关闭 fd：保留 0（`/dev/null`）、1 和 2（supervisor 的有界日志管道）、状态管道写端和执行文件 fd。仅为声明 §5.7 能力的扩展额外保留管理套接字 fd 3，其余全部关闭。状态管道写端和执行文件 fd 都带 `O_CLOEXEC`，`execveat` 成功时自动关闭。
 4. 仍为 root 时，用 `PR_CAPBSET_DROP` 逐项清空 bounding set，清空 ambient 集，并确认 `PR_SET_KEEPCAPS` 为 0。
-5. `setgroups(0, NULL)`、`setresgid`、`setresuid` 降为专属 UID/GID。
+5. `setgroups(0, NULL)`、`setresgid`、`setresuid` 降为 §3.1 的目标 UID/GID，同用户模式也清空附加组。
 6. 复核：`getresuid`/`getresgid` 三项都等于目标 ID，`getgroups` 为空，`capget` 的 effective/permitted/inheritable 为空，所有能力的 `PR_CAP_AMBIENT_IS_SET` 与 `PR_CAPBSET_READ` 均为 0。
 7. `prctl(PR_SET_NO_NEW_PRIVS, 1)` 并以 `PR_GET_NO_NEW_PRIVS` 读回 1，`prctl(PR_SET_DUMPABLE, 0)`。
 8. 以 §2.3 的环境调用 `execveat(exec_fd, "", argv, envp, AT_EMPTY_PATH)`。
@@ -189,6 +195,8 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 扩展在**启动时**获得自己的私有挂载命名空间（`mount(NULL, "/", NULL, MS_REC | MS_PRIVATE)`），在其中一次性完成遮蔽。之后宿主命名空间的挂载变化（共享代次栅栏、同路径绑定对账、在线导出的传输共享）**不会传播**进扩展命名空间，因此运行中的实例无需补遮蔽，也不存在切换窗口。
 
+下表为默认规则。同用户 Magpie 放行环境用户家目录和只读的 `/mnt/cchclaude`，单独遮蔽家目录下已有的 `share`、`.config/chromium`、`.cache/chromium`，其余遮蔽不变。
+
 | 客机路径 | 来源 | 扩展命名空间内 |
 |---|---|---|
 | `/home/claude` | 客机盘（含 `share` 绑定） | 遮蔽 |
@@ -203,28 +211,28 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 | `/proc` | 客机 PID 命名空间 | 在扩展私有挂载命名空间新挂 `procfs`，`hidepid=invisible,nosuid,nodev,noexec`，无豁免 GID |
 | `/var/lib/cch-plugins/.store/<tree_sha256>/` | 客机本地核验副本 | 只读可见 |
 | `/var/lib/cch-plugins/<id>/` | 扩展数据目录 | 专属用户可读写 |
-| `/run/cch-plugins/<instance_id>/` | 实例端点目录（§3.6） | 本实例专属用户可读写；父目录 `0711` 不可列举 |
+| `/run/cch-plugins/<instance_id>/` | 实例端点目录（§3.6） | 本实例运行用户可读写；父目录 `0711` 不可列举 |
 | 其他系统路径 | 客机盘 | 按普通文件权限 |
 
 - 遮蔽方式：在路径上挂载 `tmpfs`（`ro,nosuid,nodev,noexec,mode=0000`，属主 root）。不存在的路径（除 `/Users`、`/Volumes`、`/run/user` 外）跳过。宿主新增的其他 VirtioFS 设备须同步加入此表，默认遮蔽。
 - 核验：遮蔽后读取 `/proc/self/mountinfo`，要求所有挂载项都没有 `shared:` 或 `master:` 传播标记，且表中每个存在的遮蔽路径最上层挂载为上述 `tmpfs`。核验失败返回 `mask_failed`。
 - procfs 使用新挂载实例，禁止改动客机原 `/proc`。复核过滤和挂载标志，遮蔽任何可访问的未过滤 procfs 别名，关闭继承的旧 procfs fd。以真实服务 UID 确认其他 UID 的进程目录不枚举、不能由已知 PID 读取其 `cmdline`（`ENOENT` 或 `EACCES`），并用合成回调验证最初 MIME 处理器和厂商入口两个窗口。路径遮蔽的 `EACCES` 判据继续适用于 tmpfs 项。 [Linux procfs 挂载选项](https://docs.kernel.org/filesystems/proc.html)
-- 验收判据统一为：以专属 UID 对遮蔽路径执行 `opendir`、`open` 或访问其下任意子路径都得到 `EACCES`。L2 以真实扩展在两个时机实测：稳定运行时、共享代次栅栏与同路径绑定对账进行中及完成后。
+- 验收判据统一为：以运行 UID 对遮蔽路径执行 `opendir`、`open` 或访问其下任意子路径都得到 `EACCES`。L2 以真实扩展在两个时机实测：稳定运行时、共享代次栅栏与同路径绑定对账进行中及完成后。
 - 统一会话和 `cchapps` 上线时，真实服务探针同时断言 `/mnt/cchapps`、应用工作区、用户 `bus` 和会话 socket 拒绝访问，覆盖 guestd 重启前后、新旧底包及设备挂载或共享变化。新会话根下晚到的 socket 不传播进扩展命名空间。详见[桌面应用契约](desktop-app.md)。
 - 服务仍共享账号网络命名空间，挂载遮蔽对抽象 `AF_UNIX` 地址无效。统一会话的 D-Bus、IBus、portal、keyring 及应用控制入口仅可用受遮蔽的路径型 socket，禁止发布 `unix:abstract=`、`unix:tmpdir=` 或含抽象回退的地址。新会话关闭 Xorg 抽象 `local` 监听，保留路径型 X11 和 Xauthority。旧会话可有既有 Xorg 抽象监听，必须启用 Xauthority cookie 认证且无 `xhost` 放行规则。旧盘的应用准入按桌面契约探测。 [统一会话约束](desktop-app.md#4-统一-x-会话钥匙环与窗口)
 - 在真实服务探针中枚举 `/proc/net/unix` 的 `@` 条目并按客机会话进程/套接字归属核对。新会话所列入口不得有抽象监听，负例由真实服务 UID 尝试连接。旧 Xorg 即使能建立抽象 socket 连接，无 cookie 的 X11 协议握手必须拒绝。未知的会话抽象监听或可访问的会话入口视为隔离失败。
 - 在线导出期间不存在运行中的扩展（§7.5 启动禁令），因此「传输共享已挂载时的遮蔽」由**隔离探针**验证：测试夹具在宿主命名空间挂载一个代替 `__cchouse_transfer__` 的目录，再经同一启动器以专属 UID 启动测试进程，断言 `EACCES`。真实在线导出另行验证全程无扩展实例（§10）。两项互不替代：遮蔽是纵深防御，停净证明与启动禁令是导出的准入依据。
 
-**单向隔离声明**：客机 `claude` 用户具有 `sudo` 权限，因此扩展对 `claude` 用户不保密。本隔离只保证扩展读不到 `claude` 用户的数据与共享项目，前提是客机 root 未被扩展以外的因素攻破。用户文档必须如实写明这一点。
+**单向隔离声明**。环境用户可访问扩展数据。默认模式下扩展看不到环境用户数据和共享项目。同用户 Magpie 能读写环境用户的登录、设置、项目和脚本，`hidepid` 不隔离同 UID 进程。直接遮挡共享路径和浏览器目录不能保证同一用户的进程、数据相互隔离。
 
 ### 3.6 实例端点（`AF_UNIX`，冻结）
 
-扩展不在客机内监听任何 TCP 端口，HTTP 端点是实例专属目录中的 `AF_UNIX` 流 socket：
+所有扩展的模型端点都是实例目录中的 `AF_UNIX` 流 socket。默认禁止 TCP 监听。获准的 Magpie 主进程须在环境内 `127.0.0.1` 监听恰好一个动态端口，网页和工具回调共用它，由 Magpie 分别认证。绑定后通过 seccomp 禁止新监听，子进程也受限。Mac 不转发该端口，原有模型转发不变。
 
-- `/run/cch-plugins/` 由 supervisor 创建，`root:root 0711`（可穿越、不可列举）。每次启动实例前，supervisor 以 `mkdirat` 创建 `/run/cch-plugins/<instance_id>/`，`fchown` 为 `cchp-<id>:cchp-<id>`、模式 `0700`，并持有其目录 fd。路径含 128 位随机 `instance_id`，其他用户既不能列举也不能进入。
+- `/run/cch-plugins/` 由 supervisor 创建，`root:root 0711`（可穿越、不可列举）。每次启动实例前，supervisor 以 `mkdirat` 创建 `/run/cch-plugins/<instance_id>/`，`fchown` 为 §3.1 的运行用户与组、模式 `0700`，并持有其目录 fd。路径含 128 位随机 `instance_id`，其他用户既不能列举也不能进入。
 - 扩展在 `CCH_PLUGIN_SOCKET`（该目录下的 `http.sock`）上 `bind` 并 `listen`，在该 socket 上提供 HTTP/1.1。路径由启动器决定，清单不能声明。
 - 不切换网络命名空间：扩展出网仍经客机默认路由走账号网关唯一网卡（§1），零直连与撤流断网语义不变。端点走 `AF_UNIX`，与网络命名空间无关。
-- 纵深防御：扩展专属 UID 持有的任何 TCP `LISTEN` socket（启动后与每次健康检查时扫描 `/proc/net/tcp`、`/proc/net/tcp6`）都使实例以 `endpoint_unverified` 停止。这一扫描不是归属证明，归属只由 §3.7 的内核凭据证明。
+- 纵深防御：默认模式下扩展专属 UID 持有的任何 TCP `LISTEN` socket（启动后与每次健康检查时扫描 `/proc/net/tcp`、`/proc/net/tcp6`）都使实例以 `endpoint_unverified` 停止。这一扫描不是归属证明，归属只由 §3.7 的内核凭据证明。 同用户模式按主进程持有的 socket inode 筛选监听项，忽略用户其他进程的监听。未见指定监听时不转正，运行后失去监听或出现额外监听即停止。
 - 实例停止时删除该目录（§3.8）。新实例总是使用新目录，旧实例的 socket 路径不可复用。
 
 ### 3.7 运行实例与端点身份
@@ -233,11 +241,11 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 **端点归属证明（内核强制，冻结）**：每次拨号 `connect` 成功后、转正之前，supervisor 对已连接的上游 socket 读取 `SO_PEERCRED`。Linux 对 `AF_UNIX` 流 socket 返回对端**监听 socket 执行 `listen()` 时**由内核记录的 `pid`、`uid`、`gid`，扩展无法伪造。须同时满足：
 
-1. `uid` 与 `gid` 等于 `cchp-<id>` 的 UID/GID。该 UID 只由本扩展的启动器授予：进程只能经 `CLONE_INTO_CGROUP` 进入当前实例叶子；旧实例的进程在其关闭回执前已全部清空；guestd 重启遗留的旧叶子未确认清净时不启动任何实例（§3.2）。因此持有该 UID 的进程只能属于当前实例。
-2. 从同一已连接 socket 读取 `SO_PEERPIDFD`，得到内核对该监听进程的 pidfd（固定进程身份，不受 PID 复用影响）。依次：确认 pidfd 指向的进程存活（`pidfd_send_signal(pidfd, 0, NULL, 0)` 成功）；由该 pidfd 的 `fdinfo` 取 PID，读取 `/proc/<pid>/cgroup` 与 `/proc/<pid>/status`，要求叶子为当前实例叶子、实际 UID/GID 等于 `cchp-<id>`；读取后再次确认 pidfd 仍存活，以证明所读的 `/proc` 项属于同一进程。获取 pidfd 失败、进程已退出或任一项不符即判失败，不放宽。转正时（第 3 步）再次确认该 pidfd 存活。
+1. `uid` 与 `gid` 必须等于 §3.1 指定的运行身份。环境用户与 Magpie 共用 UID，仅凭 UID 无法判断实例，仍须逐连接验证下述 pidfd 与 cgroup。
+2. 从同一已连接 socket 读取 `SO_PEERPIDFD`，得到内核对该监听进程的 pidfd（固定进程身份，不受 PID 复用影响）。依次：确认 pidfd 指向的进程存活（`pidfd_send_signal(pidfd, 0, NULL, 0)` 成功）；由该 pidfd 的 `fdinfo` 取 PID，读取 `/proc/<pid>/cgroup` 与 `/proc/<pid>/status`，要求叶子为当前实例叶子、实际 UID/GID 等于目标 UID/GID；读取后再次确认 pidfd 仍存活，以证明所读的 `/proc` 项属于同一进程。获取 pidfd 失败、进程已退出或任一项不符即判失败，不放宽。转正时（第 3 步）再次确认该 pidfd 存活。
 3. 连接经 supervisor 持有的端点目录 fd 发起（`connect` 路径为 `/proc/self/fd/<dir_fd>/http.sock`），目录为当前实例所建且未被替换（`fstat` 的设备号与 inode 与创建时一致）。
 
-扩展对自身监听 socket 的任何操作（`shutdown`、关闭、重新 `listen`、在同目录换绑）都只能产生同一 UID、同一叶子的新监听者，无法让连接落到其他实例或其他用户；凭据不符一律拒绝。因此不再依赖端口排他性或 `/proc/net/tcp` 快照。
+无论监听者是否换绑，凭据、叶子或端点不符都拒绝转发。TCP 扫描不用于证明 Unix 端点归属。
 
 **拨号**（健康检查与 `1028` 转发共用同一例程）：
 
@@ -251,7 +259,7 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 ### 3.8 生命周期与健康
 
 - 运行状态：`starting`、`running`、`stopped`、`failed(code)`。`stopping` 只在客机内部使用，不对外报告。
-- `running` 要求：主进程存活、扩展专属 UID 无 TCP `LISTEN` socket（§3.6）、经拨号例程发出的 `GET <health.path>` 在 2 秒内返回 `2xx`。
+- `running` 要求：主进程存活、监听符合当前模式（§3.6）、经拨号例程发出的 `GET <health.path>` 在 2 秒内返回 `2xx`。
 - 健康检查按 `health.interval_ms` 执行，每次都走拨号例程；连续 3 次失败转 `failed(unhealthy)` 并停止实例。崩溃或不健康后按 1、2、4、8、16 秒退避重启，每次重启生成新的 `instance_id`；5 次后保持 `failed`，直到下一次 `plugin_sync` 改变该项。
 - 停止流程：撤销实例（§3.7）→ 向叶子发 `SIGTERM` → 3 秒后 `cgroup.kill` → 确认 `cgroup.procs` 为空 → 删除端点目录 → `rmdir` 叶子，挂载命名空间随进程退出释放。全程上限 5 秒，超时报告 `failed(stop_timeout)`，叶子留给后续同步重试停止或下次启动清扫。只有叶子已删除才报告 `stopped`。
 - `cch-guestd` 重启即全部实例失效：旧叶子由新进程的扩展清扫（§3.2）在截止时间内回收。`ping` 不等待扩展清扫，清扫期间报告 `plugin_sweep_state: "sweeping"`。宿主在得到 `clean` 之前不能把旧实例视为已停（§5.1 停止证明）；最终为 `residual` 或 `unknown` 时，需要停净的操作退回到停机路径。
@@ -413,6 +421,7 @@ d<NUL>share/empty<NUL>0555<NUL>0<NUL><LF>
 ```
 
 - 全量对账：启动启用项；停止未出现或 `enabled:false` 的项；空数组停止全部扩展。`plugins` ≤ 32 项，`id` 唯一，任一层级的未知字段拒绝。
+- guestd 同时报告 `plugin_host`、`plugin_manage_v1` 和 `plugin_console` 时，宿主才可在单项中发送 `console:true`。仅限来自官方索引且清单声明 `--cch-console` 的 `magpie`。仅开发版允许本地 Magpie 参与测试。guestd 复核 ID 和已验证的清单参数。省略即默认模式，旧 App、未重启的旧 guestd 和正式版手装包均不授权。没有 `CCH_CONSOLE` 时供应商保持只读，订阅带工具请求在启动 CLI 前返回 400。
 - `stop_ids` 可选，≤ 256 个唯一 `id`（规则同 §2.2），列出宿主需要逐项取得停止证明的扩展，不得与 `plugins` 中 `enabled:true` 的项重叠（重叠即 `protocol_error`）。客机把它们与未启用项同样处理：在账本中则停止，不在账本中则报告 `absent`。
 - **不接受**可执行路径、UID、挂载目标、端口或代理目的地址。清单只从客机本地核验副本读取，须与下发的 `id`、`version`、`entry` 一致。
 - `sync_generation` 为 uint64，须严格大于客机已接受的值。宿主按账号单调分配：同一 `guestd_boot_id` 下延续计数；控制通道重连后以 `max(本地已发值, ping.plugin_sync_generation) + 1` 继续；ACK 丢失时以新代次重发同一全量列表，不复用旧代次。`guestd_boot_id` 变化即从 `1` 开始。
@@ -461,7 +470,7 @@ d<NUL>share/empty<NUL>0555<NUL>0<NUL><LF>
 | `data_dir_invalid` | 数据目录路径、类型、属主或模式不符 |
 | `mask_failed` | 遮蔽或遮蔽核验失败 |
 | `spawn_failed` | 启动器其他步骤失败 |
-| `endpoint_unverified` | 端点目录创建失败、扩展专属 UID 持有 TCP `LISTEN` socket，或端点归属证明与转正复核失败 |
+| `endpoint_unverified` | 端点目录创建失败、监听不符合 §3.6，或端点归属证明与转正复核失败 |
 | `unhealthy` | 健康检查连续失败或退避耗尽 |
 | `stop_timeout` | 停止流程超过 5 秒 |
 
@@ -608,13 +617,14 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 
 **永不启动扩展的状态**：`host_direct`、`offline`、待绑定代理、备份/恢复的离线临时启动、持有扩展启动禁令的在线导出窗口。运行中的账号切换为 `host_direct` 前，必须先撤流并下发空 `plugin_sync`，取得停止证明（§5.1）。
 
-### 5.7 供应商只读查询（vsock `1024`）
+### 5.7 供应商查询与打开控制台（vsock `1024`）
 
 - 新 guestd 在报告 `plugin_host` 时一并报告 `plugin_manage_v1`。扩展通过清单参数 `--cch-manage-v1` 声明支持。启动器为每个实例创建独立的 Unix 流套接字对，子端为 fd 3，父端只在 guestd 内持有。扩展先确认对端为 UID 0，再设 `FD_CLOEXEC`。探针及未声明的包没有这个通道。旧组件仍可推理，旧包查询返回 `unsupported`。推理端口不接受管理操作。
-- 外层请求为 `{"id":"1","op":"plugin_manage","plugin_id":"magpie","instance_id":"0123456789abcdef0123456789abcdef","action":"recheck","body":{}}`。动作只有 `inspect`（读取）和 `recheck`（重新检测）。guestd 核对当前可转发实例，把前四个字段换成每实例递增的正整数 `seq`。UTF-8 单行 JSON，含换行请求最多 16 KiB、响应最多 64 KiB，拒绝重复键及未知字段。
-- 成功回包示例为 `{"seq":1,"ok":true,"body":{"revision":"0123456789abcdef0123456789abcdef","models":"empty","complete":true,"total":0,"providers":[]}}`。失败回包只有 `seq`、`ok:false` 和 `code`（`storage` 或 `unavailable`）。外层将 `seq` 换回 `id`，失败另带同值 `error`，允许 `invalid`、`unsupported`。不回传错误原文。
+- 外层请求为 `{"id":"1","op":"plugin_manage","plugin_id":"magpie","instance_id":"0123456789abcdef0123456789abcdef","action":"recheck","body":{}}`。动作有 `inspect`（读取）、`recheck`（重新检测）和 `console`（在环境浏览器打开当前实例）。guestd 核对当前可转发实例，把前四个字段换成每实例递增的正整数 `seq`。UTF-8 单行 JSON，含换行请求最多 16 KiB、响应最多 64 KiB，拒绝重复键及未知字段。
+- 查询成功回包示例为 `{"seq":1,"ok":true,"body":{"revision":"0123456789abcdef0123456789abcdef","models":"empty","complete":true,"total":0,"providers":[]}}`。失败回包只有 `seq`、`ok:false` 和 `code`（`storage` 或 `unavailable`）。外层将 `seq` 换回 `id`，失败另带同值 `error`，允许 `invalid`、`unsupported`。不回传错误原文。
 - `revision` 与行 `id` 为 32 位小写十六进制，修订号随手动配置变化，行标识在实例内稳定。行仅含唯一 `id`、内置名称 `name`、`source`（configured / discovered）、`kind`（api / subscription / other）、布尔 `enabled` 和 `model_count`（非负 Int32，未知为 null）。不传账号、地址、密钥、用户填写的名称。按固定顺序返回前 min(total, 32) 项，`total` 为非负 Int32。`models` 只能是 unknown / empty / available。只有 `complete` 为真且列表为空才能确认未识别到供应商。只有同时满足 `complete=true`、`total=0`、`models=empty` 时，详情页才禁用新接入。断开不受影响。识别结果不替代接入测试。
 - 每实例最多一个在途请求。guestd 的读取、重检时限分别为 5、10 秒，应用为 8、13 秒。应用离开页面时取消未提交请求，已发出时丢弃结果，下一笔在前一笔结束后开始计时。发送和回包时均核对连接及实例，转发撤销后不接受旧结果。迟到的完整帧按序丢弃，残帧超时、错序、未知序号及非法帧只停用本实例的管理通道。
+- 仅同用户模式接受 `console`。guestd 在 5 秒内读取 fd 3 的字符串 `body`，核对当前实例、主进程持有的端口和严格格式 `http://127.0.0.1:<port>/?k=<32 位小写十六进制>` 后交环境浏览器。App 只收成功或失败，等待 10 秒。登录链接可能留在浏览历史，Cookie 可能进入备份，同一环境的其他回环服务也可能收到 Cookie。每次启动随机生成新密钥，关闭标签不会注销，停止实例后旧凭据失效。
 
 ## 6. 数据布局与凭据
 
@@ -920,7 +930,7 @@ cch plugin rm <扩展>                              全局卸载
 
 | 编号 | 内容 |
 |---|---|
-| **INV-GUEST** | 扩展经 `CLONE_INTO_CGROUP` 原子入组，以独立启动器、非 `sudo` 专属 UID、清空的能力集、`no_new_privs`、委派 cgroup 限额与专属 `0700` HOME 运行；在启动时建立的私有挂载命名空间中遮蔽 `/home/claude`、`/mnt/share`、同路径根与全部宿主导出设备；只执行客机本地按树摘要核验的副本；HTTP 端点为实例专属 `0700` 目录中的 `AF_UNIX` socket，每次拨号以 `SO_PEERCRED`（UID/GID）与 `SO_PEERPIDFD`（存活且位于当前叶子）由内核证明归属，拨号前登记在途、完成后在串行域复核转正，撤销发出关闭回执；`1028` 绑定 `VMADDR_CID_HOST` 与 `(guestd_boot_id, sync_generation, plugin_id, instance_id)`，故障隔离不拖停控制通道；扩展清扫限时，以 `plugin_sweep_state` 报告 `sweeping`/`clean`/`residual`/`unknown`，残留只关闭 `plugin_host`；停止账本使停止证明可重复取得；无 `plugin_host` 拒启 |
+| **INV-GUEST** | 扩展经 `CLONE_INTO_CGROUP` 原子入组，以独立启动器、§3.1 的运行身份、清空的能力集、`no_new_privs`、委派 cgroup 限额与`0700` 数据目录 运行；在启动时建立的私有挂载命名空间中按 §3.5 遮蔽路径，只有获准的 Magpie 可见环境用户家目录和只读 Claude 程序；只执行客机本地按树摘要核验的副本；模型端点为实例专属 `0700` 目录中的 `AF_UNIX` socket，每次拨号以 `SO_PEERCRED`（UID/GID）与 `SO_PEERPIDFD`（存活且位于当前叶子）由内核证明归属，拨号前登记在途、完成后在串行域复核转正，撤销发出关闭回执；`1028` 绑定 `VMADDR_CID_HOST` 与 `(guestd_boot_id, sync_generation, plugin_id, instance_id)`，故障隔离不拖停控制通道；扩展清扫限时，以 `plugin_sweep_state` 报告 `sweeping`/`clean`/`residual`/`unknown`，残留只关闭 `plugin_host`；停止账本使停止证明可重复取得；无 `plugin_host` 拒启 |
 | **INV-LISTEN** | 代理仅绑 `127.0.0.1`（全局唯一真实 `bind`）；逐请求严格校验 framing、唯一 `Host`、`Connection`、方法/路径与单一 `Bearer` 令牌（常量时间），拒绝 `Origin`/`Sec-*`/升级；转发前重建请求头并剥离凭据头；响应侧按 `Connection` 动态剥离逐跳字段、丢弃 trailer、剥离 `Set-Cookie` 与 `Location`，`3xx`/`101`/升级替换为 `502`，`204` 先于 `HEAD` 判定并拒绝任何 `Content-Length`/`Transfer-Encoding`，`HEAD` 响应与代理自产的 `HEAD` 错误均无正文且不分块，中途失败直接断开，错误不反射敏感信息 |
 | **INV-GATE** | 区分可监听与可转发；准入票据与所有 fd、握手、keep-alive、SSE 和待写缓冲在同一撤销域登记；任一失效事件（含 `forward_ready` 变假与实例更换）入域后 `≤ 1s` 关闭全部登记 fd（含空闲 keep-alive 与静默 SSE，不写 `503`）；L 成立而 F 为假期间的新连接得到 `503`；另一账号并发 SSE 不断流；`host_direct`/`offline`/待绑定/离线备份启动永不启扩展；在线导出由独占许可持有扩展启动禁令：取得许可起不启动新实例，取得 `clean` 下的零实例证明后直至清理完成保证零实例，失败退回停机；停止证明只认 `plugin_sweep_state == "clean"` 下的逐项 `stopped`/`absent` 或 VM 已停 |
 | **INV-ARTIFACT** | 官方索引须经内置 Ed25519 公钥离线验签，并在库锁内原子比较提交单调 `serial`；归档在同一 fd 上校验 `sha256` 后安全解包（逐组件含隐式父目录的 APFS 别名防护、独占创建、落盘名称复核）并原子发布；树摘要按逐字节冻结定义与共同向量计算，客机冷复制前确认源自已核验 `noexec` 挂载、复制后独立重算，不符拒启；安装在同一次库锁内完成核对至发布，发布前复核时效；`cchplugins` 只读 `noexec` 挂载；零安装脚本 |

@@ -140,6 +140,12 @@ final class AccountPlugins {
         runtime?.objectWillChange.send()
     }
 
+    private var consoleEntry: PluginLibrary.Entry?
+
+    static func permitsConsole(id: String, source: PluginLibrary.Entry.Source, args: [String], dev: Bool) -> Bool {
+        id == "magpie" && (source == .official || dev) && args.contains("--cch-console")
+    }
+
     func refreshListeners() {
         guard let runtime else { return }
         settings = AccountPluginSettings.read(runtime.id, in: runtime.paths)
@@ -157,14 +163,18 @@ final class AccountPlugins {
         let ports = eligible.isEmpty ? [:] : (try? secrets.portCounts())
         var conflicts = Set<String>()
         artifactFailures.removeAll()
+        consoleEntry = nil
         for entry in eligible {
-            guard let secret = credentials[entry.id], let ports else { continue }
-            guard ports[secret.hostPort] == 1 else { conflicts.insert(entry.id); continue }
-            guard let policy = try? PluginArtifactStore.manifest(for: entry, in: runtime.paths).http else {
+            guard let manifest = try? PluginArtifactStore.manifest(for: entry, in: runtime.paths) else {
                 artifactFailures.insert(entry.id)
                 continue
             }
-            routes[entry.id] = .init(credential: secret, policy: policy)
+            if Self.permitsConsole(id: entry.id, source: entry.source, args: manifest.args, dev: AppDelegate.isDevBuild()) {
+                consoleEntry = entry
+            }
+            guard let secret = credentials[entry.id], let ports else { continue }
+            guard ports[secret.hostPort] == 1 else { conflicts.insert(entry.id); continue }
+            routes[entry.id] = .init(credential: secret, policy: manifest.http)
         }
         portFailures = conflicts.union(proxy.updateListeners(routes))
         refreshForwarding()
@@ -229,7 +239,8 @@ final class AccountPlugins {
         let key = ProviderAccess.Key(runtime: ObjectIdentifier(runtime), vm: vm,
                                      connection: runtime.guest.connectionGeneration, network: network,
                                      route: revision, instance: instance, supported: peer.supportsManagement)
-        return ProviderAccess(key: key) { [proxy, gate] in
+        let console = peer.supportsConsole && consoleEntry == entry
+        return ProviderAccess(key: key, console: console) { [proxy, gate] in
             gate.forwardingIsCurrent(network) && proxy.revision(for: credential) == revision
         }
     }
@@ -361,7 +372,8 @@ final class AccountPlugins {
         }
         let items = expected.map {
             GuestPluginProtocol.Item(id: $0.id, version: $0.version, sha256: $0.sha256,
-                                     treeSHA256: $0.treeSHA256, entry: $0.entry, enabled: true)
+                                     treeSHA256: $0.treeSHA256, entry: $0.entry, enabled: true,
+                                     console: peer.supportsConsole && consoleEntry == $0 ? true : nil)
         }
         mayHaveStarted.formUnion(expected.map(\.id))
         sent += 1
