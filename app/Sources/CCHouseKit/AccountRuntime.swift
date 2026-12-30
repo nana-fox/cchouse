@@ -199,7 +199,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     // MARK: operation and admission state
 
     @Published var operation: OperationPermit?
-    @Published var pluginEdit: (id: String, permit: OperationPermit)?
+    // A trial holds the same lifecycle exclusion, but does not suspend any installed service.
+    @Published var pluginEdit: (id: String?, permit: OperationPermit)?
     var pluginBeingEdited: String? { pluginEdit?.id }
     var admissionClosed = false { didSet { publishHostRevocation() } }
     var isAdmissionClosed: Bool { admissionClosed }

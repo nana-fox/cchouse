@@ -18,6 +18,11 @@ pub(super) struct Identity {
 }
 
 impl Identity {
+    pub fn trial() -> io::Result<Self> {
+        // Not in the cchp-<id> namespace. Never reuse an extension's UID.
+        identity("cch-trial", PathBuf::from("/nonexistent"))
+    }
+
     pub fn plugin(id: &str) -> Result<(Self, File), &'static str> {
         let name = format!("cchp-{id}");
         let home = Path::new(artifact::DATA).join(id);

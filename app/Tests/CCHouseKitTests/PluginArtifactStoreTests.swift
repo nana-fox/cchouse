@@ -585,6 +585,150 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testMagpieTrialKeepsWorkspaceAndOldServiceAvailable() async throws {
+        for healthy in [true, false, nil] {
+            try await checkMagpieTrial(healthy)
+        }
+    }
+
+    @MainActor
+    private func checkMagpieTrial(_ healthy: Bool?) async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let id = "magpie"
+        let (url, _) = try makeArchive(in: paths, id: id)
+        let old = try await artifacts.addLocal(url)
+        let (_, update) = try makeArchive(in: paths, version: "0.2.0", id: id)
+        FixtureProtocol.handle = { _ in .init(body: update) }
+        let index = try await artifacts.acceptSignedIndex(signed(payload(update, serial: 1, version: "0.2.0", id: id)))
+        let approval = try XCTUnwrap(LocalReplacement(old, XCTUnwrap(index.plugins.first), appVersion: "1.0.0"))
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let rt = try XCTUnwrap(model.runtimes.first)
+        model.selectedID = rt.id
+        _ = try await manager.enable(id, selection: .init(accountFlag: rt.id.rawValue))
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        try await service.start(rt, entry: old, trial: true)
+        if healthy == false {
+            model.showService(id, in: rt)
+            XCTAssertEqual(model.serviceID, id)
+        } else {
+            model.tab = .terminal
+            model.imeVisible = true
+        }
+        let task = Task { @MainActor in
+            try await manager.update(id, from: index, appVersion: "1.0.0", confirmed: approval, stopTimeout: .seconds(4))
+        }
+        defer { task.cancel() }
+        let trial = try await service.nextSync()
+        XCTAssertEqual(trial["op"] as? String, "plugin_trial")
+        let item = try XCTUnwrap(trial["item"] as? [String: Any])
+        XCTAssertEqual(item["sha256"] as? String, approval.sha256)
+        rt.objectWillChange.send()
+        await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+        XCTAssertNil(rt.lifecycleRefusal)
+        XCTAssertNil(model.store.reserve(.exportBackup, for: rt.id))
+        XCTAssertNil(model.store.reserve(.reset, for: rt.id))
+        XCTAssertNil(rt.pluginBeingEdited)
+        XCTAssertEqual(rt.powerControl.shutdownRefusal, AccountTxn.Kind.configurePlugin.status)
+        XCTAssertEqual(rt.powerControl.restartRefusal, AccountTxn.Kind.configurePlugin.status)
+        XCTAssertTrue(rt.plugins.proxy.forwarding(id))
+        XCTAssertTrue(model.canSelectWorkspaceTab(.browser))
+        if healthy == false {
+            XCTAssertEqual(model.serviceID, id)
+        } else {
+            XCTAssertEqual(model.visibleTab, .terminal)
+            XCTAssertTrue(model.imeVisible)
+        }
+        if let healthy {
+            rt.guest.handle(try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(trial["id"]), "ok": true, "guestd_boot_id": try XCTUnwrap(trial["guestd_boot_id"]),
+                "sha256": approval.sha256, "tree_sha256": try XCTUnwrap(item["tree_sha256"]), "clean": true, "healthy": healthy
+            ]))
+        } else {
+            rt.guest.close()
+        }
+        if healthy == true {
+            let stop = try await service.nextSync()
+            XCTAssertEqual(stop["stop_ids"] as? [String], [id])
+            try service.acknowledge(stop, in: rt, id: id, running: false)
+            let current = try await task.value
+            XCTAssertEqual(current.sha256, approval.sha256)
+            let restart = try await service.nextSync()
+            try service.acknowledge(restart, in: rt, id: id, running: true)
+        } else {
+            do { _ = try await task.value; XCTFail("Expected refusal") }
+            catch {
+                XCTAssertEqual(error as? PluginManager.UpdateFailure,
+                               healthy == false ? .trialFailed(rt.config.displayName) : .trialUnconfirmed(rt.config.displayName))
+            }
+            XCTAssertEqual(manager.library?.plugins, [old])
+            if healthy == false { XCTAssertTrue(rt.plugins.proxy.forwarding(id)) }
+        }
+        XCTAssertNil(rt.lifecycleRefusal)
+        XCTAssertNil(rt.powerControl.shutdownRefusal)
+        let permit = try XCTUnwrap(model.store.reserve(.exportBackup, for: rt.id))
+        model.store.release(permit)
+    }
+
+    @MainActor
+    func testMagpieCacheOnlyUpdateDoesNotRequireRunningEnvironment() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let id = "magpie"
+        let (url, _) = try makeArchive(in: paths, id: id)
+        let old = try await artifacts.addLocal(url)
+        let (_, update) = try makeArchive(in: paths, version: "0.2.0", id: id)
+        FixtureProtocol.handle = { _ in .init(body: update) }
+        let index = try await artifacts.acceptSignedIndex(signed(payload(update, serial: 1, version: "0.2.0", id: id)))
+        let approval = try XCTUnwrap(LocalReplacement(old, XCTUnwrap(index.plugins.first), appVersion: "1.0.0"))
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let current = try await manager.update(id, from: index, appVersion: "1.0.0", confirmed: approval)
+        XCTAssertEqual(current.sha256, approval.sha256)
+        XCTAssertFalse(manager.hasFailedInstance(current))
+        let restored = try await manager.rollback(id)
+        XCTAssertEqual(restored, old)
+        XCTAssertEqual(restored.source, .local)
+    }
+
+    @MainActor
+    func testMagpieUpdateWithoutRunningEnvironmentLeavesPreviousTreeAndIntent() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let id = "magpie"
+        let (url, _) = try makeArchive(in: paths, id: id)
+        let old = try await artifacts.addLocal(url)
+        let (_, update) = try makeArchive(in: paths, version: "0.2.0", id: id)
+        FixtureProtocol.handle = { _ in .init(body: update) }
+        let index = try await artifacts.acceptSignedIndex(signed(payload(update, serial: 1, version: "0.2.0", id: id)))
+        let approval = try XCTUnwrap(LocalReplacement(old, XCTUnwrap(index.plugins.first), appVersion: "1.0.0"))
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let account = try XCTUnwrap(model.runtimes.first)
+        _ = try await manager.enable(id, selection: .init(accountFlag: account.id.rawValue))
+        let intent = AccountPluginSettings.read(account.id, in: paths)
+        let credential = try PluginSecrets(paths: paths).load(account.id, plugin: id)
+        do {
+            _ = try await manager.update(id, from: index, appVersion: "1.0.0", confirmed: approval)
+            XCTFail("No VM was available to check the replacement")
+        } catch {
+            XCTAssertEqual(error as? PluginManager.UpdateFailure, .trialNeedsEnvironment)
+        }
+        XCTAssertEqual(account.vmState, .stopped)
+        XCTAssertEqual(AccountPluginSettings.read(account.id, in: paths), intent)
+        XCTAssertTrue(try PluginSecrets(paths: paths).load(account.id, plugin: id) == credential)
+        let saved = try await artifacts.library()
+        XCTAssertEqual(saved.plugins, [old])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        XCTAssertFalse(try artifactExists(approval.sha256, in: paths))
+    }
+
+    @MainActor
     func testOfficialUpdatePreservesAccountIntentAndCredential() async throws {
         let paths = try paths()
         let artifacts = store(paths)
@@ -615,8 +759,309 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(AccountPluginSettings.read(account, in: paths), settings)
         XCTAssertTrue(try secrets.load(account, plugin: old.id) == credentials)
         XCTAssertTrue(try manager.list().first?.accounts.first?.enabled == true)
-        XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
         XCTAssertTrue(try artifactExists(item.sha256, in: paths))
+
+        let file = paths.pluginsDir.appendingPathComponent("rollback.json")
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        var failures: [Error] = []
+        PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        let record = await manager.rollbackEntry(for: old.id)
+        XCTAssertEqual(record?.previous, old)
+        XCTAssertEqual(record?.replacedSHA256, item.sha256)
+        let restored = try await manager.rollback(old.id, confirmed: record)
+        XCTAssertEqual(restored, old)
+        XCTAssertEqual(manager.library?.plugins, [old])
+        XCTAssertTrue(try secrets.load(account, plugin: old.id) == credentials)
+        XCTAssertEqual(AccountPluginSettings.read(account, in: paths), settings)
+        XCTAssertFalse(try artifactExists(item.sha256, in: paths))
+        XCTAssertTrue(try PluginRollbackStore.read(artifacts.tryLibraryLock()).entries.isEmpty)
+        do {
+            try await manager.rollback(old.id)
+            XCTFail("A rollback must not toggle back to the failed version")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .rollbackUnavailable) }
+    }
+
+    @MainActor
+    func testUpdateInterruptedBetweenSidecarAndLibraryKeepsWorkingTree() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let staged: PluginLibrary.Entry
+        do {
+            let lease = try artifacts.tryLibraryLock()
+            staged = try await artifacts.stageOfficialUpdate(replacing: old, from: index, appVersion: "1.0.0", lease: lease)
+            var rollback = PluginRollbackStore()
+            rollback.entries[old.id] = .init(replacedSHA256: staged.sha256, previous: old, updatedAt: old.installedAt)
+            try rollback.write(lease)
+            // Crash before the library rename.
+        }
+        var failures: [Error] = []
+        PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(model.store.pluginLibrary?.plugins, [old])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        XCTAssertFalse(try artifactExists(staged.sha256, in: paths))
+        XCTAssertTrue(try PluginRollbackStore.read(artifacts.tryLibraryLock()).entries.isEmpty)
+    }
+
+    @MainActor
+    func testSecondWriteFailureRestoresPreviousRollbackRecord() async throws {
+        let paths = try paths()
+        var artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let first = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let mid = try await first.update(old.id, from: index, appVersion: "1.0.0")
+        let (_, bytes) = try makeArchive(in: paths, version: "0.11.0")
+        FixtureProtocol.handle = { _ in .init(body: bytes) }
+        let next = try await artifacts.acceptSignedIndex(signed(payload(bytes, serial: 3, version: "0.11.0")))
+        let writer = artifacts
+        artifacts.writeLibraryForTesting = { library, directory in
+            let bytes = try XCTUnwrap(directory.readPrivate("rollback.json", limit: PluginLibrary.maxBytes))
+            let pending = try JSONDecoder().decode(PluginRollbackStore.self, from: bytes)
+            XCTAssertEqual(pending.entries[mid.id]?.previous, mid)
+            XCTAssertEqual(pending.entries[mid.id]?.replacedSHA256, library.plugins.first?.sha256)
+            XCTAssertEqual(try writer.readLibrary(in: directory).plugins, [mid])
+            throw PluginStoreError.storeUnavailable
+        }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        do {
+            try await manager.update(mid.id, from: next, appVersion: "1.0.0")
+            XCTFail("The library write must fail")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion) }
+        XCTAssertEqual(manager.library?.plugins, [mid])
+        let restored = await manager.rollbackEntry(for: mid.id)
+        XCTAssertEqual(restored?.previous, old)
+        XCTAssertFalse(try artifactExists(XCTUnwrap(next.plugins.first).sha256, in: paths))
+        XCTAssertTrue(try artifactExists(mid.sha256, in: paths))
+    }
+
+    @MainActor
+    func testInvalidRollbackContentDoesNotBlockUpdate() async throws {
+        for content in ["{", #"{"version":1,"entries":[]}"#, #"{"version":2,"entries":{}}"#] {
+            let paths = try paths()
+            let artifacts = store(paths)
+            let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+            let model = try updateModel(in: paths)
+            defer { model.shutdownControl() }
+            let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+            let bytes = Data(content.utf8)
+            try artifacts.tryLibraryLock().directory.writePrivate(bytes, to: "rollback.json")
+            do {
+                let current = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+                let record = await manager.rollbackEntry(for: old.id)
+                XCTAssertEqual(record?.previous, old)
+                XCTAssertEqual(record?.replacedSHA256, current.sha256)
+                XCTAssertEqual(try Data(contentsOf: paths.pluginsDir.appendingPathComponent("rollback.json.invalid")), bytes)
+            } catch { XCTFail("Invalid sidecar blocked update: \(content), \(error)") }
+        }
+    }
+
+    @MainActor
+    func testLaunchPreservesOnlyLatestInvalidRollbackFile() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, _) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let directory = paths.pluginsDir
+        for content in ["{", #"{"version":2,"entries":{}}"#] {
+            let bytes = Data(content.utf8)
+            try artifacts.tryLibraryLock().directory.writePrivate(bytes, to: "rollback.json")
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertEqual(model.store.pluginLibrary?.plugins, [old])
+            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            XCTAssertEqual(names.filter { $0.hasPrefix("rollback.") }, ["rollback.json.invalid"])
+            XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("rollback.json.invalid")), bytes)
+            XCTAssertTrue(try PluginRollbackStore.read(artifacts.tryLibraryLock()).entries.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testUnreadableOrUnpreservableRollbackFileCannotBeOverwritten() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let file = paths.pluginsDir.appendingPathComponent("rollback.json")
+        let backup = paths.pluginsDir.appendingPathComponent("rollback.json.invalid")
+        let bytes = Data("{".utf8)
+        try artifacts.tryLibraryLock().directory.writePrivate(bytes, to: "rollback.json")
+        for mode in [mode_t(0o700), mode_t(0o600)] {
+            XCTAssertEqual(chmod(file.path, mode), 0)
+            if mode == 0o600 {
+                // The bytes are now known to be invalid, but renaming over a directory fails.
+                try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+            }
+            do {
+                try await manager.update(old.id, from: index, appVersion: "1.0.0")
+                XCTFail("An unpreserved sidecar cannot be overwritten")
+            } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion) }
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+            XCTAssertEqual(manager.library?.plugins, [old])
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        }
+    }
+
+    @MainActor
+    func testInconclusiveRollbackReadSkipsSweepAndCanRetry() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let current = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+        let sidecar = paths.pluginsDir.appendingPathComponent("rollback.json")
+        let bytes = try Data(contentsOf: sidecar)
+        // Neither the shared parent nor the sidecar itself tells us the old tree is damaged.
+        for (path, mode) in [(paths.pluginSHA256Dir.path, mode_t(0o755)), (sidecar.path, mode_t(0o600))] {
+            defer { _ = chmod(path, mode) }
+            XCTAssertEqual(chmod(path, 0o700), 0)
+            let unavailable = await manager.rollbackEntry(for: old.id)
+            XCTAssertNil(unavailable)
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
+            XCTAssertEqual(model.store.pluginLibrary?.plugins, [current])
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: sidecar), bytes)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginsDir.appendingPathComponent("rollback.json.invalid").path))
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        }
+        let recovered = await manager.rollbackEntry(for: old.id)
+        XCTAssertEqual(recovered?.previous, old)
+    }
+
+    @MainActor
+    func testRollbackSidecarWriteFailureRestoresLibraryAndGlobalRemovalClearsBothTrees() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let file = paths.pluginsDir.appendingPathComponent("rollback.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        do {
+            try await manager.update(old.id, from: index, appVersion: "1.0.0")
+            XCTFail("An unwritable rollback record cannot commit an update")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion) }
+        let saved = try await artifacts.library()
+        XCTAssertEqual(saved.plugins, [old])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        try FileManager.default.removeItem(at: file)
+        let current = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+        _ = try await manager.remove(old.id)
+        XCTAssertTrue(try PluginRollbackStore.read(artifacts.tryLibraryLock()).entries.isEmpty)
+        XCTAssertFalse(try artifactExists(current.sha256, in: paths))
+        XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+    }
+
+    @MainActor
+    func testRollbackRefusesIncompatiblePreviousHostInterface() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, replacementSupportsHost: true)
+        let home = paths.root.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let activation = PluginHostActivation(paths: paths, home: home)
+        let model = try updateModel(in: paths, hostActivation: activation)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let current = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+        _ = try await PluginTestService.seedActivation(manager, model: model, id: old.id,
+                                                      selection: .init(accountFlag: Self.pluginID))
+        do {
+            try await manager.rollback(old.id)
+            XCTFail("Must preserve the recorded host interface")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .activeHostInterfaceUnavailable) }
+        XCTAssertEqual(manager.library?.plugins, [current])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+    }
+
+    @MainActor
+    func testRollbackRejectsDamagedOrMissingTreeAndStaleDigest() async throws {
+        for fault in ["missing", "damaged", "mode", "stale"] {
+            let paths = try paths()
+            let artifacts = store(paths)
+            let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+            let model = try updateModel(in: paths)
+            defer { model.shutdownControl() }
+            let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+            let current = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+            let tree = try XCTUnwrap(paths.pluginArtifact(old.sha256))
+            switch fault {
+            case "missing": try artifacts.discardArtifact(old, in: artifacts.tryLibraryLock().directory)
+            case "mode":
+                XCTAssertEqual(chmod(tree.appendingPathComponent(old.entry).path, 0o444), 0)
+            case "damaged":
+                let file = tree.appendingPathComponent(old.entry)
+                XCTAssertEqual(chmod(file.path, 0o700), 0)
+                var data = try Data(contentsOf: file)
+                data[0] ^= 1
+                try data.write(to: file)
+                XCTAssertEqual(chmod(file.path, 0o555), 0)
+            default:
+                let lease = try artifacts.tryLibraryLock()
+                var store = try PluginRollbackStore.read(lease)
+                store.entries[old.id] = .init(replacedSHA256: old.sha256, previous: old, updatedAt: old.installedAt)
+                try store.write(lease)
+            }
+            do {
+                try await manager.rollback(old.id)
+                XCTFail(fault)
+            } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .rollbackUnavailable) }
+            XCTAssertEqual(manager.library?.plugins, [current])
+            XCTAssertTrue(try PluginRollbackStore.read(artifacts.tryLibraryLock()).entries.isEmpty)
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+        }
+    }
+
+    @MainActor
+    func testRollbackRetainsOnlyImmediatePredecessorAndSurvivesBusyAccount() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let mid = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+        let approval = await manager.rollbackEntry(for: old.id)
+        let (_, bytes) = try makeArchive(in: paths, version: "0.11.0")
+        FixtureProtocol.handle = { _ in .init(body: bytes) }
+        let next = try await artifacts.acceptSignedIndex(signed(payload(bytes, serial: 3, version: "0.11.0")))
+        let current = try await manager.update(old.id, from: next, appVersion: "1.0.0")
+        XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+        do {
+            try await manager.rollback(old.id, confirmed: XCTUnwrap(approval))
+            XCTFail("Must not reuse an earlier confirmation")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .rollbackUnavailable) }
+        let rt = try XCTUnwrap(model.runtimes.last)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        do {
+            try await manager.rollback(old.id)
+            XCTFail("Cannot roll back during export")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .accountBusy) }
+        rt.finishOperation(permit)
+        XCTAssertEqual(manager.library?.plugins, [current])
+        XCTAssertTrue(try artifactExists(mid.sha256, in: paths))
+        let restored = try await manager.rollback(old.id)
+        XCTAssertEqual(restored, mid)
+        XCTAssertFalse(try artifactExists(current.sha256, in: paths))
     }
 
     @MainActor
@@ -1095,7 +1540,7 @@ final class PluginArtifactStoreTests: XCTestCase {
             let item = try await manager.update(old.id, from: index, appVersion: "1.0.0")
             XCTAssertEqual(item.sha256, proposed.sha256)
             XCTAssertEqual(manager.library?.plugins, [item])
-            XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
         } else {
             do {
                 _ = try await manager.update(old.id, from: index, appVersion: "1.0.0")
@@ -1710,7 +2155,7 @@ final class PluginArtifactStoreTests: XCTestCase {
             default: XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion)
             }
         }
-        XCTAssertEqual(try artifactExists(old.sha256, in: paths), !success)
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
         XCTAssertEqual(try artifactExists(target.sha256, in: paths), success || outcome == .uncertain)
         if outcome == .disconnect {
             XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
@@ -1728,8 +2173,11 @@ final class PluginArtifactStoreTests: XCTestCase {
             XCTAssertTrue(try files.map { try Data(contentsOf: $0) } == before)
             XCTAssertTrue(try secrets.load(rt.id, plugin: old.id) == credential)
             XCTAssertEqual(reopened.pluginLibrary?.plugins.first?.sha256, outcome == .quit ? old.sha256 : target.sha256)
-            XCTAssertEqual(try artifactExists(old.sha256, in: paths), outcome == .quit)
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
             if outcome == .quit { return }
+            let record = try XCTUnwrap(PluginRollbackStore.read(artifacts.tryLibraryLock()).entries[old.id])
+            XCTAssertEqual(record.replacedSHA256, target.sha256)
+            XCTAssertEqual(record.previous, old)
             _ = try manager.list()
         } else if !success {
             XCTAssertEqual(manager.library?.plugins, [old])
@@ -2189,9 +2637,9 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     private func payload(_ archive: Data, serial: UInt64, url: String = archiveURL,
                          issued: String = issued, expires: String = expires, version: String = "0.1.0",
-                         minAppVersion: String? = nil) throws -> Data {
+                         minAppVersion: String? = nil, id: String = pluginID) throws -> Data {
         var entry: [String: Any] = [
-            "id": Self.pluginID, "name": "Hello HTTP", "version": version, "sha256": Self.digest(archive),
+            "id": id, "name": "Hello HTTP", "version": version, "sha256": Self.digest(archive),
             "size": archive.count, "url": url
         ]
         if let minAppVersion { entry["min_app_version"] = minAppVersion }
@@ -2237,13 +2685,13 @@ final class PluginArtifactStoreTests: XCTestCase {
     private func makeArchive(in paths: CCHPaths, extra: [TarMember] = [], manifestEntry: String = "bin/hello-http",
                              executable: Data = elf, executablePath: String = "bin/hello-http",
                              version: String = "0.1.0", name: String = "Hello HTTP", description: String? = nil,
-                             supportsHost: Bool = false) throws -> (URL, Data) {
+                             supportsHost: Bool = false, id: String = pluginID) throws -> (URL, Data) {
         let detail = description.map { #","description":"\#($0)""# } ?? ""
         let policy = supportsHost
             ? #"{"methods":["GET","POST"],"path_prefixes":["/v1/"],"response_types":["application/json","text/event-stream"],"extra_request_headers":["anthropic-version"]}"#
             : #"{"methods":["GET"],"path_prefixes":["/"],"response_types":["text/plain"]}"#
         let capabilities = supportsHost ? #"["http","sse"]"# : #"["http"]"#
-        let manifest = #"{"schema":0,"id":"hello-http","name":"\#(name)","version":"\#(version)","arch":"linux-arm64","entry":"\#(manifestEntry)","health":{"path":"/healthz"},"http":\#(policy),"capabilities":\#(capabilities)\#(detail)}"#
+        let manifest = #"{"schema":0,"id":"\#(id)","name":"\#(name)","version":"\#(version)","arch":"linux-arm64","entry":"\#(manifestEntry)","health":{"path":"/healthz"},"http":\#(policy),"capabilities":\#(capabilities)\#(detail)}"#
         var tar = Data()
         let entries: [TarMember] = [
             .init("plugin.json", data: Data(manifest.utf8)),

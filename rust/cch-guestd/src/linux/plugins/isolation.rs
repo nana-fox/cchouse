@@ -367,6 +367,45 @@ fn verify_table(paths: &[CString], table: &[u8], allow_claude: bool) -> bool {
         })
 }
 
+fn tcp_tables(net: &Path, mut inspect: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+    for path in ["tcp", "tcp6"] {
+        let file = match File::open(net.join(path)) {
+            Ok(file) => file,
+            Err(error) if path == "tcp6" && error.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let mut table = String::new();
+        file.take(8 * 1024 * 1024 + 1).read_to_string(&mut table)?;
+        if table.len() > 8 * 1024 * 1024 {
+            return Err(safe::invalid());
+        }
+        inspect(&table)?;
+    }
+    Ok(())
+}
+
+pub(super) fn trial_tcp_listener(pid: i32) -> io::Result<bool> {
+    // CLONE_NEWNET hides the trial from /proc/net. No address or UID is exempt here.
+    has_listener(Path::new(&format!("/proc/{pid}/net")))
+}
+
+fn has_listener(net: &Path) -> io::Result<bool> {
+    let mut listening = false;
+    tcp_tables(net, |table| {
+        for line in table.lines().skip(1) {
+            listening |= line
+                .split_ascii_whitespace()
+                .nth(3)
+                .ok_or_else(safe::invalid)?
+                == "0A";
+        }
+        Ok(())
+    })?;
+    Ok(listening)
+}
+
 pub(super) fn tcp_listener(uid: u32, pid: Option<i32>) -> io::Result<Option<u16>> {
     let mut sockets = std::collections::HashSet::new();
     if let Some(pid) = pid {
@@ -377,19 +416,7 @@ pub(super) fn tcp_listener(uid: u32, pid: Option<i32>) -> io::Result<Option<u16>
         }
     }
     let mut port = None;
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if path.ends_with("tcp6") && error.kind() == io::ErrorKind::NotFound => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let mut table = String::new();
-        file.take(8 * 1024 * 1024 + 1).read_to_string(&mut table)?;
-        if table.len() > 8 * 1024 * 1024 {
-            return Err(safe::invalid());
-        }
+    tcp_tables(Path::new("/proc/net"), |table| {
         for line in table.lines().skip(1) {
             let mut fields = line.split_ascii_whitespace();
             let addr = fields.nth(1).ok_or_else(safe::invalid)?;
@@ -412,7 +439,8 @@ pub(super) fn tcp_listener(uid: u32, pid: Option<i32>) -> io::Result<Option<u16>
                 return Err(safe::invalid());
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(port)
 }
 
@@ -421,6 +449,24 @@ mod tests {
     use super::*;
     use crate::linux::state::tests::Scratch;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn trial_rejects_any_listener_in_either_address_family() {
+        let net = Scratch::new("trial-net");
+        let tcp = net.0.join("tcp");
+        let tcp6 = net.0.join("tcp6");
+        assert!(has_listener(&net.0).is_err());
+        let quiet = "sl local_address rem_address st tx tr retrnsmt uid\n0: a b 01 0 0 0 73\n";
+        let listening = format!("{quiet}1: a b 0A 0 0 0 73\n");
+        fs::write(&tcp, quiet).unwrap();
+        assert!(!has_listener(&net.0).unwrap());
+        fs::write(&tcp6, &listening).unwrap();
+        assert!(has_listener(&net.0).unwrap());
+        fs::write(&tcp6, quiet).unwrap();
+        fs::write(&tcp, listening).unwrap();
+        assert!(has_listener(&net.0).unwrap());
+        assert!(trial_tcp_listener(-1).is_err());
+    }
 
     #[test]
     fn probe_leak_check_ignores_share_and_bind_mount_updates_at_masked_paths() {

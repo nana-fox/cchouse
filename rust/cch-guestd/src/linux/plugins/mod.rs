@@ -6,6 +6,7 @@ mod identity;
 mod isolation;
 mod launch;
 mod manage;
+mod trial;
 pub(super) use manage::Request as Manage;
 #[cfg(test)]
 mod tests;
@@ -33,8 +34,8 @@ use forward::Endpoint;
 use group::{Group, SweepState};
 use identity::Identity;
 use launch::{Child, Program};
-pub(super) use wire::Sync;
 use wire::{Handshake, MAX_LEDGER, Manifest, Spec};
+pub(super) use wire::{Sync, Trial};
 
 const STOP: Duration = Duration::from_secs(5);
 const TERM: Duration = Duration::from_secs(3);
@@ -51,6 +52,7 @@ pub(super) struct Supervisor {
     inner: Mutex<Inner>,
     events: broadcast::Sender<Value>,
     sync_slot: Arc<Semaphore>,
+    trial_slot: Arc<Semaphore>,
     forward_slots: Arc<Semaphore>,
     disk_slot: Arc<Semaphore>,
     store: Arc<Mutex<artifact::Store>>,
@@ -143,6 +145,7 @@ impl Supervisor {
             inner: Mutex::default(),
             events: broadcast::channel(512).0,
             sync_slot: Arc::new(Semaphore::new(1)),
+            trial_slot: Arc::new(Semaphore::new(1)),
             forward_slots: Arc::new(Semaphore::new(256)),
             disk_slot: Arc::new(Semaphore::new(1)),
             store: Arc::default(),
@@ -189,6 +192,7 @@ impl Supervisor {
                     json!("plugin_host"),
                     json!("plugin_manage_v1"),
                     json!("plugin_console"),
+                    json!("plugin_trial_v1"),
                 ]);
         }
     }

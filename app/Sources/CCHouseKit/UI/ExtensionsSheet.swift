@@ -298,6 +298,14 @@ final class ExtensionsCatalog: ObservableObject {
                     return
                 case PluginManager.UpdateFailure.accountBusy:
                     self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。环境正在执行其他操作。")
+                case PluginManager.UpdateFailure.trialNeedsEnvironment:
+                    self.notice = .advisory("仍为旧版本。请先打开一个装有 Magpie 的独立网络环境，再更新。")
+                case PluginManager.UpdateFailure.trialUnsupported(let name):
+                    self.notice = .advisory("「\(name)」暂不支持启动检查。请重启该环境。若另有支持检查的环境已打开且装有 Magpie，也可先关闭「\(name)」再更新。")
+                case PluginManager.UpdateFailure.trialUnconfirmed(let name):
+                    self.notice = .advisory("尚未确认新版能否在「\(name)」启动，仍为旧版本。请等环境就绪后重试，若仍失败，请重启该环境。")
+                case PluginManager.UpdateFailure.trialFailed(let name):
+                    self.notice = .failure("「\(name)」的新版启动检查没通过，仍为旧版本。")
                 case PluginManager.UpdateFailure.cancelledUnconfirmed:
                     self.notice = .advisory("更新已取消，尚未确认旧版恢复，请检查扩展状态。")
                 case PluginManager.UpdateFailure.retainedOldVersion:
@@ -664,6 +672,17 @@ private struct ExtensionsSheetRow: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: ExtensionRowMetrics.detailSpacing) {
+            controls
+            if let artifact {
+                ServiceRollback(entry: artifact).id(artifact.sha256)
+                    .padding(.leading, ExtensionRowMetrics.iconSlot + ExtensionRowMetrics.iconSpacing)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)
+    }
+
+    private var controls: some View {
         HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
             PluginIconView(name: row.name, artifact: artifact,
                            paths: model.store.paths, size: ExtensionRowMetrics.iconSlot,
@@ -691,7 +710,6 @@ private struct ExtensionsSheetRow: View {
             if row.secondaryActionTitle == nil, let sidebar { visibility(sidebar) }
             action
         }
-        .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)
     }
 
     private func visibility(_ sidebar: Binding<Bool>) -> some View {
@@ -747,6 +765,83 @@ private struct ExtensionsSheetRow: View {
             Text(row.actionTitle)
                 .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)
                 .fixedSize()
+        }
+    }
+}
+
+struct RollbackOffered: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() }
+}
+
+struct ServiceRollbackPrompt: View {
+    let version: String
+    let confirm: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(ServiceRollbackSpec.notice(version))
+                .font(.cc(.footnote)).foregroundStyle(Palette.red)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(ServiceRollbackSpec.action, action: confirm).buttonStyle(.ccLink).fixedSize()
+        }
+    }
+}
+
+/// Shared by the catalog, overview and provider detail. A different account may fail
+/// while this view is open, even when the selected account is off.
+struct ServiceRollback: View {
+    @EnvironmentObject private var model: AppModel
+    let entry: PluginLibrary.Entry
+    @State private var failed = false
+    @State private var record: PluginRollbackStore.Record?
+    @State private var confirmation: PluginRollbackStore.Record?
+    @State private var busy = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if busy {
+                Text("正在回退…").font(.cc(.footnote))
+            } else if failed, let record, record.matches(entry) {
+                ServiceRollbackPrompt(version: record.previous.version) { confirmation = record }
+                    .preference(key: RollbackOffered.self, value: true)
+            }
+            if let failure {
+                Text(failure).font(.cc(.footnote)).foregroundStyle(Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { failed = model.plugins.hasFailedInstance(entry) }
+        .onReceive(model.anyChange) { failed = model.plugins.hasFailedInstance(entry) }
+        .task(id: failed ? entry.sha256 : nil) {
+            record = nil
+            guard failed else { return }
+            let candidate = await model.plugins.rollbackEntry(for: entry.id)
+            if !Task.isCancelled { record = candidate }
+        }
+        .alert("回退 \(entry.name)？",
+               isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+               presenting: confirmation) { approved in
+            Button("取消", role: .cancel) {}
+            Button("回退", role: .destructive) {
+                busy = true
+                failure = nil
+                Task {
+                    defer { busy = false }
+                    do { try await model.plugins.rollback(entry.id, confirmed: approved) }
+                    catch PluginManager.UpdateFailure.rollbackUnavailable {
+                        record = nil
+                        failure = "旧版已失效，无法回退。"
+                    } catch PluginManager.UpdateFailure.activeHostInterfaceUnavailable {
+                        failure = "旧版不支持本机接入，请先断开本机 Claude Code 接入。"
+                    } catch {
+                        failure = "回退失败，请检查扩展状态后重试。"
+                    }
+                }
+            }
+        } message: { approved in
+            Text(ServiceRollbackSpec.message(from: entry.version, to: approved.previous.version))
         }
     }
 }

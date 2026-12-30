@@ -57,6 +57,14 @@ pub(super) struct Program<'a> {
 }
 
 pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, Startup)> {
+    spawn(group, program, false)
+}
+
+pub(super) fn start_trial(group: &Group, program: Program<'_>) -> io::Result<(Child, Startup)> {
+    spawn(group, program, true)
+}
+
+fn spawn(group: &Group, program: Program<'_>, trial: bool) -> io::Result<(Child, Startup)> {
     let uid = program.identity.uid;
     let gid = program.identity.gid;
     if uid == 0 || gid == 0 {
@@ -99,7 +107,9 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
     let mut buffer = vec![0; isolation::MOUNTINFO_MAX];
     let mut pidfd = -1;
     let clone_args = CloneArgs {
-        flags: CLONE_INTO_CGROUP | libc::CLONE_PIDFD as u64,
+        flags: CLONE_INTO_CGROUP
+            | libc::CLONE_PIDFD as u64
+            | if trial { libc::CLONE_NEWNET as u64 } else { 0 },
         pidfd: (&raw mut pidfd) as u64,
         exit_signal: libc::SIGCHLD as u64,
         cgroup: group.dir.as_raw_fd() as u64,

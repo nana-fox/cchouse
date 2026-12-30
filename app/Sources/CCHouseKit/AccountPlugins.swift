@@ -65,6 +65,10 @@ final class AccountPlugins {
     }
 
     var startupBanned: Bool { runtime?.operation?.kind == .exportBackup }
+    var trialBootID: String? {
+        guard canStart, !startupBanned, let peer, peer.sweep == .clean, peer.supportsTrial else { return nil }
+        return peer.bootID
+    }
     var supportsGuest: Bool? {
         guard let peer else { return nil }
         return peer.host || probeDeadline == nil ? peer.host : nil

@@ -23,6 +23,45 @@ pub(super) struct Spec {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Trial {
+    pub id: String,
+    pub guestd_boot_id: String,
+    pub(super) item: Spec,
+    op: TrialOp,
+}
+
+#[derive(Deserialize)]
+enum TrialOp {
+    #[serde(rename = "plugin_trial")]
+    Trial,
+}
+
+impl Trial {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        let shape: Value = serde_json::from_slice(bytes).map_err(|_| PROTOCOL_ERROR)?;
+        if !shape["item"].is_object() {
+            return Err(PROTOCOL_ERROR);
+        }
+        let request: Self = serde_json::from_slice(bytes).map_err(|_| PROTOCOL_ERROR)?;
+        let TrialOp::Trial = request.op;
+        let item = &request.item;
+        if !hex(&request.guestd_boot_id, 32)
+            || item.id != "magpie"
+            || item.console
+            || !item.enabled
+            || !version(&item.version)
+            || !hex(&item.sha256, 64)
+            || !hex(&item.tree_sha256, 64)
+            || !artifact_path(&item.entry)
+        {
+            return Err(PROTOCOL_ERROR);
+        }
+        Ok(request)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Sync {
     pub id: String,
     pub guestd_boot_id: String,
@@ -385,6 +424,28 @@ pub(super) mod tests {
             "id": "1", "op": "plugin_sync", "guestd_boot_id": BOOT,
             "sync_generation": generation, "plugins": plugins, "stop_ids": stops,
         })
+    }
+
+    #[test]
+    fn trial_binds_a_single_magpie_tree_without_management_or_stop_commands() {
+        let mut body = json!({"id":"1", "op":"plugin_trial", "guestd_boot_id":BOOT, "item":spec()});
+        assert!(Trial::parse(body.to_string().as_bytes()).is_err());
+        body["item"]["id"] = json!("magpie");
+        assert!(Trial::parse(body.to_string().as_bytes()).is_ok());
+        for (key, value) in [
+            ("console", json!(true)),
+            ("enabled", json!(false)),
+            ("entry", json!("../bin")),
+            ("sha256", json!("bad")),
+            ("tree_sha256", json!("bad")),
+            ("home", json!("/")),
+        ] {
+            let mut invalid = body.clone();
+            invalid["item"][key] = value;
+            assert!(Trial::parse(invalid.to_string().as_bytes()).is_err());
+        }
+        body["stop_ids"] = json!(["magpie"]);
+        assert!(Trial::parse(body.to_string().as_bytes()).is_err());
     }
 
     #[test]

@@ -424,6 +424,7 @@ private struct ExtensionRow: View {
     @State private var feedbackReset: Task<Void, Never>?
     @State private var manualConfiguration: ExtensionsCard.ManualConfiguration?
     @State private var checkboxRevision = 0
+    @State private var rollbackOffered = false
 
     var body: some View {
         let statusText = feedback ?? providers?.display.title ?? spec.text
@@ -437,7 +438,7 @@ private struct ExtensionRow: View {
                     Text(name)
                         .font(detail ? .title2.weight(.semibold) : .cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
-                    if !statusText.isEmpty {
+                    if !statusText.isEmpty && !(rollbackOffered && statusText == PluginRowSpec.failureHelp(nil)) {
                         HStack(spacing: 5) {
                             if statusText == "运行中" { StatusDot(color: Palette.green, size: 6) }
                             Text(status)
@@ -483,6 +484,11 @@ private struct ExtensionRow: View {
                     }
                 }
                 .fixedSize()
+            }
+            if let entry {
+                ServiceRollback(entry: entry).id(entry.sha256)
+                    .onPreferenceChange(RollbackOffered.self) { rollbackOffered = $0 }
+                    .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
             }
             if let checkbox = spec.hostCheckbox {
                 hostAction(checkbox)

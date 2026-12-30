@@ -217,16 +217,18 @@ enum PluginFiles {
                 flistxattr(fd, chars.baseAddress, chars.count, XATTR_SHOWCOMPRESSION)
             }
         }
+        if count < 0, errno != ERANGE { throw PluginStoreError.storeUnavailable }
         guard count == 0 || (count == provenance.count && attributes == provenance)
         else { throw PluginStoreError.pluginInvalid }
         if let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
             defer { acl_free(UnsafeMutableRawPointer(acl)) }
             var entry: acl_entry_t?
-            guard acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &entry) == -1, errno == EINVAL else {
+            guard acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &entry) == -1 else {
                 throw PluginStoreError.pluginInvalid
             }
+            guard errno == EINVAL else { throw PluginStoreError.storeUnavailable }
         } else if errno != ENOENT {
-            throw PluginStoreError.pluginInvalid
+            throw PluginStoreError.storeUnavailable
         }
     }
 

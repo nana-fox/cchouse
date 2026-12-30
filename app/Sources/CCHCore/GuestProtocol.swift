@@ -164,6 +164,7 @@ public enum GuestProtocol {
         case ping
         case pluginSync(GuestPluginProtocol.Sync)
         case pluginConsole(String)
+        case pluginTrial(GuestPluginProtocol.Trial)
         case desktop(DesktopGuest.Request)
         case clipboardSet(String)
         case pasteText(String)
@@ -211,6 +212,7 @@ public enum GuestProtocol {
             case .ping: return "ping"
             case .pluginSync: return "plugin_sync"
             case .pluginConsole: return "plugin_manage"
+            case .pluginTrial: return "plugin_trial"
             case .desktop(let request): return request.op
             case .clipboardSet: return "clipboard_set"
             case .pasteText: return "paste_text"
@@ -242,6 +244,7 @@ public enum GuestProtocol {
         public func validate() -> String? {
             switch self {
             case .pluginSync(let sync): return sync.valid ? nil : "invalid plugin_sync"
+            case .pluginTrial(let trial): return trial.valid ? nil : "invalid plugin_trial"
             case .desktop(let request): return (try? request.line(id: maxRequestID)) == nil ? "invalid desktop request" : nil
             case .clipboardSet(let t) where !GuestProtocol.clipboardLineFits(t): return "剪贴板编码后超过 1 MiB"
             case .pasteText(let t) where t.utf8.count > GuestProtocol.pasteMax: return "输入超过 64 KiB"
@@ -319,6 +322,10 @@ public enum GuestProtocol {
                 obj["instance_id"] = instance
                 obj["action"] = "console"
                 obj["body"] = [String: String]()
+            case .pluginTrial(let trial):
+                guard trial.valid else { throw PluginJSON.Invalid.document }
+                obj["guestd_boot_id"] = trial.bootID
+                obj["item"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(trial.item))
             case .pluginSync(let sync):
                 guard sync.valid else { throw PluginJSON.Invalid.document }
                 obj["guestd_boot_id"] = sync.bootID

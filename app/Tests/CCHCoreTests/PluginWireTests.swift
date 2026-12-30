@@ -7,6 +7,32 @@ final class PluginWireTests: XCTestCase {
     let instance = String(repeating: "b", count: 32)
     let plugin = "hello-http"
 
+    func testTrialRequiresExactMagpieArtifactBootAndCleanup() throws {
+        let item = GuestPluginProtocol.Item(id: "magpie", version: "0.1.7981", sha256: boot + boot,
+                                            treeSHA256: instance + instance, entry: "bin/magpie", enabled: true)
+        let console = GuestPluginProtocol.Item(id: item.id, version: item.version, sha256: item.sha256,
+                                               treeSHA256: item.treeSHA256, entry: item.entry, enabled: true, console: true)
+        XCTAssertThrowsError(try GuestProtocol.Request.pluginTrial(.init(bootID: boot, item: console)).line(id: "9"))
+        let trial = GuestPluginProtocol.Trial(bootID: boot, item: item)
+        let line = try GuestProtocol.Request.pluginTrial(trial).line(id: "9")
+        let sent = try XCTUnwrap(try JSONSerialization.jsonObject(with: line) as? [String: Any])
+        XCTAssertEqual(sent["op"] as? String, "plugin_trial")
+        XCTAssertNil(sent["sync_generation"])
+        var reply: [String: SendableJSON] = ["guestd_boot_id": .string(boot), "sha256": .string(item.sha256),
+                                             "tree_sha256": .string(item.treeSHA256), "healthy": .bool(true)]
+        XCTAssertNil(trial.result(reply))
+        reply["clean"] = .bool(true)
+        XCTAssertEqual(trial.result(reply), true)
+        reply["healthy"] = .bool(false)
+        XCTAssertEqual(trial.result(reply), false)
+        for key in ["guestd_boot_id", "sha256", "tree_sha256", "clean", "healthy"] {
+            XCTAssertNil(trial.result(reply.filter { $0.key != key }))
+        }
+        reply["tree_sha256"] = .string(item.sha256)
+        XCTAssertNil(trial.result(reply))
+        XCTAssertThrowsError(try GuestProtocol.Request.pluginTrial(.init(bootID: "bad", item: item)).line(id: "9"))
+    }
+
     func testListAndAccountSelectionWire() throws {
         let selection = PluginAccountSelection(accountFlag: "hello-http", envAccount: "hello-http-two")
         let command = ControlRequest.pluginOn(plugin, selection)

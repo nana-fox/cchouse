@@ -649,3 +649,12 @@ struct HostConnectConfirmationSpec: Equatable {
         return backedUp ? ("已接入，原设置已备份", 3) : ("已接入本机 Claude Code", 1.5)
     }
 }
+
+enum ServiceRollbackSpec {
+    static let action = "回退到旧版…"
+    static func notice(_ version: String) -> String { "扩展启动失败，可回退到 \(version)" }
+    static func message(from: String, to: String) -> String {
+        "\(from) → \(to)\n所有已安装此扩展的环境都会回退。运行中的服务会重启，正在处理的请求可能中断。"
+            + "\n环境里的扩展数据不会还原，新版新增的设置可能失效或丢失。"
+    }
+}

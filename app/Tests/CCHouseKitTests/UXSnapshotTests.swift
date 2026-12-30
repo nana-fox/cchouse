@@ -2724,6 +2724,19 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(hid, [.keyDown, .keyUp])
     }
 
+    func testExtensionsRollbackPrompt() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        for dark in [false, true] {
+            let image = try renderFreshBitmap(
+                ServiceRollbackPrompt(version: "0.1.6071", confirm: {})
+                    .frame(width: 210).fixedSize(horizontal: false, vertical: true),
+                model: model, dark: dark)
+            XCTAssertGreaterThan(image.pixelsHigh, 0)
+            XCTAssertGreaterThan(Set(try rgba(image)).count, 2)
+        }
+    }
+
     /// Issue #367: desktop app rows in overview and the extensions sheet use a neutral SF Symbol icon
     /// instead of a monogram fallback, while service extensions keep both artifact icon.png and monogram fallback.
     @MainActor func testDesktopAppRowsUseNeutralIconInsteadOfMonogram() throws {

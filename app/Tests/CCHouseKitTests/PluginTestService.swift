@@ -83,7 +83,7 @@ final class PluginTestService: @unchecked Sendable {
     }
 
     @MainActor
-    func start(_ rt: AccountRuntime, entry: PluginLibrary.Entry) async throws {
+    func start(_ rt: AccountRuntime, entry: PluginLibrary.Entry, trial: Bool = false) async throws {
         var pair: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw PluginSocket.Failure.io }
         let peer = try PluginSocket(pair[1])
@@ -98,7 +98,7 @@ final class PluginTestService: @unchecked Sendable {
         rt.plugins.networkChanged(generation: rt.netGate.open())
         let boot = String(repeating: "a", count: 32)
         rt.plugins.receivePing(["guestd_boot_id": .string(boot), "plugin_sync_generation": .unsigned(0),
-                                "plugin_sweep_state": .string("clean"), "capabilities": .array([.string("plugin_host")])])
+                                "plugin_sweep_state": .string("clean"), "capabilities": .array(trial ? [.string("plugin_host"), .string("plugin_trial_v1")] : [.string("plugin_host")])])
         let line = try await Task.detached {
             try PluginSocketReader(peer).line(limit: 4096, by: .now + .seconds(3))
         }.value
