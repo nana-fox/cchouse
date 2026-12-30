@@ -118,7 +118,9 @@ final class AppModel: ObservableObject {
         willSet { if newValue != selectedID { selected?.vmView?.invalidateShortcutRouting() } }
         didSet { if oldValue != selectedID { selectionChanged() } }
     }
-    @Published var serviceID: String?
+    @Published var serviceID: String? {
+        didSet { if oldValue != serviceID { navigationGeneration &+= 1 } }
+    }
     @Published var tab: Tab = .overview {
         didSet {
             if serviceID != nil { serviceID = nil }

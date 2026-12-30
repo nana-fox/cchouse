@@ -15,6 +15,8 @@ final class AccountPlugins {
     let proxy: PluginLoopbackProxy
     private(set) var settings: AccountPluginSettings.ReadResult = .missing
     private var peer: GuestPluginProtocol.Peer?
+    let console = MagpieConsole()
+    var supportsConsole: Bool { peer?.supportsWeb == true }
     private var generationBoot: String?
     private var sent: UInt64 = 0
     private var snapshot: GuestPluginProtocol.Snapshot?

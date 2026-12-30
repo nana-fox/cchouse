@@ -94,6 +94,32 @@ final class ProviderWireTests: XCTestCase {
         XCTAssertEqual(answer.providers.count, 1)
     }
 
+    func testConsoleDoesNotWaitForDirectoryAndOnlyAcceptsItsOwnReply() async throws {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail() }
+        let guest = GuestChannel(writer: SerialFDWriter(fd: fds[0], generation: 1))
+        defer { guest.close(); close(fds[0]); close(fds[1]) }
+        let request = Manage(pluginID: "magpie", instanceID: instance, action: .inspect)
+        let directory = Task { try await guest.providers(request, admit: { true }) }
+        for _ in 0..<100 where !guest.hasPendingRequests { try await Task.sleep(for: .milliseconds(5)) }
+        let web = GuestPluginProtocol.Web(instanceID: instance)
+        var poller = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
+        var bytes = [UInt8](repeating: 0, count: 2048)
+        guard poll(&poller, 1, 1000) == 1 else { return XCTFail() }
+        XCTAssertGreaterThan(read(fds[1], &bytes, bytes.count), 0)
+        let open = Task { try await guest.openConsole(web, admit: { true }) }
+        for _ in 0..<100 where poll(&poller, 1, 0) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        guard poll(&poller, 1, 0) == 1 else { return XCTFail("blocked behind directory") }
+        let n = read(fds[1], &bytes, bytes.count)
+        XCTAssertEqual(Data(bytes.prefix(max(0, n))), try web.line(id: "2"))
+        guest.handle(Data(#"{"id":"2","ok":false,"code":"unsupported"}"#.utf8))
+        do { try await open.value; XCTFail() }
+        catch { XCTAssertEqual(error as? GuestPluginProtocol.Web.Failure, .unsupported) }
+        guest.handle(Data(valid.utf8))
+        _ = try await directory.value
+        XCTAssertFalse(guest.hasPendingRequests)
+    }
+
     func testQueuedTimeoutDoesNotCommitAfterRecovery() async throws {
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail() }

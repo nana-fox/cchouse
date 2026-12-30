@@ -126,3 +126,28 @@ final class PluginWireTests: XCTestCase {
         XCTAssertThrowsError(try ControlRequest.parse(badControl).get())
     }
 }
+
+extension PluginWireTests {
+    func testConsoleRequiresHostAndOnlyIdentifiesTheInstance() throws {
+        typealias Web = GuestPluginProtocol.Web
+        var ping: [String: SendableJSON] = ["guestd_boot_id": .string(boot)]
+        for (caps, supported) in [(["plugin_web_v1"], false), (["plugin_host", "plugin_manage_v1"], false),
+                                 (["plugin_host", "plugin_web_v1"], true)] {
+            ping["capabilities"] = .array(caps.map(SendableJSON.string))
+            XCTAssertEqual(GuestPluginProtocol.Peer(ping)?.supportsWeb, supported)
+        }
+        let req = Web(instanceID: instance)
+        let obj = try JSONSerialization.jsonObject(with: req.line(id: "4"))
+        XCTAssertEqual(obj as? [String: String], ["id": "4", "op": "plugin_web_open", "plugin_id": "magpie", "instance_id": instance])
+        XCTAssertThrowsError(try req.line(id: "04"))
+        XCTAssertThrowsError(try Web(instanceID: "other").line(id: "4"))
+        XCTAssertNoThrow(try Web.decode(Data(#"{"id":"4","ok":true}"#.utf8), id: "4"))
+        for invalid in [#"{"id":"4","ok":true,"url":"private"}"#, #"{"id":"4","ok":false,"ok":true}"#,
+                        #"{"id":"5","ok":true}"#, #"{"id":"4","ok":1}"#] {
+            XCTAssertThrowsError(try Web.decode(Data(invalid.utf8), id: "4"))
+        }
+        XCTAssertThrowsError(try Web.decode(Data(#"{"id":"4","ok":false,"code":"unsupported"}"#.utf8), id: "4")) {
+            XCTAssertEqual($0 as? Web.Failure, .unsupported)
+        }
+    }
+}

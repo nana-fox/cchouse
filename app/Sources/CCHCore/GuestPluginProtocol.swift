@@ -12,6 +12,7 @@ public enum GuestPluginProtocol {
         public let generation: UInt64
         public let supportsSync: Bool
         public let supportsManagement: Bool
+        public let supportsWeb: Bool
 
         public init?(_ body: [String: SendableJSON]) {
             guard let boot = body["guestd_boot_id"]?.string, Self.validInstance(boot) else { return nil }
@@ -20,6 +21,7 @@ public enum GuestPluginProtocol {
             sweep = body["plugin_sweep_state"]?.string.flatMap(Sweep.init(rawValue:)) ?? .unknown
             generation = body["plugin_sync_generation"]?.uint64 ?? 0
             supportsManagement = host && body["capabilities"]?.strings?.contains("plugin_manage_v1") == true
+            supportsWeb = host && body["capabilities"]?.strings?.contains("plugin_web_v1") == true
             supportsSync = body["plugin_sync_generation"]?.uint64 != nil || host
         }
 
@@ -274,6 +276,46 @@ extension GuestPluginProtocol {
                 return Provider(id: id, name: name, kind: kind, modelCount: count.uint64.map(Int.init))
             }
             return Directory(models: models, complete: complete, total: Int(total), providers: providers)
+        }
+    }
+}
+
+extension GuestPluginProtocol {
+    /// Only request an opening in the selected VM. No browser address crosses vsock.
+    public struct Web: Sendable {
+        public enum Failure: String, Error {
+            case unsupported, unavailable, busy
+            case paused = "browser_paused"
+            case browser = "browser_unavailable"
+            case endpoint = "web_unavailable"
+            case stale = "stale_instance"
+        }
+
+        public let instanceID: String
+        public init(instanceID: String) { self.instanceID = instanceID }
+
+        public func line(id: String) throws -> Data {
+            guard let number = UInt64(id), number > 0, String(number) == id,
+                  Peer.validInstance(instanceID) else { throw Failure.unavailable }
+            var data = try JSONSerialization.data(withJSONObject: [
+                "id": id, "op": "plugin_web_open", "plugin_id": "magpie", "instance_id": instanceID
+            ], options: .sortedKeys)
+            data.append(10)
+            return data
+        }
+
+        public static func decode(_ line: Data, id: String) throws {
+            guard line.count < 1024, (try? PluginJSON.rejectDuplicateKeys(line)) != nil,
+                  let raw = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                throw Failure.unavailable
+            }
+            let fields = raw.mapValues(SendableJSON.init)
+            guard fields["id"]?.string == id, let ok = fields["ok"]?.bool else { throw Failure.unavailable }
+            if ok, fields.count == 2 { return }
+            if !ok, fields.count == 3, let code = fields["code"]?.string, let failure = Failure(rawValue: code) {
+                throw failure
+            }
+            throw Failure.unavailable
         }
     }
 }

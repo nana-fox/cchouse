@@ -6,7 +6,9 @@ mod identity;
 mod isolation;
 mod launch;
 mod manage;
+mod web;
 pub(super) use manage::Request as Manage;
+pub(super) use web::Request as WebOpen;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -92,6 +94,7 @@ struct Instance {
     endpoint: Arc<Endpoint>,
     child: OnceLock<Child>,
     management: Option<manage::Channel>,
+    web: Option<web::Console>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,7 +188,11 @@ impl Supervisor {
             response["capabilities"]
                 .as_array_mut()
                 .expect("ping capabilities")
-                .extend([json!("plugin_host"), json!("plugin_manage_v1")]);
+                .extend([
+                    json!("plugin_host"),
+                    json!("plugin_manage_v1"),
+                    json!("plugin_web_v1"),
+                ]);
         }
     }
 
@@ -497,6 +504,7 @@ impl Supervisor {
                 endpoint,
                 child: OnceLock::new(),
                 management: None,
+                web: None,
             }));
             active.group.limits(&wire::Resources::default())?;
             let args = [
@@ -672,6 +680,7 @@ impl Supervisor {
         let (management, plugin_fd) = manage::Channel::open(&manifest.args);
         let instance = Arc::new(Instance {
             management,
+            web: web::Console::for_manifest(&spec.id, &manifest.args),
             id,
             started_generation: generation,
             endpoint,
@@ -760,6 +769,9 @@ impl Supervisor {
 impl Instance {
     fn revoke(&self) {
         self.endpoint.revoke();
+        if let Some(console) = &self.web {
+            console.revoke();
+        }
         if let Some(channel) = &self.management {
             channel.invalidate(true);
         }

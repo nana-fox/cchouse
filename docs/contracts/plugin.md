@@ -223,6 +223,7 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 - `/run/cch-plugins/` 由 supervisor 创建，`root:root 0711`（可穿越、不可列举）。每次启动实例前，supervisor 以 `mkdirat` 创建 `/run/cch-plugins/<instance_id>/`，`fchown` 为 `cchp-<id>:cchp-<id>`、模式 `0700`，并持有其目录 fd。路径含 128 位随机 `instance_id`，其他用户既不能列举也不能进入。
 - 扩展在 `CCH_PLUGIN_SOCKET`（该目录下的 `http.sock`）上 `bind` 并 `listen`，在该 socket 上提供 HTTP/1.1。路径由启动器决定，清单不能声明。
+- 仅 §5.8 的 Magpie 可在同一目录加开 `web.sock`。两端点均为 0600，由扩展在禁止后续监听前创建。网页端点不可用不影响模型服务。
 - 不切换网络命名空间：扩展出网仍经客机默认路由走账号网关唯一网卡（§1），零直连与撤流断网语义不变。端点走 `AF_UNIX`，与网络命名空间无关。
 - 纵深防御：扩展专属 UID 持有的任何 TCP `LISTEN` socket（启动后与每次健康检查时扫描 `/proc/net/tcp`、`/proc/net/tcp6`）都使实例以 `endpoint_unverified` 停止。这一扫描不是归属证明，归属只由 §3.7 的内核凭据证明。
 - 实例停止时删除该目录（§3.8）。新实例总是使用新目录，旧实例的 socket 路径不可复用。
@@ -239,9 +240,9 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 扩展对自身监听 socket 的任何操作（`shutdown`、关闭、重新 `listen`、在同目录换绑）都只能产生同一 UID、同一叶子的新监听者，无法让连接落到其他实例或其他用户；凭据不符一律拒绝。因此不再依赖端口排他性或 `/proc/net/tcp` 快照。
 
-**拨号**（健康检查与 `1028` 转发共用同一例程）：
+**拨号**（健康检查、`1028` 转发与 §5.8 网页中继共用同一例程）：
 
-1. **登记在途**（串行域内）：确认实例仍为当前实例且未撤销，创建非阻塞上游 socket，把它与对应的 `1028` fd（健康检查无此 fd）以 `dialing` 状态登记到实例连接表。之后撤销会关闭这些 fd。
+1. **登记在途**（串行域内）：确认实例仍为当前实例且未撤销，创建非阻塞上游 socket，把它与对应的 `1028` fd（健康检查和网页中继无此 fd）以 `dialing` 状态登记到实例连接表。之后撤销会关闭这些 fd。
 2. 在串行域外非阻塞 `connect` 到实例端点（经端点目录 fd），限时 2 秒，随后按上述三项做端点归属证明。
 3. **转正**（串行域内）：确认连接表项仍在、实例仍为当前且未撤销、端点归属证明通过；全部成立才把表项改为 `established` 并开始转发。否则关闭两端 fd，`1028` 回复 `stale_instance` 或 `endpoint_unverified`。
 4. 任一步失败都从连接表移除并关闭该项的全部 fd。
@@ -615,6 +616,15 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 - 成功回包示例为 `{"seq":1,"ok":true,"body":{"revision":"0123456789abcdef0123456789abcdef","models":"empty","complete":true,"total":0,"providers":[]}}`。失败回包只有 `seq`、`ok:false` 和 `code`（`storage` 或 `unavailable`）。外层将 `seq` 换回 `id`，失败另带同值 `error`，允许 `invalid`、`unsupported`。不回传错误原文。
 - `revision` 与行 `id` 为 32 位小写十六进制，修订号随手动配置变化，行标识在实例内稳定。行仅含唯一 `id`、内置名称 `name`、`source`（configured / discovered）、`kind`（api / subscription / other）、布尔 `enabled` 和 `model_count`（非负 Int32，未知为 null）。不传账号、地址、密钥、用户填写的名称。按固定顺序返回前 min(total, 32) 项，`total` 为非负 Int32。`models` 只能是 unknown / empty / available。只有 `complete` 为真且列表为空才能确认未识别到供应商。只有同时满足 `complete=true`、`total=0`、`models=empty` 时，详情页才禁用新接入。断开不受影响。识别结果不替代接入测试。
 - 每实例最多一个在途请求。guestd 的读取、重检时限分别为 5、10 秒，应用为 8、13 秒。应用离开页面时取消未提交请求，已发出时丢弃结果，下一笔在前一笔结束后开始计时。发送和回包时均核对连接及实例，转发撤销后不接受旧结果。迟到的完整帧按序丢弃，残帧超时、错序、未知序号及非法帧只停用本实例的管理通道。
+
+### 5.8 Magpie 控制台
+
+1. `plugin_web_v1` 随 `plugin_host` 宣告。扩展须为 `magpie`，本地已核验清单的参数须为 `["cch-plugin","--cch-manage-v1","--cch-web-v1"]`。旧宿主不发请求，旧 guestd 不建监听，旧包返回 `unsupported`。缺网页能力不影响 §5.7 和模型请求。
+2. 宿主仅在当前环境运行且可转发时经 1024 发送 `{"id":"1","op":"plugin_web_open","plugin_id":"magpie","instance_id":"0123456789abcdef0123456789abcdef"}`。单行最多 1024 字节，id 为正十进制 UInt64 字符串，无前导零。拒绝重复或多余字段。成功只回 `id` 和 `ok:true`，失败回 `id`、`ok:false` 和 `code`，取值限 `unsupported`、`unavailable`、`busy`、`browser_paused`、`browser_unavailable`、`web_unavailable`、`stale_instance`。每条控制连接、每个实例各限一个打开请求，与只读查询独立。
+3. guestd 核对期望运行、实际运行、实例标识、主进程存活和转发就绪。每次拨号按 §3.7 核验固定名 `web.sock`，另核对组、权限及主进程 PID。每实例至多一个控制连接和 32 个网页数据连接，与模型和健康探测分开计数。仅 guestd 绑定环境内 127.0.0.1 随机端口。扩展只接受内核确认的 root 对端。
+4. guestd 向插件写 ASCII `C`、本次打开的随机 32 位小写十六进制标识、两字节大端端口、独立随机 64 位小写十六进制票据。插件将完整网页处理器挂在现有网关实例，回 ASCII `R` 后保持控制连接。每条网页连接先由 guestd 写 ASCII `D` 和本次打开标识，再双向中继字节。插件只解释一次前缀。地址通过环境默认 Chromium 的 singleton 交付，不经命令行。只在浏览器 ACK 后报告成功，未确认不自动重试。
+5. 插件校验精确 Host（打开标识加 `.localhost` 和端口）。初次 GET `/?ticket=…` 要求 `Sec-Fetch-Site: none`，30 秒内只可兑换一次。以 303 跳转至根路径，另发仅限该主机的 HttpOnly、SameSite=Strict、Path=/ 会话 Cookie。后续请求须持此 Cookie，拒绝跨站和协议升级，写操作另要求唯一同源 Origin 和 `Sec-Fetch-Site: same-origin`。会话凭据不交给页面脚本或业务处理器。拒绝重启和安装更新，退出回调不终止网关。页面有供应商和插件管理权限，客户端设置写入限服务私有副本。
+6. 打开期间断开控制连接可取消任务。已确认的网页跟随运行实例，控制重连、暂停联网、换节点不关闭它。停用、重启、替换、导出停机、关机或重新打开时关闭旧监听、控制和在途连接。插件在换代或控制连接 EOF 时废止对应票据和会话。默认浏览器资料可能保留站点偏好和失效 Cookie，恢复后须重新打开。宿主控制消息、日志与诊断不含地址、票据或 Cookie。
 
 ## 6. 数据布局与凭据
 

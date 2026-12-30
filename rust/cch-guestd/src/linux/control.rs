@@ -24,7 +24,7 @@ use super::{
     desktop_apps,
     geo,
     ime::{ImeBridge, ImeState},
-    plugins::{Manage, Supervisor, Sync as PluginSync},
+    plugins::{Manage, Supervisor, Sync as PluginSync, WebOpen},
     scroll::ScrollDevice,
     state::{self, GuestState},
     user::{GuestUser, Spawn, bounded_output},
@@ -110,7 +110,7 @@ impl Control {
             responses,
             (&self.claude_status_run, &self.claude_status_slots),
             &self.state.plugins,
-            Some(desktop),
+            (Some(desktop), Some(self.desktop.clone())),
             Supervisor::manage,
             |request| {
                 let control = Arc::clone(&self);
@@ -129,7 +129,7 @@ impl Control {
         responses: mpsc::Sender<io::Result<Vec<u8>>>,
         (claude_status_run, claude_status_slots): (&Arc<Semaphore>, &Arc<Semaphore>),
         plugins: &Arc<Supervisor>,
-        desktop: Option<Arc<desktop_apps::Connection>>,
+        (desktop, browser): (Option<Arc<desktop_apps::Connection>>, Option<Arc<Desktop>>),
         manage: impl Fn(Arc<Supervisor>, Manage) -> Directory,
         respond: impl Fn(Request) -> Response,
     ) -> io::Result<()> {
@@ -139,6 +139,7 @@ impl Control {
         // Slow reads must never hold response slots needed by ping and sync.
         let manage_slots = Arc::new(Semaphore::new(2));
         let mut export_pause = JoinSet::new();
+        let mut web_open = JoinSet::new();
         let mut scale_reply: Option<(String, std::pin::Pin<Box<Response>>)> = None;
         let desktop = desktop.map(|connection| {
             let (sender, mut inbox) = mpsc::channel::<DesktopRequest>(4);
@@ -214,6 +215,40 @@ impl Control {
                         policy: message["op"] == "desktop_policy",
                     })
                     .map_err(|_| io::Error::other("desktop request queue unavailable"))?;
+                continue;
+            }
+            if message["op"] == "plugin_web_open" {
+                while web_open.try_join_next().is_some() {}
+                let Some(request) = WebOpen::parse(&bytes) else {
+                    responses
+                        .send(line(
+                            &json!({"id":"","ok":false,"code":"unavailable"}),
+                            1024,
+                        ))
+                        .await
+                        .map_err(|_| io::Error::other("control closed"))?;
+                    continue;
+                };
+                if web_open.is_empty()
+                    && let Some(browser) = browser.clone()
+                {
+                    let plugins = plugins.clone();
+                    let responses = responses.clone();
+                    web_open.spawn(async move {
+                        let reply = plugins.open_web(request, browser).await;
+                        let _ = responses.send(line(&reply, 1024)).await;
+                    });
+                } else {
+                    let code = if browser.is_none() {
+                        "unavailable"
+                    } else {
+                        "busy"
+                    };
+                    responses
+                        .send(line(&json!({"id":id,"ok":false,"code":code}), 1024))
+                        .await
+                        .map_err(|_| io::Error::other("control closed"))?;
+                }
                 continue;
             }
             if message["op"] == "plugin_manage" {
@@ -861,7 +896,7 @@ mod tests {
                         responses,
                         (&run, &slots),
                         &plugins,
-                        desktop,
+                        (desktop, None),
                         manage,
                         respond,
                     ),

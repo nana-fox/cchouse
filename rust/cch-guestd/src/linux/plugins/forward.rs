@@ -61,6 +61,7 @@ struct Links {
 }
 
 struct Link {
+    web: bool,
     host: Option<RawFd>,
     upstream: RawFd,
     cancel: watch::Sender<bool>,
@@ -135,17 +136,19 @@ impl Endpoint {
         )
     }
 
-    fn open_socket(&self) -> Result<File, &'static str> {
-        let socket = safe::open_node(&self.dir, c"http.sock").map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                "unhealthy"
-            } else {
-                ENDPOINT
-            }
-        })?;
+    fn open_socket(&self, web: bool) -> Result<File, &'static str> {
+        let socket = safe::open_node(&self.dir, if web { c"web.sock" } else { c"http.sock" })
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    "unhealthy"
+                } else {
+                    ENDPOINT
+                }
+            })?;
         let stat = socket.metadata().map_err(|_| ENDPOINT)?;
         if !stat.file_type().is_socket()
             || stat.uid() != self.uid
+            || (web && (stat.gid() != self.gid || stat.mode() & 0o7777 != 0o600))
             || mount_id(&socket).map_err(|_| ENDPOINT)?
                 != mount_id(&self.dir).map_err(|_| ENDPOINT)?
         {
@@ -201,21 +204,35 @@ impl Endpoint {
         host: &mut Option<BufReader<H>>,
         slot: Option<OwnedSemaphorePermit>,
     ) -> Result<Channel<H>, &'static str> {
+        self.register_link(host, slot, false)
+    }
+
+    fn register_link<H: AsyncRead + AsRawFd>(
+        self: &Arc<Self>,
+        host: &mut Option<BufReader<H>>,
+        slot: Option<OwnedSemaphorePermit>,
+        web: bool,
+    ) -> Result<Channel<H>, &'static str> {
         let mut links = self.links.lock().unwrap();
         if links.revoked {
             return Err(STALE);
         }
-        if host.is_some()
-            && links
-                .sockets
-                .values()
-                .filter(|link| link.host.is_some())
-                .count()
-                >= PER_PLUGIN
+        // Keep independent budgets for model traffic, the health probe and
+        // the console (one control connection plus its HTTP connections).
+        let limit = if web {
+            PER_PLUGIN + 1
+        } else if host.is_some() {
+            PER_PLUGIN
+        } else {
+            1
+        };
+        if links
+            .sockets
+            .values()
+            .filter(|link| link.web == web && link.host.is_some() == host.is_some())
+            .count()
+            >= limit
         {
-            return Err("busy");
-        }
-        if host.is_none() && links.sockets.values().any(|link| link.host.is_none()) {
             return Err("busy");
         }
         let fd = unsafe {
@@ -234,6 +251,7 @@ impl Endpoint {
         links.sockets.insert(
             key,
             Link {
+                web,
                 host: host.as_ref().map(|stream| stream.get_ref().as_raw_fd()),
                 upstream: socket.as_raw_fd(),
                 cancel,
@@ -241,6 +259,7 @@ impl Endpoint {
             },
         );
         Ok(Channel {
+            web,
             endpoint: self.clone(),
             key,
             canceled,
@@ -251,7 +270,8 @@ impl Endpoint {
     }
 }
 
-struct Channel<H> {
+pub(super) struct Channel<H> {
+    web: bool,
     endpoint: Arc<Endpoint>,
     key: u64,
     canceled: watch::Receiver<bool>,
@@ -282,7 +302,7 @@ impl<H: AsyncRead + AsRawFd> Channel<H> {
     async fn connect(&mut self, instance: &Instance) -> Result<(), &'static str> {
         let host = self.host_fd();
         let stream = self.socket.as_ref().unwrap();
-        let endpoint = self.endpoint.open_socket()?;
+        let endpoint = self.endpoint.open_socket(self.web)?;
         let path = safe::path(&endpoint);
         let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         address.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -313,8 +333,25 @@ impl<H: AsyncRead + AsRawFd> Channel<H> {
         if !group::alive(pidfd.as_raw_fd()) {
             return Err(ENDPOINT);
         }
+        if self.web
+            && group::pidfd_pid(pidfd.as_raw_fd()) != instance.child.get().map(|child| child.pid)
+        {
+            return Err(ENDPOINT);
+        }
         link.established = true;
         Ok(())
+    }
+}
+
+impl Channel<UnixStream> {
+    pub(super) async fn open_web(instance: &Instance) -> Result<Self, &'static str> {
+        let mut channel = instance.endpoint.register_link(&mut None, None, true)?;
+        channel.connect(instance).await?;
+        Ok(channel)
+    }
+
+    pub(super) fn stream(&mut self) -> &mut UnixStream {
+        self.socket.as_mut().unwrap()
     }
 }
 
@@ -638,6 +675,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_links_survive_network_pause_but_not_instance_revocation() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Scratch::new("web-links");
+        let endpoint = test_endpoint(&root);
+        let path = root.0.join("hello-http/web.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(endpoint.open_socket(true).unwrap_err(), ENDPOINT);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        endpoint.open_socket(true).unwrap();
+
+        let web = || endpoint.register_link::<UnixStream>(&mut None, None, true);
+        let links: Vec<_> = (0..=PER_PLUGIN).map(|_| web().unwrap()).collect();
+        assert!(matches!(web(), Err("busy")));
+        let health = endpoint.register::<UnixStream>(&mut None, None).unwrap();
+        assert!(matches!(
+            endpoint.register::<UnixStream>(&mut None, None),
+            Err("busy")
+        ));
+        endpoint.close_forwarding();
+        assert!(links.iter().all(|channel| !*channel.canceled.borrow()));
+        endpoint.revoke();
+        assert!(links.iter().all(|channel| *channel.canceled.borrow()));
+        assert!(matches!(web(), Err(STALE)));
+        drop((links, health));
+        timeout(Duration::from_secs(1), endpoint.await_drained())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn verifies_peer_credentials_membership_and_pinned_directory_identity() {
         let root = Scratch::new("hello-http-peer");
         let mut endpoint = test_endpoint(&root);
@@ -733,7 +801,7 @@ mod tests {
         fs::create_dir_all(&tail).unwrap();
         fs::write(tail.join("marker"), b"hello-http\n").unwrap();
         std::os::unix::fs::symlink(&other.0, top.join("http.sock")).unwrap();
-        assert_eq!(endpoint.open_socket().unwrap_err(), ENDPOINT);
+        assert_eq!(endpoint.open_socket(false).unwrap_err(), ENDPOINT);
         assert_eq!(
             endpoint
                 .remove(std::time::Instant::now())

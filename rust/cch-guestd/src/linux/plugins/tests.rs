@@ -132,6 +132,7 @@ async fn an_unchanged_enabled_item_keeps_its_instance_across_generations() {
         group: Group::test_group(true),
         endpoint: forward::test_endpoint(&root),
         child: OnceLock::new(),
+        web: None,
         management: None,
     });
     plugins
@@ -257,6 +258,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
         group,
         endpoint,
         child: OnceLock::new(),
+        web: None,
         management,
     });
     instance.group.limits(&wire::Resources::default()).unwrap();
@@ -546,4 +548,22 @@ fn hello_http_fixture_child() {
             .unwrap();
     }
     std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn web_open_accepts_only_an_instance_reference() {
+    let valid =
+        json!({"op":"plugin_web_open","id":"1","plugin_id":"magpie","instance_id":"a".repeat(32)});
+    let raw = valid.to_string();
+    assert!(WebOpen::parse(raw.as_bytes()).is_some());
+    for frame in [
+        raw.replace("magpie", "hello-http"),
+        raw.replace("\"1\"", "\"01\""),
+        raw.replace("\"id\":", "\"id\":\"2\",\"id\":"),
+        raw.replace(&"a".repeat(32), "bad"),
+        raw.replace('{', "{\"url\":\"private\","),
+        format!("{}{}", " ".repeat(1024), raw),
+    ] {
+        assert!(WebOpen::parse(frame.as_bytes()).is_none());
+    }
 }

@@ -149,7 +149,7 @@ final class GuestChannel {
     private var splitter = LineSplitter()
     private var nextID = 1
     private var pending: [String: (Result<Body, Error>) -> Void] = [:]
-    private var providerResponses: [String: (Data) -> Void] = [:]
+    private var pluginResponses: [String: (directory: Bool, receive: (Data) -> Void)] = [:]
     private var desktopResponses: [String: DesktopGuest.Request] = [:]
     private weak var vm: VZVirtualMachine?
     private var attachment = UUID()
@@ -260,7 +260,7 @@ final class GuestChannel {
     func handle(_ line: Data) {
         switch GuestProtocol.decode(line: line) {
         case .response(let id, let ok, let body)?:
-            if let receive = providerResponses[id] {
+            if let receive = pluginResponses[id]?.receive {
                 pending.removeValue(forKey: id)
                 receive(line)
                 return
@@ -428,30 +428,44 @@ final class GuestChannel {
         // A committed read still occupies the plugin even if its view left.
         // Keep its deadline and drain its response before starting the next one.
         let original = generation
-        while !providerResponses.isEmpty {
+        while pluginResponses.values.contains(where: \.directory) {
             try await Task.sleep(for: .milliseconds(50))
             guard generation == original, interactionsAllowed, admit() else { throw Manage.Failure.unavailable }
         }
+        return try await pluginRequest(directory: true, timeout: timeout ?? request.timeout,
+                                       unavailable: Manage.Failure.unavailable, admit: admit,
+                                       encode: request.line, decode: Manage.decode)
+    }
+
+    func openConsole(_ request: GuestPluginProtocol.Web, admit: @escaping @Sendable () -> Bool) async throws {
+        try await pluginRequest(directory: false, timeout: 7, unavailable: GuestPluginProtocol.Web.Failure.unavailable,
+                                admit: admit, encode: request.line, decode: GuestPluginProtocol.Web.decode)
+    }
+
+    private func pluginRequest<T: Sendable>(directory: Bool, timeout: TimeInterval, unavailable: Error,
+                                            admit: @escaping @Sendable () -> Bool,
+                                            encode: (String) throws -> Data,
+                                            decode: @escaping (Data, String) throws -> T) async throws -> T {
         try Task.checkCancellation()
-        guard let writer, !writer.isCancelled, interactionsAllowed, admit() else { throw Manage.Failure.unavailable }
+        guard let writer, !writer.isCancelled, interactionsAllowed, admit() else { throw unavailable }
         let id = String(nextID)
         nextID += 1
-        let line = try request.line(id: id)
+        let line = try encode(id)
         let delivery = DesktopDelivery()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
                 pending[id] = { [weak self] _ in
                     _ = delivery.cancelBeforeCommit()
-                    self?.providerResponses.removeValue(forKey: id)
-                    continuation.resume(throwing: Manage.Failure.unavailable)
+                    self?.pluginResponses.removeValue(forKey: id)
+                    continuation.resume(throwing: unavailable)
                 }
-                providerResponses[id] = { [weak self] bytes in
-                    self?.providerResponses.removeValue(forKey: id)
-                    guard !delivery.cancelBeforeCommit(), admit() else { continuation.resume(throwing: Manage.Failure.unavailable); return }
-                    continuation.resume(with: Result { try Manage.decode(bytes, id: id) })
-                }
-                enqueue(line, id: id, writer: writer, interaction: true, timeout: timeout ?? request.timeout,
+                pluginResponses[id] = (directory, { [weak self] bytes in
+                    self?.pluginResponses.removeValue(forKey: id)
+                    guard !delivery.cancelBeforeCommit(), admit() else { continuation.resume(throwing: unavailable); return }
+                    continuation.resume(with: Result { try decode(bytes, id) })
+                })
+                enqueue(line, id: id, writer: writer, interaction: true, timeout: timeout,
                         admit: { admit() && delivery.commit() })
             }
         } onCancel: {
