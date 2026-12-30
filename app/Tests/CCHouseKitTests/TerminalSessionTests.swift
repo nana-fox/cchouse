@@ -155,8 +155,9 @@ final class TerminalSessionTests: XCTestCase {
         }
         XCTAssertFalse(window.isKeyWindow)
         XCTAssertFalse(window.occlusionState.contains(.visible))
-        serve(.data(Data("\u{1b}[38;2;0;255;0mready$ \u{1b}[0m".utf8)))
-        XCTAssertTrue(spin { screen.contains("ready$") }, "did not receive the prompt")
+        let prompt = "ready$"
+        serve(.data(Data("\u{1b}[38;2;0;255;0m\(prompt) \u{1b}[0m".utf8)))
+        XCTAssertTrue(spin { screen.contains(prompt) }, "did not receive the prompt")
         switch arrival {
         case .beforeMount: session.mount(in: host)
         case .zeroSize: host.frame = bounds
@@ -169,7 +170,7 @@ final class TerminalSessionTests: XCTestCase {
         root.layoutSubtreeIfNeeded()
         XCTAssertTrue(view === session.view && view.window === window)
         XCTAssertEqual(view.bounds.size, bounds.size)
-        XCTAssertTrue(screen.contains("ready$"), "layout lost the received prompt")
+        XCTAssertTrue(screen.contains(prompt), "layout lost the received prompt")
         flushWrites(session)
         XCTAssertTrue(drainPeer().allSatisfy { $0.kind == .resize })
         let grid = view.terminalDimensions
@@ -179,14 +180,22 @@ final class TerminalSessionTests: XCTestCase {
         let line = NSRect(x: 0, y: view.bounds.maxY - 28, width: 90, height: 28)
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: line))
         view.cacheDisplay(in: line, to: bitmap)
-        var ink = 0
-        for y in 0..<bitmap.pixelsHigh {
-            for x in 0..<bitmap.pixelsWide {
+        // Antialiasing and display color conversion change the number of pure green
+        // pixels. Require green strokes in every prompt cell, measured in square points.
+        let scale = CGFloat(bitmap.pixelsWide) / line.width
+        let cell = view.caretFrame.width * scale
+        guard cell >= 1 else { return XCTFail("missing terminal cell width") }
+        var ink = [CGFloat](repeating: 0, count: prompt.count)
+        for x in 0..<bitmap.pixelsWide {
+            let column = Int((CGFloat(x) + 0.5) / cell)
+            guard column < ink.count else { break }
+            for y in 0..<bitmap.pixelsHigh {
                 guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                if c.greenComponent > 0.6 && c.redComponent < 0.3 && c.blueComponent < 0.3 { ink += 1 }
+                let green = c.greenComponent - max(c.redComponent, c.blueComponent)
+                if green * c.alphaComponent > 0.25 { ink[column] += 1 / (scale * scale) }
             }
         }
-        XCTAssertGreaterThan(ink, 10, "prompt received but not painted, frames \(view.diagnostics.frames), draws \(view.diagnostics.renders)")
+        XCTAssertTrue(ink.allSatisfy { $0 >= 3 }, "prompt received but not painted, ink \(ink), scale \(scale), frames \(view.diagnostics.frames), draws \(view.diagnostics.renders)")
         XCTAssertTrue(view.suspendsRenderingWhenNotVisible)
         XCTAssertEqual(view.terminalDimensions, grid)
         flushWrites(session)
