@@ -1023,6 +1023,60 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     #if DEBUG
     @MainActor
+    func testSharedServiceUpdatePreservesInstallScope() async throws {
+        for imported in [false, true] {
+            for count in 1...2 {
+                for running in [false, true] {
+                    try await checkSharedUpdate(imported: imported, count: count, running: running)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func checkSharedUpdate(imported: Bool, count: Int, running: Bool) async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, local: imported)
+        let target = try XCTUnwrap(index.plugins.first)
+        let approval = LocalReplacement(old, target, appVersion: "1.0.0")
+        XCTAssertEqual(approval != nil, imported)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let accounts = model.runtimes
+        XCTAssertEqual(accounts.count, 2)
+        for account in accounts.prefix(count) {
+            _ = try await manager.enable(old.id, selection: .init(accountFlag: account.id.rawValue))
+        }
+        let settings = accounts.map { AccountPluginSettings.read($0.id, in: paths) }
+        let first = try XCTUnwrap(accounts.first)
+        let service = PluginTestService()
+        defer { if running { service.stop(first) } }
+        if running { try await service.start(first, entry: old) }
+        XCTAssertEqual(model.extensionsCatalog.isRunning(old.id), running)
+        let update = Task { @MainActor in
+            try await manager.update(old.id, from: index, appVersion: "1.0.0", confirmed: approval, stopTimeout: .seconds(4))
+        }
+        defer { update.cancel() }
+        if running {
+            let stop = try await service.nextSync()
+            XCTAssertEqual(stop["stop_ids"] as? [String], [old.id])
+            try service.acknowledge(stop, in: first, id: old.id, running: false)
+        }
+        let item = try await update.value
+        if running {
+            let restart = try await service.nextSync()
+            XCTAssertEqual((restart["plugins"] as? [[String: Any]])?.first?["version"] as? String, target.version)
+            try service.acknowledge(restart, in: first, id: old.id, running: true)
+        }
+        XCTAssertEqual(manager.library?.plugins, [item])
+        XCTAssertEqual(item.version, target.version)
+        XCTAssertEqual(accounts.map { AccountPluginSettings.read($0.id, in: paths) }, settings)
+        XCTAssertEqual(accounts.last?.vmState, .stopped)
+    }
+
+    @MainActor
     func testReviewCancelWhileStoppingRestoresOldService() async throws {
         for restored in [true, false] {
             let paths = try paths()
@@ -1350,6 +1404,45 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testSameArchiveShowsSameUpdateForFileAndCatalogInstalls() async throws {
+        let first = try paths()
+        let (url, bytes) = try makeArchive(in: first, version: "0.2.0")
+        let artifacts = store(first)
+        let index = try await artifacts.acceptSignedIndex(signed(payload(bytes, serial: 1, version: "0.2.0")))
+        FixtureProtocol.handle = { _ in .init(body: bytes) }
+        let official = try await artifacts.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        let imported = try await store(paths()).addLocal(url)
+        XCTAssertEqual(imported.sha256, official.sha256)
+        XCTAssertEqual(imported.treeSHA256, official.treeSHA256)
+        XCTAssertEqual(official.source, .official)
+        XCTAssertEqual(imported.source, .local)
+
+        let model = try updateModel(in: first)
+        defer { model.shutdownControl() }
+        for (version, newer) in [("0.1.0", false), ("0.2.0", false), ("0.10.0", true)] {
+            let raw = try signed(payload(Data([4]), serial: 2, version: version))
+            let next = try PluginIndex.verify(raw, keys: [signingKey.publicKey], now: Self.fixedNow)
+            model.plugins.didAcceptIndex(next)
+            let catalog = ExtensionsCatalog(model: model)
+            catalog.artifactsOverride = artifacts
+            for item in [official, imported] {
+                model.store.pluginLibrary?.plugins = [item]
+                XCTAssertEqual(catalog.hasKnownUpdate(item.id), newer)
+                XCTAssertEqual(catalog.replacement(for: item) != nil, newer && item.source == .local)
+                let spec = ExtensionsSheetSpec.derive(
+                    listing: .loaded([.init(id: item.id, name: item.name, version: version, description: nil)]),
+                    library: ExtensionsCatalog.installedItems(model.store.pluginLibrary),
+                    updateVersions: catalog.updateVersions)
+                let row = try XCTUnwrap(spec.rows.first)
+                XCTAssertNil(row.badge)
+                XCTAssertEqual(row.actionTitle, newer ? "更新…" : "移除")
+                XCTAssertEqual(row.detail, newer ? "版本 0.2.0 → 0.10.0" : "版本 0.2.0")
+                XCTAssertEqual(row.secondaryActionTitle, newer ? "移除" : nil)
+            }
+        }
+    }
+
+    @MainActor
     func testUpgradeEntryLocalReplacementBindsBothArtifacts() async throws {
         let paths = try paths()
         let artifacts = store(paths)
@@ -1370,8 +1463,6 @@ final class PluginArtifactStoreTests: XCTestCase {
             try await manager.update(old.id, from: index, appVersion: "1.0.0")
         }
         let approval = try XCTUnwrap(LocalReplacement(old, target, appVersion: "1.0.0"))
-        XCTAssertEqual(approval.title, "把「Hello HTTP」换成官方版？")
-        XCTAssertTrue(approval.message.contains("手动安装的 0.2.0 将换成官方版 0.10.0"))
         for version in ["0.1.0", old.version, target.version] {
             let raw = try signed(payload(Data([4]), serial: 3, version: version))
             let candidate = try XCTUnwrap(PluginIndex.verify(raw, keys: [signingKey.publicKey], now: Self.fixedNow).plugins.first)

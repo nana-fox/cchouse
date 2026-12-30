@@ -19,7 +19,6 @@ struct ExtensionsSheetSpec: Equatable {
     static let retry = "重试"
     static let updateRequired = "需要更新 cchouse"
     static let delisted = "已下架"
-    static let local = "本地"
     static let removing = "正在移除…"
     static let indexUpdated = "扩展列表已更新"
     static let indexExpired = "扩展列表已过期"
@@ -93,7 +92,7 @@ struct ExtensionsSheetSpec: Equatable {
         let name: String
         let detail: String
         var detailIsError: Bool = false
-        /// 11pt `ink3` after the name: 已下架 or 本地.
+        /// 11pt `ink3` after the name, e.g. 已下架.
         let badge: String?
         let action: Action
 
@@ -104,9 +103,7 @@ struct ExtensionsSheetSpec: Equatable {
             case .remove, .removeDisabled: return "移除"
             case .removing: return ExtensionsSheetSpec.removing
             case .resumeRemoval: return "继续移除"
-            case .update: return "更新"
-            case .replaceLocal: return "换成官方版…"
-            case .updateApplication: return "更新…"
+            case .update, .replaceLocal, .updateApplication: return "更新…"
             case .updating(let progress): return "正在更新 \(progress)"
             case .updateRequired: return "检查更新"
             case .unsupported: return ""
@@ -295,10 +292,10 @@ struct ExtensionsSheetSpec: Equatable {
             let version = indexKnown ? updateVersions[item.id] : nil
             if let account {
                 rows.append(accountRow(id: item.id, name: item.name, version: item.version,
-                                       description: item.description, badge: local, installed: item,
+                                       description: item.description, badge: nil, installed: item,
                                        updateVersion: version, account: account))
             } else {
-                rows.append(globalInstalledRow(item, badge: local, updateVersion: version))
+                rows.append(globalInstalledRow(item, badge: nil, updateVersion: version))
             }
         }
 
@@ -342,8 +339,15 @@ struct ExtensionsSheetSpec: Equatable {
     static let removeMessage = "所有环境将停用此扩展，已有数据会保留。"
     static func accountRemoveTitle(account: String, name: String) -> String { "从「\(account)」移除「\(name)」？" }
     static let accountRemoveMessage = "此环境将停止并移除该扩展，其他环境不受影响。"
-    static func updateTitle(_ name: String) -> String { "更新「\(name)」？" }
-    static let updateMessage = "正在运行的扩展会短暂重启，数据与连接信息保留。"
+    static func updateTitle(_ name: String) -> String { "更新 \(name)？" }
+
+    static func updateMessage(versions: String, running: Bool, replacingLocal: Bool) -> String {
+        var message = "\(versions)\n已安装此服务的环境都会使用新版。"
+        if running { message += "运行中的服务会重启，进行中的请求可能中断。" }
+        message += "配置和本机接入设置会保留。"
+        if replacingLocal { message += "\n扩展包内如有自定义改动，更新后将不再生效。" }
+        return message
+    }
 }
 
 /// Shared row geometry for 概览「扩展」card and 「扩展」sheet (docs/ux/README.md §11.2, §11.3).

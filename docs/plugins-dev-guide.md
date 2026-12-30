@@ -112,7 +112,9 @@ cch plugin ls
 cch plugin on hello-http -a '<环境 ID>'
 ```
 
-本地包仍经过安全解包，安装后在「扩展」列表显示为「本地」。等概览页出现连接信息后，用 `curl` 验证。按提示粘贴地址和令牌，令牌输入时隐藏并通过标准输入发送：
+`cch plugin add` 会检查归档格式并安全解包。`cch plugin ls` 中的「本地」只表示从文件导入，不能据此判断谁制作了这个包。扩展管理列表不显示安装途径。
+
+等概览页出现连接信息后，用 `curl` 验证。按提示粘贴地址和令牌，令牌输入时隐藏并通过标准输入发送：
 
 ```sh
 printf '地址（127.0.0.1:<端口>）：'
@@ -126,4 +128,6 @@ printf 'Authorization: Bearer %s\n' "$plugin_token" |
 unset plugin_token
 ```
 
-看到 `hello-http` 即表示请求经过宿主代理到达了客机服务。验证结束后可用 `cch plugin off hello-http -a '<环境 ID>'` 停用，或用 `cch plugin rm hello-http` 全局移除。界面操作见[扩展使用指南](plugins-user-guide.md)。
+看到 `hello-http` 即表示请求经过宿主代理到达了客机服务。验证结束后可用 `cch plugin off hello-http -a '<环境 ID>'` 停用，或用 `cch plugin rm hello-http` 全局移除。
+
+官方目录提供同一扩展的兼容新版时，从文件导入的包也可在扩展管理中点「更新…」。「安装到」只显示一个环境。在确认框点「更新」后，已安装此服务的环境都会使用新版。运行中的服务会重启，进行中的请求可能中断。扩展包内如有自定义改动，更新后将不再生效。详见[更新服务扩展](plugins-user-guide.md#更新服务扩展)。

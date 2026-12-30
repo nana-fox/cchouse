@@ -930,7 +930,7 @@ final class UXMatrixTests: XCTestCase {
         for row in rows {
             XCTAssertEqual(Set(row.spec.rows.map(\.id)).count, row.spec.rows.count, "\(row.id): one row per id")
             for item in row.spec.rows {
-                XCTAssertTrue(item.action == .unsupported || ["安装", "移除", "更新", "换成官方版…", "检查更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
+                XCTAssertTrue(item.action == .unsupported || ["安装", "移除", "更新…", "检查更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
                               "\(row.id): store action or progress")
                 XCTAssertFalse(item.detail.contains("://"), "\(row.id): never a URL")
             }
@@ -945,12 +945,12 @@ final class UXMatrixTests: XCTestCase {
         for (id, secondary) in [("account-local-update", "移除"), ("account-local-install", "安装")] {
             let row = try XCTUnwrap(byID[id]?.rows.first)
             XCTAssertEqual(row.detail, "版本 0.1.0 → 0.2.0")
-            XCTAssertEqual(row.actionTitle, "换成官方版…")
+            XCTAssertEqual(row.actionTitle, "更新…")
             XCTAssertEqual(row.secondaryActionTitle, secondary)
         }
         // Index order first, then delisted official, then local.
         XCTAssertEqual(byID["delisted-and-local"]?.rows.map(\.id), ["hello-http", "hello-http-legacy", "hello-http-dev"])
-        XCTAssertEqual(byID["delisted-and-local"]?.rows.map(\.badge), [nil, "已下架", "本地"])
+        XCTAssertEqual(byID["delisted-and-local"]?.rows.map(\.badge), [nil, "已下架", nil])
         XCTAssertEqual(byID["local-matches-index"]?.rows.map(\.id), [next.id, delisted.id, localMatchingIndex.id])
         XCTAssertEqual(byID["local-matches-index"]?.rows.last?.name, localMatchingIndex.name)
         XCTAssertEqual(byID["local-matches-index"]?.rows.last?.action, .remove)
@@ -962,6 +962,7 @@ final class UXMatrixTests: XCTestCase {
         let update = try XCTUnwrap(byID["update-available"]?.rows.first)
         XCTAssertEqual(update.detail, "版本 0.1.0 → 0.2.0")
         XCTAssertEqual(update.action, .update)
+        XCTAssertEqual(update.actionTitle, "更新…")
         XCTAssertEqual(update.secondaryActionTitle, "移除")
         XCTAssertTrue(update.actionEnabled)
         let updating = try XCTUnwrap(byID["updating"]?.rows.first)
@@ -973,7 +974,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["removing-in-flight"]?.rows.first?.action, .removing)
         // A failed list keeps installed extensions removable, without calling them 已下架.
         XCTAssertEqual(byID["failed"]?.rows.map(\.action), [.remove, .remove])
-        XCTAssertEqual(byID["failed"]?.rows.map(\.badge), [nil, "本地"])
+        XCTAssertEqual(byID["failed"]?.rows.map(\.badge), [nil, nil])
         XCTAssertEqual(byID["failed"]?.retry, true)
         XCTAssertEqual(byID["library-unreadable"]?.status, "无法读取已安装的扩展")
         XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.pluginInvalid), "签名无效")
@@ -985,12 +986,22 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(ExtensionsSheetSpec.accountRemoveTitle(account: "工作环境", name: "Hello HTTP"), "从「工作环境」移除「Hello HTTP」？")
         XCTAssertEqual(ExtensionsSheetSpec.accountRemoveMessage, "此环境将停止并移除该扩展，其他环境不受影响。")
         XCTAssertEqual(ExtensionsSheetSpec.subtitle(accountName: "工作环境"), "安装到「工作环境」")
-        XCTAssertEqual(ExtensionsSheetSpec.updateTitle("Hello HTTP"), "更新「Hello HTTP」？")
-        XCTAssertEqual(ExtensionsSheetSpec.updateMessage, "正在运行的扩展会短暂重启，数据与连接信息保留。")
+        XCTAssertEqual(ExtensionsSheetSpec.updateTitle("Hello HTTP"), "更新 Hello HTTP？")
+        for running in [false, true] {
+            for imported in [false, true] {
+                let message = ExtensionsSheetSpec.updateMessage(versions: update.detail, running: running, replacingLocal: imported)
+                XCTAssertTrue(message.hasPrefix(update.detail))
+                XCTAssertTrue(message.contains("已安装此服务的环境都会使用新版"))
+                XCTAssertTrue(message.contains("配置和本机接入设置会保留"))
+                XCTAssertEqual(message.contains("重启"), running)
+                XCTAssertEqual(message.contains("请求可能中断"), running)
+                XCTAssertEqual(message.contains("自定义改动"), imported)
+            }
+        }
         let accountMixed = try XCTUnwrap(byID["account-mixed"])
         XCTAssertEqual(accountMixed.subtitle, "安装到「工作环境」")
         XCTAssertEqual(accountMixed.rows.map(\.action), [.update, .install, .install, .updateRequired, .remove, .install])
-        XCTAssertEqual(accountMixed.rows.map(\.badge), [nil, nil, nil, nil, "已下架", "本地"])
+        XCTAssertEqual(accountMixed.rows.map(\.badge), [nil, nil, nil, nil, "已下架", nil])
         let accountRemoving = try XCTUnwrap(byID["account-removing"])
         XCTAssertEqual(accountRemoving.rows.first?.action, .removing)
         let accountUnreadableSpec = try XCTUnwrap(byID["account-settings-unreadable"])

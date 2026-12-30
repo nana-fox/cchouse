@@ -539,12 +539,6 @@ struct LocalReplacement: Equatable {
         version = target.version
         sha256 = target.sha256
     }
-
-    var title: String { "把「\(installed.name)」换成官方版？" }
-    var message: String {
-        "手动安装的 \(installed.version) 将换成官方版 \(version)，使用它的环境都会改用官方版。" +
-        "运行中的扩展会重启，进行中的请求可能中断。现有配置和本机接入设置会保留。"
-    }
 }
 
 extension PluginIndex.Entry {

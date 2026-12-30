@@ -424,8 +424,7 @@ struct ExtensionsSheet: View {
 
     private enum Confirmation {
         case remove(ExtensionsSheetSpec.Row, application: Bool, account: AccountRuntime?)
-        case update(ExtensionsSheetSpec.Row)
-        case replace(LocalReplacement)
+        case update(ExtensionsSheetSpec.Row, replacement: LocalReplacement?, running: Bool)
 
         @MainActor var title: String {
             switch self {
@@ -433,8 +432,7 @@ struct ExtensionsSheet: View {
                 ExtensionsSheetSpec.accountRemoveTitle(account: account.config.displayName, name: row.name)
             case let .remove(row, _, _):
                 ExtensionsSheetSpec.removeTitle(row.name)
-            case .replace(let replacement): replacement.title
-            case let .update(row):
+            case let .update(row, _, _):
                 ExtensionsSheetSpec.updateTitle(row.name)
             }
         }
@@ -444,8 +442,8 @@ struct ExtensionsSheet: View {
             case .remove(_, true, _): DesktopAppUX.removeNote
             case let .remove(_, false, account) where account != nil: ExtensionsSheetSpec.accountRemoveMessage
             case .remove: ExtensionsSheetSpec.removeMessage
-            case .update: ExtensionsSheetSpec.updateMessage
-            case .replace(let replacement): replacement.message
+            case let .update(row, replacement, running):
+                ExtensionsSheetSpec.updateMessage(versions: row.detail, running: running, replacingLocal: replacement != nil)
             }
         }
     }
@@ -525,10 +523,8 @@ struct ExtensionsSheet: View {
                         catalog.remove(row.id, from: nil)
                     }
                 }
-            case let .update(row):
-                Button("更新") { catalog.update(row.id) }
-            case .replace(let replacement):
-                Button("换成官方版") { catalog.update(replacement.installed.id, confirmed: replacement) }
+            case let .update(row, replacement, _):
+                Button("更新") { catalog.update(row.id, confirmed: replacement) }
             }
         } message: { action in
             Text(action.message)
@@ -616,12 +612,17 @@ struct ExtensionsSheet: View {
                 }, update: {
                     if application {
                         applications.handoffUpdate(for: target)
-                    } else if case .replaceLocal = row.action {
-                        guard let artifact, let replacement = catalog.replacement(for: artifact) else { return }
-                        confirmation = .replace(replacement)
-                    } else if catalog.isRunning(row.id) {
-                        confirmation = .update(row)
-                    } else { catalog.update(row.id) }
+                        return
+                    }
+                    // A service update replaces the shared package even when no instance is running.
+                    let replacement: LocalReplacement?
+                    if case .replaceLocal = row.action {
+                        guard let artifact, let approval = catalog.replacement(for: artifact) else { return }
+                        replacement = approval
+                    } else {
+                        replacement = nil
+                    }
+                    confirmation = .update(row, replacement: replacement, running: catalog.isRunning(row.id))
                 }, cancel: {
                     if application { applications.cancelDownload() } else { catalog.cancelDownload(row.id) }
                 })

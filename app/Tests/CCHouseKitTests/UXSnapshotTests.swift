@@ -1316,6 +1316,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(preferences.contains("剪贴板"), "偏好设置 stays free of a global clipboard switch")
         XCTAssertFalse(preferences.contains("clipboardSync"))
         let sheet = try source("UI/ExtensionsSheet.swift")
+        XCTAssertEqual(sheet.components(separatedBy: "catalog.update(").count - 1, 1,
+                       "Even stopped services must go through the shared update confirmation")
+        XCTAssertTrue(sheet.contains("Button(\"更新\") { catalog.update("))
         XCTAssertFalse(sheet.contains("从文件安装"), "no install-from-file")
         XCTAssertFalse(sheet.contains("NSOpenPanel"))
         XCTAssertFalse(sheet.contains("searchable"), "no search field")
