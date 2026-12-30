@@ -366,6 +366,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var geoSyncGeneration: UInt64 = 0
     /// Backing scale of the screen showing this account (1 or 2); follows the window between screens.
     var displayScale = DisplayMetrics.scale(of: NSScreen.main)
+    var confirmedDisplayScale: Int?
+    var displayScaleGeneration: UInt64 = 0
     /// The App's effective appearance, mirrored into the guest's GTK theme and Chromium.
     var colorScheme = GuestColorScheme.light
     /// One-shot waiters for the guest's next `clipboard_changed` (control `guest_clipboard_wait`).

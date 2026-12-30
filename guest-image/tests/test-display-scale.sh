@@ -117,6 +117,10 @@ cat "$2" >> "$TEST_LOG"
     publications = []
     xft = []
     writes = []
+    matched = b'Virtual-1 connected primary 2560x1600+0+0\n   2560x1600  60.00*+\n'
+    stale = b'Virtual-1 connected primary 1280x800+0+0\n   2560x1600  60.00 +\n   1280x800  60.00*\n'
+    modes = []
+    resize = []
 
     def unlocked():
         with (config.parent / 'display-scale.lock').open('a') as fd:
@@ -124,6 +128,11 @@ cat "$2" >> "$TEST_LOG"
 
     def run(*args, data=None, **kwargs):
         unlocked()
+        if args[0] == 'xrandr':
+            if args[1] == '--query':
+                return modes.pop(0) if modes else matched
+            resize.append(args[1:])
+            return b''
         if args[0] == 'dconf':
             assert args[2] == '/org/gnome/desktop/interface/color-scheme'
             if args[1] == 'read':
@@ -159,6 +168,19 @@ cat "$2" >> "$TEST_LOG"
     assert len(publications) == 5 and len(xft) == 3
     assert apply(['dark', '1']) == 0
     assert len(publications) == 5 and len(xft) == 3
+    # A missed DRM update needs repair even with unchanged, already-confirmed DPI.
+    assert not resize
+    modes[:] = [stale, matched]
+    assert apply(['dark', '1']) == 0
+    assert resize == [('--output', 'Virtual-1', '--preferred')] and not modes
+    assert apply(['dark', '1']) == 0 and len(resize) == 1
+    modes[:] = [stale, stale]
+    try:
+        apply(['dark', '1'])
+        raise AssertionError('acknowledged a mode change that never took effect')
+    except ValueError:
+        pass
+    assert not modes and len(resize) == 2
     # Scale first. It must keep the theme, then publish the new scheme and DPI together.
     assert apply(['-', '2']) == 0
     assert 'Net/ThemeName "cchouse-dark"' in config.read_text()

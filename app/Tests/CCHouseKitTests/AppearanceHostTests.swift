@@ -147,6 +147,64 @@ final class AppearanceHostTests: XCTestCase {
         }
     }
 
+    func testRepairUsesBackingPixelsOnlyWhenScanoutIsStale() {
+        let small = CGSize(width: 880, height: 600)
+        let large = CGSize(width: 1760, height: 1200)
+        XCTAssertEqual(DisplayMetrics.repairSize(backing: large, current: small), large)
+        XCTAssertEqual(DisplayMetrics.repairSize(backing: small, current: large), small)
+        XCTAssertNil(DisplayMetrics.repairSize(backing: large, current: large))
+        XCTAssertNil(DisplayMetrics.repairSize(backing: .zero, current: large))
+    }
+
+    func testRejectedScaleIsRetriedAndOnlySuccessDeduplicates() async throws {
+        let rt = try connectedRuntime(makeModel())
+        let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        defer { rt.teardown(error: nil) }
+        rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.guest.onConnected?()
+        let first = try XCTUnwrap(receivedLines(rt, appendPing: false).first { $0["op"] == "display_scale" })
+        let id = try XCTUnwrap(first["id"])
+        rt.guest.handle(Data(#"{"id":"\#(id)","ok":false,"error":"not ready"}"#.utf8))
+        try await Task.sleep(for: .milliseconds(650))
+        let retry = try XCTUnwrap(receivedLines(rt).first { $0["op"] == "display_scale" })
+        XCTAssertEqual(retry["scale"], first["scale"])
+        let second = try XCTUnwrap(retry["id"])
+        rt.guest.handle(Data(#"{"id":"\#(second)","ok":true}"#.utf8))
+        rt.screenChanged(NSScreen.main)
+        XCTAssertFalse(receivedLines(rt).contains { $0["op"] == "display_scale" })
+    }
+
+    func testOldScaleReplyCannotSuppressReplayOnNewConnection() throws {
+        let rt = try connectedRuntime(makeModel())
+        let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        defer { rt.teardown(error: nil) }
+        rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        func connect() throws -> String {
+            rt.guest.onConnected?()
+            return try XCTUnwrap(receivedLines(rt, appendPing: false).first { $0["op"] == "display_scale" }?["id"])
+        }
+        let old = try connect()
+        rt.guest.onDisconnected?()
+        let current = try connect()
+        rt.guest.handle(Data(#"{"id":"\#(current)","ok":false,"error":"busy"}"#.utf8))
+        rt.guest.handle(Data(#"{"id":"\#(old)","ok":true}"#.utf8))
+        rt.screenChanged(NSScreen.main)
+        XCTAssertEqual(receivedLines(rt).filter { $0["op"] == "display_scale" }.count, 1)
+    }
+
+    func testWakeChecksDisplayEvenWithConfirmedScale() throws {
+        let rt = try connectedRuntime(makeModel())
+        let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        defer { rt.teardown(error: nil) }
+        rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.guest.onConnected?()
+        let first = receivedLines(rt, appendPing: false)
+        let id = try XCTUnwrap(first.first { $0["op"] == "display_scale" }?["id"])
+        rt.guest.handle(Data(#"{"id":"\#(id)","ok":true}"#.utf8))
+        rt.handleHostWake()
+        XCTAssertEqual(receivedLines(rt).filter { $0["op"] == "display_scale" }.count, 1)
+    }
+
     func testAnOlderGuestdRejectingTheOpChangesNothing() throws {
         let model = try makeModel()
         let rt = try connectedRuntime(model)

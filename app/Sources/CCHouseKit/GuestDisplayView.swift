@@ -41,6 +41,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     // 1x ↔ 2x: tell the guest when the window lands on a screen with another backing scale.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        scheduleDisplayCheck()
         if window == nil {
             discardQueuedInput()
             discardComposition()
@@ -53,11 +54,40 @@ final class GuestDisplayView: VZVirtualMachineView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        scheduleDisplayCheck()
         if let rt = runtime, let screen = window?.screen {
             reportScreenChanged(rt, screen)
         }
         // The guest caret is in pixels: another backing scale moves it in points.
         invalidateCaretCoordinates()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let oldSize = frame.size
+        super.setFrameSize(newSize)
+        if frame.size != oldSize { scheduleDisplayCheck() }
+    }
+
+    /// Give VZ automatic resizing the first turn. A matching VZ size only confirms the
+    /// requested mode, not the mode X11 actually adopted after a DRM hotplug.
+    private var displayCheck: Task<Void, Never>?
+    func scheduleDisplayCheck() {
+        displayCheck?.cancel()
+        guard window != nil, virtualMachine != nil else { return }
+        displayCheck = Task { [weak self] in
+            for attempt in 0...2 {
+                do { try await Task.sleep(for: .milliseconds(attempt == 0 ? 300 : 700)) } catch { return }
+                guard let self, !Task.isCancelled, let runtime = self.attachedRuntime,
+                      let display = self.virtualMachine?.graphicsDevices.first?.displays.first else { return }
+                let pixels = self.convertToBacking(self.bounds).size
+                guard pixels.width > 0, pixels.height > 0 else { return }
+                guard attempt < 2, let target = DisplayMetrics.repairSize(backing: pixels, current: display.sizeInPixels) else {
+                    runtime.syncDisplayScale()
+                    return
+                }
+                try? display.reconfigure(sizeInPixels: target)
+            }
+        }
     }
 
     private var isFocused: Bool {
@@ -104,6 +134,7 @@ final class GuestDisplayView: VZVirtualMachineView {
         guard virtualMachine !== machine else { return }
         invalidateShortcutRouting()
         virtualMachine = machine
+        scheduleDisplayCheck()
     }
 
     private func discardQueuedInput() {

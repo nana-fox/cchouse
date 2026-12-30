@@ -231,6 +231,29 @@ def apply(scheme, scale, finish):
     return publish(theme, scale, finish, repaired)
 
 
+def stale_output():
+    # This VM has one scanout. Compare mode sizes, not refresh rates (xrandr
+    # may put the current * and preferred + on different rates of one mode).
+    output = first = None
+    preferred = {}
+    current = {}
+    for line in run("xrandr", "--query").splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if not line[:1].isspace():
+            output = fields[0] if fields[1:2] == [b"connected"] else None
+            if output and (not first or fields[2:3] == [b"primary"]):
+                first = output
+        elif output:
+            if b"+" in line:
+                preferred.setdefault(output, fields[0])
+            if b"*" in line:
+                current[output] = fields[0]
+    check(first in preferred)
+    return os.fsdecode(first) if current.get(first) != preferred[first] else None
+
+
 def publish(theme, scale, finish, repaired):
     values = {}
     if scale:
@@ -275,6 +298,13 @@ def publish(theme, scale, finish, repaired):
         RECEIPT.unlink(missing_ok=True)
         reload_settings(identity, values)
         write(RECEIPT, receipt)
+    # The disk's hotplug watcher can miss an event. Reconcile old disks too,
+    # without touching a healthy output or acknowledging a failed modeset.
+    if scale:
+        output = stale_output()
+        if output:
+            run("xrandr", "--output", output, "--preferred")
+            check(stale_output() is None)
     return 0
 
 
