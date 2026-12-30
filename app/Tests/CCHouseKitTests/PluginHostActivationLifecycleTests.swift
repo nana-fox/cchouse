@@ -1,4 +1,5 @@
 import CCHCore
+import CryptoKit
 import Foundation
 import Virtualization
 import XCTest
@@ -81,6 +82,46 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
             XCTAssertTrue(failures.isEmpty)
             XCTAssertEqual(try settingsDocument(settingsURL) as NSDictionary, hostSettings as NSDictionary)
             XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.pluginHostActivationFile.path))
+        }
+    }
+
+    @MainActor
+    func testLaunchMigratesV3WithoutBootingOrReconnecting() async throws {
+        for (selected, clear) in [(true, true), (false, true), (false, false)] {
+            try withStore { store, settingsURL in
+                let instance = try installFixture(in: store)
+                let credential = try activate(in: store, instance: instance, settingsURL: settingsURL)
+                let file = store.paths.pluginHostActivationFile
+                var old = try settingsDocument(file)
+                let probe = "claude-sonnet-5-6"
+                old["version"] = 3
+                old["model_digest"] = "sha256:" + PluginTreeDigest.hex(SHA256.hash(data: try JSONEncoder().encode(probe)))
+                try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: old), to: file, mode: 0o600)
+                var doc = try settingsDocument(settingsURL)
+                var env = try XCTUnwrap(doc["env"] as? [String: String])
+                env["ANTHROPIC_MODEL"] = probe
+                doc["env"] = env
+                if selected { doc["model"] = "opus" }
+                try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: doc), to: settingsURL, mode: 0o600)
+
+                var failures: [Error] = []
+                for _ in 0..<2 { PluginManager.recoverAtLaunch(store: store, failures: &failures) }
+                XCTAssertTrue(failures.isEmpty)
+                var migrated = try settingsDocument(settingsURL)
+                XCTAssertEqual(migrated["model"] as? String, selected ? "opus" : probe)
+                XCTAssertNil(migrated["modelPicker"])
+                XCTAssertNil((migrated["env"] as? [String: String])?["ANTHROPIC_MODEL"])
+                XCTAssertTrue(try restoredToken(settingsURL) == credential.token)
+                XCTAssertNil(try settingsDocument(file)["model_digest"])
+                if clear {
+                    migrated["model"] = nil
+                    try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: migrated), to: settingsURL, mode: 0o600)
+                }
+                try store.hostActivation.unuse()
+                var expected = hostSettings
+                if clear { expected["model"] = nil }
+                XCTAssertTrue(try settingsDocument(settingsURL) as NSDictionary == expected as NSDictionary)
+            }
         }
     }
 

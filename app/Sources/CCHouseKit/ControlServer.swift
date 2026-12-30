@@ -504,6 +504,7 @@ final class ControlServer {
                                              "waiting_for_vm": result.waitingForVM]
                 fields["replaced_loopback"] = result.replacedLoopback
                 fields["stashed_keys"] = result.stashedKeys
+                fields["model_action"] = result.modelAction?.rawValue
                 return ControlResponse.ok(fields)
             case .pluginUnuse:
                 let result = try model.plugins.unuse()

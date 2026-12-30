@@ -1327,6 +1327,10 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: false) == ("已接入本机 Claude Code", 1.5))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: true) == ("已接入，原设置已备份", 3))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: "cc02", backedUp: true) == ("已从 cc02 切换接入", 1.5))
+        XCTAssertEqual(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: true,
+                                                            modelAction: .preserved).message, "已接入，原设置已备份，保留本机模型")
+        XCTAssertEqual(HostConnectConfirmationSpec.feedback(switchedFrom: "other", backedUp: false,
+                                                            modelAction: .initialized).message, "已切换接入，可用 /model 改选")
         try assertSheetMatrix("host-connect-confirmation", title: "本机 Claude Code 接入确认", rows: [row],
                               headers: ["状态", "标题", "当前连接", "目标环境", "说明", "按钮"]) { row in
             let spec = row.spec

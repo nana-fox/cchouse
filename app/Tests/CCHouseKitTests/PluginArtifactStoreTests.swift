@@ -689,12 +689,13 @@ final class PluginArtifactStoreTests: XCTestCase {
         try check(await use(), "plugin_test_failed", "扩展没有可用模型，请先检查服务配置")
         XCTAssertEqual(service.counts.0, 1)
         XCTAssertEqual(service.counts.1, 0)
-        service.respond(.init(code: 503))
+        let models = #"{"data":[{"id":"claude-opus-5-6"}]}"#
+        service.respond(.init(models: models, expectedProbeModel: "claude-opus-5-6", code: 503))
         try check(await use(), "plugin_test_failed", "503 · 上游返回")
         XCTAssertEqual(service.counts.1, 1)
 
         // Keep the control client connected while cancelling the in-flight message.
-        service.respond(.init(delay: 1))
+        service.respond(.init(models: models, expectedProbeModel: "claude-opus-5-6", delay: 1))
         let pending = Task { try await use() }
         let deadline = ContinuousClock.now + .seconds(2)
         while service.counts.1 == 0 && ContinuousClock.now < deadline {
@@ -719,6 +720,138 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testHostModelPreferenceBeforeAndAfterConnecting() async throws {
+        let opus = "claude-opus-5-6"
+        for preselected in [true, false] {
+            // Keep the control socket within sockaddr_un.sun_path.
+            let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString + ".noindex")
+            try DataLayout.prepare(root)
+            roots.append(root)
+            let paths = CCHPaths(root: root)
+            let (entry, _) = try await officialUpdateFixture(paths, artifacts: store(paths), originalSupportsHost: true)
+            let home = root.appendingPathComponent("home")
+            let file = home.appendingPathComponent(".claude/settings.json")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            func save(_ doc: [String: Any]) throws { try JSONSerialization.data(withJSONObject: doc).write(to: file) }
+            func read() throws -> [String: Any] {
+                try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            }
+            var original: [String: Any] = ["env": ["ANTHROPIC_DEFAULT_OPUS_MODEL": "old/route"], "theme": "dark"]
+            if preselected { original["model"] = opus }
+            try save(original)
+            let host = PluginHostActivation(paths: paths, home: home)
+            let model = try updateModel(in: paths, hostActivation: host)
+            defer { model.shutdownControl() }
+            let selection = PluginAccountSelection(accountFlag: Self.pluginID)
+            let enabled = try await model.plugins.enable(entry.id, selection: selection)
+            let runtime = try XCTUnwrap(model.runtime(enabled.account))
+            let service = PluginTestService()
+            defer { service.stop(runtime) }
+            try await service.start(runtime, entry: entry)
+            service.respond(.init(models: #"{"data":[{"id":"claude-opus-5-6"},{"id":"claude-sonnet-5-6"}]}"#,
+                                  expectedProbeModel: opus))
+            let connection = try await model.plugins.use(entry.id, selection: selection)
+            XCTAssertTrue(connection.stashedKeys.contains("ANTHROPIC_DEFAULT_OPUS_MODEL"))
+            XCTAssertFalse(connection.stashedKeys.contains("model"))
+            XCTAssertEqual(try read()["model"] as? String, preselected ? opus : nil)
+            let env = try XCTUnwrap(read()["env"] as? [String: String])
+            XCTAssertNil(env["ANTHROPIC_DEFAULT_OPUS_MODEL"])
+            XCTAssertNil(env["ANTHROPIC_MODEL"])
+            XCTAssertEqual(service.counts.0, 1)
+            XCTAssertEqual(service.counts.1, 1)
+            XCTAssertEqual(connection.modelAction, preselected ? .preserved : nil)
+
+            var saved = try read()
+            saved["model"] = opus
+            try save(saved)
+            let before = try Data(contentsOf: file)
+            let repeatUse = try await PluginTestService.command(.pluginUse(entry.id, selection), socket: paths.controlSocket.path)
+            XCTAssertTrue(repeatUse.ok, "Repeating use must accept the saved preference")
+            XCTAssertTrue(try Data(contentsOf: file) == before)
+            XCTAssertEqual(service.counts.0, 1)
+            XCTAssertEqual(service.counts.1, 1)
+            XCTAssertNil((try read()["env"] as? [String: String])?["ANTHROPIC_MODEL"])
+            _ = try model.plugins.unuse()
+            XCTAssertEqual(try read()["model"] as? String, opus)
+            XCTAssertEqual(try read()["theme"] as? String, "dark")
+            XCTAssertEqual((try read()["env"] as? [String: String])?["ANTHROPIC_DEFAULT_OPUS_MODEL"], "old/route")
+        }
+    }
+
+    @MainActor
+    func testHostModelSwitchTestsExactAliasOrPrefixedIDAndRefusesFallback() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString + ".noindex")
+        try DataLayout.prepare(root)
+        roots.append(root)
+        let paths = CCHPaths(root: root)
+        let (entry, _) = try await officialUpdateFixture(paths, artifacts: store(paths), originalSupportsHost: true)
+        let home = root.appendingPathComponent("home")
+        let file = home.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let host = PluginHostActivation(paths: paths, home: home)
+        let model = try updateModel(in: paths, hostActivation: host)
+        defer { model.shutdownControl() }
+        let a = PluginAccountSelection(accountFlag: Self.pluginID)
+        let b = PluginAccountSelection(accountFlag: "hello-http-other")
+        let enabledA = try await model.plugins.enable(entry.id, selection: a)
+        let enabledB = try await model.plugins.enable(entry.id, selection: b)
+        let ra = try XCTUnwrap(model.runtime(enabledA.account))
+        let rb = try XCTUnwrap(model.runtime(enabledB.account))
+        let first = PluginTestService(), second = PluginTestService()
+        defer { first.stop(ra); second.stop(rb) }
+        try await first.start(ra, entry: entry)
+        try await second.start(rb, entry: entry)
+        func read() throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        }
+        func select(_ preference: String) throws {
+            var doc = try read()
+            doc["model"] = preference
+            try JSONSerialization.data(withJSONObject: doc).write(to: file)
+        }
+        func use(_ selection: PluginAccountSelection) async throws -> ControlResponse.Parsed {
+            try await PluginTestService.command(.pluginUse(entry.id, selection), socket: paths.controlSocket.path)
+        }
+
+        let initial = try await use(a)
+        XCTAssertTrue(initial.ok)
+        XCTAssertEqual(initial.modelAction, .initialized)
+        XCTAssertEqual(try read()["model"] as? String, "claude-sonnet-4-6")
+        XCTAssertEqual(first.counts.1, 1)
+        try select("opus")
+        let settings = try Data(contentsOf: file)
+        let state = try Data(contentsOf: paths.pluginHostActivationFile)
+        let opus = "claude-opus-5-6"
+        let catalogue = #"{"data":[{"id":"claude-sonnet-5-6"},{"id":"claude-opus-5-6"},{"id":"claude-opus-6"}]}"#
+        for code in [0, 400, 503] {
+            second.respond(.init(models: code == 0 ? #"{"data":[{"id":"claude-opus-6"}]}"# : catalogue,
+                                 expectedProbeModel: opus, code: code))
+            let failed = try await use(b)
+            XCTAssertFalse(failed.ok)
+            if code == 0 { XCTAssertTrue(failed.error?.contains("/model") == true) }
+            XCTAssertEqual(second.counts.0, 1)
+            XCTAssertEqual(second.counts.1, code == 0 ? 0 : 1)
+            XCTAssertTrue(try Data(contentsOf: file) == settings)
+            XCTAssertTrue(try Data(contentsOf: paths.pluginHostActivationFile) == state)
+        }
+        second.respond(.init(models: catalogue, expectedProbeModel: opus))
+        let switched = try await use(b)
+        XCTAssertTrue(switched.ok)
+        XCTAssertEqual(switched.modelAction, .preserved)
+        XCTAssertEqual(try read()["model"] as? String, "opus")
+        XCTAssertEqual(second.counts.1, 1)
+        let prefixed = "gateway/claude-opus-5-6"
+        try select(prefixed)
+        first.respond(.init(models: #"{"data":[{"id":"claude-opus-5-6"},{"id":"gateway/claude-opus-5-6"}]}"#,
+                            expectedProbeModel: prefixed))
+        let back = try await use(a)
+        XCTAssertTrue(back.ok)
+        XCTAssertEqual(first.counts.1, 1)
+        _ = try model.plugins.unuse()
+        XCTAssertEqual(try read()["model"] as? String, prefixed)
+    }
+
+    @MainActor
     func testVerifiedUseAndFailedSwitchPreserveOwnerAndStash() async throws {
         // Keep the control socket within sockaddr_un.sun_path even under a long build root.
         let paths = try paths(in: URL(fileURLWithPath: "/private/tmp"))
@@ -727,7 +860,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let home = paths.root.appendingPathComponent("home")
         let file = home.appendingPathComponent(".claude/settings.json")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let original = Data(#"{"env":{"ANTHROPIC_MODEL":"old","ANTHROPIC_API_KEY":"example"},"model":"old"}"#.utf8)
+        let original = Data(#"{"env":{"ANTHROPIC_MODEL":"old","ANTHROPIC_API_KEY":"example"},"model":"claude-sonnet-4-6"}"#.utf8)
         try original.write(to: file)
         let host = PluginHostActivation(paths: paths, home: home)
         let model = try updateModel(in: paths, hostActivation: host)
@@ -780,7 +913,8 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(first.counts.1, 1)
         let applied = try Data(contentsOf: file)
         let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: applied) as? [String: Any])
-        XCTAssertEqual((doc["env"] as? [String: String])?["ANTHROPIC_MODEL"], "claude-sonnet-4-6")
+        XCTAssertNil((doc["env"] as? [String: String])?["ANTHROPIC_MODEL"])
+        XCTAssertEqual(doc["model"] as? String, "claude-sonnet-4-6")
         let saved = try Data(contentsOf: paths.pluginHostActivationFile)
         func unchanged() throws {
             XCTAssertTrue(try Data(contentsOf: file) == applied)
