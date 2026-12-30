@@ -30,6 +30,8 @@ final class ProviderWireTests: XCTestCase {
             ("null", "false"), ("null", "0.0"), ("null", "-1"), ("null", "2147483648"),
             ("null", #"1,"model_count":null"#), ("true", "1"), (#""total":1"#, #""total":2"#),
             (#","model_count":null"#, ""), ("null", #"0,"key":"secret""#),
+            (#","enabled":true"#, ""), (#","source":"discovered""#, ""), (#","kind":"subscription""#, ""),
+            (#""enabled":true"#, #""enabled":1"#), (#""enabled":true"#, #""enabled":null"#),
             ("discovered", "mail"), ("null", String(repeating: " ", count: 65536) + "0")
         ] {
             let bytes = Data(valid.replacingOccurrences(of: from, with: to).utf8)
@@ -37,6 +39,43 @@ final class ProviderWireTests: XCTestCase {
         }
         XCTAssertThrowsError(try Manage.decode(Data(valid.utf8), id: "2"))
         XCTAssertThrowsError(try Manage(pluginID: "bad/id", instanceID: instance, action: .inspect).line(id: "1"))
+    }
+
+    func testClaudeSubscriptionUsesTheCompleteDirectoryAndBuiltInIdentity() throws {
+        func status(_ json: String) throws -> String? {
+            ProviderDisplay(directory: try Manage.decode(Data(json.utf8), id: "1")).subscriptionTitle
+        }
+        XCTAssertEqual(try status(valid), "已识别 Claude 订阅")
+        XCTAssertEqual(try status(valid.replacingOccurrences(of: "null", with: "0")), "已识别 Claude 订阅")
+        for (from, to) in [
+            ("subscription", "api"), ("subscription", "other"), ("discovered", "configured"),
+            ("Claude Code", "ChatGPT"), ("Claude Code", "Claude Code 2"),
+            (#""enabled":true"#, #""enabled":false"#)
+        ] {
+            XCTAssertEqual(try status(valid.replacingOccurrences(of: from, with: to)), "未识别到 Claude 订阅", to)
+        }
+        // A failed probe can return an old Claude row alongside complete=false.
+        XCTAssertEqual(try status(valid.replacingOccurrences(of: #""complete":true"#, with: #""complete":false"#)),
+                       "暂时无法识别")
+        var frame = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(valid.utf8)) as? [String: Any])
+        var body = try XCTUnwrap(frame["body"] as? [String: Any])
+        let claude = try XCTUnwrap((body["providers"] as? [[String: Any]])?.first)
+        var rows = (0..<32).map { i in
+            ["id": String(format: "%032x", i), "name": "Claude Code", "source": "configured",
+             "kind": "api", "enabled": true, "model_count": 3] as [String: Any]
+        }
+        func check(total: Int, expected: String) throws {
+            body["total"] = total
+            body["providers"] = rows
+            frame["body"] = body
+            let data = try JSONSerialization.data(withJSONObject: frame)
+            XCTAssertEqual(try status(String(decoding: data, as: UTF8.self)), expected)
+        }
+        try check(total: 32, expected: "未识别到 Claude 订阅")
+        try check(total: 33, expected: "暂时无法识别")
+        rows[31] = claude
+        try check(total: 32, expected: "已识别 Claude 订阅")
+        try check(total: 33, expected: "暂时无法识别")
     }
 
     func testControlRoundTripAndOldPackage() async throws {

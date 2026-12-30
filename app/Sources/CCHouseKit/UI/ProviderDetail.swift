@@ -4,33 +4,30 @@ import SwiftUI
 
 typealias ProviderQuery = GuestPluginProtocol.Management.Action
 typealias ProviderReadError = GuestPluginProtocol.Management.Failure
+typealias ProviderDirectory = GuestPluginProtocol.Management.Directory
 
-struct ProviderDirectory: Equatable {
-    struct Row: Equatable, Identifiable {
-        enum Kind: String { case subscription = "订阅", api = "API", other = "其他" }
-        let id: String
-        let name: String
-        let kind: Kind
-        let models: Int?
+extension ProviderDirectory {
+    // Magpie can include a cached Claude row when its identity probe failed.
+    // A complete response can still omit rows beyond the wire limit.
+    var fullyRead: Bool { complete && providers.count == total }
 
-        var detail: String { kind.rawValue + (models.map { " · \($0) 个模型" } ?? "") }
+    var hasClaudeSubscription: Bool? {
+        guard fullyRead else { return nil }
+        return providers.contains {
+            $0.source == .discovered && $0.kind == .subscription && $0.enabled && $0.name == "Claude Code"
+        }
     }
-
-    let complete: Bool
-    let rows: [Row]
-    let total: Int
-    var models: GuestPluginProtocol.Management.Models = .unknown
 }
 
 struct ProviderDisplay: Equatable {
     var directory: ProviderDirectory?
+    var showingPrevious = false
     var loading = false
     var unsupported = false
     var environmentUnsupported = false
     var canAutoUpgrade = true
     var updateAvailable = false
     var notice: String?
-    var rows: [ProviderDirectory.Row] { directory?.rows ?? [] }
     var actionTitle: String? {
         if environmentUnsupported { return "重启" }
         guard unsupported else { return nil }
@@ -39,7 +36,7 @@ struct ProviderDisplay: Equatable {
 
     func blocks(_ checkbox: PluginRowSpec.HostCheckbox) -> Bool {
         guard !checkbox.isOn, !unsupported, let directory else { return false }
-        return directory.complete && directory.total == 0 && directory.models == .empty
+        return directory.fullyRead && directory.total == 0 && directory.models == .empty
     }
 
     func presented(updateAvailable: Bool, canAutoUpgrade: @autoclosure () -> Bool) -> Self {
@@ -52,16 +49,18 @@ struct ProviderDisplay: Equatable {
     var canRefresh: Bool { !unsupported && !loading }
     var title: String {
         if environmentUnsupported {
-            return canAutoUpgrade ? "请重启环境后再试" : "环境组件过旧，无法显示供应商"
+            return canAutoUpgrade ? "请重启环境后再试" : "环境组件过旧，无法识别 Claude 订阅"
         }
-        if unsupported { return updateAvailable ? "更新 Magpie 后可显示供应商" : "这个 Magpie 版本不能显示供应商" }
-        if let directory, !rows.isEmpty { return "已识别到 \(directory.total) 家供应商" }
-        if loading && directory == nil { return "正在检测供应商…" }
-        return directory?.complete == true ? "未识别到供应商" : "暂时无法读取供应商"
+        if unsupported { return updateAvailable ? "更新 Magpie 后可识别 Claude 订阅" : "此版本的 Magpie 无法识别 Claude 订阅" }
+        return ""
     }
-    var feedback: String? {
-        if let notice { return notice }
-        return !rows.isEmpty && directory?.complete == false ? "未能全部更新" : nil
+
+    var subscriptionTitle: String? {
+        guard !unsupported else { return nil }
+        if showingPrevious { return "上次已识别 Claude 订阅" }
+        if loading && directory == nil { return "正在识别 Claude 订阅…" }
+        guard let recognized = directory?.hasClaudeSubscription else { return "暂时无法识别" }
+        return recognized ? "已识别 Claude 订阅" : "未识别到 Claude 订阅"
     }
 }
 
@@ -133,21 +132,24 @@ final class ProviderDetailModel: ObservableObject {
     private func finish(_ result: Result<ProviderDirectory, Error>, feedback: Bool) {
         display.loading = false
         switch result {
-        case .success(let directory):
-            display.directory = directory
-            if feedback && directory.complete {
-                display.notice = directory.rows.isEmpty ? "未识别到供应商" : "已更新"
-            }
+        case .success(let directory) where directory.fullyRead:
+            display = ProviderDisplay(directory: directory, notice: feedback ? "已更新" : nil)
         case .failure(ProviderReadError.environmentUnsupported):
             timer?.cancel()
             display = ProviderDisplay(unsupported: true, environmentUnsupported: true)
         case .failure(ProviderReadError.unsupported):
             timer?.cancel()
             display = ProviderDisplay(unsupported: true)
-        case .failure:
-            // Retain known providers, but only a successful read can confirm absence.
-            if display.rows.isEmpty { display.directory = nil }
-            display.notice = "刷新失败"
+        case .success, .failure:
+            // Never carry forward an absence or promote a partial (possibly cached)
+            // row. A confirmed subscription is historical until the next full read.
+            if display.directory?.hasClaudeSubscription == true {
+                display.showingPrevious = true
+                display.notice = "刷新失败"
+                return
+            }
+            display = ProviderDisplay()
+            if case .failure = result { display.notice = "刷新失败" }
         }
         if display.notice != nil {
             clearNotice = Task { [weak self] in
@@ -225,13 +227,8 @@ struct ProviderRefresh: View {
     var body: some View {
         let display = presentation.display
         if !display.unsupported {
-            if !display.loading, let feedback = display.feedback {
-                if feedback == display.title {
-                    Image(systemName: "checkmark").foregroundStyle(Palette.ink2)
-                        .accessibilityLabel(feedback)
-                } else {
-                    Text(feedback).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                }
+            if !display.loading, let feedback = display.notice {
+                Text(feedback).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             }
             Button { presentation.refresh() } label: {
                 if display.loading {
@@ -242,8 +239,8 @@ struct ProviderRefresh: View {
             }
             .buttonStyle(.ccLinkQuiet)
             .disabled(!display.canRefresh)
-            .accessibilityLabel("重新检测供应商")
-            .help("重新检测供应商")
+            .accessibilityLabel("重新识别 Claude 订阅")
+            .help("重新识别 Claude 订阅")
         }
     }
 }
@@ -258,18 +255,10 @@ struct ProviderContent<Header: View>: View {
             header().environment(\.providerPresentation, display.map {
                 ProviderPresentation(display: $0, refresh: refresh)
             })
-            ForEach(display?.rows ?? []) { row in
+            if let title = display?.subscriptionTitle {
                 Divider()
-                HStack(spacing: 12) {
-                    Text(row.name).font(.cc(.body)).foregroundStyle(Palette.ink)
-                    Spacer()
-                    Text(row.detail).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                        .fixedSize()
-                }
-            }
-            if let directory = display?.directory, directory.total > directory.rows.count {
-                Text("另有 \(directory.total - directory.rows.count) 家供应商")
-                    .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                Text(title).font(.cc(.body)).foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
