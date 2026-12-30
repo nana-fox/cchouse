@@ -858,6 +858,14 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    func testExtensionsRollbackMatrix() throws {
+        try assertSheetMatrix("extensions-rollback", title: "扩展 · 服务回退", rows: ["扩展管理", "概览", "服务详情"],
+                              headers: ["入口", "已启用的运行环境启动失败且有前版", "操作", "确认"]) {
+            [$0, ServiceRollbackSpec.notice("0.1.6071"), ServiceRollbackSpec.action,
+             ServiceRollbackSpec.message(from: "0.1.6072", to: "0.1.6071").replacingOccurrences(of: "\n", with: " ")]
+        }
+    }
+
     /// 「扩展」 sheet list (docs/ux/README.md §11.2), including update actions and progress.
     func testExtensionsSheetMatrix() throws {
         struct Row {

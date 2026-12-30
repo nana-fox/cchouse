@@ -13,6 +13,7 @@ public enum GuestPluginProtocol {
         public let supportsSync: Bool
         public let supportsManagement: Bool
         public let supportsConsole: Bool
+        public let supportsTrial: Bool
 
         public init?(_ body: [String: SendableJSON]) {
             guard let boot = body["guestd_boot_id"]?.string, Self.validInstance(boot) else { return nil }
@@ -22,6 +23,7 @@ public enum GuestPluginProtocol {
             generation = body["plugin_sync_generation"]?.uint64 ?? 0
             supportsManagement = host && body["capabilities"]?.strings?.contains("plugin_manage_v1") == true
             supportsConsole = supportsManagement && body["capabilities"]?.strings?.contains("plugin_console") == true
+            supportsTrial = host && body["capabilities"]?.strings?.contains("plugin_trial_v1") == true
             supportsSync = body["plugin_sync_generation"]?.uint64 != nil || host
         }
 
@@ -58,6 +60,27 @@ public enum GuestPluginProtocol {
         var valid: Bool {
             (console != true || id == "magpie") && PluginRules.validID(id) && PluginRules.validVersion(version) && PluginRules.validDigest(sha256)
                 && PluginRules.validDigest(treeSHA256) && PluginRules.pathComponents(entry) != nil
+        }
+    }
+
+    public struct Trial: Equatable, Sendable {
+        public let bootID: String
+        public let item: Item
+
+        public init(bootID: String, item: Item) {
+            self.bootID = bootID
+            self.item = item
+        }
+
+        var valid: Bool {
+            Peer.validInstance(bootID) && item.valid && item.enabled && item.console != true && item.id == "magpie"
+        }
+
+        public func result(_ body: [String: SendableJSON]) -> Bool? {
+            guard valid, body["guestd_boot_id"]?.string == bootID,
+                  body["sha256"]?.string == item.sha256, body["tree_sha256"]?.string == item.treeSHA256,
+                  body["clean"]?.bool == true else { return nil }
+            return body["healthy"]?.bool
         }
     }
 

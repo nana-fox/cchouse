@@ -384,7 +384,7 @@ final class GuestChannel {
             interaction = true
         case .ping, .dropCaches, .shareFenceBegin, .shareFenceCommit, .syncBinds, .clipboardImageClear,
              .claudeStatus, .syncTime, .syncGeo, .displayScale, .colorScheme,
-             .chromiumPreparePoweroff, .chromiumPause, .chromiumResume, .pluginSync:
+             .chromiumPreparePoweroff, .chromiumPause, .chromiumResume, .pluginSync, .pluginTrial:
             interaction = false
         }
         guard !interaction || interactionsAllowed else {

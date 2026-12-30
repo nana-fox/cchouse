@@ -266,3 +266,51 @@ enum PluginSettingsFault: Error, Equatable, LocalizedError {
 
     var deleteFailure: String { "删除失败：" + (errorDescription ?? "") }
 }
+
+/// Separate from the strict v1 library. All reads and writes share its lease.
+struct PluginRollbackStore: Codable, Sendable {
+    struct Record: Codable, Equatable, Sendable {
+        let replacedSHA256: String
+        let previous: PluginLibrary.Entry
+        let updatedAt: String
+
+        enum CodingKeys: String, CodingKey {
+            case replacedSHA256 = "replaced_sha256", previous, updatedAt = "updated_at"
+        }
+
+        func matches(_ current: PluginLibrary.Entry) -> Bool {
+            current.state == .installed && current.source == .official && current.sha256 == replacedSHA256
+                && previous.id == current.id && previous.state == .installed && previous.sha256 != replacedSHA256
+                && PluginIndex.date(updatedAt) != nil
+        }
+    }
+
+    private static let file = "rollback.json"
+    private var version = 1
+    var entries: [String: Record] = [:]
+
+    static func read(_ lease: PluginArtifactStore.LibraryLease) throws -> Self {
+        guard let data = try lease.directory.readPrivate(file, limit: PluginLibrary.maxBytes) else { return Self() }
+        let store = try PluginJSON.decode(Self.self, from: data, limit: PluginLibrary.maxBytes)
+        guard store.version == 1 else { throw PluginStoreError.settingsUnreadable }
+        return store
+    }
+
+    func write(_ lease: PluginArtifactStore.LibraryLease) throws {
+        let bytes = try JSONEncoder().encode(self)
+        guard bytes.count <= PluginLibrary.maxBytes else { throw PluginStoreError.storeUnavailable }
+        try lease.directory.writePrivate(bytes, to: Self.file)
+    }
+
+    mutating func validated(_ current: PluginLibrary.Entry, paths: CCHPaths,
+                            lease: PluginArtifactStore.LibraryLease) -> Record? {
+        guard let record = entries[current.id] else { return nil }
+        guard record.matches(current),
+              (try? PluginArtifactStore.verifyRollback(record.previous, in: paths)) != nil else {
+            entries[current.id] = nil
+            try? write(lease)
+            return nil
+        }
+        return record
+    }
+}

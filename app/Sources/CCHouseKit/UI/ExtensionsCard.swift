@@ -484,6 +484,10 @@ private struct ExtensionRow: View {
                 }
                 .fixedSize()
             }
+            if let entry {
+                ServiceRollback(entry: entry).id(entry.sha256)
+                    .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
+            }
             if let checkbox = spec.hostCheckbox {
                 hostAction(checkbox)
                     .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)

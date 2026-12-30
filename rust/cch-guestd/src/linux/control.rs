@@ -24,7 +24,7 @@ use super::{
     desktop_apps,
     geo,
     ime::{ImeBridge, ImeState},
-    plugins::{Manage, Supervisor, Sync as PluginSync},
+    plugins::{Manage, Supervisor, Sync as PluginSync, Trial},
     scroll::ScrollDevice,
     state::{self, GuestState},
     user::{GuestUser, Spawn, bounded_output},
@@ -244,6 +244,30 @@ impl Control {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed")
                     })?;
+                continue;
+            }
+            if message["op"] == "plugin_trial" {
+                let admission =
+                    Trial::parse(&bytes).and_then(|request| Ok((request, plugins.try_trial()?)));
+                match admission {
+                    Ok((request, permit)) => {
+                        // This task owns cleanup even when the control connection goes away.
+                        let sender = responses.clone();
+                        let supervisor = plugins.clone();
+                        tokio::spawn(async move {
+                            let reply = supervisor.trial(request, permit, sender.closed()).await;
+                            let _ = sender.send(line(&reply, MAX_LINE)).await;
+                        });
+                    }
+                    Err(code) => {
+                        responses
+                            .send(line(&Supervisor::error(&id, code), MAX_LINE))
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed")
+                            })?;
+                    }
+                }
                 continue;
             }
             if message["op"] == "plugin_sync" {

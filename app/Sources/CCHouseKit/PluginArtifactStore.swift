@@ -313,17 +313,28 @@ struct PluginArtifactStore: Sendable {
         return LibraryLease(directory: directory, lock: lock)
     }
 
+    func rollbackEntry(for id: String) async throws -> PluginRollbackStore.Record? {
+        let lease = try await libraryLease()
+        defer { withExtendedLifetime(lease) {} }
+        guard let current = try readLibrary(in: lease.directory).plugins.first(where: { $0.id == id }) else { return nil }
+        var rollback = try PluginRollbackStore.read(lease)
+        return rollback.validated(current, paths: paths, lease: lease)
+    }
+
     private func withLibraryLock<T>(_ body: (PluginDirectory) async throws -> T) async throws -> T {
+        let lease = try await libraryLease()
+        defer { withExtendedLifetime(lease) {} }
+        return try await body(lease.directory)
+    }
+
+    private func libraryLease() async throws -> LibraryLease {
         while true {
             try Task.checkCancellation()
-            let lease: LibraryLease
-            do { lease = try tryLibraryLock() }
+            do { return try tryLibraryLock() }
             catch PluginStoreError.pluginBusy {
                 try await Task.sleep(nanoseconds: 20_000_000)
                 continue
             }
-            defer { withExtendedLifetime(lease) {} }
-            return try await body(lease.directory)
         }
     }
 
@@ -340,6 +351,45 @@ struct PluginArtifactStore: Sendable {
         return manifest
     }
 
+    /// Rebuild the canonical tree digest without requiring the original archive.
+    static func verifyRollback(_ entry: PluginLibrary.Entry, in paths: CCHPaths) throws {
+        _ = try manifest(for: entry, in: paths)
+        guard let root = try openShare(in: paths)?.openDirectory(entry.sha256, mode: 0o555) else {
+            throw PluginStoreError.pluginInvalid
+        }
+        var nodes: [PluginTreeDigest.Node] = []
+        var remaining = PluginTar.maxExpandedBytes
+        func visit(_ directory: PluginDirectory, prefix: String) throws {
+            try PluginFiles.requirePlainMetadata(directory.fd)
+            for bytes in try directory.names(limit: PluginTar.maxEntries - nodes.count) {
+                guard nodes.count < PluginTar.maxEntries, let name = String(data: bytes, encoding: .utf8),
+                      PluginRules.pathComponents(prefix + name) != nil else { throw PluginStoreError.pluginInvalid }
+                let path = prefix + name
+                var info = stat()
+                guard fstatat(directory.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    throw PluginStoreError.pluginInvalid
+                }
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    guard let sub = try directory.openDirectory(name, mode: 0o555) else { throw PluginStoreError.pluginInvalid }
+                    nodes.append(.init(path, contents: .directory))
+                    try visit(sub, prefix: path + "/")
+                } else {
+                    let executable = path.utf8.elementsEqual(entry.entry.utf8)
+                    guard info.st_mode & S_IFMT == S_IFREG,
+                          let file = try directory.openRegular(name, mode: executable ? 0o555 : 0o444),
+                          let size = Int(exactly: try PluginFiles.stat(file.fileDescriptor).st_size),
+                          (0...remaining).contains(size) else { throw PluginStoreError.pluginInvalid }
+                    remaining -= size
+                    try PluginFiles.requirePlainMetadata(file.fileDescriptor)
+                    let digest = try PluginArtifactTree.hashFile(file, bytes: size)
+                    nodes.append(.init(path, contents: .file(length: size, sha256: digest, executable: executable)))
+                }
+            }
+        }
+        try visit(root, prefix: "")
+        guard PluginTreeDigest.digest(nodes) == entry.treeSHA256 else { throw PluginStoreError.pluginInvalid }
+    }
+
     func discardArtifact(_ entry: PluginLibrary.Entry, in directory: PluginDirectory) throws {
         guard let share = try directory.openDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
         else { return }
@@ -347,10 +397,10 @@ struct PluginArtifactStore: Sendable {
         guard fsync(share.fd) == 0 else { throw PluginStoreError.storeUnavailable }
     }
 
-    func discardOrphanArtifacts(referencedBy library: PluginLibrary, lease: LibraryLease) throws {
+    func discardOrphanArtifacts(referencedBy library: PluginLibrary, protectedSHA256: Set<String>, lease: LibraryLease) throws {
         guard let share = try lease.directory.openDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
         else { return }
-        let referenced = Set(library.plugins.map(\.sha256))
+        let referenced = protectedSHA256.union(library.plugins.map(\.sha256))
         var failure: Error?
         for bytes in try share.names(limit: Int.max) {
             guard let name = String(data: bytes, encoding: .utf8), PluginRules.validDigest(name),
