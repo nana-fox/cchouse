@@ -274,7 +274,7 @@ struct ServiceDetail: View {
         !model.isQuitting && model.selected === rt && model.serviceID == id && model.visibleTab == .overview
     }
 
-    private var card: some View { ExtensionsCard(rt: rt, serviceID: id) }
+    @State private var consoleFailed = false
 
     var body: some View {
         let candidate = id == "magpie" && selected ? access() : nil
@@ -286,6 +286,19 @@ struct ServiceDetail: View {
             }
         }, visible: {
             selected && model.hostHooks.mainWindow()?.occlusionState.contains(.visible) != false
-        }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id), canAutoUpgrade: { rt.canAutoUpgradeSystem }) { card }
+        }, updateAvailable: model.extensionsCatalog.hasKnownUpdate(id), canAutoUpgrade: { rt.canAutoUpgradeSystem }) {
+            ExtensionsCard(rt: rt, serviceID: id)
+            if let source, source.console {
+                Button("打开控制台") {
+                    consoleFailed = false
+                    rt.guest.send(.pluginConsole(source.key.instance), timeout: 10, admit: source.admit) { result in
+                        guard selected, source.matches(rt) else { return }
+                        if case .success = result { model.showGuestBrowser(for: rt) }
+                        else { consoleFailed = true }
+                    }
+                }
+                if consoleFailed { Text("无法打开控制台，请稍后再试。") }
+            }
+        }
     }
 }

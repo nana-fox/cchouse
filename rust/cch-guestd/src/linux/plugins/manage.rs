@@ -33,6 +33,7 @@ struct Empty {}
 enum Action {
     Inspect,
     Recheck,
+    Console,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +258,7 @@ impl Channel {
         let action = match action {
             Action::Inspect => "inspect",
             Action::Recheck => "recheck",
+            Action::Console => "console",
         };
         let bytes =
             line(&json!({"seq":io.sent,"action":action,"body":{}}), 16383).map_err(|_| FAILED)?;
@@ -304,7 +306,19 @@ impl Channel {
                 Ok(Ok(true)) => {}
                 _ => return Err(FAILED),
             }
-            let (seq, response) = decode(&io.reading).ok_or(FAILED)?;
+            let (seq, response) = decode(&io.reading)
+                .or_else(|| {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Link {
+                        seq: u64,
+                        ok: bool,
+                        body: String,
+                    }
+                    let link: Link = serde_json::from_slice(&io.reading).ok()?;
+                    link.ok.then(|| (link.seq, Ok(Value::String(link.body))))
+                })
+                .ok_or(FAILED)?;
             io.reading.clear();
             if seq <= io.received || seq > io.sent {
                 return Err(FAILED);
@@ -333,10 +347,46 @@ impl Supervisor {
     }
 
     pub(crate) async fn manage(self: Arc<Self>, request: Request) -> Value {
+        if matches!(request.action, Action::Console) {
+            return Self::error(&request.id, FAILED);
+        }
         let response = self.read_directory(&request).await;
         match response {
-            Ok(body) => json!({"id":request.id,"ok":true,"body":body}),
+            Ok(body) if body.is_object() => json!({"id":request.id,"ok":true,"body":body}),
+            Ok(_) => Self::error(&request.id, FAILED),
             Err(code) => Self::error(&request.id, code),
+        }
+    }
+
+    pub(crate) async fn manage_in_guest(
+        self: Arc<Self>,
+        request: Request,
+        desktop: Arc<crate::linux::desktop::Desktop>,
+    ) -> Value {
+        if !matches!(request.action, Action::Console) {
+            return self.manage(request).await;
+        }
+        let open = async {
+            if request.plugin_id != "magpie" {
+                return None;
+            }
+            let Value::String(link) = self.read_directory(&request).await.ok()? else {
+                return None;
+            };
+            let uid = self.target(&request)?.endpoint.uid;
+            let port = tokio::task::spawn_blocking(move || super::isolation::tcp_listener(uid))
+                .await
+                .ok()?
+                .ok()??;
+            let key = link.strip_prefix(&format!("http://127.0.0.1:{port}/?k="))?;
+            if !wire::hex(key, 32) || self.target(&request).is_none() {
+                return None;
+            }
+            desktop.open_in_browser(&link, false).await.ok()
+        };
+        match open.await {
+            Some(()) => json!({"id":request.id,"ok":true}),
+            None => Self::error(&request.id, FAILED),
         }
     }
 
@@ -351,7 +401,7 @@ impl Supervisor {
                 && *epoch.borrow()
         };
         let budget = match request.action {
-            Action::Inspect => 5,
+            Action::Inspect | Action::Console => 5,
             Action::Recheck => 10,
         };
         let result = channel

@@ -74,6 +74,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         format!("CCH_PLUGIN_ID={}", program.id),
         format!("CCH_PLUGIN_SOCKET={}", program.socket),
         format!("CCH_PLUGIN_DATA={home}"),
+        "CCH_CONSOLE=1".to_owned(),
     ]
     .map(CString::new)
     .into_iter()

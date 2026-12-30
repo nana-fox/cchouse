@@ -152,6 +152,10 @@ impl Desktop {
     }
 
     pub(crate) async fn open_url(&self, url: &str) -> io::Result<()> {
+        self.open_in_browser(url, true).await
+    }
+
+    pub(crate) async fn open_in_browser(&self, url: &str, allow_argv: bool) -> io::Result<()> {
         let user = Arc::clone(&self.user);
         let target = url.to_owned();
         open_url_with(
@@ -163,6 +167,9 @@ impl Desktop {
                     .map_err(io::Error::other)?
             },
             || {
+                if !allow_argv {
+                    return Err(io::Error::other("browser unavailable"));
+                }
                 let mut browser = build_chromium_fallback_command(&self.user, url)?;
                 let mut child = browser.spawn()?;
                 tokio::spawn(async move {

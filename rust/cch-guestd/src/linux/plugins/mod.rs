@@ -185,7 +185,11 @@ impl Supervisor {
             response["capabilities"]
                 .as_array_mut()
                 .expect("ping capabilities")
-                .extend([json!("plugin_host"), json!("plugin_manage_v1")]);
+                .extend([
+                    json!("plugin_host"),
+                    json!("plugin_manage_v1"),
+                    json!("plugin_console"),
+                ]);
         }
     }
 
@@ -728,17 +732,22 @@ impl Supervisor {
     async fn monitor(&self, id: &str, instance: &Instance, manifest: &Manifest) -> &'static str {
         let mut failures = 0;
         let mut running = false;
+        let console = id == "magpie" && manifest.args.iter().any(|x| x == "--cch-console");
         let mut checks = tokio::time::interval(Duration::from_millis(manifest.health.interval_ms));
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             checks.tick().await;
             let uid = instance.endpoint.uid;
-            match tokio::task::spawn_blocking(move || isolation::tcp_listener(uid)).await {
-                Ok(Ok(false)) => {}
-                _ => return "endpoint_unverified",
+            let Ok(Ok(port)) =
+                tokio::task::spawn_blocking(move || isolation::tcp_listener(uid)).await
+            else {
+                return "endpoint_unverified";
+            };
+            if port.is_some() != console && (running || port.is_some()) {
+                return "endpoint_unverified";
             }
             match forward::healthy(instance, &manifest.health.path).await {
-                Ok(true) => {
+                Ok(true) if !console || port.is_some() => {
                     failures = 0;
                     if !running {
                         self.status(id, Status::Running);

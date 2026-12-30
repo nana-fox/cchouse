@@ -378,7 +378,7 @@ final class GuestChannel {
         let interaction: Bool
         switch req {
         case .desktop(let request): interaction = request.interaction
-        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset,
+        case .pluginConsole, .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset,
              .clipboardImageBegin, .clipboardImageChunk, .clipboardImageCommit:
             interaction = true
         case .ping, .dropCaches, .shareFenceBegin, .shareFenceCommit, .syncBinds, .clipboardImageClear,

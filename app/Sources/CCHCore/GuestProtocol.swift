@@ -163,6 +163,7 @@ public enum GuestProtocol {
     public enum Request: Equatable, Sendable {
         case ping
         case pluginSync(GuestPluginProtocol.Sync)
+        case pluginConsole(String)
         case desktop(DesktopGuest.Request)
         case clipboardSet(String)
         case pasteText(String)
@@ -209,6 +210,7 @@ public enum GuestProtocol {
             switch self {
             case .ping: return "ping"
             case .pluginSync: return "plugin_sync"
+            case .pluginConsole: return "plugin_manage"
             case .desktop(let request): return request.op
             case .clipboardSet: return "clipboard_set"
             case .pasteText: return "paste_text"
@@ -312,6 +314,11 @@ public enum GuestProtocol {
             var obj: [String: Any] = ["id": id, "op": op]
             switch self {
             case .desktop: throw DesktopGuest.Code.invalidRequest
+            case .pluginConsole(let instance):
+                obj["plugin_id"] = "magpie"
+                obj["instance_id"] = instance
+                obj["action"] = "console"
+                obj["body"] = [String: String]()
             case .pluginSync(let sync):
                 guard sync.valid else { throw PluginJSON.Invalid.document }
                 obj["guestd_boot_id"] = sync.bootID

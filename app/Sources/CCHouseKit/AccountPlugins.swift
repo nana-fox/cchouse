@@ -229,7 +229,8 @@ final class AccountPlugins {
         let key = ProviderAccess.Key(runtime: ObjectIdentifier(runtime), vm: vm,
                                      connection: runtime.guest.connectionGeneration, network: network,
                                      route: revision, instance: instance, supported: peer.supportsManagement)
-        return ProviderAccess(key: key) { [proxy, gate] in
+        let console = peer.supportsConsole && (try? PluginArtifactStore.manifest(for: entry, in: runtime.paths).args.contains("--cch-console")) == true
+        return ProviderAccess(key: key, console: console) { [proxy, gate] in
             gate.forwardingIsCurrent(network) && proxy.revision(for: credential) == revision
         }
     }

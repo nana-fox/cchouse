@@ -12,6 +12,7 @@ public enum GuestPluginProtocol {
         public let generation: UInt64
         public let supportsSync: Bool
         public let supportsManagement: Bool
+        public let supportsConsole: Bool
 
         public init?(_ body: [String: SendableJSON]) {
             guard let boot = body["guestd_boot_id"]?.string, Self.validInstance(boot) else { return nil }
@@ -20,6 +21,7 @@ public enum GuestPluginProtocol {
             sweep = body["plugin_sweep_state"]?.string.flatMap(Sweep.init(rawValue:)) ?? .unknown
             generation = body["plugin_sync_generation"]?.uint64 ?? 0
             supportsManagement = host && body["capabilities"]?.strings?.contains("plugin_manage_v1") == true
+            supportsConsole = supportsManagement && body["capabilities"]?.strings?.contains("plugin_console") == true
             supportsSync = body["plugin_sync_generation"]?.uint64 != nil || host
         }
 

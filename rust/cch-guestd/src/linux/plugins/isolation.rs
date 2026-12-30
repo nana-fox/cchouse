@@ -361,7 +361,8 @@ fn verify_table(paths: &[CString], table: &[u8]) -> bool {
         })
 }
 
-pub(super) fn tcp_listener(uid: u32) -> io::Result<bool> {
+pub(super) fn tcp_listener(uid: u32) -> io::Result<Option<u16>> {
+    let mut port = None;
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let file = match File::open(path) {
             Ok(file) => file,
@@ -375,15 +376,24 @@ pub(super) fn tcp_listener(uid: u32) -> io::Result<bool> {
         if table.len() > 8 * 1024 * 1024 {
             return Err(safe::invalid());
         }
-        if table.lines().skip(1).any(|line| {
+        for line in table.lines().skip(1) {
             let mut fields = line.split_ascii_whitespace();
-            fields.nth(3) == Some("0A")
-                && fields.nth(3).and_then(|value| value.parse::<u32>().ok()) == Some(uid)
-        }) {
-            return Ok(true);
+            let addr = fields.nth(1).ok_or_else(safe::invalid)?;
+            if fields.nth(1) != Some("0A")
+                || fields.nth(3).and_then(|v| v.parse::<u32>().ok()) != Some(uid)
+            {
+                continue;
+            }
+            let Some(value) = addr.strip_prefix("0100007F:") else {
+                return Err(safe::invalid());
+            };
+            let p = u16::from_str_radix(value, 16).map_err(|_| safe::invalid())?;
+            if p == 0 || port.replace(p).is_some() {
+                return Err(safe::invalid());
+            }
         }
     }
-    Ok(false)
+    Ok(port)
 }
 
 #[cfg(test)]

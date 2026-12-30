@@ -111,7 +111,7 @@ impl Control {
             (&self.claude_status_run, &self.claude_status_slots),
             &self.state.plugins,
             Some(desktop),
-            Supervisor::manage,
+            |plugins, request| plugins.manage_in_guest(request, self.desktop.clone()),
             |request| {
                 let control = Arc::clone(&self);
                 async move { control.respond(request).await }
