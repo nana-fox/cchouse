@@ -612,7 +612,12 @@ impl Supervisor {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let (executable, manifest) = store.lock().unwrap().prepare(mount, &spec)?;
-            let (identity, home) = Identity::plugin(&spec.id)?;
+            let (identity, home) =
+                if spec.id == "magpie" && manifest.args.iter().any(|x| x == "--cch-console") {
+                    Identity::magpie().map_err(|_| "data_dir_invalid")?
+                } else {
+                    Identity::plugin(&spec.id)?
+                };
             Ok((executable, manifest, identity, home))
         })
         .await
@@ -694,6 +699,13 @@ impl Supervisor {
             .group
             .limits(&manifest.resources)
             .map_err(|_| "spawn_failed")?;
+        let mut masks = platform.masks.clone();
+        if spec.id == "magpie" && manifest.args.iter().any(|x| x == "--cch-console") {
+            masks.retain(|p| {
+                p.as_c_str() != c"/mnt/cchclaude"
+                    && p.as_bytes() != identity.home.as_os_str().as_encoded_bytes()
+            });
+        }
         let (child, startup) = launch::start(
             &instance.group,
             Program {
@@ -708,7 +720,7 @@ impl Supervisor {
                     .to_str()
                     .ok_or("spawn_failed")?,
                 identity: &identity,
-                masks: &platform.masks,
+                masks: &masks,
                 mask_source: c"tmpfs",
             },
         )
@@ -738,8 +750,9 @@ impl Supervisor {
         loop {
             checks.tick().await;
             let uid = instance.endpoint.uid;
+            let pid = console.then(|| instance.child.get().unwrap().pid);
             let Ok(Ok(port)) =
-                tokio::task::spawn_blocking(move || isolation::tcp_listener(uid)).await
+                tokio::task::spawn_blocking(move || isolation::tcp_listener(uid, pid)).await
             else {
                 return "endpoint_unverified";
             };

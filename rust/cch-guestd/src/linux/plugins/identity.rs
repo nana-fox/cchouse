@@ -37,6 +37,56 @@ impl Identity {
         Ok((identity, dir))
     }
 
+    pub fn magpie() -> io::Result<(Self, File)> {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let user = crate::linux::user::GuestUser::load()?;
+        let (uid, gid) = (user.uid(), user.gid());
+        if gid == 0 || !user.home.starts_with("/home") || user.home == Path::new("/home") {
+            return Err(safe::invalid());
+        }
+        let root = artifact::data_root()?;
+        let base = safe::ensure_dir(&root, c".user", 0, 0, 0o711, false)?;
+        let fresh = !safe::path(&base).join("magpie").try_exists()?;
+        let dir = safe::ensure_dir(&base, c"magpie", uid, gid, 0o700, false)?;
+        if fresh && safe::path(&root).join("magpie").try_exists()? {
+            let (old, _) = Self::plugin("magpie").map_err(|_| safe::invalid())?;
+            let path = old.home.join(".config/magpie");
+            if path.try_exists()? {
+                let src = safe::open_absolute(&path)?;
+                for name in [c"providers.json", c"providers.json.bak"] {
+                    let file = match safe::open_node(&src, name) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        other => other?,
+                    };
+                    let st = file.metadata()?;
+                    if !st.is_file() || st.uid() != old.uid || st.nlink() != 1 || st.len() > 8 << 20
+                    {
+                        return Err(safe::invalid());
+                    }
+                    let mut dst = File::options()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(safe::path(&dir).join(name.to_str().unwrap()))?;
+                    io::copy(&mut File::open(safe::path(&file))?, &mut dst)?;
+                    safe::checked(unsafe { libc::fchown(dst.as_raw_fd(), uid, gid) })?;
+                }
+            }
+        }
+        Ok((
+            Self {
+                name: user.name,
+                uid,
+                gid,
+                home: user.home,
+            },
+            dir,
+        ))
+    }
+
     pub fn probe() -> io::Result<Self> {
         let user = User::from_name("nobody")?.ok_or_else(safe::invalid)?;
         if user.uid.is_root() || user.gid.as_raw() == 0 {

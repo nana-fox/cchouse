@@ -349,6 +349,7 @@ fn verify_table(paths: &[CString], table: &[u8]) -> bool {
             entry.is_some_and(|entry| {
                 !entry.propagates
                     && (entry.fs != b"virtiofs"
+                        || entry.target == b"/mnt/cchclaude"
                         || paths.iter().any(|path| {
                             entry
                                 .target
@@ -361,7 +362,15 @@ fn verify_table(paths: &[CString], table: &[u8]) -> bool {
         })
 }
 
-pub(super) fn tcp_listener(uid: u32) -> io::Result<Option<u16>> {
+pub(super) fn tcp_listener(uid: u32, pid: Option<i32>) -> io::Result<Option<u16>> {
+    let mut sockets = std::collections::HashSet::new();
+    if let Some(pid) = pid {
+        for fd in fs::read_dir(format!("/proc/{pid}/fd"))? {
+            if let Ok(path) = fs::read_link(fd?.path()) {
+                sockets.insert(path);
+            }
+        }
+    }
     let mut port = None;
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let file = match File::open(path) {
@@ -383,6 +392,12 @@ pub(super) fn tcp_listener(uid: u32) -> io::Result<Option<u16>> {
                 || fields.nth(3).and_then(|v| v.parse::<u32>().ok()) != Some(uid)
             {
                 continue;
+            }
+            if pid.is_some() {
+                let inode = fields.nth(1).ok_or_else(safe::invalid)?;
+                if !sockets.contains(Path::new(&format!("socket:[{inode}]"))) {
+                    continue;
+                }
             }
             let Some(value) = addr.strip_prefix("0100007F:") else {
                 return Err(safe::invalid());

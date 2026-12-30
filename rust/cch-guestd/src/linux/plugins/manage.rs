@@ -373,11 +373,14 @@ impl Supervisor {
             let Value::String(link) = self.read_directory(&request).await.ok()? else {
                 return None;
             };
-            let uid = self.target(&request)?.endpoint.uid;
-            let port = tokio::task::spawn_blocking(move || super::isolation::tcp_listener(uid))
-                .await
-                .ok()?
-                .ok()??;
+            let instance = self.target(&request)?;
+            let uid = instance.endpoint.uid;
+            let pid = instance.child.get()?.pid;
+            let port =
+                tokio::task::spawn_blocking(move || super::isolation::tcp_listener(uid, Some(pid)))
+                    .await
+                    .ok()?
+                    .ok()??;
             let key = link.strip_prefix(&format!("http://127.0.0.1:{port}/?k="))?;
             if !wire::hex(key, 32) || self.target(&request).is_none() {
                 return None;

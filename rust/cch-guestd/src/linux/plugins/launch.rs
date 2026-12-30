@@ -65,7 +65,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
     let (log_read, log_write) = pipe()?;
     let null = File::open("/dev/null")?;
     let home = program.identity.home.to_str().ok_or_else(safe::invalid)?;
-    let environment = [
+    let mut environment = vec![
         "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
         format!("HOME={home}"),
         format!("USER={}", program.identity.name),
@@ -74,11 +74,15 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         format!("CCH_PLUGIN_ID={}", program.id),
         format!("CCH_PLUGIN_SOCKET={}", program.socket),
         format!("CCH_PLUGIN_DATA={home}"),
-        "CCH_CONSOLE=1".to_owned(),
-    ]
-    .map(CString::new)
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    ];
+    if program.id == "magpie" && program.args.iter().any(|x| x == "--cch-console") {
+        environment.push("CCH_CONSOLE=1".to_owned());
+        environment.push("XDG_CONFIG_HOME=/var/lib/cch-plugins/.user".to_owned());
+    }
+    let environment = environment
+        .into_iter()
+        .map(CString::new)
+        .collect::<Result<Vec<_>, _>>()?;
     let args = std::iter::once(program.id)
         .chain(program.args.iter().map(String::as_str))
         .map(CString::new)
