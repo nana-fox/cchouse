@@ -231,6 +231,13 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))), summary)
         fields["stashed_keys"] = []
         XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))), summary)
+        fields["model_action"] = "preserved"
+        XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))),
+                       summary + "\n已保留本机模型选择")
+        fields["model_action"] = "initialized"
+        XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))),
+                       summary + "\n已设置初始模型，可在 Claude Code 用 /model 更改")
+        fields["model_action"] = nil
         fields["stashed_keys"] = ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"]
         XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))),
                        summary + "\n已暂存 2 项模型设置，停止使用时自动还原：ANTHROPIC_DEFAULT_OPUS_MODEL、modelPicker")

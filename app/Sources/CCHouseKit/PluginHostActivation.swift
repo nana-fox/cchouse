@@ -57,10 +57,17 @@ enum HostPluginActivation {
     }
 
     static func endpoint(for reference: PluginHostActivation.Reference, in paths: CCHPaths) -> PluginHostActivation.Endpoint? {
-        guard case .available(let settings) = AccountPluginSettings.read(reference.account, in: paths),
+        try? checkedEndpoint(for: reference, in: paths)
+    }
+
+    /// At launch an unreadable credential does not prove that a connection was revoked.
+    static func checkedEndpoint(for reference: PluginHostActivation.Reference, in paths: CCHPaths) throws -> PluginHostActivation.Endpoint? {
+        let result = AccountPluginSettings.read(reference.account, in: paths)
+        if case .unreadable = result { throw PluginControlError.settingsUnreadable }
+        guard case .available(let settings) = result,
               settings.accountInstanceUUID == reference.accountInstanceUUID,
               settings.plugins[reference.pluginID]?.enabled == true,
-              let credential = try? PluginSecrets(paths: paths).load(reference.account, plugin: reference.pluginID),
+              let credential = try PluginSecrets(paths: paths).load(reference.account, plugin: reference.pluginID),
               credential.accountInstanceUUID == reference.accountInstanceUUID,
               credential.tokenVersion == reference.tokenVersion else { return nil }
         return .init(port: credential.hostPort, token: credential.token)

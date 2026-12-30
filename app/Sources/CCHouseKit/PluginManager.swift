@@ -302,7 +302,8 @@ final class PluginManager {
         return entry
     }
 
-    typealias UseResult = (account: AccountID, waitingForVM: Bool, replacedLoopback: String?, stashedKeys: [String])
+    typealias UseResult = (account: AccountID, waitingForVM: Bool, replacedLoopback: String?, stashedKeys: [String],
+                           modelAction: PluginHostActivation.ModelAction?)
 
     /// Shared by the checkbox and control socket. No locks or edit permits survive an await.
     func use(_ id: String, selection: PluginAccountSelection, replacingLoopback expected: String? = nil,
@@ -365,7 +366,7 @@ final class PluginManager {
             let initial = AccountPluginSettings.read(account, in: paths)
             if case .available(let settings) = initial, settings.plugins[id]?.enabled == true {
                 if proof.active?.account == account, proof.active?.pluginID == id {
-                    return (account, false, nil, [])
+                    return (account, false, nil, [], nil)
                 }
             } else {
                 let change = try beginChange(id, selection: selection, action: .enable(hostUse: true))
@@ -410,7 +411,7 @@ final class PluginManager {
                     throw error
                 }
             }
-            let modelID = try PluginConnectionTest.chooseModel(await request(nil, seconds: 5))
+            let modelID = try PluginConnectionTest.chooseModel(await request(nil, seconds: 5), preference: proof.preference)
             try PluginConnectionTest.verifyAnswer(await request(modelID, seconds: 15))
 
             // The main actor serializes account edits. Taking an edit permit here would revoke
@@ -427,7 +428,7 @@ final class PluginManager {
                 let result = try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
                                                 lookup: lookup, replacingLoopback: expected,
                                                 verified: (proof, modelID), validate: validate)
-                return (account, false, result.replacedLoopback, result.stashedKeys)
+                return (account, false, result.replacedLoopback, result.stashedKeys, proof.preference.action(for: modelID))
             }
         } catch let reason as PluginHostActivation.Failure {
             let port = try? PluginSecrets(paths: paths).load(account, plugin: id)?.hostPort
@@ -607,9 +608,9 @@ final class PluginManager {
         }
         if case .failure(let failure) = HostPluginActivation.automaticRestore({
             try store.hostActivation.unuseInvalid { reference in
-                if let library = store.pluginLibrary,
-                   !library.plugins.contains(where: { $0.id == reference.pluginID && $0.state == .installed }) { return nil }
-                return HostPluginActivation.endpoint(for: reference, in: store.paths)
+                guard let library = store.pluginLibrary else { throw PluginControlError.settingsUnreadable }
+                guard library.plugins.contains(where: { $0.id == reference.pluginID && $0.state == .installed }) else { return nil }
+                return try HostPluginActivation.checkedEndpoint(for: reference, in: store.paths)
             }
         }) { failures.append(failure) }
     }

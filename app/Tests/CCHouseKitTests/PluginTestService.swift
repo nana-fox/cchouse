@@ -18,6 +18,7 @@ final class PluginTestService: @unchecked Sendable {
 
     struct Reply {
         var models = PluginTestService.models
+        var expectedProbeModel = "claude-sonnet-4-6"
         var listCode = 200
         var answer = PluginTestService.answer
         var code = 200
@@ -158,7 +159,7 @@ final class PluginTestService: @unchecked Sendable {
             guard case .length(let n) = try PluginHTTP.Framing(headers) else { return XCTFail() }
             let body = try reader.readExactly(n, by: deadline)
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-            XCTAssertEqual(request["model"] as? String, "claude-sonnet-4-6")
+            XCTAssertEqual(request["model"] as? String, lock.withLock { response.expectedProbeModel })
             XCTAssertEqual(request["stream"] as? Bool, true)
             let tools = request["tools"] as? [[String: Any]]
             hasTools = tools?.isEmpty == false

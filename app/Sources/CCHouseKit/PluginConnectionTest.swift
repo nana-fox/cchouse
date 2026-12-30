@@ -5,7 +5,7 @@ import Foundation
 /// A single, explicitly requested test. No system proxy, URL cache, redirects or retries.
 struct PluginConnectionTest: Sendable {
     enum Failure: Error {
-        case stopped, offline, inactive, changed, interrupted, empty, unsupported, noMatch, invalidReply, timeout
+        case stopped, offline, inactive, changed, interrupted, empty, unsupported, noMatch, incompatibleModel, invalidReply, timeout
         case http(Int, PluginHTTP.Unavailable?)
 
         var message: String {
@@ -18,6 +18,7 @@ struct PluginConnectionTest: Sendable {
             case .empty: return "扩展没有可用模型，请先检查服务配置"
             case .unsupported: return "扩展不支持查询模型列表"
             case .noMatch: return "列表中没有匹配的 Claude 模型"
+            case .incompatibleModel: return "无法确认扩展支持本机模型，原连接未变。请在 Claude Code 用 /model 改选，或检查 ANTHROPIC_MODEL。"
             case .invalidReply: return "扩展没有返回完整回答"
             case .timeout: return "测试超时，请检查扩展和网络"
             case .http(_, let reason?): return "503 · \(reason.message)"
@@ -140,7 +141,7 @@ struct PluginConnectionTest: Sendable {
         }
     }
 
-    static func chooseModel(_ data: Data) throws -> String {
+    static func chooseModel(_ data: Data, preference: PluginHostActivation.ModelPreference? = nil) throws -> String {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["error"] == nil,
               let rows = object["data"] as? [[String: Any]] else { throw Failure.unsupported }
         guard !rows.isEmpty else { throw Failure.empty }
@@ -157,6 +158,16 @@ struct PluginConnectionTest: Sendable {
             guard version.count <= 2 else { return nil }
             let rank = [version.first ?? 0, version.dropFirst().first ?? 0, dated ? (numbers.last ?? 0) : 0]
             return (id, String(family), rank)
+        }
+        if let preference {
+            if preference.hasSelection || !preference.canInitialize {
+                guard let match = candidates.first(where: { preference.accepts($0.0) }) else {
+                    throw Failure.incompatibleModel
+                }
+                return match.0
+            }
+            let defaultID = PluginHostActivation.ModelPreference.defaultID
+            if candidates.contains(where: { $0.0 == defaultID }) { return defaultID }
         }
         for family in ["sonnet", "haiku", "opus", "fable"] {
             let matches = candidates.filter { $0.1 == family }

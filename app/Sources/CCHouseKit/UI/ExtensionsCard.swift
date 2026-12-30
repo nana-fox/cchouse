@@ -699,7 +699,8 @@ private struct ExtensionRow: View {
         do {
             let result = try await model.plugins.use(id, selection: selection, replacingLoopback: expected)
             let feedback = HostConnectConfirmationSpec.feedback(switchedFrom: switchedFrom,
-                                                                 backedUp: result.replacedLoopback != nil || !result.stashedKeys.isEmpty)
+                                                                 backedUp: result.replacedLoopback != nil || !result.stashedKeys.isEmpty,
+                                                                 modelAction: result.modelAction)
             flash(feedback.message, seconds: feedback.seconds)
         } catch is CancellationError {
             return

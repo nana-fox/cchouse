@@ -17,7 +17,8 @@ public enum PluginCommand: Equatable {
       cch plugin ls                                   列出已安装扩展与各环境状态（也可用 cch p ls）
       cch plugin on <扩展> [-a <环境 ID>]             启用扩展并显示回环地址（-a 可放在扩展前或后）
       cch plugin off <扩展> [-a <环境 ID>]            停用扩展
-      cch plugin use <扩展> [-a <环境 ID>] [--force]  测试并接入本机 Claude Code，会发一条短消息，可能计费（--force 备份并替换已设置的本机地址）
+      cch plugin use <扩展> [-a <环境 ID>] [--force]  测试并接入本机 Claude Code，新接入或切换时会发一条短消息，可能计费（--force 备份并替换已设置的本机地址）
+        保留兼容的本机模型选择。可在 Claude Code 用 /model 改选。
       cch plugin unuse                                还原本机 Claude Code 设置
       cch plugin add <本地包路径>                     安装本地扩展包（.tar.gz）
       cch plugin rm <扩展>                            从扩展库卸载
@@ -162,6 +163,11 @@ public enum PluginCommand: Equatable {
                   let waiting = response.waitingForVM else { throw invalid }
             let notice = waiting ? "（开机后生效）" : ""
             var lines = ["本机 Claude Code 已配置为使用 \(account.rawValue) 的 \(id)\(notice)"]
+            switch response.modelAction {
+            case .preserved: lines.append("已保留本机模型选择")
+            case .initialized: lines.append("已设置初始模型，可在 Claude Code 用 /model 更改")
+            case nil: break
+            }
             if let replaced = response.replacedLoopback {
                 lines.append("已备份原 \(PluginHostActivation.Key.baseURL.rawValue)=\(replaced)，运行 cch plugin unuse 或停止使用时自动还原")
             }

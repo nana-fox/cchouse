@@ -15,6 +15,209 @@ final class PluginHostActivationTests: XCTestCase {
     private let firstEndpoint = PluginHostActivation.Endpoint(port: 41001, token: "cchp_" + String(repeating: "A", count: 43))
     private let secondEndpoint = PluginHostActivation.Endpoint(port: 41002, token: "cchp_" + String(repeating: "B", count: 43))
 
+    // Construct v3 independently of the current writer so this still represents an upgrade
+    // when new activations stop writing a model digest.
+    private func installV3(_ fixture: Fixture, forced: String?, preference: String?) throws {
+        var record = try legacyState(fixture, first, firstEndpoint, previous: [api: "example"])
+        record["version"] = 3
+        record["model_digest"] = try digest("claude-sonnet-5-6")
+        record["stash"] = ["env": ["ANTHROPIC_MODEL": "old/route", "ANTHROPIC_DEFAULT_OPUS_MODEL": "old/opus"],
+                           "settings": ["modelPicker": ["old/opus"]]] as [String: Any]
+        var env = [base: firstEndpoint.baseURL, auth: firstEndpoint.token]
+        env["ANTHROPIC_MODEL"] = forced
+        var doc: [String: Any] = ["env": env, "theme": "dark"]
+        doc["model"] = preference
+        try fixture.writeSettings(doc)
+        try writeState(fixture, record)
+    }
+
+    func testV3LaunchRecoveryReleasesOnlyUnchangedProbeModel() throws {
+        let opus = "claude-opus-5-6"
+        for value in ["claude-sonnet-5-6", "manual", nil] {
+            try withFixture { fixture in
+                try installV3(fixture, forced: value, preference: opus)
+                let host = fixture.activation
+                for _ in 0..<2 {
+                    XCTAssertNil(try host.unuseInvalid(lookup: endpoint(for:)))
+                    XCTAssertEqual(try host.active(lookup: endpoint(for:)), first)
+                    let env = try fixture.readSettingsEnv()
+                    XCTAssertEqual(env["ANTHROPIC_MODEL"] as? String, value == "manual" ? value : nil)
+                    XCTAssertNil(env["ANTHROPIC_DEFAULT_OPUS_MODEL"])
+                    XCTAssertNil(try fixture.readSettings()["modelPicker"])
+                    XCTAssertEqual(try fixture.readSettings()["model"] as? String, opus)
+                    XCTAssertNil(try fixture.readState()["model_digest"])
+                }
+                try host.unuse()
+                let env = try fixture.readSettingsEnv()
+                XCTAssertEqual(env[api] as? String, "example")
+                XCTAssertNil(env[base])
+                XCTAssertTrue(env[auth] == nil)
+                XCTAssertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL"] as? String, "old/opus")
+                XCTAssertEqual(try fixture.readSettings()["modelPicker"] as? [String], ["old/opus"])
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, opus)
+                XCTAssertEqual(try fixture.readSettings()["theme"] as? String, "dark")
+                let expected = value == "claude-sonnet-5-6" ? "old/route" : value
+                XCTAssertEqual(env["ANTHROPIC_MODEL"] as? String, expected)
+            }
+        }
+    }
+
+    func testV3MigrationResumesEitherSideOfRenameAndHonorsAnEditor() throws {
+        for renamed in [false, true] {
+            try withFixture { fixture in
+                try installV3(fixture, forced: "claude-sonnet-5-6", preference: "opus")
+                let host = fixture.activation
+                let file = fixture.paths.pluginHostActivationFile
+                let pending: Data
+                if renamed {
+                    var captured: Data?
+                    let writer = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                        captured = try Data(contentsOf: file)
+                    }
+                    try writer.unuseInvalid(lookup: endpoint(for:))
+                    pending = try XCTUnwrap(captured)
+                } else {
+                    pending = try stopBeforeRename(fixture) { writer in
+                        try writer.unuseInvalid(lookup: endpoint(for:))
+                    }
+                }
+                try FileOps.writeAtomically(pending, to: file, mode: 0o600)
+                var doc = try fixture.readSettings()
+                doc["model"] = "sonnet"
+                try JSONSerialization.data(withJSONObject: doc).write(to: fixture.settings, options: .atomic)
+                XCTAssertEqual(host.snapshot(lookup: endpoint(for:)).recovery, .pending)
+                XCTAssertTrue(try Data(contentsOf: file) == pending)
+                try host.unuseInvalid(lookup: endpoint(for:))
+                XCTAssertEqual(host.snapshot(lookup: endpoint(for:)).ownership, .verified)
+                XCTAssertNil(try fixture.readState()["pending"])
+                XCTAssertNil(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"])
+                XCTAssertEqual(try stagedFiles(fixture), [])
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, "sonnet")
+                try host.unuse()
+                XCTAssertEqual(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"] as? String, "old/route")
+            }
+        }
+    }
+
+    func testV3MigrationSerializesOfflineUnuse() throws {
+        try withFixture { fixture in
+            try installV3(fixture, forced: "claude-sonnet-5-6", preference: "opus")
+            let started = DispatchSemaphore(value: 0)
+            let finished = DispatchSemaphore(value: 0)
+            let writer = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                DispatchQueue.global().async {
+                    started.signal()
+                    defer { finished.signal() }
+                    do { _ = try fixture.activation.unuse() }
+                    catch { XCTFail("Offline unuse failed: \(error)") }
+                }
+                XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+                XCTAssertEqual(finished.wait(timeout: .now() + 0.05), .timedOut)
+            }
+            try writer.unuseInvalid(lookup: endpoint(for:))
+            XCTAssertEqual(finished.wait(timeout: .now() + 3), .success)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+            XCTAssertEqual(try fixture.readSettings()["model"] as? String, "opus")
+            XCTAssertEqual(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"] as? String, "old/route")
+            XCTAssertTrue(try fixture.readSettingsEnv()[auth] == nil)
+        }
+    }
+
+    func testV3MigrationRequiresOwnershipAndRejectsLateEdit() throws {
+        try withFixture { fixture in
+            try installV3(fixture, forced: "claude-sonnet-5-6", preference: nil)
+            let file = fixture.paths.pluginHostActivationFile
+            let state = try Data(contentsOf: file)
+            let original = try Data(contentsOf: fixture.settings)
+            XCTAssertThrowsError(try fixture.activation.unuseInvalid { _ in throw PluginHostActivation.Failure.io })
+            XCTAssertTrue(try Data(contentsOf: file) == state)
+            XCTAssertTrue(try Data(contentsOf: fixture.settings) == original)
+            var changed = try fixture.readSettingsEnv()
+            changed[base] = "http://127.0.0.1:41009"
+            try fixture.writeSettings(["env": changed])
+            let partial = try Data(contentsOf: fixture.settings)
+            XCTAssertThrowsError(try fixture.activation.unuseInvalid(lookup: endpoint(for:)))
+            XCTAssertTrue(try Data(contentsOf: fixture.settings) == partial)
+            try original.write(to: fixture.settings)
+            let writer = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                var doc = try fixture.readSettings()
+                doc["model"] = "opus"
+                try fixture.writeSettings(doc)
+            }
+            XCTAssertThrowsError(try writer.unuseInvalid(lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .changed)
+            }
+            XCTAssertTrue(try Data(contentsOf: file) == state)
+            try fixture.activation.unuseInvalid(lookup: endpoint(for:))
+            XCTAssertEqual(try fixture.readSettings()["model"] as? String, "opus")
+            XCTAssertNil(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"])
+        }
+    }
+
+    func testInitialModelCannotBeMisreadAsV3OrResurrectedAfterDeletion() throws {
+        try withFixture { fixture in
+            let host = fixture.activation
+            let proof = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+            try host.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), verified: (proof, "claude-sonnet-5-6"))
+            let v4 = try fixture.readState()
+            XCTAssertEqual(v4["version"] as? Int, 4)
+            XCTAssertNil(v4["model_digest"])
+            XCTAssertEqual(v4["initial_model_digest"] as? String, try digest("claude-sonnet-5-6"))
+            for version in 1...3 {
+                var invalid = v4
+                invalid["version"] = version
+                try writeState(fixture, invalid)
+                XCTAssertThrowsError(try host.unuse())
+            }
+            try writeState(fixture, v4)
+            var doc = try fixture.readSettings()
+            doc["model"] = nil
+            try fixture.writeSettings(doc)
+            let retry = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+            XCTAssertFalse(retry.preference.canInitialize)
+            XCTAssertFalse(retry.preference.accepts("claude-sonnet-5-6"))
+            try host.use(second, endpoint: secondEndpoint, lookup: endpoint(for:), verified: (retry, "claude-opus-5-6"))
+            XCTAssertNil(try fixture.readSettings()["model"])
+            try host.unuse()
+            XCTAssertNil(try fixture.readSettings()["model"])
+        }
+    }
+
+    func testV3SwitchKeepsNewCompatiblePreferenceAndRestoresOldRoute() throws {
+        try withFixture { fixture in
+            let opus = "claude-opus-5-6"
+            try installV3(fixture, forced: "claude-sonnet-5-6", preference: opus)
+            let host = fixture.activation
+            let proof = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+            try host.use(second, endpoint: secondEndpoint, lookup: endpoint(for:), verified: (proof, opus))
+            XCTAssertEqual(try host.active(lookup: endpoint(for:)), second)
+            XCTAssertEqual(try fixture.readSettings()["model"] as? String, opus)
+            XCTAssertNil(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"])
+            XCTAssertNil(try fixture.readSettingsEnv()["ANTHROPIC_DEFAULT_OPUS_MODEL"])
+            try host.unuse()
+            XCTAssertEqual(try fixture.readSettings()["model"] as? String, opus)
+            XCTAssertEqual(try fixture.readSettingsEnv()["ANTHROPIC_MODEL"] as? String, "old/route")
+        }
+    }
+
+    func testDisconnectDoesNotResurrectDeletedCompatiblePreference() throws {
+        try withFixture { fixture in
+            let host = fixture.activation
+            let opus = "claude-opus-5-6"
+            try fixture.writeSettings(["model": opus])
+            let proof = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+            try host.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), verified: (proof, opus))
+            var doc = try fixture.readSettings()
+            XCTAssertEqual(doc["model"] as? String, opus)
+            doc["model"] = "claude-sonnet-5-6"
+            try fixture.writeSettings(doc)
+            doc.removeValue(forKey: "model")
+            try fixture.writeSettings(doc)
+            try host.unuse()
+            XCTAssertNil(try fixture.readSettings()["model"])
+        }
+    }
+
     func testVerifiedSwitchRestoresOriginalModelAndPreservesEdits() throws {
         for edit in [false, true] {
             try withFixture { fixture in
@@ -24,20 +227,22 @@ final class PluginHostActivationTests: XCTestCase {
                 let a = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
                 try host.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), verified: (a, "tested-a"))
                 let state = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
-                XCTAssertEqual((try JSONSerialization.jsonObject(with: state) as? [String: Any])?["version"] as? Int, 3)
+                XCTAssertEqual((try JSONSerialization.jsonObject(with: state) as? [String: Any])?["version"] as? Int, 4)
                 let b = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
                 try host.use(second, endpoint: secondEndpoint, lookup: endpoint(for:), verified: (b, "tested-b"))
                 var env = try XCTUnwrap(fixture.readSettings()["env"] as? [String: String])
-                XCTAssertEqual(env[key], "tested-b")
+                XCTAssertNil(env[key])
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, "tested-b")
                 if edit {
                     env[key] = "manual"
-                    try fixture.writeSettings(["env": env])
-                    XCTAssertThrowsError(try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)) {
-                        XCTAssertEqual($0 as? PluginHostActivation.Failure, .modelChanged)
-                    }
+                    try fixture.writeSettings(["env": env, "model": "tested-b"])
+                    let edited = try host.prepareUse(lookup: endpoint(for:), replacingLoopback: nil)
+                    XCTAssertFalse(edited.preference.accepts("tested-b"))
+                    XCTAssertTrue(edited.preference.accepts("manual"))
                 }
                 let offline = PluginHostActivation(paths: fixture.paths, home: fixture.home)
                 XCTAssertEqual(try offline.unuse()?.keptKeys, edit ? [key] : [])
+                XCTAssertNil(try fixture.readSettings()["model"])
                 XCTAssertEqual(try fixture.readSettings()["env"] as? [String: String],
                                [key: edit ? "manual" : "original", api: "example"])
             }

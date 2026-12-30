@@ -639,7 +639,11 @@ struct HostConnectConfirmationSpec: Equatable {
         message = "新会话将使用环境「\(accountDisplayName)」的 \(pluginName)。测试会发一条短消息，可能计费。通过后备份原设置，断开后恢复。"
     }
 
-    static func feedback(switchedFrom: String?, backedUp: Bool) -> (message: String, seconds: Double) {
+    static func feedback(switchedFrom: String?, backedUp: Bool, modelAction: PluginHostActivation.ModelAction? = nil) -> (message: String, seconds: Double) {
+        if let modelAction {
+            let prefix = switchedFrom == nil ? "已接入" : "已切换接入"
+            return (prefix + (modelAction == .preserved ? "，保留本机模型" : "，可用 /model 改选"), 3)
+        }
         if let switchedFrom { return ("已从 \(switchedFrom) 切换接入", 1.5) }
         return backedUp ? ("已接入，原设置已备份", 3) : ("已接入本机 Claude Code", 1.5)
     }
