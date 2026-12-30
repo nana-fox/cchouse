@@ -488,10 +488,12 @@ private struct ExtensionRow: View {
                 hostAction(checkbox)
                     .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
             }
-            if detail, id == "magpie", let providers,
-               let source = rt.plugins.providerAccess(), source.matches(rt) {
-                MagpieConsoleRow(rt: rt, console: rt.plugins.console, source: source, display: providers.display)
-                    .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
+            if detail, let providers {
+                let source = rt.plugins.providerAccess()
+                if entry == nil || (id == "magpie" && source?.matches(rt) == true) {
+                    MagpieConsoleRow(rt: rt, console: rt.plugins.console, source: source, display: providers.display)
+                        .padding(.leading, iconSize + ExtensionRowMetrics.iconSpacing)
+                }
             }
             if let incident = rt.plugins.proxy.incident(id) {
                 Text("最近一次 \(incident.status) · \(incident.time.formatted(date: .omitted, time: .standard)) · \(incident.stage.rawValue) · \(incident.reason.message)")

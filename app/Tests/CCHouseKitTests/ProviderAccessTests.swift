@@ -66,6 +66,59 @@ final class ProviderAccessTests: XCTestCase {
         }
     }
 
+    func testConsoleChecksCapabilitiesAndIgnoresLateNavigation() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/cch-console-\(UUID().uuidString.prefix(12))")
+        defer { removeFixture(root) }
+        let (model, rt, entry) = try await fixture(at: root)
+        defer { model.shutdownControl() }
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: "demo"))
+        try await service.start(rt, entry: entry)
+        model.hostHooks.isAppActive = { true }
+        model.hostHooks.isMainWindowKey = { true }
+        model.tab = .overview
+        model.serviceID = "magpie"
+        let console = rt.plugins.console
+        let legacy = try XCTUnwrap(rt.plugins.providerAccess())
+        XCTAssertTrue(console.canReload(legacy.key.vm))
+        console.requestReload(legacy.key.vm)
+        XCTAssertTrue(console.canReload(legacy.key.vm))
+        XCTAssertFalse(console.canReload(UUID()))
+        console.open(legacy, in: rt, model: model)
+        XCTAssertFalse(rt.guest.hasPendingRequests)
+        XCTAssertEqual(ConsoleAction(supported: false, canUpgrade: true, opening: false, failure: nil), .restart)
+        XCTAssertEqual(ConsoleAction(supported: false, canUpgrade: false, opening: false, failure: nil), .upgradeSystem)
+        rt.plugins.receivePing(["guestd_boot_id": .string(String(repeating: "a", count: 32)),
+                                "plugin_sync_generation": .unsigned(1), "plugin_sweep_state": .string("clean"),
+                                "capabilities": .array([.string("plugin_host"), .string("plugin_web_v1")])],
+                               scheduleReconcile: false)
+        let source = try XCTUnwrap(rt.plugins.providerAccess())
+        for step in 0..<3 {
+            console.open(source, in: rt, model: model)
+            console.open(source, in: rt, model: model)
+            XCTAssertEqual(console.opening, source.key)
+            let frame = try await service.nextSync()
+            XCTAssertEqual(frame["op"] as? String, "plugin_web_open")
+            XCTAssertEqual(frame["instance_id"] as? String, source.key.instance)
+            if step == 1 {
+                model.serviceID = nil
+                model.serviceID = "magpie"
+            }
+            var reply: [String: Any] = ["id": try XCTUnwrap(frame["id"]), "ok": step != 0]
+            if step == 0 { reply["code"] = "unsupported" }
+            rt.guest.handle(try JSONSerialization.data(withJSONObject: reply))
+            for _ in 0..<100 where console.opening != nil { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertNil(console.opening)
+            XCTAssertEqual(model.visibleTab, step == 2 ? .browser : .overview)
+            if step == 0 {
+                XCTAssertEqual(ConsoleAction(supported: true, canUpgrade: false, opening: false,
+                                             failure: console.failure(for: source.key)), .update)
+            }
+        }
+        XCTAssertTrue(model.clipboardPaused.contains(rt.id))
+    }
+
     func testAcknowledgedInstallAndLiveRouteMustBothMatch() async throws {
         let root = URL(fileURLWithPath: "/private/tmp/cch-source-\(UUID().uuidString.prefix(12))")
         defer { removeFixture(root) }

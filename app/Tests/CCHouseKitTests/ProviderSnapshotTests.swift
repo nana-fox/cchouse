@@ -50,6 +50,21 @@ final class ProviderSnapshotTests: XCTestCase {
             let access = display.blocks(.init(isOn: false)) ? "识别到供应商后可接入。" : "照常"
             matrix += "| \(name) | \(display.title.isEmpty ? "—" : display.title) | \(display.subscriptionTitle ?? "—") | \(button) | \(display.notice ?? "—") | \(access) |\n"
         }
+        matrix += """
+
+        ## 控制台
+
+        | 情况 | 提示 |
+        | --- | --- |
+
+        """
+        let actions: [(String, ConsoleAction)] = [
+            ("打开控制台", .open), ("正在打开…", .opening), ("旧环境，可重启更新", .restart),
+            ("无法自动升级", .upgradeSystem), ("旧插件", .update), ("浏览器暂停", .failed(.paused)),
+            ("浏览器不可用", .failed(.browser)), ("网页端点不可用", .failed(.endpoint)),
+            ("实例已变", .failed(.stale)), ("忙", .failed(.busy))
+        ]
+        for (name, action) in actions { matrix += "| \(name) | \(action.hint) |\n" }
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../docs/ux/matrix/providers.md").standardizedFileURL
         if ProcessInfo.processInfo.environment["CCH_UPDATE_GOLDEN"] == "1" {
@@ -108,6 +123,8 @@ final class ProviderSnapshotTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.025))
         }
         XCTAssertTrue(labels.contains("Magpie"))
+        XCTAssertTrue(labels.contains("打开控制台"))
+        XCTAssertTrue(labels.contains(ConsoleAction.open.hint))
         XCTAssertTrue(labels.contains("未识别到 Claude 订阅"), "缺少插件的空状态")
         XCTAssertTrue(labels.contains("重新识别 Claude 订阅"), "缺少订阅重检按钮")
         XCTAssertFalse(labels.contains("运行中 · 示例环境"))

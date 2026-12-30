@@ -8,6 +8,17 @@ final class MagpieConsole: ObservableObject {
     @Published private(set) var opening: ProviderAccess.Key?
     @Published private var lastFailure: (ProviderAccess.Key, Failure)?
     private var task: Task<Void, Never>?
+    private var restartRequestedOn: UUID?
+
+    // A running VM can still have the previous guestd even on a current
+    // system disk. Only promise one reload when its capability is absent.
+    func canReload(_ vm: UUID) -> Bool {
+        restartRequestedOn == nil || restartRequestedOn == vm
+    }
+
+    func requestReload(_ vm: UUID) {
+        restartRequestedOn = vm
+    }
 
     func failure(for key: ProviderAccess.Key) -> Failure? {
         lastFailure?.0 == key ? lastFailure?.1 : nil
@@ -57,7 +68,7 @@ enum ConsoleAction: Equatable {
 
     var hint: String {
         switch self {
-        case .restart: "重启环境后可打开控制台"
+        case .restart: "请重启环境后再打开控制台"
         case .upgradeSystem: "请更新环境组件后再打开控制台"
         case .update, .failed(.unsupported): "更新 Magpie 后可打开控制台"
         case .failed(.paused): "浏览器已暂停，请在当前操作结束后重试"
@@ -74,18 +85,26 @@ struct MagpieConsoleRow: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var rt: AccountRuntime
     @ObservedObject var console: MagpieConsole
-    let source: ProviderAccess
+    let source: ProviderAccess?
     let display: ProviderDisplay
 
     var body: some View {
-        let supported = rt.plugins.supportsConsole
-        let action = ConsoleAction(supported: supported, canUpgrade: !supported && rt.canAutoUpgradeSystem,
-                                   opening: console.opening == source.key, failure: console.failure(for: source.key))
+        // Static card previews have no route or guest connection.
+        let supported = source == nil ? !display.environmentUnsupported : rt.plugins.supportsConsole
+        let reload = source.map { console.canReload($0.key.vm) } ?? display.canAutoUpgrade
+        let failure = source.flatMap { console.failure(for: $0.key) }
+        let action = ConsoleAction(supported: supported, canUpgrade: reload,
+                                   opening: source.map { console.opening == $0.key } ?? false,
+                                   failure: source == nil && display.unsupported ? .unsupported : failure)
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             switch action {
             case .restart:
                 if !display.environmentUnsupported {
-                    Button("重启") { model.restart(rt) }.buttonStyle(.ccLink)
+                    Button("重启") {
+                        guard let source, source.matches(rt) else { return }
+                        console.requestReload(source.key.vm)
+                        model.restart(rt)
+                    }.buttonStyle(.ccLink)
                 }
             case .upgradeSystem: EmptyView()
             case .update:
@@ -96,7 +115,7 @@ struct MagpieConsoleRow: View {
                 }
             case .open, .opening, .failed:
                 Button(action == .opening ? "正在打开…" : "打开控制台") {
-                    console.open(source, in: rt, model: model)
+                    if let source { console.open(source, in: rt, model: model) }
                 }
                 .buttonStyle(.overviewAction)
                 .disabled(console.opening != nil)
@@ -105,7 +124,7 @@ struct MagpieConsoleRow: View {
             Text(action.hint).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onChange(of: model.navigationGeneration) { _, _ in console.cancel(source.key) }
-        .onDisappear { console.cancel(source.key) }
+        .onChange(of: model.navigationGeneration) { _, _ in if let source { console.cancel(source.key) } }
+        .onDisappear { if let source { console.cancel(source.key) } }
     }
 }
