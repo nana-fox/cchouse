@@ -1,4 +1,5 @@
 import CCHCore
+import Darwin
 import Foundation
 
 struct PluginIndexState: Codable {
@@ -291,9 +292,16 @@ struct PluginRollbackStore: Codable, Sendable {
 
     static func read(_ lease: PluginArtifactStore.LibraryLease) throws -> Self {
         guard let data = try lease.directory.readPrivate(file, limit: PluginLibrary.maxBytes) else { return Self() }
-        let store = try PluginJSON.decode(Self.self, from: data, limit: PluginLibrary.maxBytes)
-        guard store.version == 1 else { throw PluginStoreError.settingsUnreadable }
-        return store
+        if let store = try? PluginJSON.decode(Self.self, from: data, limit: PluginLibrary.maxBytes),
+           store.version == 1 { return store }
+
+        // Only a complete, private read can establish invalid content. Keep the latest
+        // unreadable format under the same library lease before allowing a fresh record.
+        let fd = lease.directory.fd
+        guard renameat(fd, file, fd, "rollback.json.invalid") == 0, fsync(fd) == 0 else {
+            throw PluginStoreError.storeUnavailable
+        }
+        return Self()
     }
 
     func write(_ lease: PluginArtifactStore.LibraryLease) throws {

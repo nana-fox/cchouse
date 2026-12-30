@@ -28,7 +28,7 @@ impl Supervisor {
         }
         let spec = &request.item;
         let mut active = None;
-        let check = async {
+        let prepare = async {
             let disk = self
                 .disk_slot
                 .clone()
@@ -56,7 +56,7 @@ impl Supervisor {
                     return Err(UNCERTAIN);
                 }
             };
-            let instance = active.insert(Instance {
+            let instance: &Instance = active.insert(Instance {
                 id,
                 started_generation: 0,
                 group,
@@ -96,16 +96,18 @@ impl Supervisor {
             timeout(STARTUP, startup.confirm())
                 .await
                 .map_err(|_| UNCERTAIN)??;
-            tokio::select! {
-                biased;
-                _ = child.exited() => Ok(false),
-                result = check_health(instance, &manifest) => result,
-            }
+            Ok(async move {
+                tokio::select! {
+                    biased;
+                    _ = child.exited() => Ok(false),
+                    result = check_health(instance, &manifest) => result,
+                }
+            })
         };
         let result = tokio::select! {
             biased;
             _ = disconnected => Err(UNCERTAIN),
-            result = timeout(CHECK, check) => result.unwrap_or(Err(UNCERTAIN)),
+            result = check_until(Instant::now() + CHECK, prepare) => result,
         };
         self.collect.notify_one();
         // The deadline above cancels observation only. A response never certifies
@@ -126,6 +128,17 @@ impl Supervisor {
             Err(code) => Self::error(&request.id, code),
         }
     }
+}
+
+// Both phases share one deadline. Only a confirmed launch can fail the health check.
+async fn check_until<F: Future<Output = Result<bool, &'static str>>>(
+    deadline: Instant,
+    prepare: impl Future<Output = Result<F, &'static str>>,
+) -> Result<bool, &'static str> {
+    let probe = timeout_at(deadline, prepare)
+        .await
+        .map_err(|_| UNCERTAIN)??;
+    timeout_at(deadline, probe).await.unwrap_or(Ok(false))
 }
 
 #[derive(Default)]
@@ -196,6 +209,33 @@ async fn check_health(instance: &Instance, manifest: &Manifest) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deadline_distinguishes_unconfirmed_startup_from_unhealthy_process() {
+        let preparing = async {
+            std::future::pending::<()>().await;
+            Ok(async { Ok(true) })
+        };
+        let result = check_until(Instant::now(), preparing).await;
+        assert_eq!(result, Err(UNCERTAIN));
+
+        let delayed = |eventually_ready: bool| async move {
+            let mut health = Health::default();
+            for _ in 0..8 {
+                assert_eq!(health.observe(false), None);
+            }
+            if !eventually_ready {
+                std::future::pending::<()>().await;
+            }
+            assert_eq!(health.observe(true), None);
+            Ok(health.observe(true).unwrap())
+        };
+        let result = check_until(Instant::now(), async { Ok(delayed(false)) }).await;
+        assert_eq!(result, Ok(false));
+        let deadline = Instant::now() + CHECK;
+        let result = check_until(deadline, async { Ok(delayed(true)) }).await;
+        assert_eq!(result, Ok(true));
+    }
 
     #[test]
     fn slow_start_needs_two_adjacent_successes_and_three_failures_end_the_trial() {

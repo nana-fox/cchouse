@@ -844,6 +844,77 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testInvalidRollbackContentDoesNotBlockUpdate() async throws {
+        for content in ["{", #"{"version":1,"entries":[]}"#, #"{"version":2,"entries":{}}"#] {
+            let paths = try paths()
+            let artifacts = store(paths)
+            let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+            let model = try updateModel(in: paths)
+            defer { model.shutdownControl() }
+            let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+            let bytes = Data(content.utf8)
+            try artifacts.tryLibraryLock().directory.writePrivate(bytes, to: "rollback.json")
+            do {
+                let current = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+                let record = await manager.rollbackEntry(for: old.id)
+                XCTAssertEqual(record?.previous, old)
+                XCTAssertEqual(record?.replacedSHA256, current.sha256)
+                XCTAssertEqual(try Data(contentsOf: paths.pluginsDir.appendingPathComponent("rollback.json.invalid")), bytes)
+            } catch { XCTFail("Invalid sidecar blocked update: \(content), \(error)") }
+        }
+    }
+
+    @MainActor
+    func testLaunchPreservesOnlyLatestInvalidRollbackFile() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, _) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let directory = paths.pluginsDir
+        for content in ["{", #"{"version":2,"entries":{}}"#] {
+            let bytes = Data(content.utf8)
+            try artifacts.tryLibraryLock().directory.writePrivate(bytes, to: "rollback.json")
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertEqual(model.store.pluginLibrary?.plugins, [old])
+            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            XCTAssertEqual(names.filter { $0.hasPrefix("rollback.") }, ["rollback.json.invalid"])
+            XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("rollback.json.invalid")), bytes)
+            XCTAssertTrue(try PluginRollbackStore.read(artifacts.tryLibraryLock()).entries.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testUnreadableOrUnpreservableRollbackFileCannotBeOverwritten() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let file = paths.pluginsDir.appendingPathComponent("rollback.json")
+        let backup = paths.pluginsDir.appendingPathComponent("rollback.json.invalid")
+        let bytes = Data("{".utf8)
+        try artifacts.tryLibraryLock().directory.writePrivate(bytes, to: "rollback.json")
+        for mode in [mode_t(0o700), mode_t(0o600)] {
+            XCTAssertEqual(chmod(file.path, mode), 0)
+            if mode == 0o600 {
+                // The bytes are now known to be invalid, but renaming over a directory fails.
+                try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+            }
+            do {
+                try await manager.update(old.id, from: index, appVersion: "1.0.0")
+                XCTFail("An unpreserved sidecar cannot be overwritten")
+            } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion) }
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+            XCTAssertEqual(manager.library?.plugins, [old])
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        }
+    }
+
+    @MainActor
     func testInconclusiveRollbackReadSkipsSweepAndCanRetry() async throws {
         let paths = try paths()
         let artifacts = store(paths)
@@ -865,6 +936,7 @@ final class PluginArtifactStoreTests: XCTestCase {
             XCTAssertEqual(model.store.pluginLibrary?.plugins, [current])
             XCTAssertTrue(failures.isEmpty)
             XCTAssertEqual(try Data(contentsOf: sidecar), bytes)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginsDir.appendingPathComponent("rollback.json.invalid").path))
             XCTAssertTrue(try artifactExists(old.sha256, in: paths))
         }
         let recovered = await manager.rollbackEntry(for: old.id)
