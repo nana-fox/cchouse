@@ -705,6 +705,8 @@ impl Supervisor {
                 p.as_c_str() != c"/mnt/cchclaude"
                     && p.as_bytes() != identity.home.as_os_str().as_encoded_bytes()
             });
+            masks.push(CString::new(identity.home.join("share").as_os_str().as_encoded_bytes())
+                .map_err(|_| "data_dir_invalid")?);
         }
         let (child, startup) = launch::start(
             &instance.group,
