@@ -151,7 +151,7 @@ fn decode(bytes: &[u8]) -> Option<(u64, Response)> {
     }
     if shape["body"].is_string() {
         let link: Success<String> = serde_json::from_slice(bytes).ok()?;
-        return link.ok.then(|| (link.seq, Ok(Value::String(link.body))));
+        return link.ok.then_some((link.seq, Ok(Value::String(link.body))));
     }
     let rows = shape["body"]["providers"].as_array()?;
     if rows.len() > 32 || !rows.iter().all(|row| row.get("model_count").is_some()) {

@@ -614,7 +614,10 @@ impl Supervisor {
             let _permit = permit;
             let (executable, manifest) = store.lock().unwrap().prepare(mount, &spec)?;
             let (identity, home) = if spec.console {
-                if spec.id != "magpie" || !manifest.args.iter().any(|x| x == "--cch-console") {
+                if spec.id != "magpie"
+                    || !manifest.args.iter().any(|x| x == "--cch-console")
+                    || !manifest.args.iter().any(|x| x == "--cch-manage-v1")
+                {
                     return Err("manifest_invalid");
                 }
                 Identity::magpie().map_err(|_| "data_dir_invalid")?

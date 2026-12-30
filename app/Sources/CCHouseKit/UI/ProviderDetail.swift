@@ -277,6 +277,7 @@ struct ServiceDetail: View {
     static let consoleTitle = "打开控制台"
     static let consoleFailure = "无法打开控制台，请稍后再试。"
     @State private var failedInstance: String?
+    @State private var openingConsole: Task<Void, Never>?
 
     var body: some View {
         let candidate = id == "magpie" && selected ? access() : nil
@@ -292,13 +293,22 @@ struct ServiceDetail: View {
             ExtensionsCard(rt: rt, serviceID: id)
             if let source, source.console {
                 Button(Self.consoleTitle) {
+                    guard openingConsole == nil else { return }
                     failedInstance = nil
-                    rt.guest.send(.pluginConsole(source.key.instance), timeout: 10, admit: source.admit) { result in
-                        guard selected, source.matches(rt) else { return }
-                        if case .success = result { model.showGuestBrowser(for: rt) }
-                        else { failedInstance = source.key.instance }
+                    openingConsole = Task {
+                        defer { openingConsole = nil }
+                        do {
+                            try await rt.guest.openPluginConsole(source.key.instance, admit: source.admit)
+                            guard !Task.isCancelled, selected, source.matches(rt) else { return }
+                            model.showGuestBrowser(for: rt)
+                        } catch {
+                            guard !Task.isCancelled, selected, source.matches(rt) else { return }
+                            failedInstance = source.key.instance
+                        }
                     }
                 }
+                .disabled(openingConsole != nil)
+                .onDisappear { openingConsole?.cancel() }
                 if failedInstance == source.key.instance { Text(Self.consoleFailure) }
             }
         }

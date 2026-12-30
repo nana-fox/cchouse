@@ -116,7 +116,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
     } as i32;
     if pid == 0 {
         let mut status = status_write.as_raw_fd();
-        if !isolation::apply(program.masks, program.mask_source, &mut buffer) {
+        if !isolation::apply(program.masks, program.mask_source, &mut buffer, program.console) {
             fail(status, MASK_ERROR);
         }
         let mut exec = program.executable.as_raw_fd();

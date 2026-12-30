@@ -149,7 +149,8 @@ final class GuestChannel {
     private var splitter = LineSplitter()
     private var nextID = 1
     private var pending: [String: (Result<Body, Error>) -> Void] = [:]
-    private var providerResponses: [String: (Data) -> Void] = [:]
+    private var managementQueue: [DesktopDelivery] = []
+    private var managementResponses: [String: (Data, Bool) -> Void] = [:]
     private var desktopResponses: [String: DesktopGuest.Request] = [:]
     private weak var vm: VZVirtualMachine?
     private var attachment = UUID()
@@ -260,9 +261,9 @@ final class GuestChannel {
     func handle(_ line: Data) {
         switch GuestProtocol.decode(line: line) {
         case .response(let id, let ok, let body)?:
-            if let receive = providerResponses[id] {
+            if let receive = managementResponses[id] {
                 pending.removeValue(forKey: id)
-                receive(line)
+                receive(line, ok)
                 return
             }
             if let request = desktopResponses[id] {
@@ -424,11 +425,30 @@ final class GuestChannel {
 
     func providers(_ request: GuestPluginProtocol.Management, timeout: TimeInterval? = nil,
                    admit: @escaping @Sendable () -> Bool) async throws -> GuestPluginProtocol.Management.Directory {
+        try await manage(timeout: timeout ?? request.timeout, admit: admit, line: request.line) { bytes, id, _ in
+            try GuestPluginProtocol.Management.decode(bytes, id: id)
+        }
+    }
+
+    func openPluginConsole(_ instance: String, timeout: TimeInterval = 10,
+                           admit: @escaping @Sendable () -> Bool) async throws {
+        let request = GuestProtocol.Request.pluginConsole(instance)
+        try await manage(timeout: timeout, admit: admit, line: request.line) { _, _, ok in
+            guard ok else { throw GuestPluginProtocol.Management.Failure.unavailable }
+        }
+    }
+
+    private func manage<Reply: Sendable>(timeout: TimeInterval, admit: @escaping @Sendable () -> Bool,
+                                         line: (String) throws -> Data,
+                                         decode: @escaping (Data, String, Bool) throws -> Reply) async throws -> Reply {
         typealias Manage = GuestPluginProtocol.Management
-        // A committed read still occupies the plugin even if its view left.
-        // Keep its deadline and drain its response before starting the next one.
+        // The plugin accepts one request at a time. Drain committed requests even if
+        // the view left, and only start the next deadline once that request is sent.
         let original = generation
-        while !providerResponses.isEmpty {
+        let delivery = DesktopDelivery()
+        managementQueue.append(delivery)
+        defer { managementQueue.removeAll { $0 === delivery } }
+        while managementQueue.first !== delivery {
             try await Task.sleep(for: .milliseconds(50))
             guard generation == original, interactionsAllowed, admit() else { throw Manage.Failure.unavailable }
         }
@@ -436,22 +456,21 @@ final class GuestChannel {
         guard let writer, !writer.isCancelled, interactionsAllowed, admit() else { throw Manage.Failure.unavailable }
         let id = String(nextID)
         nextID += 1
-        let line = try request.line(id: id)
-        let delivery = DesktopDelivery()
+        let frame = try line(id)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
                 pending[id] = { [weak self] _ in
                     _ = delivery.cancelBeforeCommit()
-                    self?.providerResponses.removeValue(forKey: id)
+                    self?.managementResponses.removeValue(forKey: id)
                     continuation.resume(throwing: Manage.Failure.unavailable)
                 }
-                providerResponses[id] = { [weak self] bytes in
-                    self?.providerResponses.removeValue(forKey: id)
+                managementResponses[id] = { [weak self] bytes, ok in
+                    self?.managementResponses.removeValue(forKey: id)
                     guard !delivery.cancelBeforeCommit(), admit() else { continuation.resume(throwing: Manage.Failure.unavailable); return }
-                    continuation.resume(with: Result { try Manage.decode(bytes, id: id) })
+                    continuation.resume(with: Result { try decode(bytes, id, ok) })
                 }
-                enqueue(line, id: id, writer: writer, interaction: true, timeout: timeout ?? request.timeout,
+                enqueue(frame, id: id, writer: writer, interaction: true, timeout: timeout,
                         admit: { admit() && delivery.commit() })
             }
         } onCancel: {

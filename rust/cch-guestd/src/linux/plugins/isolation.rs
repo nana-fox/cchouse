@@ -96,7 +96,12 @@ pub(super) fn prepare(home: &Path) -> io::Result<Vec<CString>> {
 
 /// Between clone3 and execveat only raw syscalls and caller-owned buffers are
 /// used. This avoids inherited allocator/libc locks in the multithreaded daemon.
-pub(super) fn apply(paths: &[CString], source: &CStr, buffer: &mut [u8]) -> bool {
+pub(super) fn apply(
+    paths: &[CString],
+    source: &CStr,
+    buffer: &mut [u8],
+    allow_claude: bool,
+) -> bool {
     let private = unsafe {
         libc::unshare(libc::CLONE_NEWNS) == 0
             && libc::mount(
@@ -124,7 +129,7 @@ pub(super) fn apply(paths: &[CString], source: &CStr, buffer: &mut [u8]) -> bool
     let mut digits = [0; 20];
     let proc_id = mount_stat(c"/proc").map(|stat| decimal(stat.stx_mnt_id, &mut digits));
     proc_id.is_some_and(|id| filtered_proc(table, id))
-        && verify_table(paths, table)
+        && verify_table(paths, table, allow_claude)
         && paths.iter().all(|path| verify_mask(path, source, table))
 }
 
@@ -343,13 +348,13 @@ fn mount_stat(path: &CStr) -> Option<libc::statx> {
     (result == 0 && stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat)
 }
 
-fn verify_table(paths: &[CString], table: &[u8]) -> bool {
+fn verify_table(paths: &[CString], table: &[u8], allow_claude: bool) -> bool {
     !table.is_empty()
         && safe::mounts(table).all(|entry| {
             entry.is_some_and(|entry| {
                 !entry.propagates
                     && (entry.fs != b"virtiofs"
-                        || entry.target == b"/mnt/cchclaude"
+                        || (allow_claude && entry.target == b"/mnt/cchclaude")
                         || paths.iter().any(|path| {
                             entry
                                 .target
@@ -434,16 +439,23 @@ mod tests {
     fn mount_table_requires_private_propagation_and_covers_all_exports() {
         let masks = base_paths();
         let private = b"10 9 0:44 / /mnt/share/__cchouse_transfer__ ro,nosuid,nodev,noexec - virtiofs cchshare ro\n";
-        assert!(verify_table(&masks, private));
+        assert!(verify_table(&masks, private, false));
         let shared =
             b"10 9 0:44 / /mnt/share ro,nosuid,nodev,noexec shared:12 - virtiofs cchshare ro\n";
-        assert!(!verify_table(&masks, shared));
+        assert!(!verify_table(&masks, shared, false));
         let slave =
             b"10 9 0:44 / /mnt/share ro,nosuid,nodev,noexec master:12 - virtiofs cchshare ro\n";
-        assert!(!verify_table(&masks, slave));
+        assert!(!verify_table(&masks, slave, false));
         let unknown =
             b"10 9 0:44 / /mnt/share-elsewhere ro,nosuid,nodev,noexec - virtiofs cchshare ro\n";
-        assert!(!verify_table(&masks, unknown));
+        assert!(!verify_table(&masks, unknown, false));
+
+        let claude = b"10 9 0:45 / /mnt/cchclaude ro,nosuid,nodev - virtiofs cchclaude ro\n";
+        let mut unmasked = masks;
+        unmasked.retain(|path| path.as_c_str() != c"/mnt/cchclaude");
+        assert!(!verify_table(&unmasked, claude, false));
+        assert!(verify_table(&unmasked, claude, true));
+        assert!(!verify_table(&unmasked, unknown, true));
     }
 
     #[test]

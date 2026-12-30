@@ -423,7 +423,7 @@ struct ExtensionsSheet: View {
     @State private var confirmation: Confirmation?
 
     private enum Confirmation {
-        static let magpieNotice = "Magpie 以环境用户身份运行，能读取这个环境里的 Claude 登录信息和文件，不能直接访问 Mac 上的文件。"
+        static let magpieNotice = "Magpie 以环境用户身份运行，能读写这个环境里的 Claude 登录、设置和文件，不能直接访问 Mac 上的文件。"
         case installMagpie
         case remove(ExtensionsSheetSpec.Row, application: Bool, account: AccountRuntime?)
         case update(ExtensionsSheetSpec.Row, replacement: LocalReplacement?, running: Bool)

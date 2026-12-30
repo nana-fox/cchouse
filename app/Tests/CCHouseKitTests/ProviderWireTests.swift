@@ -133,6 +133,44 @@ final class ProviderWireTests: XCTestCase {
         XCTAssertEqual(answer.providers.count, 1)
     }
 
+    func testConsoleAndProviderQueriesShareOneQueueAndIndependentDeadlines() async throws {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail() }
+        let guest = GuestChannel(writer: SerialFDWriter(fd: fds[0], generation: 1))
+        defer { guest.close(); close(fds[0]); close(fds[1]) }
+        func receive(_ action: String) async throws {
+            for _ in 0..<100 where !guest.hasPendingRequests { try await Task.sleep(for: .milliseconds(5)) }
+            var poller = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
+            guard poll(&poller, 1, 1000) == 1 else { return XCTFail("missing request") }
+            var bytes = [UInt8](repeating: 0, count: 16384)
+            let n = read(fds[1], &bytes, bytes.count)
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(bytes.prefix(max(0, n)))) as? [String: Any])
+            XCTAssertEqual(obj["action"] as? String, action)
+        }
+        func stillWaiting(_ duration: Duration) async throws {
+            try await Task.sleep(for: duration)
+            var poller = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(poll(&poller, 1, 0), 0, "second request sent before first response")
+        }
+        let request = Manage(pluginID: "magpie", instanceID: instance, action: .recheck)
+        let prior = Task { try await guest.providers(request, admit: { true }) }
+        try await receive("recheck")
+        let console = Task { try await guest.openPluginConsole(instance, timeout: 1, admit: { true }) }
+        try await stillWaiting(.milliseconds(1100))
+        guest.handle(Data(valid.utf8))
+        _ = try await prior.value
+        try await receive("console")
+        let inspect = Manage(pluginID: "magpie", instanceID: instance, action: .inspect)
+        let next = Task { try await guest.providers(inspect, timeout: 0.25, admit: { true }) }
+        try await stillWaiting(.milliseconds(310))
+        guest.handle(Data(#"{"id":"2","ok":true}"#.utf8))
+        try await console.value
+        try await receive("inspect")
+        guest.handle(Data(valid.replacingOccurrences(of: #""id":"1""#, with: #""id":"3""#).utf8))
+        _ = try await next.value
+        XCTAssertFalse(guest.hasPendingRequests)
+    }
+
     func testQueuedTimeoutDoesNotCommitAfterRecovery() async throws {
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail() }
