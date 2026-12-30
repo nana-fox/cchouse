@@ -747,23 +747,24 @@ extension PluginManager {
             guard !model.isQuitting, let permit = runtime.beginPluginEdit(id) else { throw UpdateFailure.accountBusy }
             permits.append((runtime, permit))
         }
-        var stopping: [AccountPlugins] = []
+        var stopping: [(plugins: AccountPlugins, wasEnabled: Bool)] = []
         do {
             for (runtime, permit) in permits where runtime.vmState != .stopped {
+                let enabled: Bool
                 switch AccountPluginSettings.read(runtime.id, in: model.store.paths) {
                 case .unreadable: throw PluginControlError.settingsUnreadable
-                case .available(let settings) where settings.plugins[id]?.enabled == true: break
-                case .available, .missing:
-                    guard runtime.plugins.mayHaveStarted.contains(id) else { continue }
+                case .available(let settings): enabled = settings.plugins[id]?.enabled == true
+                case .missing: enabled = false
                 }
+                guard enabled || runtime.plugins.mayHaveStarted.contains(id) else { continue }
                 try Task.checkCancellation()
-                stopping.append(runtime.plugins)
+                stopping.append((runtime.plugins, enabled))
                 try await runtime.plugins.proveStopped(id, owner: permit, timeout: stopTimeout)
             }
             try Task.checkCancellation()
             guard !model.isQuitting else { throw PluginControlError.busy }
         } catch is CancellationError where Task.isCancelled {
-            let checks = stopping.map { $0.recoveryAfterCancelledStop(of: previous) }
+            let checks = stopping.compactMap { $0.plugins.recoveryAfterCancelledStop(of: previous, wasEnabled: $0.wasEnabled) }
             releasePermits()
             // Observe the regular reconciliation independently of the cancelled task.
             // A slow guest can still recover after we return the advisory.

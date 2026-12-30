@@ -257,7 +257,13 @@ private struct WorkspaceSidebar: View {
         }
         .onKeyPress(keys: [.return, .space], phases: .down) { key in
             guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
-            select(item)
+            // SwiftUI delivers these keys during a view update. Don't publish a tab change
+            // until it finishes, or override a newer navigation in the meantime.
+            let generation = model.navigationGeneration
+            DispatchQueue.main.async {
+                guard model.navigationGeneration == generation else { return }
+                select(item)
+            }
             return .handled
         }
         .listRowInsets(EdgeInsets(top: 1, leading: -8, bottom: 1, trailing: -8))

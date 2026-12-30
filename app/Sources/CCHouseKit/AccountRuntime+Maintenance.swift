@@ -6,6 +6,37 @@ import os
 // runs under one operation permit and leaves the disk claimed while its VM has not confirmed a stop.
 
 extension AccountRuntime {
+    enum SystemUpdateIssue: Equatable {
+        case diskMismatch, unreadable, pending, modified, macSpace, guestSpace, download, preparation, installation
+
+        static func failure(_ error: Error, beganTransaction: Bool) -> Self? {
+            switch error {
+            case is CancellationError: nil
+            case let url as URLError where url.code == .cancelled: nil
+            case AccountUpgrade.Outcome.guestSpace: .guestSpace
+            case ComponentDownloader.Failure.insufficientDiskSpace: .macSpace
+            case let posix as POSIXError where posix.code == .ENOSPC: .macSpace
+            case is URLError, ComponentDownloader.Failure.sourcesExhausted: .download
+            default: beganTransaction ? .installation : .preparation
+            }
+        }
+    }
+
+    enum BrowserUpdateIssue: Equatable {
+        case blocked, macSpace, guestSpace, preparation, installation
+
+        static func failure(_ error: Error, attempted: Bool) -> Self? {
+            switch error {
+            case is CancellationError: nil
+            case let url as URLError where url.code == .cancelled: nil
+            case AccountUpgrade.Outcome.guestSpace: .guestSpace
+            case ComponentDownloader.Failure.insufficientDiskSpace: .macSpace
+            case let posix as POSIXError where posix.code == .ENOSPC: .macSpace
+            default: attempted ? .installation : .preparation
+            }
+        }
+    }
+
     enum SystemUpgradeSkip: Equatable, Sendable {
         case modified
         case failed
@@ -33,6 +64,7 @@ extension AccountRuntime {
     }
 
     func clearUpgradeSkipForRetry() {
+        systemUpdateIssue = nil
         systemUpgradeSkip = nil
         upgradeRetryLock = nil
         upgradeModifiedPaths = []
@@ -65,17 +97,32 @@ extension AccountRuntime {
         return operation?.kind.status
     }
 
-    private func browserPlan(_ upgrade: AccountUpgrade, owner: OperationPermit) async throws -> AccountTxn.BrowserUpdate? {
+    private func browserPlan(_ upgrade: AccountUpgrade, owner: OperationPermit,
+                             candidate: inout AccountTxn.BrowserUpdate?) async throws -> AccountTxn.BrowserUpdate? {
+        let previous = browserUpdateIssue
+        browserUpdateIssue = nil
         guard let target = upgrade.browserTarget, let browserPackagesReady else { return nil }
         let disk = paths.disk(id)
         let before = config, identity = try ProvisioningMedia.fingerprint(disk)
         let actual = try await readBrowserVersion(disk)
         try Task.checkCancellation()
         let pair = actual.map { AccountTxn.BrowserUpdate(source: $0, target: target) }
-        guard let pair, pair.supported,
-              try await Task.detached(priority: .utility, operation: {
-                  try upgrade.browserAttempt(pair, record: false)
-              }).value, try await browserPackagesReady(upgrade) else {
+        // Only a stopped-disk reading proves there is a supported update. A config hint
+        // or a retry marker alone cannot tell us whether an earlier attempt failed.
+        var ready = false
+        if let pair, pair.supported {
+            candidate = pair
+            if try await Task.detached(priority: .utility, operation: {
+                try upgrade.browserAttempt(pair, record: false)
+            }).value {
+                ready = try await browserPackagesReady(upgrade)
+            } else if previous?.pair == pair {
+                browserUpdateIssue = previous
+            }
+        }
+        guard let pair, ready else {
+            // A hint-write error on a cache miss is not an installation failure.
+            candidate = nil
             try Task.checkCancellation()
             config = try store.recordInstalledBrowser(actual, before: before, disk: identity, owner: owner)
             return nil
@@ -98,7 +145,19 @@ extension AccountRuntime {
                              bootPurpose: VMBootPurpose,
                              completion: ((Result<Void, Error>) -> Void)?) -> Bool {
         guard !restorePending, registration.permitsDevice, registration.matchedRecord?.pending == nil,
-              let manifest = upgradeManifest() ?? browserManifest() else { return false }
+              let manifest = upgradeManifest() ?? browserManifest() else {
+            browserUpdateIssue = nil
+            systemUpdateIssue = nil
+            if !restorePending, let target = systemUpgradeTarget {
+                switch registration {
+                case .diskMismatch: systemUpdateIssue = (target, .diskMismatch)
+                case .unreadable: systemUpdateIssue = (target, .unreadable)
+                case .matched(let record) where record.pending != nil: systemUpdateIssue = (target, .pending)
+                case .absent, .matched: break
+                }
+            }
+            return false
+        }
         let upgrade = AccountUpgrade(manifest: manifest, paths: paths, id: id)
         let target = AccountUpgrade.systemTarget(for: config, manifest: manifest)
         let system = target.map { !isUpgradeLocked(for: $0) } ?? false
@@ -106,12 +165,17 @@ extension AccountRuntime {
         guard system || (browserPackagesReady != nil && upgrade.browserTarget != nil
                           && (!isUpgradeLocked(for: targetID) || systemUpgradeSkip == .modified)),
               let owner = beginOperation(.desktopApps) else { return false }
-        if system { clearUpgradeSkipForRetry() }
+        if system {
+            clearUpgradeSkipForRetry()
+            browserUpdateIssue = nil
+        }
         if let completion { upgradeWaiters.append(completion) }
         bootText = "正在启动…"
         vmState = .starting
         let task = Task { [self] in
             var failure: Error?
+            var preparationIssue: SystemUpdateIssue?
+            var candidate: AccountTxn.BrowserUpdate?
             var paused = false
             var modified = false
             var beganTransaction = false
@@ -127,7 +191,7 @@ extension AccountRuntime {
                     browser = nil
                     paused = try await !prepareUpgradePackages(upgrade)
                 } else {
-                    browser = try await browserPlan(upgrade, owner: owner)
+                    browser = try await browserPlan(upgrade, owner: owner, candidate: &candidate)
                     paused = browser == nil
                 }
                 if !paused {
@@ -158,6 +222,7 @@ extension AccountRuntime {
                 // Before the transaction, even a permanent download or cache
                 // failure only prevents maintenance. Boot the untouched disk
                 // after the usual recovery, ownership and cancellation checks.
+                preparationIssue = .failure(error, beganTransaction: false)
             } catch {
                 failure = error
             }
@@ -226,6 +291,10 @@ extension AccountRuntime {
                 lastError = error.description
                 complete(.failure(error))
             } else if system, let failure {
+                if let issue = SystemUpdateIssue.failure(failure, beganTransaction: beganTransaction),
+                   config.effectiveBaseDiskID != targetID {
+                    systemUpdateIssue = (targetID, issue)
+                }
                 switch failure {
                 case AccountUpgrade.Outcome.guestSpace:
                     upgradeRetryLock = .skipNextOrdinaryBoot(target: targetID, ordinaryBootActive: false)
@@ -242,10 +311,20 @@ extension AccountRuntime {
                 lastError = message
                 complete(.failure(RuntimeError(message)))
             } else {
+                // Report only after safe recovery. A committed update may have thrown during cleanup.
+                if let preparationIssue { systemUpdateIssue = (targetID, preparationIssue) }
+                if let candidate, !beganTransaction || config.browserVersion != candidate.target {
+                    if blocked {
+                        browserUpdateIssue = (candidate, .blocked)
+                    } else if let failure, let reason = BrowserUpdateIssue.failure(failure, attempted: browser != nil) {
+                        browserUpdateIssue = (candidate, reason)
+                    }
+                }
                 // A modified system file only rules out the full upgrade. After
                 // rollback, re-enter once with that path locked for this session.
                 let tryBrowser = system && modified
                 if tryBrowser {
+                    systemUpdateIssue = (targetID, .modified)
                     upgradeRetryLock = .lockedForSession(target: targetID)
                     systemUpgradeSkip = .modified
                 }
@@ -386,9 +465,8 @@ extension AccountRuntime {
         desktopApps.refreshRegistration()
         if let updated = result.0 {
             config = updated
-            systemUpgradeSkip = nil
-            upgradeRetryLock = nil
-            upgradeModifiedPaths = []
+            clearUpgradeSkipForRetry()
+            browserUpdateIssue = nil
             refreshRestoreMarkers()
         }
         if let error = result.1 { throw error }

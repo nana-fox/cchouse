@@ -221,6 +221,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var browserPackagesReady: ((AccountUpgrade) async throws -> Bool)?
     var readBrowserVersion: (URL) async throws -> String? = { try await LinuxBootFiles.browserVersion(on: $0) }
     var prepareUpgradePackages: (AccountUpgrade) async throws -> Bool = { _ in false }
+    // Session-only observations. Neither is an input to maintenance admission or retry policy.
+    @Published var systemUpdateIssue: (target: String, reason: SystemUpdateIssue)?
+    @Published var browserUpdateIssue: (pair: AccountTxn.BrowserUpdate, reason: BrowserUpdateIssue)?
     @Published var systemUpgradeSkip: SystemUpgradeSkip?
     @Published var upgradeModifiedPaths: [String] = []
     var upgradeTask: Task<Void, Never>? {

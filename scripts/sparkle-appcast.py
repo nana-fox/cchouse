@@ -280,6 +280,94 @@ def render_notes_html(raw_text: str) -> str:
     return rendered
 
 
+# The update feed screens descriptions for active content even when Sparkle
+# displays them as text. Check the final characters, without rewriting them.
+UNSAFE_TAG = re.compile(
+    r"<[\s\ufeff]*(?:/[\s\ufeff]*)?(script|iframe|frame|frameset|object|embed|applet|link|style|meta|"
+    r"base|form|svg|math|video|audio|source|track|picture|portal|img)(?=[\s\ufeff/>]|$)", re.I
+)
+RESOURCE_ATTRIBUTES = frozenset(
+    "src srcset poster background action formaction xlink:href ping codebase data lowsrc dynsrc longdesc".split()
+)
+TAG_START = re.compile(r"<[ \t\r\n\f]*[a-zA-Z0-9:-]+")
+# Consume quoted values whole (including '>') and stop at the first unquoted
+# '>' or end of input. A placeholder such as <env> has no attributes.
+TAG_TOKEN = re.compile(
+    r"""([^\t\r\n\f =>/]+)?[ \t\r\n\f]*=[ \t\r\n\f]*(?:"([^"]*)"?|'([^']*)'?|([^\t\r\n\f >]*))"""
+    r"""|([^\t\r\n\f =>/]+)|[ \t\r\n\f/]+|>"""
+)
+
+
+def _decode_reference(match: re.Match[str]) -> str:
+    # Numeric HTML references may omit ';'. CSS hex escapes use the same
+    # code points. Match just the named references used by the feed check.
+    if match.lastindex == 3:
+        return {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'",
+                "colon": ":", "tab": "\t", "newline": "\n"}[match[3].lower()]
+    digits = match[match.lastindex].lstrip("0")
+    if not digits or len(digits) > 7:
+        return ""
+    point = int(digits, 16 if match[1] else 10)
+    return chr(point) if point <= 0x10FFFF else ""
+
+
+def check_notes_text(text: str) -> None:
+    def reject(reason: str) -> None:
+        raise ValueError(f"release notes contain {reason}; rephrase the markup as plain text")
+
+    forbidden = UNSAFE_TAG.search(text)
+    if forbidden:
+        reject(f"a disallowed <{forbidden[1]}> tag")
+    pos = 0
+    while start := TAG_START.search(text, pos):
+        pos = start.end()
+        for token in TAG_TOKEN.finditer(text, pos):
+            pos = token.end()
+            if token[0] == ">":
+                break
+            assigned, double, single, unquoted, bare = token.groups("")
+            name = (assigned or bare).lower()
+            if not name:
+                continue
+            if re.fullmatch(r"on[a-z]+", name):
+                reject("an event handler attribute")
+            if name in RESOURCE_ATTRIBUTES:
+                reject(f"a resource attribute ({name})")
+            value = double or single or unquoted
+            decoded = re.sub(r"&#x([0-9a-f]+);?|&#([0-9]+);?|&(amp|lt|gt|quot|apos|colon|tab|newline);",
+                             _decode_reference, value, flags=re.I | re.ASCII)
+            compact = re.sub(r"[\x00-\x20]+", "", re.sub(r"^[\s\ufeff]+", "", decoded)).lower()
+            if name == "href" and compact and not compact.startswith(("https://", "#")):
+                reject("an href that requires https:// or a #fragment")
+            if name == "style":
+                css = re.sub(r"/\*.*?\*/", "", decoded, flags=re.S)
+                css = re.sub(r"\\([0-9a-fA-F]{1,6})[\s\ufeff]?", _decode_reference, css)
+                css = re.sub(r"\\(.)", r"\1", css)
+                css = re.sub(r"[\s\ufeff]", " ", css)
+                if re.search(r"\b(?:url|expression) *\(|@import\b|(?:\bbehavior|-moz-binding) *:", css, re.I | re.ASCII):
+                    reject("an active style attribute")
+                continue
+            if compact.startswith(("javascript:", "vbscript:", "data:")):
+                reject("an unsafe URI scheme")
+
+
+def render_notes_text(raw_text: str, version: str) -> str:
+    """Use Sparkle's native text view while retaining the existing Markdown sanitizer."""
+    rendered = render_notes_html(raw_text).replace("<br/>", "\n")
+    root = ET.fromstring(f"<body>{rendered}</body>")
+    blocks = []
+    for block in root:
+        if block.tag == "ul":
+            blocks.append("\n".join("• " + "".join(item.itertext()) for item in block))
+        else:
+            blocks.append("".join(block.itertext()))
+
+    # Sparkle interprets a leading HTTP(S) URL as a separate release notes link.
+    if not root[0].tag.startswith("h") or blocks[0].lower().startswith(("https://", "http://")):
+        blocks.insert(0, f"cchouse v{version}")
+    return "\n\n".join(blocks)
+
+
 def _format_qname(name: str) -> str:
     if name.startswith(SPARKLE_PREFIX):
         return f"sparkle:{name[len(SPARKLE_PREFIX):]}"
@@ -398,6 +486,12 @@ def load_previous_items(path: Path) -> tuple[list[ET.Element], int | None]:
             if not enclosure.attrib.get(attr):
                 raise ValueError(f"previous appcast item enclosure is missing {attr}")
         validate_official_enclosure_url(enclosure.attrib["url"], short_version)
+        # Also covers signed feeds reused on resume, after signature verification.
+        for desc in child.findall("description"):
+            if desc.get(f"{SPARKLE_PREFIX}format") == "plain-text":
+                if len(desc):
+                    raise ValueError("plain-text release notes must not contain nested XML elements")
+                check_notes_text(desc.text or "")
         items.append(child)
     return items, max_build
 
@@ -411,7 +505,7 @@ def build_new_item(
     ed_signature: str,
     min_system_version: str,
     phased_rollout: int | None,
-    description_html: str,
+    description_text: str,
     pub_date: str,
 ) -> ET.Element:
     item = ET.Element("item")
@@ -435,8 +529,9 @@ def build_new_item(
         rollout_el = ET.SubElement(item, f"{SPARKLE_PREFIX}phasedRolloutInterval")
         rollout_el.text = str(phased_rollout)
 
-    desc_el = ET.SubElement(item, "description")
-    desc_el.text = description_html
+    check_notes_text(description_text)
+    desc_el = ET.SubElement(item, "description", {f"{SPARKLE_PREFIX}format": "plain-text"})
+    desc_el.text = description_text
 
     ET.SubElement(
         item,
@@ -587,9 +682,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.notes_file is not None:
         if args.notes_file.is_symlink() or not args.notes_file.is_file():
             raise ValueError(f"--notes-file must be an existing regular file: {args.notes_file}")
-        description_html = render_notes_html(args.notes_file.read_text(encoding="utf-8"))
+        description_text = render_notes_text(args.notes_file.read_text(encoding="utf-8"), args.version)
     else:
-        description_html = f"<p>cchouse v{html.escape(args.version, quote=True)}</p>"
+        description_text = f"cchouse v{args.version}"
 
     previous_items: list[ET.Element] = []
     if args.previous_appcast is not None:
@@ -607,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
         ed_signature=args.ed_signature,
         min_system_version=args.min_system_version,
         phased_rollout=phased_rollout,
-        description_html=description_html,
+        description_text=description_text,
         pub_date=pub_date,
     )
 

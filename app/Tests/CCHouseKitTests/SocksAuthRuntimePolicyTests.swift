@@ -370,12 +370,23 @@ final class SocksAuthRuntimePolicyTests: XCTestCase {
         XCTAssertTrue(waitUntil { rt.lastSocksAuthRejection != nil })
         let firstSession = rt.lastSocksAuthRejection?.childSessionID
 
-        // 2nd attempt succeeds probe -> streak must be cleared even before .connected.
+        // Sample on main before setProxy can enqueue a gateway failure, which also clears the streak.
+        let clearedByProbe = AtomicBox<Bool?>(nil)
+        rt.onGatewaySetProxyForTesting = { [weak rt] _ in
+            DispatchQueue.main.async { [weak rt] in
+                guard let rt else { return }
+                clearedByProbe.current = rt.pendingConnectProbe != nil && rt.lastSocksAuthRejection == nil
+            }
+        }
         rt.connectNetwork(secret: secret, userInitiated: false)
-        XCTAssertTrue(waitUntil { launches.count == 2 && rt.lastSocksAuthRejection == nil && rt.upstream?.port == 18302 })
+        XCTAssertTrue(waitUntil {
+            launches.count == 2 && rt.lastSocksAuthRejection == nil && rt.upstream?.port == 18302
+                && clearedByProbe.current != nil
+        })
+        XCTAssertEqual(clearedByProbe.current, true)
 
-        // 3rd attempt rejects -> must be treated as 1st rejection again, NOT holdForUser.
-        rt.connectNetwork(secret: secret, userInitiated: false)
+        // Use the retry path to retire the previous gateway epoch without resetting the streak.
+        rt.reconnectNow(userInitiated: false)
         XCTAssertTrue(waitUntil {
             launches.count == 3 && rt.lastSocksAuthRejection != nil && rt.lastSocksAuthRejection?.childSessionID != firstSession
         })

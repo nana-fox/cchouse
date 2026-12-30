@@ -17,6 +17,58 @@ extension DesktopAppRegistration {
     }
 }
 
+/// Synthetic registrations on real temporary files. Only the old mount number is simulated.
+enum MaintenanceRegistrationSample: CaseIterable {
+    case legacyEmpty, legacyInstalled, movedEmpty, movedInstalled
+    case absent, sameVolume, replaced, corrupt, pending, movedPending
+
+    var admitsMaintenance: Bool {
+        switch self {
+        case .legacyEmpty, .legacyInstalled, .absent, .sameVolume: true
+        default: false
+        }
+    }
+
+    var canRequestGrant: Bool { self == .movedEmpty || self == .movedInstalled }
+
+    @MainActor
+    func prepare(_ rt: AccountRuntime) throws {
+        let paths = rt.paths, dir = paths.accountDir(rt.id), disk = paths.disk(rt.id)
+        let file = paths.accountDesktopAppsFile(rt.id)
+        defer { rt.desktopApps.refreshRegistration() }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        guard self != .absent else { return }
+        let live = try DesktopDiskIdentity(disk: disk)
+        let uuid = try XCTUnwrap(live.volume).uuidString
+        var record = DesktopAppRegistration(disk: live, neverAdmitted: self == .legacyEmpty || self == .movedEmpty)
+        if self == .legacyInstalled || self == .movedInstalled {
+            record.apps = [.init(version: "1.0.0", digest: String(repeating: "a", count: 64))]
+        }
+        if self == .pending || self == .movedPending {
+            record.pending = .init(jobID: DesktopGuest.newID(), kind: .install)
+        }
+        switch self {
+        case .absent: break
+        case .legacyEmpty, .legacyInstalled:
+            record.disk.volume = nil
+            try record.write(in: dir, root: paths.root)
+        case .movedEmpty, .movedInstalled, .movedPending, .sameVolume:
+            try record.writeRenumberedLegacy(to: file)
+            if self == .sameVolume {
+                XCTAssertEqual(setxattr(file.path, "com.cchouse.disk-volume-uuid", uuid, uuid.utf8.count, 0, 0), 0)
+            }
+        case .corrupt:
+            try FileOps.writeAtomically(Data("{".utf8), to: file, mode: 0o600)
+        case .pending, .replaced:
+            try record.write(in: dir, root: paths.root)
+            if self == .replaced {
+                try Data("replacement".utf8).write(to: disk, options: .atomic)
+                XCTAssertNotEqual(try DesktopDiskIdentity(disk: disk), live)
+            }
+        }
+    }
+}
+
 @MainActor
 final class DesktopDiskMismatchTests: XCTestCase {
     private func makeAccountFixture(

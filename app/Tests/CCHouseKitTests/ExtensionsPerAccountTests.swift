@@ -260,28 +260,31 @@ final class ExtensionsPerAccountTests: XCTestCase {
         window.clickOverview()
 
         for _ in 0..<6 {
-            window.press(.down)
+            await window.press(.down)
             XCTAssertEqual(model.tab, .overview)
             XCTAssertNil(model.serviceID)
             XCTAssertEqual(starts, 0, "Moving the focus must not start the environment")
         }
-        window.press(.enter)
+        await window.press(.enter)
         XCTAssertEqual(model.serviceID, services.last)
 
-        window.press(.up)
+        await window.press(.up)
         XCTAssertEqual(model.serviceID, services.last)
-        window.press(.space)
+        await window.press(.space)
         XCTAssertEqual(model.serviceID, services.first)
 
-        for _ in 0..<6 { window.press(.up) }
+        for _ in 0..<6 { await window.press(.up) }
         XCTAssertEqual(model.serviceID, services.first)
-        window.press(.enter)
+        await window.press(.enter)
         XCTAssertNil(model.serviceID)
         XCTAssertEqual(model.tab, .overview)
 
-        window.press(.down)
+        await window.press(.down)
         XCTAssertEqual(starts, 0)
-        window.press(.enter)
+        await window.press(.enter, beforeSettling: { model.setTab(.overview) })
+        XCTAssertEqual(model.tab, .overview)
+        XCTAssertEqual(starts, 0, "A superseded key press must not start the environment")
+        await window.press(.enter)
         XCTAssertEqual(model.tab, .browser)
         XCTAssertEqual(starts, 1, "Return enters like a click, including the start")
     }
@@ -306,19 +309,19 @@ final class ExtensionsPerAccountTests: XCTestCase {
         defer { window.close() }
         window.clickOverview()
 
-        for _ in 0..<4 { window.press(.down) }
+        for _ in 0..<4 { await window.press(.down) }
         model.setSidebarVisibility(false, for: .service(services[1]), in: rt)
         window.settle()
-        window.press(.enter)
+        await window.press(.enter)
         XCTAssertNil(model.serviceID, "The hidden row must not be entered")
         XCTAssertEqual(model.tab, .overview)
 
-        for _ in 0..<3 { window.press(.down) }
-        window.press(.enter)
+        for _ in 0..<3 { await window.press(.down) }
+        await window.press(.enter)
         XCTAssertEqual(model.serviceID, services[0], "The focus continues from the current page")
         _ = try await model.plugins.remove(services[0], from: target)
         window.settle()
-        window.press(.enter)
+        await window.press(.enter)
         XCTAssertNil(model.serviceID)
         XCTAssertEqual(model.tab, .overview)
     }
@@ -830,6 +833,7 @@ final class ExtensionsPerAccountTests: XCTestCase {
         try record.write(in: paths.accountDir(rt.id), root: paths.root)
         rt.desktopApps.refreshRegistration()
         let apps = model.extensionsCatalog.applications
+        await model.store.desktopCatalog.backgroundRefreshTask?.value
         apps.apply(index: try XCTUnwrap(model.store.desktopCatalog.index), hostVersion: "0.1.36")
         XCTAssertFalse(apps.hasCachedBundle)
         let row = try XCTUnwrap(apps.visibleSpec(for: rt)?.rows.first)
@@ -848,14 +852,15 @@ final class ExtensionsPerAccountTests: XCTestCase {
         let window = SidebarKeyWindow(model: model)
         defer { window.close() }
         window.clickOverview()
-        for _ in 0..<3 { window.press(.down) }
-        window.press(.enter)
+        for _ in 0..<3 { await window.press(.down) }
+        await window.press(.enter)
         XCTAssertEqual(model.visibleTab, .application)
         XCTAssertEqual(starts, 0)
         XCTAssertNil(model.desktopActions[ObjectIdentifier(rt)])
         XCTAssertNil(model.dialog)
-        model.desktopCoordinator.requestDesktopUpdate(rt)
+        try window.pressWorkspaceUpdate(model: model, rt: rt)
         guard case .desktopOpen(let prompt) = model.dialog else { return XCTFail("Expected update confirmation") }
+        XCTAssertTrue(prompt.runtime === rt)
         XCTAssertFalse(prompt.allowCurrent)
         XCTAssertEqual(prompt.currentVersion, "1.0")
         XCTAssertEqual(prompt.selection.app.version, "1:2.0~rc1-1")
@@ -1246,12 +1251,12 @@ final class ExtensionsPerAccountTests: XCTestCase {
         )
         let accepted = try model.store.desktopCatalog.artifacts.accept(env)
         model.store.desktopCatalog.reload()
-        guard cache else { return }
         Origin.set { req in
             if req.url?.lastPathComponent == dA + ".json" { return (200, [:], mA) }
             if req.url?.lastPathComponent == "index.json" { return (200, [:], env) }
             return (200, [:], Self.desktopArtifact)
         }
+        guard cache else { return }
         let sel = try model.store.desktopCatalog.artifacts.selection(index: accepted, baseDiskID: Self.diskA, hostVersion: "0.1.36")
         try await model.store.desktopCatalog.cache(sel)
     }
@@ -1389,6 +1394,31 @@ private final class SidebarKeyWindow {
 
     func close() { window.close() }
 
+    /// Exercise the actual button, including its visibility and action, without activating the app.
+    func pressWorkspaceUpdate(model: AppModel, rt: AccountRuntime) throws {
+        let selector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(selector, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(selector, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let host = NSHostingView(rootView: DesktopAppWorkspace(rt: rt).environmentObject(model))
+        window.setContentSize(NSSize(width: 720, height: 600))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        settle()
+        var buttons: [AnyObject] = []
+        func visit(_ node: AnyObject, depth: Int) {
+            guard depth < 40 else { return }
+            if node.accessibilityRole?() == .button, (node.accessibilityLabel?() ?? node.accessibilityTitle?()) == "更新…" {
+                buttons.append(node)
+            }
+            for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+        }
+        visit(host, depth: 0)
+        XCTAssertEqual(buttons.count, 1)
+        let button = try XCTUnwrap(buttons.first)
+        XCTAssertTrue(button.accessibilityPerformPress?() ?? false)
+        settle()
+    }
+
     func settle() {
         for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     }
@@ -1405,7 +1435,7 @@ private final class SidebarKeyWindow {
         settle()
     }
 
-    func press(_ key: Key) {
+    func press(_ key: Key, beforeSettling: () -> Void = {}) async {
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: key == .down || key == .up ? [.function, .numericPad] : [],
                                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -1413,6 +1443,11 @@ private final class SidebarKeyWindow {
                                                charactersIgnoringModifiers: key.characters, isARepeat: false,
                                                keyCode: key.rawValue) else { return XCTFail("key event") }
             window.sendEvent(event)
+        }
+        beforeSettling()
+        // A nested run loop alone cannot drain navigation queued on the main queue.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
         }
         settle()
     }

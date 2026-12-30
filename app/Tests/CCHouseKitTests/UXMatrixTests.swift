@@ -1430,6 +1430,33 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    func testOverviewMaintenanceMatrix() throws {
+        let rows = [
+            ("磁盘不符，可授权", OverviewSpec.systemUpdateNote(.diskMismatch, canGrant: true)),
+            ("磁盘不符，无授权入口", OverviewSpec.systemUpdateNote(.diskMismatch)),
+            ("登记不可读", OverviewSpec.systemUpdateNote(.unreadable)),
+            ("桌面操作未完成", OverviewSpec.systemUpdateNote(.pending)),
+            ("系统文件变更", OverviewSpec.systemUpdateNote(.modified)),
+            ("系统组件缺 Mac 空间", OverviewSpec.systemUpdateNote(.macSpace)),
+            ("系统组件缺环境空间", OverviewSpec.systemUpdateNote(.guestSpace)),
+            ("系统组件下载失败", OverviewSpec.systemUpdateNote(.download)),
+            ("系统组件准备失败", OverviewSpec.systemUpdateNote(.preparation)),
+            ("系统组件安装失败", OverviewSpec.systemUpdateNote(.installation)),
+            ("浏览器检查未通过", OverviewSpec.browserUpdateNote(.blocked)),
+            ("浏览器缺 Mac 空间", OverviewSpec.browserUpdateNote(.macSpace)),
+            ("浏览器缺环境空间", OverviewSpec.browserUpdateNote(.guestSpace)),
+            ("浏览器准备失败", OverviewSpec.browserUpdateNote(.preparation)),
+            ("浏览器安装失败", OverviewSpec.browserUpdateNote(.installation)),
+        ]
+        for (state, note) in rows {
+            XCTAssertTrue(note.hasPrefix("系统组件未更新") || note.hasPrefix("浏览器未更新"), state)
+            XCTAssertLessThanOrEqual(note.split(separator: "。").count, 2, state)
+        }
+        try assertSheetMatrix("overview-maintenance", title: "概览 · 更新提示", rows: rows, headers: ["状态", "提示"]) {
+            [$0.0, $0.1]
+        }
+    }
+
     /// 概览's space note (#614): two amounts and which side to clean, only while it helps.
     func testOverviewSpaceMatrix() throws {
         struct Row { let id: String; let note: String? }

@@ -30,6 +30,13 @@ struct OverviewView: View {
                 if let note = model.spaceNote(for: rt) {
                     NoteBox(tone: .amber, text: note)
                 }
+                let application = model.desktopRowVisible(for: rt) ? model.desktopRow(for: rt) : nil
+                if let note = rt.systemUpdateNote(remedy: application?.spec.remedy) {
+                    NoteBox(tone: .amber, text: note)
+                }
+                if let note = rt.browserUpdateNote {
+                    NoteBox(tone: .amber, text: note)
+                }
                 if twoColumn {
                     HStack(alignment: .top, spacing: 16) {
                         NodeCard(rt: rt, compact: true)
@@ -41,7 +48,6 @@ struct OverviewView: View {
                     ClaudeCard(rt: rt, compact: false, preview: claudePreview)
                 }
                 FoldersCard(rt: rt)
-                let application = model.desktopRowVisible(for: rt) ? model.desktopRow(for: rt) : nil
                 if application != nil || ExtensionsCard.isShown(library: model.store.pluginLibrary, settings: rt.plugins.settings, preview: extensionsPreview) {
                     ExtensionsCard(rt: rt, preview: extensionsPreview, application: application)
                 } else {

@@ -114,6 +114,85 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(spin { screen.contains("second-line") })
     }
 
+    func testFirstPaintBeforeMount() throws { try checkFirstPaint(.beforeMount) }
+    func testFirstPaintAtZeroSize() throws { try checkFirstPaint(.zeroSize) }
+    func testFirstPaintOnRemount() throws { try checkFirstPaint(.remount) }
+    func testFirstPaintInBackgroundWindow() throws { try checkFirstPaint(.background) }
+
+    private enum Arrival { case beforeMount, zeroSize, remount, background }
+
+    /// Keep the window fully occluded without taking focus. Only the synthetic prompt is
+    /// bright green, so a visible caret or a nonempty terminal buffer cannot pass for a draw.
+    private func checkFirstPaint(_ arrival: Arrival) throws {
+        start()
+        _ = NSApplication.shared
+        let bounds = session.view.bounds
+        let window = NSWindow(contentRect: bounds.offsetBy(dx: -10_000, dy: -10_000),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.alphaValue = 0
+        defer { window.orderOut(nil); window.close() }
+        let root = try XCTUnwrap(window.contentView)
+        let host = NSView(frame: arrival == .zeroSize ? .zero : bounds)
+        root.addSubview(host)
+        window.orderBack(nil)
+        if arrival != .beforeMount {
+            session.mount(in: host)
+            host.layoutSubtreeIfNeeded()
+        }
+        adopt()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(waitFrames(1).first?.kind, .open)
+        let view = session.view
+        if arrival == .zeroSize { XCTAssertTrue(view.bounds.isEmpty) }
+        if arrival == .remount { host.removeFromSuperview() }
+        if arrival == .background {
+            // A control sequence can precede the first printable output by an entire read.
+            serve(.data(Data("\u{1b}[?2004h".utf8)))
+            XCTAssertTrue(spin { view.terminalStateSnapshot().bracketedPasteMode })
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertFalse(window.isKeyWindow)
+        XCTAssertFalse(window.occlusionState.contains(.visible))
+        serve(.data(Data("\u{1b}[38;2;0;255;0mready$ \u{1b}[0m".utf8)))
+        XCTAssertTrue(spin { screen.contains("ready$") }, "did not receive the prompt")
+        switch arrival {
+        case .beforeMount: session.mount(in: host)
+        case .zeroSize: host.frame = bounds
+        case .remount:
+            let next = NSView(frame: bounds)
+            root.addSubview(next)
+            session.mount(in: next)
+        case .background: break
+        }
+        root.layoutSubtreeIfNeeded()
+        XCTAssertTrue(view === session.view && view.window === window)
+        XCTAssertEqual(view.bounds.size, bounds.size)
+        XCTAssertTrue(screen.contains("ready$"), "layout lost the received prompt")
+        flushWrites(session)
+        XCTAssertTrue(drainPeer().allSatisfy { $0.kind == .resize })
+        let grid = view.terminalDimensions
+        // Wait for the rendered cursor, not the parser's cursor. Then ask AppKit to
+        // paint the snapshot once, even on failure, to distinguish a stale snapshot.
+        spin(1) { view.caretFrame.minX > 20 }
+        let line = NSRect(x: 0, y: view.bounds.maxY - 28, width: 90, height: 28)
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: line))
+        view.cacheDisplay(in: line, to: bitmap)
+        var ink = 0
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                if c.greenComponent > 0.6 && c.redComponent < 0.3 && c.blueComponent < 0.3 { ink += 1 }
+            }
+        }
+        XCTAssertGreaterThan(ink, 10, "prompt received but not painted, frames \(view.diagnostics.frames), draws \(view.diagnostics.renders)")
+        XCTAssertTrue(view.suspendsRenderingWhenNotVisible)
+        XCTAssertEqual(view.terminalDimensions, grid)
+        flushWrites(session)
+        XCTAssertTrue(drainPeer().isEmpty, "painting must not write to the PTY")
+    }
+
     func testKeystrokesAndResizeReachThePeer() {
         start()
         adopt()

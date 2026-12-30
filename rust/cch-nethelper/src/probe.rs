@@ -1294,167 +1294,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    struct TempDirGuard(std::path::PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct TestPki {
-        ca_der: Vec<u8>,
-        leaf_der: Vec<u8>,
-        leaf_key_der: Vec<u8>,
-    }
-
-    fn run_openssl(args: &[&str]) {
-        let output = std::process::Command::new("openssl")
-            .args(args)
-            .output()
-            .expect("failed to execute openssl");
-        assert!(
-            output.status.success(),
-            "openssl {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn generate_test_pki() -> TestPki {
-        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cch-nethelper-test-pki-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let _guard = TempDirGuard(dir.clone());
-
-        let ext = dir.join("ext.cnf");
-        let ca_key = dir.join("ca.key");
-        let ca_pem = dir.join("ca.pem");
-        let ca_der = dir.join("ca.der");
-        let leaf_key = dir.join("leaf.key");
-        let leaf_key_der = dir.join("leaf.key.der");
-        let leaf_csr = dir.join("leaf.csr");
-        let leaf_pem = dir.join("leaf.pem");
-        let leaf_der = dir.join("leaf.der");
-
-        std::fs::write(
-            &ext,
-            "[req]\ndistinguished_name = dn\n[dn]\n\
-             [v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\n\
-             [v3_leaf]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n\
-             extendedKeyUsage = serverAuth\nsubjectAltName = DNS:ipinfo.io, DNS:ipwho.is\n",
-        )
-        .unwrap();
-
-        let p = |path: &std::path::Path| path.to_str().unwrap().to_owned();
-        run_openssl(&[
-            "ecparam",
-            "-name",
-            "prime256v1",
-            "-genkey",
-            "-noout",
-            "-out",
-            &p(&ca_key),
-        ]);
-        run_openssl(&[
-            "req",
-            "-new",
-            "-x509",
-            "-sha256",
-            "-key",
-            &p(&ca_key),
-            "-subj",
-            "/CN=cch-test-ca",
-            "-days",
-            "1",
-            "-extensions",
-            "v3_ca",
-            "-config",
-            &p(&ext),
-            "-out",
-            &p(&ca_pem),
-        ]);
-        run_openssl(&[
-            "x509",
-            "-in",
-            &p(&ca_pem),
-            "-outform",
-            "DER",
-            "-out",
-            &p(&ca_der),
-        ]);
-        run_openssl(&[
-            "ecparam",
-            "-name",
-            "prime256v1",
-            "-genkey",
-            "-noout",
-            "-out",
-            &p(&leaf_key),
-        ]);
-        run_openssl(&[
-            "pkcs8",
-            "-topk8",
-            "-nocrypt",
-            "-in",
-            &p(&leaf_key),
-            "-outform",
-            "DER",
-            "-out",
-            &p(&leaf_key_der),
-        ]);
-        run_openssl(&[
-            "req",
-            "-new",
-            "-key",
-            &p(&leaf_key),
-            "-subj",
-            "/CN=ipinfo.io",
-            "-config",
-            &p(&ext),
-            "-out",
-            &p(&leaf_csr),
-        ]);
-        run_openssl(&[
-            "x509",
-            "-req",
-            "-sha256",
-            "-in",
-            &p(&leaf_csr),
-            "-CA",
-            &p(&ca_pem),
-            "-CAkey",
-            &p(&ca_key),
-            "-CAcreateserial",
-            "-days",
-            "1",
-            "-extfile",
-            &p(&ext),
-            "-extensions",
-            "v3_leaf",
-            "-out",
-            &p(&leaf_pem),
-        ]);
-        run_openssl(&[
-            "x509",
-            "-in",
-            &p(&leaf_pem),
-            "-outform",
-            "DER",
-            "-out",
-            &p(&leaf_der),
-        ]);
-
-        TestPki {
-            ca_der: std::fs::read(&ca_der).unwrap(),
-            leaf_der: std::fs::read(&leaf_der).unwrap(),
-            leaf_key_der: std::fs::read(&leaf_key_der).unwrap(),
-        }
-    }
-
     fn assert_tcp_closed_within(stream: &mut TcpStream, limit: Duration) {
         let deadline = Instant::now() + limit;
         let mut buf = [0u8; 1024];
@@ -1484,7 +1323,12 @@ mod tests {
 
     #[test]
     fn real_reqwest_https_backup_success_closes_stalled_primary_socket() {
-        let pki = generate_test_pki();
+        // Public test fixtures for this loopback server only. LibreSSL 3.3.6 can
+        // emit a 31-byte P-256 private key field where ring requires 32 bytes.
+        // The CA signing key was discarded. Both certificates are valid from 2020 to 2120.
+        const CA: &[u8] = include_bytes!("../tests/fixtures/https/ca.der");
+        const SERVER: &[u8] = include_bytes!("../tests/fixtures/https/server.der");
+        const SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/https/server-key.pk8.der");
         let server_config = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
@@ -1494,11 +1338,11 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(
                 vec![
-                    rustls::pki_types::CertificateDer::from(pki.leaf_der),
-                    rustls::pki_types::CertificateDer::from(pki.ca_der.clone()),
+                    rustls::pki_types::CertificateDer::from(SERVER),
+                    rustls::pki_types::CertificateDer::from(CA),
                 ],
                 rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(pki.leaf_key_der),
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(SERVER_KEY),
                 ),
             )
             .unwrap(),
@@ -1573,7 +1417,7 @@ mod tests {
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .pool_max_idle_per_host(0)
-            .add_root_certificate(reqwest::Certificate::from_der(&pki.ca_der).unwrap())
+            .add_root_certificate(reqwest::Certificate::from_der(CA).unwrap())
             .build()
             .unwrap();
 
