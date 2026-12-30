@@ -593,19 +593,11 @@ final class PluginManager {
             _ = try? PluginArtifactStore.prepareShare(in: store.paths)
             var library = try artifacts.readLibrary(in: lease.directory)
             store.pluginLibrary = library
-            do {
-                var rollback = (try? PluginRollbackStore.read(lease)) ?? PluginRollbackStore()
-                let ids = Set(library.plugins.map(\.id))
-                if !rollback.entries.keys.allSatisfy(ids.contains) {
-                    rollback.entries = rollback.entries.filter { ids.contains($0.key) }
-                    try rollback.write(lease)
-                }
-                let protected = library.plugins.compactMap {
-                    rollback.validated($0, paths: store.paths, lease: lease)?.previous.sha256
-                }
-                try artifacts.discardOrphanArtifacts(referencedBy: library, protectedSHA256: Set(protected), lease: lease)
+            // No reliable list of predecessors means no sweeping on this launch.
+            if let protected = try? PluginRollbackStore.protectedArtifacts(for: library, paths: store.paths, lease: lease) {
+                do { try artifacts.discardOrphanArtifacts(referencedBy: library, protectedSHA256: protected, lease: lease) }
+                catch { failures.append(PluginControlError.writeFailed) }
             }
-            catch { failures.append(PluginControlError.writeFailed) }
             let accounts = try store.pluginAccountIDs()
             for id in library.plugins.filter({ $0.state == .removing }).map(\.id).sorted() {
                 guard let index = library.plugins.firstIndex(where: { $0.id == id }) else { continue }
@@ -714,15 +706,15 @@ final class PluginManager {
 }
 
 extension PluginManager {
-    enum UpdateFailure: Error {
+    enum UpdateFailure: Error, Equatable {
         case retainedOldVersion
         case cancelledUnconfirmed
         case accountBusy
         case activeHostInterfaceUnavailable
         case trialNeedsEnvironment
-        case trialUnsupported
-        case trialUnconfirmed
-        case trialFailed
+        case trialUnsupported(String)
+        case trialUnconfirmed(String)
+        case trialFailed(String)
         case rollbackUnavailable
     }
 
@@ -749,8 +741,8 @@ extension PluginManager {
             case .available, .missing: return nil
             }
             guard rt.vmState == .running, rt.operation == nil, rt.pluginEdit == nil,
-                  rt.guest.isConnected, let vm = rt.readyVM else { throw UpdateFailure.trialUnconfirmed }
-            guard let boot = rt.plugins.trialBootID else { throw UpdateFailure.trialUnsupported }
+                  rt.guest.isConnected, let vm = rt.readyVM else { throw UpdateFailure.trialUnconfirmed(rt.config.displayName) }
+            guard let boot = rt.plugins.trialBootID else { throw UpdateFailure.trialUnsupported(rt.config.displayName) }
             return TrialTarget(account: rt.id, runtime: ObjectIdentifier(rt), vm: vm,
                                attachment: rt.plugins.attachment, connection: rt.guest.connectionGeneration,
                                bootID: boot)
@@ -775,24 +767,34 @@ extension PluginManager {
         }
         let item = GuestPluginProtocol.Item(id: entry.id, version: entry.version, sha256: entry.sha256,
                                             treeSHA256: entry.treeSHA256, entry: entry.entry, enabled: true)
+        func name(_ target: TrialTarget) -> String {
+            model.runtime(target.account)?.config.displayName ?? target.account.rawValue
+        }
+        func confirmTargets() throws {
+            let current = try trialTargets(entry.id)
+            if let changed = targets.first(where: { !current.contains($0) }) ?? current.first(where: { !targets.contains($0) }) {
+                throw UpdateFailure.trialUnconfirmed(name(changed))
+            }
+        }
         for target in targets {
             try Task.checkCancellation()
-            guard !model.isQuitting, try trialTargets(entry.id) == targets,
-                  let rt = model.runtime(target.account),
-                  let permit = model.store.reserve(.configurePlugin, for: rt.id) else {
-                throw UpdateFailure.trialUnconfirmed
+            try confirmTargets()
+            guard !model.isQuitting, let rt = model.runtime(target.account),
+                  let permit = rt.beginPluginTrial() else {
+                throw UpdateFailure.trialUnconfirmed(name(target))
             }
-            // A store reservation excludes export/reset without beginPluginEdit's revocation.
-            defer { model.store.release(permit) }
             let request = GuestPluginProtocol.Trial(bootID: target.bootID, item: item)
             // Do not discard the response on cancellation. The guest owns bounded cleanup.
             let reply = await Task { @MainActor in
                 try? await rt.guest.sendAsync(.pluginTrial(request), timeout: 45)
             }.value
-            guard !model.isQuitting, try trialTargets(entry.id) == targets,
-                  let reply, let healthy = request.result(reply) else { throw UpdateFailure.trialUnconfirmed }
+            rt.finishPluginEdit(permit)
+            try confirmTargets()
+            guard !model.isQuitting, let reply, let healthy = request.result(reply) else {
+                throw UpdateFailure.trialUnconfirmed(name(target))
+            }
             try Task.checkCancellation()
-            guard healthy else { throw UpdateFailure.trialFailed }
+            guard healthy else { throw UpdateFailure.trialFailed(name(target)) }
         }
     }
 
@@ -832,7 +834,7 @@ extension PluginManager {
         let original = try read(lease)
         guard let offset = original.plugins.firstIndex(where: { $0.id == id }),
               var rollback = try? PluginRollbackStore.read(lease),
-              let record = rollback.validated(original.plugins[offset], paths: model.store.paths, lease: lease),
+              let record = try rollback.validated(original.plugins[offset], paths: model.store.paths, lease: lease),
               confirmed == nil || confirmed == record else { throw UpdateFailure.rollbackUnavailable }
         rollback.entries[id] = nil
         return try await replace(original, at: offset, with: record.previous, lease: lease, stopTimeout: stopTimeout,
@@ -856,6 +858,8 @@ extension PluginManager {
                 try? artifacts.discardArtifact(replacement, in: lease.directory)
             }
         }
+        // Never overwrite another service's recovery record on an inconclusive read.
+        guard let before = try? PluginRollbackStore.read(lease) else { throw UpdateFailure.retainedOldVersion }
         // Host use acquires this same library lease and commits synchronously on the main actor.
         // Reject an incompatible replacement before stopping the old version or modifying settings.
         if try model.store.hostActivation.hasRecordedUse(of: id) {
@@ -908,31 +912,28 @@ extension PluginManager {
 
         var updated = original
         updated.plugins[offset] = replacement
-        let before = (try? PluginRollbackStore.read(lease)) ?? PluginRollbackStore()
         var after = rollback ?? before
         if rollback == nil {
             after.entries[id] = .init(replacedSHA256: replacement.sha256, previous: previous,
                                       updatedAt: PluginIndex.timestamp(Date()))
         }
         do {
+            // An update must never publish an unprotected replacement. On rollback keep
+            // the old record until the restored library is durable, as for removal.
+            if rollback == nil { try after.write(lease) }
             try artifacts.writeLibrary(updated, in: lease.directory)
-            do { try after.write(lease) }
-            catch {
-                // A failed directory sync may already have made the new sidecar visible.
-                try? before.write(lease)
-                throw error
-            }
+            if rollback != nil { try after.write(lease) }
             discardReplacement = false
         } catch {
-            // Directory sync can fail after the atomic rename. Roll back if the new
-            // entry became visible, and retain both artifacts if durability is unknown.
+            // A directory sync may fail after the rename. Restore the prior sidecar only
+            // once the original library is confirmed, otherwise keep the recovery pair.
             let persisted = try? artifacts.readLibrary(in: lease.directory)
-            if persisted == original { throw UpdateFailure.retainedOldVersion }
-            discardReplacement = false
-            if persisted == updated, (try? artifacts.writeLibrary(original, in: lease.directory)) != nil {
-                discardReplacement = rollback == nil
+            if persisted == original ||
+                (persisted == updated && (try? artifacts.writeLibrary(original, in: lease.directory)) != nil) {
+                try? before.write(lease)
                 throw UpdateFailure.retainedOldVersion
             }
+            discardReplacement = false
             // Neither rename is known durable. Leave both trees for an explicit reload or launch.
             publish(nil)
             throw PluginStoreError.settingsUnreadable

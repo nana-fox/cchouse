@@ -132,15 +132,20 @@ impl Supervisor {
 struct Health {
     consecutive: u8,
     failures: u8,
+    ready_once: bool,
 }
 
 impl Health {
     fn observe(&mut self, healthy: bool) -> Option<bool> {
         if healthy {
+            self.ready_once = true;
             self.consecutive += 1;
         } else {
             self.consecutive = 0;
-            self.failures += 1;
+            // Before first readiness the overall deadline bounds a slow start.
+            if self.ready_once {
+                self.failures += 1;
+            }
         }
         if self.consecutive == 2 {
             Some(true)
@@ -164,7 +169,9 @@ async fn check_listeners(instance: &Instance) -> Result<bool, &'static str> {
 
 async fn check_health(instance: &Instance, manifest: &Manifest) -> Result<bool, &'static str> {
     let mut health = Health::default();
-    let mut checks = tokio::time::interval(Duration::from_millis(manifest.health.interval_ms));
+    // A long steady-state interval must still allow two probes inside CHECK.
+    let interval = Duration::from_millis(manifest.health.interval_ms).min(Duration::from_secs(5));
+    let mut checks = tokio::time::interval(interval);
     checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         checks.tick().await;
@@ -193,9 +200,9 @@ mod tests {
     #[test]
     fn slow_start_needs_two_adjacent_successes_and_three_failures_end_the_trial() {
         for (samples, expected) in [
-            (vec![false, false, true, true], true),
+            (vec![false, false, false, false, false, true, true], true),
             (vec![true, false, true, true], true),
-            (vec![false, false, false], false),
+            (vec![true, false, false, false], false),
             (vec![true, false, true, false, true, false], false),
         ] {
             let mut status = Health::default();

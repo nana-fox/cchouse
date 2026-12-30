@@ -300,12 +300,12 @@ final class ExtensionsCatalog: ObservableObject {
                     self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。环境正在执行其他操作。")
                 case PluginManager.UpdateFailure.trialNeedsEnvironment:
                     self.notice = .advisory("仍为旧版本。请先打开一个装有 Magpie 的独立网络环境，再更新。")
-                case PluginManager.UpdateFailure.trialUnsupported:
-                    self.notice = .advisory("请重启装有 Magpie 的环境。若仍不支持检查，请继续使用旧版并到 GitHub 反馈。")
-                case PluginManager.UpdateFailure.trialUnconfirmed:
-                    self.notice = .advisory("尚未确认新版能否启动，仍为旧版本。请等环境就绪后重试。")
-                case PluginManager.UpdateFailure.trialFailed:
-                    self.notice = .failure("新版启动检查没通过，仍为旧版本。")
+                case PluginManager.UpdateFailure.trialUnsupported(let name):
+                    self.notice = .advisory("「\(name)」暂不支持启动检查。请重启该环境。若另有支持检查的环境已打开且装有 Magpie，也可先关闭「\(name)」再更新。")
+                case PluginManager.UpdateFailure.trialUnconfirmed(let name):
+                    self.notice = .advisory("尚未确认新版能否在「\(name)」启动，仍为旧版本。请等环境就绪后重试，若仍失败，请重启该环境。")
+                case PluginManager.UpdateFailure.trialFailed(let name):
+                    self.notice = .failure("「\(name)」的新版启动检查没通过，仍为旧版本。")
                 case PluginManager.UpdateFailure.cancelledUnconfirmed:
                     self.notice = .advisory("更新已取消，尚未确认旧版恢复，请检查扩展状态。")
                 case PluginManager.UpdateFailure.retainedOldVersion:
@@ -672,6 +672,17 @@ private struct ExtensionsSheetRow: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: ExtensionRowMetrics.detailSpacing) {
+            controls
+            if let artifact {
+                ServiceRollback(entry: artifact).id(artifact.sha256)
+                    .padding(.leading, ExtensionRowMetrics.iconSlot + ExtensionRowMetrics.iconSpacing)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)
+    }
+
+    private var controls: some View {
         HStack(alignment: .center, spacing: ExtensionRowMetrics.iconSpacing) {
             PluginIconView(name: row.name, artifact: artifact,
                            paths: model.store.paths, size: ExtensionRowMetrics.iconSlot,
@@ -689,7 +700,6 @@ private struct ExtensionsSheetRow: View {
                     .font(.cc(.footnote)).foregroundStyle(row.detailIsError ? Palette.red : Palette.ink2)
                     .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
-                if let artifact { ServiceRollback(entry: artifact).id(artifact.sha256) }
                 if row.secondaryActionTitle != nil, let sidebar { visibility(sidebar) }
                 if let progress {
                     Text(progress).font(.cc(.footnote)).monospacedDigit()
@@ -700,7 +710,6 @@ private struct ExtensionsSheetRow: View {
             if row.secondaryActionTitle == nil, let sidebar { visibility(sidebar) }
             action
         }
-        .padding(.horizontal, 12).padding(.vertical, ExtensionRowMetrics.verticalPadding)
     }
 
     private func visibility(_ sidebar: Binding<Bool>) -> some View {
@@ -760,6 +769,11 @@ private struct ExtensionsSheetRow: View {
     }
 }
 
+struct RollbackOffered: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() }
+}
+
 struct ServiceRollbackPrompt: View {
     let version: String
     let confirm: () -> Void
@@ -791,6 +805,7 @@ struct ServiceRollback: View {
                 Text("正在回退…").font(.cc(.footnote))
             } else if failed, let record, record.matches(entry) {
                 ServiceRollbackPrompt(version: record.previous.version) { confirmation = record }
+                    .preference(key: RollbackOffered.self, value: true)
             }
             if let failure {
                 Text(failure).font(.cc(.footnote)).foregroundStyle(Palette.red)

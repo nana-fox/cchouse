@@ -302,15 +302,31 @@ struct PluginRollbackStore: Codable, Sendable {
         try lease.directory.writePrivate(bytes, to: Self.file)
     }
 
+    static func protectedArtifacts(for library: PluginLibrary, paths: CCHPaths,
+                                   lease: PluginArtifactStore.LibraryLease) throws -> Set<String> {
+        var rollback = try read(lease)
+        let ids = Set(library.plugins.map(\.id))
+        if !rollback.entries.keys.allSatisfy(ids.contains) {
+            rollback.entries = rollback.entries.filter { ids.contains($0.key) }
+            try rollback.write(lease)
+        }
+        return try Set(library.plugins.compactMap {
+            try rollback.validated($0, paths: paths, lease: lease)?.previous.sha256
+        })
+    }
+
     mutating func validated(_ current: PluginLibrary.Entry, paths: CCHPaths,
-                            lease: PluginArtifactStore.LibraryLease) -> Record? {
+                            lease: PluginArtifactStore.LibraryLease) throws -> Record? {
         guard let record = entries[current.id] else { return nil }
-        guard record.matches(current),
-              (try? PluginArtifactStore.verifyRollback(record.previous, in: paths)) != nil else {
+        do {
+            guard record.matches(current) else { throw PluginStoreError.pluginInvalid }
+            try PluginArtifactStore.verifyRollback(record.previous, in: paths)
+            return record
+        } catch PluginStoreError.pluginInvalid {
+            // I/O errors propagate, so a failed read cannot authorize a destructive sweep.
             entries[current.id] = nil
-            try? write(lease)
+            try write(lease)
             return nil
         }
-        return record
     }
 }

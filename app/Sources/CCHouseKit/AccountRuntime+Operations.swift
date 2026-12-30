@@ -59,31 +59,39 @@ extension AccountRuntime {
     /// Share the store's write exclusion with lifecycle operations, while gating only the edited
     /// extension. An extension edit leaves VM, terminal, browser and SSH admission alone.
     func beginPluginEdit(_ id: String) -> OperationPermit? {
+        reservePluginChange(suspending: id)
+    }
+
+    func beginPluginTrial() -> OperationPermit? {
+        reservePluginChange(suspending: nil)
+    }
+
+    private func reservePluginChange(suspending id: String?) -> OperationPermit? {
         guard !admissionClosed, !stopWedged, vmState != .stopping, pluginPermitAfterStop == nil,
               !MediaOccupancy.shared.occupies(paths.accountDir(self.id)),
               let permit = store.reserve(.configurePlugin, for: self.id) else { return nil }
         pluginEdit = (id, permit)
-        plugins.pluginEditBegan()
+        if id != nil { plugins.pluginEditBegan() }
         return permit
     }
 
     /// Ends the edit logically at once. Outside quit, while VZ has not confirmed a stop, the store
     /// reservation stays held so no new edit can write settings or credentials until teardown.
     func finishPluginEdit(_ permit: OperationPermit) {
-        guard pluginEdit?.permit == permit else { return }
-        pluginEdit = nil
+        guard let edit = pluginEdit, edit.permit == permit else { return }
         if !admissionClosed, stopWedged || vmState == .stopping || permitReleaseAwaitsStop {
             pluginPermitAfterStop = permit
         } else {
             store.release(permit)
         }
-        plugins.configurationChanged()
+        pluginEdit = nil
+        if edit.id != nil { plugins.configurationChanged() }
         applyDeferredDesktopGrant()
     }
 
     func ownsPluginStopPermit(_ permit: OperationPermit) -> Bool {
         switch permit.kind {
-        case .configurePlugin: return pluginEdit?.permit == permit
+        case .configurePlugin: return pluginBeingEdited != nil && pluginEdit?.permit == permit
         case .exportBackup: return operation == permit
         default: return false
         }

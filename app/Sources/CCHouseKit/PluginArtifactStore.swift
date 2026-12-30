@@ -318,7 +318,7 @@ struct PluginArtifactStore: Sendable {
         defer { withExtendedLifetime(lease) {} }
         guard let current = try readLibrary(in: lease.directory).plugins.first(where: { $0.id == id }) else { return nil }
         var rollback = try PluginRollbackStore.read(lease)
-        return rollback.validated(current, paths: paths, lease: lease)
+        return try rollback.validated(current, paths: paths, lease: lease)
     }
 
     private func withLibraryLock<T>(_ body: (PluginDirectory) async throws -> T) async throws -> T {
@@ -353,8 +353,17 @@ struct PluginArtifactStore: Sendable {
 
     /// Rebuild the canonical tree digest without requiring the original archive.
     static func verifyRollback(_ entry: PluginLibrary.Entry, in paths: CCHPaths) throws {
-        _ = try manifest(for: entry, in: paths)
-        guard let root = try openShare(in: paths)?.openDirectory(entry.sha256, mode: 0o555) else {
+        func metadata(_ name: String, in directory: PluginDirectory) throws -> stat {
+            var info = stat()
+            guard fstatat(directory.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw errno == ENOENT ? PluginStoreError.pluginInvalid : PluginStoreError.storeUnavailable
+            }
+            guard info.st_uid == geteuid() else { throw PluginStoreError.pluginInvalid }
+            return info
+        }
+        guard let share = try openShare(in: paths),
+              try metadata(entry.sha256, in: share).st_mode == (S_IFDIR | 0o555),
+              let root = try share.openDirectory(entry.sha256, mode: 0o555) else {
             throw PluginStoreError.pluginInvalid
         }
         var nodes: [PluginTreeDigest.Node] = []
@@ -365,18 +374,17 @@ struct PluginArtifactStore: Sendable {
                 guard nodes.count < PluginTar.maxEntries, let name = String(data: bytes, encoding: .utf8),
                       PluginRules.pathComponents(prefix + name) != nil else { throw PluginStoreError.pluginInvalid }
                 let path = prefix + name
-                var info = stat()
-                guard fstatat(directory.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    throw PluginStoreError.pluginInvalid
-                }
+                let info = try metadata(name, in: directory)
                 if info.st_mode & S_IFMT == S_IFDIR {
+                    guard info.st_mode & 0o7777 == 0o555 else { throw PluginStoreError.pluginInvalid }
                     guard let sub = try directory.openDirectory(name, mode: 0o555) else { throw PluginStoreError.pluginInvalid }
                     nodes.append(.init(path, contents: .directory))
                     try visit(sub, prefix: path + "/")
                 } else {
                     let executable = path.utf8.elementsEqual(entry.entry.utf8)
-                    guard info.st_mode & S_IFMT == S_IFREG,
-                          let file = try directory.openRegular(name, mode: executable ? 0o555 : 0o444),
+                    let mode: mode_t = executable ? 0o555 : 0o444
+                    guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_mode & 0o7777 == mode,
+                          let file = try directory.openRegular(name, mode: mode),
                           let size = Int(exactly: try PluginFiles.stat(file.fileDescriptor).st_size),
                           (0...remaining).contains(size) else { throw PluginStoreError.pluginInvalid }
                     remaining -= size
@@ -388,6 +396,9 @@ struct PluginArtifactStore: Sendable {
         }
         try visit(root, prefix: "")
         guard PluginTreeDigest.digest(nodes) == entry.treeSHA256 else { throw PluginStoreError.pluginInvalid }
+        do { _ = try manifest(for: entry, in: paths) }
+        catch is PluginJSON.Invalid { throw PluginStoreError.pluginInvalid }
+        catch is DecodingError { throw PluginStoreError.pluginInvalid }
     }
 
     func discardArtifact(_ entry: PluginLibrary.Entry, in directory: PluginDirectory) throws {

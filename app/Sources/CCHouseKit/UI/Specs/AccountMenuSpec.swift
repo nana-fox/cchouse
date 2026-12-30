@@ -191,7 +191,7 @@ struct PowerControlSpec {
 
 extension AccountRuntime {
     var powerControl: PowerControlSpec {
-        .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal, editingPlugin: pluginBeingEdited != nil,
+        .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal, editingPlugin: pluginEdit != nil,
               needsBinding: NodeWizard.needsBinding(self), preparing: preparationBlocksStart(),
               awaitingGuest: awaitingGuestStartup, stopFailed: stopWedged, canCancelBrowser: canCancelBrowser)
     }
