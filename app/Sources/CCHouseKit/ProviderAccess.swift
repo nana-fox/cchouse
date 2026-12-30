@@ -32,14 +32,6 @@ struct ProviderAccess {
         let directory = try await rt.guest.providers(request, admit: admit)
         try Task.checkCancellation()
         guard matches(rt), current() else { throw ProviderReadError.unavailable }
-        let rows = directory.providers.map { provider -> ProviderDirectory.Row in
-            let kind: ProviderDirectory.Row.Kind = switch provider.kind {
-            case .subscription: .subscription
-            case .api: .api
-            case .other: .other
-            }
-            return .init(id: provider.id, name: provider.name, kind: kind, models: provider.modelCount)
-        }
-        return ProviderDirectory(complete: directory.complete, rows: rows, total: directory.total, models: directory.models)
+        return directory
     }
 }

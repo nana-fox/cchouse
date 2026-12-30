@@ -26,10 +26,21 @@ final class ProviderAccessTests: XCTestCase {
         return (model, try XCTUnwrap(model.runtime(id)), entry)
     }
 
+    private func removeFixture(_ root: URL) {
+        // The store seals installed artifacts read-only, including our synthetic plugin.
+        let files = FileManager.default
+        let artifacts = CCHPaths(root: root).pluginSHA256Dir
+        for item in (try? files.contentsOfDirectory(at: artifacts, includingPropertiesForKeys: nil)) ?? [] {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: item.path)
+        }
+        try? files.removeItem(at: root)
+        XCTAssertFalse(files.fileExists(atPath: root.path))
+    }
+
     /// The guest sync is simulated. The artifact, listener and generation gates are real.
     func testReviewLegacyEnvironmentCanServeWithoutManagement() async throws {
         let root = URL(fileURLWithPath: "/private/tmp/cch-legacy-\(UUID().uuidString.prefix(12))")
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeFixture(root) }
         let (model, rt, entry) = try await fixture(at: root)
         defer { model.shutdownControl() }
         let service = PluginTestService()
@@ -47,7 +58,7 @@ final class ProviderAccessTests: XCTestCase {
             detail.start { try await source.read($0, from: rt, current: { true }) }
             await detail.waitUntilIdle()
             let display = detail.display.presented(updateAvailable: true, canAutoUpgrade: rt.canAutoUpgradeSystem)
-            XCTAssertEqual(display.title, "环境组件过旧，无法显示供应商")
+            XCTAssertEqual(display.title, "环境组件过旧，无法识别 Claude 订阅")
             XCTAssertEqual(display.actionTitle, "重启")
             XCTAssertEqual(detail.display.presented(updateAvailable: true, canAutoUpgrade: true).title, "请重启环境后再试")
             XCTAssertFalse(detail.display.canRefresh)
@@ -57,7 +68,7 @@ final class ProviderAccessTests: XCTestCase {
 
     func testAcknowledgedInstallAndLiveRouteMustBothMatch() async throws {
         let root = URL(fileURLWithPath: "/private/tmp/cch-source-\(UUID().uuidString.prefix(12))")
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeFixture(root) }
         let paths = CCHPaths(root: root)
         let (model, rt, entry) = try await fixture(at: root)
         defer { model.shutdownControl() }
@@ -133,7 +144,7 @@ final class ProviderAccessTests: XCTestCase {
 
     func testMountedDetailTracksLatest503StageAndSource() async throws {
         let root = URL(fileURLWithPath: "/private/tmp/cch-incident-\(UUID().uuidString.prefix(12))")
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeFixture(root) }
         let (model, rt, entry) = try await fixture(at: root)
         defer { model.shutdownControl() }
         let service = PluginTestService()
@@ -206,6 +217,67 @@ final class ProviderAccessTests: XCTestCase {
         rt.setNetConnectedForTesting(true)
         rt.plugins.networkChanged(generation: rt.netGate.open())
         try await query(.upstream)
+    }
+
+    func testSubscriptionReadsDoNotProbeOrChangeHostSettingsBeforeOrAfterConnection() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/cch-sub-\(UUID().uuidString.prefix(12))")
+        defer { removeFixture(root) }
+        let (model, rt, entry) = try await fixture(at: root)
+        defer { model.shutdownControl() }
+        let settings = root.appendingPathComponent("home/.claude/settings.json")
+        try FileManager.default.createDirectory(at: settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = Data(#"{"model":"sonnet"}"#.utf8)
+        try original.write(to: settings)
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: "demo"))
+        try await service.start(rt, entry: entry)
+        rt.plugins.receivePing(["guestd_boot_id": .string(String(repeating: "a", count: 32)),
+                                "plugin_sync_generation": .unsigned(1), "plugin_sweep_state": .string("clean"),
+                                "capabilities": .array([.string("plugin_host"), .string("plugin_manage_v1")])],
+                               scheduleReconcile: false)
+        let source = try XCTUnwrap(rt.plugins.providerAccess())
+        let detail = ProviderDetailModel()
+        defer { detail.stop() }
+        detail.start { action in
+            try await source.read(action, from: rt) { model.selected === rt }
+        }
+
+        func reply(complete: Bool) async throws {
+            let request = try await service.nextSync()
+            XCTAssertEqual(request["op"] as? String, "plugin_manage")
+            XCTAssertEqual(request["action"] as? String, "recheck")
+            XCTAssertEqual(request["instance_id"] as? String, source.key.instance)
+            let row: [String: Any] = ["id": String(repeating: "e", count: 32), "name": "Claude Code",
+                                      "kind": "subscription", "enabled": true, "source": "discovered", "model_count": 16]
+            let body: [String: Any] = ["complete": complete, "total": 1, "models": "available",
+                                       "revision": String(repeating: "d", count: 32), "providers": [row]]
+            rt.guest.handle(try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(request["id"]), "ok": true, "body": body
+            ]))
+            await detail.waitUntilIdle()
+        }
+
+        try await reply(complete: true)
+        XCTAssertEqual(detail.display.subscriptionTitle, "已识别 Claude 订阅")
+        XCTAssertEqual(service.counts.0, 0)
+        XCTAssertEqual(service.counts.1, 0)
+        XCTAssertTrue(try Data(contentsOf: settings) == original)
+        _ = try await model.plugins.use(entry.id, selection: .init(accountFlag: "demo"))
+        let active = try Data(contentsOf: settings)
+        XCTAssertFalse(active == original)
+        detail.refresh()
+        try await reply(complete: false)
+        XCTAssertEqual(detail.display.subscriptionTitle, "上次已识别 Claude 订阅")
+        XCTAssertEqual(detail.display.notice, "刷新失败")
+        XCTAssertTrue(try Data(contentsOf: settings) == active)
+        XCTAssertEqual(service.counts.0, 1)
+        XCTAssertEqual(service.counts.1, 1)
+        _ = try model.plugins.unuse()
+        let restored = try JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: Any]
+        XCTAssertEqual(restored?["model"] as? String, "sonnet")
+        XCTAssertTrue((restored?["env"] as? [String: Any] ?? [:]).isEmpty)
+        XCTAssertEqual(HostPluginActivation.snapshot(model.store.hostActivation, in: rt.paths), .absent)
     }
 
     private func install(_ paths: CCHPaths) async throws -> PluginLibrary.Entry {

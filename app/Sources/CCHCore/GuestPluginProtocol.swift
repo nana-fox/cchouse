@@ -214,18 +214,21 @@ extension GuestPluginProtocol {
 
         public enum Models: String, Sendable { case unknown, empty, available }
 
-        public struct Directory: Sendable {
+        public struct Directory: Equatable, Sendable {
             public let models: Models
             public let complete: Bool
             public let total: Int
             public let providers: [Provider]
         }
 
-        public struct Provider: Sendable {
+        public struct Provider: Equatable, Sendable {
             public enum Kind: String, Sendable { case subscription, api, other }
+            public enum Source: String, Sendable { case configured, discovered }
             public let id: String
             public let name: String
             public let kind: Kind
+            public let source: Source
+            public let enabled: Bool
             public let modelCount: Int?
         }
 
@@ -270,10 +273,11 @@ extension GuestPluginProtocol {
                       let id = item["id"]?.string, Peer.validInstance(id), ids.insert(id).inserted,
                       let name = item["name"]?.string, allowed(name),
                       let kind = item["kind"]?.string.flatMap(Provider.Kind.init(rawValue:)),
-                      let source = item["source"]?.string, ["configured", "discovered"].contains(source),
-                      item["enabled"]?.bool != nil, let count = item["model_count"],
+                      let source = item["source"]?.string.flatMap(Provider.Source.init(rawValue:)),
+                      let enabled = item["enabled"]?.bool, let count = item["model_count"],
                       count == .null || (count.uint64 ?? .max) <= Int32.max else { throw Failure.unavailable }
-                return Provider(id: id, name: name, kind: kind, modelCount: count.uint64.map(Int.init))
+                return Provider(id: id, name: name, kind: kind, source: source, enabled: enabled,
+                                modelCount: count.uint64.map(Int.init))
             }
             return Directory(models: models, complete: complete, total: Int(total), providers: providers)
         }
