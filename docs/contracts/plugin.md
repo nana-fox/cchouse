@@ -623,7 +623,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 2. 宿主仅在当前环境运行且可转发时经 1024 发送 `{"id":"1","op":"plugin_web_open","plugin_id":"magpie","instance_id":"0123456789abcdef0123456789abcdef"}`。单行最多 1024 字节，id 为正十进制 UInt64 字符串，无前导零。拒绝重复或多余字段。成功只回 `id` 和 `ok:true`，失败回 `id`、`ok:false` 和 `code`，取值限 `unsupported`、`unavailable`、`busy`、`browser_paused`、`browser_unavailable`、`web_unavailable`、`stale_instance`。每条控制连接、每个实例各限一个打开请求，与只读查询独立。
 3. guestd 核对期望运行、实际运行、实例标识、主进程存活和转发就绪。每次拨号按 §3.7 核验固定名 `web.sock`，另核对组、权限及主进程 PID。每实例至多一个控制连接和 32 个网页数据连接，与模型和健康探测分开计数。仅 guestd 绑定环境内 127.0.0.1 随机端口。扩展只接受内核确认的 root 对端。
 4. guestd 向插件写 ASCII `C`、本次打开的随机 32 位小写十六进制标识、两字节大端端口、独立随机 64 位小写十六进制票据。插件将完整网页处理器挂在现有网关实例，回 ASCII `R` 后保持控制连接。每条网页连接先由 guestd 写 ASCII `D` 和本次打开标识，再双向中继字节。插件只解释一次前缀。地址通过环境默认 Chromium 的 singleton 交付，不经命令行。只在浏览器 ACK 后报告成功，未确认不自动重试。
-5. 插件校验精确 Host（打开标识加 `.localhost` 和端口）。初次 GET `/?ticket=…` 要求 `Sec-Fetch-Site: none`，30 秒内只可兑换一次。以 303 跳转至根路径，另发仅限该主机的 HttpOnly、SameSite=Strict、Path=/ 会话 Cookie。后续请求须持此 Cookie，拒绝跨站和协议升级，写操作另要求唯一同源 Origin 和 `Sec-Fetch-Site: same-origin`。会话凭据不交给页面脚本或业务处理器。拒绝重启和安装更新，退出回调不终止网关。页面有供应商和插件管理权限，客户端设置写入限服务私有副本。
+5. 插件校验精确 Host（打开标识加 `.localhost` 和端口）。初次 GET `/?ticket=…` 要求 `Sec-Fetch-Site: none`，30 秒内只可兑换一次。以 303 跳转至不含票据的 `/?view=providers`，另发仅限该主机的 HttpOnly、SameSite=Strict、Path=/ 会话 Cookie。后续请求须持此 Cookie，拒绝跨站和协议升级，写操作另要求唯一同源 Origin 和 `Sec-Fetch-Site: same-origin`。会话凭据不交给页面脚本或业务处理器。适配器不启动更新器，拒绝重启、检查更新、下载安装、修改更新配置和切换更新频道。版本查询不触发刷新，退出回调不终止网关。页面有供应商和插件管理权限，客户端设置写入限服务私有副本。
 6. 打开期间断开控制连接可取消任务。已确认的网页跟随运行实例，控制重连、暂停联网、换节点不关闭它。停用、重启、替换、导出停机、关机或重新打开时关闭旧监听、控制和在途连接。插件在换代或控制连接 EOF 时废止对应票据和会话。默认浏览器资料可能保留站点偏好和失效 Cookie，恢复后须重新打开。宿主控制消息、日志与诊断不含地址、票据或 Cookie。
 
 ## 6. 数据布局与凭据
