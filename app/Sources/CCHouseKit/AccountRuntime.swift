@@ -589,7 +589,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     var pluginDeviceAttached: Bool { pluginShareRoot != nil }
     var pluginAdmissionClosed: Bool { admissionClosed }
-    var pluginNetworkPaused: Bool { gatewayFlushFailed || pendingHostPath != nil || holdForUser || reconnectBackoff.attempts > 0 }
+    private var networkHold: Bool { gatewayFlushFailed || pendingHostPath != nil || holdForUser }
+
+    // A recovered gateway can forward plugin traffic while the retry count is still retained.
+    // Desktop launches must wait for the whole stability window.
+    var pluginNetworkPaused: Bool { networkHold || (!netConnected && reconnectBackoff.attempts > 0) }
+    var desktopNetworkPaused: Bool { networkHold || reconnectBackoff.attempts > 0 }
 
     var allowsDesktopControl: Bool { vmState == .running && !admissionClosed }
 
@@ -601,7 +606,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     var desktopNetworkReady: Bool {
         guard vmState == .running, !admissionClosed, !desktopMaintenance,
-              activeBootNetworkOverride == nil, !pluginNetworkPaused else { return false }
+              activeBootNetworkOverride == nil, !desktopNetworkPaused else { return false }
         return (mode == .hostDirect && bootedMode == .hostDirect) ||
             (mode == .fixedNode && bootedMode == .fixedNode && netConnected && config.proxy?.isPendingBinding == false)
     }
