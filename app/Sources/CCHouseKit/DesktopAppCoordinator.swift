@@ -640,7 +640,7 @@ final class DesktopAppCoordinator {
             facts.restartRequired = true
         }
         if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
-        else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
+        else if rt.desktopNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
         else if rt.vmState == .running, !rt.desktopNetworkReady, !needsRestartForMode { facts.network = "正在连接…" }
         facts.upgradeModifiedPaths = rt.upgradeModifiedPaths
         if !oneClickUpgradeInstall {

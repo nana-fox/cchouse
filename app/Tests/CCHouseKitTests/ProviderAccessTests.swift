@@ -20,7 +20,7 @@ final class ProviderAccessTests: XCTestCase {
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("console"))
     }
 
-    private func fixture(at root: URL) async throws -> (AppModel, AccountRuntime, PluginLibrary.Entry) {
+    private func fixture(at root: URL, console: Bool = false) async throws -> (AppModel, AccountRuntime, PluginLibrary.Entry) {
         _ = NSApplication.shared
         let paths = CCHPaths(root: root)
         let host = PluginHostActivation(paths: paths, home: root.appendingPathComponent("home"))
@@ -34,7 +34,7 @@ final class ProviderAccessTests: XCTestCase {
         let other = try XCTUnwrap(AccountID("other"))
         _ = try store.save(AccountConfig(id: other, displayName: "其他环境", macAddress: "02:11:22:33:44:56",
                                          cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "BBBB"))
-        let entry = try await install(paths)
+        let entry = try await install(paths, console: console)
         let model = try AppModel(paths: paths, secrets: store.secrets, hostActivation: host)
         model.selectedID = id
         return (model, try XCTUnwrap(model.runtime(id)), entry)
@@ -154,6 +154,72 @@ final class ProviderAccessTests: XCTestCase {
         rt.guest.close()
         XCTAssertFalse(renewed.matches(rt))
         XCTAssertNil(rt.plugins.providerAccess())
+    }
+
+    func testReconnectRestoresActivationAndConsoleBeforeBackoffClears() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/cch-reconnect-\(UUID().uuidString.prefix(12))")
+        defer { removeFixture(root) }
+        let (model, rt, entry) = try await fixture(at: root, console: true)
+        defer { model.shutdownControl() }
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        let selection = PluginAccountSelection(accountFlag: rt.id.rawValue)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("home"), withIntermediateDirectories: true)
+        _ = try await PluginTestService.seedActivation(model.plugins, model: model, id: entry.id, selection: selection)
+        try await service.start(rt, entry: entry)
+        rt.plugins.receivePing(["guestd_boot_id": .string(String(repeating: "a", count: 32)),
+                                "plugin_sync_generation": .unsigned(1), "plugin_sweep_state": .string("clean"),
+                                "capabilities": .array([.string("plugin_host"), .string("plugin_manage_v1"), .string("plugin_console")])],
+                               scheduleReconcile: false)
+        let vm = try XCTUnwrap(rt.readyVM)
+        let original = try XCTUnwrap(rt.plugins.providerAccess())
+        XCTAssertTrue(original.console)
+        let settings = root.appendingPathComponent("home/.claude/settings.json")
+        let before = try Data(contentsOf: settings)
+        let host = HostPluginActivation.snapshot(model.store.hostActivation, in: rt.paths)
+        XCTAssertEqual(host.ownership, .verified)
+        func checkRow(online: Bool) {
+            let facts = ExtensionsCard.facts(entry, rt: rt, activation: host)
+            XCTAssertEqual(facts.phase, online ? .running : .paused)
+            XCTAssertEqual(facts.runtimeAvailability, online ? .forwarding : .paused)
+            let checkbox = PluginRowSpec.derive(facts, name: entry.name).hostCheckbox
+            XCTAssertEqual(checkbox?.isOn, true)
+            XCTAssertEqual(checkbox?.status, online ? "已接入" : "暂不可用")
+        }
+
+        rt.gatewayDidArm(4, generation: rt.netGeneration)
+        var previous = original
+        for (attempt, epoch) in [UInt64(8), 12].enumerated() {
+            rt.gatewayStateChanged(.pausedDisconnected, epoch: epoch - 4, instance: vm)
+            XCTAssertFalse(rt.plugins.proxy.forwarding(entry.id))
+            XCTAssertFalse(previous.matches(rt))
+            XCTAssertNil(rt.plugins.providerAccess())
+            checkRow(online: false)
+
+            let generation = rt.netGeneration
+            XCTAssertNotEqual(previous.key.network, generation)
+            rt.gatewayDidArm(epoch, generation: generation)
+            let start = ContinuousClock.now
+            rt.gatewayStateChanged(.connected, epoch: epoch, instance: vm)
+            XCTAssertTrue(rt.plugins.proxy.forwarding(entry.id))
+            checkRow(online: true)
+            let current = try XCTUnwrap(rt.plugins.providerAccess())
+            XCTAssertTrue(current.console && current.matches(rt))
+            XCTAssertEqual(current.key.instance, original.key.instance)
+            XCTAssertFalse(previous.matches(rt))
+            rt.finishReconnectStabilityCheck(epoch: epoch, generation: generation, now: start + .seconds(29))
+            XCTAssertEqual(rt.retryCount, attempt + 1)
+            XCTAssertFalse(rt.desktopNetworkReady)
+            previous = current
+        }
+        rt.finishReconnectStabilityCheck(epoch: 12, generation: rt.netGeneration, now: .now + .seconds(30))
+        XCTAssertEqual(rt.retryCount, 0)
+        XCTAssertTrue(rt.desktopNetworkReady)
+        checkRow(online: true)
+        XCTAssertTrue(previous.matches(rt))
+        XCTAssertTrue(try Data(contentsOf: settings) == before)
+        XCTAssertEqual(service.counts.0, 0)
+        XCTAssertEqual(service.counts.1, 0)
     }
 
     func testMountedDetailTracksLatest503StageAndSource() async throws {
@@ -296,11 +362,13 @@ final class ProviderAccessTests: XCTestCase {
         XCTAssertEqual(HostPluginActivation.snapshot(model.store.hostActivation, in: rt.paths), .absent)
     }
 
-    private func install(_ paths: CCHPaths) async throws -> PluginLibrary.Entry {
+    private func install(_ paths: CCHPaths, console: Bool) async throws -> PluginLibrary.Entry {
         let data = #"{"schema":0,"id":"magpie","name":"Magpie","version":"0.1.0","arch":"linux-arm64","entry":"magpie","health":{"path":"/healthz"},"http":{"methods":["GET","POST"],"path_prefixes":["/v1/"],"response_types":["application/json","text/event-stream"],"extra_request_headers":["anthropic-version"]},"capabilities":["http","sse"]}"#
         let root = paths.root
         let manifest = root.appendingPathComponent("plugin.json")
-        try Data(data.utf8).write(to: manifest)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any])
+        if console { fields["args"] = ["cch-plugin", "--cch-manage-v1", "--cch-console"] }
+        try JSONSerialization.data(withJSONObject: fields).write(to: manifest)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: manifest.path)
         let executable = root.appendingPathComponent("magpie")
         var elf = Data(repeating: 0, count: 64)
@@ -319,6 +387,16 @@ final class ProviderAccessTests: XCTestCase {
         try tar.run()
         tar.waitUntilExit()
         XCTAssertEqual(tar.terminationStatus, 0)
-        return try await PluginArtifactStore(paths: paths).addLocal(root.appendingPathComponent("fixture.tar.gz"))
+        let artifacts = PluginArtifactStore(paths: paths)
+        let local = try await artifacts.addLocal(root.appendingPathComponent("fixture.tar.gz"))
+        guard console else { return local }
+        // Model a trusted installation in this isolated store, without changing the app's trust policy.
+        let lease = try artifacts.tryLibraryLock()
+        var library = try artifacts.readLibrary(in: lease.directory)
+        let entry = PluginLibrary.Entry(manifest: try PluginArtifactStore.manifest(for: local, in: paths),
+                                        sha256: local.sha256, treeSHA256: local.treeSHA256, source: .official, now: Date())
+        library.plugins = [entry]
+        try artifacts.writeLibrary(library, in: lease.directory)
+        return entry
     }
 }
