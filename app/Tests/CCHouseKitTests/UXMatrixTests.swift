@@ -983,6 +983,10 @@ final class UXMatrixTests: XCTestCase {
         let updating = try XCTUnwrap(byID["updating"]?.rows.first)
         XCTAssertEqual(updating.detail, update.detail)
         XCTAssertEqual(updating.actionTitle, "正在更新 1.2 / 3.4 MB")
+        XCTAssertFalse(updating.isCancellingUpdate)
+        for id in ["cancelling-update", "account-cancelling-trial"] {
+            XCTAssertTrue(try XCTUnwrap(byID[id]?.rows.first).isCancellingUpdate)
+        }
         XCTAssertNil(updating.secondaryActionTitle)
         XCTAssertFalse(updating.actionEnabled)
         XCTAssertEqual(byID["removing"]?.rows.first?.action, .removing)

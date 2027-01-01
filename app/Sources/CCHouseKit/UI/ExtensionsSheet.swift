@@ -762,14 +762,15 @@ private struct ExtensionsSheetRow: View {
                     model.checkForAppUpdates()
                 }
             }.buttonStyle(.cc)
-        case .updating(.cancelling):
-            EmptyView()
-        case .installing, .updating(.progress):
+        case .installing, .updating:
             let isUpdating: Bool = { if case .updating = row.action { return true }; return false }()
             Button("取消", action: cancel)
                 .buttonStyle(.cc)
                 .fixedSize()
-                .accessibilityLabel("取消\(isUpdating ? "更新" : "下载") \(displayName)")
+                // Keep the sidebar checkbox out of the way of a second click.
+                .disabled(row.isCancellingUpdate)
+                .accessibilityLabel(row.isCancellingUpdate ? "\(displayName) \(row.actionTitle)"
+                                    : "取消\(isUpdating ? "更新" : "下载") \(displayName)")
         case .removing:
             Text(row.actionTitle)
                 .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)

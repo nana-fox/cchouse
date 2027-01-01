@@ -101,6 +101,11 @@ struct ExtensionsSheetSpec: Equatable {
         let badge: String?
         let action: Action
 
+        var isCancellingUpdate: Bool {
+            if case .updating(.cancelling) = action { return true }
+            return false
+        }
+
         var actionTitle: String {
             switch action {
             case .install, .installDisabled: return "安装"
