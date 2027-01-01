@@ -3035,7 +3035,7 @@ final class UXSnapshotTests: XCTestCase {
             let progress = ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)
             let services = ExtensionsSheetSpec.derive(listing: .loaded([service]), library: installed,
                                                        updateVersions: [service.id: service.version],
-                                                       updating: dark ? [service.id: progress] : [:])
+                                                       updating: dark ? [service.id: .progress(progress)] : [:])
             let applications = DesktopUXPreview.sheet(applicationFailure: dark).applications
             let suffix = dark ? "-dark" : ""
             try shot("desktop-extension-groups" + suffix,
@@ -3479,7 +3479,11 @@ final class UXSnapshotTests: XCTestCase {
             updateVersions: [official.id: official.version])
         let updating = ExtensionsSheetSpec.derive(listing: .loaded([official]), library: [installed],
                                                    updateVersions: [official.id: official.version],
-                                                   updating: [official.id: progress])
+                                                   updating: [official.id: .progress(progress)])
+        let cancelling = ExtensionsSheetSpec.derive(listing: .loaded([official]), library: [installed],
+                                                     updateVersions: [official.id: official.version],
+                                                     updating: [official.id: .cancelling(waitingForTrial: true)],
+                                                     account: .init(name: "工作环境", access: .allowed, installedPluginIDs: [official.id]))
         // An installed service keeps its artifact icon when it has an update or the official index is unavailable.
         let artifactEntry = try ExtensionsUXFixture.entry()
         let artifact = try installSampleIcon(for: artifactEntry, in: empty.store.paths)
@@ -3492,6 +3496,8 @@ final class UXSnapshotTests: XCTestCase {
                      ExtensionsSheet(catalog: empty.extensionsCatalog, preview: listed), model: empty, dark: dark)
             try shot("extensions-sheet-updating" + (dark ? "-dark" : ""),
                      ExtensionsSheet(catalog: empty.extensionsCatalog, preview: updating), model: empty, dark: dark)
+            try shot("extensions-sheet-cancelling" + (dark ? "-dark" : ""),
+                     ExtensionsSheet(catalog: empty.extensionsCatalog, preview: cancelling), model: empty, dark: dark)
         }
         let failed = ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: ExtensionsCatalog.installedItems(installedLibrary))
         let failedApps = DesktopExtensionsCatalog.spec(listing: .failed("无法连接"), library: [])

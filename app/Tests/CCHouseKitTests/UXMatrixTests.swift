@@ -907,7 +907,13 @@ final class UXMatrixTests: XCTestCase {
                                          updateVersions: [official.id: official.version])),
             ("updating", .derive(listing: .loaded([official]), library: [installed],
                                  updateVersions: [official.id: official.version],
-                                 updating: [official.id: ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)])),
+                                 updating: [official.id: .progress(ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000))])),
+            ("cancelling-update", .derive(listing: .loaded([official]), library: [installed],
+                                          updateVersions: [official.id: official.version],
+                                          updating: [official.id: .cancelling(waitingForTrial: false)])),
+            ("account-cancelling-trial", .derive(listing: .loaded([official]), library: [installed],
+                                                 updateVersions: [official.id: official.version],
+                                                 updating: [official.id: .cancelling(waitingForTrial: true)], account: accountAllowed)),
             ("delisted-and-local", .derive(listing: .loaded([official]), library: [local, delisted, installed])),
             ("account-local-update", .derive(listing: .loaded([official]), library: [localMatchingIndex],
                                              updateVersions: [official.id: official.version], account: accountAllowed)),
@@ -938,7 +944,8 @@ final class UXMatrixTests: XCTestCase {
         for row in rows {
             XCTAssertEqual(Set(row.spec.rows.map(\.id)).count, row.spec.rows.count, "\(row.id): one row per id")
             for item in row.spec.rows {
-                XCTAssertTrue(item.action == .unsupported || ["安装", "移除", "更新…", "检查更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
+                XCTAssertTrue(item.action == .unsupported || ["安装", "移除", "更新…", "检查更新", "正在移除…",
+                    "正在取消…", "正在取消，等待环境结束检查…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
                               "\(row.id): store action or progress")
                 XCTAssertFalse(item.detail.contains("://"), "\(row.id): never a URL")
             }

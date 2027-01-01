@@ -1855,6 +1855,7 @@ final class PluginArtifactStoreTests: XCTestCase {
             let pending = try await b.nextSync()
             XCTAssertEqual(pending["stop_ids"] as? [String], [old.id])
             catalog.cancelDownload(old.id)
+            XCTAssertEqual(catalog.updating[old.id], .cancelling(waitingForTrial: false))
             let idle = try await a.nextSync()
             XCTAssertTrue(try XCTUnwrap(idle["plugins"] as? [[String: Any]]).isEmpty)
             let retry = try await b.nextSync()
