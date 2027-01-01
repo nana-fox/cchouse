@@ -22,7 +22,7 @@ final class ExtensionsCatalog: ObservableObject {
     @Published private(set) var listing: ExtensionsSheetSpec.Listing = .loading
     /// Extension id → 已下载 / 总量 MB.
     @Published private(set) var installing: [String: String] = [:]
-    @Published private(set) var updating: [String: String] = [:]
+    @Published private(set) var updating: [String: ExtensionsSheetSpec.Update] = [:]
     @Published private(set) var removing: Set<String> = []
     @Published private(set) var enabling: Set<String> = []
     /// An index notice or store operation failure, until the next action.
@@ -265,8 +265,7 @@ final class ExtensionsCatalog: ObservableObject {
         let token = beginTrackedDownload(id: id, updating: true,
                                          initialProgress: ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size)))
         let meter = meter(for: entry) { [weak self] in
-            guard self?.downloadTokens[id] == token else { return }
-            if self?.updating[id] != $0 { self?.updating[id] = $0 }
+            self?.reportUpdateProgress($0, id: id, token: token)
         }
         downloadTasks[id] = Task { [weak self] in
             defer { meter.cancel() }
@@ -275,9 +274,8 @@ final class ExtensionsCatalog: ObservableObject {
             do {
                 try await self.model.plugins.update(id, from: index, appVersion: Self.appVersion, confirmed: confirmed) {
                     meter.cancel()
-                    guard self.downloadTokens[id] == token else { return }
                     let total = Int64(entry.size)
-                    self.updating[id] = ExtensionsSheetSpec.progress(received: total, total: total)
+                    self.reportUpdateProgress(ExtensionsSheetSpec.progress(received: total, total: total), id: id, token: token)
                 }
             } catch {
                 failure = error
@@ -325,7 +323,7 @@ final class ExtensionsCatalog: ObservableObject {
         let token = UUID()
         downloadTokens[id] = token
         if isUpdating {
-            updating[id] = initialProgress
+            updating[id] = .progress(initialProgress)
         } else {
             installing[id] = initialProgress
         }
@@ -343,10 +341,19 @@ final class ExtensionsCatalog: ObservableObject {
         return true
     }
 
+    private func reportUpdateProgress(_ progress: String, id: String, token: UUID) {
+        guard downloadTokens[id] == token, case .progress(let current) = updating[id], current != progress else { return }
+        updating[id] = .progress(progress)
+    }
+
     func cancelDownload(_ id: String) {
+        if case .cancelling = updating[id] { return }
         downloadTasks[id]?.cancel()
-        // An update may still be stopping instances or unwinding its library lease.
-        if updating[id] != nil { return }
+        // Keep the update busy until the guest and the library lease are done.
+        if updating[id] != nil {
+            updating[id] = .cancelling(waitingForTrial: model.plugins.activeTrialID == id)
+            return
+        }
         downloadTokens[id] = nil
         downloadTasks[id] = nil
         installing[id] = nil
@@ -760,7 +767,10 @@ private struct ExtensionsSheetRow: View {
             Button("取消", action: cancel)
                 .buttonStyle(.cc)
                 .fixedSize()
-                .accessibilityLabel("取消\(isUpdating ? "更新" : "下载") \(displayName)")
+                // Keep the sidebar checkbox out of the way of a second click.
+                .disabled(row.isCancellingUpdate)
+                .accessibilityLabel(row.isCancellingUpdate ? "\(displayName) \(row.actionTitle)"
+                                    : "取消\(isUpdating ? "更新" : "下载") \(displayName)")
         case .removing:
             Text(row.actionTitle)
                 .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)
