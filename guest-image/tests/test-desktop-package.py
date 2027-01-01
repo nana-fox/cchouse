@@ -1,3 +1,4 @@
+import json
 import os
 import runpy
 import shutil
@@ -86,7 +87,13 @@ class Plans(unittest.TestCase):
                     writes = self.recover_upgrade(name, "2.0", "install reinstreq unpacked", old_version=old)
                     archive = Path("/work") / (str(index) * 64 + ".deb")
                     self.assertEqual(writes, [["/usr/bin/dpkg", "--unpack", archive]])
-        self.assertEqual(self.recover_upgrade("libmedia", "2.0", "install reinstreq unpacked", journal=False), [])
+
+    def test_no_journal_does_not_expand_recovery_to_other_versions_or_states(self):
+        for version, state in (("2.0", "hold reinstreq unpacked"), ("2.0", "install ok unpacked"),
+                               ("2.0", "install reinstreq half-installed"), ("3.0", "install reinstreq unpacked"),
+                               ("1.0", "install reinstreq unpacked")):
+            with self.subTest(version=version, state=state):
+                self.assertEqual(self.recover_upgrade("libmedia", version, state, journal=False), [])
 
     def test_target_reinstreq_retry_rechecks_job_and_returns_to_apt(self):
         app = {"name": "claude-desktop", "version": "2.0", "architecture": "arm64", "sha256": "a" * 64}
@@ -433,6 +440,186 @@ class Plans(unittest.TestCase):
                     "name": "claude-desktop", "version": "1:2.0~rc1-1", "architecture": "arm64",
                     "size": 9, "sha256": digest,
                 }], stage)
+
+
+class CheckpointedRecovery(unittest.TestCase):
+    app = "claude-desktop"
+    dep = "libmedia"
+    target = ("2.0", "install reinstreq unpacked")
+    unpacked = ("2.0", "install ok unpacked")
+    installed = ("2.0", "install ok installed")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        optout = root / "optout"
+        optout.write_bytes(b'CLAUDE_DESKTOP_ADD_REPO="false"\n')
+        items = [{"name": name, "version": "2.0", "architecture": "arm64", "sha256": digit * 64}
+                 for name, digit in ((self.app, "a"), (self.dep, "b"))]
+        self.archives = {item["sha256"] + ".deb": item["name"] for item in items}
+        self.plan = {"job_id": "1" * 32, "work": tmp.name, "stage": tmp.name, "old_version": "1.0",
+                     "manifest": {"base_disk_id": "2" * 64, "packages": items, "base_packages": []},
+                     "commit": {"version": "2.0", "manifest_sha256": "3" * 64},
+                     "permit": str(root / "permit"), "expires": 1}
+        self.job = {"job_id": self.plan["job_id"], "kind": "upgrade", "state": "running",
+                    "dirty": True, "base": self.plan["manifest"]["base_disk_id"], "target": self.plan["commit"].copy()}
+        self.db = {(self.app, "arm64"): self.target, (self.dep, "arm64"): self.installed}
+        self.attempts = []
+        self.fail_at = None
+        self.audit = b""
+        self.simulations = []
+
+        def mocked(obj, name, **kwargs):
+            patcher = patch.object(obj, name, **kwargs)
+            self.addCleanup(patcher.stop)
+            return patcher.start()
+
+        mocked(Path, "iterdir", return_value=[])
+        mocked(package, "installed", side_effect=self.db.copy)
+        mocked(package, "configure_apt", return_value={})
+        mocked(package, "conceal_runtime")
+        self.verify = mocked(package, "verify_recovery")
+        self.repository = mocked(package, "make_repository")
+        self.read_job = mocked(package, "trusted_file", side_effect=lambda *_: json.dumps(self.job).encode())
+        mocked(package, "command", side_effect=self.command)
+        self.payload = mocked(package, "verified_payload", return_value={})
+        mocked(package, "atomic")
+        self.optout = mocked(package, "set_repo_opt_out")
+        self.divert = mocked(package, "divert")
+        mocked(package, "OPTOUT", new=optout)
+
+    def command(self, args, **kwargs):
+        tool, action = args[:2]
+        output = b""
+        if tool == "/usr/bin/dpkg":
+            if action == "--audit":
+                output = self.audit
+            else:
+                self.assertEqual(action, "--unpack")
+                names = [self.archives[path.name] for path in args[2:]]
+                self.attempts.append(names)
+                for name in names:
+                    if name == self.fail_at:
+                        raise subprocess.CalledProcessError(1, args)
+                    self.db[name, "arm64"] = self.unpacked
+        elif action == "-s":
+            # APT may exit successfully but omit a target still marked reinstreq.
+            lines = []
+            for name in (self.app, self.dep):
+                current = self.db.get((name, "arm64"))
+                if current in (self.installed, self.target):
+                    continue
+                if current != self.unpacked:
+                    lines.append(f"Inst {name} (2.0 localhost [arm64])")
+                lines.append(f"Conf {name} (2.0 localhost [arm64])")
+            self.simulations.append(lines)
+            output = "\n".join(lines).encode()
+        elif action == "-y":
+            for line in self.simulations[-1]:
+                self.db[line.split()[1], "arm64"] = self.installed
+        elif tool not in ("/bin/mount", "/bin/umount"):
+            self.assertEqual(tool, "/usr/bin/apt-get")
+            self.assertIn(action, ("update", "check"))
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    def recover(self):
+        self.assertEqual(package.transaction(self.plan, recovering=True), {})
+
+    def test_only_target_reinstreq_is_unpacked_then_apt_orders_the_rest(self):
+        for kind, hit, other in (
+            ("upgrade", self.app, ("1.0", "install ok installed")),
+            ("upgrade", self.app, ("1.0", "install reinstreq half-configured")),
+            ("upgrade", self.dep, ("1.0", "install ok installed")),
+            ("install", self.app, self.unpacked),
+            ("install", self.dep, None),
+        ):
+            with self.subTest(kind=kind, hit=hit, other=other):
+                self.job["kind"] = kind
+                self.plan["old_version"] = "1.0" if kind == "upgrade" else None
+                self.attempts.clear()
+                self.db.clear()
+                self.db[hit, "arm64"] = self.target
+                if other:
+                    self.db[self.dep if hit == self.app else self.app, "arm64"] = other
+                self.recover()
+                self.read_job.assert_called_once_with(package.marker(self.plan).with_suffix(".json"), 512 * 1024)
+                self.assertIn(f"Conf {hit} (2.0 localhost [arm64])", self.simulations[-1])
+                self.recover()
+                self.assertEqual(self.simulations[-1], [])
+                self.assertEqual(self.attempts, [[hit]])
+                self.assertEqual(self.read_job.call_count, 1)
+                self.read_job.reset_mock()
+
+    def test_fresh_transaction_cannot_use_recovery(self):
+        with self.assertRaises(package.Unverified):
+            package.transaction(self.plan)
+        self.assertEqual(self.attempts, [])
+        self.read_job.assert_not_called()
+        self.assertEqual(self.simulations, [[]])
+
+    def test_requires_the_running_job_before_any_write(self):
+        for change in (
+            {"job_id": "9" * 32}, {"dirty": False}, {"dirty": 1}, {"state": "succeeded"},
+            {"kind": "uninstall"}, {"base": "4" * 64}, {"target": None},
+            {"target": dict(self.job["target"], version="3.0")},
+            {"target": dict(self.job["target"], manifest_sha256="5" * 64)},
+        ):
+            with self.subTest(change=change), patch.dict(self.job, change), self.assertRaises(package.Unverified):
+                self.recover()
+        for error in (FileNotFoundError(), package.Unverified(), b"{", b"[]", b"{}"):
+            self.read_job.side_effect = [error]
+            with self.subTest(error=error), self.assertRaises((OSError, ValueError, package.Unverified)):
+                self.recover()
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.simulations, [])
+        self.optout.assert_not_called()
+        self.divert.assert_not_called()
+
+    def test_missing_plan_item_after_unpack_still_blocks_execution(self):
+        # Successful unpack alone cannot authorize an incomplete APT plan.
+        run = self.command
+
+        def omit(args, **kwargs):
+            if args[1] == "-s":
+                return subprocess.CompletedProcess(args, 0, stdout=b"")
+            self.assertNotEqual(args[1], "-y")
+            return run(args, **kwargs)
+
+        with patch.object(package, "command", side_effect=omit), self.assertRaises(package.Unverified):
+            self.recover()
+        self.assertEqual(self.attempts, [[self.app]])
+        self.assertEqual(self.db[self.app, "arm64"], self.unpacked)
+        self.payload.assert_not_called()
+
+    def test_partial_unpack_rechecks_archives_and_retries_only_remaining_target(self):
+        self.db[self.dep, "arm64"] = self.target
+        self.fail_at = self.dep
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.recover()
+        self.assertEqual(self.simulations, [])
+        self.fail_at = None
+        self.repository.side_effect = package.Unverified
+        with self.assertRaises(package.Unverified):
+            self.recover()
+        self.repository.side_effect = None
+        self.recover()
+        self.assertEqual(self.attempts, [[self.app, self.dep], [self.dep]])
+        self.assertEqual(self.verify.call_count, 3)
+        self.assertEqual(self.repository.call_count, 3)
+        self.assertEqual(self.read_job.call_count, 2)
+
+    def test_unrelated_packages_untouched_and_audit_failure_blocks_publication(self):
+        for key in ((self.app, "amd64"), ("unrelated", "arm64")):
+            self.db[key] = self.target
+        self.audit = b"unrelated package incomplete"
+        with self.assertRaises(package.Unverified):
+            self.recover()
+        self.assertEqual(self.attempts, [[self.app]])
+        self.assertEqual(self.db[self.app, "arm64"], self.installed)
+        self.assertEqual(self.db[self.app, "amd64"], self.target)
+        self.assertEqual(self.db["unrelated", "arm64"], self.target)
+        self.payload.assert_not_called()
 
 
 if __name__ == "__main__":
