@@ -259,10 +259,12 @@ struct SheetWindowSizer: NSViewRepresentable {
         var onLimit: (CGFloat) -> Void = { _ in }
         private var pending = false
         private var reportedLimit: CGFloat?
+        private var lastTargetHeight: CGFloat?
         private var observers: [NSObjectProtocol] = []
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            lastTargetHeight = nil
             observeLimits()
             scheduleApply()
         }
@@ -324,9 +326,13 @@ struct SheetWindowSizer: NSViewRepresentable {
             let frame = window.frame
             let contentRect = window.contentRect(forFrameRect: frame)
             let newHeight = contentHeight + (frame.height - contentRect.height)
+            // The frame may still be at the start of a shrink when the content grows back.
+            // Retarget the animator even then, so it cannot finish at the stale height.
+            let changedTarget = abs((lastTargetHeight ?? contentHeight) - contentHeight) > 1
+            lastTargetHeight = contentHeight
             window.contentMinSize = NSSize(width: contentRect.width, height: contentHeight)
             window.contentMaxSize = NSSize(width: contentRect.width, height: contentHeight)
-            guard abs(newHeight - frame.height) > 1 else { return }
+            guard changedTarget || abs(newHeight - frame.height) > 1 else { return }
             var next = frame
             next.size.height = newHeight
             next.origin.y = frame.maxY - newHeight

@@ -7,6 +7,8 @@ import Foundation
 final class PluginManager {
     private unowned let model: AppModel
     private let artifacts: PluginArtifactStore
+    // The library lease serializes replacements. Only this phase waits for guest trial cleanup.
+    private(set) var activeTrialID: String?
     private var recoveryTask: Task<Void, Never>?
     private(set) var cachedIndex: PluginIndex?
     private(set) var iconPrefetchTask: Task<Void, Never>?
@@ -869,6 +871,8 @@ extension PluginManager {
         onStaged()
         try Task.checkCancellation()
         if rollback == nil, id == "magpie" {
+            activeTrialID = id
+            defer { activeTrialID = nil }
             try await checkStagedMagpie(replacement)
             try Task.checkCancellation()
         }

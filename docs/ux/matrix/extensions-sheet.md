@@ -9,6 +9,8 @@
 | installing | — | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.2.0 · 示例 HTTP 扩展 · 安装<br>hello-http-next · Hello HTTP Next · 版本 0.3.0 · [1.2 / 3.4 MB] |
 | update-available | — | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 → 0.2.0 · 移除 / 更新… |
 | updating | — | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 → 0.2.0 · [正在更新 1.2 / 3.4 MB] |
+| cancelling-update | — | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 → 0.2.0 · [正在取消…] |
+| account-cancelling-trial | 安装到「工作环境」 | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 → 0.2.0 · [正在取消，等待环境结束检查…] |
 | delisted-and-local | — | — | 0 | 0 | hello-http · Hello HTTP · 版本 0.1.0 · 示例 HTTP 扩展 · 移除<br>hello-http-legacy · Hello HTTP Legacy〔已下架〕 · 版本 0.0.9 · 移除<br>hello-http-dev · Hello HTTP Dev · 版本 0.1.0-dev · 本地开发包 · 移除 |
 | account-local-update | 安装到「工作环境」 | — | 0 | 0 | hello-http · Hello HTTP Local · 版本 0.1.0 → 0.2.0 · 移除 / 更新… |
 | account-local-install | 安装到「示例」 | — | 0 | 0 | hello-http · Hello HTTP Local · 版本 0.1.0 → 0.2.0 · 安装 / 更新… |
