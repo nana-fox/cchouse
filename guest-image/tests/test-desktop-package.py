@@ -61,6 +61,32 @@ class Plans(unittest.TestCase):
                     archive = Path("/work") / (str(index) * 64 + ".deb")
                     self.assertEqual(writes, [["/usr/bin/dpkg", "--unpack", archive]])
 
+    def test_install_recovers_retained_dependencies_without_an_old_desktop(self):
+        # A first install and a reinstall both have no previous Desktop in the job.
+        # Only a retained dependency can have an old version during replacement.
+        for state in ("half-configured", "unpacked", "half-installed"):
+            status = "install reinstreq " + state
+            with self.assertRaises(package.Unverified):
+                self.recover_upgrade("claude-desktop", "1.0", status, old_version=None)
+            for index, name in enumerate(("libmedia", "media-base", "media-good"), start=1):
+                with self.subTest(name=name, state=state):
+                    writes = self.recover_upgrade(name, "1.9-2", status, old_version=None)
+                    archive = Path("/work") / (str(index) * 64 + ".deb")
+                    self.assertEqual(writes, [["/usr/bin/dpkg", "--unpack", archive]])
+        for status in ("hold reinstreq unpacked", "install ok half-configured", "install reinstreq triggers-pending"):
+            with self.assertRaises(package.Unverified):
+                self.recover_upgrade("libmedia", "1.0", status, old_version=None)
+        with self.assertRaises(package.Unverified):
+            self.recover_upgrade("libmedia", "3.0", "install reinstreq unpacked", old_version=None, older=False)
+
+    def test_first_install_keeps_target_unpack_and_configure_paths(self):
+        for state, action, operand in (
+            ("install reinstreq half-installed", "--unpack", Path("/work") / ("0" * 64 + ".deb")),
+            ("install ok unpacked", "--configure", "claude-desktop:arm64"),
+        ):
+            writes = self.recover_upgrade("claude-desktop", "2.0", state, old_version=None, single=True)
+            self.assertEqual(writes, [["/usr/bin/dpkg", action, operand]])
+
     def test_main_only_upgrade_can_repeat_early_recovery_and_configure_after_late_stop(self):
         for state in ("half-configured", "unpacked", "half-installed"):
             early = self.recover_upgrade("claude-desktop", "1.0", "install reinstreq " + state, single=True)
@@ -81,8 +107,6 @@ class Plans(unittest.TestCase):
                            "install ok unpacked", "install reinstreq triggers-pending", "install reinstreq triggers-awaited"):
                 with self.subTest(name=name, status=status), self.assertRaises(package.Unverified):
                     self.recover_upgrade(name, "1.0", status)
-            with self.assertRaises(package.Unverified):
-                self.recover_upgrade(name, "1.0", early, old_version=None)
             with self.assertRaises(package.Unverified):
                 self.recover_upgrade(name, "3.0", early, old_version="3.0", older=False)
         with self.assertRaises(package.Unverified):

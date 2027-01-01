@@ -86,7 +86,7 @@ SystemCallFilter=~statx:ENOSYS
 
 # Keep the base recipe pinned. Apply the same precheck as guestd to the
 # bundled seed only, never to bytes read from an account.
-DESKTOP_PACKAGE_SHA256 = "f23841402c12912dcf8b06a5921e9b69010732c9d3e419e6af2b38752a6ede28"
+DESKTOP_PACKAGE_SHA256 = "62bcd1821c5dd98b7c585b4522b74b4c05069f249a7e322d9877add28e16157a"
 
 
 def previous_desktop_package(seed):
@@ -134,8 +134,10 @@ def desktop_package(seed):
         b'        if state in ("config-files", "not-installed"):',
         b"""        # During replacement dpkg still reports the old version until unpack completes.
         if current[0] != version and state in ("half-configured", "unpacked", "half-installed"):
-            if (not plan.get("old_version") or current[1] != "install reinstreq " + state
-                    or (name == APP and current[0] != plan["old_version"])
+            # Removing Desktop leaves dependencies behind. Only the main package
+            # needs an old Desktop version recorded in the job.
+            if (current[1] != "install reinstreq " + state
+                    or (name == APP and current[0] != plan.get("old_version"))
                     or not current[0]
                     or command(["/usr/bin/dpkg", "--compare-versions", current[0], "lt", version],
                                check=False).returncode != 0):

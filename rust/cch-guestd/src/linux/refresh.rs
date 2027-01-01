@@ -140,8 +140,10 @@ fn previous_desktop_package() -> String {
 
 const PACKAGE_RESUME: &str = r#"        # During replacement dpkg still reports the old version until unpack completes.
         if current[0] != version and state in ("half-configured", "unpacked", "half-installed"):
-            if (not plan.get("old_version") or current[1] != "install reinstreq " + state
-                    or (name == APP and current[0] != plan["old_version"])
+            # Removing Desktop leaves dependencies behind. Only the main package
+            # needs an old Desktop version recorded in the job.
+            if (current[1] != "install reinstreq " + state
+                    or (name == APP and current[0] != plan.get("old_version"))
                     or not current[0]
                     or command(["/usr/bin/dpkg", "--compare-versions", current[0], "lt", version],
                                check=False).returncode != 0):
@@ -214,7 +216,7 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
         known_stock_sha256: &[
             "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
             "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
-            "f23841402c12912dcf8b06a5921e9b69010732c9d3e419e6af2b38752a6ede28",
+            "62bcd1821c5dd98b7c585b4522b74b4c05069f249a7e322d9877add28e16157a",
         ],
         post_refresh: PostRefresh::None,
     },
