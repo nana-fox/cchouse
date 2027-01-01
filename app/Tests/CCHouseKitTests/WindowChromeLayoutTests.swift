@@ -342,6 +342,29 @@ final class WindowChromeLayoutTests: XCTestCase {
         }
     }
 
+    /// Reopening during a service update can hide the empty application group while its
+    /// index loads, then restore the group before the window has drawn a smaller frame.
+    func testSheetReturnsToOriginalHeightDuringShrink() throws {
+        let parent = hiddenWindow(CGSize(width: 940, height: 600))
+        let size = CGSize(width: SheetLayout.standardWidth, height: 360)
+        let sheet = hiddenWindow(size)
+        let sizer = SheetWindowSizer.SheetSizerView()
+        sizer.targetHeight = size.height
+        sheet.contentView = sizer
+        parent.orderBack(nil)
+        parent.beginSheet(sheet)
+        defer { parent.endSheet(sheet); sheet.close(); parent.close() }
+        settle(0.5)
+
+        sizer.targetHeight = size.height - 80
+        // Queue the second measurement after the first apply(), but before its animation advances.
+        DispatchQueue.main.async { sizer.targetHeight = size.height }
+        settle(0.6)
+        XCTAssertEqual(sheet.frame.height, size.height, accuracy: 1)
+        XCTAssertEqual(sheet.contentMinSize.height, size.height, accuracy: 1)
+        XCTAssertEqual(sheet.contentMaxSize.height, size.height, accuracy: 1)
+    }
+
     func testPreferencesStayInsideTheMinimumWindow() throws {
         let parent = hiddenWindow(CGSize(width: 940, height: 600))
         let host = NSHostingView(rootView: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
