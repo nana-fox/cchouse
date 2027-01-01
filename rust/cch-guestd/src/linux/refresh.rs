@@ -139,7 +139,8 @@ fn previous_desktop_package() -> String {
 }
 
 const PACKAGE_RESUME: &str = r#"        # dpkg can record the target version before clearing the reinstall flag.
-        if current == (version, "install reinstreq unpacked"):
+        if current == (version, "install reinstreq unpacked") or (
+                not interrupted and current == (version, "install reinstreq half-installed")):
             unpack.append(archive)
             recheck_after_unpack = True
             continue
@@ -241,7 +242,7 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
         known_stock_sha256: &[
             "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
             "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
-            "6b9bb4e1373f88e9c7d2c0ac1594968c25426cd01ea01075740c5b0ef1172f80",
+            "10315accb56723249dd165774253ddebcc367cba244b3bfc7e34c133cf4dda28",
         ],
         post_refresh: PostRefresh::None,
     },

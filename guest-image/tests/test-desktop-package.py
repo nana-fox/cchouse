@@ -90,10 +90,19 @@ class Plans(unittest.TestCase):
 
     def test_no_journal_does_not_expand_recovery_to_other_versions_or_states(self):
         for version, state in (("2.0", "hold reinstreq unpacked"), ("2.0", "install ok unpacked"),
-                               ("2.0", "install reinstreq half-installed"), ("3.0", "install reinstreq unpacked"),
-                               ("1.0", "install reinstreq unpacked")):
-            with self.subTest(version=version, state=state):
-                self.assertEqual(self.recover_upgrade("libmedia", version, state, journal=False), [])
+                               ("3.0", "install reinstreq unpacked"), ("1.0", "install reinstreq unpacked"),
+                               ("2.0", "install ok half-installed"), ("2.0", "hold reinstreq half-installed"),
+                               ("1.0", "install reinstreq half-installed"), ("3.0", "install reinstreq half-installed")):
+            for name in ("claude-desktop", "libmedia"):
+                with self.subTest(name=name, version=version, state=state):
+                    self.assertEqual(self.recover_upgrade(name, version, state, journal=False), [])
+
+    def test_pending_journal_keeps_half_installed_unpack_and_configuration_order(self):
+        writes = self.recover_upgrade("claude-desktop", "2.0", "install reinstreq half-installed")
+        self.assertEqual(writes, [
+            ["/usr/bin/dpkg", "--unpack", Path("/work") / ("0" * 64 + ".deb")],
+            ["/usr/bin/dpkg", "--configure", "libmedia:arm64", "media-base:arm64", "media-good:arm64"],
+        ])
 
     def test_target_reinstreq_retry_rechecks_job_and_returns_to_apt(self):
         app = {"name": "claude-desktop", "version": "2.0", "architecture": "arm64", "sha256": "a" * 64}
@@ -504,11 +513,12 @@ class CheckpointedRecovery(unittest.TestCase):
                         raise subprocess.CalledProcessError(1, args)
                     self.db[name, "arm64"] = self.unpacked
         elif action == "-s":
-            # APT may exit successfully but omit a target still marked reinstreq.
+            # APT may exit successfully but omit an incomplete target version.
             lines = []
             for name in (self.app, self.dep):
                 current = self.db.get((name, "arm64"))
-                if current in (self.installed, self.target):
+                if current in (self.installed, ("2.0", "install reinstreq unpacked"),
+                               ("2.0", "install reinstreq half-installed"), ("2.0", "install ok half-installed")):
                     continue
                 if current != self.unpacked:
                     lines.append(f"Inst {name} (2.0 localhost [arm64])")
@@ -532,6 +542,9 @@ class CheckpointedRecovery(unittest.TestCase):
             ("upgrade", self.app, ("1.0", "install reinstreq half-configured")),
             ("upgrade", self.dep, ("1.0", "install ok installed")),
             ("install", self.app, self.unpacked),
+            ("install", self.app, None),
+            ("install", self.app, ("1.0", "install ok installed")),
+            ("install", self.dep, self.unpacked),
             ("install", self.dep, None),
         ):
             with self.subTest(kind=kind, hit=hit, other=other):
@@ -620,6 +633,36 @@ class CheckpointedRecovery(unittest.TestCase):
         self.assertEqual(self.db[self.app, "amd64"], self.target)
         self.assertEqual(self.db["unrelated", "arm64"], self.target)
         self.payload.assert_not_called()
+
+
+class CheckpointedHalfInstalledRecovery(CheckpointedRecovery):
+    target = ("2.0", "install reinstreq half-installed")
+
+    def test_ok_half_installed_or_foreign_architecture_does_not_authorize_unpack(self):
+        for name in (self.app, self.dep):
+            with self.subTest(name=name):
+                self.db.clear()
+                self.db[self.dep if name == self.app else self.app, "arm64"] = self.installed
+                self.db[name, "arm64"] = ("2.0", "install ok half-installed")
+                self.db[name, "amd64"] = self.target
+                with self.assertRaises(package.Unverified):
+                    self.recover()
+                self.assertEqual(self.simulations[-1], [])
+        self.assertEqual(self.attempts, [])
+        self.read_job.assert_not_called()
+
+    def test_reunpack_failure_can_leave_a_half_installed_target(self):
+        self.db[self.app, "arm64"] = ("2.0", "install reinstreq unpacked")
+        self.fail_at = self.app
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.recover()
+        self.assertEqual(self.simulations, [])
+        self.db[self.app, "arm64"] = self.target
+        self.fail_at = None
+        self.recover()
+        self.assertEqual(self.attempts, [[self.app], [self.app]])
+        self.assertEqual(self.read_job.call_count, 2)
+        self.assertEqual(self.repository.call_count, 2)
 
 
 if __name__ == "__main__":

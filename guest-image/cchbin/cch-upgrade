@@ -86,7 +86,7 @@ SystemCallFilter=~statx:ENOSYS
 
 # Keep the base recipe pinned. Apply the same precheck as guestd to the
 # bundled seed only, never to bytes read from an account.
-DESKTOP_PACKAGE_SHA256 = "6b9bb4e1373f88e9c7d2c0ac1594968c25426cd01ea01075740c5b0ef1172f80"
+DESKTOP_PACKAGE_SHA256 = "10315accb56723249dd165774253ddebcc367cba244b3bfc7e34c133cf4dda28"
 
 
 def previous_desktop_package(seed):
@@ -133,7 +133,8 @@ def desktop_package(seed):
     data = data.replace(
         b'        if state in ("config-files", "not-installed"):',
         b"""        # dpkg can record the target version before clearing the reinstall flag.
-        if current == (version, "install reinstreq unpacked"):
+        if current == (version, "install reinstreq unpacked") or (
+                not interrupted and current == (version, "install reinstreq half-installed")):
             unpack.append(archive)
             recheck_after_unpack = True
             continue
