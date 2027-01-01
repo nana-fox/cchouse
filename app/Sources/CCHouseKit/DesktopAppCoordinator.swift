@@ -971,12 +971,11 @@ final class DesktopAppCoordinator {
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
-        // A cold Open can race the handshake's upgrade reconciliation. Capture the
-        // target for comparison only. Open never authorizes a new installation.
-        let pending = expectSystemUpgrade ? nil : rt.desktopApps.pendingInstall
-        let openingUpgrade = selection == nil && rt.vmState == .stopped && pending?.kind == .upgrade
-        let pendingInstall = selection != nil || openingUpgrade ? pending : nil
-        let recoveryTarget = openingUpgrade ? desktopSelection(for: rt) : selection
+        // A cold Open follows the original upgrade, independently of today's catalog.
+        let openingUpgrade = selection == nil && !expectSystemUpgrade && rt.vmState == .stopped
+            ? rt.desktopApps.pendingUpgradeForOpen : nil
+        let originalDiskID = rt.config.desktopDiskID
+        let pendingInstall = selection != nil && !expectSystemUpgrade ? rt.desktopApps.pendingInstall : openingUpgrade?.pending
         let recoveryOwner = rt.desktopApps.recoveryOwner(for: pendingInstall, operation: rt.operation)
         guard model.runtime(rt.id) === rt, rt.lifecycleRefusal(for: recoveryOwner) == nil,
               rt.vmState == .running || rt.vmState == .stopped else { return }
@@ -1118,19 +1117,16 @@ final class DesktopAppCoordinator {
                     try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now.advanced(by: .seconds(20)),
                                                  resuming: pendingInstall, sleepUntil: sleepUntil)
                     model.desktopActions[key]?.progressText = nil
-                    guard let recoveryTarget else { throw DesktopAppError.unavailable }
-                    let recovery = try await rt.desktopApps.resumeInstall(
-                        pendingInstall, target: recoveryTarget, reconcileIfIdle: !openingUpgrade
-                    )
-                    guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                    if openingUpgrade {
-                        guard recovery == .atTarget, rt.config.desktopDiskID == recoveryTarget.variant.baseDiskID else {
-                            throw DesktopAppError.packageFailed
+                    if let openingUpgrade {
+                        try await rt.desktopApps.waitForUpgradeToOpen(openingUpgrade, diskID: originalDiskID)
+                    } else if let selection {
+                        let recovery = try await rt.desktopApps.resumeInstall(pendingInstall, target: selection)
+                        guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
+                        if recovery == .atTarget {
+                            // Opening an installed app checks revocations, not the index used for a new install.
+                            needsInstall = false
+                            prepareToOpen()
                         }
-                    } else if recovery == .atTarget {
-                        // Opening an installed app checks revocations, not the index used for a new install.
-                        needsInstall = false
-                        prepareToOpen()
                     }
                 }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(20))
@@ -1219,7 +1215,7 @@ final class DesktopAppCoordinator {
                 }
                 // The durable pending job owns its failure row while guestd can still retry it.
                 if let pending = rt.desktopApps.pendingInstall,
-                   packageFailure != nil || (openingUpgrade && pending == pendingInstall),
+                   packageFailure != nil || pending == openingUpgrade?.pending,
                    let job = rt.desktopAppProjection.job, job.id == pending.jobID, job.kind == pending.kind, job.state == .failed {
                     model.desktopActions[key] = nil
                     return

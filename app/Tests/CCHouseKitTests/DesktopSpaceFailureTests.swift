@@ -741,8 +741,97 @@ final class DesktopSpaceFailureTests: XCTestCase {
         try await h.assertOnlyPolicyFrames()
     }
 
+    func testDirectOpenUsesRecoveredVersionWhenIndexHasNewerRelease() async throws {
+        try await checkDirectOpenOfInstalledVersion(.newer)
+    }
+
+    func testDirectOpenUsesRecoveredVersionWhenIndexExpired() async throws {
+        try await checkDirectOpenOfInstalledVersion(.expired)
+    }
+
+    func testDirectOpenUsesRecoveredVersionWhenIndexUnreadable() async throws {
+        try await checkDirectOpenOfInstalledVersion(.unreadable)
+    }
+
+    private enum IndexCondition { case newer, expired, unreadable }
+
+    private func checkDirectOpenOfInstalledVersion(_ condition: IndexCondition) async throws {
+        // Compare against an already settled installation of the exact same build.
+        let expected = condition == .newer
+            ? DesktopAppRegistration.Installed(version: "1.5", digest: DesktopAppRules.digest(InstallHarness.intermediateManifest))
+            : DesktopAppRegistration.Installed(version: "1:2.0~rc1-1", digest: Self.manifestDigest)
+        for recovering in [false, true] {
+            let id = recovering ? DesktopGuest.newID() : nil
+            let h = try InstallHarness(upgrading: true, pendingJob: id, stopped: true,
+                                       installed: recovering ? nil : expected)
+            defer { h.close() }
+            let rt = h.rt, catalog = rt.store.desktopCatalog
+            await catalog.startupSweep?.value
+            switch condition {
+            case .newer: XCTAssertEqual(catalog.index?.apps.first?.version, h.selection.app.version)
+            case .expired:
+                catalog.artifacts.now = { Date().addingTimeInterval(7200) }
+                catalog.reload()
+                XCTAssertEqual(catalog.indexReadError, .expired)
+            case .unreadable:
+                try FileOps.writeAtomically(Data("invalid".utf8), to: rt.paths.appIndexFile, mode: 0o600)
+                catalog.reload()
+                XCTAssertNil(catalog.index)
+            }
+            XCTAssertNotNil(catalog.revocations)
+            XCTAssertEqual(h.model.desktopRow(for: rt)?.spec.open, .current)
+            h.model.requestDesktopOpen(rt)
+            XCTAssertNil(h.model.dialog)
+            try await eventually { rt.vmState == .running }
+            let installed = h.installedSnapshot(version: expected.version, digest: expected.digest)
+            try await h.connect(upgrading: true, initial: installed)
+            if let id {
+                let query = try await h.guest.request("desktop_status")
+                XCTAssertEqual(query["job_id"]?.string, id)
+                var result = h.upgradeStatus(id, "succeeded")
+                result.merge(installed) { _, new in new }
+                try await h.guest.reply(query, result)
+                try await eventually { rt.operation == nil && rt.desktopApps.pendingInstall == nil }
+                XCTAssertNil(h.model.desktopActions[ObjectIdentifier(rt)]?.failure)
+            }
+            try await h.serveRecoveredOpen(snapshot: installed)
+            try await eventually { h.model.desktopActions[ObjectIdentifier(rt)] == nil }
+            XCTAssertNil(rt.desktopApps.pendingInstall)
+            XCTAssertEqual(rt.desktopApps.presentation.installed, expected)
+            try await h.assertOnlyPolicyFrames()
+        }
+    }
+
+    func testDirectOpenRechecksRevocationsAndManifestAfterRecovery() async throws {
+        for revoke in [false, true] {
+            let id = DesktopGuest.newID()
+            let h = try InstallHarness(upgrading: true, pendingJob: id, stopped: true)
+            defer { h.close() }
+            let rt = h.rt
+            h.model.requestDesktopOpen(rt)
+            try await eventually { rt.vmState == .running }
+            try await h.connect(upgrading: true, initial: h.targetSnapshot())
+            let query = try await h.guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, id)
+            if revoke {
+                try h.advanceIndex(true)
+                rt.store.desktopCatalog.reload()
+            }
+            try await h.guest.reply(query, h.upgradeStatus(id, "succeeded"))
+            let check = try await h.guest.request("desktop_status")
+            XCTAssertNil(check["job_id"])
+            let changed = h.installedSnapshot(version: h.selection.app.version)
+            try await h.guest.reply(check, revoke ? h.targetSnapshot() : changed)
+            try await h.assertOnlyPolicyFrames()
+            try await eventually { h.model.desktopActions[ObjectIdentifier(rt)]?.failure == .open }
+            XCTAssertNil(rt.desktopApps.pendingInstall)
+            XCTAssertEqual(h.model.desktopRow(for: rt)?.spec.text, revoke ? "此版本已停用" : "无法核对已安装的版本")
+            try await h.assertOnlyPolicyFrames()
+        }
+    }
+
     func testDirectOpenNeedsTheSameSuccessfulUpgradeAndLiveIntent() async throws {
-        enum Scenario: CaseIterable { case background, cancelled, failed, incomplete, earlier, digest, disk, replaced, timeout }
+        enum Scenario: CaseIterable { case background, cancelled, failed, incomplete, failedEarlier, unchanged, digest, disk, replaced, timeout }
         for scenario in Scenario.allCases {
             let id = DesktopGuest.newID()
             let h = try InstallHarness(upgrading: true, pendingJob: id, stopped: scenario != .background)
@@ -768,7 +857,10 @@ final class DesktopSpaceFailureTests: XCTestCase {
                 result = h.upgradeStatus(id, "failed")
                 expectedPending = id
             case .replaced: expectedPending = try h.markPending(kind: .upgrade)
-            case .earlier:
+            case .unchanged:
+                result.merge(h.installedSnapshot()) { _, new in new }
+            case .failedEarlier:
+                result["job"] = h.upgradeStatus(id, "failed")["job"]
                 let digest = DesktopAppRules.digest(InstallHarness.intermediateManifest)
                 result.merge(h.installedSnapshot(version: "1.5", digest: digest)) { _, new in new }
             case .digest:
@@ -1312,7 +1404,8 @@ final class DesktopSpaceFailureTests: XCTestCase {
         static let oldManifest = Data(String(decoding: DesktopSpaceFailureTests.manifestData, as: UTF8.self)
             .replacingOccurrences(of: "1:2.0~rc1-1", with: "1.0").utf8)
 
-        convenience init(upgrading: Bool = false, pendingJob: String? = nil, stopped: Bool = false) throws {
+        convenience init(upgrading: Bool = false, pendingJob: String? = nil, stopped: Bool = false,
+                         installed: DesktopAppRegistration.Installed? = nil) throws {
             _ = NSApplication.shared
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-space-harness-\(UUID().uuidString.prefix(8))")
             let paths = CCHPaths(root: root)
@@ -1385,7 +1478,7 @@ final class DesktopSpaceFailureTests: XCTestCase {
             try cacheBundle(DesktopSpaceFailureTests.manifestData)
             if upgrading {
                 try cacheBundle(Self.oldManifest)
-                if pendingJob != nil { try cacheBundle(Self.intermediateManifest) }
+                if pendingJob != nil || installed != nil { try cacheBundle(Self.intermediateManifest) }
             }
             let libraryBytes = try JSONSerialization.data(withJSONObject: [
                 "version": 1,
@@ -1415,7 +1508,7 @@ final class DesktopSpaceFailureTests: XCTestCase {
             let disk = try DesktopDiskIdentity(disk: diskURL)
             var registration = DesktopAppRegistration(disk: disk, neverAdmitted: false)
             if upgrading {
-                registration.apps = [.init(version: "1.0", digest: DesktopAppRules.digest(Self.oldManifest))]
+                registration.apps = [installed ?? .init(version: "1.0", digest: DesktopAppRules.digest(Self.oldManifest))]
             }
             if let pendingJob {
                 registration.pending = .init(jobID: pendingJob, kind: upgrading ? .upgrade : .install)
