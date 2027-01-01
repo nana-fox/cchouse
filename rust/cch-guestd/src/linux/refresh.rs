@@ -138,7 +138,12 @@ fn previous_desktop_package() -> String {
         .replace("    if not interrupted:", PACKAGE_TRIGGERS)
 }
 
-const PACKAGE_RESUME: &str = r#"        # During replacement dpkg still reports the old version until unpack completes.
+const PACKAGE_RESUME: &str = r#"        # dpkg can record the target version before clearing the reinstall flag.
+        if current == (version, "install reinstreq unpacked"):
+            unpack.append(archive)
+            recheck_after_unpack = True
+            continue
+        # During replacement dpkg still reports the old version until unpack completes.
         if current[0] != version and state in ("half-configured", "unpacked", "half-installed"):
             # Removing Desktop leaves dependencies behind. Only the main package
             # needs an old Desktop version recorded in the job.
@@ -149,18 +154,18 @@ const PACKAGE_RESUME: &str = r#"        # During replacement dpkg still reports 
                                check=False).returncode != 0):
                 raise Unverified()
             unpack.append(archive)
-            resume_upgrade = True
+            recheck_after_unpack = True
             continue
         if state in ("config-files", "not-installed"):"#;
 const PACKAGE_UNPACK: &str = r#"        command(["/usr/bin/dpkg", "--unpack", *unpack])
-        if resume_upgrade:
+        if recheck_after_unpack:
             # Re-read the database and let offline APT order dependent configurations.
             return"#;
 static DESKTOP_PACKAGE: LazyLock<String> = LazyLock::new(|| {
     previous_desktop_package()
         .replace(
             "    configure, unpack, triggers, missing = [], [], [], []",
-            "    resume_upgrade = False\n    configure, unpack, triggers, missing = [], [], [], []",
+            "    recheck_after_unpack = False\n    configure, unpack, triggers, missing = [], [], [], []",
         )
         .replace(r#"        if state in ("config-files", "not-installed"):"#, PACKAGE_RESUME)
         .replace(r#"        command(["/usr/bin/dpkg", "--unpack", *unpack])"#, PACKAGE_UNPACK)
@@ -216,7 +221,7 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
         known_stock_sha256: &[
             "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
             "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
-            "62bcd1821c5dd98b7c585b4522b74b4c05069f249a7e322d9877add28e16157a",
+            "61df234b3c1f55d9c64641e4286ef5d6f41b95090f205b1de75b0919ec23db58",
         ],
         post_refresh: PostRefresh::None,
     },

@@ -79,6 +79,73 @@ class Plans(unittest.TestCase):
         with self.assertRaises(package.Unverified):
             self.recover_upgrade("libmedia", "3.0", "install reinstreq unpacked", old_version=None, older=False)
 
+    def test_target_reinstreq_unpacked_replaces_only_the_affected_archive(self):
+        for old in (None, "1.0"):
+            for index, name in enumerate(("claude-desktop", "libmedia", "media-base", "media-good")):
+                with self.subTest(old=old, name=name):
+                    writes = self.recover_upgrade(name, "2.0", "install reinstreq unpacked", old_version=old)
+                    archive = Path("/work") / (str(index) * 64 + ".deb")
+                    self.assertEqual(writes, [["/usr/bin/dpkg", "--unpack", archive]])
+        self.assertEqual(self.recover_upgrade("libmedia", "2.0", "install reinstreq unpacked", journal=False), [])
+
+    def test_target_reinstreq_retry_rechecks_job_and_returns_to_apt(self):
+        app = {"name": "claude-desktop", "version": "2.0", "architecture": "arm64", "sha256": "a" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            optout = work / "optout"
+            optout.write_bytes(b'CLAUDE_DESKTOP_ADD_REPO="false"\n')
+            plan = {"job_id": "1" * 32, "old_version": "1.0", "work": tmp, "stage": tmp,
+                    "manifest": {"packages": [app], "base_packages": []}, "permit": str(work / "permit"),
+                    "expires": 1}
+            key = ("claude-desktop", "arm64")
+            db = {key: ("2.0", "install reinstreq unpacked")}
+            attempts = []
+
+            def command(args, **kwargs):
+                output = b""
+                if args[:2] == ["/usr/bin/dpkg", "--configure"]:
+                    raise subprocess.CalledProcessError(1, args)
+                if args[:2] == ["/usr/bin/dpkg", "--unpack"]:
+                    self.assertEqual(len(args), 3)
+                    self.assertEqual(args[2].name, app["sha256"] + ".deb")
+                    attempts.append(args[1])
+                    if len(attempts) == 1:
+                        raise subprocess.CalledProcessError(1, args)
+                    db[key] = "2.0", "install ok unpacked"
+                elif args[:2] == ["/usr/bin/apt-get", "-s"]:
+                    self.assertEqual(db[key], ("2.0", "install ok unpacked"))
+                    output = b"Conf claude-desktop (2.0 localhost [arm64])\n"
+                elif args[:2] == ["/usr/bin/apt-get", "-y"]:
+                    db[key] = "2.0", "install ok installed"
+                return subprocess.CompletedProcess(args, 0, stdout=output)
+
+            with (
+                patch.object(Path, "iterdir", return_value=[Path("0001")]),
+                patch.object(package, "installed", side_effect=db.copy),
+                patch.object(package, "configure_apt", return_value={}),
+                patch.object(package, "conceal_runtime"),
+                patch.object(package, "verify_recovery") as verify,
+                patch.object(package, "make_repository") as repository,
+                patch.object(package, "command", side_effect=command),
+                patch.object(package, "verified_payload", return_value={}),
+                patch.object(package, "atomic"),
+                patch.object(package, "set_repo_opt_out"),
+                patch.object(package, "divert"),
+                patch.object(package, "OPTOUT", optout),
+            ):
+                repository.side_effect = package.Unverified
+                with self.assertRaises(package.Unverified):
+                    package.transaction(plan, recovering=True)
+                self.assertEqual(attempts, [])
+                repository.side_effect = None
+                with self.assertRaises(subprocess.CalledProcessError):
+                    package.transaction(plan, recovering=True)
+                self.assertEqual(attempts, ["--unpack"])
+                self.assertEqual(package.transaction(plan, recovering=True), {})
+                self.assertEqual(attempts, ["--unpack", "--unpack"])
+                self.assertEqual(verify.call_count, 3)
+                self.assertEqual(repository.call_count, 3)
+
     def test_first_install_keeps_target_unpack_and_configure_paths(self):
         for state, action, operand in (
             ("install reinstreq half-installed", "--unpack", Path("/work") / ("0" * 64 + ".deb")),
