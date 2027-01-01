@@ -674,6 +674,99 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCancelMagpieTrialShowsPendingUntilReplyAndAllowsImmediateRetry() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let id = "magpie"
+        let (_, archive) = try makeArchive(in: paths, id: id)
+        FixtureProtocol.handle = { _ in .init(body: archive) }
+        let first = try await artifacts.acceptSignedIndex(signed(payload(archive, serial: 1, id: id)))
+        let old = try await artifacts.installOfficial(id: id, from: first, appVersion: "1.0.0")
+        let (_, update) = try makeArchive(in: paths, version: "0.2.0", id: id)
+        let envelope = try signed(payload(update, serial: 2, version: "0.2.0", id: id))
+        FixtureProtocol.handle = { request in
+            if request.url == PluginIndex.officialV2URL { return .init(status: 404, body: Data()) }
+            return .init(body: request.url == PluginIndex.officialURL ? envelope : update)
+        }
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        model.plugins = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let rt = try XCTUnwrap(model.runtimes.first)
+        let other = try XCTUnwrap(model.runtimes.last)
+        model.selectedID = rt.id
+        _ = try await model.plugins.enable(id, selection: .init(accountFlag: rt.id.rawValue))
+        let settings = model.runtimes.map { AccountPluginSettings.read($0.id, in: paths) }
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        try await service.start(rt, entry: old, trial: true)
+        let catalog = model.extensionsCatalog
+        catalog.artifactsOverride = artifacts
+        model.sheet = .extensions
+        catalog.load()
+        defer { catalog.cancelDownload(id); model.sheet = nil }
+
+        func row() throws -> ExtensionsSheetSpec.Row {
+            let spec = ExtensionsSheetSpec.derive(listing: catalog.listing,
+                library: ExtensionsCatalog.installedItems(model.store.pluginLibrary),
+                updateVersions: catalog.updateVersions, updating: catalog.updating, account: catalog.accountContext)
+            return try XCTUnwrap(spec.rows.first { $0.id == id })
+        }
+        func waitForList() async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while ContinuousClock.now < deadline {
+                if case .loaded = catalog.listing, catalog.updating[id] == nil { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTFail("Update or list refresh did not finish")
+        }
+        try await waitForList()
+        // A cancelled trial can still report success or failure. Then fail a real retry and recover.
+        for (cancel, healthy) in [(true, true), (true, false), (false, false), (false, true)] {
+            XCTAssertEqual(try row().action, .update)
+            catalog.update(id)
+            let trial = try await service.nextSync()
+            XCTAssertEqual(trial["op"] as? String, "plugin_trial")
+            let item = try XCTUnwrap(trial["item"] as? [String: Any])
+            XCTAssertNil(catalog.notice)
+            XCTAssertTrue(try row().actionTitle.hasPrefix("正在更新"))
+            if cancel {
+                catalog.cancelDownload(id)
+                XCTAssertEqual(try row().actionTitle, "正在取消，等待环境结束检查…")
+                catalog.cancelDownload(id)
+                catalog.update(id)
+                model.sheet = nil
+                model.sheet = .extensions
+                catalog.load()
+                XCTAssertEqual(try row().actionTitle, "正在取消，等待环境结束检查…")
+                XCTAssertTrue(rt.plugins.proxy.forwarding(id))
+                XCTAssertEqual(model.plugins.library?.plugins, [old])
+            }
+            rt.guest.handle(try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(trial["id"]), "ok": true, "guestd_boot_id": try XCTUnwrap(trial["guestd_boot_id"]),
+                "sha256": try XCTUnwrap(item["sha256"]), "tree_sha256": try XCTUnwrap(item["tree_sha256"]),
+                "clean": true, "healthy": healthy
+            ]))
+            if !cancel && healthy {
+                let stop = try await service.nextSync()
+                XCTAssertEqual(stop["stop_ids"] as? [String], [id])
+                try service.acknowledge(stop, in: rt, id: id, running: false)
+                let restart = try await service.nextSync()
+                try service.acknowledge(restart, in: rt, id: id, running: true)
+            }
+            try await waitForList()
+            if !cancel && healthy {
+                XCTAssertEqual(model.plugins.library?.plugins.first?.version, "0.2.0")
+            } else {
+                XCTAssertEqual(model.plugins.library?.plugins, [old])
+                XCTAssertTrue(rt.plugins.proxy.forwarding(id))
+            }
+            XCTAssertEqual(catalog.notice?.text, cancel || healthy ? nil : "「\(rt.config.displayName)」的新版启动检查没通过，仍为旧版本。")
+            XCTAssertEqual(other.vmState, .stopped)
+            XCTAssertEqual(model.runtimes.map { AccountPluginSettings.read($0.id, in: paths) }, settings)
+        }
+    }
+
+    @MainActor
     func testMagpieCacheOnlyUpdateDoesNotRequireRunningEnvironment() async throws {
         let paths = try paths()
         let artifacts = store(paths)
