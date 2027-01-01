@@ -12,7 +12,12 @@ final class ProviderDetailTests: XCTestCase {
     private let configured = Provider(id: "b", name: "Anthropic", kind: .api,
                                       source: .configured, enabled: true, modelCount: 3)
 
+    @MainActor
     private final class Fake {
+        private enum WaitError: Error {
+            case timedOut(expected: Int, received: Int, pending: Int)
+        }
+
         var calls: [ProviderQuery] = []
         var pending: [CheckedContinuation<ProviderDirectory, Error>] = []
         func read(_ action: ProviderQuery) async throws -> ProviderDirectory {
@@ -21,10 +26,10 @@ final class ProviderDetailTests: XCTestCase {
         }
         func wait(_ count: Int) async throws {
             for _ in 0..<100 {
-                if calls.count >= count { return }
+                if calls.count >= count, !pending.isEmpty { return }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            throw ProviderReadError.unavailable
+            throw WaitError.timedOut(expected: count, received: calls.count, pending: pending.count)
         }
     }
 
