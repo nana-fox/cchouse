@@ -905,9 +905,11 @@ final class AccountDesktopApps {
         return operation
     }
 
+    enum UpgradeRecovery { case atTarget, earlierVersion }
+
     /// A reconnect can finish the original job while the user's Open is waiting for control.
     /// Only its successful settlement, including lease release and registration, counts.
-    func resumeUpgrade(_ id: String, target: DesktopArtifactStore.Selection) async throws {
+    func resumeUpgrade(_ id: String, target: DesktopArtifactStore.Selection) async throws -> UpgradeRecovery {
         guard let runtime, let vm = binding?.vm, hasControl, runtime.config.desktopDiskID == target.variant.baseDiskID
         else { throw DesktopAppError.unavailable }
         try Task.checkCancellation()
@@ -919,20 +921,24 @@ final class AccountDesktopApps {
         try Task.checkCancellation()
         guard binding?.vm == vm, runtime.operation == nil, completedUpgradeID == id,
               packageLease == nil, let record = try? registration(), record.pending == nil,
-              record.apps.first?.version == target.app.version,
-              record.apps.first?.digest == target.variant.manifestDigest,
-              state?.entry?.install == .installed, state?.entry?.version == target.app.version,
-              state?.entry?.manifest == target.variant.manifestDigest
+              let installed = record.apps.first, state?.entry?.install == .installed,
+              state?.entry?.version == installed.version, state?.entry?.manifest == installed.digest
         else { throw DesktopAppError.packageFailed }
+        if installed.version == target.app.version, installed.digest == target.variant.manifestDigest {
+            return .atTarget
+        }
+        // The user may have confirmed a newer release than the interrupted job.
+        // Only a distinct, strictly older installation can enter a fresh upgrade.
+        guard installed.digest != target.variant.manifestDigest,
+              let current = DebianVersion(installed.version), let selected = DebianVersion(target.app.version),
+              current < selected else { throw DesktopAppError.packageFailed }
+        return .earlierVersion
     }
 
     func install(_ selection: DesktopArtifactStore.Selection,
                  onProgress: (@MainActor @Sendable (DesktopArtifactStore.DownloadProgress) -> Void)? = nil,
                  onInstalling: (@MainActor () -> Void)? = nil) async throws {
-        if let id = pendingUpgradeID {
-            try await resumeUpgrade(id, target: selection)
-            return
-        }
+        if let id = pendingUpgradeID, try await resumeUpgrade(id, target: selection) == .atTarget { return }
         guard let runtime, let catalog, let vm = binding?.vm,
               runtime.config.desktopDiskID == selection.variant.baseDiskID, runtime.operation == nil
         else { throw DesktopAppError.unavailable }

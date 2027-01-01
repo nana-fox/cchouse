@@ -1100,12 +1100,26 @@ final class DesktopAppCoordinator {
                 if willInstall, model.desktopActions[key]?.id == action.id {
                     model.desktopActions[key]?.progressText = "正在准备安装环境…"
                 }
+                @MainActor func prepareToOpen() {
+                    packageFailure = nil
+                    model.desktopCapacity[key] = nil
+                    model.desktopReinstallAccounts.remove(rt.id)
+                    model.desktopActions[key]?.work = .opening
+                    model.desktopActions[key]?.progressText = DesktopAppUX.opening
+                }
+                var needsInstall = willInstall
                 if let upgradeID, let selection {
                     // The startup deadline covers control readiness, not package recovery.
                     try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now.advanced(by: .seconds(20)),
                                                  resuming: upgradeID, sleepUntil: sleepUntil)
                     model.desktopActions[key]?.progressText = nil
-                    try await rt.desktopApps.resumeUpgrade(upgradeID, target: selection)
+                    let recovery = try await rt.desktopApps.resumeUpgrade(upgradeID, target: selection)
+                    guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
+                    if recovery == .atTarget {
+                        // Opening an installed app checks revocations, not the index used for a new install.
+                        needsInstall = false
+                        prepareToOpen()
+                    }
                 }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(20))
                 try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: deadline, sleepUntil: sleepUntil)
@@ -1115,7 +1129,7 @@ final class DesktopAppCoordinator {
                       !rt.desktopApps.handshakeFailed, rt.lifecycleRefusal == nil,
                       ContinuousClock.now < deadline
                 else { throw DesktopGuest.Code.notAllowed }
-                if willInstall {
+                if needsInstall {
                     model.desktopActions[key]?.work = wasInstalled ? .upgrading : .installing
                     model.desktopActions[key]?.progressText = "正在检查版本…"
                     await model.store.desktopCatalog.refreshBeforeOpen(forDiskID: rt.config.desktopDiskID)
@@ -1131,23 +1145,18 @@ final class DesktopAppCoordinator {
                     if !expectSystemUpgrade, let expected = selection, wasInstalled || upgradeID != nil, installSelection != expected {
                         throw DesktopAppError.authorizationChanged
                     }
-                    if upgradeID == nil {
-                        model.desktopActions[key]?.progressText = "正在下载…"
-                        try await rt.desktopApps.install(installSelection, onProgress: { [weak model] progress in
-                            guard let model, let current = model.desktopActions[key],
-                                  current.id == action.id,
-                                  current.work == .installing || current.work == .upgrading else { return }
-                            model.desktopActions[key]?.progressText = DesktopAppUX.downloadProgressText(progress)
-                        }, onInstalling: { [weak model] in
-                            guard let model, model.desktopActions[key]?.id == action.id else { return }
-                            model.desktopActions[key]?.progressText = nil
-                        })
-                    }
+                    model.desktopActions[key]?.progressText = "正在下载…"
+                    try await rt.desktopApps.install(installSelection, onProgress: { [weak model] progress in
+                        guard let model, let current = model.desktopActions[key],
+                              current.id == action.id,
+                              current.work == .installing || current.work == .upgrading else { return }
+                        model.desktopActions[key]?.progressText = DesktopAppUX.downloadProgressText(progress)
+                    }, onInstalling: { [weak model] in
+                        guard let model, model.desktopActions[key]?.id == action.id else { return }
+                        model.desktopActions[key]?.progressText = nil
+                    })
                     guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                    packageFailure = nil
-                    model.desktopCapacity[key] = nil
-                    model.desktopReinstallAccounts.remove(rt.id)
-                    model.desktopActions[key]?.work = .opening
+                    prepareToOpen()
                 }
                 model.desktopActions[key]?.progressText = nil
                 if rt.desktopAppProjection.installed?.hasWindow == true {
