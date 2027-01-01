@@ -971,7 +971,12 @@ final class DesktopAppCoordinator {
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
-        let pendingInstall = selection != nil && !expectSystemUpgrade ? rt.desktopApps.pendingInstall : nil
+        // A cold Open can race the handshake's upgrade reconciliation. Capture the
+        // target for comparison only. Open never authorizes a new installation.
+        let pending = expectSystemUpgrade ? nil : rt.desktopApps.pendingInstall
+        let openingUpgrade = selection == nil && rt.vmState == .stopped && pending?.kind == .upgrade
+        let pendingInstall = selection != nil || openingUpgrade ? pending : nil
+        let recoveryTarget = openingUpgrade ? desktopSelection(for: rt) : selection
         let recoveryOwner = rt.desktopApps.recoveryOwner(for: pendingInstall, operation: rt.operation)
         guard model.runtime(rt.id) === rt, rt.lifecycleRefusal(for: recoveryOwner) == nil,
               rt.vmState == .running || rt.vmState == .stopped else { return }
@@ -1108,14 +1113,21 @@ final class DesktopAppCoordinator {
                     model.desktopActions[key]?.progressText = DesktopAppUX.opening
                 }
                 var needsInstall = willInstall
-                if let pendingInstall, let selection {
+                if let pendingInstall {
                     // The startup deadline covers control readiness, not package recovery.
                     try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now.advanced(by: .seconds(20)),
                                                  resuming: pendingInstall, sleepUntil: sleepUntil)
                     model.desktopActions[key]?.progressText = nil
-                    let recovery = try await rt.desktopApps.resumeInstall(pendingInstall, target: selection)
+                    guard let recoveryTarget else { throw DesktopAppError.unavailable }
+                    let recovery = try await rt.desktopApps.resumeInstall(
+                        pendingInstall, target: recoveryTarget, reconcileIfIdle: !openingUpgrade
+                    )
                     guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                    if recovery == .atTarget {
+                    if openingUpgrade {
+                        guard recovery == .atTarget, rt.config.desktopDiskID == recoveryTarget.variant.baseDiskID else {
+                            throw DesktopAppError.packageFailed
+                        }
+                    } else if recovery == .atTarget {
                         // Opening an installed app checks revocations, not the index used for a new install.
                         needsInstall = false
                         prepareToOpen()
@@ -1206,7 +1218,8 @@ final class DesktopAppCoordinator {
                     return
                 }
                 // The durable pending job owns its failure row while guestd can still retry it.
-                if packageFailure != nil, let pending = rt.desktopApps.pendingInstall,
+                if let pending = rt.desktopApps.pendingInstall,
+                   packageFailure != nil || (openingUpgrade && pending == pendingInstall),
                    let job = rt.desktopAppProjection.job, job.id == pending.jobID, job.kind == pending.kind, job.state == .failed {
                     model.desktopActions[key] = nil
                     return

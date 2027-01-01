@@ -910,13 +910,13 @@ final class AccountDesktopApps {
     /// A reconnect can finish the original job while the user's Open is waiting for control.
     /// Only its successful settlement, including lease release and registration, counts.
     func resumeInstall(_ pending: DesktopAppRegistration.Pending,
-                       target: DesktopArtifactStore.Selection) async throws -> InstallRecovery {
+                       target: DesktopArtifactStore.Selection, reconcileIfIdle: Bool = true) async throws -> InstallRecovery {
         guard let runtime, let vm = binding?.vm, hasControl, runtime.config.desktopDiskID == target.variant.baseDiskID
         else { throw DesktopAppError.unavailable }
         try Task.checkCancellation()
         if let recoveryTask {
             await recoveryTask.value
-        } else if try registration().pending == pending {
+        } else if reconcileIfIdle, try registration().pending == pending {
             try await reconcile()
         }
         try Task.checkCancellation()
