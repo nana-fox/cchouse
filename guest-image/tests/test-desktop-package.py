@@ -18,6 +18,167 @@ exec(compile(helper, str(source), "exec"), package.__dict__)
 
 
 class Plans(unittest.TestCase):
+    def recover_upgrade(self, name, current, status, *, older=True, old_version="1.0", journal=True, single=False):
+        names = ["claude-desktop", "libmedia", "media-base", "media-good"]
+        if single:
+            names = names[:1]
+        items = [{"name": n, "version": "2.0", "architecture": "arm64", "sha256": str(i) * 64}
+                 for i, n in enumerate(names)]
+        plan = {"manifest": {"packages": items, "base_packages": []}, "old_version": old_version}
+        db = {(n, "arm64"): ("2.0", "install ok unpacked") for n in names}
+        db[name, "arm64"] = current, status
+        # Neither a foreign-architecture row nor an unrelated interrupted package belongs to this job.
+        db[name, "amd64"] = db["unrelated", "arm64"] = "1.1", "install reinstreq half-installed"
+        writes = []
+
+        def command(args, **kwargs):
+            if args[1] == "--compare-versions":
+                self.assertEqual(args, ["/usr/bin/dpkg", "--compare-versions", current, "lt", "2.0"])
+                return subprocess.CompletedProcess(args, 0 if older else 1)
+            writes.append(args)
+
+        with patch.object(Path, "iterdir", return_value=[Path("0001")] if journal else []), \
+                patch.object(package, "command", side_effect=command), \
+                patch.object(package, "set_repo_opt_out") as optout, patch.object(package, "divert") as divert:
+            try:
+                package.recover_dpkg(plan, items, db, Path("/work"))
+            except package.Unverified:
+                self.assertEqual(writes, [])
+                optout.assert_not_called()
+                divert.assert_not_called()
+                raise
+            if writes:
+                optout.assert_called_once()
+                divert.assert_called_once_with(True)
+        return writes
+
+    def test_interrupted_upgrade_reunpacks_only_verified_target_before_apt(self):
+        for index, name in enumerate(("claude-desktop", "libmedia", "media-base", "media-good")):
+            for state in ("half-configured", "unpacked", "half-installed"):
+                with self.subTest(name=name, state=state):
+                    old = "1.0" if index == 0 else "1.9-2"
+                    writes = self.recover_upgrade(name, old, "install reinstreq " + state)
+                    archive = Path("/work") / (str(index) * 64 + ".deb")
+                    self.assertEqual(writes, [["/usr/bin/dpkg", "--unpack", archive]])
+
+    def test_install_recovers_retained_dependencies_without_an_old_desktop(self):
+        # A first install and a reinstall both have no previous Desktop in the job.
+        # Only a retained dependency can have an old version during replacement.
+        for state in ("half-configured", "unpacked", "half-installed"):
+            status = "install reinstreq " + state
+            with self.assertRaises(package.Unverified):
+                self.recover_upgrade("claude-desktop", "1.0", status, old_version=None)
+            for index, name in enumerate(("libmedia", "media-base", "media-good"), start=1):
+                with self.subTest(name=name, state=state):
+                    writes = self.recover_upgrade(name, "1.9-2", status, old_version=None)
+                    archive = Path("/work") / (str(index) * 64 + ".deb")
+                    self.assertEqual(writes, [["/usr/bin/dpkg", "--unpack", archive]])
+        for status in ("hold reinstreq unpacked", "install ok half-configured", "install reinstreq triggers-pending"):
+            with self.assertRaises(package.Unverified):
+                self.recover_upgrade("libmedia", "1.0", status, old_version=None)
+        with self.assertRaises(package.Unverified):
+            self.recover_upgrade("libmedia", "3.0", "install reinstreq unpacked", old_version=None, older=False)
+
+    def test_target_reinstreq_unpacked_replaces_only_the_affected_archive(self):
+        for old in (None, "1.0"):
+            for index, name in enumerate(("claude-desktop", "libmedia", "media-base", "media-good")):
+                with self.subTest(old=old, name=name):
+                    writes = self.recover_upgrade(name, "2.0", "install reinstreq unpacked", old_version=old)
+                    archive = Path("/work") / (str(index) * 64 + ".deb")
+                    self.assertEqual(writes, [["/usr/bin/dpkg", "--unpack", archive]])
+        self.assertEqual(self.recover_upgrade("libmedia", "2.0", "install reinstreq unpacked", journal=False), [])
+
+    def test_target_reinstreq_retry_rechecks_job_and_returns_to_apt(self):
+        app = {"name": "claude-desktop", "version": "2.0", "architecture": "arm64", "sha256": "a" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            optout = work / "optout"
+            optout.write_bytes(b'CLAUDE_DESKTOP_ADD_REPO="false"\n')
+            plan = {"job_id": "1" * 32, "old_version": "1.0", "work": tmp, "stage": tmp,
+                    "manifest": {"packages": [app], "base_packages": []}, "permit": str(work / "permit"),
+                    "expires": 1}
+            key = ("claude-desktop", "arm64")
+            db = {key: ("2.0", "install reinstreq unpacked")}
+            attempts = []
+
+            def command(args, **kwargs):
+                output = b""
+                if args[:2] == ["/usr/bin/dpkg", "--configure"]:
+                    raise subprocess.CalledProcessError(1, args)
+                if args[:2] == ["/usr/bin/dpkg", "--unpack"]:
+                    self.assertEqual(len(args), 3)
+                    self.assertEqual(args[2].name, app["sha256"] + ".deb")
+                    attempts.append(args[1])
+                    if len(attempts) == 1:
+                        raise subprocess.CalledProcessError(1, args)
+                    db[key] = "2.0", "install ok unpacked"
+                elif args[:2] == ["/usr/bin/apt-get", "-s"]:
+                    self.assertEqual(db[key], ("2.0", "install ok unpacked"))
+                    output = b"Conf claude-desktop (2.0 localhost [arm64])\n"
+                elif args[:2] == ["/usr/bin/apt-get", "-y"]:
+                    db[key] = "2.0", "install ok installed"
+                return subprocess.CompletedProcess(args, 0, stdout=output)
+
+            with (
+                patch.object(Path, "iterdir", return_value=[Path("0001")]),
+                patch.object(package, "installed", side_effect=db.copy),
+                patch.object(package, "configure_apt", return_value={}),
+                patch.object(package, "conceal_runtime"),
+                patch.object(package, "verify_recovery") as verify,
+                patch.object(package, "make_repository") as repository,
+                patch.object(package, "command", side_effect=command),
+                patch.object(package, "verified_payload", return_value={}),
+                patch.object(package, "atomic"),
+                patch.object(package, "set_repo_opt_out"),
+                patch.object(package, "divert"),
+                patch.object(package, "OPTOUT", optout),
+            ):
+                repository.side_effect = package.Unverified
+                with self.assertRaises(package.Unverified):
+                    package.transaction(plan, recovering=True)
+                self.assertEqual(attempts, [])
+                repository.side_effect = None
+                with self.assertRaises(subprocess.CalledProcessError):
+                    package.transaction(plan, recovering=True)
+                self.assertEqual(attempts, ["--unpack"])
+                self.assertEqual(package.transaction(plan, recovering=True), {})
+                self.assertEqual(attempts, ["--unpack", "--unpack"])
+                self.assertEqual(verify.call_count, 3)
+                self.assertEqual(repository.call_count, 3)
+
+    def test_first_install_keeps_target_unpack_and_configure_paths(self):
+        for state, action, operand in (
+            ("install reinstreq half-installed", "--unpack", Path("/work") / ("0" * 64 + ".deb")),
+            ("install ok unpacked", "--configure", "claude-desktop:arm64"),
+        ):
+            writes = self.recover_upgrade("claude-desktop", "2.0", state, old_version=None, single=True)
+            self.assertEqual(writes, [["/usr/bin/dpkg", action, operand]])
+
+    def test_main_only_upgrade_can_repeat_early_recovery_and_configure_after_late_stop(self):
+        for state in ("half-configured", "unpacked", "half-installed"):
+            early = self.recover_upgrade("claude-desktop", "1.0", "install reinstreq " + state, single=True)
+            self.assertEqual(early, [["/usr/bin/dpkg", "--unpack", Path("/work") / ("0" * 64 + ".deb")]])
+        late = self.recover_upgrade("claude-desktop", "2.0", "install ok unpacked", single=True)
+        self.assertEqual(late, [["/usr/bin/dpkg", "--configure", "claude-desktop:arm64"]])
+        clean = self.recover_upgrade("claude-desktop", "2.0", "install ok installed", single=True, journal=False)
+        self.assertEqual(clean, [])
+
+    def test_interrupted_upgrade_keeps_late_configuration_and_rejects_drift(self):
+        writes = self.recover_upgrade("claude-desktop", "2.0", "install ok unpacked")
+        self.assertEqual(writes, [["/usr/bin/dpkg", "--configure", "claude-desktop:arm64",
+                                   "libmedia:arm64", "media-base:arm64", "media-good:arm64"]])
+        early = "install reinstreq half-configured"
+        self.assertEqual(self.recover_upgrade("libmedia", "1.0", early, journal=False), [])
+        for name in ("claude-desktop", "libmedia"):
+            for status in ("hold reinstreq unpacked", "install ok half-configured", "install ok half-installed",
+                           "install ok unpacked", "install reinstreq triggers-pending", "install reinstreq triggers-awaited"):
+                with self.subTest(name=name, status=status), self.assertRaises(package.Unverified):
+                    self.recover_upgrade(name, "1.0", status)
+            with self.assertRaises(package.Unverified):
+                self.recover_upgrade(name, "3.0", early, old_version="3.0", older=False)
+        with self.assertRaises(package.Unverified):
+            self.recover_upgrade("claude-desktop", "0.9", early)
+
     def test_debian_arm64_simulation_diagnostics(self):
         # Debian's four-component upstream version resembles an IPv4 address.
         version = ".".join(("4", "4", "0", "1")) + "-3"

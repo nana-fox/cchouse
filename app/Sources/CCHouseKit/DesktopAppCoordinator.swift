@@ -531,7 +531,11 @@ final class DesktopAppCoordinator {
         if facts.failure == nil, entry?.run == .failed { facts.failure = active ? .exit : .open }
         if pending == .install || pending == .upgrade {
             let upgrading = pending == .upgrade
-            if projection.job?.state == .failed || projection.job?.state == .unknown || entry?.install == .incomplete {
+            let resuming = rt.operation?.kind == .desktopApps && projection.job?.kind == pending &&
+                projection.job?.id == rt.desktopApps.pendingInstall?.jobID &&
+                (projection.job?.state == .accepted || projection.job?.state == .running || projection.job?.state == .succeeded)
+            if projection.job?.state == .failed || projection.job?.state == .unknown ||
+                (entry?.install == .incomplete && !resuming) {
                 if facts.failure == nil { facts.failure = upgrading ? .upgrade : .install }
             } else if presentation.hasControl {
                 facts.work = upgrading ? .upgrading : .installing
@@ -886,6 +890,7 @@ final class DesktopAppCoordinator {
     private struct KeyringTimeout: Error {}
 
     func waitForDesktopOpen(_ rt: AccountRuntime, vm: UUID, action: UUID, until deadline: ContinuousClock.Instant,
+                            resuming pendingInstall: DesktopAppRegistration.Pending? = nil,
                             sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void) async throws {
         let key = ObjectIdentifier(rt)
         let opening = model.desktopActions[key]?.work == .opening
@@ -897,9 +902,10 @@ final class DesktopAppCoordinator {
             try Task.checkCancellation()
             guard model.runtime(rt.id) === rt, rt.readyVM == vm, rt.allowsDesktopControl,
                   model.desktopActions[key]?.id == action, !rt.desktopApps.handshakeFailed,
-                  rt.lifecycleRefusal == nil
+                  rt.lifecycleRefusal(for: rt.desktopApps.recoveryOwner(for: pendingInstall, operation: rt.operation)) == nil
             else { throw DesktopGuest.Code.notAllowed }
             guard ContinuousClock.now < deadline else { throw deadlineError() }
+            if pendingInstall != nil, rt.desktopApps.hasControl { return true }
             let projection = rt.desktopAppProjection
             switch projection.admission {
             case .available, .revoked, .memoryRequired, .restartRequired: return true
@@ -927,7 +933,10 @@ final class DesktopAppCoordinator {
             // confirmGuestPing also sets guestBuild when only capabilities change.
             rt.$guestBuild.dropFirst().sink { _ in listener.yield() },
             rt.$vmState.sink { if $0 != .running { invalidate() } },
-            rt.$operation.sink { if $0 != nil { invalidate() } },
+            rt.$operation.sink { permit in
+                if rt.desktopApps.recoveryOwner(for: pendingInstall, operation: permit) != nil { listener.yield() }
+                else if permit != nil { invalidate() }
+            },
             model.$desktopActions.sink { if $0[key]?.id != action { invalidate() } },
             model.$runtimes.sink { if !$0.contains(where: { $0 === rt }) { invalidate() } },
             // Handshake failure sends a manual notification from didSet.
@@ -962,7 +971,9 @@ final class DesktopAppCoordinator {
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
-        guard model.runtime(rt.id) === rt, rt.lifecycleRefusal == nil,
+        let pendingInstall = selection != nil && !expectSystemUpgrade ? rt.desktopApps.pendingInstall : nil
+        let recoveryOwner = rt.desktopApps.recoveryOwner(for: pendingInstall, operation: rt.operation)
+        guard model.runtime(rt.id) === rt, rt.lifecycleRefusal(for: recoveryOwner) == nil,
               rt.vmState == .running || rt.vmState == .stopped else { return }
         let key = ObjectIdentifier(rt)
         guard model.desktopActions[key]?.work == nil else { return }
@@ -1089,6 +1100,27 @@ final class DesktopAppCoordinator {
                 if willInstall, model.desktopActions[key]?.id == action.id {
                     model.desktopActions[key]?.progressText = "正在准备安装环境…"
                 }
+                @MainActor func prepareToOpen() {
+                    packageFailure = nil
+                    model.desktopCapacity[key] = nil
+                    model.desktopReinstallAccounts.remove(rt.id)
+                    model.desktopActions[key]?.work = .opening
+                    model.desktopActions[key]?.progressText = DesktopAppUX.opening
+                }
+                var needsInstall = willInstall
+                if let pendingInstall, let selection {
+                    // The startup deadline covers control readiness, not package recovery.
+                    try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now.advanced(by: .seconds(20)),
+                                                 resuming: pendingInstall, sleepUntil: sleepUntil)
+                    model.desktopActions[key]?.progressText = nil
+                    let recovery = try await rt.desktopApps.resumeInstall(pendingInstall, target: selection)
+                    guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
+                    if recovery == .atTarget {
+                        // Opening an installed app checks revocations, not the index used for a new install.
+                        needsInstall = false
+                        prepareToOpen()
+                    }
+                }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(20))
                 try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: deadline, sleepUntil: sleepUntil)
                 selectionChange?.cancel()
@@ -1097,7 +1129,7 @@ final class DesktopAppCoordinator {
                       !rt.desktopApps.handshakeFailed, rt.lifecycleRefusal == nil,
                       ContinuousClock.now < deadline
                 else { throw DesktopGuest.Code.notAllowed }
-                if willInstall {
+                if needsInstall {
                     model.desktopActions[key]?.work = wasInstalled ? .upgrading : .installing
                     model.desktopActions[key]?.progressText = "正在检查版本…"
                     await model.store.desktopCatalog.refreshBeforeOpen(forDiskID: rt.config.desktopDiskID)
@@ -1110,7 +1142,7 @@ final class DesktopAppCoordinator {
                         }
                         throw DesktopAppError.unavailable
                     }
-                    if !expectSystemUpgrade, let expected = selection, wasInstalled, installSelection != expected {
+                    if !expectSystemUpgrade, let expected = selection, wasInstalled || pendingInstall != nil, installSelection != expected {
                         throw DesktopAppError.authorizationChanged
                     }
                     model.desktopActions[key]?.progressText = "正在下载…"
@@ -1124,10 +1156,7 @@ final class DesktopAppCoordinator {
                         model.desktopActions[key]?.progressText = nil
                     })
                     guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
-                    packageFailure = nil
-                    model.desktopCapacity[key] = nil
-                    model.desktopReinstallAccounts.remove(rt.id)
-                    model.desktopActions[key]?.work = .opening
+                    prepareToOpen()
                 }
                 model.desktopActions[key]?.progressText = nil
                 if rt.desktopAppProjection.installed?.hasWindow == true {
@@ -1173,6 +1202,12 @@ final class DesktopAppCoordinator {
                 }
                 if error as? DesktopAppError == .insufficientSpace {
                     model.desktopCapacity[key] = .checkFailed(target: .host(.accountDisk, requiredBytes: DesktopArtifactStore.minimumHostBytes))
+                    model.desktopActions[key] = nil
+                    return
+                }
+                // The durable pending job owns its failure row while guestd can still retry it.
+                if packageFailure != nil, let pending = rt.desktopApps.pendingInstall,
+                   let job = rt.desktopAppProjection.job, job.id == pending.jobID, job.kind == pending.kind, job.state == .failed {
                     model.desktopActions[key] = nil
                     return
                 }

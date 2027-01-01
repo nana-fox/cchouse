@@ -485,16 +485,21 @@ class UpgradeTests(unittest.TestCase):
             path = base / "usr/local/bin/cch-desktop-package"
             seed = (GUEST_IMAGE / "files" / path.name).read_bytes()
             data, mode, _, _, legacy = files[path]
-            self.assertEqual(legacy, (hashlib.sha256(seed).hexdigest(),))
+            previous = upgrade["previous_desktop_package"](seed)
+            self.assertEqual(legacy, (hashlib.sha256(seed).hexdigest(), hashlib.sha256(previous).hexdigest()))
+            with self.assertRaises(ValueError):
+                upgrade["desktop_package"](previous)
+            self.assertNotEqual(data, previous)
             self.assertNotEqual(data, seed)
             path.parent.mkdir(parents=True)
             with patch.object(Path, "lstat", emulated_lstat(base)):
                 pending = upgrade["pending_files"]
                 # Pre-desktop images still receive the helper at maintenance time.
                 self.assertEqual(pending({path: files[path]}), [path])
-                path.write_bytes(seed)
-                path.chmod(mode)
-                self.assertEqual(pending({path: files[path]}), [path])
+                for stock in (seed, previous):
+                    path.write_bytes(stock)
+                    path.chmod(mode)
+                    self.assertEqual(pending({path: files[path]}), [path])
                 path.write_bytes(data)
                 self.assertEqual(pending({path: files[path]}), [])
                 path.write_bytes(seed + b"# custom\n")

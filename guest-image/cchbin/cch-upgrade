@@ -28,7 +28,10 @@ OPTIONAL_WHEN_MISSING = {
     ("xdg-desktop-portal-gtk.service.d", "90-cch-desktop.conf"),
 }
 LEGACY = {
-    "cch-desktop-package": ("441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",),
+    "cch-desktop-package": (
+        "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
+        "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
+    ),
     "cch-portal-gtk.conf": ("21550109710f30b5042fd4d01bf79046594ae258891c564fb64b4f8612c0aabf",),
     "cch-chromium": (
         "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
@@ -83,11 +86,11 @@ SystemCallFilter=~statx:ENOSYS
 
 # Keep the base recipe pinned. Apply the same precheck as guestd to the
 # bundled seed only, never to bytes read from an account.
-DESKTOP_PACKAGE_SHA256 = "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d"
+DESKTOP_PACKAGE_SHA256 = "61df234b3c1f55d9c64641e4286ef5d6f41b95090f205b1de75b0919ec23db58"
 
 
-def desktop_package(seed):
-    require(hashlib.sha256(seed).hexdigest() in LEGACY["cch-desktop-package"])
+def previous_desktop_package(seed):
+    require(hashlib.sha256(seed).hexdigest() == LEGACY["cch-desktop-package"][0])
     data = seed.replace(
         b"        if not all(exact(before, item) for item in base):",
         b"""        if recovering and manifest:
@@ -116,6 +119,45 @@ def desktop_package(seed):
             command(["/usr/bin/dpkg", "--triggers-only", *pending])
             return
     if not interrupted:""",
+    )
+    return data
+
+
+def desktop_package(seed):
+    data = previous_desktop_package(seed)
+    data = data.replace(
+        b'    configure, unpack, triggers, missing = [], [], [], []',
+        b"""    recheck_after_unpack = False
+    configure, unpack, triggers, missing = [], [], [], []""",
+    )
+    data = data.replace(
+        b'        if state in ("config-files", "not-installed"):',
+        b"""        # dpkg can record the target version before clearing the reinstall flag.
+        if current == (version, "install reinstreq unpacked"):
+            unpack.append(archive)
+            recheck_after_unpack = True
+            continue
+        # During replacement dpkg still reports the old version until unpack completes.
+        if current[0] != version and state in ("half-configured", "unpacked", "half-installed"):
+            # Removing Desktop leaves dependencies behind. Only the main package
+            # needs an old Desktop version recorded in the job.
+            if (current[1] != "install reinstreq " + state
+                    or (name == APP and current[0] != plan.get("old_version"))
+                    or not current[0]
+                    or command(["/usr/bin/dpkg", "--compare-versions", current[0], "lt", version],
+                               check=False).returncode != 0):
+                raise Unverified()
+            unpack.append(archive)
+            recheck_after_unpack = True
+            continue
+        if state in ("config-files", "not-installed"):""",
+    )
+    data = data.replace(
+        b'        command(["/usr/bin/dpkg", "--unpack", *unpack])',
+        b"""        command(["/usr/bin/dpkg", "--unpack", *unpack])
+        if recheck_after_unpack:
+            # Re-read the database and let offline APT order dependent configurations.
+            return""",
     )
     require(hashlib.sha256(data).hexdigest() == DESKTOP_PACKAGE_SHA256)
     return data
