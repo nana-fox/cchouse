@@ -68,6 +68,11 @@ struct ExtensionsSheetSpec: Equatable {
         var removal: Removal?
     }
 
+    enum Update: Equatable {
+        case progress(String)
+        case cancelling(waitingForTrial: Bool)
+    }
+
     enum Action: Equatable {
         case install
         /// Disabled 「安装」 button with hover reason.
@@ -82,7 +87,7 @@ struct ExtensionsSheetSpec: Equatable {
         case update
         case replaceLocal(install: Bool)
         case updateApplication(cached: Bool)
-        case updating(String)
+        case updating(Update)
         case updateRequired
         case unsupported
     }
@@ -96,6 +101,11 @@ struct ExtensionsSheetSpec: Equatable {
         let badge: String?
         let action: Action
 
+        var isCancellingUpdate: Bool {
+            if case .updating(.cancelling) = action { return true }
+            return false
+        }
+
         var actionTitle: String {
             switch action {
             case .install, .installDisabled: return "安装"
@@ -104,7 +114,9 @@ struct ExtensionsSheetSpec: Equatable {
             case .removing: return ExtensionsSheetSpec.removing
             case .resumeRemoval: return "继续移除"
             case .update, .replaceLocal, .updateApplication: return "更新…"
-            case .updating(let progress): return "正在更新 \(progress)"
+            case .updating(.cancelling(let waitingForTrial)):
+                return waitingForTrial ? "正在取消，等待环境结束检查…" : "正在取消…"
+            case .updating(.progress(let progress)): return "正在更新 \(progress)"
             case .updateRequired: return "检查更新"
             case .unsupported: return ""
             }
@@ -151,7 +163,7 @@ struct ExtensionsSheetSpec: Equatable {
     /// When `account` is non-nil, service rows project account-scoped install/remove state (rules 1–6).
     static func derive(listing: Listing, library: [InstalledItem]?, installing: [String: String] = [:],
                        removing: Set<String> = [], updateVersions: [String: String] = [:],
-                       updating: [String: String] = [:], account: AccountContext? = nil) -> Self {
+                       updating: [String: Update] = [:], account: AccountContext? = nil) -> Self {
         let subtitle = account.map { Self.subtitle(accountName: $0.name) }
         guard let library else {
             return .init(subtitle: subtitle, status: libraryUnreadable, statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
