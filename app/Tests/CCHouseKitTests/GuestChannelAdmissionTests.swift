@@ -256,6 +256,39 @@ final class GuestChannelAdmissionTests: XCTestCase {
         XCTAssertTrue(noSync)
     }
 
+    func testTrialProbeDeadlineSurvivesReconnectAndResetsOnlyForNewBoot() async throws {
+        let window = Duration.milliseconds(200)
+        let rt = try pluginRuntime(probeWindow: window)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        rt.pluginShareRoot = try PluginArtifactStore.prepareShare(in: rt.paths)
+        rt.bootedMode = .fixedNode
+        rt.vmState = .running
+        defer { rt.vmState = .stopped }
+        func ping(_ boot: String, sweep: String = "clean", capabilities: [String] = []) {
+            rt.plugins.receivePing(["guestd_boot_id": .string(String(repeating: boot, count: 32)),
+                                    "plugin_sweep_state": .string(sweep),
+                                    "capabilities": .array(capabilities.map { .string($0) })],
+                                   scheduleReconcile: false)
+        }
+        ping("a", sweep: "sweeping")
+        rt.plugins.disconnected()
+        ping("a")
+        XCTAssertNil(rt.plugins.supportsGuest)
+        guard case .unconfirmed = rt.plugins.trialReadiness else { return XCTFail("Probe still pending") }
+        try await Task.sleep(for: window)
+        rt.plugins.disconnected()
+        ping("a")
+        XCTAssertEqual(rt.plugins.supportsGuest, false)
+        guard case .unsupported = rt.plugins.trialReadiness else { return XCTFail("Probe window restarted") }
+        ping("b")
+        XCTAssertNil(rt.plugins.supportsGuest)
+        ping("b", capabilities: ["plugin_host"])
+        guard case .unsupported = rt.plugins.trialReadiness else { return XCTFail("Legacy host lacks trial") }
+        ping("b", capabilities: ["plugin_host", "plugin_trial_v1"])
+        guard case .ready(let boot) = rt.plugins.trialReadiness else { return XCTFail("Trial should be ready") }
+        XCTAssertEqual(boot, String(repeating: "b", count: 32))
+    }
+
     func testHotEnableAfterProbeExpiresRefreshesCapabilityBeforeSync() async throws {
         _ = try await hotEnableAfterProbeExpires(supported: true)
     }
