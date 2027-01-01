@@ -531,8 +531,8 @@ final class DesktopAppCoordinator {
         if facts.failure == nil, entry?.run == .failed { facts.failure = active ? .exit : .open }
         if pending == .install || pending == .upgrade {
             let upgrading = pending == .upgrade
-            let resuming = upgrading && rt.operation?.kind == .desktopApps &&
-                projection.job?.id == rt.desktopApps.pendingUpgradeID &&
+            let resuming = rt.operation?.kind == .desktopApps && projection.job?.kind == pending &&
+                projection.job?.id == rt.desktopApps.pendingInstall?.jobID &&
                 (projection.job?.state == .accepted || projection.job?.state == .running || projection.job?.state == .succeeded)
             if projection.job?.state == .failed || projection.job?.state == .unknown ||
                 (entry?.install == .incomplete && !resuming) {
@@ -890,7 +890,7 @@ final class DesktopAppCoordinator {
     private struct KeyringTimeout: Error {}
 
     func waitForDesktopOpen(_ rt: AccountRuntime, vm: UUID, action: UUID, until deadline: ContinuousClock.Instant,
-                            resuming upgradeID: String? = nil,
+                            resuming pendingInstall: DesktopAppRegistration.Pending? = nil,
                             sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void) async throws {
         let key = ObjectIdentifier(rt)
         let opening = model.desktopActions[key]?.work == .opening
@@ -902,10 +902,10 @@ final class DesktopAppCoordinator {
             try Task.checkCancellation()
             guard model.runtime(rt.id) === rt, rt.readyVM == vm, rt.allowsDesktopControl,
                   model.desktopActions[key]?.id == action, !rt.desktopApps.handshakeFailed,
-                  rt.lifecycleRefusal(for: rt.desktopApps.recoveryOwner(for: upgradeID, operation: rt.operation)) == nil
+                  rt.lifecycleRefusal(for: rt.desktopApps.recoveryOwner(for: pendingInstall, operation: rt.operation)) == nil
             else { throw DesktopGuest.Code.notAllowed }
             guard ContinuousClock.now < deadline else { throw deadlineError() }
-            if upgradeID != nil, rt.desktopApps.hasControl { return true }
+            if pendingInstall != nil, rt.desktopApps.hasControl { return true }
             let projection = rt.desktopAppProjection
             switch projection.admission {
             case .available, .revoked, .memoryRequired, .restartRequired: return true
@@ -934,7 +934,7 @@ final class DesktopAppCoordinator {
             rt.$guestBuild.dropFirst().sink { _ in listener.yield() },
             rt.$vmState.sink { if $0 != .running { invalidate() } },
             rt.$operation.sink { permit in
-                if rt.desktopApps.recoveryOwner(for: upgradeID, operation: permit) != nil { listener.yield() }
+                if rt.desktopApps.recoveryOwner(for: pendingInstall, operation: permit) != nil { listener.yield() }
                 else if permit != nil { invalidate() }
             },
             model.$desktopActions.sink { if $0[key]?.id != action { invalidate() } },
@@ -971,8 +971,8 @@ final class DesktopAppCoordinator {
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
-        let upgradeID = selection != nil && !expectSystemUpgrade ? rt.desktopApps.pendingUpgradeID : nil
-        let recoveryOwner = rt.desktopApps.recoveryOwner(for: upgradeID, operation: rt.operation)
+        let pendingInstall = selection != nil && !expectSystemUpgrade ? rt.desktopApps.pendingInstall : nil
+        let recoveryOwner = rt.desktopApps.recoveryOwner(for: pendingInstall, operation: rt.operation)
         guard model.runtime(rt.id) === rt, rt.lifecycleRefusal(for: recoveryOwner) == nil,
               rt.vmState == .running || rt.vmState == .stopped else { return }
         let key = ObjectIdentifier(rt)
@@ -1108,12 +1108,12 @@ final class DesktopAppCoordinator {
                     model.desktopActions[key]?.progressText = DesktopAppUX.opening
                 }
                 var needsInstall = willInstall
-                if let upgradeID, let selection {
+                if let pendingInstall, let selection {
                     // The startup deadline covers control readiness, not package recovery.
                     try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: .now.advanced(by: .seconds(20)),
-                                                 resuming: upgradeID, sleepUntil: sleepUntil)
+                                                 resuming: pendingInstall, sleepUntil: sleepUntil)
                     model.desktopActions[key]?.progressText = nil
-                    let recovery = try await rt.desktopApps.resumeUpgrade(upgradeID, target: selection)
+                    let recovery = try await rt.desktopApps.resumeInstall(pendingInstall, target: selection)
                     guard model.desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
                     if recovery == .atTarget {
                         // Opening an installed app checks revocations, not the index used for a new install.
@@ -1142,7 +1142,7 @@ final class DesktopAppCoordinator {
                         }
                         throw DesktopAppError.unavailable
                     }
-                    if !expectSystemUpgrade, let expected = selection, wasInstalled || upgradeID != nil, installSelection != expected {
+                    if !expectSystemUpgrade, let expected = selection, wasInstalled || pendingInstall != nil, installSelection != expected {
                         throw DesktopAppError.authorizationChanged
                     }
                     model.desktopActions[key]?.progressText = "正在下载…"
@@ -1206,8 +1206,8 @@ final class DesktopAppCoordinator {
                     return
                 }
                 // The durable pending job owns its failure row while guestd can still retry it.
-                if packageFailure == .upgrade, let pending = rt.desktopApps.pendingUpgradeID,
-                   rt.desktopAppProjection.job?.id == pending, rt.desktopAppProjection.job?.state == .failed {
+                if packageFailure != nil, let pending = rt.desktopApps.pendingInstall,
+                   let job = rt.desktopAppProjection.job, job.id == pending.jobID, job.kind == pending.kind, job.state == .failed {
                     model.desktopActions[key] = nil
                     return
                 }

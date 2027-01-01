@@ -67,8 +67,8 @@ final class AccountDesktopApps {
     private var updateTask: Task<Void, Never>?
     private var revocationTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
-    private var recoveringUpgradeID: String?
-    private var completedUpgradeID: String?
+    private var recoveringInstall: DesktopAppRegistration.Pending?
+    private var completedInstall: DesktopAppRegistration.Pending?
     private var readinessPing: UInt64?
     private var backup: Freeze?
     private var backupLeaseID: String?
@@ -213,8 +213,8 @@ final class AccountDesktopApps {
         revocationTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
-        recoveringUpgradeID = nil
-        completedUpgradeID = nil
+        recoveringInstall = nil
+        completedInstall = nil
         refreshRegistration(notify: true)
         disconnected()
     }
@@ -891,35 +891,36 @@ final class AccountDesktopApps {
         guard binding != nil else { return false }
         // A failed job with incomplete packages may still be dirty. guestd can
         // retry it autonomously until reconciliation proves settlement or the VM stops.
-        let pending = currentInspection().matchedRecord?.pending?.kind
-        return pending == .install || pending == .upgrade || expectedPackage != nil
+        return pendingInstall != nil || expectedPackage != nil
     }
 
-    var pendingUpgradeID: String? {
-        guard let pending = currentInspection().matchedRecord?.pending, pending.kind == .upgrade else { return nil }
-        return pending.jobID
+    var pendingInstall: DesktopAppRegistration.Pending? {
+        guard let pending = currentInspection().matchedRecord?.pending,
+              pending.kind == .install || pending.kind == .upgrade else { return nil }
+        return pending
     }
 
-    func recoveryOwner(for id: String?, operation: AccountTxn.Permit?) -> AccountTxn.Permit? {
-        guard let id, id == recoveringUpgradeID, operation?.kind == .desktopApps else { return nil }
+    func recoveryOwner(for pending: DesktopAppRegistration.Pending?, operation: AccountTxn.Permit?) -> AccountTxn.Permit? {
+        guard let pending, pending == recoveringInstall, operation?.kind == .desktopApps else { return nil }
         return operation
     }
 
-    enum UpgradeRecovery { case atTarget, earlierVersion }
+    enum InstallRecovery { case atTarget, earlierVersion }
 
     /// A reconnect can finish the original job while the user's Open is waiting for control.
     /// Only its successful settlement, including lease release and registration, counts.
-    func resumeUpgrade(_ id: String, target: DesktopArtifactStore.Selection) async throws -> UpgradeRecovery {
+    func resumeInstall(_ pending: DesktopAppRegistration.Pending,
+                       target: DesktopArtifactStore.Selection) async throws -> InstallRecovery {
         guard let runtime, let vm = binding?.vm, hasControl, runtime.config.desktopDiskID == target.variant.baseDiskID
         else { throw DesktopAppError.unavailable }
         try Task.checkCancellation()
         if let recoveryTask {
             await recoveryTask.value
-        } else if try registration().pending?.jobID == id {
+        } else if try registration().pending == pending {
             try await reconcile()
         }
         try Task.checkCancellation()
-        guard binding?.vm == vm, runtime.operation == nil, completedUpgradeID == id,
+        guard binding?.vm == vm, runtime.operation == nil, completedInstall == pending,
               packageLease == nil, let record = try? registration(), record.pending == nil,
               let installed = record.apps.first, state?.entry?.install == .installed,
               state?.entry?.version == installed.version, state?.entry?.manifest == installed.digest
@@ -938,7 +939,7 @@ final class AccountDesktopApps {
     func install(_ selection: DesktopArtifactStore.Selection,
                  onProgress: (@MainActor @Sendable (DesktopArtifactStore.DownloadProgress) -> Void)? = nil,
                  onInstalling: (@MainActor () -> Void)? = nil) async throws {
-        if let id = pendingUpgradeID, try await resumeUpgrade(id, target: selection) == .atTarget { return }
+        if let pendingInstall, try await resumeInstall(pendingInstall, target: selection) == .atTarget { return }
         guard let runtime, let catalog, let vm = binding?.vm,
               runtime.config.desktopDiskID == selection.variant.baseDiskID, runtime.operation == nil
         else { throw DesktopAppError.unavailable }
@@ -1031,12 +1032,12 @@ final class AccountDesktopApps {
             guard let self, self.binding?.vm == vm, !Task.isCancelled else { return }
             defer {
                 if self.binding?.vm == vm {
-                    self.recoveringUpgradeID = nil
+                    self.recoveringInstall = nil
                     self.recoveryTask = nil
                 }
             }
             guard self.runtime?.operation == nil else { self.deferredReconcile = true; return }
-            self.recoveringUpgradeID = self.pendingUpgradeID
+            self.recoveringInstall = self.pendingInstall
             try? await self.reconcile()
         }
     }
@@ -1220,7 +1221,7 @@ final class AccountDesktopApps {
                     }
                     try await finishPackage(record, owner: owner, vm: vm, apps: apps)
                     if job.state == .failed { throw DesktopAppError.packageFailed }
-                    if pending.kind == .upgrade { completedUpgradeID = pending.jobID }
+                    if pending.kind != .uninstall { completedInstall = pending }
                     return true
                 case .accepted, .running, .unknown: break
                 }
