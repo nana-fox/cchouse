@@ -761,6 +761,10 @@ extension PluginManager {
     // Only Magpie has an empty-home health contract. Keep every existing route live
     // until every installed, powered-on account has checked the exact staged tree.
     private func checkStagedMagpie(_ entry: PluginLibrary.Entry) async throws {
+        for rt in model.runtimes where rt.vmState == .running {
+            try await rt.plugins.refreshIdleTrialProbe(for: entry.id)
+            try Task.checkCancellation()
+        }
         let targets = try trialTargets(entry.id)
         if targets.isEmpty {
             // Include stopped and config-blocked accounts that have no loaded runtime.

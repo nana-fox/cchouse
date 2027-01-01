@@ -85,6 +85,17 @@ final class AccountPlugins {
         return peer.host || probeDeadline == nil ? peer.host : nil
     }
 
+    // An idle account has no reconciliation to refresh an early ping. Check once per manual
+    // update, without enabling the service or sending an empty sync.
+    func refreshIdleTrialProbe(for id: String) async throws {
+        guard canStart, let runtime, runtime.operation == nil, runtime.pluginEdit == nil,
+              runtime.guest.isConnected, runtime.readyVM != nil, let peer,
+              peer.sweep == .sweeping || supportsGuest == nil,
+              case .available(let config) = settings, config.plugins[id]?.enabled == false,
+              sent == 0, eligible.isEmpty else { return }
+        try await reping(deadline: .now.advanced(by: .seconds(1)))
+    }
+
     private var canStart: Bool {
         guard let runtime else { return false }
         return runtime.vmState == .running && runtime.mode == .fixedNode && runtime.bootedMode == .fixedNode
@@ -143,6 +154,7 @@ final class AccountPlugins {
     func beginVM() {
         disconnected()
         generationBoot = nil
+        probeDeadline = nil
         sent = 0
         mayHaveStarted.removeAll()
     }
@@ -275,7 +287,6 @@ final class AccountPlugins {
         attachment = UUID()
         peer = nil
         snapshot = nil
-        probeDeadline = nil
         admittedItems = []
         resetReconcileBackoff()
         cancelUnsent()
@@ -292,7 +303,9 @@ final class AccountPlugins {
             probeDeadline = .now.advanced(by: probeWindow)
             resetReconcileBackoff()
         }
-        if next.host || next.sweep == .unknown || next.sweep == .residual
+        // Even after a positive ping, keep the original boot's deadline across reconnects.
+        // A reported host is usable immediately; only an absent host needs the probe window.
+        if next.sweep == .unknown || next.sweep == .residual
             || probeDeadline.map({ .now >= $0 }) == true {
             probeDeadline = nil
         }
