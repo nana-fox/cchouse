@@ -139,9 +139,12 @@ fn previous_desktop_package() -> String {
 }
 
 const PACKAGE_RESUME: &str = r#"        # dpkg can record the target version before clearing the reinstall flag.
-        if current == (version, "install reinstreq unpacked"):
+        if current == (version, "install reinstreq unpacked") or (
+                not interrupted and current == (version, "install reinstreq half-installed")):
             unpack.append(archive)
             recheck_after_unpack = True
+            continue
+        if not interrupted:
             continue
         # During replacement dpkg still reports the old version until unpack completes.
         if current[0] != version and state in ("half-configured", "unpacked", "half-installed"):
@@ -157,6 +160,23 @@ const PACKAGE_RESUME: &str = r#"        # dpkg can record the target version bef
             recheck_after_unpack = True
             continue
         if state in ("config-files", "not-installed"):"#;
+const PACKAGE_CHECKPOINT: &str = r#"    if not interrupted:
+        # dpkg may have checkpointed its journal before refusing to configure
+        # a package that needs reinstalling. The writing marker outlives the job.
+        if not unpack:
+            return
+        job = json.loads(trusted_file(marker(plan).with_suffix(".json"), 512 * 1024))
+        if (not isinstance(job, dict) or job.get("job_id") != plan["job_id"]
+                or job.get("dirty") is not True or job.get("state") != "running"
+                or job.get("kind") not in ("install", "upgrade")
+                or job.get("base") != plan["manifest"]["base_disk_id"]):
+            raise Unverified()
+        target = job.get("target")
+        if (not isinstance(target, dict) or target.get("version") != plan["commit"]["version"]
+                or target.get("manifest_sha256") != plan["commit"]["manifest_sha256"]):
+            raise Unverified()
+
+    # The durable marker"#;
 const PACKAGE_UNPACK: &str = r#"        command(["/usr/bin/dpkg", "--unpack", *unpack])
         if recheck_after_unpack:
             # Re-read the database and let offline APT order dependent configurations.
@@ -164,10 +184,11 @@ const PACKAGE_UNPACK: &str = r#"        command(["/usr/bin/dpkg", "--unpack", *u
 static DESKTOP_PACKAGE: LazyLock<String> = LazyLock::new(|| {
     previous_desktop_package()
         .replace(
-            "    configure, unpack, triggers, missing = [], [], [], []",
+            "    if not interrupted:\n        return\n\n    configure, unpack, triggers, missing = [], [], [], []",
             "    recheck_after_unpack = False\n    configure, unpack, triggers, missing = [], [], [], []",
         )
         .replace(r#"        if state in ("config-files", "not-installed"):"#, PACKAGE_RESUME)
+        .replace("    # The durable marker", PACKAGE_CHECKPOINT)
         .replace(r#"        command(["/usr/bin/dpkg", "--unpack", *unpack])"#, PACKAGE_UNPACK)
 });
 const CCH_DESKTOP_SESSION_PROBE_BYTES: &[u8] =
@@ -221,7 +242,7 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
         known_stock_sha256: &[
             "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
             "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
-            "61df234b3c1f55d9c64641e4286ef5d6f41b95090f205b1de75b0919ec23db58",
+            "10315accb56723249dd165774253ddebcc367cba244b3bfc7e34c133cf4dda28",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -1020,6 +1041,7 @@ mod tests {
                 assert!(upgrade.contains(PACKAGE_PRECHECK));
                 assert!(upgrade.contains(PACKAGE_TRIGGERS));
                 assert!(upgrade.contains(PACKAGE_RESUME));
+                assert!(upgrade.contains(PACKAGE_CHECKPOINT));
                 assert!(upgrade.contains(PACKAGE_UNPACK));
                 assert!(upgrade.contains(&format!("DESKTOP_PACKAGE_SHA256 = \"{current_hash}\"")));
             } else {

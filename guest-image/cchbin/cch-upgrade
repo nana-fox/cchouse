@@ -86,7 +86,7 @@ SystemCallFilter=~statx:ENOSYS
 
 # Keep the base recipe pinned. Apply the same precheck as guestd to the
 # bundled seed only, never to bytes read from an account.
-DESKTOP_PACKAGE_SHA256 = "61df234b3c1f55d9c64641e4286ef5d6f41b95090f205b1de75b0919ec23db58"
+DESKTOP_PACKAGE_SHA256 = "10315accb56723249dd165774253ddebcc367cba244b3bfc7e34c133cf4dda28"
 
 
 def previous_desktop_package(seed):
@@ -126,16 +126,19 @@ def previous_desktop_package(seed):
 def desktop_package(seed):
     data = previous_desktop_package(seed)
     data = data.replace(
-        b'    configure, unpack, triggers, missing = [], [], [], []',
+        b'    if not interrupted:\n        return\n\n    configure, unpack, triggers, missing = [], [], [], []',
         b"""    recheck_after_unpack = False
     configure, unpack, triggers, missing = [], [], [], []""",
     )
     data = data.replace(
         b'        if state in ("config-files", "not-installed"):',
         b"""        # dpkg can record the target version before clearing the reinstall flag.
-        if current == (version, "install reinstreq unpacked"):
+        if current == (version, "install reinstreq unpacked") or (
+                not interrupted and current == (version, "install reinstreq half-installed")):
             unpack.append(archive)
             recheck_after_unpack = True
+            continue
+        if not interrupted:
             continue
         # During replacement dpkg still reports the old version until unpack completes.
         if current[0] != version and state in ("half-configured", "unpacked", "half-installed"):
@@ -151,6 +154,26 @@ def desktop_package(seed):
             recheck_after_unpack = True
             continue
         if state in ("config-files", "not-installed"):""",
+    )
+    data = data.replace(
+        b'    # The durable marker',
+        b"""    if not interrupted:
+        # dpkg may have checkpointed its journal before refusing to configure
+        # a package that needs reinstalling. The writing marker outlives the job.
+        if not unpack:
+            return
+        job = json.loads(trusted_file(marker(plan).with_suffix(".json"), 512 * 1024))
+        if (not isinstance(job, dict) or job.get("job_id") != plan["job_id"]
+                or job.get("dirty") is not True or job.get("state") != "running"
+                or job.get("kind") not in ("install", "upgrade")
+                or job.get("base") != plan["manifest"]["base_disk_id"]):
+            raise Unverified()
+        target = job.get("target")
+        if (not isinstance(target, dict) or target.get("version") != plan["commit"]["version"]
+                or target.get("manifest_sha256") != plan["commit"]["manifest_sha256"]):
+            raise Unverified()
+
+    # The durable marker""",
     )
     data = data.replace(
         b'        command(["/usr/bin/dpkg", "--unpack", *unpack])',
