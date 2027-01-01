@@ -83,13 +83,24 @@ final class PluginTestService: @unchecked Sendable {
     }
 
     @MainActor
-    func start(_ rt: AccountRuntime, entry: PluginLibrary.Entry, trial: Bool = false) async throws {
+    func connectBeforePing(_ rt: AccountRuntime) throws {
         var pair: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw PluginSocket.Failure.io }
         let peer = try PluginSocket(pair[1])
+        if writer >= 0 {
+            rt.guest.dropConnection()
+            control?.close()
+            close(writer)
+        }
         control = peer
         writer = pair[0]
-        rt.guest.adopt(writer: SerialFDWriter(fd: pair[0], generation: 1))
+        rt.guest.adopt(writer: SerialFDWriter(fd: writer, generation: rt.guest.connectionGeneration + 1))
+    }
+
+    @MainActor
+    func start(_ rt: AccountRuntime, entry: PluginLibrary.Entry, trial: Bool = false) async throws {
+        try connectBeforePing(rt)
+        let peer = try XCTUnwrap(control)
         rt.pluginShareRoot = try PluginArtifactStore.prepareShare(in: rt.paths)
         rt.readyVM = UUID()
         rt.bootedMode = .fixedNode
