@@ -673,10 +673,8 @@ final class PluginArtifactStoreTests: XCTestCase {
         model.store.release(permit)
     }
 
-    @MainActor
-    func testMagpieTrialReconnectBeforePingAndManualRetry() async throws {
-        let paths = try paths()
-        let artifacts = store(paths)
+    private func magpieUpdateFixture(_ paths: CCHPaths, artifacts: PluginArtifactStore) async throws
+        -> (PluginLibrary.Entry, PluginIndex) {
         let id = "magpie"
         let (_, archive) = try makeArchive(in: paths, id: id)
         FixtureProtocol.handle = { _ in .init(body: archive) }
@@ -685,6 +683,15 @@ final class PluginArtifactStoreTests: XCTestCase {
         let (_, update) = try makeArchive(in: paths, version: "0.2.0", id: id)
         FixtureProtocol.handle = { _ in .init(body: update) }
         let index = try await artifacts.acceptSignedIndex(signed(payload(update, serial: 2, version: "0.2.0", id: id)))
+        return (old, index)
+    }
+
+    @MainActor
+    func testMagpieTrialReconnectBeforePingAndManualRetry() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await magpieUpdateFixture(paths, artifacts: artifacts)
+        let id = old.id
         let model = try updateModel(in: paths)
         defer { model.shutdownControl() }
         let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
@@ -716,8 +723,8 @@ final class PluginArtifactStoreTests: XCTestCase {
             XCTAssertTrue(accounts.allSatisfy { $0.pluginEdit == nil }, line: line)
             XCTAssertNil(manager.activeTrialID, line: line)
         }
-        func ping(_ account: AccountRuntime, _ sweep: String, _ capabilities: [String], boot: String = "a") {
-            account.plugins.receivePing(["guestd_boot_id": .string(String(repeating: boot, count: 32)),
+        func ping(_ account: AccountRuntime, _ sweep: String, _ capabilities: [String]) {
+            account.plugins.receivePing(["guestd_boot_id": .string(String(repeating: "a", count: 32)),
                                          "plugin_sweep_state": .string(sweep),
                                          "capabilities": .array(capabilities.map { .string($0) })],
                                         scheduleReconcile: false)
@@ -734,10 +741,10 @@ final class PluginArtifactStoreTests: XCTestCase {
         await expect(attempt(), pending)
         ping(rt, "sweeping", [])
         await expect(attempt(), pending)
-        ping(rt, "clean", [], boot: "c")
+        ping(rt, "clean", [])
         XCTAssertNil(rt.plugins.supportsGuest)
         await expect(attempt(), pending)
-        ping(rt, "clean", ready, boot: "c")
+        ping(rt, "clean", ready)
 
         let busy = attempt()
         let retry = try await service.nextSync()
@@ -781,6 +788,67 @@ final class PluginArtifactStoreTests: XCTestCase {
             XCTAssertTrue(account.plugins.proxy.forwarding(id))
         }
         XCTAssertEqual(accounts.map { AccountPluginSettings.read($0.id, in: paths) }, settings)
+    }
+
+    @MainActor
+    func testDisabledMagpieManualUpdateRefreshesPendingProbeWithoutEnabling() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await magpieUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts, autoRefreshIndex: false)
+        let rt = try XCTUnwrap(model.runtimes.first)
+        let selection = PluginAccountSelection(accountFlag: rt.id.rawValue)
+        _ = try await manager.enable(old.id, selection: selection)
+        _ = try await manager.disable(old.id, selection: selection)
+        let settings = AccountPluginSettings.read(rt.id, in: paths)
+        let service = PluginTestService()
+        defer { service.stop(rt) }
+        try service.connectBeforePing(rt)
+        rt.pluginShareRoot = try PluginArtifactStore.prepareShare(in: paths)
+        rt.readyVM = UUID()
+        rt.bootedMode = .fixedNode
+        rt.vmState = .running
+        let boot = String(repeating: "a", count: 32)
+        rt.plugins.receivePing(["guestd_boot_id": .string(boot), "plugin_sync_generation": .unsigned(0),
+                                "plugin_sweep_state": .string("sweeping"), "capabilities": .array([])])
+        XCTAssertFalse(rt.plugins.projection(old).enabled)
+        XCTAssertFalse(rt.guest.hasPendingRequests)
+
+        for ready in [false, true] {
+            let attempt = Task { @MainActor in
+                try await manager.update(old.id, from: index, appVersion: "1.0.0")
+            }
+            defer { attempt.cancel() }
+            let ping = try await service.nextSync()
+            XCTAssertEqual(ping["op"] as? String, "ping")
+            rt.guest.handle(try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(ping["id"]), "ok": true, "guestd_boot_id": boot,
+                "plugin_sync_generation": 0, "plugin_sweep_state": "clean",
+                "capabilities": ready ? ["plugin_host", "plugin_trial_v1"] : []
+            ]))
+            if !ready {
+                do { _ = try await attempt.value; XCTFail("Expected a pending probe") }
+                catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .trialUnconfirmed(rt.config.displayName)) }
+                XCTAssertEqual(manager.library?.plugins, [old])
+            } else {
+                let trial = try await service.nextSync()
+                XCTAssertEqual(trial["op"] as? String, "plugin_trial")
+                let item = try XCTUnwrap(trial["item"] as? [String: Any])
+                rt.guest.handle(try JSONSerialization.data(withJSONObject: [
+                    "id": try XCTUnwrap(trial["id"]), "ok": true, "guestd_boot_id": boot,
+                    "sha256": try XCTUnwrap(item["sha256"]), "tree_sha256": try XCTUnwrap(item["tree_sha256"]),
+                    "clean": true, "healthy": true
+                ]))
+                let replacement = try await attempt.value
+                XCTAssertEqual(replacement.version, "0.2.0")
+            }
+            XCTAssertEqual(AccountPluginSettings.read(rt.id, in: paths), settings)
+            XCTAssertFalse(rt.plugins.mayHaveStarted.contains(old.id))
+            XCTAssertFalse(rt.plugins.proxy.forwarding(old.id))
+            XCTAssertFalse(rt.guest.hasPendingRequests)
+        }
     }
 
     @MainActor
