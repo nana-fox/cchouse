@@ -133,9 +133,35 @@ const PACKAGE_TRIGGERS: &str = r#"    # APT does not invoke dpkg for a no-op ins
             command(["/usr/bin/dpkg", "--triggers-only", *pending])
             return
     if not interrupted:"#;
-static DESKTOP_PACKAGE: LazyLock<String> = LazyLock::new(|| {
+fn previous_desktop_package() -> String {
     PACKAGE_SEED.replace("        if not all(exact(before, item) for item in base):", PACKAGE_PRECHECK)
         .replace("    if not interrupted:", PACKAGE_TRIGGERS)
+}
+
+const PACKAGE_RESUME: &str = r#"        # During replacement dpkg still reports the old version until unpack completes.
+        if current[0] != version and state in ("half-configured", "unpacked", "half-installed"):
+            if (not plan.get("old_version") or current[1] != "install reinstreq " + state
+                    or (name == APP and current[0] != plan["old_version"])
+                    or not current[0]
+                    or command(["/usr/bin/dpkg", "--compare-versions", current[0], "lt", version],
+                               check=False).returncode != 0):
+                raise Unverified()
+            unpack.append(archive)
+            resume_upgrade = True
+            continue
+        if state in ("config-files", "not-installed"):"#;
+const PACKAGE_UNPACK: &str = r#"        command(["/usr/bin/dpkg", "--unpack", *unpack])
+        if resume_upgrade:
+            # Re-read the database and let offline APT order dependent configurations.
+            return"#;
+static DESKTOP_PACKAGE: LazyLock<String> = LazyLock::new(|| {
+    previous_desktop_package()
+        .replace(
+            "    configure, unpack, triggers, missing = [], [], [], []",
+            "    resume_upgrade = False\n    configure, unpack, triggers, missing = [], [], [], []",
+        )
+        .replace(r#"        if state in ("config-files", "not-installed"):"#, PACKAGE_RESUME)
+        .replace(r#"        command(["/usr/bin/dpkg", "--unpack", *unpack])"#, PACKAGE_UNPACK)
 });
 const CCH_DESKTOP_SESSION_PROBE_BYTES: &[u8] =
     include_bytes!("../../../../guest-image/files/cch-desktop-session-probe");
@@ -188,6 +214,7 @@ static MANAGED_FILES: LazyLock<Vec<ManagedFile>> = LazyLock::new(|| vec![
         known_stock_sha256: &[
             "441c7ee003b1406845c1593e31f7f7e7d0b3a03dea29b12fe1424ecf1a497ce9",
             "54a0863bc4a683ca0fa7f24512598f86dfaacf2e9a0be2df01f96ee932d1b40d",
+            "f23841402c12912dcf8b06a5921e9b69010732c9d3e419e6af2b38752a6ede28",
         ],
         post_refresh: PostRefresh::None,
     },
@@ -985,6 +1012,8 @@ mod tests {
                 assert_eq!(disk_bytes, PACKAGE_SEED.as_bytes());
                 assert!(upgrade.contains(PACKAGE_PRECHECK));
                 assert!(upgrade.contains(PACKAGE_TRIGGERS));
+                assert!(upgrade.contains(PACKAGE_RESUME));
+                assert!(upgrade.contains(PACKAGE_UNPACK));
                 assert!(upgrade.contains(&format!("DESKTOP_PACKAGE_SHA256 = \"{current_hash}\"")));
             } else {
                 assert_eq!(
@@ -1759,7 +1788,11 @@ mod tests {
         assert_eq!(entry.post_refresh, PostRefresh::None);
         assert_eq!(
             entry.known_stock_sha256,
-            &[OLD_HELPER_SHA256, sha256_hex(entry.target_bytes).as_str()]
+            &[
+                OLD_HELPER_SHA256,
+                sha256_hex(previous_desktop_package().as_bytes()).as_str(),
+                sha256_hex(entry.target_bytes).as_str(),
+            ]
         );
 
         let root = TempRoot::new("desktop-package-helper");
@@ -1781,9 +1814,11 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), custom);
 
         assert_eq!(sha256_hex(PACKAGE_SEED.as_bytes()), OLD_HELPER_SHA256);
-        fs::write(&path, PACKAGE_SEED).unwrap();
-        assert_eq!(refresh(), RefreshOutcome::Refreshed);
-        assert_eq!(fs::read(&path).unwrap(), entry.target_bytes);
-        assert_eq!(refresh(), RefreshOutcome::UpToDate);
+        for stock in [PACKAGE_SEED, &previous_desktop_package()] {
+            fs::write(&path, stock).unwrap();
+            assert_eq!(refresh(), RefreshOutcome::Refreshed);
+            assert_eq!(fs::read(&path).unwrap(), entry.target_bytes);
+            assert_eq!(refresh(), RefreshOutcome::UpToDate);
+        }
     }
 }

@@ -67,6 +67,8 @@ final class AccountDesktopApps {
     private var updateTask: Task<Void, Never>?
     private var revocationTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
+    private var recoveringUpgradeID: String?
+    private var completedUpgradeID: String?
     private var readinessPing: UInt64?
     private var backup: Freeze?
     private var backupLeaseID: String?
@@ -211,6 +213,8 @@ final class AccountDesktopApps {
         revocationTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
+        recoveringUpgradeID = nil
+        completedUpgradeID = nil
         refreshRegistration(notify: true)
         disconnected()
     }
@@ -891,9 +895,44 @@ final class AccountDesktopApps {
         return pending == .install || pending == .upgrade || expectedPackage != nil
     }
 
+    var pendingUpgradeID: String? {
+        guard let pending = currentInspection().matchedRecord?.pending, pending.kind == .upgrade else { return nil }
+        return pending.jobID
+    }
+
+    func recoveryOwner(for id: String?, operation: AccountTxn.Permit?) -> AccountTxn.Permit? {
+        guard let id, id == recoveringUpgradeID, operation?.kind == .desktopApps else { return nil }
+        return operation
+    }
+
+    /// A reconnect can finish the original job while the user's Open is waiting for control.
+    /// Only its successful settlement, including lease release and registration, counts.
+    func resumeUpgrade(_ id: String, target: DesktopArtifactStore.Selection) async throws {
+        guard let runtime, let vm = binding?.vm, hasControl, runtime.config.desktopDiskID == target.variant.baseDiskID
+        else { throw DesktopAppError.unavailable }
+        try Task.checkCancellation()
+        if let recoveryTask {
+            await recoveryTask.value
+        } else if try registration().pending?.jobID == id {
+            try await reconcile()
+        }
+        try Task.checkCancellation()
+        guard binding?.vm == vm, runtime.operation == nil, completedUpgradeID == id,
+              packageLease == nil, let record = try? registration(), record.pending == nil,
+              record.apps.first?.version == target.app.version,
+              record.apps.first?.digest == target.variant.manifestDigest,
+              state?.entry?.install == .installed, state?.entry?.version == target.app.version,
+              state?.entry?.manifest == target.variant.manifestDigest
+        else { throw DesktopAppError.packageFailed }
+    }
+
     func install(_ selection: DesktopArtifactStore.Selection,
                  onProgress: (@MainActor @Sendable (DesktopArtifactStore.DownloadProgress) -> Void)? = nil,
                  onInstalling: (@MainActor () -> Void)? = nil) async throws {
+        if let id = pendingUpgradeID {
+            try await resumeUpgrade(id, target: selection)
+            return
+        }
         guard let runtime, let catalog, let vm = binding?.vm,
               runtime.config.desktopDiskID == selection.variant.baseDiskID, runtime.operation == nil
         else { throw DesktopAppError.unavailable }
@@ -984,8 +1023,14 @@ final class AccountDesktopApps {
         guard runtime?.operation == nil else { deferredReconcile = true; return }
         recoveryTask = Task { [weak self] in
             guard let self, self.binding?.vm == vm, !Task.isCancelled else { return }
-            defer { if self.binding?.vm == vm { self.recoveryTask = nil } }
+            defer {
+                if self.binding?.vm == vm {
+                    self.recoveringUpgradeID = nil
+                    self.recoveryTask = nil
+                }
+            }
             guard self.runtime?.operation == nil else { self.deferredReconcile = true; return }
+            self.recoveringUpgradeID = self.pendingUpgradeID
             try? await self.reconcile()
         }
     }
@@ -1169,6 +1214,7 @@ final class AccountDesktopApps {
                     }
                     try await finishPackage(record, owner: owner, vm: vm, apps: apps)
                     if job.state == .failed { throw DesktopAppError.packageFailed }
+                    if pending.kind == .upgrade { completedUpgradeID = pending.jobID }
                     return true
                 case .accepted, .running, .unknown: break
                 }

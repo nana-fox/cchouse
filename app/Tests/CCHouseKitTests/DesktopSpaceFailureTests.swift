@@ -538,6 +538,159 @@ final class DesktopSpaceFailureTests: XCTestCase {
                        .macSpace(requiredBytes: DesktopArtifactStore.minimumHostBytes, target: .accountDisk))
     }
 
+    func testUpgradeRetryJoinsStartupRecoveryAndOpensOnce() async throws {
+        let h = try InstallHarness(upgrading: true)
+        defer { h.close() }
+        let id = try h.markPendingUpgrade()
+        let rt = h.rt, guest = h.guest
+        let key = ObjectIdentifier(rt)
+        // Start waiting before the normal boot handshake starts its automatic reconciliation.
+        let (ticks, timer) = AsyncStream<Void>.makeStream()
+        defer { timer.finish() }
+        var waiting = false
+        h.model.openDesktop(rt, replacing: h.selection) { _ in
+            waiting = true
+            for await _ in ticks {}
+        }
+        try await eventually { waiting }
+        try await h.connect(upgrading: true)
+        let query = try await guest.request("desktop_status")
+        XCTAssertEqual(query["job_id"]?.string, id)
+        try await guest.reply(query, h.upgradeStatus(id, "running"))
+        try await eventually { h.model.desktopRow(for: rt)?.spec.text == "正在更新…" }
+        timer.finish() // The boot timeout must no longer cover the package job.
+        let poll = try await guest.request("desktop_status")
+        XCTAssertEqual(poll["job_id"]?.string, id)
+        try await guest.reply(poll, h.upgradeStatus(id, "succeeded"))
+        try await h.serveRecoveredOpen()
+        try await eventually { h.model.desktopActions[key] == nil }
+        XCTAssertNil(rt.desktopApps.presentation.pending)
+        XCTAssertEqual(rt.desktopApps.presentation.installed?.digest, h.selection.variant.manifestDigest)
+    }
+
+    func testFailedUpgradeRetriesFromOverviewAfterAnotherInterruption() async throws {
+        let h = try await InstallHarness.ready(upgrading: true)
+        defer { h.close() }
+        let id = try h.markPendingUpgrade()
+        let rt = h.rt, key = ObjectIdentifier(rt)
+        let directory = rt.paths.accountDir(rt.id)
+        let before = try XCTUnwrap(DesktopAppRegistration.read(in: directory))
+        let reconciliation = Task { try await rt.desktopApps.reconcile() }
+        defer { reconciliation.cancel() }
+        let first = try await h.guest.request("desktop_status")
+        try await h.guest.reply(first, h.upgradeStatus(id, "failed"))
+        if case .success = await reconciliation.result { XCTFail("Accepted incomplete upgrade") }
+
+        for state in ["failed", "succeeded"] {
+            XCTAssertEqual(h.model.desktopRow(for: rt)?.spec.open, .chooseUpdate)
+            XCTAssertEqual(try DesktopAppRegistration.read(in: directory), before)
+            h.model.requestDesktopOpen(rt)
+            guard case .desktopOpen(let prompt) = h.model.dialog else { return XCTFail("Missing update prompt") }
+            h.model.dialog = nil
+            h.model.acceptDesktopOpen(prompt, install: true)
+            let query = try await h.guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, id)
+            try await h.guest.reply(query, h.upgradeStatus(id, state))
+            if state == "succeeded" {
+                try await h.serveRecoveredOpen()
+            }
+            try await eventually { h.model.desktopActions[key] == nil }
+        }
+        XCTAssertNil(rt.desktopApps.presentation.pending)
+        XCTAssertEqual(rt.desktopApps.presentation.installed?.version, h.selection.app.version)
+    }
+
+    func testCancellingRetryDoesNotOpenAfterBackgroundRecovery() async throws {
+        let h = try InstallHarness(upgrading: true)
+        defer { h.close() }
+        let id = try h.markPendingUpgrade()
+        let key = ObjectIdentifier(h.rt)
+        try await h.connect(upgrading: true)
+        let query = try await h.guest.request("desktop_status")
+        XCTAssertEqual(query["job_id"]?.string, id)
+        h.model.openDesktop(h.rt, replacing: h.selection)
+        XCTAssertEqual(h.model.desktopActions[key]?.work, .upgrading)
+        await Task.yield()
+        h.model.desktopActions[key] = nil
+        try await h.guest.reply(query, h.upgradeStatus(id, "succeeded"))
+        try await eventually { h.rt.desktopApps.presentation.pending == nil && h.rt.operation == nil }
+        let ops = try await h.guest.drain()
+        XCTAssertTrue(ops.allSatisfy { $0 == "desktop_policy" })
+        XCTAssertNil(h.model.desktopActions[key])
+    }
+
+    func testRunningUpgradeShowsProgressAndRecognizesReconciledTarget() async throws {
+        let h = try await InstallHarness.ready(upgrading: true)
+        defer { h.close() }
+        let id = try h.markPendingUpgrade()
+        let task = Task { try await h.rt.desktopApps.install(h.selection) }
+        defer { task.cancel() }
+        for state in ["accepted", "running", "succeeded"] {
+            let query = try await h.guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, id)
+            try await h.guest.reply(query, h.upgradeStatus(id, state))
+            if state != "succeeded" {
+                try await eventually { h.rt.desktopAppProjection.job?.state.rawValue == state }
+                XCTAssertEqual(h.model.desktopRow(for: h.rt)?.spec.text, "正在更新…")
+            }
+        }
+        try await task.value
+        XCTAssertNil(h.rt.desktopApps.presentation.pending)
+        let ops = try await h.guest.drain()
+        XCTAssertTrue(ops.allSatisfy { $0 == "desktop_policy" })
+    }
+
+    func testTargetAlreadyInstalledDoesNotSettleUnknownUpgrade() async throws {
+        let h = try await InstallHarness.ready(upgrading: true)
+        defer { h.close() }
+        let id = try h.markPendingUpgrade()
+        let retry = Task { try await h.rt.desktopApps.install(h.selection) }
+        defer { retry.cancel() }
+        let query = try await h.guest.request("desktop_status")
+        var unknown = h.upgradeStatus(id, "unknown")
+        unknown.merge(h.targetSnapshot()) { _, replacement in replacement }
+        try await h.guest.reply(query, unknown)
+        try await eventually { h.rt.desktopAppProjection.job?.state == .unknown }
+        XCTAssertEqual(h.model.desktopRow(for: h.rt)?.spec.text, "更新失败")
+        retry.cancel()
+        if case .success = await retry.result { XCTFail("Settled unknown job") }
+        XCTAssertEqual(h.rt.desktopApps.pendingUpgradeID, id)
+        XCTAssertEqual(h.rt.desktopApps.presentation.installed?.version, "1.0")
+    }
+
+    func testUpgradeRetryRejectsIncompleteFailureOrDifferentTarget() async throws {
+        for state in ["failed", "wrongDigest", "wrongVersion", "oldInstalled", "failedAtTarget"] {
+            let h = try await InstallHarness.ready(upgrading: true)
+            defer { h.close() }
+            let id = try h.markPendingUpgrade()
+            let retry = Task { try await h.rt.desktopApps.install(h.selection) }
+            defer { retry.cancel() }
+            let query = try await h.guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, id)
+            let success = state == "wrongDigest" || state == "wrongVersion"
+            var snapshot = h.upgradeStatus(id, success ? "succeeded" : "failed")
+            if state == "wrongVersion" {
+                let wrong = h.installedSnapshot(digest: h.selection.variant.manifestDigest)
+                snapshot.merge(wrong) { _, replacement in replacement }
+            } else if state == "failedAtTarget" {
+                snapshot.merge(h.targetSnapshot()) { _, replacement in replacement }
+            } else if state == "wrongDigest" || state == "oldInstalled" {
+                let version = state == "wrongDigest" ? h.selection.app.version : "1.0"
+                snapshot.merge(h.installedSnapshot(version: version)) { _, replacement in replacement }
+            }
+            try await h.guest.reply(query, snapshot)
+            if case .success = await retry.result { XCTFail("Accepted \(state)") }
+            if state == "failed" {
+                XCTAssertEqual(h.rt.desktopApps.presentation.pending, .upgrade)
+                XCTAssertEqual(h.model.desktopRow(for: h.rt)?.spec.open, .chooseUpdate)
+            } else if state == "oldInstalled" {
+                // With no in-memory lease, a settled failure can publish the old installation.
+                XCTAssertEqual(h.rt.desktopApps.presentation.installed?.version, "1.0")
+                XCTAssertNil(h.rt.desktopApps.presentation.pending)
+            }
+        }
+    }
+
     func testRetryReconcilesOwnPendingInstallBeforeStartingNewWork() async throws {
         let h = try await InstallHarness.ready()
         defer { h.close() }
@@ -568,6 +721,10 @@ final class DesktopSpaceFailureTests: XCTestCase {
         }
     }
 
+    func testFailedUpgradeWithOldVersionKeepsPendingWhenLeaseReleaseRefused() async throws {
+        try await checkPackage(.failedWithLease)
+    }
+
     func testUpgradeKeepsInstallPolicyWhileGuestStagesPackage() async throws {
         try await checkPackage(.staging)
         try await checkPackage(.stateEvent)
@@ -595,7 +752,7 @@ final class DesktopSpaceFailureTests: XCTestCase {
 
     private enum Publication { case visible, offline, revoked, cancelled, timeout, wrongVersion }
     private enum PackageChange {
-        case publishing, staging, stateEvent, notReady, network, revoked, otherTask, otherKind, otherLease, absent
+        case publishing, staging, stateEvent, notReady, network, revoked, otherTask, otherKind, otherLease, absent, failedWithLease
     }
 
     private func checkPackage(_ change: PackageChange, upgrading: Bool = true,
@@ -668,6 +825,32 @@ final class DesktopSpaceFailureTests: XCTestCase {
             try registration.write(in: dir)
         case .otherKind:
             snap["job"] = job.merging(["kind": "install"]) { _, new in new }
+        case .failedWithLease:
+            snap = h.installedSnapshot()
+            snap["job"] = job.merging(["state": "failed"]) { _, new in new }
+            try await guest.reply(query, snap)
+            let renew = try await guest.request("desktop_quiesce")
+            XCTAssertEqual(renew["lease_id"]?.string, lease)
+            try await guest.reply(renew, ["quiescence": guest.clear(lease)])
+            let release = try await guest.request("desktop_release")
+            XCTAssertEqual(release["lease_id"]?.string, lease)
+            try await guest.reply(release, ["ok": false, "code": "busy"])
+            if case .success = await install.result { XCTFail("Accepted unsettled lease") }
+            let retry = try await guest.request("desktop_status")
+            XCTAssertEqual(retry["job_id"]?.string, lease)
+            try await guest.reply(retry, h.upgradeStatus(lease, "failed"))
+            try await eventually { rt.operation == nil }
+            XCTAssertEqual(rt.desktopApps.pendingUpgradeID, lease)
+            XCTAssertEqual(h.model.desktopRow(for: rt)?.spec.open, .chooseUpdate)
+            h.model.openDesktop(rt, replacing: h.selection)
+            let recovered = try await guest.request("desktop_status")
+            XCTAssertEqual(recovered["job_id"]?.string, lease)
+            try await guest.reply(recovered, h.upgradeStatus(lease, "succeeded"))
+            try await guest.release(lease)
+            try await h.serveRecoveredOpen()
+            try await eventually { h.model.desktopActions[ObjectIdentifier(rt)] == nil }
+            XCTAssertNil(rt.desktopApps.presentation.pending)
+            return
         case .staging, .stateEvent, .otherLease, .absent: break
         }
         try await guest.reply(query, snap)
@@ -903,20 +1086,56 @@ final class DesktopSpaceFailureTests: XCTestCase {
 
         static func ready(upgrading: Bool = false) async throws -> InstallHarness {
             let harness = try InstallHarness(upgrading: upgrading)
-            await harness.model.store.desktopCatalog.startupSweep?.value
-            let capabilities = [DesktopGuest.controlCapability, DesktopGuest.appsCapability]
-            harness.rt.desktopApps.receivePing([
-                "guestd_boot_id": .string(harness.boot),
-                "capabilities": .array(capabilities.map { .string($0) })
-            ], vm: try XCTUnwrap(harness.rt.readyVM))
-            let hello = try await harness.guest.request("desktop_hello")
-            try await harness.guest.reply(hello, ["events": upgrading ? ["desktop_state"] : []])
-            let initial = try await harness.guest.request("desktop_status")
-            var snap = upgrading ? harness.installedSnapshot() : harness.guest.snapshot(installed: false)
-            for field in ["device", "session", "resource"] { snap[field] = "ready" }
-            try await harness.guest.reply(initial, snap)
-            _ = try await harness.guest.request("desktop_policy")
+            try await harness.connect(upgrading: upgrading)
             return harness
+        }
+
+        func markPendingUpgrade() throws -> String {
+            let dir = rt.paths.accountDir(rt.id)
+            var registration = try XCTUnwrap(DesktopAppRegistration.read(in: dir))
+            let id = DesktopGuest.newID()
+            registration.pending = .init(jobID: id, kind: .upgrade)
+            try registration.write(in: dir)
+            rt.desktopApps.refreshRegistration()
+            return id
+        }
+
+        func serveRecoveredOpen() async throws {
+            let status = try await guest.request("desktop_status")
+            XCTAssertNil(status["job_id"])
+            try await guest.reply(status, targetSnapshot())
+            let launch = try await guest.request("desktop_launch")
+            try await guest.reply(launch, ["instance_id": DesktopGuest.newID(), "state": "running"])
+        }
+
+        func targetSnapshot() -> [String: Any] {
+            installedSnapshot(version: selection.app.version, digest: selection.variant.manifestDigest)
+        }
+
+        func upgradeStatus(_ id: String, _ state: String) -> [String: Any] {
+            var snap = state == "succeeded" ? targetSnapshot() : guest.snapshot(incomplete: true)
+            for field in ["device", "session", "resource"] { snap[field] = "ready" }
+            snap["job"] = ["job_id": id, "app_id": DesktopGuest.appID, "kind": "upgrade", "state": state]
+            return snap
+        }
+
+        func connect(upgrading: Bool) async throws {
+            await model.store.desktopCatalog.startupSweep?.value
+            let capabilities = [DesktopGuest.controlCapability, DesktopGuest.appsCapability]
+            rt.desktopApps.receivePing([
+                "guestd_boot_id": .string(boot),
+                "capabilities": .array(capabilities.map { .string($0) })
+            ], vm: try XCTUnwrap(rt.readyVM))
+            let hello = try await guest.request("desktop_hello")
+            try await guest.reply(hello, ["events": upgrading ? ["desktop_state"] : []])
+            let initial = try await guest.request("desktop_status")
+            var snap = upgrading ? installedSnapshot() : guest.snapshot(installed: false)
+            if rt.desktopApps.pendingUpgradeID != nil { snap = guest.snapshot(incomplete: true) }
+            for field in ["device", "session", "resource"] { snap[field] = "ready" }
+            try await guest.reply(initial, snap)
+            if rt.desktopApps.presentation.pending == nil {
+                _ = try await guest.request("desktop_policy")
+            }
         }
 
         func servePreflightAbsent() -> Task<Void, Error> {
