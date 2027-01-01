@@ -734,7 +734,7 @@ extension PluginManager {
         let bootID: String
     }
 
-    private func trialTargets(_ id: String) throws -> [TrialTarget] {
+    private func trialTargets(_ id: String, rechecking: Bool = false) throws -> [TrialTarget] {
         try model.runtimes.sorted { $0.id < $1.id }.compactMap { rt in
             guard rt.vmState != .stopped else { return nil }
             switch AccountPluginSettings.read(rt.id, in: model.store.paths) {
@@ -744,10 +744,17 @@ extension PluginManager {
             }
             guard rt.vmState == .running, rt.operation == nil, rt.pluginEdit == nil,
                   rt.guest.isConnected, let vm = rt.readyVM else { throw UpdateFailure.trialUnconfirmed(rt.config.displayName) }
-            guard let boot = rt.plugins.trialBootID else { throw UpdateFailure.trialUnsupported(rt.config.displayName) }
-            return TrialTarget(account: rt.id, runtime: ObjectIdentifier(rt), vm: vm,
-                               attachment: rt.plugins.attachment, connection: rt.guest.connectionGeneration,
-                               bootID: boot)
+            switch rt.plugins.trialReadiness {
+            case .ready(let boot):
+                return TrialTarget(account: rt.id, runtime: ObjectIdentifier(rt), vm: vm,
+                                   attachment: rt.plugins.attachment, connection: rt.guest.connectionGeneration,
+                                   bootID: boot)
+            case .unsupported where !rechecking:
+                throw UpdateFailure.trialUnsupported(rt.config.displayName)
+            case .unsupported, .unconfirmed:
+                // Losing a previously advertised capability invalidates this attempt.
+                throw UpdateFailure.trialUnconfirmed(rt.config.displayName)
+            }
         }
     }
 
@@ -773,7 +780,7 @@ extension PluginManager {
             model.runtime(target.account)?.config.displayName ?? target.account.rawValue
         }
         func confirmTargets() throws {
-            let current = try trialTargets(entry.id)
+            let current = try trialTargets(entry.id, rechecking: true)
             if let changed = targets.first(where: { !current.contains($0) }) ?? current.first(where: { !targets.contains($0) }) {
                 throw UpdateFailure.trialUnconfirmed(name(changed))
             }

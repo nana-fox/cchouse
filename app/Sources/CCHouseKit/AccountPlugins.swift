@@ -65,10 +65,21 @@ final class AccountPlugins {
     }
 
     var startupBanned: Bool { runtime?.operation?.kind == .exportBackup }
-    var trialBootID: String? {
-        guard canStart, !startupBanned, let peer, peer.sweep == .clean, peer.supportsTrial else { return nil }
-        return peer.bootID
+    enum TrialReadiness {
+        case ready(bootID: String)
+        case unconfirmed
+        case unsupported
     }
+
+    var trialReadiness: TrialReadiness {
+        // A new connection can already be writable while its first ping or host probe is pending.
+        guard canStart, !startupBanned, let peer, peer.sweep != .sweeping, supportsGuest != nil else {
+            return .unconfirmed
+        }
+        guard peer.supportsTrial else { return .unsupported }
+        return peer.sweep == .clean ? .ready(bootID: peer.bootID) : .unconfirmed
+    }
+
     var supportsGuest: Bool? {
         guard let peer else { return nil }
         return peer.host || probeDeadline == nil ? peer.host : nil
