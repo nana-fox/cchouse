@@ -905,6 +905,36 @@ final class AccountDesktopApps {
         return operation
     }
 
+    var pendingUpgradeForOpen: DesktopAppRegistration? {
+        guard let record = currentInspection().matchedRecord, record.pending?.kind == .upgrade else { return nil }
+        return record
+    }
+
+    /// A cleared registration alone can also mean a failed or missing job.
+    private func recoveredInstallation(_ pending: DesktopAppRegistration.Pending,
+                                       vm: UUID) throws -> DesktopAppRegistration.Installed {
+        try Task.checkCancellation()
+        guard let runtime, binding?.vm == vm, runtime.operation == nil, completedInstall == pending,
+              packageLease == nil, let record = try? registration(), record.pending == nil,
+              let installed = record.apps.first, state?.entry?.install == .installed,
+              state?.entry?.version == installed.version, state?.entry?.manifest == installed.digest
+        else { throw DesktopAppError.packageFailed }
+        return installed
+    }
+
+    /// Open can join the boot's reconciliation, but cannot start a job or select a newer release.
+    func waitForUpgradeToOpen(_ original: DesktopAppRegistration, diskID: String?) async throws {
+        guard let vm = binding?.vm, hasControl, binding?.registration == original, let diskID,
+              let pending = original.pending, pending.kind == .upgrade, let previous = original.apps.first
+        else { throw DesktopAppError.unavailable }
+        try Task.checkCancellation()
+        await recoveryTask?.value
+        let installed = try recoveredInstallation(pending, vm: vm)
+        guard runtime?.config.desktopDiskID == diskID, installed.digest != previous.digest,
+              let old = DebianVersion(previous.version), let new = DebianVersion(installed.version), old < new
+        else { throw DesktopAppError.packageFailed }
+    }
+
     enum InstallRecovery { case atTarget, earlierVersion }
 
     /// A reconnect can finish the original job while the user's Open is waiting for control.
@@ -919,12 +949,7 @@ final class AccountDesktopApps {
         } else if try registration().pending == pending {
             try await reconcile()
         }
-        try Task.checkCancellation()
-        guard binding?.vm == vm, runtime.operation == nil, completedInstall == pending,
-              packageLease == nil, let record = try? registration(), record.pending == nil,
-              let installed = record.apps.first, state?.entry?.install == .installed,
-              state?.entry?.version == installed.version, state?.entry?.manifest == installed.digest
-        else { throw DesktopAppError.packageFailed }
+        let installed = try recoveredInstallation(pending, vm: vm)
         if installed.version == target.app.version, installed.digest == target.variant.manifestDigest {
             return .atTarget
         }
