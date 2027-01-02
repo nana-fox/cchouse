@@ -412,12 +412,20 @@ struct PackageProbe {
 
 impl PackageProbe {
     fn read() -> Self {
-        let (state, installed) = match store::installed() {
+        // A failed job can still recover. Check settlement after sampling the installation
+        // so the host cannot finalize the old version while the job is outstanding.
+        let installed = store::installed();
+        Self::from_readings(installed, store::unsettled())
+    }
+
+    fn from_readings(installed: io::Result<Option<store::Installed>>, unsettled: io::Result<bool>) -> Self {
+        let (state, installed) = match installed {
             Ok(Some(record)) => ("installed", Some(record)),
             Ok(None) => ("absent", None),
-            Err(_) if store::unsettled().unwrap_or(false) => ("incomplete", None),
             Err(_) => ("unknown", None),
         };
+        // Keep the verified identities for process scans even when the version is hidden.
+        let state = if unsettled.unwrap_or(true) { "incomplete" } else { state };
         Self { state, installed }
     }
 
@@ -3239,6 +3247,41 @@ mod tests {
 
     fn fake_identity(ino: u64) -> process::Identity {
         serde_json::from_value(json!({"dev": 1, "ino": ino})).unwrap()
+    }
+
+    #[test]
+    fn package_probe_only_exposes_settled_installations_and_keeps_process_identities() {
+        let mut record = fake_installed("1.0.0-1");
+        record.identities.insert(fake_identity(42));
+        for pending in [Some(false), Some(true), None] {
+            for (installed, settled_state) in [
+                (Ok(Some(record.clone())), "installed"),
+                (Ok(None), "absent"),
+                (Err(store::invalid()), "unknown"),
+            ] {
+                let probe = PackageProbe::from_readings(installed, pending.ok_or_else(store::invalid));
+                let snapshot = Runtime::projection(
+                    &Inner::default(),
+                    "ready",
+                    "ready",
+                    "ready",
+                    &probe,
+                    &Ok(BTreeSet::new()),
+                    &window::Snapshot::default(),
+                );
+                let entry = &snapshot["entries"][0];
+                let expected = if pending == Some(false) { settled_state } else { "incomplete" };
+                assert_eq!(entry["install_state"], expected, "{pending:?}, {settled_state}");
+                assert_eq!(probe.identities().contains(&fake_identity(42)), settled_state == "installed");
+                if expected == "installed" {
+                    assert_eq!(entry["app_version"], record.version);
+                    assert_eq!(entry["manifest_sha256"], record.manifest_sha256);
+                } else {
+                    assert!(entry.get("app_version").is_none());
+                    assert!(entry.get("manifest_sha256").is_none());
+                }
+            }
+        }
     }
 
     type StartedUnits = Arc<Mutex<Vec<(String, Vec<String>)>>>;
